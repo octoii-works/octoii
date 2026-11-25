@@ -1,0 +1,25 @@
+[package]
+name = "octoii-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii v2 tools: coding (siphon-sandbox), PDF read, artifact, view, web_fetch, watch, execute, terminal, browser, mcp."
+
+[dependencies]
+bytes.workspace = true
+lopdf.workspace = true
+octoii-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siphon-db.workspace = true
+siphon-durable.workspace = true
+siphon-sandbox.workspace = true
+siphon-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

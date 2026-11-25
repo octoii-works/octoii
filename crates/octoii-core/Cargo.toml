@@ -1,0 +1,27 @@
+[package]
+name = "octoii-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii v2 core: Scope schemas, AgentMachine (DurableHandler), View/ViewRef, LLM providers, and Capability routing."
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siphon-db.workspace = true
+siphon-durable.workspace = true
+siphon-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

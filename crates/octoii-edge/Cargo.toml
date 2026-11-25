@@ -1,0 +1,23 @@
+[package]
+name = "octoii-edge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii v2 edge sync and RemoteExec transport bridge (Cloudflare DO/R2 compatible + peer sync)."
+
+[dependencies]
+bytes.workspace = true
+octoii-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siphon-db.workspace = true
+siphon-sandbox.workspace = true
+siphon-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

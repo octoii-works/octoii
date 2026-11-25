@@ -1,0 +1,25 @@
+[package]
+name = "octoii-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii v2 pure-Rust CLI directly over local Siphon PackStore."
+
+[dependencies]
+clap.workspace = true
+octoii-core.workspace = true
+octoii-daemon.workspace = true
+octoii-edge.workspace = true
+octoii-tools.workspace = true
+siphon-db.workspace = true
+siphon-durable.workspace = true
+siphon-store.workspace = true
+siphon-tokio.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

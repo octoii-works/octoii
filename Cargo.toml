@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/octoii-core",
+    "crates/octoii-tools",
+    "crates/octoii-edge",
+    "crates/octoii-daemon",
+    "apps/octoii-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Siphon v0.0.1 substrate (standard Cargo git tag; never vendored)
+siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+
+# Workspace crates
+octoii-core = { path = "crates/octoii-core" }
+octoii-tools = { path = "crates/octoii-tools" }
+octoii-edge = { path = "crates/octoii-edge" }
+octoii-daemon = { path = "crates/octoii-daemon" }
+
+# Pure-Rust ecosystem crates
+blake3 = { version = "1.8", features = ["pure"] }
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = "0.3"
+lopdf = "0.34"
+rand = "0.8"
+rand_chacha = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
