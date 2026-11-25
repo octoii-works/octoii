@@ -1,3 +1,15 @@
-//! Octoii v2 core (`octoii-core`): Catalog/Thread/Memory Siphon Scope schemas,
-//! `AgentMachine` (`siphon_durable::DurableHandler`), dual-channel live streaming,
-//! unified `View`/`ViewRef`/`SurfaceContent`, pluggable `LlmProvider`, and capability routing.
+//! Octoii product state, agent execution, and provider contracts.
+
+pub mod agent;
+pub mod catalog;
+pub mod declarations;
+pub mod index;
+pub mod llm;
+pub mod memory;
+pub mod routing;
+pub mod schema;
+pub mod stream;
+pub mod view;
+
+#[cfg(test)]
+mod sim;

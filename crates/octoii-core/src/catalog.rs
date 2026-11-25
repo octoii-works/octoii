@@ -1,0 +1,180 @@
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use siphon_db::{MergePolicies, MergePolicy};
+use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
+
+use crate::llm::OpenAiApi;
+use crate::schema::{
+    ThreadId, ViewId, WorkspaceId, device_id, hlc, named_key, optional_scope_id, scope_id,
+};
+
+pub const THREADS: &[u8] = b"t/";
+pub const WORKSPACES: &[u8] = b"w/";
+pub const DEVICES: &[u8] = b"d/";
+pub const PROVIDERS: &[u8] = b"cfg/providers/";
+pub const MCP: &[u8] = b"cfg/mcp/";
+pub const PREFS: &[u8] = b"cfg/prefs";
+pub const SECRETS: &[u8] = b"secret/";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    WaitingApproval,
+    Dormant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub id: ThreadId,
+    #[serde(with = "scope_id")]
+    pub scope_id: ScopeId,
+    pub title: String,
+    pub pinned: bool,
+    pub archived: bool,
+    pub status: ThreadStatus,
+    pub workspace_id: Option<WorkspaceId>,
+    pub active_view_id: Option<ViewId>,
+    #[serde(with = "hlc")]
+    pub updated_hlc: HlcTimestamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSpec {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub root_path: String,
+    #[serde(with = "device_id")]
+    pub host_device_id: DeviceId,
+    #[serde(with = "optional_scope_id")]
+    pub sync_scope_id: Option<ScopeId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceCapability {
+    Sandbox,
+    Browser,
+    AlwaysOn,
+    Mobile,
+    LinuxSandbox,
+    Gpu,
+    CloudEdge,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    #[serde(with = "device_id")]
+    pub id: DeviceId,
+    pub name: String,
+    pub os: String,
+    pub capabilities: BTreeSet<DeviceCapability>,
+    #[serde(with = "hlc")]
+    pub last_seen_hlc: HlcTimestamp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub endpoint: String,
+    pub secret: String,
+    pub protocol: ProviderProtocol,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    OpenAi(OpenAiApi),
+    Anthropic,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct McpConfig {
+    pub transport: McpTransport,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McpTransport {
+    Stdio {
+        program: String,
+        args: Vec<String>,
+    },
+    Http {
+        endpoint: String,
+        bearer_secret: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Preferences {
+    pub default_model: Option<String>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SecretRecord {
+    pub value: String,
+    #[serde(with = "hlc")]
+    pub updated_hlc: HlcTimestamp,
+}
+
+pub fn catalog_scope_id(authority: DeviceId) -> ScopeId {
+    personal_scope_id("Octoii v2 catalog scope", authority)
+}
+
+pub(crate) fn personal_scope_id(domain: &str, authority: DeviceId) -> ScopeId {
+    let derived = blake3::derive_key(domain, &authority.0);
+    ScopeId(*derived.first_chunk().expect("BLAKE3 output is 32 bytes"))
+}
+
+pub fn catalog_policies() -> MergePolicies {
+    MergePolicies::new(MergePolicy::LwwHlc)
+}
+
+pub fn thread_key(id: &str) -> Bytes {
+    named_key("t/", id)
+}
+
+pub fn workspace_key(id: &str) -> Bytes {
+    named_key("w/", id)
+}
+
+pub fn device_key(id: DeviceId) -> Bytes {
+    named_key("d/", &hex::encode(id.0))
+}
+
+pub fn provider_key(name: &str) -> Bytes {
+    named_key("cfg/providers/", name)
+}
+
+pub fn mcp_key(name: &str) -> Bytes {
+    named_key("cfg/mcp/", name)
+}
+
+pub fn secret_key(name: &str) -> Bytes {
+    named_key("secret/", name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{decode, encode};
+
+    #[test]
+    fn device_records_and_keys_use_canonical_hex() {
+        let profile = DeviceProfile {
+            id: DeviceId([0x7b; 32]),
+            name: "Mac".into(),
+            os: "macos".into(),
+            capabilities: BTreeSet::from([DeviceCapability::Sandbox]),
+            last_seen_hlc: HlcTimestamp::default(),
+        };
+        assert_eq!(&device_key(profile.id)[2..], b"7b".repeat(32));
+        assert_eq!(
+            decode::<DeviceProfile>(&encode(&profile).unwrap()).unwrap(),
+            profile
+        );
+    }
+}
