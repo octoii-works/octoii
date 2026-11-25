@@ -7,17 +7,26 @@ license.workspace = true
 description = "Octoii v2 edge sync and RemoteExec transport bridge (Cloudflare DO/R2 compatible + peer sync)."
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
-octoii-core.workspace = true
-reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+ed25519-dalek.workspace = true
 siphon-db.workspace = true
-siphon-sandbox.workspace = true
 siphon-store.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+siphon-sandbox.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"
 
 [lints]
 workspace = true
