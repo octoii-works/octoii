@@ -7,10 +7,18 @@ license.workspace = true
 description = "Octoii v2 tools: coding (siphon-sandbox), PDF read, artifact, view, web_fetch, watch, execute, terminal, browser, mcp."
 
 [dependencies]
+async-trait = "0.1"
+base64 = "0.22"
 bytes.workspace = true
+ego-tree = "0.11"
+futures-util = { workspace = true, features = ["sink"] }
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 lopdf.workspace = true
+mime_guess = "2.0"
 octoii-core.workspace = true
 reqwest.workspace = true
+scraper = "0.29"
 serde.workspace = true
 serde_json.workspace = true
 siphon-db.workspace = true
@@ -18,8 +26,14 @@ siphon-durable.workspace = true
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
+time = { version = "0.3", features = ["parsing"] }
+tokio = { workspace = true, features = ["process"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+url = "2.5"
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true
