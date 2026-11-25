@@ -6,7 +6,7 @@ use octoii_core::schema::{artifact_key, decode, thread_policies};
 use octoii_core::view::{ArtifactManifest, ViewEvidence};
 use octoii_edge::{EdgeError, EdgeSyncClient, HubCredential};
 use siphon_db::{BlobCap, BlobStore, DbError, KeyRange, MergePolicies, ScopeSnapshot};
-use siphon_store::StoreError;
+use siphon_store::{ScopeKeyResolver, StoreError};
 
 use crate::{Error, LocalProfile, LocalScope, Result};
 
@@ -31,8 +31,11 @@ impl LocalProfile {
             .await?;
         let memory = self.scope(memory_scope_id(self.authority_id()))?;
         self.sync_scope(client, &memory, &memory_policies()).await?;
-        for thread in self.threads().await? {
-            let scope = self.scope(thread.scope_id)?;
+        for roster in self.current_rosters()? {
+            if [self.catalog().id(), memory.id()].contains(&roster.scope_id) {
+                continue;
+            }
+            let scope = self.scope(roster.scope_id)?;
             self.sync_scope(client, &scope, &thread_policies()).await?;
         }
         Ok(())
@@ -44,16 +47,16 @@ impl LocalProfile {
         scope: &LocalScope,
         policies: &MergePolicies,
     ) -> Result<()> {
-        let roster = self.roster(scope.id())?;
+        let authority = self.scope_authority(scope.id())?;
+        let roster = &authority.roster;
         let credential =
             HubCredential::new(self.sync_signer(), Some(roster.id()?), roster.key_epoch);
-        let membership = self.membership(roster)?;
         let snapshot = scope.snapshot().await?;
         client
             .sync_scope_with_blobs(
                 scope,
                 &credential,
-                (membership.verifier(), &membership),
+                (&authority.verifier, &authority.membership),
                 self.commit_time(&snapshot)?,
                 policies,
                 async |snapshot| blob_references(scope, snapshot).await,
@@ -82,24 +85,50 @@ impl LocalProfile {
             .get(path)
             .ok_or_else(|| Error::UnknownArtifactFile(path.into()))?;
         let (offset, limit) = range;
-        let local = BlobStore::new(scope.chunks(), snapshot.crypto());
-        match local.read_range(file.blob, offset, limit).await {
-            Ok(bytes) => Ok(bytes),
-            Err(DbError::Store(StoreError::MissingChunk(id))) => {
-                let hub = hub.ok_or(StoreError::MissingChunk(id))?;
-                let roster = self.roster(scope.id())?;
-                let credential =
-                    HubCredential::new(self.sync_signer(), Some(roster.id()?), roster.key_epoch);
-                let access = hub
-                    .blob_access(scope.id(), &credential, scope.chunks())
-                    .await?;
-                Ok(access
-                    .read_blob_range(file.blob, snapshot.crypto(), offset, limit)
-                    .await?)
+        let authority = self.scope_authority(scope.id())?;
+        let roster = &authority.roster;
+        let mut epochs = authority.membership.retained_epochs(scope.id());
+        epochs.sort_unstable_by(|a, b| b.cmp(a));
+        let mut previous_error = DbError::Store(StoreError::DecryptionFailed);
+        for epoch in epochs {
+            let crypto = authority.crypto(epoch)?;
+            let store = BlobStore::new(scope.chunks(), &crypto);
+            match store.read_range(file.blob, offset, limit).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(DbError::Store(StoreError::MissingChunk(id))) => {
+                    let hub = hub.ok_or(StoreError::MissingChunk(id))?;
+                    let credential = HubCredential::new(
+                        self.sync_signer(),
+                        Some(roster.id()?),
+                        roster.key_epoch,
+                    );
+                    let access = hub
+                        .blob_access(scope.id(), &credential, scope.chunks())
+                        .await?;
+                    match access
+                        .read_blob_range(file.blob, &crypto, offset, limit)
+                        .await
+                    {
+                        Ok(bytes) => return Ok(bytes),
+                        Err(EdgeError::Database(error)) if wrong_epoch(&error) => {
+                            previous_error = error
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) if wrong_epoch(&error) => previous_error = error,
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => Err(error.into()),
         }
+        Err(previous_error.into())
     }
+}
+
+fn wrong_epoch(error: &DbError) -> bool {
+    matches!(
+        error,
+        DbError::Store(StoreError::DecryptionFailed | StoreError::IntegrityMismatch)
+    )
 }
 
 async fn blob_references(
@@ -244,6 +273,67 @@ mod tests {
         };
         tokio::select! {
             _ = Box::pin(sync) => {},
+            failure = Box::pin(serve_sync_tcp(listener, &hub)) => panic!("hub stopped: {failure:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_admits_an_enrolled_device_and_immediately_rejects_it_after_revocation() {
+        use octoii_edge::HubRosterVerifier;
+
+        let owner_dir = tempfile::tempdir().unwrap();
+        let member_dir = tempfile::tempdir().unwrap();
+        let hub_dir = tempfile::tempdir().unwrap();
+        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let authority = owner.authority_id();
+        let authority_key = ed25519_dalek::VerifyingKey::from_bytes(&authority.0).unwrap();
+        let thread = owner
+            .create_thread(NewThread {
+                title: "Shared encrypted thread".into(),
+                model: "test".into(),
+                workspace: None,
+            })
+            .await
+            .unwrap();
+
+        let auth = HubRosterVerifier::open(hub_dir.path(), authority_key, []).unwrap();
+        let hub = SyncHubHandler::with_rosters(MemStore::new(), auth);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = EdgeSyncClient::tcp(listener.local_addr().unwrap());
+        let announce = async |profile: &LocalProfile| {
+            for roster in profile.current_rosters().unwrap() {
+                client.publish_roster(&roster).await.unwrap();
+            }
+        };
+        let exercise = async {
+            announce(&owner).await;
+            owner.sync(&client).await.unwrap();
+
+            let request = LocalProfile::device_request(member_dir.path(), "member".into()).unwrap();
+            let grant = owner.add_device(&request).await.unwrap();
+            announce(&owner).await;
+            owner.sync(&client).await.unwrap();
+            let member = LocalProfile::join(member_dir.path(), grant, authority)
+                .await
+                .unwrap();
+            member.sync(&client).await.unwrap();
+            assert_eq!(member.thread(&thread.id).await.unwrap().title, thread.title);
+
+            let initial = owner.roster(owner.catalog().id()).unwrap().key_epoch;
+            owner.revoke_device(member.device_id()).await.unwrap();
+            assert_eq!(
+                owner.roster(owner.catalog().id()).unwrap().key_epoch,
+                initial + 1
+            );
+            announce(&owner).await;
+            assert!(matches!(
+                member.sync(&client).await,
+                Err(Error::Sync(EdgeError::Unauthorized))
+            ));
+            owner.sync(&client).await.unwrap();
+        };
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_secs(20), Box::pin(exercise)) => result.unwrap(),
             failure = Box::pin(serve_sync_tcp(listener, &hub)) => panic!("hub stopped: {failure:?}"),
         }
     }

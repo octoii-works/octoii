@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,99 +24,18 @@ use serde::{Serialize, de::DeserializeOwned};
 use siphon_db::{GcsParams, KeyRange, Scope, ScopeConfig, ScopeSnapshot};
 use siphon_durable::Clock;
 use siphon_store::{
-    CipherSuite, Codec, DeviceId, DeviceRoster, Durability, EncryptedChunkAccess, HlcTimestamp,
-    MasterRootKey, PackStore, Padding, Permission, PersonalMembership, PersonalVerifier,
-    RosterDevice, ScopeId, ScopeKeyMode,
+    DeviceId, DeviceRoster, Durability, EncryptedChunkAccess, HlcTimestamp, PackStore,
+    PersonalMembership, RefStore, ScopeId,
 };
 use siphon_tokio::{TokioClock, TokioWorkPool};
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{Error, Result};
 
+use crate::membership::{CODEC, Identity, Membership, PADDING, SUITE};
+pub use crate::membership::{DeviceGrant, DeviceRequest, ScopeAuthority, ScopeVerifier};
+
 pub type LocalScope =
-    Scope<Arc<PackStore>, Arc<PackStore>, PersonalVerifier, PersonalMembership, TokioWorkPool>;
-
-const IDENTITY_FILE: &str = "identity";
-const IDENTITY_VERSION: u8 = 1;
-
-struct Identity {
-    root: [u8; 32],
-    authority: SigningKey,
-    device: SigningKey,
-    agreement: StaticSecret,
-}
-
-impl Identity {
-    fn generate() -> Self {
-        let mut root = [0; 32];
-        OsRng.fill_bytes(&mut root);
-        Self {
-            root,
-            authority: SigningKey::generate(&mut OsRng),
-            device: SigningKey::generate(&mut OsRng),
-            agreement: StaticSecret::random_from_rng(OsRng),
-        }
-    }
-
-    fn load(path: &Path) -> Result<Self> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Err(Error::Uninitialized),
-            Err(error) => return Err(error.into()),
-        };
-        let Ok([IDENTITY_VERSION, material @ ..]) = <[u8; 129]>::try_from(bytes) else {
-            return Err(Error::InvalidIdentity);
-        };
-        let [root, authority, device, agreement] = material.as_chunks::<32>().0 else {
-            return Err(Error::InvalidIdentity);
-        };
-        Ok(Self {
-            root: *root,
-            authority: SigningKey::from_bytes(authority),
-            device: SigningKey::from_bytes(device),
-            agreement: StaticSecret::from(*agreement),
-        })
-    }
-
-    fn persist(&self, path: &Path) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(path)?;
-        file.write_all(&[IDENTITY_VERSION])?;
-        file.write_all(&self.root)?;
-        file.write_all(self.authority.as_bytes())?;
-        file.write_all(self.device.as_bytes())?;
-        file.write_all(self.agreement.as_bytes())?;
-        file.as_file().sync_all()?;
-        match file.persist_noclobber(path.join(IDENTITY_FILE)) {
-            Ok(_) => fs::File::open(path)?.sync_all()?,
-            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.error.into()),
-        }
-        Ok(())
-    }
-
-    fn device_id(&self) -> DeviceId {
-        DeviceId(self.device.verifying_key().to_bytes())
-    }
-
-    fn roster(&self, scope: ScopeId) -> Result<DeviceRoster> {
-        let mut roster = DeviceRoster::new(scope, 1, 0, ScopeKeyMode::Derived);
-        roster.devices.insert(
-            self.device_id(),
-            RosterDevice {
-                agreement_key: PublicKey::from(&self.agreement).to_bytes(),
-                permissions: [
-                    Permission::Read,
-                    Permission::Write,
-                    Permission::AcquireLease,
-                    Permission::Admin,
-                ]
-                .into(),
-            },
-        );
-        roster.sign(&self.authority)?;
-        Ok(roster)
-    }
-}
+    Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
 pub struct NewThread {
     pub title: String,
@@ -128,59 +47,132 @@ pub struct LocalProfile {
     directory: PathBuf,
     store: Arc<PackStore>,
     identity: Identity,
+    membership: Membership,
     catalog: LocalScope,
     clock: TokioClock,
 }
 
 impl LocalProfile {
     pub async fn init(path: &Path) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        let pack = path.join("pack");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&pack)?;
-        let store = Arc::new(PackStore::open(pack)?);
-        let identity_path = path.join(IDENTITY_FILE);
-        if !identity_path.try_exists()? {
-            Identity::generate().persist(path)?;
+        let store = create_store(path)?;
+        let identity = Identity::create(path)?;
+        Membership::create_owner(path, &identity)?;
+        let profile = Self::from_store(path, store, identity)?;
+        if profile.roster(profile.catalog.id())?.devices[&profile.device_id()]
+            .permissions
+            .contains(&siphon_store::Permission::Admin)
+        {
+            profile.register_local_device().await?;
         }
-        let profile = Self::from_store(path, store, Identity::load(&identity_path)?)?;
-        profile.register_local_device().await?;
         Ok(profile)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let identity = Identity::load(&path.join(IDENTITY_FILE))?;
+        let identity = Identity::load(path)?;
         let store = Arc::new(PackStore::open(path.join("pack"))?);
         Self::from_store(path, store, identity)
     }
 
     fn from_store(path: &Path, store: Arc<PackStore>, identity: Identity) -> Result<Self> {
-        let catalog_id = catalog_scope_id(DeviceId(identity.authority.verifying_key().to_bytes()));
-        let catalog = open_scope(&store, &identity, catalog_id)?;
+        let directory = path.canonicalize()?;
+        let membership = Membership::load(&directory)?;
+        let catalog_id = catalog_scope_id(membership.authority_id());
+        let scope = membership.authority_for(catalog_id, catalog_id, &identity)?;
+        let catalog = open_scope(&store, &identity, scope)?;
         Ok(Self {
-            directory: path.canonicalize()?,
+            directory,
             store,
             identity,
+            membership,
             catalog,
             clock: TokioClock::new(),
         })
     }
 
+    pub fn device_request(path: &Path, name: String) -> Result<DeviceRequest> {
+        create_private_directory(path)?;
+        Identity::create(path)?.request(name)
+    }
+
+    pub async fn join(path: &Path, grant: DeviceGrant, authority: DeviceId) -> Result<Self> {
+        let identity = Identity::load(path)?;
+        let store = create_store(path)?;
+        Membership::join(
+            path,
+            &identity,
+            grant,
+            authority,
+            catalog_scope_id(authority),
+        )?;
+        Self::from_store(path, store, identity)
+    }
+
+    pub async fn add_device(&mut self, request: &DeviceRequest) -> Result<DeviceGrant> {
+        self.membership.add(request, self.catalog.id())?;
+        self.refresh_catalog()?;
+        let device = DeviceProfile {
+            id: request.device,
+            name: request.name.clone(),
+            os: request.os.clone(),
+            capabilities: Default::default(),
+            last_seen_hlc: self.timestamp(),
+        };
+        self.set_catalog(device_key(device.id), &device).await?;
+        self.publish_roster_heads().await?;
+        self.export_device(request.device)
+    }
+
+    pub async fn revoke_device(&mut self, device: DeviceId) -> Result<()> {
+        self.membership
+            .revoke(device, self.catalog.id(), self.device_id())?;
+        self.refresh_catalog()?;
+        self.publish_roster_heads().await
+    }
+
+    pub fn export_device(&self, device: DeviceId) -> Result<DeviceGrant> {
+        self.membership.export(device, self.catalog.id())
+    }
+
+    pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
+        self.membership.current_rosters()
+    }
+
+    fn refresh_catalog(&mut self) -> Result<()> {
+        self.catalog = self.scope(self.catalog.id())?;
+        Ok(())
+    }
+
+    async fn publish_roster_heads(&self) -> Result<()> {
+        for roster in self.current_rosters()? {
+            let scope = self.scope(roster.scope_id)?;
+            let tx = scope.begin().await?;
+            let Some(head) = tx.snapshot().head() else {
+                continue;
+            };
+            if head.auth_ref == Some(roster.id()?) || head.lease.is_some() {
+                continue;
+            }
+            let at = self.commit_time(tx.snapshot())?;
+            scope.commit(tx, at, Durability::FullSync).await?;
+        }
+        Ok(())
+    }
+
     pub fn device_id(&self) -> DeviceId {
-        self.identity.device_id()
+        self.identity.id()
     }
 
     pub fn authority_id(&self) -> DeviceId {
-        DeviceId(self.identity.authority.verifying_key().to_bytes())
+        self.membership.authority_id()
     }
 
     pub fn roster(&self, id: ScopeId) -> Result<DeviceRoster> {
-        self.identity.roster(id)
+        Ok(self.scope_authority(id)?.roster)
+    }
+
+    pub fn scope_authority(&self, id: ScopeId) -> Result<ScopeAuthority> {
+        self.membership
+            .authority_for(id, self.catalog.id(), &self.identity)
     }
 
     pub fn catalog(&self) -> &LocalScope {
@@ -188,7 +180,7 @@ impl LocalProfile {
     }
 
     pub fn scope(&self, id: ScopeId) -> Result<LocalScope> {
-        open_scope(&self.store, &self.identity, id)
+        open_scope(&self.store, &self.identity, self.scope_authority(id)?)
     }
 
     pub fn clock(&self) -> TokioClock {
@@ -239,10 +231,31 @@ impl LocalProfile {
             Some(path) => Some(self.register_workspace(path).await?.id),
             None => None,
         };
+        self.create_root_thread(new.title, new.model, workspace_id)
+            .await
+    }
+
+    pub async fn create_thread_in_workspace(
+        &self,
+        title: String,
+        model: String,
+        workspace_id: &str,
+    ) -> Result<ThreadSummary> {
+        let workspace = self.workspace(workspace_id).await?;
+        self.create_root_thread(title, model, Some(workspace.id))
+            .await
+    }
+
+    async fn create_root_thread(
+        &self,
+        title: String,
+        model: String,
+        workspace_id: Option<String>,
+    ) -> Result<ThreadSummary> {
         let metadata = ThreadMeta {
             thread_id: String::new(),
-            title: new.title,
-            model: new.model,
+            title,
+            model,
             workspace_id,
             parent_thread_id: None,
             audience: Audience::Root,
@@ -277,7 +290,7 @@ impl LocalProfile {
         Ok(summary)
     }
 
-    async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
+    pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
         let path = path.canonicalize()?;
         if !path.is_dir() || path.starts_with(&self.directory) || self.directory.starts_with(&path)
         {
@@ -320,6 +333,14 @@ impl LocalProfile {
         self.catalog_value(workspace_key(id))
             .await?
             .ok_or_else(|| Error::UnknownWorkspace(id.to_owned()))
+    }
+
+    pub async fn workspaces(&self) -> Result<Vec<WorkspaceSpec>> {
+        self.catalog_values(WORKSPACES).await
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub(crate) async fn workspace_root(&self, id: &str) -> Result<PathBuf> {
@@ -400,7 +421,10 @@ impl LocalProfile {
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
-        self.catalog_values(DEVICES).await
+        let current = self.membership.current(self.catalog.id())?;
+        let mut devices = self.catalog_values::<DeviceProfile>(DEVICES).await?;
+        devices.retain(|device| current.devices.contains_key(&device.id));
+        Ok(devices)
     }
 
     pub async fn enqueue(&self, thread: &str, item: &InboxItem) -> Result<Bytes> {
@@ -409,19 +433,14 @@ impl LocalProfile {
     }
 
     pub(crate) fn sync_signer(&self) -> SigningKey {
-        self.identity.device.clone()
+        self.identity.signer.clone()
     }
 
-    pub(crate) fn membership(&self, roster: DeviceRoster) -> Result<PersonalMembership> {
-        let mut verifier = PersonalVerifier::new(self.identity.authority.verifying_key());
-        verifier.install_roster(roster)?;
-        Ok(PersonalMembership::new(
-            verifier,
-            MasterRootKey(self.identity.root),
-        ))
-    }
-
-    pub(crate) async fn refresh_summary(&self, thread: &str, scope: &LocalScope) -> Result<()> {
+    pub(crate) async fn refresh_summary<R: RefStore>(
+        &self,
+        thread: &str,
+        scope: &Scope<Arc<PackStore>, R, ScopeVerifier, PersonalMembership, TokioWorkPool>,
+    ) -> Result<()> {
         let snapshot = scope.snapshot().await?;
         let Some(state) = scope.get(&snapshot, STATE).await? else {
             return Ok(());
@@ -482,23 +501,41 @@ fn random_scope() -> ScopeId {
     ScopeId(id)
 }
 
-fn open_scope(store: &Arc<PackStore>, identity: &Identity, id: ScopeId) -> Result<LocalScope> {
-    let mut verifier = PersonalVerifier::new(identity.authority.verifying_key());
-    let mut config = ScopeConfig::new(id);
-    config.auth_ref = Some(verifier.install_roster(identity.roster(id)?)?);
-    let keys = PersonalMembership::new(verifier.clone(), MasterRootKey(identity.root));
+fn create_private_directory(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    Ok(())
+}
+
+fn create_store(path: &Path) -> Result<Arc<PackStore>> {
+    create_private_directory(path)?;
+    let pack = path.join("pack");
+    create_private_directory(&pack)?;
+    Ok(Arc::new(PackStore::open(pack)?))
+}
+
+fn open_scope(
+    store: &Arc<PackStore>,
+    identity: &Identity,
+    authority: ScopeAuthority,
+) -> Result<LocalScope> {
+    let mut config = ScopeConfig::new(authority.roster.scope_id);
+    config.auth_ref = Some(authority.roster.id()?);
+    config.key_epoch = authority.roster.key_epoch;
     let access = EncryptedChunkAccess::new(
         Arc::clone(store),
-        keys,
-        CipherSuite::XChaCha20Poly1305,
-        Codec::Lz4,
-        Padding::Padme,
+        authority.membership,
+        SUITE,
+        CODEC,
+        PADDING,
     );
     Ok(Scope::new(
         access,
         Arc::clone(store),
-        verifier,
-        identity.device.clone(),
+        authority.verifier,
+        identity.signer.clone(),
         config,
         TokioWorkPool::default(),
     ))
@@ -510,18 +547,186 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn identity_is_private_and_reopens_with_the_same_roster() {
+    #[tokio::test]
+    async fn identity_is_private_and_reopens_with_the_same_roster() {
         let directory = tempfile::tempdir().unwrap();
-        let identity = Identity::generate();
-        identity.persist(directory.path()).unwrap();
-        let path = directory.path().join(IDENTITY_FILE);
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-        let loaded = Identity::load(&path).unwrap();
-        let scope = ScopeId([7; 16]);
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let id = profile.device_id();
+        let roster = profile.roster(profile.catalog().id()).unwrap();
+        drop(profile);
+        let reopened = LocalProfile::open(directory.path()).unwrap();
+        assert_eq!(id, reopened.device_id());
+        assert_eq!(roster, reopened.roster(reopened.catalog().id()).unwrap());
         assert_eq!(
-            identity.roster(scope).unwrap(),
-            loaded.roster(scope).unwrap()
+            fs::metadata(directory.path().join("identity"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
+        assert_eq!(
+            fs::metadata(directory.path().join("authority"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn enrollment_holds_only_device_keys_and_revoke_rotates_scopes() {
+        use octoii_core::{
+            schema::artifact_key,
+            view::{ArtifactEntry, ArtifactManifest},
+        };
+        use siphon_db::BlobStore;
+        use siphon_store::{AuthVerifier, Permission, ScopeKeyResolver};
+
+        let owner_dir = tempfile::tempdir().unwrap();
+        let phone_dir = tempfile::tempdir().unwrap();
+        let vps_dir = tempfile::tempdir().unwrap();
+        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let authority = owner.authority_id();
+        let catalog = owner.catalog().id();
+        let initial = owner
+            .catalog()
+            .snapshot()
+            .await
+            .unwrap()
+            .head()
+            .unwrap()
+            .clone();
+        let thread = owner
+            .create_thread(NewThread {
+                title: "retained history".into(),
+                model: "model".into(),
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let scope = owner.scope(thread.scope_id).unwrap();
+        let mut tx = scope.begin().await.unwrap();
+        let staged = BlobStore::new(scope.chunks(), tx.snapshot().crypto())
+            .write(b"history".as_slice(), Durability::FullSync)
+            .await
+            .unwrap();
+        let (blob, pin) = staged.into_parts();
+        tx.retain(pin);
+        let artifact = ArtifactManifest {
+            id: "archive".into(),
+            title: "archive".into(),
+            files: [(
+                "history.txt".into(),
+                ArtifactEntry {
+                    media_type: "text/plain".into(),
+                    size: 7,
+                    blob,
+                },
+            )]
+            .into(),
+        };
+        tx.put(artifact_key("archive"), encode(&artifact).unwrap());
+        let at = owner.commit_time(tx.snapshot()).unwrap();
+        scope.commit(tx, at, Durability::FullSync).await.unwrap();
+
+        let phone_request =
+            LocalProfile::device_request(phone_dir.path(), "iPhone".into()).unwrap();
+        let vps_request = LocalProfile::device_request(vps_dir.path(), "VPS".into()).unwrap();
+        let phone_grant = owner.add_device(&phone_request).await.unwrap();
+        let grant_before_rotation = owner.add_device(&vps_request).await.unwrap();
+
+        assert!(matches!(
+            LocalProfile::join(vps_dir.path(), phone_grant.clone(), authority).await,
+            Err(Error::DeviceNotAuthorized)
+        ));
+        assert!(matches!(
+            LocalProfile::join(phone_dir.path(), phone_grant.clone(), DeviceId([9; 32])).await,
+            Err(Error::InvalidEnrollment(_))
+        ));
+        let phone = LocalProfile::join(phone_dir.path(), phone_grant, authority)
+            .await
+            .unwrap();
+        let vps = LocalProfile::join(vps_dir.path(), grant_before_rotation.clone(), authority)
+            .await
+            .unwrap();
+        assert_eq!(phone.device_id(), phone_request.device);
+        assert_eq!(vps.device_id(), vps_request.device);
+        assert!(!phone_dir.path().join("authority").exists());
+        assert!(!vps_dir.path().join("authority").exists());
+        let old_key = phone
+            .scope_authority(catalog)
+            .unwrap()
+            .membership
+            .resolve_scope_key(catalog, 0)
+            .unwrap();
+
+        owner.revoke_device(phone_request.device).await.unwrap();
+        let historical = owner
+            .read_artifact_file(&thread.id, "archive", "history.txt", (0, 7), None)
+            .await
+            .unwrap();
+        assert_eq!(&historical[..], b"history");
+        let head = owner
+            .catalog()
+            .snapshot()
+            .await
+            .unwrap()
+            .head()
+            .unwrap()
+            .clone();
+        let current = owner.scope_authority(catalog).unwrap();
+        assert_eq!(head.key_epoch, 1);
+        assert_eq!(head.auth_ref, Some(current.roster.id().unwrap()));
+        assert!(
+            current
+                .verifier
+                .verify_head(catalog, &initial, Permission::Write)
+                .is_ok()
+        );
+        let rotated_key = current.membership.resolve_scope_key(catalog, 1).unwrap();
+        assert_ne!(rotated_key.0, old_key.0);
+        assert!(
+            phone
+                .scope_authority(catalog)
+                .unwrap()
+                .membership
+                .resolve_scope_key(catalog, 1)
+                .is_err()
+        );
+        assert!(matches!(
+            owner.export_device(phone_request.device),
+            Err(Error::DeviceNotAuthorized)
+        ));
+        owner.revoke_device(phone_request.device).await.unwrap();
+        let retry = owner.catalog().snapshot().await.unwrap();
+        assert_eq!(retry.head(), Some(&head));
+        assert!(matches!(
+            owner.revoke_device(DeviceId([9; 32])).await,
+            Err(Error::DeviceNotAuthorized)
+        ));
+
+        drop(vps);
+        let refreshed = owner.export_device(vps_request.device).unwrap();
+        let vps = LocalProfile::join(vps_dir.path(), refreshed, authority)
+            .await
+            .unwrap();
+        let keys = vps.scope_authority(catalog).unwrap();
+        assert_eq!(
+            keys.membership.resolve_scope_key(catalog, 0).unwrap().0,
+            old_key.0
+        );
+        assert_eq!(
+            keys.membership.resolve_scope_key(catalog, 1).unwrap().0,
+            rotated_key.0
+        );
+        drop(vps);
+        assert!(matches!(
+            LocalProfile::join(vps_dir.path(), grant_before_rotation, authority).await,
+            Err(Error::InvalidEnrollment(
+                "the grant rolls back a trusted roster history"
+            ))
+        ));
     }
 }

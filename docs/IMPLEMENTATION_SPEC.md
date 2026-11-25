@@ -194,3 +194,10 @@ Implements the complete validated tool set on `siphon_sandbox::Executor` + `siph
 2. `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
 3. Verify zero `vendor/siphon/` and clean `Cargo.toml` pinning `siphon-*` to `tag = "v0.0.1"`.
 4. Clean milestone commits pushed to `origin/main`.
+
+
+## 4. Siphon v0.0.2 follow-up
+
+- **Concurrent local access.** Siphon v0.0.1 opens a PackStore with an exclusive process lock. A standalone CLI and a running daemon must take turns opening the same profile. Siphon v0.0.2 should expose a safe concurrent-reader and writer contract for this use case.
+- **Offline writes on an already leased thread.** Siphon v0.0.1 fences the entire Thread ref. A device whose cached head carries a lease owned by another device cannot publish an `inbox/` row offline. The crash simulation exercises an inbox branch created from a pre-lease snapshot. Siphon v0.0.2 should expose a publication path for offline inbox inputs that preserves fencing for execution state.
+- **Interruptible PTY I/O.** The pinned `PtyProcess` exposes blocking reads and requires exclusive mutable access for reads, writes, resize, and termination. Its native handle exposes no readiness polling or split I/O. A streaming reader would prevent terminal controls from running while the read is blocked. On macOS, an undrained terminal can also block process reaping while the master remains open. Siphon v0.0.2 should expose interruptible PTY reads alongside the existing process-group lifecycle controls.

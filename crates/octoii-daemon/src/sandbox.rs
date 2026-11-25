@@ -5,12 +5,20 @@ use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
 use crate::Result;
 
 pub(crate) fn executor(workspace: Option<&Path>) -> Result<LocalExecutor> {
+    configure(workspace, None)
+}
+
+pub(crate) fn executor_with_capture(workspace: &Path, capture: &Path) -> Result<LocalExecutor> {
+    configure(Some(workspace), Some(capture))
+}
+
+fn configure(workspace: Option<&Path>, capture: Option<&Path>) -> Result<LocalExecutor> {
     let paths = PathPolicy::new(workspace.map(Path::to_path_buf))?;
-    Ok(LocalExecutor::new(paths, sandbox(workspace)))
+    Ok(LocalExecutor::new(paths, sandbox(workspace, capture)))
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox(workspace: Option<&Path>) -> PlatformSandbox {
+fn sandbox(workspace: Option<&Path>, capture: Option<&Path>) -> PlatformSandbox {
     use siphon_sandbox::{LandlockAccess, LandlockRule, SeccompPolicy};
 
     let mut landlock: Vec<_> = ["/usr/bin", "/usr/lib", "/lib", "/lib64", "/bin"]
@@ -36,6 +44,12 @@ fn sandbox(workspace: Option<&Path>) -> PlatformSandbox {
             access: LandlockAccess::ReadWriteExecute,
         });
     }
+    if let Some(path) = capture {
+        landlock.push(LandlockRule {
+            path: path.into(),
+            access: LandlockAccess::ReadWrite,
+        });
+    }
     PlatformSandbox::Linux {
         landlock,
         seccomp: SeccompPolicy::default(),
@@ -43,13 +57,17 @@ fn sandbox(workspace: Option<&Path>) -> PlatformSandbox {
 }
 
 #[cfg(target_os = "macos")]
-fn sandbox(workspace: Option<&Path>) -> PlatformSandbox {
+fn sandbox(workspace: Option<&Path>, capture: Option<&Path>) -> PlatformSandbox {
     let mut profile = String::from(
         r#"(version 1) (deny default) (allow process*) (allow sysctl-read)
-           (allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin")
-                             (subpath "/bin") (literal "/dev/null") (literal "/dev/urandom"))"#,
+           (allow file-read* (literal "/") (literal "/private/var/select/sh")
+                             (subpath "/System/Library") (subpath "/System/Cryptexes/OS")
+                             (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+                             (subpath "/usr/lib") (subpath "/usr/bin") (subpath "/bin")
+                             (literal "/dev/urandom"))
+           (allow file-read* file-write-data (literal "/dev/null"))"#,
     );
-    if let Some(path) = workspace {
+    for path in workspace.into_iter().chain(capture) {
         use std::fmt::Write;
 
         let quoted = path

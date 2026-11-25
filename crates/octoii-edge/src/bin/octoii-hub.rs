@@ -21,8 +21,8 @@ mod native {
 
     use clap::{Parser, ValueEnum};
     use ed25519_dalek::VerifyingKey;
-    use octoii_edge::{SyncHubHandler, serve_sync_http, serve_sync_tcp};
-    use siphon_store::{DeviceRoster, PackStore, PersonalVerifier};
+    use octoii_edge::{HubRosterVerifier, SyncHubHandler, serve_sync_http, serve_sync_tcp};
+    use siphon_store::{DeviceRoster, PackStore};
     use tokio::net::TcpListener;
 
     #[derive(Parser)]
@@ -34,8 +34,8 @@ mod native {
         /// Ed25519 roster authority public key as 64 hexadecimal characters.
         #[arg(long, value_parser = parse_authority)]
         authority: VerifyingKey,
-        /// Current binary signed roster for one scope. Repeat for each scope.
-        #[arg(long = "roster", required = true)]
+        /// Bootstrap a scope from a current binary signed roster. Repeat for each scope.
+        #[arg(long = "roster")]
         rosters: Vec<PathBuf>,
         /// Address and port to bind.
         #[arg(long)]
@@ -56,11 +56,16 @@ mod native {
     #[tokio::main(flavor = "current_thread")]
     pub async fn run() -> Result<()> {
         let options = Options::parse();
-        let auth = load_rosters(options.authority, &options.rosters)?;
+        let bootstrap = load_rosters(&options.rosters)?;
+        for roster in &bootstrap {
+            roster.verify_signature(&options.authority)?;
+        }
         let store = PackStore::open(&options.pack).map_err(|error| {
             format!("opening hub PackStore {}: {error}", options.pack.display())
         })?;
-        let hub = SyncHubHandler::new(store, auth);
+        let auth =
+            HubRosterVerifier::open(options.pack.join("rosters"), options.authority, bootstrap)?;
+        let hub = SyncHubHandler::with_rosters(store, auth);
         let listener = TcpListener::bind(options.listen)
             .await
             .map_err(|error| format!("binding hub listener {}: {error}", options.listen))?;
@@ -78,8 +83,8 @@ mod native {
         Ok(VerifyingKey::from_bytes(&bytes)?)
     }
 
-    fn load_rosters(authority: VerifyingKey, paths: &[PathBuf]) -> Result<PersonalVerifier> {
-        let mut verifier = PersonalVerifier::new(authority);
+    fn load_rosters(paths: &[PathBuf]) -> Result<Vec<DeviceRoster>> {
+        let mut rosters = Vec::with_capacity(paths.len());
         let mut scopes = BTreeSet::new();
         for path in paths {
             let bytes = fs::read(path)
@@ -89,11 +94,9 @@ mod native {
             if !scopes.insert(roster.scope_id) {
                 return Err(format!("multiple rosters for the scope in {}", path.display()).into());
             }
-            verifier
-                .install_roster(roster)
-                .map_err(|error| format!("verifying roster {}: {error}", path.display()))?;
+            rosters.push(roster);
         }
-        Ok(verifier)
+        Ok(rosters)
     }
 
     #[cfg(test)]
@@ -113,9 +116,20 @@ mod native {
             let file = temp.path().join("roster.bin");
             fs::write(&file, roster.encode().unwrap()).unwrap();
 
-            assert!(load_rosters(authority.verifying_key(), std::slice::from_ref(&file)).is_ok());
-            assert!(load_rosters(other.verifying_key(), std::slice::from_ref(&file)).is_err());
-            assert!(load_rosters(authority.verifying_key(), &[file.clone(), file]).is_err());
+            let rosters = load_rosters(std::slice::from_ref(&file)).unwrap();
+            assert!(
+                HubRosterVerifier::open(
+                    temp.path().join("good"),
+                    authority.verifying_key(),
+                    rosters.clone()
+                )
+                .is_ok()
+            );
+            assert!(
+                HubRosterVerifier::open(temp.path().join("bad"), other.verifying_key(), rosters)
+                    .is_err()
+            );
+            assert!(load_rosters(&[file.clone(), file]).is_err());
         }
     }
 }

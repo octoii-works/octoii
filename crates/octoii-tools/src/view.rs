@@ -30,7 +30,7 @@ enum ViewArgs {
     List,
 }
 
-impl<E: Executor, S: Storage> Session<'_, E, S> {
+impl<E: Executor<Process: Send, Pty: Send>, S: Storage> Session<'_, E, S> {
     pub(super) async fn view(&mut self, arguments: Value, slot: usize) -> Result<Value> {
         match args(arguments)? {
             ViewArgs::Present { title, content } => {

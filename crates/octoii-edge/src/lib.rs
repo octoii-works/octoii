@@ -11,6 +11,16 @@ mod blob;
 pub use blob::HubBlobAccess;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod coordinated;
+#[cfg(not(target_arch = "wasm32"))]
+pub use coordinated::HubCoordinatedRefStore;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod roster;
+#[cfg(not(target_arch = "wasm32"))]
+pub use roster::HubRosterVerifier;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::{

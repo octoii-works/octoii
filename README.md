@@ -20,9 +20,9 @@ A local-first, end-to-end encrypted, multi-device native personal AI Agent built
 
 `cargo run -p octoii-cli -- --help` lists the local commands. Initialize a profile with `octoii init`, create a thread with `octoii new`, and queue a message with `octoii chat <thread-id> <message> --queue`. Configure a provider credential using `octoii secrets set openai` or `octoii secrets set anthropic` before running live chat or the daemon.
 
-Siphon opens a PackStore exclusively. Use one Octoii process per profile and keep each identity directory on its original device. The daemon can replicate its encrypted scopes to a configured hub. The shared ref authority used by the core lease-handoff simulation still needs production wiring for multi-device execution.
+Siphon opens a PackStore exclusively. Use one Octoii process per profile and keep each identity directory on its original device. Use the same hub for lease decisions across enrolled devices. Configure the daemon with `octoii daemon --sync URL` or an interactive session with `octoii chat THREAD --hub URL`.
 
-Run `cargo run -p octoii-edge --bin octoii-hub -- --help` for the standalone relay. Provision it with the public key from `octoii devices authority` and the current signed Catalog, Memory, and Thread rosters from `octoii devices roster`.
+Run `cargo run -p octoii-edge --bin octoii-hub -- --help` for the standalone relay. Configure the public authority from `octoii devices authority`, then send the current signed rosters with `octoii devices publish URL`. A new device runs `octoii devices request --name NAME` and sends its signed request to the authority profile. The authority returns a sealed grant from `octoii devices add REQUEST --hub URL`. The new device imports the grant with `octoii devices join GRANT --authority PUBLIC_KEY` and syncs. Use `octoii devices revoke DEVICE --hub URL` to update the hub immediately.
 
 The optional `octoii daemon --webhook-listen 127.0.0.1:PORT` endpoint accepts JSON at `POST /webhook` with the bearer token stored as the `webhook` secret. Use a TLS reverse proxy to accept requests from outside the host.
 

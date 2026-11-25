@@ -1584,6 +1584,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1695,6 +1707,7 @@ dependencies = [
  "octoii-edge",
  "octoii-tools",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "rustls-pemfile",
  "serde",
@@ -1715,6 +1728,7 @@ dependencies = [
 name = "octoii-edge"
 version = "0.0.1"
 dependencies = [
+ "async-lock",
  "axum",
  "blake3",
  "bytes",
@@ -1727,6 +1741,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "siphon-db",
+ "siphon-durable",
  "siphon-sandbox",
  "siphon-store",
  "tempfile",
@@ -1749,6 +1764,7 @@ dependencies = [
  "image",
  "lopdf",
  "mime_guess",
+ "nix",
  "octoii-core",
  "reqwest",
  "scraper",

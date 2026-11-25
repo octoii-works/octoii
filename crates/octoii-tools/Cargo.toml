@@ -16,6 +16,7 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 lopdf.workspace = true
 mime_guess = "2.0"
+nix = { version = "0.31", features = ["fs"] }
 octoii-core.workspace = true
 reqwest.workspace = true
 scraper = "0.29"
@@ -25,6 +26,7 @@ siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 time = { version = "0.3", features = ["parsing"] }
 tokio = { workspace = true, features = ["process"] }
@@ -33,7 +35,6 @@ url = "2.5"
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true

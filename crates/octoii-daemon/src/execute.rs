@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -10,7 +11,9 @@ use octoii_core::agent::{
     MessagePart, TOOL_EFFECT_PREFIX, ThreadEvent, ToolEffectInput, drain_inbox, read_timeline,
     submit_inbox,
 };
-use octoii_core::catalog::{ProviderConfig, ProviderProtocol, ThreadSummary, provider_key};
+use octoii_core::catalog::{
+    DeviceCapability, ProviderConfig, ProviderProtocol, ThreadSummary, provider_key,
+};
 use octoii_core::llm::{
     AnthropicProvider, LlmMessage, LlmProvider, LlmRequest, OpenAiApi, OpenAiProvider,
 };
@@ -18,16 +21,22 @@ use octoii_core::routing::{CapabilityRouter, DeviceSelector};
 use octoii_core::schema::{Audience, META, ThreadMeta, decode, encode};
 use octoii_core::stream::{LiveEvent, LiveEventBus};
 use octoii_core::view::ViewEvidence;
+use octoii_edge::EdgeSyncClient;
 use octoii_tools::{ToolRuntime, declarations};
 use siphon_durable::{
     Clock, DurableEngine, DurableError, EffectId, EffectRunner, RoutedSignal, SignalRouter, Step,
 };
-use siphon_sandbox::LocalExecutor;
-use siphon_store::{PackStore, PersonalMembership, PersonalVerifier, ScopeId};
+use siphon_store::{DeviceId, DynRefStore, PackStore, PersonalMembership, RefStore, ScopeId};
 use siphon_tokio::{TokioClock, TokioWorkPool};
 use tokio::task::{JoinSet, LocalSet};
 
-use crate::{Error, LocalProfile, LocalScope, Result, observer::GitHubObserver, sandbox};
+use crate::{
+    Error, LocalProfile, Result,
+    coordination::ExecutionScope,
+    membership::ScopeVerifier,
+    observer::GitHubObserver,
+    workspace_executor::{WorkspaceExecutor, WorkspaceTools},
+};
 
 pub struct NodeConfig {
     pub lease: NonZeroU64,
@@ -50,6 +59,7 @@ pub struct Node {
     profile: Rc<LocalProfile>,
     config: NodeConfig,
     live: LiveEventBus,
+    hub: Option<EdgeSyncClient>,
 }
 
 impl Node {
@@ -57,8 +67,18 @@ impl Node {
         Self {
             profile: Rc::new(profile),
             config,
+            hub: None,
             live: LiveEventBus::new(NonZeroUsize::new(256).expect("positive event capacity")),
         }
+    }
+
+    pub fn with_hub(mut self, hub: EdgeSyncClient) -> Self {
+        self.hub = Some(hub);
+        self
+    }
+
+    fn execution_scope(&self, scope: ScopeId) -> Result<ExecutionScope> {
+        self.profile.execution_scope(scope, self.hub.as_ref())
     }
 
     pub fn profile(&self) -> &LocalProfile {
@@ -71,7 +91,7 @@ impl Node {
 
     pub async fn open_chat(&self, thread: &str) -> Result<ChatThread> {
         let summary = self.profile.thread(thread).await?;
-        let scope = self.profile.scope(summary.scope_id)?;
+        let scope = self.execution_scope(summary.scope_id)?;
         Ok(ChatThread { scope, summary })
     }
 
@@ -91,14 +111,26 @@ impl Node {
 
     pub async fn queue(&self, thread: &str, item: InboxItem) -> Result<()> {
         let summary = self.profile.thread(thread).await?;
-        let scope = self.profile.scope(summary.scope_id)?;
+        if self.hub.is_some() {
+            let scope = self.execution_scope(summary.scope_id)?;
+            self.queue_on(&scope, item).await
+        } else {
+            let scope = self.profile.scope(summary.scope_id)?;
+            self.queue_on(&scope, item).await
+        }
+    }
+
+    async fn queue_on(&self, scope: &ExecutionScope<impl RefStore>, item: InboxItem) -> Result<()> {
         let snapshot = scope.snapshot().await?;
         if let Some(lease) = snapshot.head().and_then(|head| head.lease)
             && lease.owner == self.profile.device_id()
             && self.profile.timestamp() >= lease.expires_at
         {
+            if self.hub.is_none() {
+                self.profile.require_local_execution_authority(scope.id())?;
+            }
             let mut engine = DurableEngine::new(
-                &scope,
+                scope,
                 AgentMachine::default(),
                 self.profile.clock(),
                 QueueOnly,
@@ -108,7 +140,7 @@ impl Node {
                 return Err(DurableError::LeaseUnavailable.into());
             }
         }
-        submit_inbox(&scope, self.profile.timestamp(), &item).await?;
+        submit_inbox(scope, self.profile.timestamp(), &item).await?;
         Ok(())
     }
 
@@ -200,7 +232,7 @@ impl Node {
     }
 
     async fn work(&self, summary: &ThreadSummary, signals: &PendingSignals) -> Result<()> {
-        let scope = self.profile.scope(summary.scope_id)?;
+        let scope = self.execution_scope(summary.scope_id)?;
         let mut execution = ThreadExecution::new(self, &scope, summary).await?;
         match execution
             .runner
@@ -240,7 +272,7 @@ impl Node {
 }
 
 pub struct ChatThread {
-    scope: LocalScope,
+    scope: ExecutionScope,
     summary: ThreadSummary,
 }
 
@@ -301,8 +333,8 @@ impl ChatSession<'_> {
 type Engine<'a> = DurableEngine<
     'a,
     std::sync::Arc<PackStore>,
-    std::sync::Arc<PackStore>,
-    PersonalVerifier,
+    DynRefStore,
+    ScopeVerifier,
     PersonalMembership,
     TokioWorkPool,
     AgentMachine,
@@ -312,7 +344,7 @@ type Engine<'a> = DurableEngine<
 
 struct ThreadExecution<'a> {
     node: &'a Node,
-    scope: &'a LocalScope,
+    scope: &'a ExecutionScope,
     thread: &'a str,
     engine: Engine<'a>,
     runner: ThreadRunner<'a>,
@@ -321,7 +353,7 @@ struct ThreadExecution<'a> {
 impl<'a> ThreadExecution<'a> {
     async fn new(
         node: &'a Node,
-        scope: &'a LocalScope,
+        scope: &'a ExecutionScope,
         summary: &'a ThreadSummary,
     ) -> Result<Self> {
         let snapshot = scope.snapshot().await?;
@@ -332,11 +364,13 @@ impl<'a> ThreadExecution<'a> {
                 .ok_or_else(|| Error::UnknownThread(summary.id.clone()))?
                 .as_ref(),
         )?;
-        let workspace = match &metadata.workspace_id {
-            Some(id) => Some(node.profile.workspace_root(id).await?),
-            None => None,
+        let workspace =
+            WorkspaceTools::resolve(&node.profile, metadata.workspace_id.as_deref()).await?;
+        let tools = ToolRuntime::new(workspace.executor, workspace.directory.clone());
+        let tools = match workspace.shell_capture {
+            Some(capture) => tools.with_shell_capture(capture)?,
+            None => tools,
         };
-        let tools = ToolRuntime::new(sandbox::executor(workspace.as_deref())?, workspace);
         let tools = match metadata.audience {
             Audience::Explorer => tools,
             Audience::Root | Audience::Working => {
@@ -360,6 +394,9 @@ impl<'a> ThreadExecution<'a> {
             scope,
             metadata,
             tools: Rc::new(tools),
+            workspace_host: workspace.host,
+            workspace_root: workspace.directory,
+            remote_host: workspace.remote_host,
         };
         let engine = DurableEngine::new(
             scope,
@@ -417,9 +454,12 @@ impl<'a> ThreadExecution<'a> {
 #[derive(Clone)]
 struct ThreadRunner<'a> {
     node: &'a Node,
-    scope: &'a LocalScope,
+    scope: &'a ExecutionScope,
     metadata: ThreadMeta,
-    tools: Rc<ToolRuntime<LocalExecutor>>,
+    tools: Rc<ToolRuntime<WorkspaceExecutor>>,
+    workspace_host: DeviceId,
+    workspace_root: Option<PathBuf>,
+    remote_host: Option<DeviceId>,
 }
 
 impl ThreadRunner<'_> {
@@ -509,28 +549,7 @@ impl ThreadRunner<'_> {
 
     async fn tool_effect(&self, id: EffectId, payload: &[u8]) -> Result<Bytes> {
         let input: ToolEffectInput = decode(payload)?;
-        if input.selector != DeviceSelector::Local {
-            let profile = &self.node.profile;
-            let mut workspaces = BTreeMap::new();
-            if let Some(workspace_id) = &self.metadata.workspace_id {
-                let workspace = profile.workspace(workspace_id).await?;
-                workspaces.insert(workspace_id.clone(), workspace);
-            }
-            let router = CapabilityRouter {
-                local: profile.device_id(),
-                online: BTreeSet::new(),
-                devices: profile
-                    .devices()
-                    .await?
-                    .into_iter()
-                    .map(|device| (device.id, device))
-                    .collect(),
-                workspaces,
-            };
-            if router.resolve(&input.selector)? != profile.device_id() {
-                return Err(Error::UnsupportedTarget);
-            }
-        }
+        self.require_tool_route(&input).await?;
         self.node.live.publish(LiveEvent::ToolProgress {
             call_id: input.call.id.clone(),
             message: input.call.name.clone(),
@@ -539,7 +558,57 @@ impl ThreadRunner<'_> {
             .tools
             .run(self.scope, id, input, self.node.profile.clock().now_ms())
             .await;
+        if let Some(hub) = &self.node.hub {
+            self.node
+                .profile
+                .upload_effect_blobs(self.scope, hub, self.tools.staged_blobs())
+                .await?;
+        }
         Ok(encode(&output)?)
+    }
+
+    async fn require_tool_route(&self, input: &ToolEffectInput) -> Result<()> {
+        let profile = &self.node.profile;
+        let local = profile.device_id();
+        if input.workspace_id != self.metadata.workspace_id {
+            return Err(Error::UnsupportedTarget);
+        }
+        let mut workspaces = BTreeMap::new();
+        if let Some(workspace_id) = &self.metadata.workspace_id {
+            let workspace = profile.workspace(workspace_id).await?;
+            if workspace.host_device_id != self.workspace_host
+                || Some(Path::new(&workspace.root_path)) != self.workspace_root.as_deref()
+            {
+                return Err(Error::WorkspaceBindingChanged(workspace.id));
+            }
+            if workspace.host_device_id != local {
+                profile.require_workspace_host(&workspace)?;
+            }
+            workspaces.insert(workspace.id.clone(), workspace);
+        }
+        match input.selector {
+            DeviceSelector::Local => return Ok(()),
+            DeviceSelector::WorkspaceHost(_) => {}
+            DeviceSelector::Capability(
+                DeviceCapability::Sandbox | DeviceCapability::LinuxSandbox,
+            ) => {}
+            _ => return Err(Error::UnsupportedTarget),
+        }
+        let router = CapabilityRouter {
+            local,
+            online: self.remote_host.into_iter().collect(),
+            devices: profile
+                .devices()
+                .await?
+                .into_iter()
+                .map(|device| (device.id, device))
+                .collect(),
+            workspaces,
+        };
+        if router.resolve(&input.selector)? != self.workspace_host {
+            return Err(Error::UnsupportedTarget);
+        }
+        Ok(())
     }
 }
 
@@ -851,5 +920,150 @@ mod tests {
         assert!(
             matches!(&history.last().unwrap().1, ThreadEvent::AssistantTurn(answer) if answer.text == "local answer")
         );
+    }
+
+    #[tokio::test]
+    async fn two_daemon_profiles_start_one_effect_through_the_shared_hub() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use octoii_core::memory::memory_scope_id;
+        use octoii_edge::{SyncHubHandler, serve_sync_tcp};
+        use siphon_store::{MemStore, PersonalVerifier};
+
+        let owner_dir = tempfile::tempdir().unwrap();
+        let member_dir = tempfile::tempdir().unwrap();
+        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let authority = owner.authority_id();
+        let authority_key = ed25519_dalek::VerifyingKey::from_bytes(&authority.0).unwrap();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        owner
+            .set_provider(
+                "lease-test",
+                &ProviderConfig {
+                    endpoint: format!("http://{}/responses", provider.local_addr().unwrap()),
+                    secret: "lease-token".into(),
+                    protocol: ProviderProtocol::OpenAi(OpenAiApi::Responses),
+                },
+            )
+            .await
+            .unwrap();
+        owner
+            .set_secret("lease-token", "fixture".into())
+            .await
+            .unwrap();
+        let thread = owner
+            .create_thread(crate::NewThread {
+                title: "contended execution".into(),
+                model: "lease-test:model".into(),
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let request = LocalProfile::device_request(member_dir.path(), "member".into()).unwrap();
+        let grant = owner.add_device(&request).await.unwrap();
+        let member = LocalProfile::join(member_dir.path(), grant, authority)
+            .await
+            .unwrap();
+        assert_ne!(owner.device_id(), member.device_id());
+        let input = InboxItem::SubmitMessage(UserMessage {
+            parts: vec![MessagePart::Text("Run once".into())],
+            active_view: None,
+            sender_device: owner.device_id(),
+        });
+        owner.enqueue(&thread.id, &input).await.unwrap();
+
+        let mut verifier = PersonalVerifier::new(authority_key);
+        for scope in [
+            owner.catalog().id(),
+            memory_scope_id(authority),
+            thread.scope_id,
+        ] {
+            verifier
+                .install_roster(owner.roster(scope).unwrap())
+                .unwrap();
+        }
+        let hub = SyncHubHandler::new(MemStore::new(), verifier);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = EdgeSyncClient::tcp(listener.local_addr().unwrap());
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let provider_task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = provider.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    let field = line.trim().to_ascii_lowercase();
+                    if field.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = field.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                assert!(str::from_utf8(&body).unwrap().contains("Run once"));
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"only one\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+                );
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+
+        let exercise = async {
+            owner.sync(&client).await.unwrap();
+            member.sync(&client).await.unwrap();
+            let owner = Node::new(owner, NodeConfig::default()).with_hub(client.clone());
+            let member = Node::new(member, NodeConfig::default()).with_hub(client);
+            let left = owner.open_chat(&thread.id).await.unwrap();
+            let right = member.open_chat(&thread.id).await.unwrap();
+            let mut left = Box::pin(owner.chat_session(&left)).await.unwrap();
+            let mut right = Box::pin(member.chat_session(&right)).await.unwrap();
+            let (first, second) = tokio::join!(
+                left.execution.engine.acquire(),
+                right.execution.engine.acquire()
+            );
+            let (winner, loser) = match (first.unwrap(), second.unwrap()) {
+                (Some(_), None) => (&mut left, &mut right),
+                (None, Some(_)) => (&mut right, &mut left),
+                outcome => panic!("expected exactly one lease holder, got {outcome:?}"),
+            };
+            while winner.execution.step(&winner.signals).await.unwrap() != Step::Idle {}
+            assert!(matches!(
+                loser.execution.step(&loser.signals).await,
+                Err(Error::Durable(
+                    DurableError::LeaseUnavailable | DurableError::EpochFenced
+                ))
+            ));
+            let durable = winner.execution.scope.snapshot().await.unwrap();
+            let timeline = read_timeline(winner.execution.scope, &durable)
+                .await
+                .unwrap();
+            assert_eq!(
+                timeline
+                    .iter()
+                    .filter(|(_, event)| matches!(event,
+                        ThreadEvent::AssistantTurn(answer) if answer.text == "only one"
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        };
+
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(30), Box::pin(exercise)) => result.unwrap(),
+            failure = Box::pin(serve_sync_tcp(listener, &hub)) => panic!("hub stopped: {failure:?}"),
+        }
+        provider_task.abort();
     }
 }

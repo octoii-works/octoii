@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use siphon_sandbox::Executor;
 
 use crate::browser::BrowserTarget;
-use crate::{Error, Result, Session, Storage, args};
+use crate::{Error, Result, Session, StagedBlobs, Storage, args};
 
 const MAX_FILES: usize = 64;
 const MAX_FILE: usize = 16 * 1024 * 1024;
@@ -50,7 +50,7 @@ enum ArtifactArgs {
     List,
 }
 
-impl<E: Executor, S: Storage> Session<'_, E, S> {
+impl<E: Executor<Process: Send, Pty: Send>, S: Storage> Session<'_, E, S> {
     pub(super) async fn artifact(&mut self, arguments: Value, slot: usize) -> Result<Value> {
         match args(arguments)? {
             ArtifactArgs::Create {
@@ -192,11 +192,11 @@ impl<E: Executor, S: Storage> Session<'_, E, S> {
                 return Err(Error::invalid("a text artifact file is not UTF-8"));
             }
         }
-        let mut pins = siphon_store::ChunkPin::default();
+        let mut staged = StagedBlobs::default();
         for (name, (media_type, contents)) in added {
             let size = contents.len() as u64;
             let (blob, pin) = self.storage.save_blob(&contents).await?;
-            pins.extend(pin);
+            staged.retain(blob, pin);
             manifest.files.insert(
                 name,
                 ArtifactEntry {
@@ -206,7 +206,10 @@ impl<E: Executor, S: Storage> Session<'_, E, S> {
                 },
             );
         }
-        self.runtime.pins.borrow_mut().extend(pins);
+        let mut pending = self.runtime.blobs.borrow_mut();
+        pending.caps.extend(staged.caps);
+        pending.pins.extend(staged.pins);
+        drop(pending);
         let id = manifest.id.clone();
         let view = self.put_view(
             self.id("view", slot),

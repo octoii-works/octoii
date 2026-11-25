@@ -47,15 +47,15 @@ pub fn declarations() -> Vec<ToolDeclaration> {
         tool(
             "shell",
             Both,
-            "Run a sandboxed shell command. A timed-out process can be queried or cancelled by ID.",
+            "Run a sandboxed shell command. A timed-out process can be queried or cancelled by ID. Captured stdout and stderr have independent byte cursors.",
             variants(vec![
                 action(
                     "run",
                     json!({ "command": text(), "cwd": text(), "timeout_ms": integer() }),
                     &["command"],
                 ),
-                action("status", json!({ "id": text() }), &["id"]),
-                action("cancel", json!({ "id": text() }), &["id"]),
+                action("status", shell_cursor(), &["id"]),
+                action("cancel", shell_cursor(), &["id"]),
             ]),
         ),
         tool(
@@ -248,6 +248,10 @@ fn search_schema() -> Value {
         json!({ "root": text(), "pattern": text(), "limit": integer() }),
         &["pattern"],
     )
+}
+
+fn shell_cursor() -> Value {
+    json!({ "id": text(), "stdout_offset": integer(), "stderr_offset": integer() })
 }
 
 fn view_schema() -> Value {

@@ -32,5 +32,8 @@ tokio.workspace = true
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
+[dev-dependencies]
+rcgen = "0.14"
+
 [lints]
 workspace = true

@@ -2,6 +2,7 @@
 
 mod artifact;
 pub mod browser;
+mod capture;
 mod coding;
 mod declarations;
 pub mod mcp;
@@ -36,6 +37,7 @@ use siphon_store::{
 };
 use url::Url;
 
+pub use capture::ShellCapture;
 pub use declarations::declarations;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -90,11 +92,25 @@ pub struct ToolRuntime<E: Executor> {
     executor: E,
     workspace_root: Option<PathBuf>,
     processes: process::Processes<E::Process, E::Pty>,
-    pins: RefCell<ChunkPin>,
+    shell_capture: Option<ShellCapture>,
+    blobs: RefCell<StagedBlobs>,
     browser: Option<Rc<dyn BrowserDriver>>,
     thread_host: Option<Rc<dyn ThreadHost>>,
     mcp: BTreeMap<String, Rc<dyn McpClient>>,
     mcp_catalog: Vec<ToolDeclaration>,
+}
+
+#[derive(Default)]
+struct StagedBlobs {
+    caps: Vec<BlobCap>,
+    pins: ChunkPin,
+}
+
+impl StagedBlobs {
+    fn retain(&mut self, cap: BlobCap, pin: ChunkPin) {
+        self.caps.push(cap);
+        self.pins.extend(pin);
+    }
 }
 
 impl<E: Executor> ToolRuntime<E> {
@@ -103,12 +119,24 @@ impl<E: Executor> ToolRuntime<E> {
             executor,
             workspace_root,
             processes: process::Processes::default(),
-            pins: RefCell::default(),
+            shell_capture: None,
+            blobs: RefCell::default(),
             browser: None,
             thread_host: None,
             mcp: BTreeMap::new(),
             mcp_catalog: Vec::new(),
         }
+    }
+
+    pub fn with_shell_capture(mut self, capture: ShellCapture) -> Result<Self> {
+        let workspace = self.workspace()?.canonicalize().map_err(Error::external)?;
+        if capture.root().starts_with(&workspace) || workspace.starts_with(capture.root()) {
+            return Err(Error::invalid(
+                "shell capture and workspace paths must be disjoint",
+            ));
+        }
+        self.shell_capture = Some(capture);
+        Ok(self)
     }
 
     pub fn with_browser(mut self, driver: Rc<dyn BrowserDriver>) -> Self {
@@ -150,11 +178,16 @@ impl<E: Executor> ToolRuntime<E> {
         &self.mcp_catalog
     }
 
+    /// Capabilities staged by the effect and still awaiting durable publication.
+    pub fn staged_blobs(&self) -> Vec<BlobCap> {
+        self.blobs.borrow().caps.clone()
+    }
+
     /// Release retention only after a successful durable effect completion commit.
     ///
     /// A runtime belongs to one thread and the node completes effects sequentially.
     pub fn release_published_blobs(&self) {
-        self.pins.take();
+        self.blobs.take();
     }
 
     pub async fn run<C, R, A, K, W>(
@@ -165,6 +198,8 @@ impl<E: Executor> ToolRuntime<E> {
         now_ms: u64,
     ) -> ToolEffectOutput
     where
+        E::Process: Send,
+        E::Pty: Send,
         C: ChunkStore,
         R: RefStore,
         A: AuthVerifier,
@@ -260,7 +295,7 @@ where
     }
 }
 
-struct Session<'a, E: Executor, S: Storage> {
+struct Session<'a, E: Executor<Process: Send, Pty: Send>, S: Storage> {
     runtime: &'a ToolRuntime<E>,
     storage: &'a S,
     output: &'a mut ToolEffectOutput,
@@ -269,7 +304,7 @@ struct Session<'a, E: Executor, S: Storage> {
     now_ms: u64,
 }
 
-impl<E: Executor, S: Storage> Session<'_, E, S> {
+impl<E: Executor<Process: Send, Pty: Send>, S: Storage> Session<'_, E, S> {
     async fn direct(&mut self, name: &str, arguments: Value) -> Result<Value> {
         admit(self.audience, Exposure::Direct, name, &arguments)?;
         match name {
@@ -304,7 +339,13 @@ impl<E: Executor, S: Storage> Session<'_, E, S> {
                 let id = self.id("shell", slot);
                 self.runtime
                     .processes
-                    .shell(executor, self.runtime.workspace()?, &id, arguments)
+                    .shell(
+                        executor,
+                        self.runtime.workspace()?,
+                        self.runtime.shell_capture.as_ref(),
+                        &id,
+                        arguments,
+                    )
                     .await
             }
             "artifact" => self.artifact(arguments, slot).await,
@@ -324,7 +365,7 @@ impl<E: Executor, S: Storage> Session<'_, E, S> {
 
     async fn save_blob(&self, bytes: &[u8]) -> Result<BlobCap> {
         let (cap, pin) = self.storage.save_blob(bytes).await?;
-        self.runtime.pins.borrow_mut().extend(pin);
+        self.runtime.blobs.borrow_mut().retain(cap, pin);
         Ok(cap)
     }
 
@@ -487,13 +528,13 @@ impl<E: Executor, S: Storage> Session<'_, E, S> {
                 result["view_id"] = json!(view.id);
                 Ok(result)
             }
-            TerminalArgs::Status { id } => processes.terminal_status(&id),
-            TerminalArgs::Write { id, data } => processes.terminal_write(&id, &data),
+            TerminalArgs::Status { id } => processes.terminal_status(&id).await,
+            TerminalArgs::Write { id, data } => processes.terminal_write(&id, data).await,
             TerminalArgs::Resize { id, rows, cols } => {
-                processes.terminal_resize(&id, PtySize { rows, cols })
+                processes.terminal_resize(&id, PtySize { rows, cols }).await
             }
             TerminalArgs::Close { id } => {
-                let mut result = processes.terminal_close(&id)?;
+                let mut result = processes.terminal_close(&id).await?;
                 let suffix = id
                     .strip_prefix("terminal-")
                     .expect("runtime-issued terminal ID");
@@ -682,6 +723,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shell_capture_cannot_overlap_the_workspace_policy() {
+        let capture = ShellCapture::new().unwrap();
+        let root = capture.root().to_owned();
+        let paths = PathPolicy::new([root.clone()]).unwrap();
+        let runtime =
+            ToolRuntime::new(LocalExecutor::new(paths, PlatformSandbox::None), Some(root));
+        assert!(matches!(
+            runtime.with_shell_capture(capture),
+            Err(Error::Invalid(_))
+        ));
+    }
+
     #[tokio::test]
     async fn artifact_bytes_survive_source_removal_and_scope_publication() {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -709,6 +763,14 @@ mod tests {
             panic!("expected one artifact mutation");
         };
         assert_eq!(manifest.files["archive.zip"].media_type, "application/zip");
+        let staged = runtime.staged_blobs();
+        assert_eq!(staged.len(), 2);
+        assert!(
+            manifest
+                .files
+                .values()
+                .all(|file| staged.contains(&file.blob))
+        );
         let mut tx = scope.begin().await.unwrap();
         tx.put(artifact_key(&manifest.id), encode(manifest).unwrap());
         scope
@@ -724,6 +786,7 @@ mod tests {
             .await
             .unwrap();
         runtime.release_published_blobs();
+        assert!(runtime.staged_blobs().is_empty());
         std::fs::remove_file(&source).unwrap();
 
         let input = test_input(

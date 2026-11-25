@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::{RoutedSignal, SignalId};
 
-use crate::{LocalProfile, LocalScope, Result};
+use crate::{LocalProfile, Result, coordination::ExecutionScope};
 
 pub(crate) struct GitHubObserver {
     client: Client,
@@ -67,7 +67,7 @@ impl GitHubObserver {
     pub(crate) async fn poll(
         &self,
         profile: &LocalProfile,
-        scope: &LocalScope,
+        scope: &ExecutionScope,
     ) -> Result<Vec<RoutedSignal>> {
         let snapshot = scope.snapshot().await?;
         let Some(value) = scope.get(&snapshot, STATE).await? else {

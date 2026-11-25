@@ -363,6 +363,15 @@ pub struct RemoteExecutor {
 }
 
 impl RemoteExecutor {
+    /// Whether the transport still has a live stream to attempt a request on.
+    pub fn is_connected(&self) -> bool {
+        match self.client.try_lock() {
+            Ok(client) => client.is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
+    }
+
     pub async fn connect(
         address: SocketAddr,
         server_name: ServerName<'static>,
@@ -514,7 +523,16 @@ impl RemoteChild {
 
 impl Drop for RemoteChild {
     fn drop(&mut self) {
-        let _ = self.terminate();
+        let executor = self.executor.clone();
+        let id = self.id;
+        let terminate = move || {
+            let _ = executor.request_blocking(RemoteRequest::Terminate(id));
+        };
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn_blocking(terminate);
+        } else {
+            terminate();
+        }
     }
 }
 

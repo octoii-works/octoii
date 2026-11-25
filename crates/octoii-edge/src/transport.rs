@@ -13,19 +13,21 @@ use reqwest::Url;
 use siphon_db::sync::{
     MAX_SYNC_FRAME_LEN, SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession, TransferId,
 };
-use siphon_db::{BlobCap, MergePolicies, Scope, ScopeSnapshot, WorkPool};
+use siphon_db::{BlobCap, DbError, MergePolicies, Scope, ScopeSnapshot, WorkPool};
 use siphon_store::{
-    AuthError, AuthVerifier, ChunkId, ChunkPin, ChunkStore, CipherSuite, Codec, Durability,
-    HlcTimestamp, KeyError, Padding, Permission, RefStore, ScopeId, ScopeKey, ScopeKeyResolver,
-    SignedRefHead, StoreError, VerifiedActor, WatermarkTracker,
+    AuthError, AuthVerifier, ChunkCrypto, ChunkId, ChunkPin, ChunkStore, CipherSuite, Codec,
+    DeviceRoster, Durability, HlcTimestamp, KeyError, Padding, Permission, RefHash, RefStore,
+    ScopeId, ScopeKey, ScopeKeyResolver, SignedRefHead, StoreError, VerifiedActor,
+    WatermarkTracker,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
+use crate::coordinated::replay_lease_history;
 use crate::hub::{
-    CAS_HEAD, FRAME, GET_CHUNK, GET_HEAD, HAS_CHUNKS, MAX_MESSAGE, PUT_CHUNK,
+    CAS_HEAD, FRAME, GET_CHUNK, GET_HEAD, GET_REF_HISTORY, HAS_CHUNKS, MAX_MESSAGE, PUT_CHUNK,
     check_encrypted_chunk, decode_response,
 };
 use crate::{EdgeError, HubCredential, Result, SyncHubHandler};
@@ -81,6 +83,18 @@ impl EdgeSyncClient {
         }
     }
 
+    /// Install the scope authority's signed roster on a provisioned hub.
+    pub async fn publish_roster(&self, roster: &DeviceRoster) -> Result<()> {
+        let encoded = roster
+            .encode()
+            .map_err(|_| EdgeError::Protocol("invalid signed roster"))?;
+        let mut request = BytesMut::with_capacity(1 + encoded.len());
+        request.extend_from_slice(&[2]);
+        request.extend_from_slice(&encoded);
+        decode_response(self.connect().await?.exchange(request.freeze()).await?)?;
+        Ok(())
+    }
+
     /// Open lazy blob access, with fetched ciphertext retained by the local store.
     pub async fn blob_access<'a, S: ChunkStore + Clone>(
         &self,
@@ -88,12 +102,20 @@ impl EdgeSyncClient {
         credential: &'a HubCredential,
         local: &'a S,
     ) -> Result<crate::HubBlobAccess<'a, S>> {
-        let hub = ConnectedHub {
+        let hub = self.hub(scope, credential).await?;
+        Ok(crate::HubBlobAccess::new(local, hub))
+    }
+
+    pub(crate) async fn hub<'a>(
+        &self,
+        scope: ScopeId,
+        credential: &'a HubCredential,
+    ) -> Result<ConnectedHub<'a>> {
+        Ok(ConnectedHub {
             connection: self.connect().await?,
             scope,
             credential,
-        };
-        Ok(crate::HubBlobAccess::new(local, hub))
+        })
     }
 
     async fn connect(&self) -> Result<Connection> {
@@ -178,15 +200,8 @@ impl EdgeSyncClient {
         K: ScopeKeyResolver,
         W: WorkPool,
     {
-        let mut hub = ConnectedHub {
-            connection: self.connect().await?,
-            scope: scope.id(),
-            credential,
-        };
-        let encoded = hub.request(GET_HEAD, Bytes::new()).await?;
-        let remote = (!encoded.is_empty())
-            .then(|| SignedRefHead::decode(&encoded))
-            .transpose()?;
+        let mut hub = self.hub(scope.id(), credential).await?;
+        let remote = hub.head().await?;
         let remote_hash = remote.as_ref().map(SignedRefHead::hash).transpose()?;
         let local = scope.snapshot().await?;
         if local.ref_hash() == remote_hash {
@@ -202,9 +217,23 @@ impl EdgeSyncClient {
                 merge_at.observe(head.hlc, merge_at.physical_ms)?;
             }
             let (verified, _pin) = hub.receive(scope.chunks(), membership, head).await?;
-            scope
-                .merge_head(verified, merge_at, policies, Durability::FullSync)
-                .await?;
+            match scope
+                .merge_head(verified.clone(), merge_at, policies, Durability::FullSync)
+                .await
+            {
+                Err(DbError::Store(StoreError::EpochFenced)) if local.head().is_some() => {
+                    replay_lease_history(
+                        scope,
+                        &mut hub,
+                        local.head().expect("verified local head"),
+                        &verified,
+                    )
+                    .await?;
+                }
+                outcome => {
+                    outcome?;
+                }
+            }
         }
         let local = scope.snapshot().await?;
         if local.ref_hash() == remote_hash {
@@ -225,19 +254,97 @@ impl EdgeSyncClient {
                 .blob_access(scope.id(), credential, scope.chunks())
                 .await?;
             for cap in blob_caps {
-                access.upload_blob(cap, local.crypto()).await?;
+                upload_retained_blob(&access, cap, &local, scope.id(), membership.1).await?;
             }
         }
         hub.upload(scope.chunks(), &ids).await?;
-        let head = head.encode()?;
+        hub.cas(remote_hash, head).await
+    }
+}
+
+async fn upload_retained_blob<S: ChunkStore + Clone>(
+    access: &crate::HubBlobAccess<'_, S>,
+    cap: BlobCap,
+    local: &ScopeSnapshot,
+    scope: ScopeId,
+    keys: &impl ScopeKeyResolver,
+) -> Result<()> {
+    let mismatch = |error: &EdgeError| {
+        matches!(
+            error,
+            EdgeError::Database(siphon_db::DbError::Store(
+                StoreError::DecryptionFailed | StoreError::IntegrityMismatch
+            ))
+        )
+    };
+    let latest = match access.upload_blob(cap, local.crypto()).await {
+        Err(error) if mismatch(&error) => error,
+        outcome => return outcome,
+    };
+    let current = local.head().map_or(0, |head| head.key_epoch);
+    let mut epochs = keys.retained_epochs(scope);
+    epochs.retain(|epoch| *epoch < current);
+    epochs.sort_unstable_by(|a, b| b.cmp(a));
+    for epoch in epochs {
+        let key = keys
+            .resolve_scope_key(scope, epoch)
+            .map_err(StoreError::from)?;
+        let crypto = ChunkCrypto::new(
+            scope,
+            epoch,
+            &key,
+            CipherSuite::default(),
+            Codec::None,
+            Padding::None,
+        );
+        match access.upload_blob(cap, &crypto).await {
+            Err(error) if mismatch(&error) => {}
+            outcome => return outcome,
+        }
+    }
+    Err(latest)
+}
+
+impl ConnectedHub<'_> {
+    pub(crate) async fn cas(
+        &mut self,
+        expected: Option<RefHash>,
+        head: &SignedRefHead,
+    ) -> Result<()> {
         let mut payload = BytesMut::new();
-        payload.extend_from_slice(&[u8::from(remote_hash.is_some())]);
-        if let Some(hash) = remote_hash {
+        payload.extend_from_slice(&[u8::from(expected.is_some())]);
+        if let Some(hash) = expected {
             payload.extend_from_slice(&hash.0);
         }
-        payload.extend_from_slice(&head);
-        hub.request(CAS_HEAD, payload.freeze()).await?;
+        payload.extend_from_slice(&head.encode()?);
+        self.request(CAS_HEAD, payload.freeze()).await?;
         Ok(())
+    }
+
+    pub(crate) async fn head(&mut self) -> Result<Option<SignedRefHead>> {
+        let encoded = self.request(GET_HEAD, Bytes::new()).await?;
+        self.decode_head(&encoded)
+    }
+
+    pub(crate) async fn historical_head(&mut self, hash: RefHash) -> Result<Option<SignedRefHead>> {
+        let encoded = self
+            .request(GET_REF_HISTORY, Bytes::copy_from_slice(&hash.0))
+            .await?;
+        if !encoded.is_empty() && ChunkId::of(&encoded).0 != hash.0 {
+            return Err(StoreError::IntegrityMismatch.into());
+        }
+        self.decode_head(&encoded)
+    }
+
+    fn decode_head(&self, encoded: &[u8]) -> Result<Option<SignedRefHead>> {
+        if encoded.is_empty() {
+            return Ok(None);
+        }
+        let head = SignedRefHead::decode(encoded)?;
+        if head.scope_id != self.scope {
+            return Err(StoreError::Unauthorized.into());
+        }
+        Ok(Some(head))
     }
 }
 
@@ -324,7 +431,7 @@ impl ConnectedHub<'_> {
         Ok(())
     }
 
-    async fn receive(
+    pub(crate) async fn receive(
         &mut self,
         store: &impl ChunkStore,
         (auth, keys): (&impl AuthVerifier, &impl ScopeKeyResolver),
@@ -576,7 +683,7 @@ async fn serve_tcp_connection<S: ChunkStore + RefStore, A: AuthVerifier>(
     while let Some(request) =
         with_timeout(REQUEST_TIMEOUT, read_message(&mut stream, MAX_MESSAGE)).await?
     {
-        let body = hub.handle_bytes(request, unix_millis()?).await;
+        let body = hub.handle_with_clock(request, unix_millis).await;
         with_timeout(
             REQUEST_TIMEOUT,
             write_message(&mut stream, body, MAX_MESSAGE),
@@ -604,7 +711,7 @@ pub async fn serve_sync_http<S: ChunkStore + RefStore, A: AuthVerifier>(
         tokio::select! {
             result = &mut server => return result.map_err(EdgeError::from),
             Some((request, response)) = recv.recv() => {
-                let body = hub.handle_bytes(request, unix_millis()?).await;
+                let body = hub.handle_with_clock(request, unix_millis).await;
                 let _ = response.send(body);
             }
         }
@@ -657,7 +764,7 @@ async fn with_timeout<T>(timeout: Duration, future: impl Future<Output = Result<
         .map_err(|error| EdgeError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error)))?
 }
 
-fn unix_millis() -> Result<u64> {
+pub(crate) fn unix_millis() -> Result<u64> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(std::io::Error::other)?;

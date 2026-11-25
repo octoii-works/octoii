@@ -22,7 +22,7 @@ enum Step {
     Search { query: String, limit: Option<usize> },
 }
 
-impl<E: Executor, S: Storage> Session<'_, E, S> {
+impl<E: Executor<Process: Send, Pty: Send>, S: Storage> Session<'_, E, S> {
     pub(super) async fn execute(&mut self, arguments: Value) -> Result<Value> {
         let script: Script = args(arguments)?;
         if !(1..=MAX_STEPS).contains(&script.steps.len()) {

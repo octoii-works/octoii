@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -14,7 +14,8 @@ use octoii_core::agent::{
 use octoii_core::catalog::ThreadSummary;
 use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{
-    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, RemoteExecConfig,
+    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, RemoteClientConfig,
+    RemoteExecConfig,
 };
 use siphon_store::DeviceId;
 
@@ -35,8 +36,11 @@ enum Command {
     Init,
     /// Create a thread.
     New {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "workspace_id")]
         workspace: Option<PathBuf>,
+        /// Attach an existing workspace by ID.
+        #[arg(long)]
+        workspace_id: Option<String>,
         #[arg(long, default_value = "gpt-4.1-mini")]
         model: String,
         #[arg(long, default_value = "New thread")]
@@ -49,9 +53,17 @@ enum Command {
         /// Save inputs for a later execution session.
         #[arg(long)]
         queue: bool,
+        /// Coordinate live execution through this sync hub.
+        #[arg(long, conflicts_with = "queue", value_name = "URL")]
+        hub: Option<String>,
     },
     /// List threads.
     Threads,
+    /// List workspaces or configure RemoteExec for a workspace on another device.
+    Workspaces {
+        #[command(subcommand)]
+        command: Option<WorkspaceCommand>,
+    },
     /// Inspect a thread's durable views.
     Views {
         thread_id: String,
@@ -87,6 +99,26 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// Register a directory owned by this device.
+    Add { path: PathBuf },
+    /// Bind a registered workspace to a remote endpoint using mutual TLS.
+    Remote {
+        workspace_id: String,
+        #[arg(long)]
+        address: SocketAddr,
+        #[arg(long)]
+        server_name: String,
+        #[arg(long)]
+        server_ca: PathBuf,
+        #[arg(long)]
+        certificate: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+    },
+}
+
 #[derive(Args)]
 struct RemoteArgs {
     #[arg(long, requires_all = ["remote_workspace", "remote_cert", "remote_key", "remote_client_ca"])]
@@ -115,6 +147,37 @@ impl RemoteArgs {
 
 #[derive(Subcommand)]
 enum DeviceCommand {
+    /// Create device keys and print a signed enrollment request.
+    Request {
+        #[arg(long)]
+        name: String,
+    },
+    /// Approve a signed request and print a grant sealed to that device.
+    Add {
+        request: PathBuf,
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// Import a device grant using a verified account authority fingerprint.
+    Join {
+        grant: PathBuf,
+        #[arg(long, value_parser = parse_device_id)]
+        authority: DeviceId,
+    },
+    /// Reissue a device grant containing current rosters and key envelopes.
+    Export {
+        #[arg(value_parser = parse_device_id)]
+        device: DeviceId,
+    },
+    /// Revoke a device and advance the key epoch of its scopes.
+    Revoke {
+        #[arg(value_parser = parse_device_id)]
+        device: DeviceId,
+        #[arg(long)]
+        hub: Option<String>,
+    },
+    /// Submit the local account's current signed rosters to a hub.
+    Publish { endpoint: String },
     /// Display the public key used to verify signed rosters.
     Authority,
     /// Write a binary Siphon roster to standard output for hub provisioning.
@@ -168,34 +231,57 @@ async fn run(cli: Cli) -> Result<()> {
         println!("{}", hex::encode(profile.device_id().0));
         return Ok(());
     }
+    if let Command::Devices { command } = cli.command {
+        return devices(&directory, command).await;
+    }
     let profile = LocalProfile::open(&directory)?;
     match cli.command {
         Command::Init => unreachable!(),
         Command::New {
             workspace,
+            workspace_id,
             model,
             title,
         } => {
-            let thread = profile
-                .create_thread(NewThread {
-                    title,
-                    model,
-                    workspace,
-                })
-                .await?;
+            let thread = match workspace_id {
+                Some(workspace_id) => {
+                    profile
+                        .create_thread_in_workspace(title, model, &workspace_id)
+                        .await?
+                }
+                None => {
+                    profile
+                        .create_thread(NewThread {
+                            title,
+                            model,
+                            workspace,
+                        })
+                        .await?
+                }
+            };
             println!("{}", thread.id);
         }
         Command::Chat {
             thread_id,
             message,
             queue,
+            hub,
         } => {
+            let hub = hub.as_deref().map(octoii_daemon::sync_client).transpose()?;
+            if let Some(client) = &hub {
+                Box::pin(profile.sync(client)).await?;
+            }
             let node = Node::new(
                 profile,
                 NodeConfig {
-                    lease: NonZeroU64::new(2_000).expect("positive chat lease"),
+                    lease: NonZeroU64::new(if hub.is_some() { 15_000 } else { 2_000 })
+                        .expect("positive chat lease"),
                 },
             );
+            let node = match hub {
+                Some(client) => node.with_hub(client),
+                None => node,
+            };
             let mode = if queue {
                 ChatMode::Queued
             } else {
@@ -204,6 +290,43 @@ async fn run(cli: Cli) -> Result<()> {
             Box::pin(chat(&node, &thread_id, message, mode)).await?;
         }
         Command::Threads => print_threads(profile.threads().await?),
+        Command::Workspaces { command } => match command {
+            Some(WorkspaceCommand::Add { path }) => {
+                println!("{}", profile.register_workspace(path).await?.id);
+            }
+            Some(WorkspaceCommand::Remote {
+                workspace_id,
+                address,
+                server_name,
+                server_ca,
+                certificate,
+                key,
+            }) => {
+                profile
+                    .set_remote_workspace(
+                        &workspace_id,
+                        RemoteClientConfig {
+                            address,
+                            server_name,
+                            server_ca,
+                            certificate,
+                            key,
+                        },
+                    )
+                    .await?;
+            }
+            None => {
+                for workspace in profile.workspaces().await? {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        workspace.id,
+                        hex::encode(workspace.host_device_id.0),
+                        workspace.name,
+                        workspace.root_path
+                    );
+                }
+            }
+        },
         Command::Views {
             thread_id,
             artifact,
@@ -222,36 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::Devices {
-            command: Some(DeviceCommand::Authority),
-        } => {
-            println!("{}", hex::encode(profile.authority_id().0));
-        }
-        Command::Devices {
-            command: Some(DeviceCommand::Roster { thread_id, memory }),
-        } => {
-            let id = match (thread_id, memory) {
-                (Some(thread), _) => profile.thread(&thread).await?.scope_id,
-                (None, true) => octoii_core::memory::memory_scope_id(profile.authority_id()),
-                (None, false) => profile.catalog().id(),
-            };
-            io::stdout()
-                .lock()
-                .write_all(&profile.roster(id)?.encode()?)?;
-        }
-        Command::Devices { command: None } => {
-            let roster = profile.roster(profile.catalog().id())?;
-            for device in profile.devices().await? {
-                if roster.devices.contains_key(&device.id) {
-                    println!(
-                        "{}\t{}\t{}",
-                        hex::encode(device.id.0),
-                        device.name,
-                        device.os
-                    );
-                }
-            }
-        }
+        Command::Devices { .. } => unreachable!(),
         Command::Sync {
             endpoint,
             continuous,
@@ -271,6 +365,85 @@ async fn run(cli: Cli) -> Result<()> {
             remote,
             webhook_listen,
         } => Box::pin(daemon(profile, sync, remote.config(), webhook_listen)).await?,
+    }
+    Ok(())
+}
+
+fn parse_device_id(input: &str) -> std::result::Result<DeviceId, String> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(input, &mut bytes)
+        .map_err(|_| "expected a 64-character hexadecimal device ID".to_owned())?;
+    Ok(DeviceId(bytes))
+}
+
+async fn devices(directory: &Path, command: Option<DeviceCommand>) -> Result<()> {
+    let command = match command {
+        Some(DeviceCommand::Request { name }) => {
+            let request = LocalProfile::device_request(directory, name)?;
+            println!("{}", serde_json::to_string(&request)?);
+            return Ok(());
+        }
+        Some(DeviceCommand::Join { grant, authority }) => {
+            let grant = serde_json::from_slice(&std::fs::read(grant)?)?;
+            let profile = LocalProfile::join(directory, grant, authority).await?;
+            println!("{}", hex::encode(profile.device_id().0));
+            return Ok(());
+        }
+        command => command,
+    };
+    let mut profile = LocalProfile::open(directory)?;
+    match command {
+        Some(DeviceCommand::Request { .. } | DeviceCommand::Join { .. }) => unreachable!(),
+        Some(DeviceCommand::Add { request, hub }) => {
+            let request = serde_json::from_slice(&std::fs::read(request)?)?;
+            let grant = profile.add_device(&request).await?;
+            if let Some(hub) = hub {
+                publish_rosters(&profile, &hub).await?;
+            }
+            println!("{}", serde_json::to_string(&grant)?);
+        }
+        Some(DeviceCommand::Revoke { device, hub }) => {
+            profile.revoke_device(device).await?;
+            if let Some(hub) = hub {
+                publish_rosters(&profile, &hub).await?;
+            }
+        }
+        Some(DeviceCommand::Export { device }) => {
+            println!(
+                "{}",
+                serde_json::to_string(&profile.export_device(device)?)?
+            );
+        }
+        Some(DeviceCommand::Publish { endpoint }) => publish_rosters(&profile, &endpoint).await?,
+        Some(DeviceCommand::Authority) => println!("{}", hex::encode(profile.authority_id().0)),
+        Some(DeviceCommand::Roster { thread_id, memory }) => {
+            let id = match (thread_id, memory) {
+                (Some(thread), _) => profile.thread(&thread).await?.scope_id,
+                (None, true) => octoii_core::memory::memory_scope_id(profile.authority_id()),
+                (None, false) => profile.catalog().id(),
+            };
+            io::stdout()
+                .lock()
+                .write_all(&profile.roster(id)?.encode()?)?;
+        }
+        None => {
+            for device in profile.devices().await? {
+                println!(
+                    "{}\t{}\t{}",
+                    hex::encode(device.id.0),
+                    device.name,
+                    device.os
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn publish_rosters(profile: &LocalProfile, endpoint: &str) -> Result<()> {
+    let hub = octoii_daemon::sync_client(endpoint)?;
+    for roster in profile.current_rosters()? {
+        hub.publish_roster(&roster).await?;
     }
     Ok(())
 }
@@ -588,7 +761,11 @@ async fn daemon(
         }
         None => (None, None),
     };
-    let node = Rc::new(Node::new(profile, NodeConfig::default()));
+    let node = Node::new(profile, NodeConfig::default());
+    let node = Rc::new(match &client {
+        Some(client) => node.with_hub(client.clone()),
+        None => node,
+    });
     let sync = async {
         if let Some(client) = client {
             sync_loop(node.profile(), &client).await

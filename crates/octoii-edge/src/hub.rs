@@ -1,10 +1,11 @@
+use async_lock::RwLock;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 #[cfg(not(target_arch = "wasm32"))]
 use ed25519_dalek::SigningKey;
 use siphon_db::sync::{MAX_SYNC_FRAME_LEN, SyncFrame, TransferId, TransferPlan, WireChunk};
 use siphon_store::{
-    AuthVerifier, AuthorizedRefStore, CasOutcome, ChunkId, ChunkStore, CipherSuite, Durability,
-    Permission, RefHash, RefStore, ScopeId, SignedRefHead, StoreError,
+    AuthVerifier, AuthorizedRefStore, CasOutcome, ChunkId, ChunkStore, CipherSuite, DeviceRoster,
+    Durability, Permission, RefHash, RefStore, ScopeId, SignedRefHead, StoreError,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use siphon_store::{DeviceId, HlcTimestamp, Lease};
@@ -90,12 +91,28 @@ fn request_digest(body: &[u8]) -> [u8; 32] {
 /// Durable Objects.
 pub struct SyncHubHandler<S, A> {
     store: AuthorizedRefStore<S, A>,
+    install_roster: Option<fn(&A, DeviceRoster) -> Result<()>>,
+    membership: RwLock<()>,
 }
 
 impl<S, A> SyncHubHandler<S, A> {
     pub fn new(store: S, auth: A) -> Self {
         Self {
             store: AuthorizedRefStore { store, auth },
+            install_roster: None,
+            membership: RwLock::new(()),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S> SyncHubHandler<S, crate::HubRosterVerifier> {
+    /// Enable durable authority-signed roster updates.
+    pub fn with_rosters(store: S, auth: crate::HubRosterVerifier) -> Self {
+        Self {
+            store: AuthorizedRefStore { store, auth },
+            install_roster: Some(crate::HubRosterVerifier::install),
+            membership: RwLock::new(()),
         }
     }
 }
@@ -103,15 +120,28 @@ impl<S, A> SyncHubHandler<S, A> {
 impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
     /// Process a complete binary request, returning a complete binary response.
     pub async fn handle_bytes(&self, message: Bytes, now_ms: u64) -> Bytes {
-        encode_response(self.handle(message, now_ms).await)
+        self.handle_with_clock(message, || Ok(now_ms)).await
     }
 
-    async fn handle(&self, mut message: Bytes, now_ms: u64) -> Result<Bytes> {
+    pub(crate) async fn handle_with_clock(
+        &self,
+        message: Bytes,
+        clock: impl Fn() -> Result<u64>,
+    ) -> Bytes {
+        encode_response(self.handle(message, &clock).await)
+    }
+
+    async fn handle(&self, mut message: Bytes, clock: &impl Fn() -> Result<u64>) -> Result<Bytes> {
         if message.len() > MAX_MESSAGE {
             return Err(EdgeError::Oversized);
         }
-        if message.len() < 3 || message.get_u8() != 1 {
-            return Err(EdgeError::Protocol("invalid hub request header"));
+        match message.first().copied() {
+            Some(1) if message.len() >= 3 => message.advance(1),
+            Some(2) => {
+                message.advance(1);
+                return self.publish_roster(message).await;
+            }
+            _ => return Err(EdgeError::Protocol("invalid hub request header")),
         }
         let proof_len = message.get_u16() as usize;
         if proof_len >= message.len() || proof_len > 1024 {
@@ -120,7 +150,7 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
             ));
         }
         let proof = SignedRefHead::decode(&message.split_to(proof_len))?;
-        if proof.hlc.physical_ms.abs_diff(now_ms) > MAX_CLOCK_SKEW_MS
+        if proof.hlc.physical_ms.abs_diff(clock()?) > MAX_CLOCK_SKEW_MS
             || proof.commit_cap_enc != request_digest(&message)
         {
             return Err(EdgeError::Unauthorized);
@@ -128,10 +158,11 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         let scope = proof.scope_id;
         let op = message.get_u8();
         let permission = match op {
-            GET_HEAD | FRAME | GET_CHUNK | HAS_CHUNKS => Permission::Read,
+            GET_HEAD | FRAME | GET_CHUNK | HAS_CHUNKS | GET_REF_HISTORY => Permission::Read,
             CAS_HEAD | PUT_CHUNK => Permission::Write,
             _ => return Err(EdgeError::Protocol("unknown hub operation")),
         };
+        let _membership = self.membership.read().await;
         self.store
             .auth
             .verify_head(scope, &proof, permission)
@@ -146,7 +177,8 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
                     .unwrap_or_default()
                     .into())
             }
-            CAS_HEAD => self.cas_head(scope, message).await,
+            CAS_HEAD => self.cas_head(scope, message, clock).await,
+            GET_REF_HISTORY => self.history(scope, &message).await,
             FRAME => self.sync_frame(scope, SyncFrame::decode(message)?).await,
             PUT_CHUNK => {
                 check_encrypted_chunk(&message)?;
@@ -190,7 +222,21 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         }
     }
 
-    async fn cas_head(&self, scope: ScopeId, mut body: Bytes) -> Result<Bytes> {
+    async fn publish_roster(&self, bytes: Bytes) -> Result<Bytes> {
+        let install = self.install_roster.ok_or(EdgeError::Unauthorized)?;
+        let roster = DeviceRoster::decode(&bytes)
+            .map_err(|_| EdgeError::Protocol("invalid signed roster"))?;
+        let _membership = self.membership.write().await;
+        install(&self.store.auth, roster)?;
+        Ok(Bytes::new())
+    }
+
+    async fn cas_head(
+        &self,
+        scope: ScopeId,
+        mut body: Bytes,
+        clock: &impl Fn() -> Result<u64>,
+    ) -> Result<Bytes> {
         let expected = match body.first() {
             Some(0) => {
                 body.advance(1);
@@ -208,6 +254,41 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         if head.commit_cap_enc.len() != SEALED_COMMIT_CAP_LEN {
             return Err(EdgeError::Protocol("invalid encrypted commit capability"));
         }
+        self.store
+            .auth
+            .verify_head(scope, &head, Permission::Write)
+            .map_err(|_| EdgeError::Unauthorized)?;
+        let current = self.store.get_ref(scope).await?;
+        if current.as_ref().map(SignedRefHead::hash).transpose()? != expected {
+            return Err(EdgeError::Conflict);
+        }
+        if let Some(current) = &current {
+            if current.lease.is_some() && !head.parents.contains(&current.hash()?) {
+                return Err(EdgeError::Conflict);
+            }
+            // Preserve only previously accepted heads. The current head stays
+            // readable as the latest ref until this history write is durable.
+            let encoded = Bytes::from(current.encode()?);
+            self.store
+                .store
+                .put_batch(&[(ChunkId::of(&encoded), encoded)], Durability::FullSync)
+                .await?;
+        }
+        let now_ms = clock()?;
+        if let Some(current) = &current
+            && let Some(lease) = current.lease
+            && (head.epoch == current.epoch && now_ms >= lease.expires_at.physical_ms
+                || head.epoch > current.epoch && now_ms < lease.expires_at.physical_ms)
+        {
+            return Err(StoreError::EpochFenced.into());
+        }
+        if expected.is_some()
+            && head
+                .lease
+                .is_some_and(|lease| now_ms >= lease.expires_at.physical_ms)
+        {
+            return Err(StoreError::EpochFenced.into());
+        }
         match self
             .store
             .cas_ref(scope, expected, head, Durability::FullSync)
@@ -216,6 +297,28 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
             CasOutcome::Committed(_) => Ok(Bytes::new()),
             CasOutcome::Conflict { .. } => Err(EdgeError::Conflict),
         }
+    }
+
+    async fn history(&self, scope: ScopeId, hash: &[u8]) -> Result<Bytes> {
+        let id = ChunkId(
+            hash.try_into()
+                .map_err(|_| EdgeError::Protocol("invalid ref history address"))?,
+        );
+        let mut chunks = self.store.store.get_batch(&[id]).await?;
+        if chunks.len() != 1 {
+            return Err(EdgeError::Protocol("invalid ref history batch"));
+        }
+        let Some(encoded) = chunks.pop().flatten() else {
+            return Ok(Bytes::new());
+        };
+        if ChunkId::of(&encoded) != id {
+            return Err(StoreError::IntegrityMismatch.into());
+        }
+        let head = SignedRefHead::decode(&encoded)?;
+        if head.scope_id != scope {
+            return Err(EdgeError::Unauthorized);
+        }
+        Ok(encoded)
     }
 
     async fn sync_frame(&self, scope: ScopeId, frame: SyncFrame) -> Result<Bytes> {
@@ -294,6 +397,7 @@ pub(crate) const FRAME: u8 = 2;
 pub(crate) const PUT_CHUNK: u8 = 3;
 pub(crate) const HAS_CHUNKS: u8 = 4;
 pub(crate) const GET_CHUNK: u8 = 5;
+pub(crate) const GET_REF_HISTORY: u8 = 6;
 
 fn encode_response(result: Result<Bytes>) -> Bytes {
     let (status, body) = match result {
@@ -301,12 +405,12 @@ fn encode_response(result: Result<Bytes>) -> Bytes {
         Err(error) => {
             let code = match error {
                 EdgeError::Unauthorized | EdgeError::Store(StoreError::Unauthorized) => 1,
-                EdgeError::Conflict
-                | EdgeError::Store(StoreError::EpochFenced | StoreError::RollbackAttack) => 2,
+                EdgeError::Conflict | EdgeError::Store(StoreError::RollbackAttack) => 2,
                 EdgeError::Oversized => 3,
                 EdgeError::Protocol(_)
                 | EdgeError::Store(StoreError::InvalidFormat(_) | StoreError::IntegrityMismatch)
                 | EdgeError::Database(siphon_db::DbError::Format(_)) => 4,
+                EdgeError::Store(StoreError::EpochFenced) => 6,
                 _ => 5,
             };
             (code, Bytes::new())
@@ -330,6 +434,7 @@ pub(crate) fn decode_response(mut message: Bytes) -> Result<Bytes> {
         Some(3) => Err(EdgeError::Oversized),
         Some(4) => Err(EdgeError::Protocol("hub rejected request")),
         Some(5) => Err(EdgeError::PeerFailure),
+        Some(6) => Err(StoreError::EpochFenced.into()),
         _ => Err(EdgeError::Protocol("invalid hub response status")),
     }
 }
@@ -339,6 +444,14 @@ mod tests {
     use siphon_store::{MemStore, StaticMembership};
 
     use super::*;
+
+    fn timestamp(physical_ms: u64) -> HlcTimestamp {
+        HlcTimestamp {
+            physical_ms,
+            logical: 0,
+            node_id: 0,
+        }
+    }
 
     #[tokio::test]
     async fn rejects_untrusted_expired_or_modified_requests() {
@@ -382,5 +495,58 @@ mod tests {
             decode_response(hub.handle_bytes(request, now).await),
             Err(EdgeError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn stale_owner_cannot_extend_a_lease_after_hub_expiry() {
+        let scope = ScopeId([3; 16]);
+        let signer = SigningKey::from_bytes(&[30; 32]);
+        let writer = DeviceId(signer.verifying_key().to_bytes());
+        let mut verifier = StaticMembership::new();
+        verifier.set_permissions(scope, writer, [Permission::Write, Permission::AcquireLease]);
+        let store = MemStore::new();
+        let mut previous = SignedRefHead {
+            version: SignedRefHead::VERSION,
+            scope_id: scope,
+            epoch: 1,
+            seq: 0,
+            key_epoch: 0,
+            auth_ref: None,
+            hlc: timestamp(100),
+            lease: Some(Lease {
+                owner: writer,
+                epoch: 1,
+                expires_at: timestamp(200),
+            }),
+            parents: Default::default(),
+            commit_cap_enc: vec![1; SEALED_COMMIT_CAP_LEN],
+            writer,
+            signature: [0; 64],
+        };
+        previous.sign(&signer).unwrap();
+        let hash = previous.hash().unwrap();
+        store
+            .cas_ref(scope, None, previous.clone(), Durability::FullSync)
+            .await
+            .unwrap();
+        let hub = SyncHubHandler::new(store, verifier);
+        let mut next = previous;
+        next.seq += 1;
+        next.hlc = timestamp(150);
+        next.lease.as_mut().unwrap().expires_at = timestamp(300);
+        next.parents.push(hash);
+        next.sign(&signer).unwrap();
+        let mut body = BytesMut::from(&[CAS_HEAD, 1][..]);
+        body.extend_from_slice(&hash.0);
+        body.extend_from_slice(&next.encode().unwrap());
+        let request = HubCredential::new(signer, None, 0)
+            .encode(scope, body.freeze(), 200)
+            .unwrap();
+        assert!(matches!(
+            decode_response(hub.handle_bytes(request, 200).await),
+            Err(EdgeError::Store(StoreError::EpochFenced))
+        ));
+        let kept = hub.store.get_ref(scope).await.unwrap().unwrap();
+        assert_eq!(kept.hash().unwrap(), hash);
     }
 }
