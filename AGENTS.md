@@ -4,8 +4,8 @@
 - **KISS & YAGNI**: the simplest architecture that satisfies the design cleanly. No compatibility shims, no legacy aliases, no dead abstractions.
 - **Design, not patches**: fix root causes in the architecture; never bolt on special cases, override flags, or silent fallbacks. One concept, one place.
 - **Clean Layer Boundaries**:
-  - **Siphon** (`devxiyang/siphon`) owns storage, E2EE, multi-machine sync, durable execution (`Signal`/`Alarm`/`Effect`/Lease), and stateless OS sandboxing (`siphon-sandbox`). Never bypass Siphon invariants or duplicate storage/sync mechanisms in Octoii.
-  - **Octara** (`devxiyang/octara`) owns 120Hz native GPU rendering, Signals, layout, IME, and platform UI shells (macOS/iOS).
+  - **Siphon `0.0.1`** (`devxiyang/siphon`) owns storage, E2EE, multi-machine sync, durable execution (`Signal`/`Alarm`/`Effect`/Lease), and stateless OS sandboxing (`siphon-sandbox`). Never bypass Siphon invariants or duplicate storage/sync mechanisms in Octoii.
+  - **Octara `0.0.1`** (`devxiyang/octara`) owns 120Hz native GPU rendering, Signals, layout, IME, `octara-kit`, `octara-host-native`, `octara-inspect`, and platform UI shells (macOS/iOS).
   - **Octoii** owns strictly product rules: `AgentMachine`, Thread/Catalog/Memory Scope schemas, LLM providers, Tools, Unified `View`/`ViewRef`, and Multi-Device Capability Routing.
 - **Local-First, Direct-In-Process**: Desktop and mobile apps embed `octoii-core` + Siphon directly in-process and bind Octara Signals to `siphon-db` reactive diffs. Do not re-introduce an Electron/Web shell or a mandatory local HTTP daemon between native UI and core.
 - **Zero Backwards Compatibility**: This is a 0→1 greenfield architecture. Change APIs cleanly and migrate all callers and tests directly.

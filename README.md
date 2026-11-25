@@ -1,6 +1,12 @@
 # Octoii (v2 Architecture)
 
-A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon** (storage, E2EE sync, durable state machine, OS sandbox) and **Octara** (120Hz pure-Rust GPU UI for macOS & iOS).
+A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon `0.0.1`** (storage, E2EE sync, durable state machine, OS sandbox) and **Octara `0.0.1`** (120Hz pure-Rust GPU UI for macOS & iOS).
+
+## Baseline Targets
+
+- **Rust Toolchain**: Edition `2024`, MSRV `1.100`
+- **Substrate**: `siphon` **`0.0.1`** (`devxiyang/siphon`)
+- **Native UI**: `octara` **`0.0.1`** (`devxiyang/octara`)
 
 ## Core Principles
 

@@ -1,7 +1,7 @@
 # Octoii v2 Architecture (0→1 on Siphon + Octara)
 
 > **Status**: Initial 0→1 Architecture Specification  
-> **Foundation**: Built cleanly on **Siphon v1** (`devxiyang/siphon`) and **Octara** (`devxiyang/octara`) with zero backwards-compatibility constraints.
+> **Foundation**: Built cleanly on **Siphon `0.0.1`** (`devxiyang/siphon`) and **Octara `0.0.1`** (`devxiyang/octara`), Rust Edition `2024` / `rust-version = "1.100"`, with zero backwards-compatibility constraints.
 
 ---
 
@@ -229,7 +229,7 @@ octoii-next/
 ```
 
 ### Phased Rollout (O1–O4)
-- **O1 — Core Kernel & Full-Stack DST**: Implement `octoii-core` (Scope schemas, `AgentMachine`, dual-channel streaming, `View`/`ViewRef`, LLM provider trait) and verify multi-device handoff (Mac crash + iPhone offline steer + VPS Lease takeover + `Interrupted` recovery) inside Siphon's `SimCluster`.
+- **O1 — Core Kernel & Full-Stack DST**: Align `docs/IMPLEMENTATION_SPEC.md` against **Siphon `0.0.1`**, implement `octoii-core` (Scope schemas, `AgentMachine`, dual-channel streaming, `View`/`ViewRef`, LLM provider trait), and verify multi-device handoff (Mac crash + iPhone offline steer + VPS Lease takeover + `Interrupted` recovery) inside Siphon's `SimCluster`.
 - **O2 — Tools, Daemon, Edge Sync & CLI**: Implement `octoii-tools`, `octoii-daemon`, `octoii-edge` (Cloudflare DO/R2 Mode A sync hub + iroh P2P + `RemoteExec`), and `octoii-cli` for daily dogfooding across Mac ↔ Linux VPS.
-- **O3 — `octoii-desktop` (macOS Octara Native App)**: Bind `siphon-db::watch_range` directly to Octara Signals, ship the Raycast-feel 3-pane desktop app + unified View Stage + `⌘K` launcher.
-- **O4 — `octoii-mobile` (iOS Octara Native App) & `siphon-fs`**: Ship the offline-capable iPhone client (`< 24 MB` RAM, GCS light search, lazy `BlobCap`, thumb `ViewRef` & approvals) and optional `< 100 ms` multi-machine workspace sync.
+- **O3 — `octoii-desktop` (macOS Octara `0.0.1` Native App)**: Bind `siphon-db::watch_range` directly to Octara `0.0.1` (`octara`, `octara-kit`, `octara-host-native`, `octara-inspect`) Signals, ship the Raycast-feel 3-pane desktop app + unified View Stage + `⌘K` launcher.
+- **O4 — `octoii-mobile` (iOS Octara `0.0.1` Native App) & `siphon-fs`**: Ship the offline-capable iPhone client (`< 24 MB` RAM, GCS light search, lazy `BlobCap`, thumb `ViewRef` & approvals) and optional `< 100 ms` multi-machine workspace sync.
