@@ -38,8 +38,8 @@ Octoii is a **Raycast-feel, native, ultra-fast, persistent, multi-device persona
 └─────────────────────────────────┴───────────────────────────────────────┘
 ```
 
-- **Siphon** owns zero product semantics (no Thread, Turn, Ask, Tool, LLM, View, or Git concepts).
-- **Octara** owns rendering, Signals, layout, input/IME, and native OS chrome.
+- **Siphon `0.0.1`** owns zero product semantics (no Thread, Turn, Ask, Tool, LLM, View, or Git concepts). Consumed as a standard Cargo dependency pinned to `tag = "v0.0.1"` from `ssh://git@github.com/devxiyang/siphon.git` (never vendored into `octoii-next`; use uncommitted local `.cargo/config.toml` `[patch]` when co-developing).
+- **Octara `0.0.1`** owns rendering, Signals, layout, input/IME, and native OS chrome. Consumed directly from public **`crates.io`** (`octara = "0.0.1"`, `octara-kit = "0.0.1"`, `octara-host-native = "0.0.1"`, `octara-inspect = "0.0.1"`).
 - **Octoii** owns strictly product domain logic and never duplicates storage, sync, encryption, or scheduling primitives.
 
 ---

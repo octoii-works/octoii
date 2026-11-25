@@ -5,8 +5,8 @@ A local-first, end-to-end encrypted, multi-device native personal AI Agent built
 ## Baseline Targets
 
 - **Rust Toolchain**: Edition `2024`, MSRV `1.100`
-- **Substrate**: `siphon` **`0.0.1`** (`devxiyang/siphon`)
-- **Native UI**: `octara` **`0.0.1`** (`devxiyang/octara`)
+- **Substrate**: `siphon` **`0.0.1`** (standard Cargo git tag `v0.0.1` from private `devxiyang/siphon`, **not** vendored; local `[patch]` for co-development)
+- **Native UI**: `octara` **`0.0.1`** (standard public `crates.io` dependency `"0.0.1"`)
 
 ## Core Principles
 
