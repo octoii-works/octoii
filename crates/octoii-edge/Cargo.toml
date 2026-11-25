@@ -9,14 +9,16 @@ description = "Octoii v2 edge sync and RemoteExec transport bridge (Cloudflare D
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
-ed25519-dalek.workspace = true
 siphon-db.workspace = true
 siphon-store.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { version = "0.8", features = ["ws"] }
+clap.workspace = true
+ed25519-dalek.workspace = true
 futures-util.workspace = true
+hex = "0.4"
 rand.workspace = true
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

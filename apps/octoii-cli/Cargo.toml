@@ -8,10 +8,14 @@ description = "Octoii v2 pure-Rust CLI directly over local Siphon PackStore."
 
 [dependencies]
 clap.workspace = true
+hex = "0.4"
 octoii-core.workspace = true
 octoii-daemon.workspace = true
 octoii-edge.workspace = true
 octoii-tools.workspace = true
+reqwest.workspace = true
+rpassword = "7"
+serde_json.workspace = true
 siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-store.workspace = true
@@ -20,6 +24,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "octoii"
+path = "src/main.rs"
 
 [lints]
 workspace = true

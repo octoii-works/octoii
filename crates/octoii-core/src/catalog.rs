@@ -111,6 +111,7 @@ pub enum McpTransport {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     pub default_model: Option<String>,
+    pub browser_cdp_endpoint: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]

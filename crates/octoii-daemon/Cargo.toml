@@ -7,10 +7,18 @@ license.workspace = true
 description = "Octoii v2 always-on headless execution node and RemoteExec host."
 
 [dependencies]
+axum = "0.8"
+async-trait = "0.1"
+blake3.workspace = true
 bytes.workspace = true
+ed25519-dalek.workspace = true
+hex = "0.4"
 octoii-core.workspace = true
 octoii-edge.workspace = true
 octoii-tools.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 siphon-db.workspace = true
@@ -19,8 +27,10 @@ siphon-sandbox.workspace = true
 siphon-store.workspace = true
 siphon-tokio.workspace = true
 thiserror.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [lints]
 workspace = true

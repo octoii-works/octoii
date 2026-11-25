@@ -1,1 +1,71 @@
-//! Octoii v2 always-on headless daemon (`octoii-daemon`).
+//! Local Octoii profile and always-on execution node.
+
+mod execute;
+mod observer;
+mod profile;
+mod remote;
+mod sandbox;
+mod services;
+mod sync;
+mod threads;
+mod webhook;
+
+pub use execute::{ChatOutcome, ChatSession, ChatThread, Node, NodeConfig};
+pub use profile::{LocalProfile, LocalScope, NewThread};
+pub use remote::RemoteExecConfig;
+pub use sync::sync_client;
+pub use webhook::{WebhookInbox, WebhookService};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Store(#[from] siphon_store::StoreError),
+    #[error(transparent)]
+    Db(#[from] siphon_db::DbError),
+    #[error(transparent)]
+    Durable(#[from] siphon_durable::DurableError),
+    #[error(transparent)]
+    Membership(#[from] siphon_store::AuthError),
+    #[error(transparent)]
+    Sandbox(#[from] siphon_sandbox::SandboxError),
+    #[error(transparent)]
+    Agent(#[from] octoii_core::agent::AgentError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("initialize a local profile with octoii init")]
+    Uninitialized,
+    #[error("the local identity file has an invalid format")]
+    InvalidIdentity,
+    #[error("thread {0} does not exist")]
+    UnknownThread(String),
+    #[error("artifact {0} does not exist")]
+    UnknownArtifact(String),
+    #[error("artifact file {0} does not exist")]
+    UnknownArtifactFile(String),
+    #[error("workspace {0} does not exist")]
+    UnknownWorkspace(String),
+    #[error("the requested workspace is registered to device {0}")]
+    RemoteWorkspace(String),
+    #[error("no live execution service is configured for {0}")]
+    MissingProvider(String),
+    #[error("a workspace must be a directory outside the local profile")]
+    InvalidWorkspace,
+    #[error("the active tool runtime does not support this target")]
+    UnsupportedTarget,
+    #[error(transparent)]
+    Provider(#[from] octoii_core::llm::LlmError),
+    #[error(transparent)]
+    Route(#[from] octoii_core::routing::RoutingError),
+    #[error("invalid configured tool service: {0}")]
+    InvalidService(&'static str),
+    #[error(transparent)]
+    Tools(#[from] octoii_tools::Error),
+    #[error("use an HTTP(S), WebSocket, or tcp://IP:PORT sync endpoint")]
+    InvalidSyncEndpoint,
+    #[error(transparent)]
+    Sync(#[from] octoii_edge::EdgeError),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

@@ -1,3 +1,684 @@
-fn main() {
-    println!("octoii-cli v0.0.1");
+use std::collections::VecDeque;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::net::SocketAddr;
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use octoii_core::agent::{
+    ApprovalDecision, ApprovalKind, ApprovalResolution, InboxItem, MessagePart, ThreadEvent,
+    UserMessage,
+};
+use octoii_core::catalog::ThreadSummary;
+use octoii_core::stream::{LiveEvent, LiveRecvError};
+use octoii_daemon::{
+    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, RemoteExecConfig,
+};
+use siphon_store::DeviceId;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(version, about = "Local-first personal assistant")]
+struct Cli {
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize your local identity and encrypted store.
+    Init,
+    /// Create a thread.
+    New {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value = "gpt-4.1-mini")]
+        model: String,
+        #[arg(long, default_value = "New thread")]
+        title: String,
+    },
+    /// Open a thread or send a message.
+    Chat {
+        thread_id: String,
+        message: Option<String>,
+        /// Save inputs for a later execution session.
+        #[arg(long)]
+        queue: bool,
+    },
+    /// List threads.
+    Threads,
+    /// Inspect a thread's durable views.
+    Views {
+        thread_id: String,
+        #[command(flatten)]
+        artifact: ArtifactArgs,
+    },
+    /// Search thread titles.
+    Search { query: String },
+    /// Manage encrypted provider credentials.
+    Secrets {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    /// List devices registered with the local profile.
+    Devices {
+        #[command(subcommand)]
+        command: Option<DeviceCommand>,
+    },
+    /// Synchronize encrypted scopes with a trusted endpoint.
+    Sync {
+        endpoint: String,
+        #[arg(long)]
+        continuous: bool,
+    },
+    /// Start a headless worker for the local profile.
+    Daemon {
+        #[arg(long, value_name = "URL")]
+        sync: Option<String>,
+        #[command(flatten)]
+        remote: RemoteArgs,
+        #[arg(long, value_name = "LOOPBACK:PORT")]
+        webhook_listen: Option<SocketAddr>,
+    },
+}
+
+#[derive(Args)]
+struct RemoteArgs {
+    #[arg(long, requires_all = ["remote_workspace", "remote_cert", "remote_key", "remote_client_ca"])]
+    remote_listen: Option<SocketAddr>,
+    #[arg(long, requires = "remote_listen")]
+    remote_workspace: Option<String>,
+    #[arg(long, requires = "remote_listen")]
+    remote_cert: Option<PathBuf>,
+    #[arg(long, requires = "remote_listen")]
+    remote_key: Option<PathBuf>,
+    #[arg(long, requires = "remote_listen")]
+    remote_client_ca: Option<PathBuf>,
+}
+
+impl RemoteArgs {
+    fn config(self) -> Option<RemoteExecConfig> {
+        Some(RemoteExecConfig {
+            listen: self.remote_listen?,
+            workspace_id: self.remote_workspace?,
+            server_certificate: self.remote_cert?,
+            server_key: self.remote_key?,
+            client_ca: self.remote_client_ca?,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// Display the public key used to verify signed rosters.
+    Authority,
+    /// Write a binary Siphon roster to standard output for hub provisioning.
+    Roster {
+        thread_id: Option<String>,
+        #[arg(long, conflicts_with = "thread_id")]
+        memory: bool,
+    },
+}
+
+#[derive(Args)]
+struct ArtifactArgs {
+    /// Read a file from the specified artifact.
+    #[arg(long, requires = "file")]
+    artifact: Option<String>,
+    #[arg(long, requires = "artifact")]
+    file: Option<String>,
+    #[arg(long, default_value_t = 0, requires = "artifact")]
+    offset: u64,
+    #[arg(long, default_value_t = 1024 * 1024, requires = "artifact", value_parser = clap::value_parser!(u64).range(1..=64 * 1024 * 1024))]
+    limit: u64,
+    /// Lazily fetch missing encrypted chunks from this hub.
+    #[arg(long, requires = "artifact")]
+    hub: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Save a credential read from standard input.
+    Set { name: String },
+    /// List credential names.
+    List,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(io::stderr)
+        .init();
+    if let Err(error) = run(Cli::parse()).await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let directory = data_dir(cli.data_dir)?;
+    if matches!(cli.command, Command::Init) {
+        let profile = LocalProfile::init(&directory).await?;
+        println!("{}", hex::encode(profile.device_id().0));
+        return Ok(());
+    }
+    let profile = LocalProfile::open(&directory)?;
+    match cli.command {
+        Command::Init => unreachable!(),
+        Command::New {
+            workspace,
+            model,
+            title,
+        } => {
+            let thread = profile
+                .create_thread(NewThread {
+                    title,
+                    model,
+                    workspace,
+                })
+                .await?;
+            println!("{}", thread.id);
+        }
+        Command::Chat {
+            thread_id,
+            message,
+            queue,
+        } => {
+            let node = Node::new(
+                profile,
+                NodeConfig {
+                    lease: NonZeroU64::new(2_000).expect("positive chat lease"),
+                },
+            );
+            let mode = if queue {
+                ChatMode::Queued
+            } else {
+                ChatMode::Live
+            };
+            Box::pin(chat(&node, &thread_id, message, mode)).await?;
+        }
+        Command::Threads => print_threads(profile.threads().await?),
+        Command::Views {
+            thread_id,
+            artifact,
+        } => {
+            Box::pin(views(&profile, &thread_id, artifact)).await?;
+        }
+        Command::Search { query } => print_threads(profile.search(&query).await?),
+        Command::Secrets { command } => match command {
+            SecretCommand::Set { name } => {
+                let value = read_secret()?;
+                profile.set_secret(&name, value).await?;
+            }
+            SecretCommand::List => {
+                for name in profile.secret_names().await? {
+                    println!("{name}");
+                }
+            }
+        },
+        Command::Devices {
+            command: Some(DeviceCommand::Authority),
+        } => {
+            println!("{}", hex::encode(profile.authority_id().0));
+        }
+        Command::Devices {
+            command: Some(DeviceCommand::Roster { thread_id, memory }),
+        } => {
+            let id = match (thread_id, memory) {
+                (Some(thread), _) => profile.thread(&thread).await?.scope_id,
+                (None, true) => octoii_core::memory::memory_scope_id(profile.authority_id()),
+                (None, false) => profile.catalog().id(),
+            };
+            io::stdout()
+                .lock()
+                .write_all(&profile.roster(id)?.encode()?)?;
+        }
+        Command::Devices { command: None } => {
+            let roster = profile.roster(profile.catalog().id())?;
+            for device in profile.devices().await? {
+                if roster.devices.contains_key(&device.id) {
+                    println!(
+                        "{}\t{}\t{}",
+                        hex::encode(device.id.0),
+                        device.name,
+                        device.os
+                    );
+                }
+            }
+        }
+        Command::Sync {
+            endpoint,
+            continuous,
+        } => {
+            let client = octoii_daemon::sync_client(&endpoint)?;
+            if continuous {
+                tokio::select! {
+                    result = Box::pin(sync_loop(&profile, &client)) => result?,
+                    interrupted = tokio::signal::ctrl_c() => interrupted?,
+                }
+            } else {
+                Box::pin(profile.sync(&client)).await?;
+            }
+        }
+        Command::Daemon {
+            sync,
+            remote,
+            webhook_listen,
+        } => Box::pin(daemon(profile, sync, remote.config(), webhook_listen)).await?,
+    }
+    Ok(())
+}
+
+async fn views(profile: &LocalProfile, thread: &str, args: ArtifactArgs) -> Result<()> {
+    if let (Some(artifact), Some(path)) = (args.artifact, args.file) {
+        let hub = args
+            .hub
+            .as_deref()
+            .map(octoii_daemon::sync_client)
+            .transpose()?;
+        let bytes = profile
+            .read_artifact_file(
+                thread,
+                &artifact,
+                &path,
+                (args.offset, usize::try_from(args.limit)?),
+                hub.as_ref(),
+            )
+            .await?;
+        io::stdout().lock().write_all(&bytes)?;
+    } else {
+        for view in profile.views(thread).await? {
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        }
+    }
+    Ok(())
+}
+
+fn data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    explicit
+        .or_else(|| std::env::var_os("OCTOII_HOME").map(Into::into))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".octoii")))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "specify --data-dir or OCTOII_HOME").into()
+        })
+}
+
+fn print_threads(threads: Vec<ThreadSummary>) {
+    for thread in threads {
+        println!("{}\t{:?}\t{}", thread.id, thread.status, thread.title);
+    }
+}
+
+fn read_secret() -> Result<String> {
+    let stdin = io::stdin();
+    let mut value = if stdin.is_terminal() {
+        rpassword::prompt_password("Secret: ")?
+    } else {
+        let mut buf = String::new();
+        stdin.lock().read_to_string(&mut buf)?;
+        buf
+    };
+    value.truncate(value.trim_end_matches(['\r', '\n']).len());
+    if value.is_empty() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "provide a non-empty secret").into(),
+        );
+    }
+    Ok(value)
+}
+
+enum ChatMode {
+    Queued,
+    Live,
+}
+
+enum Input {
+    Item(InboxItem),
+    Exit,
+    Skip,
+}
+
+async fn chat(node: &Node, thread: &str, message: Option<String>, mode: ChatMode) -> Result<()> {
+    let device = node.profile().device_id();
+    let open = match mode {
+        ChatMode::Live => Some(node.open_chat(thread).await?),
+        ChatMode::Queued => None,
+    };
+    let mut session = match &open {
+        Some(open) => Some(Box::pin(node.chat_session(open)).await?),
+        None => None,
+    };
+    if let Some(input) = message {
+        return handle_chat_input(node, thread, parse_input(&input, device)?, session.as_mut())
+            .await
+            .map(|_| ());
+    }
+    for (_, event) in node.profile().history(thread).await? {
+        show_event(event);
+    }
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        if stdin.is_terminal() {
+            print!("> ");
+            io::stdout().flush()?;
+        }
+        let Some(line) = lines.next().transpose()? else {
+            return Ok(());
+        };
+        let input = parse_input(&line, device)?;
+        if !handle_chat_input(node, thread, input, session.as_mut()).await? {
+            return Ok(());
+        }
+    }
+}
+
+fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Input::Skip);
+    }
+    let (command, args) = text.split_once(' ').unwrap_or((text, ""));
+    let message = |value: &str| UserMessage {
+        parts: vec![MessagePart::Text(value.into())],
+        active_view: None,
+        sender_device: device,
+    };
+    let item = match command {
+        "/exit" | "/quit" => return Ok(Input::Exit),
+        "/cancel" => InboxItem::Cancel,
+        "/steer" if !args.is_empty() => InboxItem::Steer(message(args)),
+        "/steer" => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage /steer TEXT").into());
+        }
+        "/approve" | "/deny" => {
+            let (id, answer) = args.split_once(' ').unwrap_or((args, ""));
+            if id.is_empty() {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidInput, "provide the approval ID").into(),
+                );
+            }
+            let decision = if command == "/approve" {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Deny
+            };
+            InboxItem::ResolveApproval(ApprovalResolution {
+                id: id.into(),
+                decision,
+                answer: (!answer.is_empty()).then(|| answer.into()),
+            })
+        }
+        _ => InboxItem::SubmitMessage(message(text)),
+    };
+    Ok(Input::Item(item))
+}
+
+async fn handle_chat_input(
+    node: &Node,
+    thread: &str,
+    input: Input,
+    session: Option<&mut ChatSession<'_>>,
+) -> Result<bool> {
+    let item = match input {
+        Input::Item(item) => item,
+        Input::Exit => return Ok(false),
+        Input::Skip => return Ok(true),
+    };
+    match session {
+        None => {
+            node.queue(thread, item).await?;
+            println!("Queued");
+        }
+        Some(session) => stream_chat(node, session, item).await?,
+    }
+    Ok(true)
+}
+
+#[derive(Default)]
+struct StreamingOutput {
+    current: String,
+    completed: VecDeque<String>,
+}
+
+impl StreamingOutput {
+    fn finish_line(&mut self) -> String {
+        if !self.current.is_empty() {
+            println!();
+        }
+        std::mem::take(&mut self.current)
+    }
+}
+
+async fn stream_chat(node: &Node, session: &mut ChatSession<'_>, item: InboxItem) -> Result<()> {
+    let mut live = node.live().subscribe();
+    let mut work = Box::pin(session.submit(item));
+    let mut output = StreamingOutput::default();
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut work => break outcome?,
+            event = live.recv() => match event {
+                Ok(event) => show_live(&mut output, event)?,
+                Err(LiveRecvError::Empty | LiveRecvError::Lagged(_)) => {},
+                Err(LiveRecvError::Closed) => break work.await?,
+            },
+        }
+    };
+    loop {
+        match live.try_recv() {
+            Ok(event) => show_live(&mut output, event)?,
+            Err(LiveRecvError::Lagged(_)) => {}
+            Err(LiveRecvError::Empty | LiveRecvError::Closed) => break,
+        }
+    }
+    output.finish_line();
+    match outcome {
+        ChatOutcome::Queued => println!("Queued"),
+        ChatOutcome::Complete(events) => {
+            for (_, event) in events {
+                if let ThreadEvent::AssistantTurn(answer) = &event
+                    && output
+                        .completed
+                        .pop_front()
+                        .is_some_and(|streamed| streamed == answer.text)
+                {
+                    continue;
+                }
+                show_event(event);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show_live(output: &mut StreamingOutput, event: LiveEvent) -> Result<()> {
+    match event {
+        LiveEvent::TokenDelta(delta) => {
+            print!("{delta}");
+            io::stdout().flush()?;
+            output.current.push_str(&delta);
+        }
+        LiveEvent::TurnStateChanged { phase } if phase == "llm_finished" => {
+            let completed = output.finish_line();
+            output.completed.push_back(completed);
+        }
+        LiveEvent::TurnStateChanged { phase } if phase == "llm_failed" => {
+            output.finish_line();
+        }
+        LiveEvent::ToolProgress { message, .. } => eprintln!("Running {message}"),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn show_event(event: ThreadEvent) {
+    match event {
+        ThreadEvent::UserMessage { parts, .. } => {
+            for part in parts {
+                if let MessagePart::Text(text) = part {
+                    println!("> {text}");
+                }
+            }
+        }
+        ThreadEvent::AssistantTurn(answer) if !answer.text.is_empty() => {
+            println!("{}", answer.text)
+        }
+        ThreadEvent::ToolResult {
+            tool_name,
+            output,
+            interrupted,
+            ..
+        } => {
+            if interrupted {
+                println!("{tool_name} was interrupted");
+            } else {
+                println!("{tool_name} {output}");
+            }
+        }
+        ThreadEvent::ViewUpdated { view_id, title, .. } => println!("{title} · {view_id}"),
+        ThreadEvent::ApprovalRequested(request) => {
+            match request.kind {
+                ApprovalKind::Question { prompt, .. } => println!("{prompt}"),
+                ApprovalKind::ToolCalls(calls) => {
+                    let tools = calls
+                        .into_iter()
+                        .map(|call| call.call.name)
+                        .collect::<Vec<_>>();
+                    println!("Approve {}", tools.join(", "));
+                }
+            }
+            println!("/approve {} [answer] or /deny {}", request.id, request.id);
+        }
+        ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => {
+            eprintln!("{summary}");
+        }
+        _ => {}
+    }
+}
+
+async fn sync_loop(profile: &LocalProfile, client: &octoii_edge::EdgeSyncClient) -> Result<()> {
+    loop {
+        if let Err(error) = profile.sync(client).await {
+            tracing::warn!(%error, "sync attempt failed");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn daemon(
+    profile: LocalProfile,
+    endpoint: Option<String>,
+    remote: Option<RemoteExecConfig>,
+    webhook_listen: Option<SocketAddr>,
+) -> Result<()> {
+    let client = endpoint
+        .as_deref()
+        .map(octoii_daemon::sync_client)
+        .transpose()?;
+    let (webhook, inbox) = match webhook_listen {
+        Some(address) => {
+            let (service, inbox) = octoii_daemon::WebhookService::bind(address, &profile).await?;
+            (Some(service), Some(inbox))
+        }
+        None => (None, None),
+    };
+    let node = Rc::new(Node::new(profile, NodeConfig::default()));
+    let sync = async {
+        if let Some(client) = client {
+            sync_loop(node.profile(), &client).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let remote = async {
+        if let Some(config) = remote {
+            config.serve(node.profile()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let ingest = async {
+        match webhook {
+            Some(service) => service.serve().await,
+            None => std::future::pending().await,
+        }
+    };
+    let execution = async {
+        let node = Rc::clone(&node);
+        match inbox {
+            Some(inbox) => Box::pin(node.run_with_webhooks(inbox)).await,
+            None => Box::pin(node.run()).await,
+        }
+    };
+    tokio::select! {
+        result = execution => result?,
+        result = ingest => result?,
+        result = sync => result?,
+        result = remote => result?,
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn args(directory: &Path, command: &[&str]) -> Cli {
+        Cli::try_parse_from(
+            ["octoii", "--data-dir", directory.to_str().unwrap()]
+                .into_iter()
+                .chain(command.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_pack_store_reopens_for_each_local_cli_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        run(args(path, &["init"])).await.unwrap();
+        run(args(path, &["new", "--title", "PackStore smoke"]))
+            .await
+            .unwrap();
+        let profile = LocalProfile::open(path).unwrap();
+        let thread = profile.threads().await.unwrap().pop().unwrap();
+        profile
+            .set_secret("test", "hidden-string".into())
+            .await
+            .unwrap();
+        drop(profile);
+        run(args(
+            path,
+            &["chat", &thread.id, "offline message", "--queue"],
+        ))
+        .await
+        .unwrap();
+        run(args(path, &["threads"])).await.unwrap();
+        run(args(path, &["views", &thread.id])).await.unwrap();
+        run(args(path, &["search", "smoke"])).await.unwrap();
+        run(args(path, &["secrets", "list"])).await.unwrap();
+        run(args(path, &["devices"])).await.unwrap();
+        let profile = LocalProfile::open(path).unwrap();
+        assert_eq!(profile.search("smoke").await.unwrap().len(), 1);
+        assert_eq!(profile.secret_names().await.unwrap(), ["test"]);
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let snapshot = scope.snapshot().await.unwrap();
+        let queue = scope
+            .read_range(
+                &snapshot,
+                siphon_db::KeyRange::prefix(octoii_core::schema::INBOX),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue.len(), 1);
+    }
 }

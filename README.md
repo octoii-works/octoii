@@ -16,7 +16,17 @@ A local-first, end-to-end encrypted, multi-device native personal AI Agent built
 - **Device-Aware Capability Routing**: Run LLM reasoning anywhere while routing `read`/`edit`/`shell`/`terminal` transparently via `siphon-sandbox` (`LocalExec` / `RemoteExec`) to the device hosting the workspace.
 - **Zero-Trust E2EE by Default**: Conversations, Views, Artifacts, Memory, and Secrets sync end-to-end encrypted through untrusted relays / Cloudflare R2 + DO or direct iroh P2P.
 
+## Headless development
+
+`cargo run -p octoii-cli -- --help` lists the local commands. Initialize a profile with `octoii init`, create a thread with `octoii new`, and queue a message with `octoii chat <thread-id> <message> --queue`. Configure a provider credential using `octoii secrets set openai` or `octoii secrets set anthropic` before running live chat or the daemon.
+
+Siphon opens a PackStore exclusively. Use one Octoii process per profile and keep each identity directory on its original device. The daemon can replicate its encrypted scopes to a configured hub. The shared ref authority used by the core lease-handoff simulation still needs production wiring for multi-device execution.
+
+Run `cargo run -p octoii-edge --bin octoii-hub -- --help` for the standalone relay. Provision it with the public key from `octoii devices authority` and the current signed Catalog, Memory, and Thread rosters from `octoii devices roster`.
+
+The optional `octoii daemon --webhook-listen 127.0.0.1:PORT` endpoint accepts JSON at `POST /webhook` with the bearer token stored as the `webhook` secret. Use a TLS reverse proxy to accept requests from outside the host.
+
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete 0→1 architecture: Siphon Scope schemas, `AgentMachine`, dual-channel streaming vs durability, multi-device capability routing, refined tool surface, unified `View`/`ViewRef`, Octara UI binding, workspace layout, and O1–O4 roadmap.
-- `docs/IMPLEMENTATION_SPEC.md` *(planned immediately after Siphon v1 public APIs stabilize)* — Exact Rust types, KV binary schemas, Octara signal bindings, and milestone acceptance checklists.
+- [docs/IMPLEMENTATION_SPEC.md](docs/IMPLEMENTATION_SPEC.md) — Scope schemas, O1 and O2 contracts, and milestone acceptance checks.
