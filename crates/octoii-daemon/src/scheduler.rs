@@ -1,52 +1,406 @@
 //! Multi-thread leases and always-on observers belong to the host.
-use crate::{Result, WebhookInbox, observer::GitHubObserver};
-use octoii_runtime::Node;
+use crate::{HostExecution, LocalProfile, Result, WebhookInbox, observer::GitHubObserver};
+use octoii_core::catalog::ThreadSummary;
+use octoii_edge::EdgeSyncClient;
+use octoii_runtime::{NodeConfig, hosting::Node};
 use std::{collections::BTreeSet, rc::Rc, time::Duration};
 use tokio::task::{JoinSet, LocalSet};
 
 pub struct Daemon {
     node: Rc<Node>,
 }
+
+type Workers = JoinSet<(String, Result<()>)>;
+
 impl Daemon {
-    pub fn new(node: Rc<Node>) -> Self {
-        Self { node }
+    pub fn new(profile: LocalProfile, hub: Option<EdgeSyncClient>) -> Self {
+        let mut node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
+        if let Some(hub) = hub {
+            node = node.with_hub(hub);
+        }
+        Self {
+            node: Rc::new(node),
+        }
     }
-    pub async fn run(self) -> Result<()> {
+    pub fn profile(&self) -> &LocalProfile {
+        self.node.profile()
+    }
+    pub async fn run(&self) -> Result<()> {
         LocalSet::new().run_until(self.serve(None)).await
     }
-    pub async fn run_with_webhooks(self, inbox: WebhookInbox) -> Result<()> {
+    pub async fn run_with_webhooks(&self, inbox: WebhookInbox) -> Result<()> {
         LocalSet::new().run_until(self.serve(Some(inbox))).await
     }
-    async fn serve(self, mut webhooks: Option<WebhookInbox>) -> Result<()> {
+    async fn serve(&self, webhooks: Option<WebhookInbox>) -> Result<()> {
+        tokio::select! {
+            result = self.schedule(webhooks) => result,
+            () = self.sync() => Ok(()),
+        }
+    }
+
+    async fn sync(&self) {
+        loop {
+            if let Err(error) = self.node.sync_for_scheduler().await {
+                tracing::warn!(%error, "daemon sync attempt failed");
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn schedule(&self, mut webhooks: Option<WebhookInbox>) -> Result<()> {
         let mut running = BTreeSet::new();
         let mut workers = JoinSet::new();
         let mut pollers = JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let observer = GitHubObserver::new()?;
         let mut poll = tokio::time::interval(Duration::from_secs(30));
         loop {
             tokio::select! {
-                _=tick.tick()=>{for summary in self.node.profile().threads().await? {if summary.archived||!running.insert(summary.id.clone()){continue;}let node=Rc::clone(&self.node);workers.spawn_local(async move {let result=node.run_thread(&summary.id).await;(summary.id,result)});}},
-                _=poll.tick(),if pollers.is_empty()=>{
-                    let node=Rc::clone(&self.node);let observer=observer.clone();
-                    pollers.spawn_local(async move {
-                        for summary in node.profile().threads().await? {
-                            let scope=node.open_thread(&summary.id).await?;
-                            for signal in observer.poll(node.profile(),&scope.scope).await? {node.deliver_signal(signal).await?;}
-                        }
-                        Ok::<(),crate::Error>(())
-                    });
+                _ = tick.tick() => {
+                    self.activate_ready_threads(&mut running, &mut workers).await?;
                 },
-                Some(result)=pollers.join_next(),if !pollers.is_empty()=>{match result {Ok(Ok(()))=>{},Ok(Err(error))=>tracing::warn!(%error,"watch observer stopped this pass"),Err(error)=>tracing::warn!(%error,"watch observer task failed")}},
-                request=crate::webhook::next(&mut webhooks)=>{let Some(request)=request else{webhooks=None;continue;};let accepted=self.webhook(request.event).await;let _=request.accepted.send(accepted.is_ok());},
-                Some(result)=workers.join_next(),if !workers.is_empty()=>{let(id,result)=result.map_err(std::io::Error::other)?;running.remove(&id);if let Err(error)=result {tracing::warn!(%error,"thread worker stopped");}}
+                _ = poll.tick(), if pollers.is_empty() => {
+                    pollers.spawn_local(poll_watches(Rc::clone(&self.node), observer.clone()));
+                },
+                Some(result) = pollers.join_next() => match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::warn!(%error, "watch observer stopped this pass"),
+                    Err(error) => tracing::warn!(%error, "watch observer task failed"),
+                },
+                request = crate::webhook::next(&mut webhooks) => {
+                    let Some(request) = request else { webhooks = None; continue };
+                    let accepted = self.webhook(request.event).await;
+                    let _ = request.accepted.send(accepted.is_ok());
+                },
+                Some(result) = workers.join_next() => {
+                    let (id, result) = result.map_err(std::io::Error::other)?;
+                    running.remove(&id);
+                    if let Err(error) = result {
+                        tracing::warn!(thread = %id, %error, "thread worker stopped");
+                    }
+                }
             }
         }
     }
+
+    async fn activate_ready_threads(
+        &self,
+        running: &mut BTreeSet<String>,
+        workers: &mut Workers,
+    ) -> Result<()> {
+        for summary in self.node.profile().threads().await? {
+            if summary.archived || running.contains(&summary.id) {
+                continue;
+            }
+            match self.node.thread_needs_worker(summary.scope_id).await {
+                Ok(true) => {
+                    running.insert(summary.id.clone());
+                    self.activate(summary, workers);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(thread = %summary.id, %error, "thread inspection failed")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn activate(&self, summary: ThreadSummary, workers: &mut Workers) {
+        let node = Rc::clone(&self.node);
+        workers.spawn_local(async move {
+            let result = node.run_pending_thread(&summary.id).await;
+            (summary.id, result)
+        });
+    }
+
     async fn webhook(&self, event: serde_json::Value) -> Result<()> {
         for signal in crate::webhook::matched_signals(self.node.profile(), event).await? {
             self.node.deliver_signal(signal).await?;
         }
         Ok(())
+    }
+}
+
+async fn poll_watches(node: Rc<Node>, observer: GitHubObserver) -> Result<()> {
+    for summary in node.profile().threads().await? {
+        if summary.archived {
+            continue;
+        }
+        let scope = node.profile().scope(summary.scope_id)?;
+        for signal in observer.poll(node.profile(), &scope).await? {
+            node.deliver_signal(signal).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        num::NonZeroU64,
+        path::{Path, PathBuf},
+    };
+
+    use bytes::Bytes;
+    use octoii_core::{
+        agent::{
+            AgentMachine, AgentToolPolicy, InboxItem, LLM_EFFECT_KIND, ThreadEvent,
+            ToolEffectOutput, ToolWait, UserMessage, WatchDirective, WatchRecord, WatchTrigger,
+            drain_inbox,
+        },
+        extension::LocalFuture,
+        llm::{LlmResponse, ToolCall},
+        permissions::{Effect, Mode},
+        routing::DeviceSelector,
+        schema::{ThreadMeta, encode},
+    };
+    use octoii_runtime::{ExecutionHost, NewThread, WorkspaceTools};
+    use siphon_durable::{Clock, DurableEngine, EffectId, EffectRunner, Step};
+    use siphon_store::ScopeId;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CountingHost {
+        captures: RefCell<Vec<PathBuf>>,
+    }
+    impl ExecutionHost for CountingHost {
+        fn workspace<'a>(
+            &'a self,
+            profile: &'a LocalProfile,
+            metadata: &'a ThreadMeta,
+            prepared: Option<&'a Path>,
+        ) -> LocalFuture<'a, WorkspaceTools> {
+            Box::pin(async move {
+                let tools = HostExecution.workspace(profile, metadata, prepared).await?;
+                self.captures
+                    .borrow_mut()
+                    .push(tools.shell_capture.as_ref().unwrap().root().into());
+                Ok(tools)
+            })
+        }
+    }
+
+    struct ArmTimer(u64);
+    impl EffectRunner for ArmTimer {
+        async fn run(
+            &self,
+            _: ScopeId,
+            _: EffectId,
+            kind: Bytes,
+            _: Bytes,
+        ) -> std::result::Result<Bytes, Bytes> {
+            Ok(match kind.as_ref() {
+                LLM_EFFECT_KIND => encode(&LlmResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "timer".into(),
+                        name: "watch".into(),
+                        arguments: serde_json::Value::Null,
+                    }],
+                    ..LlmResponse::default()
+                })
+                .unwrap(),
+                b"tool.watch" => encode(&ToolEffectOutput {
+                    watches: vec![WatchDirective::Register(WatchRecord {
+                        id: "wake".into(),
+                        trigger: WatchTrigger::Timer { at: self.0 },
+                        reason: "scheduled continuation".into(),
+                    })],
+                    wait: Some(ToolWait::Dormant),
+                    ..ToolEffectOutput::default()
+                })
+                .unwrap(),
+                kind => panic!("unexpected timer registration effect {kind:?}"),
+            })
+        }
+    }
+
+    async fn next_worker(running: &mut BTreeSet<String>, workers: &mut Workers) -> String {
+        let (id, result) = tokio::time::timeout(Duration::from_secs(5), workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        result.unwrap();
+        assert!(running.remove(&id));
+        id
+    }
+
+    #[tokio::test]
+    async fn starts_sessions_only_for_inbox_or_due_alarm_and_drops_resources_at_quiescence() {
+        LocalSet::new()
+            .run_until(async {
+                let home = tempfile::tempdir().unwrap();
+                let workspace = home.path().join("workspace");
+                std::fs::create_dir(&workspace).unwrap();
+                let profile = LocalProfile::init(&home.path().join("profile"))
+                    .await
+                    .unwrap();
+                let (idle, queued, timer) = (
+                    new_thread(&profile, &workspace, "historical").await,
+                    new_thread(&profile, &workspace, "new inbox").await,
+                    new_thread(&profile, &workspace, "sleeping alarm").await,
+                );
+                let host = Rc::new(CountingHost::default());
+                let lease = NonZeroU64::new(350).unwrap();
+                let node = Rc::new(Node::new(
+                    profile,
+                    NodeConfig {
+                        lease,
+                        reviewer_model: None,
+                    },
+                    host.clone(),
+                ));
+                let daemon = Daemon { node: node.clone() };
+                let profile = node.profile();
+                let idle_scope = profile.scope(idle.scope_id).unwrap();
+                let timer_scope = profile.scope(timer.scope_id).unwrap();
+                let queued_scope = profile.scope(queued.scope_id).unwrap();
+                let clock = profile.clock();
+                let at = clock.now_ms() + 1500;
+                profile
+                    .enqueue(
+                        &timer.id,
+                        &InboxItem::SubmitMessage(UserMessage {
+                            sender_device: profile.device_id(),
+                            parts: vec![],
+                            active_view: None,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let policy = AgentToolPolicy {
+                    selector: DeviceSelector::Local,
+                    effect: Rc::new(|_| Ok(Effect::Reads)),
+                };
+                let machine = AgentMachine::new([("watch".into(), policy)].into());
+                let mut engine =
+                    DurableEngine::new(&timer_scope, machine, clock, ArmTimer(at), lease);
+                assert!(engine.acquire().await.unwrap().is_some());
+                drain_inbox(&timer_scope, &mut engine, &clock)
+                    .await
+                    .unwrap();
+                assert_eq!(engine.step().await.unwrap(), Step::Signal);
+                assert_eq!(engine.step().await.unwrap(), Step::Effect);
+                assert_eq!(engine.step().await.unwrap(), Step::Effect);
+                assert_eq!(engine.step().await.unwrap(), Step::Idle);
+                drop(engine);
+
+                let mut workers = JoinSet::new();
+                let mut running = BTreeSet::new();
+                daemon
+                    .activate_ready_threads(&mut running, &mut workers)
+                    .await
+                    .unwrap();
+                assert!(workers.is_empty());
+                assert!(host.captures.borrow().is_empty());
+                assert!(
+                    idle_scope
+                        .reader()
+                        .snapshot()
+                        .await
+                        .unwrap()
+                        .head()
+                        .unwrap()
+                        .lease
+                        .is_none()
+                );
+
+                profile
+                    .enqueue(&queued.id, &InboxItem::Cancel)
+                    .await
+                    .unwrap();
+                daemon
+                    .activate_ready_threads(&mut running, &mut workers)
+                    .await
+                    .unwrap();
+                assert_eq!(running, [queued.id.clone()].into());
+                assert_eq!(next_worker(&mut running, &mut workers).await, queued.id);
+                assert_eq!(host.captures.borrow().len(), 1);
+                assert!(
+                    !host.captures.borrow()[0].exists(),
+                    "session retained its capture directory"
+                );
+                assert!(
+                    profile
+                        .history(&queued.id)
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|(_, event)| matches!(event, ThreadEvent::TurnCancelled))
+                );
+                let deadline = queued_scope
+                    .reader()
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .lease
+                    .unwrap()
+                    .expires_at;
+
+                tokio::time::sleep(Duration::from_millis(at.saturating_sub(clock.now_ms()) + 5))
+                    .await;
+                assert!(
+                    clock.now_ms() >= deadline.physical_ms,
+                    "lease outlived its original activation"
+                );
+                assert_eq!(
+                    queued_scope
+                        .reader()
+                        .snapshot()
+                        .await
+                        .unwrap()
+                        .head()
+                        .unwrap()
+                        .lease
+                        .unwrap()
+                        .expires_at,
+                    deadline
+                );
+                daemon
+                    .activate_ready_threads(&mut running, &mut workers)
+                    .await
+                    .unwrap();
+                assert_eq!(running, [timer.id.clone()].into());
+                assert_eq!(next_worker(&mut running, &mut workers).await, timer.id);
+                assert!(profile.history(&timer.id).await.unwrap().iter().any(|(_, event)|
+                matches!(event, ThreadEvent::WatchTriggered { id, .. } if id == "wake")));
+                assert_eq!(host.captures.borrow().len(), 2);
+                assert!(host.captures.borrow().iter().all(|path| !path.exists()));
+                daemon
+                    .activate_ready_threads(&mut running, &mut workers)
+                    .await
+                    .unwrap();
+                assert!(workers.is_empty());
+                assert!(
+                    idle_scope
+                        .reader()
+                        .snapshot()
+                        .await
+                        .unwrap()
+                        .head()
+                        .unwrap()
+                        .lease
+                        .is_none()
+                );
+            })
+            .await;
+    }
+
+    async fn new_thread(profile: &LocalProfile, workspace: &Path, title: &str) -> ThreadSummary {
+        profile
+            .create_thread(NewThread {
+                title: title.into(),
+                model: "fixture/unconfigured".into(),
+                workspace: Some(workspace.into()),
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap()
     }
 }

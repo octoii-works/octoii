@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use octoii_core::agent::{MessagePart, ThreadEvent, read_timeline};
+use octoii_core::agent::{MessagePart, ScriptCheckpoint, ThreadEvent, read_timeline};
 use octoii_core::catalog::catalog_policies;
 use octoii_core::memory::{memory_policies, memory_scope_id};
 use octoii_core::schema::{artifact_key, decode, thread_policies};
@@ -8,7 +8,7 @@ use octoii_edge::{EdgeError, EdgeSyncClient, HubCredential};
 use siphon_db::{BlobCap, BlobStore, DbError, KeyRange, MergePolicies, ScopeSnapshot};
 use siphon_store::StoreError;
 
-use crate::{Error, LocalProfile, LocalScope, Result};
+use crate::{Error, ExecutionScope, LocalProfile, LocalScope, Result};
 
 pub fn sync_client(endpoint: &str) -> Result<EdgeSyncClient> {
     if let Some(address) = endpoint.strip_prefix("tcp://") {
@@ -113,18 +113,52 @@ impl LocalProfile {
             lease.owner == self.device_id() && self.timestamp() < lease.expires_at
         }) {
             let coordinated = self.execution_scope(scope.id(), Some(client))?;
-            let writers = roster.devices.keys().copied().collect::<Vec<_>>();
-            client
-                .merge_proposals(
-                    &coordinated,
-                    &credential,
-                    (&authority.verifier, &authority.membership),
-                    &writers,
-                    self.commit_time(&snapshot)?,
-                    policies,
-                )
-                .await?;
+            self.merge_thread_proposals(&coordinated, client).await?;
         }
+        Ok(())
+    }
+
+    pub(crate) async fn has_unmerged_proposals(
+        &self,
+        scope: &LocalScope,
+        client: &EdgeSyncClient,
+    ) -> Result<bool> {
+        let authority = self.scope_authority(scope.id())?;
+        let roster = &authority.roster;
+        let credential =
+            HubCredential::new(self.sync_signer(), Some(roster.id()?), roster.key_epoch);
+        let writers = roster.devices.keys().copied().collect::<Vec<_>>();
+        Ok(client
+            .has_unmerged_proposals(
+                scope,
+                &credential,
+                (&authority.verifier, &authority.membership),
+                &writers,
+            )
+            .await?)
+    }
+
+    pub(crate) async fn merge_thread_proposals(
+        &self,
+        scope: &ExecutionScope,
+        client: &EdgeSyncClient,
+    ) -> Result<()> {
+        let authority = self.scope_authority(scope.id())?;
+        let roster = &authority.roster;
+        let credential =
+            HubCredential::new(self.sync_signer(), Some(roster.id()?), roster.key_epoch);
+        let writers = roster.devices.keys().copied().collect::<Vec<_>>();
+        let snapshot = scope.reader().snapshot().await?;
+        client
+            .merge_proposals(
+                scope,
+                &credential,
+                (&authority.verifier, &authority.membership),
+                &writers,
+                self.commit_time(&snapshot)?,
+                &thread_policies(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -210,16 +244,15 @@ async fn blob_references(
     snapshot: &ScopeSnapshot,
 ) -> octoii_edge::Result<Vec<BlobCap>> {
     let mut blobs = Vec::new();
-    if let Some(value) = scope
+    for value in scope
         .reader()
-        .get(snapshot, octoii_core::schema::STATE)
+        .range(snapshot, KeyRange::prefix(b"script/"))
         .await?
+        .into_values()
     {
-        let state: octoii_core::agent::AgentState =
-            decode(value.as_ref()).map_err(|_| EdgeError::Protocol("invalid agent state"))?;
-        if let Some(script) = state.active_script_state {
-            blobs.push(script.catalog);
-        }
+        let checkpoint: ScriptCheckpoint =
+            decode(&value).map_err(|_| EdgeError::Protocol("invalid script checkpoint"))?;
+        blobs.extend([checkpoint.source, checkpoint.catalog]);
     }
     for raw in scope
         .reader()

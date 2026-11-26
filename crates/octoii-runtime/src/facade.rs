@@ -1,0 +1,862 @@
+//! Thread-safe application commands backed by a local execution worker.
+
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
+
+use octoii_ai::models::Models;
+use octoii_core::{
+    agent::{ApprovalResolution, InboxItem, UserMessage, submit_inbox},
+    catalog::ThreadSummary,
+    permissions::Mode,
+    stream::LiveReceiver,
+};
+use octoii_edge::EdgeSyncClient;
+use siphon_store::DeviceId;
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet, LocalSet},
+};
+
+use crate::{
+    Error, ExecutionHost, LocalProfile, NewThread, Node, NodeConfig, Result, TurnOutcome,
+    reactive::ReactiveStore,
+    session::{OpenThread, ThreadSession},
+};
+
+const COMMAND_CAPACITY: usize = 64;
+
+pub struct RuntimeConfig {
+    pub directory: PathBuf,
+    pub node: NodeConfig,
+    pub hub: Option<EdgeSyncClient>,
+    pub models: Option<Arc<Models>>,
+}
+
+impl RuntimeConfig {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            node: NodeConfig::default(),
+            hub: None,
+            models: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    commands: mpsc::Sender<Command>,
+    store: ReactiveStore,
+    closed: watch::Receiver<()>,
+    device: DeviceId,
+}
+
+impl RuntimeHandle {
+    /// Open an existing profile. The host factory runs on the worker thread.
+    pub async fn start(
+        config: RuntimeConfig,
+        host: impl FnOnce() -> Box<dyn ExecutionHost> + Send + 'static,
+    ) -> Result<Self> {
+        let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+        let (ready, started) = oneshot::channel();
+        let (running, closed) = watch::channel(());
+        let store = ReactiveStore::default();
+        let projection = store.clone();
+        std::thread::Builder::new()
+            .name("octoii-runtime".into())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        let local = LocalSet::new();
+                        local.block_on(
+                            &runtime,
+                            start_worker(config, host, receiver, projection, ready),
+                        );
+                    }
+                    Err(error) => reply(ready, Err(error.into())),
+                }
+                drop(running);
+            })?;
+        let device = started.await.map_err(|_| Error::RuntimeStopped)??;
+        Ok(Self {
+            commands,
+            store,
+            closed,
+            device,
+        })
+    }
+
+    pub fn reactive(&self) -> ReactiveStore {
+        self.store.clone()
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    pub async fn create_thread(&self, thread: NewThread) -> Result<ThreadSummary> {
+        self.request(|done| Command::Create(thread, done)).await
+    }
+
+    pub async fn create_thread_in_workspace(
+        &self,
+        title: String,
+        model: String,
+        workspace: String,
+        mode: Mode,
+    ) -> Result<ThreadSummary> {
+        self.request(|done| Command::CreateInWorkspace {
+            title,
+            model,
+            workspace,
+            mode,
+            done,
+        })
+        .await
+    }
+
+    pub async fn open_thread(&self, thread: &str) -> Result<ThreadSummary> {
+        self.request(|done| Command::Open(thread.into(), done))
+            .await
+    }
+
+    pub async fn delete_thread(&self, thread: &str) -> Result<()> {
+        self.request(|done| Command::Delete(thread.into(), done))
+            .await
+    }
+
+    pub async fn submit(&self, thread: &str, message: UserMessage) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::SubmitMessage(message)).await
+    }
+
+    pub async fn steer(&self, thread: &str, message: UserMessage) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::Steer(message)).await
+    }
+
+    pub async fn cancel(&self, thread: &str) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::Cancel).await
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        thread: &str,
+        resolution: ApprovalResolution,
+    ) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::ResolveApproval(resolution))
+            .await
+    }
+
+    async fn turn(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
+        self.request(|done| Command::Turn(thread.into(), item, done))
+            .await
+    }
+
+    pub async fn queue(&self, thread: &str, item: InboxItem) -> Result<()> {
+        self.request(|done| Command::Queue(thread.into(), item, done))
+            .await
+    }
+
+    pub async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
+        self.request(|done| Command::FocusThread(thread, done))
+            .await
+    }
+
+    pub async fn focus_view(&self, thread: &str, view: String) -> Result<()> {
+        self.request(|done| Command::FocusView(thread.into(), view, done))
+            .await
+    }
+
+    pub async fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
+        self.request(|done| Command::Search(query.into(), done))
+            .await
+    }
+
+    /// Subscribe to individual live events for clients that render a stream.
+    pub async fn subscribe_live(&self, thread: &str) -> Result<LiveReceiver> {
+        self.request(|done| Command::Live(thread.into(), done))
+            .await
+    }
+
+    pub async fn sync_now(&self) -> Result<()> {
+        self.request(Command::Sync).await
+    }
+
+    /// Drain accepted commands, stop bindings and close the profile.
+    pub async fn shutdown(&self) -> Result<()> {
+        let _ = self.commands.send(Command::Shutdown).await;
+        let _ = self.closed.clone().changed().await;
+        Ok(())
+    }
+
+    async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
+        let (done, answer) = oneshot::channel();
+        self.commands
+            .send(command(done))
+            .await
+            .map_err(|_| Error::RuntimeStopped)?;
+        answer.await.map_err(|_| Error::RuntimeStopped)?
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T>>;
+
+enum Command {
+    Create(NewThread, Reply<ThreadSummary>),
+    CreateInWorkspace {
+        title: String,
+        model: String,
+        workspace: String,
+        mode: Mode,
+        done: Reply<ThreadSummary>,
+    },
+    Open(String, Reply<ThreadSummary>),
+    Delete(String, Reply<()>),
+    Turn(String, InboxItem, Reply<TurnOutcome>),
+    Queue(String, InboxItem, Reply<()>),
+    FocusThread(Option<String>, Reply<()>),
+    FocusView(String, String, Reply<()>),
+    Search(String, Reply<Vec<ThreadSummary>>),
+    Live(String, Reply<LiveReceiver>),
+    Sync(Reply<()>),
+    Shutdown,
+}
+
+enum ThreadCommand {
+    Turn(InboxItem, Reply<TurnOutcome>),
+    Queue(InboxItem, Reply<()>),
+    Delete(Reply<()>),
+}
+
+fn reply<T>(done: Reply<T>, result: Result<T>) {
+    let _ = done.send(result);
+}
+
+async fn start_worker(
+    config: RuntimeConfig,
+    host: impl FnOnce() -> Box<dyn ExecutionHost>,
+    commands: mpsc::Receiver<Command>,
+    store: ReactiveStore,
+    ready: Reply<DeviceId>,
+) {
+    let profile = match LocalProfile::open(&config.directory).await {
+        Ok(profile) => profile,
+        Err(error) => return reply(ready, Err(error)),
+    };
+    let device = profile.device_id();
+    let mut node = Node::new(profile, config.node, Rc::from(host()));
+    if let Some(hub) = config.hub {
+        node = node.with_hub(hub);
+    }
+    if let Some(models) = config.models {
+        node = node.with_models(models);
+    }
+    let node = Rc::new(node);
+    let (catalog_ready, initialized) = oneshot::channel();
+    let catalog = tokio::task::spawn_local({
+        let node = Rc::clone(&node);
+        let store = store.clone();
+        async move {
+            match store
+                .prepare_catalog_binding(node.profile().catalog().reader())
+                .await
+            {
+                Ok(binding) => {
+                    reply(catalog_ready, Ok(()));
+                    if let Err(error) = binding.await {
+                        tracing::warn!(%error, "catalog projection stopped");
+                    }
+                }
+                Err(error) => reply(catalog_ready, Err(error)),
+            }
+        }
+    });
+    match initialized.await {
+        Ok(Ok(())) => reply(ready, Ok(device)),
+        Ok(Err(error)) => return reply(ready, Err(error)),
+        Err(_) => return reply(ready, Err(Error::RuntimeStopped)),
+    }
+    Worker {
+        node,
+        store,
+        bindings: BTreeMap::new(),
+        sessions: BTreeMap::new(),
+        tasks: JoinSet::new(),
+    }
+    .serve(commands)
+    .await;
+    catalog.abort();
+    let _ = catalog.await;
+}
+
+struct Worker {
+    node: Rc<Node>,
+    store: ReactiveStore,
+    bindings: BTreeMap<String, JoinHandle<()>>,
+    sessions: BTreeMap<String, mpsc::Sender<ThreadCommand>>,
+    tasks: JoinSet<()>,
+}
+
+impl Worker {
+    async fn serve(mut self, mut commands: mpsc::Receiver<Command>) {
+        while let Some(command) = commands.recv().await {
+            while let Some(result) = self.tasks.try_join_next() {
+                log_task_result(result);
+            }
+            match command {
+                Command::Create(thread, done) => {
+                    reply(done, self.node.profile().create_thread(thread).await);
+                }
+                Command::CreateInWorkspace {
+                    title,
+                    model,
+                    workspace,
+                    mode,
+                    done,
+                } => {
+                    reply(
+                        done,
+                        self.node
+                            .profile()
+                            .create_thread_in_workspace(title, model, &workspace, mode)
+                            .await,
+                    );
+                }
+                Command::Open(thread, done) => reply(done, self.open(&thread).await),
+                Command::Delete(thread, done) => reply(done, self.delete(&thread).await),
+                Command::Turn(thread, item, done) => {
+                    self.dispatch(&thread, ThreadCommand::Turn(item, done))
+                        .await;
+                }
+                Command::Queue(thread, item, done) => {
+                    if self.sessions.contains_key(&thread) {
+                        self.dispatch(&thread, ThreadCommand::Queue(item, done))
+                            .await;
+                    } else {
+                        reply(done, self.node.queue(&thread, &item).await);
+                    }
+                }
+                Command::FocusThread(thread, done) => {
+                    let result = match &thread {
+                        Some(id) => self.open(id).await.map(|_| ()),
+                        None => Ok(()),
+                    };
+                    reply(done, result.and_then(|()| self.store.focus_thread(thread)));
+                }
+                Command::FocusView(thread, view, done) => {
+                    let result = self.open(&thread).await;
+                    reply(
+                        done,
+                        result.and_then(|_| self.store.focus_view(thread, view)),
+                    );
+                }
+                Command::Search(query, done) => {
+                    reply(done, self.node.profile().search(&query).await)
+                }
+                Command::Live(thread, done) => {
+                    let opened = self.open(&thread).await;
+                    reply(done, opened.map(|_| self.node.live(&thread).subscribe()));
+                }
+                Command::Sync(done) => {
+                    let node = Rc::clone(&self.node);
+                    self.tasks
+                        .spawn_local(async move { reply(done, node.sync_now().await) });
+                }
+                Command::Shutdown => commands.close(),
+            }
+        }
+        self.sessions.clear();
+        while let Some(result) = self.tasks.join_next().await {
+            log_task_result(result);
+        }
+        for binding in self.bindings.values() {
+            binding.abort();
+        }
+        for binding in self.bindings.into_values() {
+            let _ = binding.await;
+        }
+    }
+
+    async fn open(&mut self, thread: &str) -> Result<ThreadSummary> {
+        let summary = self.node.profile().thread(thread).await?;
+        if self
+            .bindings
+            .get(thread)
+            .is_some_and(|binding| !binding.is_finished())
+        {
+            return Ok(summary);
+        }
+        let scope = self.node.profile().scope(summary.scope_id)?;
+        let live = self.node.live(thread);
+        let store = self.store.clone();
+        let thread = thread.to_owned();
+        let (ready, initialized) = oneshot::channel();
+        let binding = tokio::task::spawn_local({
+            let thread = thread.clone();
+            async move {
+                match store
+                    .prepare_thread_binding(&thread, scope.reader(), &live)
+                    .await
+                {
+                    Ok(binding) => {
+                        reply(ready, Ok(()));
+                        if let Err(error) = binding.await {
+                            tracing::warn!(%thread, %error, "thread projection stopped");
+                        }
+                    }
+                    Err(error) => reply(ready, Err(error)),
+                }
+            }
+        });
+        initialized.await.map_err(|_| Error::RuntimeStopped)??;
+        self.bindings.insert(thread, binding);
+        Ok(summary)
+    }
+
+    async fn dispatch(&mut self, thread: &str, command: ThreadCommand) {
+        let result = self.open(thread).await;
+        if let Err(error) = result {
+            command.fail(error);
+            return;
+        }
+        if self
+            .sessions
+            .get(thread)
+            .is_none_or(mpsc::Sender::is_closed)
+        {
+            let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
+            self.sessions.insert(thread.into(), commands);
+            self.tasks
+                .spawn_local(serve_thread(Rc::clone(&self.node), thread.into(), receiver));
+        }
+        if let Err(error) = self.sessions[thread].send(command).await {
+            error.0.fail(Error::RuntimeStopped);
+        }
+    }
+
+    async fn delete(&mut self, thread: &str) -> Result<()> {
+        let (done, answer) = oneshot::channel();
+        self.dispatch(thread, ThreadCommand::Delete(done)).await;
+        let result = answer.await.map_err(|_| Error::RuntimeStopped)?;
+        self.sessions.remove(thread);
+        result?;
+        if let Some(binding) = self.bindings.remove(thread) {
+            binding.abort();
+            let _ = binding.await;
+        }
+        self.node.forget_live(thread);
+        self.store.remove_thread(thread)
+    }
+}
+
+fn log_task_result(result: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "runtime task stopped");
+    }
+}
+
+impl ThreadCommand {
+    fn fail(self, error: Error) {
+        match self {
+            Self::Turn(_, done) => reply(done, Err(error)),
+            Self::Queue(_, done) | Self::Delete(done) => reply(done, Err(error)),
+        }
+    }
+}
+
+async fn serve_thread(node: Rc<Node>, thread: String, mut commands: mpsc::Receiver<ThreadCommand>) {
+    let Some(first) = commands.recv().await else {
+        return;
+    };
+    let open = match node.open_thread(&thread).await {
+        Ok(open) => open,
+        Err(error) => return first.fail(error),
+    };
+    let mut session = match node.thread_session(&open).await {
+        Ok(session) => session,
+        Err(error) => return first.fail(error),
+    };
+    let mut command = first;
+    loop {
+        match command {
+            ThreadCommand::Turn(item, done) => {
+                if let Some(delete) =
+                    run_turn(&node, &open, &mut session, &mut commands, item, done).await
+                {
+                    command = ThreadCommand::Delete(delete);
+                    continue;
+                }
+            }
+            ThreadCommand::Queue(item, done) => reply(done, session.queue(&item).await),
+            ThreadCommand::Delete(done) => {
+                let result = session.delete().await;
+                drop(session);
+                reply(done, result);
+                return;
+            }
+        }
+        let Some(next) = commands.recv().await else {
+            return;
+        };
+        command = next;
+    }
+}
+
+async fn run_turn(
+    node: &Node,
+    thread: &OpenThread,
+    session: &mut ThreadSession<'_>,
+    commands: &mut mpsc::Receiver<ThreadCommand>,
+    item: InboxItem,
+    done: Reply<TurnOutcome>,
+) -> Option<Reply<()>> {
+    let before = match session.begin_turn(&item).await {
+        Ok(Some(before)) => before,
+        Ok(None) => {
+            reply(done, Ok(TurnOutcome::Queued));
+            return None;
+        }
+        Err(error) => {
+            reply(done, Err(error));
+            return None;
+        }
+    };
+    let mut completion = std::pin::pin!(session.finish_turn(before));
+    let mut delete = None;
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            result = &mut completion => break result,
+            command = commands.recv() => {
+                let Some(command) = command else { break completion.await };
+                let enqueue = |item| submit_inbox(&thread.scope, node.profile().timestamp(), item);
+                match command {
+                    ThreadCommand::Turn(item, done) => {
+                        reply(done, enqueue(&item).await.map(|_| TurnOutcome::Queued).map_err(Error::from));
+                    }
+                    ThreadCommand::Queue(item, done) => {
+                        reply(done, enqueue(&item).await.map(|_| ()).map_err(Error::from));
+                    }
+                    ThreadCommand::Delete(done) => {
+                        match enqueue(&InboxItem::Cancel).await {
+                            Ok(_) => delete = Some(done),
+                            Err(error) => reply(done, Err(error.into())),
+                        }
+                        if delete.is_some() {
+                            break completion.await;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    reply(done, outcome);
+    delete
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::node::tests::{TestHost, call, model_fixture, response, user_message, words};
+    use bytes::Bytes;
+    use octoii_core::{
+        agent::{AgentPhase, ApprovalDecision, ThreadEvent},
+        llm::{MockTransport, Transport},
+        permissions::Sandbox,
+    };
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_handle_submits_approves_streams_and_shuts_down_across_threads() {
+        use futures_util::StreamExt;
+        use octoii_core::llm::{Body, TransportError};
+        use std::{sync::Mutex, time::Duration};
+        use tokio::sync::oneshot;
+
+        struct GatedReply {
+            transport: MockTransport,
+            finish: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+        impl Transport for GatedReply {
+            fn send(
+                &self,
+                request: http::Request<Bytes>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<Body>, TransportError>,
+            > {
+                let next = self.transport.send(request);
+                let finish = if self.transport.requests.lock().unwrap().len() == 2 {
+                    self.finish.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Box::pin(async move {
+                    let response = next.await?;
+                    let Some(finish) = finish else {
+                        return Ok(response);
+                    };
+                    let (parts, body) = response.into_parts();
+                    let prefix = Bytes::from_static(b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"streamed result\"}\n\n");
+                    let stream = futures_util::stream::iter([Ok(prefix)]).chain(
+                        futures_util::stream::once(async move {
+                            let _ = finish.await;
+                            body
+                        })
+                        .flatten(),
+                    );
+                    Ok(http::Response::from_parts(parts, Box::pin(stream) as Body))
+                })
+            }
+        }
+
+        fn send_sync<T: Clone + Send + Sync>() {}
+        send_sync::<RuntimeHandle>();
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let device = profile.device_id();
+        drop(profile);
+        let (allow_completion, finish) = oneshot::channel();
+        let fixture = GatedReply {
+            transport: MockTransport::default(),
+            finish: Mutex::new(Some(finish)),
+        };
+        fixture.transport.responses.lock().unwrap().extend([
+            vec![response(call(
+                "question",
+                "question",
+                json!({"prompt":"Continue?"}),
+            ))],
+            vec![response(words("streamed result"))],
+        ]);
+        let (models, references) = model_fixture(Arc::new(fixture));
+        let mut config = RuntimeConfig::new(directory.path().to_owned());
+        config.models = Some(models);
+        let runtime = RuntimeHandle::start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let thread = runtime
+            .create_thread(NewThread {
+                title: "Cross-thread commands".into(),
+                model: references[0].clone(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        runtime.open_thread(&thread.id).await.unwrap();
+        runtime.focus_thread(Some(thread.id.clone())).await.unwrap();
+        runtime.focus_view(&thread.id, "main".into()).await.unwrap();
+        let store = runtime.reactive();
+        let initial = store.snapshot();
+        assert_eq!(initial.foreground.as_deref(), Some(thread.id.as_str()));
+        assert_eq!(initial.focused_views[&thread.id], "main");
+        assert_eq!(
+            initial.threads[&thread.id].meta.as_ref().unwrap().title,
+            thread.title
+        );
+        assert_eq!(
+            runtime.search("cross-thread").await.unwrap()[0].id,
+            thread.id
+        );
+        let mut projection = store.subscribe();
+
+        let submit = tokio::spawn({
+            let runtime = runtime.clone();
+            let thread = thread.id.clone();
+            async move {
+                runtime
+                    .submit(&thread, user_message(device, "ask before continuing"))
+                    .await
+            }
+        });
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), submit)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::Complete(_)
+        ));
+        let approval = {
+            let waiting = tokio::time::timeout(
+                Duration::from_secs(5),
+                projection.wait_for(|p| {
+                    p.threads
+                        .get(&thread.id)
+                        .is_some_and(|thread| thread.phase == AgentPhase::WaitingApproval)
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            waiting.threads[&thread.id]
+                .pending_approval
+                .as_ref()
+                .unwrap()
+                .id
+                .clone()
+        };
+        let resolve = tokio::spawn({
+            let runtime = runtime.clone();
+            let thread = thread.id.clone();
+            async move {
+                runtime
+                    .resolve_approval(
+                        &thread,
+                        ApprovalResolution {
+                            id: approval,
+                            decision: ApprovalDecision::Approve,
+                            answer: Some("yes".into()),
+                        },
+                    )
+                    .await
+            }
+        });
+        {
+            let live = tokio::time::timeout(
+                Duration::from_secs(5),
+                projection.wait_for(|p| p.threads[&thread.id].live.text == "streamed result"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(live.threads[&thread.id].live.active_generation.is_some());
+        }
+        allow_completion.send(()).unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(5), resolve)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let TurnOutcome::Complete(events) = completed else {
+            panic!("approval was queued")
+        };
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, ThreadEvent::ApprovalResolved(_)))
+        );
+        assert!(events.iter().any(|(_, event)| matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == "streamed result")));
+        runtime.delete_thread(&thread.id).await.unwrap();
+        assert!(!store.snapshot().threads.contains_key(&thread.id));
+        assert!(store.snapshot().foreground.is_none());
+        assert!(!store.snapshot().focused_views.contains_key(&thread.id));
+        runtime.shutdown().await.unwrap();
+        assert!(matches!(
+            runtime.open_thread(&thread.id).await,
+            Err(Error::RuntimeStopped)
+        ));
+        assert!(LocalProfile::open(directory.path()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_an_inflight_model_without_waiting_for_provider_timeouts() {
+        use octoii_core::llm::{Body, TransportError};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::{
+            pin::Pin,
+            task::{Context as TaskContext, Poll},
+        };
+        struct PendingBody(Arc<AtomicBool>);
+        impl futures_util::Stream for PendingBody {
+            type Item = std::result::Result<Bytes, TransportError>;
+            fn poll_next(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Drop for PendingBody {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct PendingTransport {
+            started: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Transport for PendingTransport {
+            fn send(
+                &self,
+                _: http::Request<Bytes>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<Body>, TransportError>,
+            > {
+                self.started.fetch_add(1, Ordering::AcqRel);
+                let body: Body = Box::pin(PendingBody(Arc::clone(&self.dropped)));
+                Box::pin(async move {
+                    Ok(http::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(body)
+                        .unwrap())
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let device = profile.device_id();
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        drop(profile);
+        let (models, references) = model_fixture(Arc::new(PendingTransport {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        }));
+        let mut config = RuntimeConfig::new(directory.path().to_owned());
+        config.models = Some(models);
+        let runtime = RuntimeHandle::start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let thread = runtime
+            .create_thread(NewThread {
+                title: "stop".into(),
+                model: references[0].clone(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let work = async {
+            let cancelling = async {
+                while started.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                assert!(matches!(
+                    runtime.cancel(&thread.id).await.unwrap(),
+                    TurnOutcome::Queued
+                ));
+            };
+            let (result, ()) = tokio::join!(
+                runtime.submit(&thread.id, user_message(device, "wait for the model")),
+                cancelling
+            );
+            result.unwrap()
+        };
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), work)
+            .await
+            .unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        let TurnOutcome::Complete(events) = outcome else {
+            panic!("turn was queued")
+        };
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, ThreadEvent::TurnCancelled))
+        );
+        runtime.shutdown().await.unwrap();
+    }
+}

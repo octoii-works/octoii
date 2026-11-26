@@ -1,0 +1,183 @@
+use std::num::NonZeroUsize;
+
+use bytes::Bytes;
+use octoii_core::{
+    agent::{LlmTurnInput, read_timeline},
+    compaction::{self, Compaction, Window},
+    llm::{LlmMessage, LlmProvider, LlmRequest},
+    schema::{decode, encode},
+    stream::LiveEventBus,
+};
+
+use crate::{Error, Result};
+
+use super::ThreadRunner;
+
+impl ThreadRunner {
+    pub(super) async fn compact(&self, payload: &[u8]) -> Result<Bytes> {
+        let input: LlmTurnInput = decode(payload)?;
+        let snapshot = self.scope.reader().snapshot().await?;
+        let timeline = read_timeline(self.scope.reader(), &snapshot).await?;
+        let window =
+            Window::new(&timeline, input.active_window_start).with_initiating_user(input.turn_id);
+        let cut = compaction::cut(&window).ok_or(Error::InvalidService(
+            "context has no compactable completed step",
+        ))?;
+        let provider = self.provider(&input.model).await?;
+        let entries = window.compacted_entries(cut).collect::<Vec<_>>();
+        let context = format!(
+            "{}\n{}",
+            window.recap.unwrap_or_default(),
+            serde_json::to_string(&entries)?
+        );
+        let response = provider.ai.complete_turn(
+            LlmRequest {
+                model: provider.model.clone(),
+                system: "Summarize the completed work, decisions, evidence and remaining tasks for continuing this conversation. Preserve critical paths and tool outcomes.".into(),
+                messages: vec![LlmMessage::User(context)],
+                tools: vec![],
+                max_output_tokens: 4096,
+            },
+            &LiveEventBus::new(NonZeroUsize::MIN),
+        ).await?;
+        provider.persist(&self.profile).await?;
+        Ok(encode(&Compaction {
+            cut,
+            summary: response.text,
+        })?)
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::{
+        LocalProfile, NewThread, Node, NodeConfig, TurnOutcome,
+        node::tests::{TestHost, message, models, response, words},
+        session::state,
+    };
+    use octoii_core::{
+        agent::{AgentPhase, ThreadEvent},
+        permissions::{Mode, Sandbox},
+    };
+    use serde_json::json;
+    use siphon_db::KeyRange;
+    use std::{num::NonZeroU64, rc::Rc};
+
+    #[tokio::test]
+    async fn repeated_compaction_only_summarizes_the_latest_window_slice() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let overflow = Bytes::from(format!(
+            "data: {}\n\n",
+            json!({"type":"error","error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}})
+        ));
+        let (models, transport, references) = models(vec![
+            response(words(&"expired work ".repeat(3000))),
+            response(words(&"retained work ".repeat(3000))),
+            overflow.clone(),
+            response(words("completed work recap")),
+            response(words(&"now-retained work ".repeat(2200))),
+            overflow,
+            response(words("second continuity summary")),
+            response(words("continued again")),
+        ]);
+        let profile = LocalProfile::init(&root.path().join("profile"))
+            .await
+            .unwrap();
+        let device = profile.device_id();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "compact".into(),
+                model: references[0].clone(),
+                workspace: Some(workspace),
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let node = Node::new(
+            profile,
+            NodeConfig {
+                lease: NonZeroU64::new(2000).unwrap(),
+                reviewer_model: None,
+            },
+            Rc::new(TestHost {
+                sandbox: Sandbox::Confined,
+            }),
+        )
+        .with_models(models);
+        let open = node.open_thread(&thread.id).await.unwrap();
+        let mut session = node.thread_session(&open).await.unwrap();
+        session.submit(message(device, "first task")).await.unwrap();
+        session
+            .submit(message(device, "retained task"))
+            .await
+            .unwrap();
+        let first = open.scope.reader().snapshot().await.unwrap();
+        let before = open
+            .scope
+            .reader()
+            .range(&first, KeyRange::prefix(octoii_core::schema::EVENTS))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.submit(message(device, "continue the work")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let TurnOutcome::Complete(events) = result else {
+            panic!("compaction queued")
+        };
+        assert!(events.iter().any(|(_,event)|matches!(event,ThreadEvent::CompactionRecap {cut,summary} if cut.from==2&&cut.through==1&&summary=="completed work recap")));
+        let current = state(&open.scope).await.unwrap();
+        assert_eq!(current.active_window_start, 2);
+        assert_eq!(current.phase, AgentPhase::Idle);
+
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.submit(message(device, "resume after the first compaction")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let TurnOutcome::Complete(events) = next else {
+            panic!("second compaction queued")
+        };
+        assert!(events.iter().any(
+            |(_, event)| matches!(event, ThreadEvent::CompactionRecap {cut,summary}
+                if cut.from == 4 && cut.through == 3 && summary == "second continuity summary")
+        ));
+        assert_eq!(state(&open.scope).await.unwrap().active_window_start, 4);
+        let snapshot = open.scope.reader().snapshot().await.unwrap();
+        for (key, bytes) in before {
+            assert_eq!(
+                open.scope
+                    .reader()
+                    .get(&snapshot, &key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_ref(),
+                bytes.as_ref()
+            );
+        }
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let second_summary: serde_json::Value = serde_json::from_slice(requests[6].body()).unwrap();
+        let second_summary = second_summary.to_string();
+        assert!(!second_summary.contains("expired work"));
+        assert!(!second_summary.contains("first task"));
+        assert!(!second_summary.contains("compaction_recap"));
+        assert_eq!(second_summary.matches("completed work recap").count(), 1);
+        assert!(second_summary.contains("retained task"));
+        assert!(second_summary.contains("retained work"));
+        let last: serde_json::Value =
+            serde_json::from_slice(requests.last().unwrap().body()).unwrap();
+        assert!(last.to_string().contains("second continuity summary"));
+        assert!(!last.to_string().contains("expired work"));
+        assert!(last.to_string().contains("now-retained work"));
+    }
+}

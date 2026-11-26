@@ -1,9 +1,83 @@
+use std::rc::Rc;
+
+use octoii_core::agent::ToolWait;
 use octoii_core::agent::{WatchDirective, WatchRecord, WatchTrigger};
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{LocalFuture, Tool, ToolAudience},
+    permissions::Effect,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use crate::tool_schema::{action, integer, native, text, variants};
 use crate::{Error, Result, args};
+use crate::{effect_resource_id, with_result};
+
+pub(crate) struct WatchTool(pub(crate) Rc<dyn Fn() -> u64>);
+impl Tool for WatchTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "watch",
+            Exposure::Both,
+            "Suspend for a durable timer, GitHub pull request check, or webhook.",
+            variants(vec![
+                action(
+                    "timer",
+                    json!({ "after_seconds": integer(), "until": text(), "reason": text() }),
+                    &["reason"],
+                ),
+                action(
+                    "github_pr",
+                    json!({ "repository": text(), "pull_request": integer(), "head": text(), "check_run": text() }),
+                    &["repository", "pull_request", "head"],
+                ),
+                action(
+                    "webhook",
+                    json!({ "filter": { "type": "object" } }),
+                    &["filter"],
+                ),
+                action("cancel", json!({ "id": text() }), &["id"]),
+            ]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::Root
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Calls)
+    }
+    fn exec<'a>(
+        &'a self,
+        id: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let mut output = ToolEffectOutput::default();
+            let result: Result<Value> = async {
+                let directive = directive(
+                    effect_resource_id("watch", id),
+                    (self.0)(),
+                    input.call.arguments,
+                )?;
+                let result = match &directive {
+                    WatchDirective::Register(record) => {
+                        output.wait = Some(ToolWait::Dormant);
+                        json!({ "id": record.id, "trigger": record.trigger })
+                    }
+                    WatchDirective::Cancel(id) => json!({ "id": id, "status": "cancelled" }),
+                };
+                output.watches.push(directive);
+                Ok(result)
+            }
+            .await;
+            Ok(with_result(output, result))
+        })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]

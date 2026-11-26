@@ -1,10 +1,12 @@
 //! Embeddable local node: no host services or desktop capability dependencies.
 mod coordination;
-mod execute;
 mod executor;
+mod facade;
+mod history;
 pub use executor::ExecutorHandle;
 mod membership;
 mod memory;
+mod node;
 mod profile;
 mod reader;
 pub use reader::{LocalReader, ReadProfile};
@@ -13,17 +15,24 @@ pub mod remote_tls {
     pub use crate::remote::{certificates, private_key, roots};
 }
 pub mod reactive;
+mod runner;
 mod services;
+mod session;
 mod sync;
 mod threads;
-pub use coordination::ExecutionScope;
-pub use execute::{
-    ExecutionHost, Node, NodeConfig, OpenThread, ThreadSession, TurnOutcome, WorkspaceTools,
-};
+pub(crate) use coordination::ExecutionScope;
+pub use facade::{RuntimeConfig, RuntimeHandle};
+pub(crate) use node::Node;
+pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
+pub mod hosting {
+    //! Local execution controls for the headless host.
+    pub use crate::node::Node;
+}
 pub use profile::{
     DeviceGrant, DeviceRequest, LocalProfile, LocalScope, NewThread, ScopeAuthority, ScopeVerifier,
 };
 pub use remote::{RemoteClientConfig, RemoteWorkspace, remote_workspace_root};
+pub use session::TurnOutcome;
 pub use sync::sync_client;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -93,6 +102,10 @@ pub enum Error {
     Tools(#[from] octoii_ext_std::Error),
     #[error("use an HTTP(S), WebSocket, or tcp://IP:PORT sync endpoint")]
     InvalidSyncEndpoint,
+    #[error("the local runtime worker has stopped")]
+    RuntimeStopped,
+    #[error("no synchronization endpoint is configured")]
+    MissingSyncEndpoint,
     #[error(transparent)]
     Sync(#[from] octoii_edge::EdgeError),
 }

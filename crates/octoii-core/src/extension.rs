@@ -1,8 +1,8 @@
 //! Product capabilities are composed here without concrete extension dependencies.
 use crate::{
-    agent::{ToolEffectInput, ToolEffectOutput},
+    agent::{Invocation, ToolEffectInput, ToolEffectOutput},
     declarations::{Exposure, ToolDeclaration},
-    permissions::Effect,
+    permissions::{Bounds, Effect, Grants, Mode, Writes, weigh},
     schema::Audience,
 };
 use octoii_ai::models::Provider;
@@ -91,6 +91,55 @@ impl Registrar {
         }
         self.tools.insert(name, tool);
         Ok(())
+    }
+    /// Script-visible declarations from the registered catalog for this audience.
+    pub fn tool_declarations(&self, audience: Audience) -> Vec<ToolDeclaration> {
+        self.tools
+            .values()
+            .filter(|tool| tool.audience().admits(audience))
+            .filter_map(|tool| {
+                let exposure = tool.exposure();
+                (exposure != Exposure::Direct).then(|| ToolDeclaration {
+                    exposure,
+                    ..tool.declaration()
+                })
+            })
+            .collect()
+    }
+    /// Admit a scheduled effect against the local catalog before executing it.
+    pub fn tool_for(&self, input: &ToolEffectInput) -> Result<&dyn Tool, String> {
+        let name = &input.call.name;
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or_else(|| format!("unknown tool {name}"))?;
+        if !tool.audience().admits(input.audience) {
+            return Err(format!("{:?} cannot invoke {name}", input.audience));
+        }
+        let exposure = tool.exposure();
+        if !matches!(
+            (exposure, input.invocation),
+            (Exposure::Both, _)
+                | (Exposure::Direct, Invocation::Direct)
+                | (Exposure::Script, Invocation::Script)
+        ) {
+            return Err(format!("{name} is exposed only through {exposure:?}"));
+        }
+        if input.audience == Audience::Explorer {
+            let effect = tool.effect(&input.call.arguments)?;
+            weigh(
+                &effect,
+                Mode::Default,
+                input.audience,
+                &Grants::default(),
+                &Bounds::default(),
+            )
+            .map_err(|error| error.to_string())?;
+            if input.writes != Writes::Workspace {
+                return Err("explorer audience requires a confined executor".into());
+            }
+        }
+        Ok(tool.as_ref())
     }
     pub fn teller(&mut self, teller: Rc<dyn Teller>) {
         self.tellers.push(teller);

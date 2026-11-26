@@ -146,11 +146,14 @@ impl Executor for WorkspaceExecutor {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use octoii_core::agent::ToolEffectInput;
+    use octoii_core::extension::Registrar;
     use octoii_core::llm::ToolCall;
     use octoii_core::routing::DeviceSelector;
     use octoii_core::schema::Audience;
-    use octoii_ext_std::ToolRuntime;
+    use octoii_ext_std::ToolServices;
     use serde_json::json;
     use siphon_durable::EffectId;
     use siphon_sandbox::SandboxError;
@@ -187,10 +190,12 @@ mod tests {
                 .await,
             Err(SandboxError::Denied(_)),
         ));
-        let runtime = ToolRuntime::new(tools.executor, tools.directory)
+        let scope = Rc::new(profile.scope(thread.scope_id).unwrap());
+        let tools = ToolServices::new(tools.executor, tools.directory, scope, Rc::new(|| 0), None)
             .with_shell_capture(capture)
             .unwrap();
-        let scope = profile.scope(thread.scope_id).unwrap();
+        let mut registrar = Registrar::default();
+        tools.register_standard(&mut registrar).unwrap();
         let input = ToolEffectInput {
             call: ToolCall {
                 id: "capture".into(),
@@ -203,7 +208,8 @@ mod tests {
             audience: Audience::Root,
             workspace_id: thread.workspace_id,
         };
-        let output = Box::pin(runtime.run(&scope, EffectId([1; 16]), input, 0)).await;
+        let tool = registrar.tool_for(&input).unwrap();
+        let output = tool.exec(EffectId([1; 16]), input).await.unwrap();
         assert!(!output.is_error, "{output:?}");
         assert_eq!(output.result["code"], 0);
         assert_eq!(output.result["stdout"]["text"], "success");

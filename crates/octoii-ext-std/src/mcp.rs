@@ -1,18 +1,25 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::rc::Rc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use octoii_core::declarations::{Exposure, ToolDeclaration, ToolSource};
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration, ToolSource},
+    extension::{LocalFuture, Registrar, Tool},
+    permissions::Effect,
+};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
-use crate::{Error, Result};
+use crate::{Error, Result, tool_result};
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 32;
@@ -399,17 +406,98 @@ async fn sse_response(mut response: reqwest::Response, id: u64) -> Result<Value>
     Err(Error::invalid("MCP event stream ended before the response"))
 }
 
-pub(crate) fn declaration(server: &str, tool: McpTool) -> Result<ToolDeclaration> {
-    if !valid_name(server) || server.contains('.') || !valid_name(&tool.name) {
-        return Err(Error::invalid("invalid MCP server or tool name"));
+#[derive(Default)]
+pub(crate) struct McpRegistry {
+    clients: BTreeMap<String, Rc<dyn McpClient>>,
+    bound: Option<Vec<Rc<McpToolBinding>>>,
+}
+
+impl McpRegistry {
+    pub(crate) fn insert(&mut self, name: String, client: Rc<dyn McpClient>) {
+        self.clients.insert(name, client);
+        self.bound = None;
     }
-    Ok(ToolDeclaration {
-        name: format!("mcp.{server}.{}", tool.name),
-        description: tool.description,
-        input_schema: tool.input_schema,
-        source: ToolSource::Mcp,
-        exposure: Exposure::Script,
-    })
+
+    pub(crate) async fn bind_catalog(&mut self) -> Result<()> {
+        let mut tools = BTreeMap::new();
+        for (server, client) in &self.clients {
+            for tool in client.list_tools().await? {
+                let tool = Rc::new(McpToolBinding::new(server, tool, client.clone())?);
+                if tools.insert(tool.declaration.name.clone(), tool).is_some() {
+                    return Err(Error::invalid("MCP catalog contains duplicate names"));
+                }
+            }
+        }
+        self.bound = Some(tools.into_values().collect());
+        Ok(())
+    }
+
+    pub(crate) fn register(&self, registrar: &mut Registrar) -> std::result::Result<(), String> {
+        if let Some(tools) = &self.bound {
+            for tool in tools {
+                registrar.tool(tool.clone())?;
+            }
+        } else if !self.clients.is_empty() {
+            return Err("configured MCP clients require a bound catalog".into());
+        }
+        Ok(())
+    }
+}
+
+struct McpToolBinding {
+    name: String,
+    declaration: ToolDeclaration,
+    client: Rc<dyn McpClient>,
+}
+
+impl McpToolBinding {
+    fn new(server: &str, tool: McpTool, client: Rc<dyn McpClient>) -> Result<Self> {
+        if !valid_name(server) || server.contains('.') || !valid_name(&tool.name) {
+            return Err(Error::invalid("invalid MCP server or tool name"));
+        }
+        let declaration = ToolDeclaration {
+            name: format!("mcp.{server}.{}", tool.name),
+            description: tool.description,
+            input_schema: tool.input_schema,
+            source: ToolSource::Mcp,
+            exposure: Exposure::Script,
+        };
+        Ok(Self {
+            name: tool.name,
+            declaration,
+            client,
+        })
+    }
+}
+
+impl Tool for McpToolBinding {
+    fn declaration(&self) -> ToolDeclaration {
+        self.declaration.clone()
+    }
+
+    fn exposure(&self) -> Exposure {
+        self.declaration.exposure
+    }
+
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::External)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let arguments = input.call.arguments;
+            if !arguments.is_object() {
+                return Ok(tool_result(Err(Error::invalid(
+                    "MCP arguments must be an object",
+                ))));
+            }
+            Ok(tool_result(self.client.call(&self.name, arguments).await))
+        })
+    }
 }
 
 fn valid_name(name: &str) -> bool {

@@ -74,7 +74,7 @@ pub fn search<'a>(
     let query = query.to_lowercase();
     let mut matches = tools
         .iter()
-        .filter(|tool| tool.source == ToolSource::Mcp && tool.exposure != Exposure::Direct)
+        .filter(|tool| tool.exposure != Exposure::Direct)
         .filter_map(|tool| {
             let name = tool.name.to_lowercase();
             let rank = if name == query {
@@ -100,7 +100,7 @@ pub fn search<'a>(
 }
 
 fn render_overflow(names: BTreeSet<&str>) -> String {
-    const HINT: &str = "\nsearch(query, limit?) finds matching MCP tool schemas.\n";
+    const HINT: &str = "\nsearch(query, limit?) finds matching script tool schemas.\n";
     let mut output = String::from("MCP index:");
     let mut omitted = 0;
     for name in names {

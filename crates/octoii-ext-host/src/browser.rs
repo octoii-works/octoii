@@ -318,22 +318,22 @@ mod tests {
         Box::new(BrowserExtension::new(driver.clone()))
             .build(&mut registrar)
             .unwrap();
-        registrar.tools["browser"]
-            .exec(
-                siphon_durable::EffectId([1; 16]),
-                ToolEffectInput {
-                    call: ToolCall {
-                        id: "call".into(),
-                        name: "browser".into(),
-                        arguments: json!({"action":"open","url":"https://example.invalid"}),
-                    },
-                    selector: DeviceSelector::Local,
-                    invocation: Invocation::Direct,
-                    writes: Writes::Workspace,
-                    audience: Audience::Root,
-                    workspace_id: None,
-                },
-            )
+        let input = ToolEffectInput {
+            call: ToolCall {
+                id: "call".into(),
+                name: "browser".into(),
+                arguments: json!({"action":"open","url":"https://example.invalid"}),
+            },
+            selector: DeviceSelector::Local,
+            invocation: Invocation::Script,
+            writes: Writes::Workspace,
+            audience: Audience::Root,
+            workspace_id: None,
+        };
+        registrar
+            .tool_for(&input)
+            .unwrap()
+            .exec(siphon_durable::EffectId([1; 16]), input)
             .await
             .unwrap();
         assert_eq!(driver.0.borrow().as_slice(), ["page"]);

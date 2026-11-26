@@ -22,7 +22,9 @@ mod tests {
             TransferPlan, WireChunk,
         },
     };
-    use siphon_durable::{Clock, DurableEngine, DurableError, EffectId, EffectRunner, Step};
+    use siphon_durable::{
+        Clock, DurableEngine, DurableError, EffectId, EffectRunner, EffectTicket, Step,
+    };
     use siphon_store::{
         AuthorizedRefStore, ChunkPin, ChunkStore, CipherSuite, Codec, DeviceId, DeviceRoster,
         Durability, EncryptedChunkAccess, FaultInjectingStore, HlcTimestamp, MasterRootKey,
@@ -34,14 +36,16 @@ mod tests {
         agent::{
             AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
             ApprovalResolution, ArtifactMutation, InboxItem, LLM_EFFECT_KIND, LlmTurnInput,
-            MessagePart, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait, UserMessage,
+            MessagePart, REVIEW_EFFECT_KIND, ScriptCall, ScriptCheckpoint, ScriptYield,
+            SettledBatch, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait, UserMessage,
             ViewMutation, WatchDirective, WatchRecord, WatchTrigger, drain_inbox, read_timeline,
-            submit_inbox,
+            script_key, submit_inbox,
         },
         llm::{LlmProvider, LlmRequest, LlmResponse, MockLlmProvider, ToolCall},
+        permissions::{Effect, Mode},
         routing::DeviceSelector,
         schema::{
-            Audience, INBOX, META, STATE, ThreadMeta, artifact_key, decode, encode,
+            Audience, INBOX, META, STATE, ThreadMeta, artifact_key, decode, encode, event_key,
             thread_policies, view_key,
         },
         stream::LiveEventBus,
@@ -170,7 +174,7 @@ mod tests {
             }
         }
 
-        async fn initialize(&self) {
+        async fn initialize(&self, mode: Mode) {
             let mac_scope = &self.mac_executor;
             let at = self.at(1_000);
             let mut tx = mac_scope.begin().await.unwrap();
@@ -180,7 +184,7 @@ mod tests {
                     thread_id: "thread".into(),
                     title: "Recovery".into(),
                     model: "mock".into(),
-                    mode: crate::permissions::Mode::Default,
+                    mode,
                     workspace_id: None,
                     parent_thread_id: None,
                     audience: Audience::Root,
@@ -511,7 +515,7 @@ mod tests {
         let cluster = SimCluster::new();
         let mac_scope = &cluster.mac_executor;
         let vps_scope = &cluster.vps_executor;
-        cluster.initialize().await;
+        cluster.initialize(Mode::Default).await;
         cluster.pull(mac_scope, &cluster.iphone).await;
 
         let trace = Rc::new(RefCell::new(Vec::new()));
@@ -833,7 +837,7 @@ mod tests {
     #[tokio::test]
     async fn timer_wakes_a_dormant_thread_under_the_next_lease() {
         let cluster = SimCluster::new();
-        cluster.initialize().await;
+        cluster.initialize(Mode::Default).await;
         let trace = Rc::new(RefCell::new(Vec::new()));
         let mac_runner = ScriptedRunner::new(
             LlmResponse {
@@ -930,5 +934,470 @@ mod tests {
             1
         );
         assert_eq!(*trace.borrow(), ["llm.turn", "tool.watch", "llm.turn"]);
+    }
+
+    struct ManualRunner;
+
+    impl EffectRunner for ManualRunner {
+        async fn run(
+            &self,
+            _: ScopeId,
+            _: EffectId,
+            kind: Bytes,
+            _: Bytes,
+        ) -> Result<Bytes, Bytes> {
+            panic!("unexpected automatic effect: {kind:?}");
+        }
+    }
+
+    type ManualEngine<'a> =
+        DurableEngine<'a, Replica<Authority>, AgentMachine, SimClock, ManualRunner>;
+
+    fn script_machine() -> AgentMachine {
+        AgentMachine::new(BTreeMap::from([
+            ("execute".into(), policy(Effect::Reads)),
+            ("read".into(), policy(Effect::Reads)),
+            ("question".into(), policy(Effect::Calls)),
+            ("publish".into(), policy(Effect::External)),
+        ]))
+    }
+
+    async fn begin_turn<'a>(
+        cluster: &'a SimCluster,
+        mode: Mode,
+        calls: &[(&str, &str)],
+    ) -> ManualEngine<'a> {
+        cluster.initialize(mode).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            script_machine(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        assert_eq!(engine.acquire().await.unwrap(), Some(1));
+        send_input(
+            cluster,
+            &mut engine,
+            InboxItem::SubmitMessage(user_message(scope.writer(), "Simulate a turn")),
+        )
+        .await;
+        let ticket = engine.start_next_effect().await.unwrap().unwrap();
+        assert_eq!(ticket.kind().as_ref(), LLM_EFFECT_KIND);
+        engine
+            .finish_effect(
+                ticket,
+                Ok(encode(&LlmResponse {
+                    tool_calls: calls
+                        .iter()
+                        .map(|(id, name)| ToolCall {
+                            id: (*id).into(),
+                            name: (*name).into(),
+                            arguments: json!({"input": "test"}),
+                        })
+                        .collect(),
+                    ..LlmResponse::default()
+                })
+                .unwrap()),
+            )
+            .await
+            .unwrap();
+        engine
+    }
+
+    async fn send_input(cluster: &SimCluster, engine: &mut ManualEngine<'_>, item: InboxItem) {
+        let scope = &cluster.mac_executor;
+        submit_inbox(scope, cluster.at(1_002), &item).await.unwrap();
+        assert_eq!(drain_inbox(scope, engine, &cluster.clock).await.unwrap(), 1);
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+    }
+
+    async fn start_tools(
+        engine: &mut ManualEngine<'_>,
+        count: usize,
+    ) -> BTreeMap<String, EffectTicket> {
+        let mut tools = BTreeMap::new();
+        for _ in 0..count {
+            let ticket = engine.start_next_effect().await.unwrap().unwrap();
+            let input: ToolEffectInput = decode(ticket.payload()).unwrap();
+            assert!(tools.insert(input.call.id, ticket).is_none());
+        }
+        tools
+    }
+
+    async fn script_checkpoint(scope: &Replica<Authority>) -> ScriptCheckpoint {
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let blobs = BlobStore::new(scope.reader().chunks(), snapshot.crypto());
+        ScriptCheckpoint {
+            source: blobs
+                .write(&b"return true;"[..], Durability::FullSync)
+                .await
+                .unwrap()
+                .cap()
+                .clone(),
+            catalog: blobs
+                .write(&b"[]"[..], Durability::FullSync)
+                .await
+                .unwrap()
+                .cap()
+                .clone(),
+            seed: 42,
+            began_ms: 1_010,
+            batches: Vec::new(),
+        }
+    }
+
+    async fn yield_script(
+        engine: &mut ManualEngine<'_>,
+        ticket: EffectTicket,
+        checkpoint: Option<ScriptCheckpoint>,
+        calls: &[(u32, &str)],
+    ) {
+        finish_tool(
+            engine,
+            ticket,
+            ToolEffectOutput {
+                script: Some(ScriptYield {
+                    checkpoint,
+                    calls: calls
+                        .iter()
+                        .map(|(id, name)| ScriptCall {
+                            id: *id,
+                            function: (*name).into(),
+                            arguments: json!({}),
+                        })
+                        .collect(),
+                }),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+    }
+
+    async fn finish_tool(
+        engine: &mut ManualEngine<'_>,
+        ticket: EffectTicket,
+        output: ToolEffectOutput,
+    ) {
+        engine
+            .finish_effect(ticket, Ok(encode(&output).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    async fn assert_no_checkpoint(scope: &Replica<Authority>, outer: &str) {
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        assert!(
+            scope
+                .reader()
+                .get(&snapshot, &script_key(outer))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_scripts_settle_independent_batches_and_delete_their_checkpoints() {
+        const A: &str = "script-a";
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine =
+            begin_turn(&cluster, Mode::Default, &[(A, "execute"), ("b", "execute")]).await;
+        let checkpoint = script_checkpoint(scope).await;
+        let mut outer = start_tools(&mut engine, 2).await;
+        yield_script(
+            &mut engine,
+            outer.remove(A).unwrap(),
+            Some(checkpoint.clone()),
+            &[(1, "read"), (2, "read")],
+        )
+        .await;
+        yield_script(
+            &mut engine,
+            outer.remove("b").unwrap(),
+            Some(checkpoint.clone()),
+            &[(1, "unavailable")],
+        )
+        .await;
+        let state: AgentState = read_record(scope, STATE).await;
+        assert_eq!(state.active_scripts.len(), 2);
+        let mut inner = start_tools(&mut engine, 2).await;
+        finish_tool(
+            &mut engine,
+            inner.remove("script-script-a-2").unwrap(),
+            ToolEffectOutput {
+                result: json!("second"),
+                completed_ms: Some(1_021),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+
+        // B can resume even though its whole batch was denied in the handler.
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let saved_b: ScriptCheckpoint = read_record(scope, &script_key("b")).await;
+        let [batch] = saved_b.batches.as_slice() else {
+            panic!("expected one batch");
+        };
+        assert_eq!(batch.time_ms, checkpoint.began_ms);
+        let denied: ThreadEvent =
+            read_record(scope, &event_key(batch.settlements[0].result_seq)).await;
+        assert!(
+            matches!(denied, ThreadEvent::ScriptToolResult { outer_call_id, is_error: true, .. } if outer_call_id == "b")
+        );
+        let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
+        assert!(saved_a.batches.is_empty());
+        let mut resume = start_tools(&mut engine, 1).await;
+        let ticket = resume.remove("b").unwrap();
+        let input: ToolEffectInput = decode(ticket.payload()).unwrap();
+        assert!(input.call.arguments.is_null());
+        engine
+            .finish_effect(ticket, Err(Bytes::from_static(b"script threw")))
+            .await
+            .unwrap();
+        assert_no_checkpoint(scope, "b").await;
+
+        finish_tool(
+            &mut engine,
+            inner.remove("script-script-a-1").unwrap(),
+            ToolEffectOutput {
+                result: json!("first"),
+                completed_ms: Some(1_020),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+        // The Mac loses its lease after the last settlement and before the replay signal.
+        let scope = &cluster.vps_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            script_machine(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_060);
+        assert_eq!(engine.acquire().await.unwrap(), Some(2));
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
+        assert_eq!(saved_a.source, checkpoint.source);
+        assert_eq!(saved_a.catalog, checkpoint.catalog);
+        let [batch] = saved_a.batches.as_slice() else {
+            panic!("expected one batch");
+        };
+        assert_eq!(batch.time_ms, 1_021);
+        assert_eq!(batch.settlements.len(), 2);
+        for (settlement, (call_id, value)) in
+            batch.settlements.iter().zip([(2, "second"), (1, "first")])
+        {
+            assert_eq!(settlement.call_id, call_id);
+            let event: ThreadEvent = read_record(scope, &event_key(settlement.result_seq)).await;
+            assert!(
+                matches!(event, ThreadEvent::ScriptToolResult { outer_call_id, output, is_error: false, .. }
+                if outer_call_id == A && output == json!(value))
+            );
+        }
+        let mut resume = start_tools(&mut engine, 1).await;
+        yield_script(
+            &mut engine,
+            resume.remove(A).unwrap(),
+            None,
+            &[(3, "unavailable")],
+        )
+        .await;
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
+        assert_eq!(saved_a.batches.len(), 2);
+        assert_eq!(saved_a.batches[0].settlements.len(), 2);
+        assert_eq!(saved_a.batches[1].settlements[0].call_id, 3);
+        let mut resume = start_tools(&mut engine, 1).await;
+        finish_tool(
+            &mut engine,
+            resume.remove(A).unwrap(),
+            ToolEffectOutput {
+                result: json!({"return": true}),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+        assert_no_checkpoint(scope, A).await;
+        let state: AgentState = read_record(scope, STATE).await;
+        assert!(state.active_scripts.is_empty());
+        assert_eq!(state.phase, AgentPhase::RunningLlm);
+    }
+
+    #[tokio::test]
+    async fn concurrent_review_fallbacks_get_distinct_queued_approval_ids() {
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine = begin_turn(
+            &cluster,
+            Mode::Auto,
+            &[("q", "question"), ("a", "execute"), ("b", "execute")],
+        )
+        .await;
+        let checkpoint = script_checkpoint(scope).await;
+        let mut tools = start_tools(&mut engine, 3).await;
+        finish_tool(
+            &mut engine,
+            tools.remove("q").unwrap(),
+            ToolEffectOutput {
+                wait: Some(ToolWait::Question {
+                    prompt: "Proceed?".into(),
+                }),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+        for id in ["a", "b"] {
+            yield_script(
+                &mut engine,
+                tools.remove(id).unwrap(),
+                Some(checkpoint.clone()),
+                &[(1, "publish")],
+            )
+            .await;
+        }
+        let state: AgentState = read_record(scope, STATE).await;
+        for _ in 0..2 {
+            let review = engine.start_next_effect().await.unwrap().unwrap();
+            assert_eq!(review.kind().as_ref(), REVIEW_EFFECT_KIND);
+            engine
+                .finish_effect(review, Err(Bytes::from_static(b"review unavailable")))
+                .await
+                .unwrap();
+        }
+        let queued: AgentState = read_record(scope, STATE).await;
+        assert_eq!(queued.next_seq, state.next_seq);
+        assert_eq!(queued.next_approval_seq, 3);
+        for expected in ["approval-0", "approval-1", "approval-2"] {
+            let state: AgentState = read_record(scope, STATE).await;
+            assert_eq!(state.pending_approval.unwrap().id, expected);
+            send_input(
+                &cluster,
+                &mut engine,
+                InboxItem::ResolveApproval(ApprovalResolution {
+                    id: expected.into(),
+                    decision: ApprovalDecision::Deny,
+                    answer: None,
+                }),
+            )
+            .await;
+            if expected == "approval-1" {
+                assert_eq!(engine.step().await.unwrap(), Step::Signal);
+            }
+        }
+        let state: AgentState = read_record(scope, STATE).await;
+        assert!(state.pending_approval.is_none());
+        assert_eq!(state.next_approval_seq, 3);
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        assert_eq!(start_tools(&mut engine, 2).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_deletes_parallel_checkpoints_and_ignores_late_effects() {
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine = begin_turn(
+            &cluster,
+            Mode::Default,
+            &[("a", "execute"), ("b", "execute")],
+        )
+        .await;
+        let checkpoint = script_checkpoint(scope).await;
+        let mut outer = start_tools(&mut engine, 2).await;
+        yield_script(
+            &mut engine,
+            outer.remove("a").unwrap(),
+            Some(checkpoint.clone()),
+            &[(1, "read")],
+        )
+        .await;
+        yield_script(
+            &mut engine,
+            outer.remove("b").unwrap(),
+            Some(checkpoint),
+            &[(1, "publish")],
+        )
+        .await;
+        let mut inner = start_tools(&mut engine, 1).await;
+        let running = inner.remove("script-a-1").unwrap();
+        send_input(&cluster, &mut engine, InboxItem::Cancel).await;
+        assert_no_checkpoint(scope, "a").await;
+        assert_no_checkpoint(scope, "b").await;
+        let cancelled: AgentState = read_record(scope, STATE).await;
+        assert_eq!(cancelled.phase, AgentPhase::Idle);
+        assert!(cancelled.active_scripts.is_empty());
+        assert!(cancelled.pending_approval.is_none());
+        assert!(cancelled.pending_effects.is_empty());
+        finish_tool(&mut engine, running, ToolEffectOutput::default()).await;
+        assert_eq!(engine.step().await.unwrap(), Step::Idle);
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let timeline = read_timeline(scope.reader(), &snapshot).await.unwrap();
+        for outer in ["a", "b"] {
+            assert_eq!(timeline.iter().filter(|(_, event)| matches!(event,
+                ThreadEvent::ToolResult { call_id, is_error: true, interrupted: true, .. } if call_id == outer)).count(), 1);
+            assert_eq!(timeline.iter().filter(|(_, event)| matches!(event,
+                ThreadEvent::ScriptToolResult { outer_call_id, is_error: true, .. } if outer_call_id == outer)).count(), 1);
+        }
+        assert!(matches!(
+            timeline.last().unwrap().1,
+            ThreadEvent::TurnCancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn exhausted_checkpoint_budget_closes_the_script_and_advances_the_turn() {
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine = begin_turn(&cluster, Mode::Default, &[("a", "execute")]).await;
+        let mut checkpoint = script_checkpoint(scope).await;
+        let mut outer = start_tools(&mut engine, 1).await;
+        yield_script(
+            &mut engine,
+            outer.remove("a").unwrap(),
+            Some(checkpoint.clone()),
+            &[(1, "unavailable")],
+        )
+        .await;
+        // Materialize a nearly full checkpoint without running hundreds of batches.
+        let quantum = SettledBatch {
+            time_ms: 1_010,
+            settlements: Vec::new(),
+        };
+        let budget = 48 * 1024;
+        let base = encode(&checkpoint).unwrap().len();
+        let batch_len = encode(&quantum).unwrap().len() + 1;
+        checkpoint.batches = vec![quantum; (budget - base) / batch_len];
+        let encoded = encode(&checkpoint).unwrap();
+        assert!(encoded.len() <= budget);
+        let mut tx = scope.begin().await.unwrap();
+        tx.put(script_key("a"), encoded);
+        scope
+            .commit(tx, cluster.at(1_003), Durability::FullSync)
+            .await
+            .unwrap();
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        assert_no_checkpoint(scope, "a").await;
+        let state: AgentState = read_record(scope, STATE).await;
+        let result: ThreadEvent = read_record(scope, &event_key(state.next_seq - 1)).await;
+        assert!(
+            matches!(result, ThreadEvent::ToolResult { call_id, is_error: true, output, .. }
+            if call_id == "a" && output == json!({"error": "execute exhausted its durable checkpoint budget"}))
+        );
+        assert_eq!(state.phase, AgentPhase::RunningLlm);
+        assert_eq!(
+            engine
+                .start_next_effect()
+                .await
+                .unwrap()
+                .unwrap()
+                .kind()
+                .as_ref(),
+            LLM_EFFECT_KIND
+        );
     }
 }

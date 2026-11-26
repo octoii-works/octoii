@@ -10,11 +10,11 @@ use crate::{
     membership::{CODEC, PADDING, SUITE, ScopeVerifier},
 };
 
-pub type ExecutionScope<R = DynRefStore> =
+pub(crate) type ExecutionScope<R = DynRefStore> =
     Scope<TokioPackStore, R, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
 impl LocalProfile {
-    pub fn execution_scope(
+    pub(crate) fn execution_scope(
         &self,
         id: ScopeId,
         hub: Option<&EdgeSyncClient>,
@@ -57,7 +57,7 @@ impl LocalProfile {
         ))
     }
 
-    pub async fn upload_effect_blobs(
+    pub(crate) async fn upload_effect_blobs(
         &self,
         scope: &ExecutionScope,
         hub: &EdgeSyncClient,

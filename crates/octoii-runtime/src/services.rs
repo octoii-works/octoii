@@ -5,7 +5,7 @@ use octoii_core::{
     schema::decode,
 };
 use octoii_ext_std::{
-    ToolRuntime,
+    ToolServices,
     mcp::{HttpMcpClient, McpClient, StdioMcpClient},
 };
 use reqwest::{
@@ -19,8 +19,8 @@ use crate::{Error, LocalProfile, Result};
 
 pub(crate) async fn configure_tools<E: Executor>(
     profile: &LocalProfile,
-    mut tools: ToolRuntime<E>,
-) -> Result<ToolRuntime<E>> {
+    mut tools: ToolServices<E>,
+) -> Result<ToolServices<E>> {
     let catalog = profile.catalog();
     let snapshot = catalog.reader().snapshot().await?;
     for (key, bytes) in catalog

@@ -2,19 +2,25 @@
 use crate::{Error, Result};
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
-    agent::ThreadEvent,
+    agent::{AgentPhase, AgentState, ApprovalRequest, ThreadEvent, WatchRecord},
     catalog::{DEVICES, DeviceProfile, THREADS, ThreadSummary, WORKSPACES, WorkspaceSpec},
-    schema::{EVENTS, decode},
-    stream::{LiveEnvelope, LiveEvent, LiveEventBus},
+    schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
+    stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
     view::DurableView,
 };
-use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader};
-use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
+use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader, ScopeSnapshot};
+use siphon_store::{
+    AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    future::Future,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
+
+const VIEWS: &[u8] = b"v/";
+const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub struct CatalogProjection {
@@ -22,154 +28,161 @@ pub struct CatalogProjection {
     pub devices: BTreeMap<String, DeviceProfile>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
 }
+
 #[derive(Clone, Default)]
 pub struct ThreadProjection {
-    pub events: BTreeMap<u64, Arc<ThreadEvent>>,
-    pub views: BTreeMap<String, Arc<DurableView>>,
+    pub meta: Option<ThreadMeta>,
+    pub phase: AgentPhase,
+    pub pending_approval: Option<ApprovalRequest>,
+    pub active_watches: BTreeMap<WatchId, WatchRecord>,
+    pub active_window_start: u64,
+    pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
+    pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
+    pub live: LiveProjection,
+}
+
+#[derive(Clone, Default)]
+pub struct LiveProjection {
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
     pub active_generation: Option<u64>,
     pub text: String,
     pub reasoning: String,
     pub tools: BTreeMap<String, String>,
-    pub terminals: BTreeMap<String, Vec<u8>>,
+    pub terminals: BTreeMap<String, Arc<VecDeque<u8>>>,
 }
+
 #[derive(Clone, Default)]
 pub struct Projection {
-    pub catalog: CatalogProjection,
-    pub threads: BTreeMap<String, ThreadProjection>,
+    pub catalog: Arc<CatalogProjection>,
+    pub threads: BTreeMap<String, Arc<ThreadProjection>>,
     pub foreground: Option<String>,
     pub focused_views: BTreeMap<String, String>,
 }
+
+impl Projection {
+    fn thread_mut(&mut self, thread: &str) -> &mut ThreadProjection {
+        Arc::make_mut(self.threads.entry(thread.into()).or_default())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Source {
     Catalog,
     Thread(String),
 }
+
 #[derive(Clone)]
 pub struct ReactiveStore {
-    state: Arc<Mutex<Projection>>,
     catalog_index: Arc<Mutex<SearchIndex>>,
     updates: watch::Sender<Arc<Projection>>,
 }
+
 impl Default for ReactiveStore {
     fn default() -> Self {
-        let (updates, _) = watch::channel(Arc::new(Projection::default()));
+        let (updates, _) = watch::channel(Arc::default());
         Self {
-            state: Arc::default(),
-            catalog_index: Arc::new(Mutex::new(SearchIndex::new(
-                SearchScope::Catalog,
-                GcsParams::basic([0; 16]),
-            ))),
+            catalog_index: Arc::new(Mutex::new(catalog_index())),
             updates,
         }
     }
 }
+
 impl ReactiveStore {
     pub fn subscribe(&self) -> watch::Receiver<Arc<Projection>> {
         self.updates.subscribe()
     }
+
     pub fn snapshot(&self) -> Arc<Projection> {
-        self.updates.borrow().clone()
+        Arc::clone(&self.updates.borrow())
     }
-    fn change(&self, apply: impl FnOnce(&mut Projection) -> Result<()>) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Extension("projection lock poisoned".into()))?;
-        let mut next = state.clone();
-        apply(&mut next)?;
-        *state = next;
-        self.updates.send_replace(Arc::new(state.clone()));
-        Ok(())
-    }
-    pub fn focus_thread(&self, thread: Option<String>) -> Result<()> {
-        self.change(|p| {
-            p.foreground = thread;
-            Ok(())
-        })
-    }
-    pub fn focus_view(&self, thread: String, view: String) -> Result<()> {
-        self.change(|p| {
-            p.focused_views.insert(thread, view);
-            Ok(())
-        })
-    }
-    pub fn durable(&self, source: &Source, diffs: &[KeyDiff]) -> Result<()> {
-        let mut index = self
-            .catalog_index
-            .lock()
-            .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
-        self.change(|projection| {
-            for diff in diffs {
-                let (key, value) = match diff {
-                    KeyDiff::Put { key, value } => (key.as_ref(), Some(value.as_ref())),
-                    KeyDiff::Delete { key } => (key.as_ref(), None),
-                };
-                match source {
-                    Source::Catalog => {
-                        if let Some(id) = key.strip_prefix(THREADS) {
-                            change_record(&mut projection.catalog.threads, id, value)?;
-                        }
-                        if let Some(id) = key.strip_prefix(DEVICES) {
-                            change_record(&mut projection.catalog.devices, id, value)?;
-                        }
-                        if let Some(id) = key.strip_prefix(WORKSPACES) {
-                            change_record(&mut projection.catalog.workspaces, id, value)?;
-                        }
-                    }
-                    Source::Thread(id) => {
-                        let thread = projection.threads.entry(id.clone()).or_default();
-                        if let Some(seq) = key
-                            .strip_prefix(EVENTS)
-                            .and_then(|suffix| suffix.try_into().ok())
-                            .map(u64::from_be_bytes)
-                        {
-                            if let Some(value) = value {
-                                if thread.events.contains_key(&seq) {continue;}
-                                let event: ThreadEvent = decode(value)?;
-                                let generation=match &event {ThreadEvent::AssistantTurn(reply)=>reply.generation,ThreadEvent::TurnCancelled|ThreadEvent::TurnFailed {..}=>Some(seq),_=>None};
-                                if let Some(generation)=generation {thread.committed_generation=Some(thread.committed_generation.map_or(generation,|previous|previous.max(generation)));}
-                                if let ThreadEvent::AssistantTurn(reply) = &event {
-                                    thread.committed_watermark = thread
-                                        .committed_watermark
-                                        .max(reply.live_watermark.unwrap_or(0));
-                                }
-                                if matches!(
-                                    event,
-                                    ThreadEvent::AssistantTurn(_)
-                                        | ThreadEvent::TurnCancelled
-                                        | ThreadEvent::TurnFailed { .. }
-                                ) && !matches!((generation,thread.active_generation),(Some(committed),Some(active)) if committed<active) {
-                                    thread.text.clear();
-                                    thread.reasoning.clear();
-                                    thread.tools.clear();
-                                }
-                                thread.events.insert(seq, Arc::new(event));
-                            } else {
-                                thread.events.remove(&seq);
-                            }
-                        }
-                        if let Some(id) = key.strip_prefix(b"v/") {
-                            let id = str::from_utf8(id)
-                                .map_err(|_| Error::InvalidService("view key is not UTF-8"))?;
-                            if let Some(value) = value {
-                                thread.views.insert(id.into(), Arc::new(decode(value)?));
-                            } else {
-                                thread.views.remove(id);
-                            }
-                        }
-                    }
+
+    fn change(&self, apply: impl FnOnce(&mut Arc<Projection>) -> Result<bool>) -> Result<()> {
+        let mut result = Ok(());
+        self.updates
+            .send_if_modified(|projection| match apply(projection) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    result = Err(error);
+                    false
                 }
+            });
+        result
+    }
+
+    pub fn focus_thread(&self, thread: Option<String>) -> Result<()> {
+        self.change(|projection| {
+            if projection.foreground == thread {
+                return Ok(false);
             }
-            if matches!(source, Source::Catalog) {
+            Arc::make_mut(projection).foreground = thread;
+            Ok(true)
+        })
+    }
+
+    pub fn focus_view(&self, thread: String, view: String) -> Result<()> {
+        self.change(|projection| {
+            if projection.focused_views.get(&thread) == Some(&view) {
+                return Ok(false);
+            }
+            Arc::make_mut(projection).focused_views.insert(thread, view);
+            Ok(true)
+        })
+    }
+
+    /// Call after the facade has cancelled this thread's binding.
+    pub(crate) fn remove_thread(&self, thread: &str) -> Result<()> {
+        self.change(|projection| {
+            let foreground = projection.foreground.as_deref() == Some(thread);
+            if !foreground
+                && !projection.threads.contains_key(thread)
+                && !projection.focused_views.contains_key(thread)
+            {
+                return Ok(false);
+            }
+            let projection = Arc::make_mut(projection);
+            projection.threads.remove(thread);
+            projection.focused_views.remove(thread);
+            if foreground {
+                projection.foreground = None;
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn durable(&self, source: &Source, diffs: &[KeyDiff]) -> Result<()> {
+        self.change(|projection| match source {
+            Source::Catalog => {
+                if !diffs.iter().any(|diff| is_catalog_key(diff.key())) {
+                    return Ok(false);
+                }
+
+                let mut catalog = Arc::clone(&projection.catalog);
+                Arc::make_mut(&mut catalog).apply(diffs)?;
+                let mut index = self
+                    .catalog_index
+                    .lock()
+                    .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
                 for diff in diffs {
                     index.apply(diff);
                 }
+                Arc::make_mut(projection).catalog = catalog;
+                Ok(true)
             }
-            Ok(())
+            Source::Thread(id) => {
+                let mut records = thread_records(diffs).peekable();
+                if records.peek().is_none() {
+                    return Ok(false);
+                }
+
+                let mut thread = projection.threads.get(id).cloned().unwrap_or_default();
+                Arc::make_mut(&mut thread).apply(records)?;
+                Arc::make_mut(projection).threads.insert(id.clone(), thread);
+                Ok(true)
+            }
         })
     }
+
     pub fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
         let index = self
             .catalog_index
@@ -182,24 +195,44 @@ impl ReactiveStore {
             .map(|value| Ok(decode(value)?))
             .collect()
     }
+
     pub fn envelope(&self, thread: &str, envelope: LiveEnvelope) -> Result<()> {
         self.change(|projection| {
-            let thread = projection.threads.entry(thread.into()).or_default();
-            let progress=matches!(envelope.event,LiveEvent::TokenDelta(_)|LiveEvent::ReasoningDelta(_)|LiveEvent::TurnStateChanged {..});
-            let old_generation=matches!((envelope.generation,thread.committed_generation),(Some(generation),Some(committed)) if generation<=committed);
-            if !progress || !(old_generation||envelope.sequence<=thread.committed_watermark) {
-                if progress&& let Some(generation)=envelope.generation {thread.active_generation=Some(thread.active_generation.map_or(generation,|previous|previous.max(generation)));}
-                apply_live(thread,envelope.event);
+            let progress = matches!(
+                envelope.event,
+                LiveEvent::TokenDelta(_)
+                    | LiveEvent::ReasoningDelta(_)
+                    | LiveEvent::TurnStateChanged { .. }
+            );
+            if progress && let Some(current) = projection.threads.get(thread) {
+                let old_generation = matches!(
+                    (envelope.generation, current.live.committed_generation),
+                    (Some(generation), Some(committed)) if generation <= committed
+                );
+                if old_generation || envelope.sequence <= current.live.committed_watermark {
+                    return Ok(false);
+                }
             }
-            Ok(())
+
+            let live = &mut Arc::make_mut(projection).thread_mut(thread).live;
+            if progress && let Some(generation) = envelope.generation {
+                live.active_generation = live.active_generation.max(Some(generation));
+            }
+            live.apply(envelope.event);
+            Ok(true)
         })
     }
+
     pub fn live(&self, thread: &str, event: LiveEvent) -> Result<()> {
         self.change(|projection| {
-            apply_live(projection.threads.entry(thread.into()).or_default(), event);
-            Ok(())
+            Arc::make_mut(projection)
+                .thread_mut(thread)
+                .live
+                .apply(event);
+            Ok(true)
         })
     }
+
     pub async fn bind_catalog<C, R, A, K>(&self, reader: &ScopeReader<C, R, A, K>) -> Result<()>
     where
         C: ChunkStore,
@@ -207,20 +240,45 @@ impl ReactiveStore {
         A: AuthVerifier,
         K: ScopeKeyResolver,
     {
-        let mut changes = reader.watch_range(KeyRange::default()).await?;
-        let snapshot = reader.snapshot().await?;
-        let diffs = reader
-            .range(&snapshot, KeyRange::default())
-            .await?
-            .into_iter()
-            .map(|(key, value)| KeyDiff::Put { key, value })
-            .collect::<Vec<_>>();
-        self.durable(&Source::Catalog, &diffs)?;
-        while let Some(diffs) = changes.recv().await? {
-            self.durable(&Source::Catalog, &diffs)?;
-        }
-        Ok(())
+        self.prepare_catalog_binding(reader).await?.await
     }
+
+    /// Publish the initial catalog and return the future that owns its subscription.
+    pub(crate) async fn prepare_catalog_binding<'a, C, R, A, K>(
+        &'a self,
+        reader: &'a ScopeReader<C, R, A, K>,
+    ) -> Result<impl Future<Output = Result<()>> + 'a>
+    where
+        C: ChunkStore,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+    {
+        let mut binding = ScopeBinding::new(reader).await?;
+        let diffs = binding.initial_diffs().await?;
+        let mut catalog = CatalogProjection::default();
+        catalog.apply(&diffs)?;
+        let mut index = catalog_index();
+        for diff in &diffs {
+            index.apply(diff);
+        }
+        self.change(|projection| {
+            *self
+                .catalog_index
+                .lock()
+                .map_err(|_| Error::Extension("catalog index lock poisoned".into()))? = index;
+            Arc::make_mut(projection).catalog = Arc::new(catalog);
+            Ok(true)
+        })?;
+
+        Ok(async move {
+            while let Some(head) = binding.heads.recv().await {
+                self.durable(&Source::Catalog, &binding.diffs_at(head).await?)?;
+            }
+            Ok(())
+        })
+    }
+
     pub async fn bind_thread<C, R, A, K>(
         &self,
         thread: &str,
@@ -233,45 +291,90 @@ impl ReactiveStore {
         A: AuthVerifier,
         K: ScopeKeyResolver,
     {
-        let source = Source::Thread(thread.into());
-        let mut changes = reader.watch_range(KeyRange::default()).await?;
-        let mut events = live.subscribe();
-        let snapshot = reader.snapshot().await?;
-        let initial = reader
-            .range(&snapshot, KeyRange::default())
+        self.prepare_thread_binding(thread, reader, live)
             .await?
-            .into_iter()
-            .map(|(key, value)| KeyDiff::Put { key, value })
-            .collect::<Vec<_>>();
-        self.durable(&source, &initial)?;
-        loop {
-            tokio::select! {
-                diffs=changes.recv()=>{let Some(diffs)=diffs? else{return Ok(())};self.durable(&source,&diffs)?;},
-                event=events.recv_envelope()=>match event {Ok(event)=>self.envelope(thread,event)?,Err(octoii_core::stream::LiveRecvError::Closed)=>return Ok(()),Err(_)=>{}}
+            .await
+    }
+
+    /// Publish the initial thread and return the future that owns both subscriptions.
+    pub(crate) async fn prepare_thread_binding<'a, C, R, A, K>(
+        &'a self,
+        thread: &str,
+        reader: &'a ScopeReader<C, R, A, K>,
+        live: &LiveEventBus,
+    ) -> Result<impl Future<Output = Result<()>> + 'a + use<'a, C, R, A, K>>
+    where
+        C: ChunkStore,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+    {
+        let mut events = live.subscribe();
+        let mut binding = ScopeBinding::new(reader).await?;
+        let diffs = binding.initial_diffs().await?;
+        let mut initial = ThreadProjection::default();
+        initial.apply(thread_records(&diffs))?;
+        self.change(|projection| {
+            Arc::make_mut(projection)
+                .threads
+                .insert(thread.into(), Arc::new(initial));
+            Ok(true)
+        })?;
+
+        let thread = thread.to_owned();
+        Ok(async move {
+            let source = Source::Thread(thread.clone());
+            loop {
+                tokio::select! {
+                    head = binding.heads.recv() => {
+                        let Some(head) = head else { return Ok(()) };
+                        // Finish reading a ref head once we have taken it from the watch.
+                        self.durable(&source, &binding.diffs_at(head).await?)?;
+                    }
+                    event = events.recv_envelope() => match event {
+                        Ok(event) => self.envelope(&thread, event)?,
+                        Err(LiveRecvError::Closed) => return Ok(()),
+                        Err(LiveRecvError::Lagged(_) | LiveRecvError::Empty) => {}
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn catalog_index() -> SearchIndex {
+    SearchIndex::new(SearchScope::Catalog, GcsParams::basic([0; 16]))
+}
+
+fn is_catalog_key(key: &[u8]) -> bool {
+    [THREADS, DEVICES, WORKSPACES]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn split_diff(diff: &KeyDiff) -> (&[u8], Option<&[u8]>) {
+    match diff {
+        KeyDiff::Put { key, value } => (key, Some(value)),
+        KeyDiff::Delete { key } => (key, None),
+    }
+}
+
+impl CatalogProjection {
+    fn apply(&mut self, diffs: &[KeyDiff]) -> Result<()> {
+        for diff in diffs {
+            let (key, value) = split_diff(diff);
+            if let Some(id) = key.strip_prefix(THREADS) {
+                change_record(&mut self.threads, id, value)?;
+            } else if let Some(id) = key.strip_prefix(DEVICES) {
+                change_record(&mut self.devices, id, value)?;
+            } else if let Some(id) = key.strip_prefix(WORKSPACES) {
+                change_record(&mut self.workspaces, id, value)?;
             }
         }
+        Ok(())
     }
 }
-fn apply_live(projection: &mut ThreadProjection, event: LiveEvent) {
-    match event {
-        LiveEvent::TokenDelta(text) => projection.text.push_str(&text),
-        LiveEvent::ReasoningDelta(text) => projection.reasoning.push_str(&text),
-        LiveEvent::ToolProgress { call_id, message } => {
-            projection.tools.insert(call_id, message);
-        }
-        LiveEvent::TerminalChunk { terminal, data } => {
-            let bytes = projection.terminals.entry(terminal).or_default();
-            bytes.extend(data);
-            let discard = bytes.len().saturating_sub(256 * 1024);
-            bytes.drain(..discard);
-        }
-        LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
-            projection.text.clear();
-            projection.reasoning.clear();
-        }
-        LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
-    }
-}
+
 fn change_record<T: serde::de::DeserializeOwned>(
     map: &mut BTreeMap<String, T>,
     id: &[u8],
@@ -286,13 +389,476 @@ fn change_record<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
+enum ThreadKey<'a> {
+    Meta,
+    State,
+    Event(u64),
+    View(&'a [u8]),
+}
+
+fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Option<&[u8]>)> {
+    diffs.iter().filter_map(|diff| {
+        let (key, value) = split_diff(diff);
+        let key = match key {
+            META => ThreadKey::Meta,
+            STATE => ThreadKey::State,
+            _ if key.starts_with(VIEWS) => ThreadKey::View(&key[VIEWS.len()..]),
+            _ => ThreadKey::Event(u64::from_be_bytes(
+                key.strip_prefix(EVENTS)?.try_into().ok()?,
+            )),
+        };
+        Some((key, value))
+    })
+}
+
+impl ThreadProjection {
+    fn apply<'a>(
+        &mut self,
+        records: impl Iterator<Item = (ThreadKey<'a>, Option<&'a [u8]>)>,
+    ) -> Result<()> {
+        for (key, value) in records {
+            match key {
+                ThreadKey::Meta => self.meta = value.map(decode).transpose()?,
+                ThreadKey::State => {
+                    let state: AgentState = value.map(decode).transpose()?.unwrap_or_default();
+                    self.phase = state.phase;
+                    self.pending_approval = state.pending_approval;
+                    self.active_watches = state.active_watches;
+                    self.active_window_start = state.active_window_start;
+                }
+                ThreadKey::Event(seq) => {
+                    if let Some(value) = value {
+                        let event = decode(value)?;
+                        self.live.commit_event(seq, &event);
+                        Arc::make_mut(&mut self.events).insert(seq, Arc::new(event));
+                    } else {
+                        Arc::make_mut(&mut self.events).remove(&seq);
+                    }
+                }
+                ThreadKey::View(id) => {
+                    let id = str::from_utf8(id)
+                        .map_err(|_| Error::InvalidService("view key is not UTF-8"))?;
+                    if let Some(value) = value {
+                        Arc::make_mut(&mut self.views).insert(id.into(), Arc::new(decode(value)?));
+                    } else {
+                        Arc::make_mut(&mut self.views).remove(id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LiveProjection {
+    fn commit_event(&mut self, seq: u64, event: &ThreadEvent) {
+        let generation = match event {
+            ThreadEvent::AssistantTurn(reply) => {
+                self.committed_watermark = self
+                    .committed_watermark
+                    .max(reply.live_watermark.unwrap_or(0));
+                reply.generation
+            }
+            ThreadEvent::TurnCancelled | ThreadEvent::TurnFailed { .. } => Some(seq),
+            _ => return,
+        };
+        self.committed_generation = self.committed_generation.max(generation);
+        if !matches!((generation, self.active_generation), (Some(committed), Some(active)) if committed < active)
+        {
+            self.text.clear();
+            self.reasoning.clear();
+            self.tools.clear();
+        }
+    }
+
+    fn apply(&mut self, event: LiveEvent) {
+        match event {
+            LiveEvent::TokenDelta(text) => self.text.push_str(&text),
+            LiveEvent::ReasoningDelta(text) => self.reasoning.push_str(&text),
+            LiveEvent::ToolProgress { call_id, message } => {
+                self.tools.insert(call_id, message);
+            }
+            LiveEvent::TerminalChunk { terminal, data } => {
+                let buffer = self.terminals.entry(terminal).or_default();
+                if data.len() >= TERMINAL_BUFFER_LIMIT {
+                    let tail = data[data.len() - TERMINAL_BUFFER_LIMIT..].to_vec();
+                    *buffer = Arc::new(tail.into());
+                } else {
+                    let bytes = Arc::make_mut(buffer);
+                    let discard = (bytes.len() + data.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
+                    bytes.drain(..discard);
+                    bytes.extend(data);
+                }
+            }
+            LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
+                self.text.clear();
+                self.reasoning.clear();
+            }
+            LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
+        }
+    }
+}
+
+/// The initial rows and subsequent diffs share the same starting snapshot.
+struct ScopeBinding<'a, C, R, A, K> {
+    reader: &'a ScopeReader<C, R, A, K>,
+    snapshot: ScopeSnapshot,
+    heads: RefWatch,
+}
+
+impl<'a, C, R, A, K> ScopeBinding<'a, C, R, A, K>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+{
+    async fn new(reader: &'a ScopeReader<C, R, A, K>) -> Result<Self> {
+        let heads = reader.refs().watch_refs(WatchFilter::Scope(reader.id()));
+        let snapshot = reader.snapshot().await?;
+        Ok(Self {
+            reader,
+            snapshot,
+            heads,
+        })
+    }
+
+    async fn initial_diffs(&self) -> Result<Vec<KeyDiff>> {
+        Ok(self
+            .reader
+            .range(&self.snapshot, KeyRange::default())
+            .await?
+            .into_iter()
+            .map(|(key, value)| KeyDiff::Put { key, value })
+            .collect())
+    }
+
+    async fn diffs_at(&mut self, head: SignedRefHead) -> Result<Vec<KeyDiff>> {
+        if self
+            .snapshot
+            .head()
+            .is_some_and(|previous| (head.epoch, head.seq) <= (previous.epoch, previous.seq))
+        {
+            return Ok(Vec::new());
+        }
+        let next = self.reader.snapshot_at(Some(head)).await?;
+        let diffs = self.reader.diff(&self.snapshot, &next).await?;
+        self.snapshot = next;
+        Ok(diffs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use octoii_core::{
+        agent::{ApprovalKind, WatchTrigger},
         llm::LlmResponse,
-        schema::{encode, event_key},
+        permissions::Mode,
+        schema::{Audience, encode, event_key, view_key},
+        view::{ViewPayload, ViewTarget},
     };
+
+    fn put(key: impl Into<Bytes>, record: &impl serde::Serialize) -> KeyDiff {
+        KeyDiff::Put {
+            key: key.into(),
+            value: encode(record).unwrap(),
+        }
+    }
+
+    #[test]
+    fn thread_diffs_project_durable_state_and_share_unchanged_records() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let meta = ThreadMeta {
+            thread_id: "thread".into(),
+            title: "Build plan".into(),
+            model: "model".into(),
+            mode: Mode::Default,
+            workspace_id: Some("workspace".into()),
+            parent_thread_id: None,
+            audience: Audience::Root,
+            system_prompt_hash: [1; 32],
+            created_hlc: Default::default(),
+        };
+        let mut state = AgentState::default();
+        state.phase = AgentPhase::WaitingApproval;
+        state.active_window_start = 7;
+        state.active_watches.insert(
+            "timer".into(),
+            WatchRecord {
+                id: "timer".into(),
+                trigger: WatchTrigger::Timer { at: 100 },
+                reason: "Check status".into(),
+            },
+        );
+        state.pending_approval = Some(ApprovalRequest {
+            id: "ask-1".into(),
+            kind: ApprovalKind::Question {
+                call_id: "call-1".into(),
+                tool_name: "question".into(),
+                prompt: "Continue?".into(),
+            },
+        });
+        let event = ThreadEvent::AssistantTurn(LlmResponse {
+            text: "Committed".into(),
+            generation: Some(8),
+            live_watermark: Some(15),
+            ..Default::default()
+        });
+        let view = DurableView {
+            id: "view".into(),
+            title: "Plan".into(),
+            revision: 1,
+            open: true,
+            content: ViewPayload::Target(ViewTarget::File {
+                path: "plan.md".into(),
+                start_line: None,
+                end_line: None,
+            }),
+        };
+        store
+            .durable(
+                &source,
+                &[
+                    put(META, &meta),
+                    put(STATE, &state),
+                    put(event_key(9), &event),
+                    put(view_key("view"), &view),
+                ],
+            )
+            .unwrap();
+
+        let initial = store.snapshot();
+        let thread = &initial.threads["thread"];
+        assert_eq!(thread.meta.as_ref(), Some(&meta));
+        assert_eq!(thread.phase, AgentPhase::WaitingApproval);
+        assert_eq!(thread.pending_approval.as_ref().unwrap().id, "ask-1");
+        assert_eq!(thread.active_watches["timer"].reason, "Check status");
+        assert_eq!(thread.active_window_start, 7);
+        assert_eq!(thread.live.committed_generation, Some(8));
+        assert_eq!(thread.live.committed_watermark, 15);
+        assert!(
+            matches!(thread.events[&9].as_ref(), ThreadEvent::AssistantTurn(reply) if reply.text == "Committed")
+        );
+        assert_eq!(thread.views["view"].as_ref(), &view);
+
+        state.phase = AgentPhase::RunningTools;
+        state.active_window_start = 9;
+        state.pending_approval = None;
+        state.active_watches.clear();
+        store.durable(&source, &[put(STATE, &state)]).unwrap();
+
+        let updated = store.snapshot();
+        let active = &updated.threads["thread"];
+        assert_eq!(active.phase, AgentPhase::RunningTools);
+        assert_eq!(active.active_window_start, 9);
+        assert!(active.pending_approval.is_none());
+        assert!(active.active_watches.is_empty());
+        assert_eq!(active.meta.as_ref(), Some(&meta));
+        assert!(Arc::ptr_eq(&thread.events[&9], &active.events[&9]));
+        assert!(Arc::ptr_eq(&thread.views["view"], &active.views["view"]));
+
+        let error = store.durable(
+            &source,
+            &[
+                KeyDiff::Delete { key: META.into() },
+                KeyDiff::Put {
+                    key: STATE.into(),
+                    value: Bytes::from_static(b"invalid JSON"),
+                },
+            ],
+        );
+        assert!(error.is_err());
+        assert!(Arc::ptr_eq(&updated, &store.snapshot()));
+
+        store
+            .durable(
+                &source,
+                &[
+                    KeyDiff::Delete { key: META.into() },
+                    KeyDiff::Delete { key: STATE.into() },
+                    KeyDiff::Delete { key: event_key(9) },
+                    KeyDiff::Delete {
+                        key: view_key("view"),
+                    },
+                ],
+            )
+            .unwrap();
+        let cleared = store.snapshot();
+        let thread = &cleared.threads["thread"];
+        assert!(thread.meta.is_none());
+        assert_eq!(thread.phase, AgentPhase::Idle);
+        assert_eq!(thread.active_window_start, 0);
+        assert!(thread.events.is_empty());
+        assert!(thread.views.is_empty());
+    }
+
+    #[test]
+    fn live_updates_share_untouched_threads_catalog_and_terminal_buffers() {
+        let store = ReactiveStore::default();
+        store
+            .live("other", LiveEvent::TokenDelta("other".into()))
+            .unwrap();
+        let terminal_event = |name: &str, data| LiveEvent::TerminalChunk {
+            terminal: name.into(),
+            data,
+        };
+        let mut oversized = vec![b'x'; TERMINAL_BUFFER_LIMIT + 1];
+        oversized[0] = b'y';
+        store
+            .live("thread", terminal_event("busy", oversized))
+            .unwrap();
+        store
+            .live("thread", terminal_event("idle", b"idle".to_vec()))
+            .unwrap();
+        let initial = store.snapshot();
+        let mut receiver = store.subscribe();
+
+        store
+            .envelope(
+                "thread",
+                LiveEnvelope {
+                    sequence: 1,
+                    generation: Some(4),
+                    event: LiveEvent::TokenDelta("token".into()),
+                },
+            )
+            .unwrap();
+
+        assert!(receiver.has_changed().unwrap());
+        let text = receiver.borrow_and_update().clone();
+        assert!(Arc::ptr_eq(&text, &store.snapshot()));
+        assert!(Arc::ptr_eq(&initial.catalog, &text.catalog));
+        assert!(Arc::ptr_eq(
+            &initial.threads["other"],
+            &text.threads["other"]
+        ));
+        let first_thread = &initial.threads["thread"];
+        let text_thread = &text.threads["thread"];
+        assert!(!Arc::ptr_eq(first_thread, text_thread));
+        assert!(first_thread.live.text.is_empty());
+        assert_eq!(text_thread.live.text, "token");
+        assert!(Arc::ptr_eq(&first_thread.events, &text_thread.events));
+        assert!(Arc::ptr_eq(&first_thread.views, &text_thread.views));
+        assert_eq!(text_thread.live.active_generation, Some(4));
+        for id in ["busy", "idle"] {
+            assert!(Arc::ptr_eq(
+                &first_thread.live.terminals[id],
+                &text_thread.live.terminals[id]
+            ));
+        }
+        assert_eq!(
+            text_thread.live.terminals["busy"].len(),
+            TERMINAL_BUFFER_LIMIT
+        );
+        assert!(
+            text_thread.live.terminals["busy"]
+                .iter()
+                .all(|byte| *byte == b'x')
+        );
+
+        store
+            .envelope(
+                "thread",
+                LiveEnvelope {
+                    sequence: 2,
+                    generation: None,
+                    event: terminal_event("busy", b"tail".to_vec()),
+                },
+            )
+            .unwrap();
+
+        assert!(receiver.has_changed().unwrap());
+        let terminal = receiver.borrow_and_update().clone();
+        assert!(Arc::ptr_eq(&terminal, &store.snapshot()));
+        assert!(Arc::ptr_eq(&text.catalog, &terminal.catalog));
+        assert!(Arc::ptr_eq(
+            &text.threads["other"],
+            &terminal.threads["other"]
+        ));
+        let terminal_thread = &terminal.threads["thread"];
+        assert!(!Arc::ptr_eq(text_thread, terminal_thread));
+        assert!(Arc::ptr_eq(
+            &text_thread.live.terminals["idle"],
+            &terminal_thread.live.terminals["idle"]
+        ));
+        let previous = &text_thread.live.terminals["busy"];
+        let updated = &terminal_thread.live.terminals["busy"];
+        assert!(!Arc::ptr_eq(previous, updated));
+        assert_eq!(updated.len(), TERMINAL_BUFFER_LIMIT);
+        assert_eq!(previous.back(), Some(&b'x'));
+        assert!(
+            updated
+                .iter()
+                .skip(TERMINAL_BUFFER_LIMIT - 4)
+                .copied()
+                .eq(*b"tail")
+        );
+        assert_eq!(terminal_thread.live.text, "token");
+    }
+
+    #[tokio::test]
+    async fn prepared_binding_projects_initial_data_and_consumes_queued_changes() {
+        use crate::{LocalProfile, NewThread};
+        use siphon_store::Durability;
+        use std::{num::NonZeroUsize, time::Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let summary = profile
+            .create_thread(NewThread {
+                title: "Initial".into(),
+                model: "test".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let scope = profile.scope(summary.scope_id).unwrap();
+        let store = ReactiveStore::default();
+        let live = LiveEventBus::new(NonZeroUsize::MIN);
+        let mut updates = store.subscribe();
+        {
+            let binding = store
+                .prepare_thread_binding(&summary.id, scope.reader(), &live)
+                .await
+                .unwrap();
+            let mut metadata = store.snapshot().threads[&summary.id].meta.clone().unwrap();
+            assert_eq!(metadata.title, "Initial");
+            metadata.title = "Updated".into();
+            let mut tx = scope.begin().await.unwrap();
+            let at = profile.commit_time(tx.snapshot()).unwrap();
+            tx.put(META, encode(&metadata).unwrap());
+            scope.commit(tx, at, Durability::FullSync).await.unwrap();
+            live.publish(LiveEvent::ReasoningDelta("Live".into()));
+
+            let observe = async {
+                loop {
+                    let snapshot = updates.borrow_and_update().clone();
+                    let thread = &snapshot.threads[&summary.id];
+                    if thread.meta.as_ref() == Some(&metadata) && thread.live.reasoning == "Live" {
+                        break;
+                    }
+                    updates.changed().await.unwrap();
+                }
+            };
+            tokio::select! {
+                result = binding => panic!("binding ended before projection converged: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), observe) => result.unwrap(),
+            }
+        }
+        store.focus_thread(Some(summary.id.clone())).unwrap();
+        store.focus_view(summary.id.clone(), "view".into()).unwrap();
+        store.remove_thread(&summary.id).unwrap();
+        live.publish(LiveEvent::TokenDelta("After cancellation".into()));
+        let removed = store.snapshot();
+        assert!(!removed.threads.contains_key(&summary.id));
+        assert!(!removed.focused_views.contains_key(&summary.id));
+        assert!(removed.foreground.is_none());
+    }
+
     #[test]
     fn durable_and_live_updates_share_one_stream_without_stealing_focus() {
         let mac = ReactiveStore::default();
@@ -334,9 +900,9 @@ mod tests {
         let state = mac.snapshot();
         assert_eq!(state.foreground.as_deref(), Some("a"));
         assert_eq!(state.focused_views["a"], "local");
-        assert!(state.threads["b"].text.is_empty());
+        assert!(state.threads["b"].live.text.is_empty());
         assert_eq!(state.threads["b"].events.len(), 1);
-        assert_eq!(state.threads["b"].terminals["pty"], b"output");
+        assert_eq!(state.threads["b"].live.terminals["pty"].as_ref(), b"output");
         assert_eq!(phone.snapshot().foreground.as_deref(), Some("b"));
     }
     #[test]
@@ -368,7 +934,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.snapshot().threads["t"].text.is_empty());
+        assert!(store.snapshot().threads["t"].live.text.is_empty());
         store
             .envelope(
                 "t",
@@ -379,7 +945,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(store.snapshot().threads["t"].text, "next");
+        assert_eq!(store.snapshot().threads["t"].live.text, "next");
         store
             .envelope(
                 "t",
@@ -394,7 +960,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            store.snapshot().threads["t"].terminals["terminal"],
+            store.snapshot().threads["t"].live.terminals["terminal"].as_ref(),
             b"independent"
         );
         let summary = ThreadSummary {
@@ -464,7 +1030,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.snapshot().threads["t"].text.is_empty());
+        assert!(store.snapshot().threads["t"].live.text.is_empty());
         store
             .envelope(
                 "t",
@@ -502,6 +1068,6 @@ mod tests {
                 }],
             )
             .unwrap();
-        assert_eq!(store.snapshot().threads["t"].text, "new");
+        assert_eq!(store.snapshot().threads["t"].live.text, "new");
     }
 }

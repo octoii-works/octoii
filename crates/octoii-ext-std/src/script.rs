@@ -1,124 +1,197 @@
-//! JS is stepped without performing I/O. Inner calls return to AgentMachine's
-//! durable permission/review/approval path before any tool can execute.
-use crate::{Error, Result, Session, Storage, args};
+//! Execute runs deterministic JavaScript and yields calls to AgentMachine for authorization.
+use std::{collections::BTreeMap, rc::Rc};
+
+use bytes::Bytes;
+
 use octoii_core::{
-    agent::{AgentState, ScriptCall, ScriptState, ScriptYield},
+    agent::{
+        ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
+        ToolEffectOutput, script_key,
+    },
     declarations::{Exposure, ToolDeclaration, search},
-    schema::{Audience, STATE},
+    extension::{Extension, LocalFuture, Registrar, Tool, ToolAudience},
+    permissions::Effect,
+    schema::{Audience, event_key},
 };
-use octoii_script::{Host, Limits, Progress, Script, Search, Settlement};
+use octoii_script::{Call, Host, Limits, Progress, Script, Search, Settlement};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_sandbox::Executor;
+use siphon_db::BlobCap;
+use siphon_durable::EffectId;
+
+use crate::{
+    Error, Result, args,
+    storage::{BlobStager, StagedBlobs, Storage, StorageSnapshot},
+    tool_error,
+    tool_schema::{native, object, text},
+};
+
+const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PENDING_CALLS: usize = 32;
+const MAX_EFFECT_BYTES: usize = 48 * 1024;
 
 #[derive(Debug)]
 struct Catalog(Vec<ToolDeclaration>);
+
 impl Search for Catalog {
     fn search(&self, query: &str, limit: usize) -> String {
         json!(search(&self.0, query, Some(limit))).to_string()
     }
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Execute {
+struct ExecuteArgs {
     code: String,
 }
 
-impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S> {
-    pub(super) async fn execute(&mut self, arguments: Value) -> Result<Value> {
-        let agent: AgentState = self.storage.record(STATE).await?.unwrap_or_default();
-        let state = match agent.active_script_state {
-            Some(state) if state.outer.call.id == self.input.call.id => state,
-            Some(_) => return Err(Error::invalid("another script is active in this thread")),
+pub(crate) struct ExecuteExtension {
+    storage: Rc<dyn Storage>,
+    blobs: Rc<BlobStager>,
+    clock: Rc<dyn Fn() -> u64>,
+}
+
+impl ExecuteExtension {
+    pub(crate) fn new(
+        storage: Rc<dyn Storage>,
+        blobs: Rc<BlobStager>,
+        clock: Rc<dyn Fn() -> u64>,
+    ) -> Self {
+        Self {
+            storage,
+            blobs,
+            clock,
+        }
+    }
+}
+
+impl Extension for ExecuteExtension {
+    fn name(&self) -> &str {
+        "execute"
+    }
+
+    fn title(&self) -> &str {
+        "Deterministic JavaScript"
+    }
+
+    fn description(&self) -> &str {
+        "Run JavaScript with authorized tools and deterministic replay"
+    }
+
+    fn build(self: Box<Self>, registrar: &mut Registrar) -> std::result::Result<(), String> {
+        let catalogs = [Audience::Root, Audience::Working, Audience::Explorer]
+            .map(|audience| Catalog(registrar.tool_declarations(audience)));
+        registrar.tool(Rc::new(ExecuteTool {
+            catalogs,
+            storage: self.storage,
+            blobs: self.blobs,
+            clock: self.clock,
+        }))
+    }
+}
+
+struct ExecuteTool {
+    catalogs: [Catalog; 3],
+    storage: Rc<dyn Storage>,
+    blobs: Rc<BlobStager>,
+    clock: Rc<dyn Fn() -> u64>,
+}
+
+impl Tool for ExecuteTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "execute",
+            Exposure::Direct,
+            "Execute deterministic async JavaScript with tools.*, search(query, limit?), text(), image() and console.log(). Inner calls obey the thread's permissions.",
+            object(json!({"code":text()}), &["code"]),
+        )
+    }
+
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        id: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move { Ok(self.run(id, input).await.unwrap_or_else(tool_error)) })
+    }
+}
+
+impl ExecuteTool {
+    async fn run(&self, id: EffectId, input: ToolEffectInput) -> Result<ToolEffectOutput> {
+        let storage = self.storage.snapshot().await?;
+        let outer_id = input.call.id;
+        let checkpoint: Option<ScriptCheckpoint> = storage.record(&script_key(&outer_id)).await?;
+        let limits = Limits::default();
+        let (source, frozen_catalog, seed, began_ms) = match &checkpoint {
+            Some(checkpoint) => {
+                let source =
+                    load_bounded(storage.as_ref(), &checkpoint.source, limits.memory_max).await?;
+                let catalog =
+                    load_bounded(storage.as_ref(), &checkpoint.catalog, MAX_CATALOG_BYTES).await?;
+                (
+                    source,
+                    Some(Catalog(serde_json::from_slice(&catalog)?)),
+                    checkpoint.seed,
+                    checkpoint.began_ms,
+                )
+            }
             None => {
-                let input: Execute = args(arguments)?;
-                if input.code.len() > 24 * 1024 {
+                let source = args::<ExecuteArgs>(input.call.arguments)?.code;
+                if source.len() > limits.memory_max {
                     return Err(Error::invalid(
-                        "execute code exceeds its 24 KiB checkpoint budget",
+                        "execute source exceeds the script memory budget",
                     ));
                 }
-                let mut catalog = crate::declarations();
-                catalog.extend(self.runtime.mcp_declarations().iter().cloned());
-                let bytes = serde_json::to_vec(&catalog)?;
-                if bytes.len() > 8 * 1024 * 1024 {
-                    return Err(Error::invalid("MCP catalogue exceeds its snapshot budget"));
-                }
-                let catalog = self.save_blob(&bytes).await?;
-                let mut outer = self.input.clone();
-                outer.call.arguments = Value::Null;
-                ScriptState {
-                    source: input.code,
-                    seed: u64::from_le_bytes(self.effect_id.0[..8].try_into().unwrap()),
-                    began_ms: self.now_ms as i64,
-                    now_ms: self.now_ms as i64,
-                    settled: vec![],
-                    catalog,
-                    outer,
-                    pending: Default::default(),
-                }
+                let seed =
+                    u64::from_le_bytes(id.0[..8].try_into().expect("effect ID has 16 bytes"));
+                (Bytes::from(source), None, seed, (self.clock)() as i64)
             }
         };
-        let bytes = self
-            .storage
-            .load_blob(&state.catalog, 0, 8 * 1024 * 1024)
-            .await?;
-        let catalog = Catalog(serde_json::from_slice(&bytes)?);
+        let catalog = frozen_catalog
+            .as_ref()
+            .unwrap_or_else(|| self.catalog(input.audience));
         let functions = catalog
             .0
             .iter()
-            .filter(|tool| tool.exposure != Exposure::Direct)
-            .filter(|tool| {
-                self.audience != Audience::Explorer
-                    || matches!(
-                        tool.name.as_str(),
-                        "read"
-                            | "glob"
-                            | "grep"
-                            | "web_fetch"
-                            | "web_search"
-                            | "skills"
-                            | "memory"
-                            | "view"
-                            | "thread"
-                    )
-            })
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
         let host = Host {
             namespace: "tools",
             functions: &functions,
-            limits: Limits::default(),
-            seed: state.seed,
-            search: Some(&catalog),
+            limits,
+            seed,
+            search: Some(catalog),
         };
-        let (mut script, mut progress) = Script::start(&state.source, &host, state.began_ms);
-        for settled in &state.settled {
-            let json = settled.outcome.as_ref().map(Value::to_string);
-            let outcome = json.as_ref().map(String::as_str).map_err(|e| e.as_str());
-            progress = script
-                .settle(
-                    &[Settlement {
-                        id: settled.call_id,
-                        outcome,
-                    }],
-                    settled.time_ms,
-                )
-                .map_err(Error::external)?;
-        }
+        let source = str::from_utf8(&source).map_err(Error::external)?;
+        let (mut script, progress) = Script::start(source, &host, began_ms);
+        let batches = checkpoint
+            .as_ref()
+            .map_or(&[][..], |c| c.batches.as_slice());
+        let (progress, pending) =
+            replay(storage.as_ref(), &outer_id, &mut script, progress, batches).await?;
+
         match progress {
-            Progress::Waiting(calls) => {
-                if calls.len() > 32 {
+            Progress::Waiting(_) => {
+                if pending.is_empty() {
+                    return Err(Error::invalid(
+                        "execute is waiting without pending tool calls",
+                    ));
+                }
+                if pending.len() > MAX_PENDING_CALLS {
                     return Err(Error::invalid(
                         "execute supports at most 32 concurrent tool calls",
                     ));
                 }
-                if serde_json::to_vec(&state)?.len() > 24 * 1024 {
-                    return Err(Error::invalid(
-                        "execute exhausted its durable checkpoint budget",
-                    ));
-                }
-                let calls = calls
-                    .into_iter()
+                let calls = pending
+                    .into_values()
                     .map(|call| {
                         Ok(ScriptCall {
                             id: call.id,
@@ -128,18 +201,52 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                     })
                     .collect::<Result<Vec<_>>>()?;
                 drop(script);
-                let yielded = ScriptYield { state, calls };
-                if serde_json::to_vec(&yielded)?.len() > 48 * 1024 {
+                let mut staged = StagedBlobs::default();
+                let checkpoint = if checkpoint.is_none() {
+                    let bytes = serde_json::to_vec(&catalog.0)?;
+                    if bytes.len() > MAX_CATALOG_BYTES {
+                        return Err(Error::invalid("tool catalog exceeds its snapshot budget"));
+                    }
+                    let (catalog, catalog_pin) = storage.save_blob(&bytes).await?;
+                    let (source, source_pin) = storage.save_blob(source.as_bytes()).await?;
+                    staged.retain(catalog.clone(), catalog_pin);
+                    staged.retain(source.clone(), source_pin);
+                    Some(ScriptCheckpoint {
+                        source,
+                        catalog,
+                        seed,
+                        began_ms,
+                        batches: Vec::new(),
+                    })
+                } else {
+                    None
+                };
+                let output = ToolEffectOutput {
+                    script: Some(ScriptYield { checkpoint, calls }),
+                    ..Default::default()
+                };
+                if serde_json::to_vec(&output)?.len() >= MAX_EFFECT_BYTES {
                     return Err(Error::invalid(
                         "execute call batch exceeds the durable payload budget",
                     ));
                 }
-                self.output.script = Some(yielded);
-                Ok(Value::Null)
+                self.blobs.retain(staged);
+                Ok(output)
             }
-            Progress::Returned(returned) => Ok(
-                json!({"return":returned.map(|s| serde_json::from_str::<Value>(&s)).transpose()?,"text":script.output(),"images":script.images().into_iter().map(|s| serde_json::from_str::<Value>(&s)).collect::<std::result::Result<Vec<_>,_>>()?}),
-            ),
+            Progress::Returned(returned) => {
+                let returned = returned
+                    .map(|json| serde_json::from_str::<Value>(&json))
+                    .transpose()?;
+                let images = script
+                    .images()
+                    .into_iter()
+                    .map(|json| serde_json::from_str::<Value>(&json))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(ToolEffectOutput {
+                    result: json!({"return":returned,"text":script.output(),"images":images}),
+                    ..Default::default()
+                })
+            }
             Progress::Threw(thrown) => Err(Error::external(format!(
                 "{}: {}\n{}",
                 thrown.name, thrown.message, thrown.stack
@@ -147,4 +254,89 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
             Progress::OutOfSteps => Err(Error::invalid("execute exhausted its step budget")),
         }
     }
+
+    fn catalog(&self, audience: Audience) -> &Catalog {
+        let index = match audience {
+            Audience::Root => 0,
+            Audience::Working => 1,
+            Audience::Explorer => 2,
+        };
+        &self.catalogs[index]
+    }
+}
+
+async fn replay(
+    storage: &dyn StorageSnapshot,
+    outer_id: &str,
+    script: &mut Script<'_>,
+    mut progress: Progress,
+    batches: &[SettledBatch],
+) -> Result<(Progress, BTreeMap<u32, Call>)> {
+    let mut pending = BTreeMap::new();
+    track_calls(&mut pending, &mut progress);
+    for batch in batches {
+        let mut outcomes = Vec::with_capacity(batch.settlements.len());
+        for settled in &batch.settlements {
+            let event = storage.record(&event_key(settled.result_seq)).await?;
+            let Some(ThreadEvent::ScriptToolResult {
+                outer_call_id,
+                output,
+                is_error,
+                ..
+            }) = event
+            else {
+                return Err(Error::invalid(
+                    "script settlement is missing its canonical result",
+                ));
+            };
+            if outer_call_id != outer_id || pending.remove(&settled.call_id).is_none() {
+                return Err(Error::invalid(
+                    "script settlement does not identify a pending call",
+                ));
+            }
+            let outcome = if is_error {
+                Err(output
+                    .get("error")
+                    .or_else(|| output.get("message"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| output.to_string(), str::to_owned))
+            } else {
+                Ok(output.to_string())
+            };
+            outcomes.push((settled.call_id, outcome));
+        }
+        let settlements = outcomes
+            .iter()
+            .map(|(id, outcome)| Settlement {
+                id: *id,
+                outcome: outcome.as_ref().map(String::as_str).map_err(String::as_str),
+            })
+            .collect::<Vec<_>>();
+        progress = script
+            .settle(&settlements, batch.time_ms)
+            .map_err(Error::external)?;
+        track_calls(&mut pending, &mut progress);
+    }
+    Ok((progress, pending))
+}
+
+fn track_calls(pending: &mut BTreeMap<u32, Call>, progress: &mut Progress) {
+    // QuickJS reports only the calls emitted in this step.
+    if let Progress::Waiting(calls) = progress {
+        pending.extend(calls.drain(..).map(|call| (call.id, call)));
+    }
+}
+
+async fn load_bounded(
+    storage: &dyn StorageSnapshot,
+    blob: &BlobCap,
+    limit: usize,
+) -> Result<Bytes> {
+    let bytes = storage.load_blob(blob, 0, limit + 1).await?;
+    if bytes.len() > limit {
+        return Err(Error::invalid(
+            "script checkpoint blob exceeds its size limit",
+        ));
+    }
+    Ok(bytes)
 }

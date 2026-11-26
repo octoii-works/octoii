@@ -92,7 +92,8 @@ pub struct ProviderConfig {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProtocol {
     Responses,
-    ChatCompletions,
+    #[serde(rename = "chat_completions")]
+    OpenAiCompatible,
     Ollama,
     Anthropic,
 }

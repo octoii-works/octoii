@@ -1,56 +1,48 @@
-//! Octoii's product tools over Siphon workspace, blob, and durable state APIs.
-
-pub mod base;
-pub use base::BaseExtension;
-pub mod memory;
-pub use memory::{MemoryExtension, MemoryHost, SkillsExtension};
-pub mod image_input;
-pub use image_input::prepare_image;
-pub mod git;
-pub mod web_search;
-pub use git::GitExtension;
-pub mod extensions;
-pub use extensions::*;
+//! Standard tools and their per-thread capability composition.
 mod artifact;
-#[cfg(unix)]
+pub mod base;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod capture;
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[path = "capture_portable.rs"]
 mod capture;
 mod coding;
-mod declarations;
+mod delegate;
+pub mod git;
+pub mod image_input;
 pub mod mcp;
+pub mod memory;
 mod process;
+mod question;
 mod script;
+mod services;
+mod shell;
+mod storage;
+mod terminal;
+mod thread;
+mod tool_schema;
 mod view;
 mod watch;
 mod web_fetch;
+pub mod web_search;
+mod workspace;
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-use bytes::Bytes;
-use mcp::McpClient;
-use octoii_core::agent::{
-    CrossScopeSignal, THREAD_SIGNAL_TOPIC, ToolEffectInput, ToolEffectOutput, ToolWait,
-    ViewMutation, WatchDirective, read_timeline,
-};
-use octoii_core::declarations::{Exposure, ToolDeclaration};
-use octoii_core::schema::{Audience, decode};
-use octoii_core::view::{DurableView, ViewPayload, ViewTarget};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use siphon_db::{BlobCap, BlobStore, Scope, ScopeSnapshot, WorkPool};
-use siphon_durable::EffectId;
-use siphon_sandbox::{Executor, PtySize};
-use siphon_store::{
-    AuthVerifier, ChunkPin, ChunkStore, Durability, RefStore, ScopeId, ScopeKeyResolver,
-};
-
+pub use base::BaseExtension;
 pub use capture::ShellCapture;
-pub use declarations::declarations;
+pub use git::GitExtension;
+pub use image_input::prepare_image;
+pub use memory::MemoryHost;
+pub use services::ToolServices;
+pub use storage::{BlobLoader, BlobStager};
+pub use thread::ThreadHost;
+
+use octoii_core::{
+    agent::{ToolEffectOutput, ViewMutation},
+    view::{DurableView, ViewPayload},
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use siphon_durable::EffectId;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -82,734 +74,84 @@ impl Error {
     }
 }
 
-fn args<T: DeserializeOwned>(input: Value) -> Result<T> {
+pub(crate) fn args<T: DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|error| Error::invalid(error.to_string()))
 }
 
-/// Access to other authorized thread scopes, supplied by the owning node.
-#[async_trait::async_trait(?Send)]
-pub trait ThreadHost {
-    async fn read(&self, target: ScopeId, limit: usize) -> Result<Value>;
-
-    /// Open a child Thread Scope whose metadata links to its parent.
-    async fn create_child(
-        &self,
-        parent: ScopeId,
-        title: &str,
-        audience: Audience,
-    ) -> Result<ScopeId>;
+fn tool_result(result: Result<Value>) -> ToolEffectOutput {
+    with_result(ToolEffectOutput::default(), result)
 }
 
-pub struct ToolRuntime<E: Executor> {
-    executor: E,
-    unrestricted_executor: Option<E>,
-    memory_host: Option<Rc<dyn MemoryHost>>,
-    web_search: Option<Rc<dyn web_search::WebSearchProvider>>,
-    workspace_root: Option<PathBuf>,
-    processes: process::Processes<E::Process, E::PtyControl>,
-    shell_capture: Option<ShellCapture>,
-    live: octoii_core::stream::LiveEventBus,
-    blobs: RefCell<StagedBlobs>,
-    thread_host: Option<Rc<dyn ThreadHost>>,
-    mcp: BTreeMap<String, Rc<dyn McpClient>>,
-    mcp_catalog: Vec<ToolDeclaration>,
-}
-
-#[derive(Default)]
-struct StagedBlobs {
-    caps: Vec<BlobCap>,
-    pins: ChunkPin,
-}
-
-impl StagedBlobs {
-    fn retain(&mut self, cap: BlobCap, pin: ChunkPin) {
-        self.caps.push(cap);
-        self.pins.extend(pin);
+fn with_result(mut output: ToolEffectOutput, result: Result<Value>) -> ToolEffectOutput {
+    match result {
+        Ok(result) => {
+            output.result = result;
+            output
+        }
+        Err(error) => tool_error(error),
     }
 }
 
-impl<E: Executor> ToolRuntime<E> {
-    pub fn new(executor: E, workspace_root: Option<PathBuf>) -> Self {
-        Self {
-            executor,
-            unrestricted_executor: None,
-            memory_host: None,
-            web_search: None,
-            workspace_root,
-            processes: process::Processes::default(),
-            shell_capture: None,
-            live: octoii_core::stream::LiveEventBus::new(std::num::NonZeroUsize::new(256).unwrap()),
-            blobs: RefCell::default(),
-            thread_host: None,
-            mcp: BTreeMap::new(),
-            mcp_catalog: Vec::new(),
-        }
-    }
-
-    pub fn with_unrestricted_executor(mut self, executor: E) -> Self {
-        self.unrestricted_executor = Some(executor);
-        self
-    }
-
-    fn executor_for(&self, writes: octoii_core::permissions::Writes) -> Result<&E> {
-        match writes {
-            octoii_core::permissions::Writes::Workspace => Ok(&self.executor),
-            octoii_core::permissions::Writes::Anywhere => {
-                self.unrestricted_executor.as_ref().ok_or_else(|| {
-                    Error::Denied("this embedder has no unrestricted execution capability".into())
-                })
-            }
-        }
-    }
-
-    pub fn with_memory(mut self, host: Rc<dyn MemoryHost>) -> Self {
-        self.memory_host = Some(host);
-        self
-    }
-    pub fn with_web_search(mut self, provider: Rc<dyn web_search::WebSearchProvider>) -> Self {
-        self.web_search = Some(provider);
-        self
-    }
-
-    pub fn with_live(mut self, live: octoii_core::stream::LiveEventBus) -> Self {
-        self.live = live;
-        self
-    }
-
-    pub fn with_shell_capture(mut self, capture: ShellCapture) -> Result<Self> {
-        let workspace = self.workspace()?.canonicalize().map_err(Error::external)?;
-        if capture.root().starts_with(&workspace) || workspace.starts_with(capture.root()) {
-            return Err(Error::invalid(
-                "shell capture and workspace paths must be disjoint",
-            ));
-        }
-        self.shell_capture = Some(capture);
-        Ok(self)
-    }
-
-    pub fn with_thread_host(mut self, host: Rc<dyn ThreadHost>) -> Self {
-        self.thread_host = Some(host);
-        self
-    }
-
-    pub fn with_mcp(mut self, name: String, client: Rc<dyn McpClient>) -> Self {
-        self.mcp.insert(name, client);
-        self.mcp_catalog.clear();
-        self
-    }
-
-    /// Bind the same MCP tool schemas for declarations, search, and admission.
-    pub async fn bind_mcp_catalog(&mut self) -> Result<()> {
-        let mut declarations = Vec::new();
-        for (server, client) in &self.mcp {
-            for tool in client.list_tools().await? {
-                declarations.push(mcp::declaration(server, tool)?);
-            }
-        }
-        declarations.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-        if declarations
-            .windows(2)
-            .any(|pair| pair[0].name == pair[1].name)
-        {
-            return Err(Error::invalid("MCP catalog contains duplicate names"));
-        }
-        self.mcp_catalog = declarations;
-        Ok(())
-    }
-
-    pub fn mcp_declarations(&self) -> &[ToolDeclaration] {
-        &self.mcp_catalog
-    }
-
-    /// Capabilities staged by the effect and still awaiting durable publication.
-    pub fn staged_blobs(&self) -> Vec<BlobCap> {
-        self.blobs.borrow().caps.clone()
-    }
-
-    /// Release retention only after a successful durable effect completion commit.
-    ///
-    /// Called after every effect in the current batch has reached a durable boundary.
-    pub fn release_published_blobs(&self) {
-        self.blobs.take();
-    }
-
-    pub async fn run<C, R, A, K, W>(
-        &self,
-        scope: &Scope<C, R, A, K, W>,
-        effect_id: EffectId,
-        input: ToolEffectInput,
-        now_ms: u64,
-    ) -> ToolEffectOutput
-    where
-        E::Process: Send,
-        E::PtyControl: Send,
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-        W: WorkPool,
-    {
-        let mut output = ToolEffectOutput::default();
-        let result = async {
-            let snapshot = scope.reader().snapshot().await?;
-            let storage = ScopeStorage { scope, snapshot };
-            let mut session = Session {
-                runtime: self,
-                storage: &storage,
-                output: &mut output,
-                audience: input.audience,
-                effect_id,
-                now_ms,
-                input: input.clone(),
-            };
-            match input.invocation {
-                octoii_core::agent::Invocation::Direct => {
-                    session.direct(&input.call.name, input.call.arguments).await
-                }
-                octoii_core::agent::Invocation::Script => {
-                    admit(
-                        input.audience,
-                        Exposure::Script,
-                        &input.call.name,
-                        &input.call.arguments,
-                    )?;
-                    session
-                        .dispatch(&input.call.name, input.call.arguments, 0)
-                        .await
-                }
-            }
-        }
-        .await;
-        match result {
-            Ok(result) => output.result = result,
-            Err(error) => {
-                output.is_error = true;
-                output.result = json!({ "error": error.to_string() });
-            }
-        }
-        if let Err(error) = self.bound_result(scope, effect_id, &mut output).await {
-            output.is_error = true;
-            output.script = None;
-            output.result = json!({"error":error.to_string()});
-        }
-        if serde_json::to_vec(&output).is_ok_and(|bytes| bytes.len() > 48 * 1024) {
-            return ToolEffectOutput {
-                is_error: true,
-                result: json!({"error":"tool metadata exceeds the durable payload budget; split this request"}),
-                ..Default::default()
-            };
-        }
-        output
-    }
-
-    async fn bound_result<C, R, A, K, W>(
-        &self,
-        scope: &Scope<C, R, A, K, W>,
-        id: EffectId,
-        output: &mut ToolEffectOutput,
-    ) -> Result<()>
-    where
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-        W: WorkPool,
-    {
-        let bytes = serde_json::to_vec(&output.result)?;
-        if bytes.len() <= 16 * 1024 {
-            return Ok(());
-        }
-        let snapshot = scope.reader().snapshot().await?;
-        let blobs = BlobStore::new(scope.reader().chunks(), snapshot.crypto());
-        let (cap, pin) = blobs
-            .write(bytes.as_slice(), Durability::FullSync)
-            .await?
-            .into_parts();
-        self.blobs.borrow_mut().retain(cap.clone(), pin);
-        let artifact_id = format!("output-{}", hex::encode(id.0));
-        let view_id = format!("view-{artifact_id}");
-        let file = octoii_core::llm::FileRef {
-            reference: format!("artifact:{artifact_id}/output.json"),
-            media_type: "application/json".into(),
-            filename: Some("output.json".into()),
-        };
-        let resource = octoii_core::llm::InputContent::ResourceLink {
-            file,
-            size: bytes.len() as u64,
-        };
-        output
-            .artifacts
-            .push(octoii_core::agent::ArtifactMutation::Put(
-                octoii_core::view::ArtifactManifest {
-                    id: artifact_id.clone(),
-                    title: "Tool output".into(),
-                    files: [(
-                        "output.json".into(),
-                        octoii_core::view::ArtifactEntry {
-                            media_type: "application/json".into(),
-                            size: bytes.len() as u64,
-                            blob: cap,
-                        },
-                    )]
-                    .into(),
-                },
-            ));
-        output.views.push(ViewMutation::Put(DurableView {
-            id: view_id.clone(),
-            title: "Tool output".into(),
-            revision: 0,
-            open: true,
-            content: ViewPayload::Target(ViewTarget::Artifact {
-                artifact_id,
-                path: Some("output.json".into()),
-            }),
-        }));
-        output.result = json!({"resource":resource,"view_id":view_id,"notice":"The complete result is in this artifact. Read it with a bounded offset and limit."});
-        Ok(())
-    }
-
-    fn workspace(&self) -> Result<&Path> {
-        self.workspace_root
-            .as_deref()
-            .ok_or(Error::Missing("workspace"))
+fn tool_error(error: Error) -> ToolEffectOutput {
+    ToolEffectOutput {
+        is_error: true,
+        result: json!({"error":error.to_string()}),
+        ..Default::default()
     }
 }
 
-struct ScopeStorage<'a, C, R, A, K, W> {
-    scope: &'a Scope<C, R, A, K, W>,
-    snapshot: ScopeSnapshot,
+fn effect_resource_id(kind: &str, effect_id: EffectId) -> String {
+    format!("{kind}-{}-0", hex::encode(effect_id.0))
 }
 
-trait Storage {
-    fn scope_id(&self) -> ScopeId;
-    async fn record<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>>;
-    async fn timeline(&self, limit: usize) -> Result<Value>;
-    async fn save_blob(&self, bytes: &[u8]) -> Result<(BlobCap, ChunkPin)>;
-    async fn load_blob(&self, blob: &BlobCap, offset: u64, limit: usize) -> Result<Bytes>;
-}
-
-impl<C, R, A, K, W> Storage for ScopeStorage<'_, C, R, A, K, W>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
-    fn scope_id(&self) -> ScopeId {
-        self.scope.id()
-    }
-
-    async fn record<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
-        self.scope
-            .reader()
-            .get(&self.snapshot, key)
-            .await?
-            .map(|record| decode(record.as_ref()))
-            .transpose()
-            .map_err(Error::from)
-    }
-
-    async fn timeline(&self, limit: usize) -> Result<Value> {
-        let events = read_timeline((self.scope).reader(), &self.snapshot)
-            .await
-            .map_err(Error::external)?;
-        let start = events.len().saturating_sub(limit);
-        let events: Vec<_> = events[start..]
-            .iter()
-            .map(|(seq, event)| json!({ "seq": seq, "event": event }))
-            .collect();
-        Ok(Value::Array(events))
-    }
-
-    async fn save_blob(&self, bytes: &[u8]) -> Result<(BlobCap, ChunkPin)> {
-        let blobs = BlobStore::new(self.scope.reader().chunks(), self.snapshot.crypto());
-        Ok(blobs.write(bytes, Durability::FullSync).await?.into_parts())
-    }
-
-    async fn load_blob(&self, blob: &BlobCap, offset: u64, limit: usize) -> Result<Bytes> {
-        let blobs = BlobStore::new(self.scope.reader().chunks(), self.snapshot.crypto());
-        Ok(blobs.read_range(blob, offset, limit).await?)
-    }
-}
-
-struct Session<'a, E: Executor<Process: Send, PtyControl: Send>, S: Storage> {
-    runtime: &'a ToolRuntime<E>,
-    storage: &'a S,
-    output: &'a mut ToolEffectOutput,
-    audience: Audience,
-    effect_id: EffectId,
-    input: ToolEffectInput,
-    now_ms: u64,
-}
-
-impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S> {
-    async fn direct(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        admit(self.audience, Exposure::Direct, name, &arguments)?;
-        match name {
-            "execute" => self.execute(arguments).await,
-            "question" => self.question(arguments),
-            "delegate" => self.delegate(arguments).await,
-            _ => self.dispatch(name, arguments, 0).await,
-        }
-    }
-
-    async fn dispatch(&mut self, name: &str, arguments: Value, slot: usize) -> Result<Value> {
-        let writes = if self.audience == Audience::Explorer {
-            octoii_core::permissions::Writes::Workspace
-        } else {
-            self.input.writes
-        };
-        match name {
-            "read" => match coding::read(
-                self.runtime.executor_for(writes)?,
-                self.runtime.workspace()?,
-                arguments,
-            )
-            .await?
-            {
-                coding::ReadResult::Content(output) => Ok(output),
-                coding::ReadResult::Image { mut content, bytes } => {
-                    let blob = self.save_blob(&bytes).await?;
-                    content["blob"] = json!(hex::encode(blob.encode()));
-                    Ok(content)
-                }
-            },
-            "write" => {
-                coding::write(
-                    self.runtime.executor_for(writes)?,
-                    self.runtime.workspace()?,
-                    arguments,
-                )
-                .await
-            }
-            "edit" => {
-                coding::edit(
-                    self.runtime.executor_for(writes)?,
-                    self.runtime.workspace()?,
-                    arguments,
-                )
-                .await
-            }
-            "glob" => {
-                coding::glob(
-                    self.runtime.executor_for(writes)?,
-                    self.runtime.workspace()?,
-                    arguments,
-                )
-                .await
-            }
-            "grep" => {
-                coding::grep(
-                    self.runtime.executor_for(writes)?,
-                    self.runtime.workspace()?,
-                    arguments,
-                )
-                .await
-            }
-            "shell" => {
-                let id = self.id("shell", slot);
-                self.runtime
-                    .processes
-                    .shell(
-                        self.runtime.executor_for(writes)?,
-                        self.runtime.workspace()?,
-                        self.runtime.shell_capture.as_ref(),
-                        &id,
-                        arguments,
-                    )
-                    .await
-            }
-            "artifact" => self.artifact(arguments, slot).await,
-            "view" => self.view(arguments, slot).await,
-            "memory" => memory::memory(self.runtime.memory_host.as_deref(), arguments).await,
-            "skills" => memory::skills(self.runtime.memory_host.as_deref(), arguments).await,
-            "web_search" => web_search::search(self.runtime.web_search.as_deref(), arguments).await,
-            "web_fetch" => web_fetch::fetch(arguments).await,
-            "watch" => self.watch(arguments, slot),
-            "terminal" => self.terminal(arguments, slot).await,
-            "thread" => self.thread(arguments).await,
-            _ => self.mcp(name, arguments).await,
-        }
-    }
-
-    fn id(&self, kind: &str, slot: usize) -> String {
-        format!("{kind}-{}-{slot}", hex::encode(self.effect_id.0))
-    }
-
-    async fn save_blob(&self, bytes: &[u8]) -> Result<BlobCap> {
-        let (cap, pin) = self.storage.save_blob(bytes).await?;
-        self.runtime.blobs.borrow_mut().retain(cap.clone(), pin);
-        Ok(cap)
-    }
-
-    fn put_view(&mut self, id: String, title: String, content: ViewPayload) -> DurableView {
-        let view = DurableView {
-            id,
-            title,
-            revision: 0,
-            open: true,
-            content,
-        };
-        self.output.views.push(ViewMutation::Put(view.clone()));
-        view
-    }
-
-    fn watch(&mut self, arguments: Value, slot: usize) -> Result<Value> {
-        let directive = watch::directive(self.id("watch", slot), self.now_ms, arguments)?;
-        let result = match &directive {
-            WatchDirective::Register(record) => {
-                self.output.wait = Some(ToolWait::Dormant);
-                json!({ "id": record.id, "trigger": record.trigger })
-            }
-            WatchDirective::Cancel(id) => json!({ "id": id, "status": "cancelled" }),
-        };
-        self.output.watches.push(directive);
-        Ok(result)
-    }
-
-    fn question(&mut self, arguments: Value) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Question {
-            prompt: String,
-        }
-
-        let input: Question = args(arguments)?;
-        if input.prompt.trim().is_empty() || input.prompt.len() > 8_192 {
-            return Err(Error::invalid(
-                "question must be nonempty and at most 8 KiB",
-            ));
-        }
-        self.output.wait = Some(ToolWait::Question {
-            prompt: input.prompt,
-        });
-        Ok(Value::Null)
-    }
-
-    async fn delegate(&mut self, arguments: Value) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Delegate {
-            title: String,
-            prompt: String,
-            audience: Option<Audience>,
-        }
-
-        let input: Delegate = args(arguments)?;
-        if input.title.trim().is_empty() || input.prompt.trim().is_empty() {
-            return Err(Error::invalid("delegation requires a title and prompt"));
-        }
-        let audience = input.audience.unwrap_or(Audience::Explorer);
-        if audience == Audience::Root {
-            return Err(Error::Denied(
-                "child threads cannot have root audience".to_owned(),
-            ));
-        }
-        let host = self
-            .runtime
-            .thread_host
-            .as_deref()
-            .ok_or(Error::Missing("thread host"))?;
-        let target = host
-            .create_child(self.storage.scope_id(), &input.title, audience)
-            .await?;
-        self.signal_thread(
-            target,
-            json!({ "sender": hex::encode(self.storage.scope_id().0), "text": input.prompt }),
-        );
-        Ok(json!({ "scope_id": hex::encode(target.0) }))
-    }
-
-    async fn thread(&mut self, arguments: Value) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-        enum Thread {
-            Read {
-                #[serde(default, with = "octoii_core::schema::optional_scope_id")]
-                scope_id: Option<ScopeId>,
-                limit: Option<usize>,
-            },
-            Send {
-                #[serde(with = "octoii_core::schema::scope_id")]
-                scope_id: ScopeId,
-                message: String,
-            },
-        }
-
-        match args(arguments)? {
-            Thread::Read { scope_id, limit } => {
-                let limit = limit.unwrap_or(50).clamp(1, 200);
-                if let Some(target) = scope_id.filter(|target| *target != self.storage.scope_id()) {
-                    let host = self
-                        .runtime
-                        .thread_host
-                        .as_deref()
-                        .ok_or(Error::Missing("thread host"))?;
-                    return host.read(target, limit).await;
-                }
-                self.storage.timeline(limit).await
-            }
-            Thread::Send { scope_id, message } => {
-                if message.trim().is_empty() || message.len() > 64 * 1024 {
-                    return Err(Error::invalid(
-                        "thread message must be nonempty and at most 64 KiB",
-                    ));
-                }
-                self.signal_thread(
-                    scope_id,
-                    json!({ "sender": hex::encode(self.storage.scope_id().0), "text": message }),
-                );
-                Ok(json!({ "scope_id": hex::encode(scope_id.0), "status": "queued" }))
-            }
-        }
-    }
-
-    fn signal_thread(&mut self, target: ScopeId, payload: Value) {
-        self.output.signals.push(CrossScopeSignal {
-            target,
-            topic: String::from_utf8_lossy(THREAD_SIGNAL_TOPIC).into_owned(),
-            payload,
-        });
-    }
-
-    async fn terminal(&mut self, arguments: Value, slot: usize) -> Result<Value> {
-        use process::TerminalArgs;
-
-        let processes = &self.runtime.processes;
-        match args(arguments)? {
-            TerminalArgs::Open {
-                command,
-                cwd,
-                rows,
-                cols,
-                title,
-            } => {
-                let terminal = self.id("terminal", slot);
-                let size = PtySize {
-                    rows: rows.unwrap_or(24),
-                    cols: cols.unwrap_or(80),
-                };
-                let spec = process::command_spec(self.runtime.workspace()?, cwd, command);
-                let mut result = processes
-                    .open_terminal(
-                        self.runtime.executor_for(self.input.writes)?,
-                        spec,
-                        &terminal,
-                        size,
-                        &self.runtime.live,
-                    )
-                    .await?;
-                let view = self.put_view(
-                    self.id("view", slot),
-                    title.unwrap_or_else(|| "Terminal".into()),
-                    ViewPayload::Target(ViewTarget::Terminal { terminal }),
-                );
-                result["view_id"] = json!(view.id);
-                Ok(result)
-            }
-            TerminalArgs::Status { id } => processes.terminal_status(&id).await,
-            TerminalArgs::Write { id, data } => processes.terminal_write(&id, data).await,
-            TerminalArgs::Resize { id, rows, cols } => {
-                processes.terminal_resize(&id, PtySize { rows, cols }).await
-            }
-            TerminalArgs::Close { id } => {
-                let mut result = processes.terminal_close(&id).await?;
-                let suffix = id
-                    .strip_prefix("terminal-")
-                    .expect("runtime-issued terminal ID");
-                let view_id = format!("view-{suffix}");
-                result["view_id"] = json!(view_id);
-                self.output.views.push(ViewMutation::Close(view_id));
-                Ok(result)
-            }
-        }
-    }
-
-    async fn mcp(&self, name: &str, arguments: Value) -> Result<Value> {
-        let (server, tool) = name
-            .strip_prefix("mcp.")
-            .and_then(|name| name.split_once('.'))
-            .ok_or_else(|| Error::invalid(format!("unknown tool {name}")))?;
-        if self
-            .runtime
-            .mcp_catalog
-            .binary_search_by(|tool| tool.name.as_str().cmp(name))
-            .is_err()
-        {
-            return Err(Error::Denied(format!(
-                "{name} is outside the bound MCP catalog"
-            )));
-        }
-        let client = self
-            .runtime
-            .mcp
-            .get(server)
-            .ok_or(Error::Missing("MCP server"))?;
-        if !arguments.is_object() {
-            return Err(Error::invalid("MCP arguments must be an object"));
-        }
-        client.call(tool, arguments).await
-    }
-}
-
-/// Admission is mandatory at both the direct and scripted call boundaries.
-fn admit(audience: Audience, exposure: Exposure, name: &str, arguments: &Value) -> Result<()> {
-    let action = arguments.get("action").and_then(Value::as_str);
-    let allowed_audience = match audience {
-        Audience::Root => true,
-        Audience::Working => name != "watch",
-        Audience::Explorer => {
-            matches!(
-                name,
-                "read" | "glob" | "grep" | "web_fetch" | "web_search" | "skills" | "execute"
-            ) || matches!(
-                (name, action),
-                ("artifact", Some("read" | "list"))
-                    | ("thread", Some("read"))
-                    | ("view", Some("show" | "list"))
-                    | ("memory", Some("read" | "search"))
-            )
-        }
+fn present_view(
+    output: &mut ToolEffectOutput,
+    id: String,
+    title: String,
+    content: ViewPayload,
+) -> DurableView {
+    let view = DurableView {
+        id,
+        title,
+        revision: 0,
+        open: true,
+        content,
     };
-    if !allowed_audience {
-        return Err(Error::Denied(format!("{audience:?} cannot invoke {name}")));
-    }
-    let declared = match name {
-        "execute" | "question" | "delegate" => Exposure::Direct,
-        "thread" | "terminal" | "browser" => Exposure::Script,
-        _ if name.starts_with("mcp.") => Exposure::Script,
-        _ => Exposure::Both,
-    };
-    if declared != Exposure::Both && declared != exposure {
-        return Err(Error::Denied(format!(
-            "{name} is exposed only through {declared:?}"
-        )));
-    }
-    Ok(())
+    output.views.push(ViewMutation::Put(view.clone()));
+    view
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::{rc::Rc, sync::Arc};
 
+    use crate::mcp::McpClient;
     use ed25519_dalek::SigningKey;
-    use octoii_core::agent::ArtifactMutation;
     use octoii_core::llm::ToolCall;
     use octoii_core::routing::DeviceSelector;
-    use octoii_core::schema::{artifact_key, encode};
-    use siphon_db::{InlineWorkPool, ScopeConfig};
+    use octoii_core::schema::{artifact_key, encode, event_key};
+    use octoii_core::{
+        agent::{
+            ArtifactMutation, Invocation, ScriptCheckpoint, SettledBatch, SettledCall, ThreadEvent,
+            ToolEffectInput, script_key,
+        },
+        declarations::ToolDeclaration,
+        extension::{Extension, LocalFuture, Registrar, Tool, ToolAudience},
+        permissions::Effect,
+        schema::Audience,
+    };
+    use siphon_db::{BlobStore, InlineWorkPool, Scope, ScopeConfig};
     use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
     use siphon_store::{
-        CipherSuite, Codec, DeviceId, EncryptedChunkAccess, HlcTimestamp, MemStore, Padding,
-        Permission, ScopeKey, StaticMembership,
+        CipherSuite, Codec, DeviceId, Durability, EncryptedChunkAccess, HlcTimestamp, MemStore,
+        Padding, Permission, ScopeId, ScopeKey, StaticMembership,
     };
 
     type TestScope =
         Scope<Arc<MemStore>, Arc<MemStore>, Arc<StaticMembership>, Arc<StaticMembership>>;
 
-    fn test_scope() -> TestScope {
+    fn test_scope() -> Rc<TestScope> {
         let scope_id = ScopeId([18; 16]);
         let signer = SigningKey::from_bytes(&[12; 32]);
         let writer = DeviceId(signer.verifying_key().to_bytes());
@@ -818,7 +160,7 @@ mod tests {
         member.insert_scope_key(scope_id, 0, ScopeKey([42; 32]));
         let member = Arc::new(member);
         let store = Arc::new(MemStore::new());
-        Scope::new(
+        Rc::new(Scope::new(
             siphon_db::ScopeReader::new(
                 EncryptedChunkAccess::new(
                     Arc::clone(&store),
@@ -834,13 +176,54 @@ mod tests {
             ),
             signer,
             InlineWorkPool,
+        ))
+    }
+
+    fn test_services(
+        temp: &tempfile::TempDir,
+        scope: Rc<TestScope>,
+    ) -> ToolServices<LocalExecutor> {
+        let root = temp.path().canonicalize().unwrap();
+        let paths = PathPolicy::new([root.clone()]).unwrap();
+        ToolServices::new(
+            LocalExecutor::new(paths, PlatformSandbox::None),
+            Some(root),
+            scope,
+            Rc::new(|| 1_000),
+            None,
         )
     }
 
-    fn test_runtime(temp: &tempfile::TempDir) -> ToolRuntime<LocalExecutor> {
-        let root = temp.path().canonicalize().unwrap();
-        let paths = PathPolicy::new([root.clone()]).unwrap();
-        ToolRuntime::new(LocalExecutor::new(paths, PlatformSandbox::None), Some(root))
+    struct RegisteredTools {
+        registrar: Registrar,
+        blobs: Rc<BlobStager>,
+    }
+
+    impl RegisteredTools {
+        fn new(services: &ToolServices<LocalExecutor>) -> Self {
+            Self::with_registrar(services, Registrar::default())
+        }
+
+        fn with_registrar(
+            services: &ToolServices<LocalExecutor>,
+            mut registrar: Registrar,
+        ) -> Self {
+            services.register_standard(&mut registrar).unwrap();
+            Self {
+                registrar,
+                blobs: services.blob_stager(),
+            }
+        }
+
+        async fn run(&self, id: EffectId, input: ToolEffectInput) -> ToolEffectOutput {
+            let tool = match self.registrar.tool_for(&input) {
+                Ok(tool) => tool,
+                Err(error) => return tool_error(Error::Denied(error)),
+            };
+            let mut output = tool.exec(id, input).await.unwrap();
+            self.blobs.bound_output(id, &mut output).await.unwrap();
+            output
+        }
     }
 
     fn test_input(audience: Audience, name: &str, arguments: Value) -> ToolEffectInput {
@@ -851,7 +234,7 @@ mod tests {
                 arguments,
             },
             selector: DeviceSelector::Local,
-            invocation: octoii_core::agent::Invocation::Direct,
+            invocation: Invocation::Direct,
             writes: octoii_core::permissions::Writes::Workspace,
             audience,
             workspace_id: None,
@@ -863,10 +246,15 @@ mod tests {
         let capture = ShellCapture::new().unwrap();
         let root = capture.root().to_owned();
         let paths = PathPolicy::new([root.clone()]).unwrap();
-        let runtime =
-            ToolRuntime::new(LocalExecutor::new(paths, PlatformSandbox::None), Some(root));
+        let services = ToolServices::new(
+            LocalExecutor::new(paths, PlatformSandbox::None),
+            Some(root),
+            test_scope(),
+            Rc::new(|| 0),
+            None,
+        );
         assert!(matches!(
-            runtime.with_shell_capture(capture),
+            services.with_shell_capture(capture),
             Err(Error::Invalid(_))
         ));
     }
@@ -877,7 +265,7 @@ mod tests {
 
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
-        let runtime = test_runtime(&temp);
+        let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         let binary = [0x50, 0x4b, 0, 0x80, 0xff];
         let source = temp.path().join("source.zip");
         std::fs::write(&source, binary).unwrap();
@@ -891,14 +279,14 @@ mod tests {
                 "local_files": { "archive.zip": "source.zip" },
             }),
         );
-        let output = runtime.run(&scope, EffectId([1; 16]), input, 1_000).await;
+        let output = tools.run(EffectId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(output.views.len(), 1);
         let [ArtifactMutation::Put(manifest)] = output.artifacts.as_slice() else {
             panic!("expected one artifact mutation");
         };
         assert_eq!(manifest.files["archive.zip"].media_type, "application/zip");
-        let staged = runtime.staged_blobs();
+        let staged = tools.blobs.staged_blobs();
         assert_eq!(staged.len(), 2);
         assert!(
             manifest
@@ -920,8 +308,8 @@ mod tests {
             )
             .await
             .unwrap();
-        runtime.release_published_blobs();
-        assert!(runtime.staged_blobs().is_empty());
+        tools.blobs.release_published_blobs();
+        assert!(tools.blobs.staged_blobs().is_empty());
         std::fs::remove_file(&source).unwrap();
 
         let input = test_input(
@@ -931,7 +319,7 @@ mod tests {
                 "action": "read", "id": manifest.id, "path": "archive.zip",
             }),
         );
-        let output = runtime.run(&scope, EffectId([2; 16]), input, 2_000).await;
+        let output = tools.run(EffectId([2; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(
             STANDARD
@@ -945,33 +333,246 @@ mod tests {
     async fn script_yields_before_io_and_enforces_audience() {
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
-        let runtime = test_runtime(&temp);
+        let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         let code =
             json!({"code":"await tools.write({path:'created.txt',content:'example'}); return 7;"});
-        let denied = runtime
+        let denied = tools
             .run(
-                &scope,
                 EffectId([1; 16]),
                 test_input(Audience::Explorer, "execute", code.clone()),
-                1000,
             )
             .await;
         assert!(denied.is_error);
         assert!(!temp.path().join("created.txt").exists());
-        let yielded = runtime
+        let yielded = tools
             .run(
-                &scope,
                 EffectId([2; 16]),
                 test_input(Audience::Working, "execute", code),
-                1000,
             )
             .await;
         assert!(!yielded.is_error, "{}", yielded.result);
         let script = yielded.script.unwrap();
         assert_eq!(script.calls.len(), 1);
         assert_eq!(script.calls[0].function, "write");
-        assert_eq!(script.state.began_ms, 1000);
+        assert_eq!(script.checkpoint.unwrap().began_ms, 1000);
         assert!(!temp.path().join("created.txt").exists());
+    }
+
+    struct HostProbe(Rc<std::cell::Cell<usize>>);
+
+    impl Extension for HostProbe {
+        fn name(&self) -> &str {
+            "host_probe"
+        }
+        fn title(&self) -> &str {
+            "Host probe"
+        }
+        fn description(&self) -> &str {
+            "Extension supplied by the host"
+        }
+        fn build(self: Box<Self>, registrar: &mut Registrar) -> std::result::Result<(), String> {
+            registrar.tool(Rc::new(*self))
+        }
+    }
+
+    impl Tool for HostProbe {
+        fn declaration(&self) -> ToolDeclaration {
+            tool_schema::native(
+                "host_probe",
+                octoii_core::declarations::Exposure::Script,
+                "Read host probe information",
+                json!({"type":"object"}),
+            )
+        }
+        fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+            Ok(Effect::Reads)
+        }
+        fn audience(&self) -> ToolAudience {
+            ToolAudience::All
+        }
+        fn exec<'a>(
+            &'a self,
+            _: EffectId,
+            input: ToolEffectInput,
+        ) -> LocalFuture<'a, ToolEffectOutput> {
+            Box::pin(async move {
+                self.0.set(self.0.get() + 1);
+                Ok(tool_result(Ok(input.call.arguments)))
+            })
+        }
+    }
+
+    async fn publish_settlement(
+        scope: &TestScope,
+        checkpoint: &mut ScriptCheckpoint,
+        call_id: u32,
+        result_seq: u64,
+        time_ms: i64,
+        result: ToolEffectOutput,
+    ) {
+        let mut tx = scope.begin().await.unwrap();
+        tx.put(
+            event_key(result_seq),
+            encode(&ThreadEvent::ScriptToolResult {
+                outer_call_id: "call".into(),
+                call_id: format!("script-call-{call_id}"),
+                output: result.result,
+                is_error: result.is_error,
+            })
+            .unwrap(),
+        );
+        checkpoint.batches.push(SettledBatch {
+            time_ms,
+            settlements: vec![SettledCall {
+                call_id,
+                result_seq,
+            }],
+        });
+        tx.put(script_key("call"), encode(checkpoint).unwrap());
+        scope
+            .commit(
+                tx,
+                HlcTimestamp {
+                    physical_ms: time_ms as u64,
+                    logical: 0,
+                    node_id: 0,
+                },
+                Durability::FullSync,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_discovers_host_tools_and_replays_interleaved_await_from_blobs() {
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let services = test_services(&temp, scope.clone());
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let mut registrar = Registrar::default();
+        Box::new(HostProbe(calls.clone()))
+            .build(&mut registrar)
+            .unwrap();
+        let tools = RegisteredTools::with_registrar(&services, registrar);
+        let source = format!(
+            "/*{}*/{}",
+            "x".repeat(29 * 1024),
+            r#"
+            const before = Date.now();
+            const [found] = search('host_probe');
+            const p1 = tools[found.name]({value:'first'});
+            const p2 = tools.host_probe({value:'second'});
+            const first = await p1;
+            const third = await tools.host_probe({value:'third', before, after:Date.now()});
+            try {
+                await p2;
+            } catch (error) {
+                return [first.value, third.value, error.message, Date.now(), search('host_probe')[0].name];
+            }
+            "#,
+        );
+        let initial = tools
+            .run(
+                EffectId([1; 16]),
+                test_input(Audience::Explorer, "execute", json!({"code": source})),
+            )
+            .await;
+        assert!(!initial.is_error, "{}", initial.result);
+        let initial = initial.script.unwrap();
+        assert_eq!(
+            initial.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(initial.calls[0].function, "host_probe");
+        assert_eq!(calls.get(), 0);
+        let mut checkpoint = initial.checkpoint.unwrap();
+        assert!(checkpoint.batches.is_empty());
+        assert!(encode(&checkpoint).unwrap().len() < 1024);
+        assert_eq!(tools.blobs.staged_blobs().len(), 2);
+
+        let mut first = test_input(
+            Audience::Explorer,
+            &initial.calls[0].function,
+            initial.calls[0].arguments.clone(),
+        );
+        first.invocation = Invocation::Script;
+        let first = tools.run(EffectId([2; 16]), first).await;
+        assert_eq!(calls.get(), 1);
+        publish_settlement(&scope, &mut checkpoint, 1, 10, 2000, first).await;
+        tools.blobs.release_published_blobs();
+
+        // Replay against the saved catalog after the host contribution changes.
+        let tools = RegisteredTools::new(&services);
+        let input = test_input(Audience::Explorer, "execute", Value::Null);
+        let resumed = tools.run(EffectId([3; 16]), input.clone()).await;
+        assert!(!resumed.is_error, "{}", resumed.result);
+        let resumed = resumed.script.unwrap();
+        assert!(resumed.checkpoint.is_none());
+        assert_eq!(
+            resumed.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(
+            resumed.calls[1].arguments,
+            json!({"value":"third","before":1000,"after":2000})
+        );
+
+        let third = tool_result(Ok(resumed.calls[1].arguments.clone()));
+        publish_settlement(&scope, &mut checkpoint, 3, 11, 3000, third).await;
+        let resumed = tools.run(EffectId([4; 16]), input.clone()).await;
+        assert!(!resumed.is_error, "{}", resumed.result);
+        let resumed = resumed.script.unwrap();
+        assert_eq!(resumed.calls.len(), 1);
+        assert_eq!(resumed.calls[0].id, 2);
+
+        let denied = tool_error(Error::Denied("denied by approval".into()));
+        publish_settlement(&scope, &mut checkpoint, 2, 12, 4000, denied).await;
+        let finished = tools.run(EffectId([5; 16]), input).await;
+        assert!(!finished.is_error, "{}", finished.result);
+        assert_eq!(
+            finished.result["return"],
+            json!([
+                "first",
+                "third",
+                "tool access denied: denied by approval",
+                4000,
+                "host_probe"
+            ]),
+        );
+        assert!(finished.script.is_none());
+        assert!(tools.blobs.staged_blobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_oversized_call_batches_without_staging_blobs() {
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let tools = RegisteredTools::new(&test_services(&temp, scope));
+        for (code, expected) in [
+            (
+                "await Promise.all(Array.from({length:33}, () => tools.read({path:'a'})));",
+                "at most 32",
+            ),
+            (
+                "await tools.write({path:'a',content:'x'.repeat(48*1024)});",
+                "durable payload budget",
+            ),
+        ] {
+            let output = tools
+                .run(
+                    EffectId([6; 16]),
+                    test_input(Audience::Working, "execute", json!({"code":code})),
+                )
+                .await;
+            assert!(output.is_error);
+            assert!(
+                output.result["error"].as_str().unwrap().contains(expected),
+                "{}",
+                output.result
+            );
+            assert!(output.script.is_none());
+            assert!(tools.blobs.staged_blobs().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -996,21 +597,30 @@ mod tests {
 
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
-        let mut tools = test_runtime(&temp).with_mcp("format".into(), Rc::new(Server));
-        tools.bind_mcp_catalog().await.unwrap();
+        let mut services =
+            test_services(&temp, scope.clone()).with_mcp("format".into(), Rc::new(Server));
+        services.bind_mcp_catalog().await.unwrap();
+        let tools = RegisteredTools::new(&services);
         let input = test_input(
             Audience::Working,
             "execute",
-            json!({"code":"text(search('display name')); return await tools.mcp.format.display.name({name:'Example'});"}),
+            json!({"code":"return await tools.mcp.format.display.name({name:search('display name', 1)[0].name});"}),
         );
-        let output = tools.run(&scope, EffectId([1; 16]), input, 1_000).await;
+        let output = tools.run(EffectId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
         assert_eq!(yielded.calls[0].function, "mcp.format.display.name");
-        assert_eq!(yielded.calls[0].arguments["name"], "Example");
+        assert_eq!(
+            yielded.calls[0].arguments["name"],
+            "mcp.format.display.name"
+        );
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(&yielded.state.catalog, 0, 8 * 1024 * 1024)
+            .read_range(
+                &yielded.checkpoint.as_ref().unwrap().catalog,
+                0,
+                8 * 1024 * 1024,
+            )
             .await
             .unwrap();
         let catalog: Vec<ToolDeclaration> = serde_json::from_slice(&bytes).unwrap();
@@ -1023,79 +633,74 @@ mod tests {
 
     #[test]
     fn explorer_cannot_use_mutations_or_alternate_invocation_paths() {
-        let explorer = Audience::Explorer;
-        for exposure in [Exposure::Direct, Exposure::Script] {
-            for name in [
-                "write",
-                "edit",
-                "shell",
-                "terminal",
-                "browser",
-                "watch",
-                "delegate",
-                "mcp.server.call",
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let tools = RegisteredTools::new(&test_services(&temp, scope));
+        for invocation in [Invocation::Direct, Invocation::Script] {
+            for (name, arguments) in [
+                ("write", json!({"path":"a", "content":"b"})),
+                ("edit", json!({"path":"a", "old":"b", "new":"c"})),
+                ("shell", json!({"action":"run", "command":"pwd"})),
+                ("terminal", json!({"action":"open"})),
+                ("watch", json!({"action":"cancel", "id":"watch"})),
+                ("delegate", json!({"title":"child", "prompt":"go"})),
+                ("question", json!({"prompt":"proceed?"})),
+                ("artifact", json!({"action":"create", "title":"example"})),
+                ("artifact", json!({"action":"update", "id":"artifact"})),
+                ("view", json!({"action":"close", "id":"view"})),
+                (
+                    "memory",
+                    json!({"action":"write", "id":"memo", "title":"memo", "body":"text"}),
+                ),
+                (
+                    "thread",
+                    json!({"action":"send", "scope_id":hex::encode([0;16]), "message":"text"}),
+                ),
             ] {
+                let mut input = test_input(Audience::Explorer, name, arguments);
+                input.invocation = invocation;
                 assert!(
-                    admit(explorer, exposure, name, &json!({})).is_err(),
-                    "{name}"
+                    tools.registrar.tool_for(&input).is_err(),
+                    "{name} {invocation:?}"
                 );
             }
-            for action in ["create", "update", "CREATE", "read ", "default"] {
+            for (name, arguments) in [
+                ("artifact", json!({"action":"read","id":"artifact"})),
+                ("read", json!({"path":"a"})),
+                ("view", json!({"action":"show","id":"view"})),
+                ("memory", json!({"action":"read"})),
+            ] {
+                let mut input = test_input(Audience::Explorer, name, arguments);
+                input.invocation = invocation;
                 assert!(
-                    admit(explorer, exposure, "artifact", &json!({ "action": action })).is_err()
+                    tools.registrar.tool_for(&input).is_ok(),
+                    "{name} {invocation:?}"
+                );
+                input.writes = octoii_core::permissions::Writes::Anywhere;
+                assert!(
+                    tools.registrar.tool_for(&input).is_err(),
+                    "{name} {invocation:?}"
                 );
             }
         }
-        assert!(
-            admit(
-                explorer,
-                Exposure::Script,
-                "thread",
-                &json!({ "action": "send" })
-            )
-            .is_err()
-        );
-        assert!(
-            admit(
-                explorer,
-                Exposure::Direct,
-                "artifact",
-                &json!({ "action": "read" })
-            )
-            .is_ok()
-        );
-        assert!(
-            admit(
-                explorer,
-                Exposure::Script,
-                "read",
-                &json!({ "path": "src.rs" })
-            )
-            .is_ok()
-        );
-        assert!(
-            admit(
-                Audience::Root,
-                Exposure::Direct,
-                "mcp.server.call",
-                &json!({})
-            )
-            .is_err()
-        );
-        assert!(admit(Audience::Root, Exposure::Script, "execute", &json!({})).is_err());
+        let mut input = test_input(Audience::Root, "thread", json!({"action":"read"}));
+        assert!(tools.registrar.tool_for(&input).is_err());
+        input.invocation = Invocation::Script;
+        assert!(tools.registrar.tool_for(&input).is_ok());
+        input.call.name = "execute".into();
+        assert!(tools.registrar.tool_for(&input).is_err());
     }
+
     #[tokio::test]
     async fn large_tool_results_are_durable_resources_instead_of_oversized_inline_values() {
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
-        let runtime = test_runtime(&temp);
+        let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         std::fs::write(temp.path().join("large.txt"), "x".repeat(100_000)).unwrap();
-        let output = runtime
+        let output = tools
             .run(
-                &scope,
                 EffectId([31; 16]),
                 test_input(Audience::Working, "read", json!({"path":"large.txt"})),
-                1000,
             )
             .await;
         assert!(!output.is_error, "{}", output.result);
@@ -1110,7 +715,7 @@ mod tests {
             .unwrap();
         let result: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["text"].as_str().unwrap().len(), 100_000);
-        assert_eq!(runtime.staged_blobs().len(), 1);
+        assert_eq!(tools.blobs.staged_blobs().len(), 1);
     }
 
     #[tokio::test]
@@ -1133,16 +738,33 @@ mod tests {
         }
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
-        let mut runtime = test_runtime(&temp).with_mcp("catalog".into(), Rc::new(CatalogServer));
-        runtime.bind_mcp_catalog().await.unwrap();
-        let output=runtime.run(&scope,EffectId([32;16]),test_input(Audience::Working,"execute",json!({"code":"text(search('tool9')); return await tools.mcp.catalog.tool9({});"})),1000).await;
+        let mut services =
+            test_services(&temp, scope.clone()).with_mcp("catalog".into(), Rc::new(CatalogServer));
+        services.bind_mcp_catalog().await.unwrap();
+        let tools = RegisteredTools::new(&services);
+        let output = tools
+            .run(
+                EffectId([32; 16]),
+                test_input(
+                    Audience::Working,
+                    "execute",
+                    json!({
+                        "code":"text(search('tool9')); return await tools.mcp.catalog.tool9({});"
+                    }),
+                ),
+            )
+            .await;
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
-        assert!(serde_json::to_vec(&yielded.state).unwrap().len() < 4 * 1024);
+        assert!(serde_json::to_vec(&yielded.checkpoint).unwrap().len() < 4 * 1024);
         assert_eq!(yielded.calls[0].function, "mcp.catalog.tool9");
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(&yielded.state.catalog, 0, 8 * 1024 * 1024)
+            .read_range(
+                &yielded.checkpoint.as_ref().unwrap().catalog,
+                0,
+                8 * 1024 * 1024,
+            )
             .await
             .unwrap();
         assert!(bytes.len() > 100 * 1024);

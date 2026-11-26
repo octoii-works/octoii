@@ -3,7 +3,6 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -15,8 +14,8 @@ use octoii_core::catalog::ThreadSummary;
 use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{Daemon, HostExecution, RemoteExecConfig};
 use octoii_runtime::{
-    LocalProfile, NewThread, Node, NodeConfig, ReadProfile, RemoteClientConfig, ThreadSession,
-    TurnOutcome,
+    LocalProfile, NewThread, NodeConfig, ReadProfile, RemoteClientConfig, RuntimeConfig,
+    RuntimeHandle, TurnOutcome,
 };
 use siphon_store::DeviceId;
 
@@ -50,7 +49,8 @@ enum Command {
         mode: octoii_core::permissions::Mode,
     },
     /// Open a thread or send a message.
-    Chat {
+    #[command(name = "chat")]
+    Interact {
         thread_id: String,
         message: Option<String>,
         /// Save inputs for a later execution session.
@@ -255,11 +255,6 @@ async fn run(cli: Cli) -> Result<()> {
             views(&ReadProfile::open(&directory).await?, &thread_id, artifact).await?;
             return Ok(());
         }
-        command => command,
-    };
-    let profile = LocalProfile::open(&directory).await?;
-    match command {
-        Command::Init => unreachable!(),
         Command::New {
             workspace,
             workspace_id,
@@ -267,26 +262,29 @@ async fn run(cli: Cli) -> Result<()> {
             title,
             mode,
         } => {
-            let thread = match workspace_id {
+            let runtime = start_runtime(RuntimeConfig::new(directory)).await?;
+            let result = match workspace_id {
                 Some(workspace_id) => {
-                    profile
-                        .create_thread_in_workspace(title, model, &workspace_id, mode)
-                        .await?
+                    runtime
+                        .create_thread_in_workspace(title, model, workspace_id, mode)
+                        .await
                 }
                 None => {
-                    profile
+                    runtime
                         .create_thread(NewThread {
                             mode,
                             title,
                             model,
                             workspace,
                         })
-                        .await?
+                        .await
                 }
             };
-            println!("{}", thread.id);
+            runtime.shutdown().await?;
+            println!("{}", result?.id);
+            return Ok(());
         }
-        Command::Chat {
+        Command::Interact {
             thread_id,
             message,
             queue,
@@ -297,30 +295,52 @@ async fn run(cli: Cli) -> Result<()> {
                 .as_deref()
                 .map(octoii_runtime::sync_client)
                 .transpose()?;
-            if let Some(client) = &hub {
-                Box::pin(profile.sync(client)).await?;
-            }
-            let node = Node::new(
-                profile,
-                NodeConfig {
-                    lease: NonZeroU64::new(if hub.is_some() { 15_000 } else { 2_000 })
-                        .expect("positive chat lease"),
-                    reviewer_model,
-                },
-                Rc::new(HostExecution),
-            );
-            let node = match hub {
-                Some(client) => node.with_hub(client),
-                None => node,
+            let mut config = RuntimeConfig::new(directory);
+            config.node = NodeConfig {
+                lease: NonZeroU64::new(if hub.is_some() { 15_000 } else { 2_000 })
+                    .expect("positive execution lease"),
+                reviewer_model,
             };
+            let needs_sync = hub.is_some();
+            config.hub = hub;
+            let runtime = start_runtime(config).await?;
             let mode = if queue {
-                ChatMode::Queued
+                InteractionMode::Queued
             } else {
-                ChatMode::Live
+                InteractionMode::Live
             };
-            Box::pin(chat(&node, &thread_id, message, mode)).await?;
+            let result = async {
+                if needs_sync {
+                    runtime.sync_now().await?;
+                }
+                interact(&runtime, &thread_id, message, mode).await
+            }
+            .await;
+            runtime.shutdown().await?;
+            return result;
         }
-        Command::Threads | Command::Search { .. } | Command::Views { .. } => unreachable!(),
+        Command::Sync {
+            endpoint,
+            continuous,
+        } => {
+            let mut config = RuntimeConfig::new(directory);
+            config.hub = Some(octoii_runtime::sync_client(&endpoint)?);
+            let runtime = start_runtime(config).await?;
+            let result = if continuous {
+                tokio::select! {
+                    result = runtime_sync_loop(&runtime) => result,
+                    interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Into::into),
+                }
+            } else {
+                runtime.sync_now().await.map_err(Into::into)
+            };
+            runtime.shutdown().await?;
+            return result;
+        }
+        command => command,
+    };
+    let profile = LocalProfile::open(&directory).await?;
+    match command {
         Command::Workspaces { command } => match command {
             Some(WorkspaceCommand::Add { path }) => {
                 println!("{}", profile.register_workspace(path).await?.id);
@@ -369,26 +389,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::Devices { .. } => unreachable!(),
-        Command::Sync {
-            endpoint,
-            continuous,
-        } => {
-            let client = octoii_runtime::sync_client(&endpoint)?;
-            if continuous {
-                tokio::select! {
-                    result = Box::pin(sync_loop(&profile, &client)) => result?,
-                    interrupted = tokio::signal::ctrl_c() => interrupted?,
-                }
-            } else {
-                Box::pin(profile.sync(&client)).await?;
-            }
-        }
         Command::Daemon {
             sync,
             remote,
             webhook_listen,
         } => Box::pin(daemon(profile, sync, remote.config(), webhook_listen)).await?,
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -541,7 +547,7 @@ fn read_secret() -> Result<String> {
     Ok(value)
 }
 
-enum ChatMode {
+enum InteractionMode {
     Queued,
     Live,
 }
@@ -552,23 +558,27 @@ enum Input {
     Skip,
 }
 
-async fn chat(node: &Node, thread: &str, message: Option<String>, mode: ChatMode) -> Result<()> {
-    let device = node.profile().device_id();
-    let open = match mode {
-        ChatMode::Live => Some(node.open_thread(thread).await?),
-        ChatMode::Queued => None,
-    };
-    let mut session = match &open {
-        Some(open) => Some(Box::pin(node.thread_session(open)).await?),
-        None => None,
-    };
+async fn start_runtime(config: RuntimeConfig) -> Result<RuntimeHandle> {
+    Ok(RuntimeHandle::start(config, || Box::new(HostExecution)).await?)
+}
+
+async fn interact(
+    runtime: &RuntimeHandle,
+    thread: &str,
+    message: Option<String>,
+    mode: InteractionMode,
+) -> Result<()> {
+    let device = runtime.device_id();
     if let Some(input) = message {
-        return handle_chat_input(node, thread, parse_input(&input, device)?, session.as_mut())
+        return handle_input(runtime, thread, parse_input(&input, device)?, &mode)
             .await
             .map(|_| ());
     }
-    for (_, event) in node.profile().history(thread).await? {
-        show_event(event);
+    runtime.open_thread(thread).await?;
+    if let Some(projection) = runtime.reactive().snapshot().threads.get(thread) {
+        for event in projection.events.values() {
+            show_event(event);
+        }
     }
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -581,7 +591,7 @@ async fn chat(node: &Node, thread: &str, message: Option<String>, mode: ChatMode
             return Ok(());
         };
         let input = parse_input(&line, device)?;
-        if !handle_chat_input(node, thread, input, session.as_mut()).await? {
+        if !handle_input(runtime, thread, input, &mode).await? {
             return Ok(());
         }
     }
@@ -630,23 +640,23 @@ fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
     Ok(Input::Item(item))
 }
 
-async fn handle_chat_input(
-    node: &Node,
+async fn handle_input(
+    runtime: &RuntimeHandle,
     thread: &str,
     input: Input,
-    session: Option<&mut ThreadSession<'_>>,
+    mode: &InteractionMode,
 ) -> Result<bool> {
     let item = match input {
         Input::Item(item) => item,
         Input::Exit => return Ok(false),
         Input::Skip => return Ok(true),
     };
-    match session {
-        None => {
-            node.queue(thread, item).await?;
+    match mode {
+        InteractionMode::Queued => {
+            runtime.queue(thread, item).await?;
             println!("Queued");
         }
-        Some(session) => stream_chat(session, item).await?,
+        InteractionMode::Live => stream_turn(runtime, thread, item).await?,
     }
     Ok(true)
 }
@@ -666,9 +676,19 @@ impl StreamingOutput {
     }
 }
 
-async fn stream_chat(session: &mut ThreadSession<'_>, item: InboxItem) -> Result<()> {
-    let mut live = session.live().subscribe();
-    let mut work = Box::pin(session.submit(item));
+async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> Result<()> {
+    let mut live = runtime.subscribe_live(thread).await?;
+    let mut work = Box::pin(async {
+        match item {
+            InboxItem::SubmitMessage(message) => runtime.submit(thread, message).await,
+            InboxItem::Steer(message) => runtime.steer(thread, message).await,
+            InboxItem::Cancel => runtime.cancel(thread).await,
+            InboxItem::ResolveApproval(resolution) => {
+                runtime.resolve_approval(thread, resolution).await
+            }
+            InboxItem::Signal(_) => Err(octoii_runtime::Error::UnsupportedTarget),
+        }
+    });
     let mut output = StreamingOutput::default();
     let outcome = loop {
         tokio::select! {
@@ -700,7 +720,7 @@ async fn stream_chat(session: &mut ThreadSession<'_>, item: InboxItem) -> Result
                 {
                     continue;
                 }
-                show_event(event);
+                show_event(&event);
             }
         }
     }
@@ -727,7 +747,7 @@ fn show_live(output: &mut StreamingOutput, event: LiveEvent) -> Result<()> {
     Ok(())
 }
 
-fn show_event(event: ThreadEvent) {
+fn show_event(event: &ThreadEvent) {
     match event {
         ThreadEvent::UserMessage { parts, .. } => {
             for part in parts {
@@ -747,7 +767,7 @@ fn show_event(event: ThreadEvent) {
             interrupted,
             ..
         } => {
-            if interrupted {
+            if *interrupted {
                 println!("{tool_name} was interrupted");
             } else {
                 println!("{tool_name} {output}");
@@ -755,12 +775,12 @@ fn show_event(event: ThreadEvent) {
         }
         ThreadEvent::ViewUpdated { view_id, title, .. } => println!("{title} · {view_id}"),
         ThreadEvent::ApprovalRequested(request) => {
-            match request.kind {
+            match &request.kind {
                 ApprovalKind::Question { prompt, .. } => println!("{prompt}"),
                 ApprovalKind::ToolCalls(calls) => {
                     let tools = calls
-                        .into_iter()
-                        .map(|call| call.call.name)
+                        .iter()
+                        .map(|call| call.call.name.as_str())
                         .collect::<Vec<_>>();
                     println!("Approve {}", tools.join(", "));
                 }
@@ -774,9 +794,9 @@ fn show_event(event: ThreadEvent) {
     }
 }
 
-async fn sync_loop(profile: &LocalProfile, client: &octoii_edge::EdgeSyncClient) -> Result<()> {
+async fn runtime_sync_loop(runtime: &RuntimeHandle) -> Result<()> {
     loop {
-        if let Err(error) = profile.sync(client).await {
+        if let Err(error) = runtime.sync_now().await {
             tracing::warn!(%error, "sync attempt failed");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -800,21 +820,10 @@ async fn daemon(
         }
         None => (None, None),
     };
-    let node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
-    let node = Rc::new(match &client {
-        Some(client) => node.with_hub(client.clone()),
-        None => node,
-    });
-    let sync = async {
-        if let Some(client) = client {
-            sync_loop(node.profile(), &client).await
-        } else {
-            std::future::pending().await
-        }
-    };
+    let daemon = Daemon::new(profile, client);
     let remote = async {
         if let Some(config) = remote {
-            config.serve(node.profile()).await
+            config.serve(daemon.profile()).await
         } else {
             std::future::pending().await
         }
@@ -826,7 +835,6 @@ async fn daemon(
         }
     };
     let execution = async {
-        let daemon = Daemon::new(Rc::clone(&node));
         match inbox {
             Some(inbox) => Box::pin(daemon.run_with_webhooks(inbox)).await,
             None => Box::pin(daemon.run()).await,
@@ -835,7 +843,6 @@ async fn daemon(
     tokio::select! {
         result = execution => result?,
         result = ingest => result?,
-        result = sync => result?,
         result = remote => result?,
         interrupted = tokio::signal::ctrl_c() => interrupted?,
     }
@@ -914,16 +921,11 @@ mod tests {
             .await
             .unwrap();
         let reader = ReadProfile::open(path).await.unwrap();
-        let node = Rc::new(Node::new(
-            profile,
-            NodeConfig::default(),
-            Rc::new(HostExecution),
-        ));
-        let daemon = Daemon::new(Rc::clone(&node));
+        let daemon = Daemon::new(profile, None);
         let exercise = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(LocalProfile::open(path).await.is_err());
-            let thread = node
+            let thread = daemon
                 .profile()
                 .create_thread(NewThread {
                     title: "new concurrent result".into(),
@@ -933,10 +935,10 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let scope = node.profile().scope(thread.scope_id).unwrap();
+            let scope = daemon.profile().scope(thread.scope_id).unwrap();
             assert!(std::sync::Arc::ptr_eq(
                 scope.reader().cache(),
-                node.profile().cache()
+                daemon.profile().cache()
             ));
             let view = octoii_core::view::DurableView {
                 id: "live".into(),
@@ -956,7 +958,7 @@ mod tests {
                 octoii_core::schema::view_key(&view.id),
                 octoii_core::schema::encode(&view).unwrap(),
             );
-            let at = node.profile().commit_time(tx.snapshot()).unwrap();
+            let at = daemon.profile().commit_time(tx.snapshot()).unwrap();
             scope
                 .commit(tx, at, siphon_store::Durability::FullSync)
                 .await

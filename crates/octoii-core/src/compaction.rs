@@ -56,6 +56,15 @@ impl<'a> Window<'a> {
                 && !matches!(event, ThreadEvent::CompactionRecap { .. })
         })
     }
+
+    pub fn compacted_entries(
+        &self,
+        cut: Cut,
+    ) -> impl DoubleEndedIterator<Item = &'a (u64, ThreadEvent)> + '_ {
+        self.entries().filter(move |(seq, _)| {
+            *seq >= self.start && *seq < cut.from && Some(*seq) != cut.kept_user
+        })
+    }
 }
 
 fn estimate(event: &ThreadEvent) -> u64 {
@@ -153,7 +162,7 @@ pub fn cut(window: &Window<'_>) -> Option<Cut> {
     };
     let through = window
         .entries()
-        .filter(|(seq, _)| *seq < chosen && Some(*seq) != kept_user)
+        .filter(|(seq, _)| *seq >= window.start && *seq < chosen && Some(*seq) != kept_user)
         .map(|(seq, _)| *seq)
         .next_back()?;
     Some(Cut {

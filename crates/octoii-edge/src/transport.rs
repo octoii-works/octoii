@@ -352,6 +352,49 @@ impl EdgeSyncClient {
         }
         Ok(merged)
     }
+
+    /// Inspect signed proposals against Siphon's verified commit ancestry.
+    pub async fn has_unmerged_proposals<C, R, A, K, W>(
+        &self,
+        scope: &Scope<C, R, A, K, W>,
+        credential: &HubCredential,
+        membership: (&A, &K),
+        writers: &[DeviceId],
+    ) -> Result<bool>
+    where
+        C: ChunkStore + Clone,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+        W: WorkPool,
+    {
+        let reader = scope.reader();
+        let local = reader.snapshot().await?;
+        let mut hub = self.hub(scope.id(), credential).await?;
+        for writer in writers {
+            let Some(head) = hub.branch(*writer).await? else {
+                continue;
+            };
+            let unmerged = async |head| {
+                let proposal = reader.snapshot_at(Some(head)).await?;
+                Ok::<_, DbError>(
+                    reader.lowest_common_ancestor(&local, &proposal).await?
+                        != proposal.commit_cap(),
+                )
+            };
+            let pending = match unmerged(head.clone()).await {
+                Err(DbError::Store(StoreError::MissingChunk(_))) => {
+                    let (verified, _pin) = hub.receive(reader.chunks(), membership, head).await?;
+                    unmerged(verified).await?
+                }
+                result => result?,
+            };
+            if pending {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 async fn upload_retained_blob<S: ChunkStore + Clone>(

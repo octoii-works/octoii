@@ -1,13 +1,239 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use bytes::Bytes;
 use image::ImageReader;
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{LocalFuture, Tool, ToolAudience},
+    permissions::Effect,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use siphon_sandbox::Executor;
 
+use crate::tool_schema::{integer, native, object, text};
 use crate::{Error, Result, args};
+use crate::{storage::BlobStager, tool_result, workspace::Workspace};
+
+pub(crate) struct ReadTool<E> {
+    pub(crate) workspace: Rc<Workspace<E>>,
+    pub(crate) blobs: Rc<BlobStager>,
+}
+impl<E> Tool for ReadTool<E>
+where
+    E: Executor,
+{
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "read",
+            Exposure::Both,
+            "Read workspace text (1-based lines), an image, or PDF pages.",
+            object(
+                json!({ "path": text(), "offset": integer(), "limit": integer(), "page": integer(), "pages": integer() }),
+                &["path"],
+            ),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result: Result<Value> = async {
+                let executor = self.workspace.executor(input.writes)?;
+                let root = self.workspace.root()?;
+                match read(executor, root, input.call.arguments).await? {
+                    ReadResult::Content(output) => Ok(output),
+                    ReadResult::Image { mut content, bytes } => {
+                        let blob = self.blobs.save_blob(&bytes).await?;
+                        content["blob"] = json!(hex::encode(blob.encode()));
+                        Ok(content)
+                    }
+                }
+            }
+            .await;
+            Ok(tool_result(result))
+        })
+    }
+}
+
+pub(crate) struct WriteTool<E> {
+    pub(crate) workspace: Rc<Workspace<E>>,
+}
+impl<E> Tool for WriteTool<E>
+where
+    E: Executor,
+{
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "write",
+            Exposure::Both,
+            "Write UTF-8 text to a workspace file.",
+            object(
+                json!({ "path": text(), "content": text() }),
+                &["path", "content"],
+            ),
+        )
+    }
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Edits(vec![
+            args::<WriteArgs>(arguments.clone())
+                .map_err(|error| error.to_string())?
+                .path,
+        ]))
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result: Result<Value> = async {
+                let executor = self.workspace.executor(input.writes)?;
+                let root = self.workspace.root()?;
+                write(executor, root, input.call.arguments).await
+            }
+            .await;
+            Ok(tool_result(result))
+        })
+    }
+}
+
+pub(crate) struct EditTool<E> {
+    pub(crate) workspace: Rc<Workspace<E>>,
+}
+impl<E> Tool for EditTool<E>
+where
+    E: Executor,
+{
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "edit",
+            Exposure::Both,
+            "Replace the single exact occurrence of old text in a workspace file.",
+            object(
+                json!({ "path": text(), "old": text(), "new": text() }),
+                &["path", "old", "new"],
+            ),
+        )
+    }
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Edits(vec![
+            args::<EditArgs>(arguments.clone())
+                .map_err(|error| error.to_string())?
+                .path,
+        ]))
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result: Result<Value> = async {
+                let executor = self.workspace.executor(input.writes)?;
+                let root = self.workspace.root()?;
+                edit(executor, root, input.call.arguments).await
+            }
+            .await;
+            Ok(tool_result(result))
+        })
+    }
+}
+
+pub(crate) struct GlobTool<E> {
+    pub(crate) workspace: Rc<Workspace<E>>,
+}
+impl<E> Tool for GlobTool<E>
+where
+    E: Executor,
+{
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "glob",
+            Exposure::Both,
+            "Find workspace paths matching a glob pattern.",
+            search_schema(),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result: Result<Value> = async {
+                let executor = self.workspace.executor(input.writes)?;
+                let root = self.workspace.root()?;
+                glob(executor, root, input.call.arguments).await
+            }
+            .await;
+            Ok(tool_result(result))
+        })
+    }
+}
+
+pub(crate) struct GrepTool<E> {
+    pub(crate) workspace: Rc<Workspace<E>>,
+}
+impl<E> Tool for GrepTool<E>
+where
+    E: Executor,
+{
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "grep",
+            Exposure::Both,
+            "Find lines containing a literal string in workspace files.",
+            search_schema(),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result: Result<Value> = async {
+                let executor = self.workspace.executor(input.writes)?;
+                let root = self.workspace.root()?;
+                grep(executor, root, input.call.arguments).await
+            }
+            .await;
+            Ok(tool_result(result))
+        })
+    }
+}
+
+fn search_schema() -> Value {
+    object(
+        json!({ "root": text(), "pattern": text(), "limit": integer() }),
+        &["pattern"],
+    )
+}
 
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PDF_PAGES: u32 = 32;

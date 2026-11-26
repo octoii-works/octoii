@@ -1,7 +1,49 @@
-use crate::{Error, Result, args};
+use std::rc::Rc;
+
 use octoii_core::extension::LocalFuture;
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{Tool, ToolAudience},
+    permissions::Effect,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
+
+use crate::tool_result;
+use crate::tool_schema::{integer, native, object, text};
+use crate::{Error, Result, args};
+
+pub(crate) struct WebSearchTool(pub(crate) Option<Rc<dyn WebSearchProvider>>);
+impl Tool for WebSearchTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "web_search",
+            Exposure::Both,
+            "Search the web through the configured search provider.",
+            object(json!({"query":text(),"limit":integer()}), &["query"]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            Ok(tool_result(
+                search(self.0.as_deref(), input.call.arguments).await,
+            ))
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchHit {
     pub title: String,

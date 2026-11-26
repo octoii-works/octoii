@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use siphon_db::BlobCap;
 use siphon_durable::EffectId;
 use siphon_store::{DeviceId, ScopeId};
 
@@ -25,9 +26,10 @@ pub enum AgentPhase {
 pub struct AgentState {
     pub phase: AgentPhase,
     pub next_seq: u64,
+    pub next_approval_seq: u64,
     pub active_window_start: u64,
     pub live_watermark: u64,
-    pub active_script_state: Option<ScriptState>,
+    pub active_scripts: BTreeMap<String, ScriptSlot>,
     pub active_turn_id: Option<u64>,
     #[serde(with = "effect_map")]
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
@@ -35,7 +37,7 @@ pub struct AgentState {
     pub pending_approval: Option<ApprovalRequest>,
     pub(super) active_alarms: BTreeMap<String, WatchId>,
     pub(super) queued_inputs: VecDeque<UserMessage>,
-    pub(super) queued_questions: VecDeque<ApprovalRequest>,
+    pub(super) queued_approvals: VecDeque<ApprovalRequest>,
     pub(super) wake_pending: bool,
     pub(super) dormancy_requested: bool,
 }
@@ -47,7 +49,8 @@ pub enum PendingEffectMeta {
     Compact,
     Grant { calls: Vec<ToolEffectInput> },
     Review { calls: Vec<ToolEffectInput> },
-    Tool { call_id: String, tool_name: String },
+    // The durable effect payload owns the arguments. This is its routing metadata.
+    Tool { input: ToolEffectInput },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -218,22 +221,33 @@ pub struct AgentToolPolicy {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ScriptState {
-    pub source: String,
+pub struct ScriptCheckpoint {
+    #[serde(with = "crate::view::blob_cap")]
+    pub source: BlobCap,
+    #[serde(with = "crate::view::blob_cap")]
+    pub catalog: BlobCap,
     pub seed: u64,
     pub began_ms: i64,
-    pub now_ms: i64,
-    pub settled: Vec<Settled>,
-    #[serde(with = "crate::view::blob_cap")]
-    pub catalog: siphon_db::BlobCap,
+    pub batches: Vec<SettledBatch>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptSlot {
+    /// The original route with arguments cleared. Replay loads its source from the checkpoint.
     pub outer: ToolEffectInput,
     pub pending: BTreeMap<String, u32>,
+    pub pending_batch: Vec<SettledCall>,
+    pub now_ms: i64,
+    pub(super) last_call_id: Option<u32>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScriptYield {
-    pub state: ScriptState,
+    /// The extension supplies a checkpoint only on its first yield.
+    pub checkpoint: Option<ScriptCheckpoint>,
     pub calls: Vec<ScriptCall>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScriptCall {
     pub id: u32,
@@ -241,11 +255,18 @@ pub struct ScriptCall {
     pub arguments: Value,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Settled {
-    pub call_id: u32,
+pub struct SettledBatch {
     pub time_ms: i64,
-    pub outcome: Result<Value, String>,
+    pub settlements: Vec<SettledCall>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SettledCall {
+    pub call_id: u32,
+    /// Sequence of the corresponding `ThreadEvent::ScriptToolResult`.
+    pub result_seq: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReviewInput {
     pub calls: Vec<ToolEffectInput>,

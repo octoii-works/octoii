@@ -216,6 +216,7 @@ mod tests {
             VIEW_INDEX,
             ARTIFACT_INDEX,
             EVENTS,
+            b"script/",
             b"v/",
             b"a/",
             b"m/",

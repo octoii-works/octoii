@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use siphon_durable::{RoutedSignal, SignalId};
 
 use crate::{LocalProfile, Result};
-use octoii_runtime::ExecutionScope;
+use octoii_runtime::LocalScope;
 
 #[derive(Clone)]
 pub(crate) struct GitHubObserver {
@@ -69,7 +69,7 @@ impl GitHubObserver {
     pub(crate) async fn poll(
         &self,
         profile: &LocalProfile,
-        scope: &ExecutionScope,
+        scope: &LocalScope,
     ) -> Result<Vec<RoutedSignal>> {
         let snapshot = scope.reader().snapshot().await?;
         let Some(value) = scope.reader().get(&snapshot, STATE).await? else {

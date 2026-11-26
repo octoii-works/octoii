@@ -1,12 +1,94 @@
 //! Long-term memory and reusable skill capabilities provided by the owning profile.
-use crate::{Bindings, Error, Result, args};
+
+use std::rc::Rc;
+
 use octoii_core::{
-    extension::{Context, Extension, LocalFuture, Registrar, Section, Teller, Tool},
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{LocalFuture, Tool, ToolAudience},
+    permissions::Effect,
+};
+use octoii_core::{
+    extension::{Context, Registrar, Section, Teller},
     memory::MemoryEntry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::rc::Rc;
+use siphon_durable::EffectId;
+
+use crate::tool_schema::{action, native, object, text, variants};
+use crate::{Error, Result, args, tool_result};
+
+struct MemoryTool(Option<Rc<dyn MemoryHost>>);
+struct SkillsTool(Option<Rc<dyn MemoryHost>>);
+impl Tool for MemoryTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "memory",
+            Exposure::Both,
+            "Read, search or write long-term user memory.",
+            variants(vec![
+                action("read", json!({"query":text()}), &[]),
+                action("search", json!({"query":text()}), &["query"]),
+                action(
+                    "write",
+                    json!({"id":text(),"title":text(),"body":text(),"scope_tag":text()}),
+                    &["id", "title", "body"],
+                ),
+            ]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        Ok(
+            match args::<MemoryArgs>(arguments.clone()).map_err(|error| error.to_string())? {
+                MemoryArgs::Read { .. } | MemoryArgs::Search { .. } => Effect::Reads,
+                MemoryArgs::Write { .. } => Effect::Calls,
+            },
+        )
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            Ok(tool_result(
+                memory(self.0.as_deref(), input.call.arguments).await,
+            ))
+        })
+    }
+}
+
+impl Tool for SkillsTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "skills",
+            Exposure::Both,
+            "Find reusable skills from memory.",
+            object(json!({"query":text()}), &[]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            Ok(tool_result(
+                skills(self.0.as_deref(), input.call.arguments).await,
+            ))
+        })
+    }
+}
 
 pub trait MemoryHost {
     fn search<'a>(&'a self, query: &'a str) -> LocalFuture<'a, Vec<MemoryEntry>>;
@@ -78,62 +160,25 @@ pub(crate) async fn skills(host: Option<&dyn MemoryHost>, input: Value) -> Resul
             .collect::<Vec<_>>()
     ))
 }
-pub struct MemoryExtension {
-    tools: Vec<Rc<dyn Tool>>,
+pub(crate) fn register(
+    registrar: &mut Registrar,
     host: Option<Rc<dyn MemoryHost>>,
-}
-pub struct SkillsExtension {
-    tools: Vec<Rc<dyn Tool>>,
-    host: Option<Rc<dyn MemoryHost>>,
-}
-impl MemoryExtension {
-    pub fn new(bindings: &Bindings) -> Self {
-        Self {
-            tools: bindings.named(&["memory"]),
-            host: bindings.memory.clone(),
-        }
+) -> std::result::Result<(), String> {
+    registrar.tool(Rc::new(MemoryTool(host.clone())))?;
+    registrar.tool(Rc::new(SkillsTool(host.clone())))?;
+    if let Some(host) = host {
+        registrar.teller(Rc::new(Recall {
+            host: host.clone(),
+            scope: "user",
+        }));
+        registrar.teller(Rc::new(Recall {
+            host,
+            scope: "skill",
+        }));
     }
+    Ok(())
 }
-impl SkillsExtension {
-    pub fn new(bindings: &Bindings) -> Self {
-        Self {
-            tools: bindings.named(&["skills"]),
-            host: bindings.memory.clone(),
-        }
-    }
-}
-macro_rules! build {
-    ($kind:ident,$name:literal,$title:literal,$scope:literal) => {
-        impl Extension for $kind {
-            fn name(&self) -> &str {
-                $name
-            }
-            fn title(&self) -> &str {
-                $title
-            }
-            fn description(&self) -> &str {
-                $title
-            }
-            fn build(
-                self: Box<Self>,
-                registrar: &mut Registrar,
-            ) -> std::result::Result<(), String> {
-                for tool in self.tools {
-                    registrar.tool(tool)?;
-                }
-                if let Some(host) = self.host {
-                    registrar.teller(Rc::new(Recall {
-                        host,
-                        scope: $scope,
-                    }));
-                }
-                Ok(())
-            }
-        }
-    };
-}
-build!(MemoryExtension, "memory", "Long-term memory", "user");
-build!(SkillsExtension, "skills", "Reusable skills", "skill");
+
 struct Recall {
     host: Rc<dyn MemoryHost>,
     scope: &'static str,

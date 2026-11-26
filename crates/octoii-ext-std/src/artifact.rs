@@ -1,18 +1,90 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use octoii_core::agent::ArtifactMutation;
 use octoii_core::schema::{ARTIFACT_INDEX, artifact_key};
-use octoii_core::view::{
-    ArtifactEntry, ArtifactIndex, ArtifactManifest, ArtifactSummary, ViewPayload, ViewTarget,
+use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{LocalFuture, Tool, ToolAudience},
+    permissions::Effect,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use siphon_sandbox::Executor;
 
-use crate::{Error, Result, Session, StagedBlobs, Storage, args};
+use crate::{
+    Error, Result, args,
+    storage::{BlobStager, StagedBlobs},
+};
+use crate::{
+    effect_resource_id, present_view,
+    storage::{Storage, StorageSnapshot},
+    tool_schema::{action, array, integer, native, text, variants},
+    with_result,
+    workspace::ConfinedWorkspace,
+};
+
+pub(crate) struct ArtifactTool<E> {
+    pub(crate) workspace: Rc<ConfinedWorkspace<E>>,
+    pub(crate) storage: Rc<dyn Storage>,
+    pub(crate) blobs: Rc<BlobStager>,
+}
+
+impl<E: Executor> Tool for ArtifactTool<E> {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "artifact",
+            Exposure::Both,
+            "Publish, update, or read immutable artifact files stored as Siphon blobs.",
+            variants(vec![
+                action(
+                    "create",
+                    json!({ "title": text(), "files": named_strings(), "local_files": named_strings() }),
+                    &["title"],
+                ),
+                action(
+                    "update",
+                    json!({ "id": text(), "title": text(), "files": named_strings(), "local_files": named_strings(), "remove": array(text()) }),
+                    &["id"],
+                ),
+                action(
+                    "read",
+                    json!({ "id": text(), "path": text(), "offset": integer(), "limit": integer() }),
+                    &["id"],
+                ),
+                action("list", json!({}), &[]),
+            ]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        Ok(
+            match args::<ArtifactArgs>(arguments.clone()).map_err(|error| error.to_string())? {
+                ArtifactArgs::Read { .. } | ArtifactArgs::List => Effect::Reads,
+                ArtifactArgs::Create { .. } | ArtifactArgs::Update { .. } => Effect::Calls,
+            },
+        )
+    }
+    fn exec<'a>(
+        &'a self,
+        id: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let mut output = ToolEffectOutput::default();
+            let result = self.run(id, input.call.arguments, &mut output).await;
+            Ok(with_result(output, result))
+        })
+    }
+}
 
 const MAX_FILES: usize = 64;
 const MAX_FILE: usize = 16 * 1024 * 1024;
@@ -48,22 +120,35 @@ enum ArtifactArgs {
     List,
 }
 
-impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S> {
-    pub(super) async fn artifact(&mut self, arguments: Value, slot: usize) -> Result<Value> {
+impl<E: Executor> ArtifactTool<E> {
+    async fn run(
+        &self,
+        effect_id: EffectId,
+        arguments: Value,
+        output: &mut ToolEffectOutput,
+    ) -> Result<Value> {
+        let storage = self.storage.snapshot().await?;
         match args(arguments)? {
             ArtifactArgs::Create {
                 title,
                 files,
                 local_files,
             } => {
-                let id = self.id("artifact", slot);
+                let id = effect_resource_id("artifact", effect_id);
                 let manifest = ArtifactManifest {
                     id,
                     title,
                     files: BTreeMap::new(),
                 };
-                self.publish_artifact(manifest, files, local_files, slot)
-                    .await
+                self.publish_artifact(
+                    manifest,
+                    files,
+                    local_files,
+                    storage.as_ref(),
+                    effect_id,
+                    output,
+                )
+                .await
             }
             ArtifactArgs::Update {
                 id,
@@ -72,7 +157,7 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                 local_files,
                 remove,
             } => {
-                let mut manifest = self.artifact_manifest(&id).await?;
+                let mut manifest = artifact_manifest(storage.as_ref(), &id).await?;
                 if let Some(title) = title {
                     manifest.title = title;
                 }
@@ -82,8 +167,15 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                         return Err(Error::Missing("removed artifact file"));
                     }
                 }
-                self.publish_artifact(manifest, files, local_files, slot)
-                    .await
+                self.publish_artifact(
+                    manifest,
+                    files,
+                    local_files,
+                    storage.as_ref(),
+                    effect_id,
+                    output,
+                )
+                .await
             }
             ArtifactArgs::Read {
                 id,
@@ -91,7 +183,7 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                 offset,
                 limit,
             } => {
-                let manifest = self.artifact_manifest(&id).await?;
+                let manifest = artifact_manifest(storage.as_ref(), &id).await?;
                 if let Some(path) = path {
                     let file = manifest
                         .files
@@ -102,7 +194,7 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                         return Err(Error::invalid("artifact read offset exceeds file size"));
                     }
                     let limit = limit.unwrap_or(MAX_READ).clamp(1, MAX_READ);
-                    let bytes = self.storage.load_blob(&file.blob, offset, limit).await?;
+                    let bytes = storage.load_blob(&file.blob, offset, limit).await?;
                     return Ok(json!({
                         "id": id, "path": path, "file": file, "offset": offset,
                         "next_offset": offset.saturating_add(bytes.len() as u64).min(file.size),
@@ -117,27 +209,21 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                 Ok(serde_json::to_value(manifest)?)
             }
             ArtifactArgs::List => {
-                let mut index: ArtifactIndex = self
-                    .storage
-                    .record(ARTIFACT_INDEX)
-                    .await?
-                    .unwrap_or_default();
-                for ArtifactMutation::Put(manifest) in &self.output.artifacts {
-                    index
-                        .artifacts
-                        .insert(manifest.id.clone(), ArtifactSummary::from(manifest));
-                }
+                let index: ArtifactIndex =
+                    storage.record(ARTIFACT_INDEX).await?.unwrap_or_default();
                 Ok(serde_json::to_value(index)?)
             }
         }
     }
 
     async fn publish_artifact(
-        &mut self,
+        &self,
         mut manifest: ArtifactManifest,
         files: BTreeMap<String, String>,
         local_files: BTreeMap<String, PathBuf>,
-        slot: usize,
+        storage: &dyn StorageSnapshot,
+        effect_id: EffectId,
+        output: &mut ToolEffectOutput,
     ) -> Result<Value> {
         if manifest.title.trim().is_empty() || manifest.title.len() > 512 {
             return Err(Error::invalid(
@@ -176,10 +262,10 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
             );
         }
         if !local_files.is_empty() {
-            let root = self.runtime.workspace()?;
+            let root = self.workspace.root()?;
             for (name, path) in local_files {
                 // Executor's PathPolicy checks regular files against opened directories.
-                let contents = self.runtime.executor.read_file(&root.join(path)).await?;
+                let contents = self.workspace.executor.read_file(&root.join(path)).await?;
                 let media_type = mime_guess::from_path(&name).first_or_octet_stream();
                 charge(&mut remaining, contents.len())?;
                 added.insert(name, (media_type.essence_str().to_owned(), contents));
@@ -193,7 +279,7 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
         let mut staged = StagedBlobs::default();
         for (name, (media_type, contents)) in added {
             let size = contents.len() as u64;
-            let (blob, pin) = self.storage.save_blob(&contents).await?;
+            let (blob, pin) = storage.save_blob(&contents).await?;
             staged.retain(blob.clone(), pin);
             manifest.files.insert(
                 name,
@@ -204,13 +290,11 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                 },
             );
         }
-        let mut pending = self.runtime.blobs.borrow_mut();
-        pending.caps.extend(staged.caps);
-        pending.pins.extend(staged.pins);
-        drop(pending);
+        self.blobs.retain(staged);
         let id = manifest.id.clone();
-        let view = self.put_view(
-            self.id("view", slot),
+        let view = present_view(
+            output,
+            effect_resource_id("view", effect_id),
             manifest.title.clone(),
             ViewPayload::Target(ViewTarget::Artifact {
                 artifact_id: id.clone(),
@@ -218,22 +302,19 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
             }),
         );
         let result = json!({ "id": id, "view_id": view.id, "files": manifest.files });
-        self.output.artifacts.push(ArtifactMutation::Put(manifest));
+        output.artifacts.push(ArtifactMutation::Put(manifest));
         Ok(result)
     }
+}
+async fn artifact_manifest(storage: &dyn StorageSnapshot, id: &str) -> Result<ArtifactManifest> {
+    storage
+        .record(&artifact_key(id))
+        .await?
+        .ok_or(Error::Missing("artifact"))
+}
 
-    async fn artifact_manifest(&self, id: &str) -> Result<ArtifactManifest> {
-        if let Some(manifest) = self.output.artifacts.iter().rev().find_map(|mutation| {
-            let ArtifactMutation::Put(manifest) = mutation;
-            (manifest.id == id).then_some(manifest)
-        }) {
-            return Ok(manifest.clone());
-        }
-        self.storage
-            .record(&artifact_key(id))
-            .await?
-            .ok_or(Error::Missing("artifact"))
-    }
+fn named_strings() -> Value {
+    json!({ "type": "object", "additionalProperties": text() })
 }
 
 fn validate_name(name: &str) -> Result<()> {

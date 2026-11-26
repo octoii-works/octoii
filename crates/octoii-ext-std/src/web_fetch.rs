@@ -1,13 +1,47 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{Exposure, ToolDeclaration},
+    extension::{LocalFuture, Tool, ToolAudience},
+    permissions::Effect,
+};
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use scraper::{Html, Node};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use url::{Host, Url};
 
+use crate::tool_result;
+use crate::tool_schema::{integer, native, object, text};
 use crate::{Error, Result, args};
+
+pub(crate) struct WebFetchTool;
+impl Tool for WebFetchTool {
+    fn declaration(&self) -> ToolDeclaration {
+        native(
+            "web_fetch",
+            Exposure::Both,
+            "Fetch a public HTTP(S) text resource with validated redirects and a byte limit.",
+            object(json!({ "url": text(), "max_bytes": integer() }), &["url"]),
+        )
+    }
+    fn audience(&self) -> ToolAudience {
+        ToolAudience::All
+    }
+    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+        Ok(Effect::Reads)
+    }
+    fn exec<'a>(
+        &'a self,
+        _: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move { Ok(tool_result(fetch(input.call.arguments).await)) })
+    }
+}
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: u8 = 5;
