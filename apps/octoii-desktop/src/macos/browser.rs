@@ -11,44 +11,22 @@ use objc2::{
 };
 use objc2_app_kit::{NSApplication, NSTIFFCompression, NSView};
 use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding, NSObjectProtocol, NSURL, ns_string};
-use octoii_ui::BrowserNavigation;
 
-pub(super) fn navigate(navigation: BrowserNavigation) -> Result<(), String> {
-    let main = MainThreadMarker::new().ok_or("Browser navigation requires the main thread")?;
-    autoreleasepool(|_| {
-        let web = visible_web_view(main).ok_or("No visible browser view in the active window")?;
-        let (action, unavailable) = match navigation {
-            BrowserNavigation::Back => (ns_string!("goBack"), "There is no previous page"),
-            BrowserNavigation::Forward => (ns_string!("goForward"), "There is no next page"),
-            BrowserNavigation::Reload => (ns_string!("reload"), "There is no page to reload"),
-        };
-        // Foundation key-value coding calls the public, zero-argument WebKit selector
-        // and returns its nullable WKNavigation object.
-        web.valueForKey(action)
-            .map(|_| ())
-            .ok_or_else(|| unavailable.to_owned())
-    })
-}
-
-pub(super) fn location() -> Option<String> {
-    let main = MainThreadMarker::new()?;
-    autoreleasepool(|_| {
-        let web = visible_web_view(main)?;
-        let url = web_url(&web)?;
-        url.absoluteString().map(|address| address.to_string())
-    })
-}
-
-pub(super) fn snapshot() -> Result<Vec<u8>, String> {
+pub(super) fn snapshot(expected_url: &str) -> Result<Vec<u8>, String> {
     let main = MainThreadMarker::new().ok_or("Browser capture requires the main thread")?;
     let tiff = autoreleasepool(|_| {
-        let web = visible_web_view(main).ok_or("No visible browser view in the active window")?;
+        // Octara 0.0.3 keeps native snapshots inside the host. Verify the only visible
+        // WKWebView against the page observed by the UI before capturing its viewport.
+        let web = capture_view(main).ok_or("Browser capture requires one visible browser view")?;
         let loading = web
             .valueForKey(ns_string!("loading"))
             .and_then(|value| value.downcast::<NSNumber>().ok())
             .ok_or("Cannot read the browser loading state")?;
-        if loading.boolValue() || web_url(&web).is_none() {
+        if loading.boolValue() {
             return Err("Browser capture requires a loaded HTTP or HTTPS page");
+        }
+        if !capture_url(&web).is_some_and(|url| url == expected_url) {
+            return Err("The displayed page changed before capture");
         }
 
         let viewport = web.visibleRect();
@@ -84,13 +62,16 @@ fn png_from_tiff(tiff: Vec<u8>) -> ImageResult<Vec<u8>> {
     Ok(png)
 }
 
-fn web_url(web: &NSView) -> Option<Retained<NSURL>> {
+fn capture_url(web: &NSView) -> Option<String> {
     let url = web
         .valueForKey(ns_string!("URL"))?
         .downcast::<NSURL>()
         .ok()?;
     let has_host = url.host().is_some_and(|host| !host.is_empty());
-    (is_http_url(&url) && has_host).then_some(url)
+    if !is_http_url(&url) || !has_host {
+        return None;
+    }
+    url.absoluteString().map(|address| address.to_string())
 }
 
 pub(super) fn is_http_url(url: &NSURL) -> bool {
@@ -100,7 +81,7 @@ pub(super) fn is_http_url(url: &NSURL) -> bool {
     })
 }
 
-fn visible_web_view(main: MainThreadMarker) -> Option<Retained<NSView>> {
+fn capture_view(main: MainThreadMarker) -> Option<Retained<NSView>> {
     let window = NSApplication::sharedApplication(main).keyWindow()?;
     if !window.isVisible() || window.isMiniaturized() {
         return None;

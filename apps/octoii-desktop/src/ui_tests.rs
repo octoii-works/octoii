@@ -12,8 +12,12 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use octara::{
-    BackPhase, EditorEvent, HostReply, Input, InteractionEvent, TextEdit,
-    prelude::{A11yAction, Key, KeyEvent, Modifiers, Size, WindowId, WindowViewport, point},
+    BackPhase, EditorEvent, HostCommand, HostReply, Input, InteractionEvent, TextEdit,
+    model::native::{NativeEvent, NativeSlot},
+    prelude::{
+        A11yAction, Key, KeyEvent, Modifiers, Role, Size, VibrancyMaterial, WindowId,
+        WindowMaterial, WindowViewport, point,
+    },
 };
 use octara_inspect::{
     AgentAction, AgentCommand, AgentReceipt, AgentRequest, TargetRef,
@@ -47,6 +51,185 @@ const SCREEN_WIDE: Size = Size::new(1280.0, 800.0);
 const SCREEN_COMPACT: Size = Size::new(390.0, 844.0);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMED: &str = "The daemon finished the resident turn.";
+
+#[tokio::test]
+async fn markdown_links_reposition_files_and_leave_https_to_the_host() {
+    let reply = "[First line](notes.txt:2), [Next line](notes.txt#L4), and [Documentation](https://example.invalid/docs).";
+    let (models, model) = fixture_models(mock([assistant_reply(reply)]));
+    with_daemon(models, move |profile| async move {
+        let workspace = changed_workspace(
+            profile.parent().unwrap(),
+            "notes.txt",
+            "alpha\nbravo\ncharlie\ndelta\necho\n",
+            "alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\n",
+        );
+        let runtime = connect(&profile).await;
+        let thread =
+            create_thread(&runtime, &model, "Open a workspace link", Some(workspace)).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Open a workspace link").await;
+        ui.send("Show the workspace links").await;
+        ui.wait_for("the Markdown links", |tree| {
+            has_text(tree, "First line, Next line, and Documentation.")
+        })
+        .await;
+        ui.follow_link("First line");
+        ui.wait_for("Files selects the first link's line", |tree| {
+            node(tree, "panel-files").is_some()
+                && text_of(tree, "panel-file-selection") == Some("Line 2")
+                && node(tree, "panel-file-line-2").is_some()
+        })
+        .await;
+        ui.follow_link("Next line");
+        ui.wait_for("Files repositions the already-open file", |tree| {
+            text_of(tree, "panel-file-selection") == Some("Line 4")
+                && node(tree, "panel-file-line-4").is_some()
+        })
+        .await;
+        assert!(
+            !ui.driver
+                .take_host_commands()
+                .iter()
+                .any(|command| matches!(command, HostCommand::OpenUrl { .. }))
+        );
+
+        ui.follow_link("Documentation");
+        assert!(
+            ui.driver
+                .take_host_commands()
+                .iter()
+                .any(|command| matches!(command,
+                    HostCommand::OpenUrl { url } if url == "https://example.invalid/docs"
+                ))
+        );
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn browser_underlay_keeps_commands_and_palette_interactive() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Native browsing", None).await;
+        let mut ui = Ui::launch_on(
+            runtime.clone(),
+            SCREEN_WIDE,
+            Arc::new(FixturePlatform {
+                native_browser: true,
+                ..FixturePlatform::default()
+            }),
+        );
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Native browsing").await;
+        ui.press("thread-panel-toggle");
+        ui.press("panel-new-tab");
+        ui.press("panel-open-browser");
+        ui.tap("panel-browser-url");
+        ui.text("https://example.invalid/start");
+        ui.press("panel-browser-go");
+        ui.wait_for_node("panel-browser-native").await;
+
+        let target = {
+            let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+            let id = tree.test_ids("panel-browser-native")[0];
+            assert_eq!(tree.native(id).unwrap().slot, NativeSlot::Underlay);
+            tree.guard(id)
+        };
+        ui.dispatch(Input::Host(HostReply::NativeLive { target, live: true }));
+        ui.dispatch(Input::Host(HostReply::NativeEvent {
+            target,
+            event: NativeEvent {
+                name: "navigation".into(),
+                data: json!({
+                    "url": "https://example.invalid/current",
+                    "title": "Current page",
+                    "loading": false,
+                    "can_go_back": true,
+                    "can_go_forward": false
+                }),
+            },
+        }));
+        assert_eq!(
+            ui.node("panel-browser-title").text.as_deref(),
+            Some("Current page")
+        );
+        assert_eq!(
+            ui.node("panel-browser-url").value.as_deref(),
+            Some("https://example.invalid/current")
+        );
+        assert!(!ui.node("panel-browser-forward").interactive);
+
+        ui.press("panel-browser-back");
+        ui.expect_browser_command("go_back", &Value::Null);
+        ui.key(Key::Char('k'), Modifiers::META);
+        assert!(ui.has("panel-browser-native"));
+        ui.wait_for_node("command-palette-search").await;
+        ui.text("New thread");
+        assert!(has_text(&ui.snapshot(), "New thread"));
+        ui.key(Key::Escape, Modifiers::empty());
+        assert!(!ui.has("command-palette"));
+        ui.key(Key::Char('f'), Modifiers::META);
+        ui.wait_for_node("panel-browser-find-query").await;
+        ui.tap("panel-browser-find-query");
+        ui.text("fixture");
+        ui.expect_browser_command("find", &json!({"query":"fixture","backwards":false}));
+        ui.press("panel-browser-find-previous");
+        ui.expect_browser_command("find", &json!({"query":"fixture","backwards":true}));
+        ui.press("panel-browser-find-close");
+        ui.expect_browser_command("clear_find", &Value::Null);
+        assert!(!ui.has("panel-browser-find-query"));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn opaque_window_setting_applies_to_the_next_native_window() {
+    let (models, _) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let platform = Arc::new(FixturePlatform::default());
+        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform.clone());
+        assert_eq!(
+            ui.driver
+                .app()
+                .runtime()
+                .window(ui.window)
+                .unwrap()
+                .options()
+                .material,
+            WindowMaterial::Opaque
+        );
+        ui.press("sidebar-settings");
+        ui.press("settings-opaque-windows");
+        ui.wait_for("the non-opaque window preference is saved", |_| {
+            platform.saved_theme.lock().unwrap().is_some()
+        })
+        .await;
+        ui.close();
+
+        let ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform);
+        assert_eq!(
+            ui.driver
+                .app()
+                .runtime()
+                .window(ui.window)
+                .unwrap()
+                .options()
+                .material,
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
+        );
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn desktop_selects_threads_and_manages_panel_tabs() {
@@ -260,6 +443,17 @@ async fn compact_changes_comment_submits_exact_view_reference() {
         let line = "panel-diff-line-unified-2";
         ui.wait_for_node(line).await;
         assert_eq!(ui.node(line).label.as_deref(), Some("Comment on new line 1"));
+        let theme = octoii_ui::theme::ThemeSettings::default();
+        let [r, g, b, _] = theme.light.color(octara::prelude::ColorToken::Surface).components;
+        let [tr, tg, tb, _] = theme.light.color(octoii_ui::theme::DIFF_ADDED).components;
+        let tint = octara::prelude::Color::new([
+            r + (tr - r) * 0.16,
+            g + (tg - g) * 0.16,
+            b + (tb - b) * 0.16,
+            1.0,
+        ]);
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.visual(tree.test_ids(line)[0]).background, Some(tint));
         ui.tap(line);
         ui.node("panel-diff-comment-input");
         ui.text("Clarify these notes.");
@@ -441,12 +635,16 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
 
 struct FixturePlatform {
     variant: octoii_ui::theme::ThemeVariant,
+    native_browser: bool,
+    saved_theme: Mutex<Option<octoii_ui::theme::ThemeSettings>>,
 }
 
 impl Default for FixturePlatform {
     fn default() -> Self {
         Self {
             variant: octoii_ui::theme::ThemeVariant::Light,
+            native_browser: false,
+            saved_theme: Mutex::new(None),
         }
     }
 }
@@ -458,6 +656,9 @@ impl octoii_ui::PlatformBridge for FixturePlatform {
 
     fn load_theme(&self) -> Option<octoii_ui::theme::ThemeSettings> {
         use octoii_ui::theme::{AppearanceMode, ThemeSettings, ThemeVariant};
+        if let Some(saved) = self.saved_theme.lock().unwrap().clone() {
+            return Some(saved);
+        }
         Some(ThemeSettings {
             appearance: match self.variant {
                 ThemeVariant::Light => AppearanceMode::Light,
@@ -465,6 +666,15 @@ impl octoii_ui::PlatformBridge for FixturePlatform {
             },
             ..ThemeSettings::default()
         })
+    }
+
+    fn save_theme(&self, settings: &octoii_ui::theme::ThemeSettings) -> Result<(), String> {
+        *self.saved_theme.lock().unwrap() = Some(settings.clone());
+        Ok(())
+    }
+
+    fn native_browser(&self) -> bool {
+        self.native_browser
     }
 }
 
@@ -483,13 +693,23 @@ impl Ui {
         size: Size,
         variant: octoii_ui::theme::ThemeVariant,
     ) -> Self {
+        Self::launch_on(
+            runtime,
+            size,
+            Arc::new(FixturePlatform {
+                variant,
+                ..FixturePlatform::default()
+            }),
+        )
+    }
+
+    fn launch_on(
+        runtime: RuntimeHandle,
+        size: Size,
+        platform: Arc<dyn octoii_ui::PlatformBridge>,
+    ) -> Self {
         let mut driver = HeadlessDriver::default();
-        let windows = driver
-            .launch(octoii_ui::app(
-                runtime,
-                Arc::new(FixturePlatform { variant }),
-            ))
-            .unwrap();
+        let windows = driver.launch(octoii_ui::app(runtime, platform)).unwrap();
         let [window] = windows.as_slice() else {
             panic!("expected one Octoii window")
         };
@@ -661,6 +881,38 @@ impl Ui {
         self.act(target, AgentAction::MenuCommand { name: name.into() });
     }
 
+    fn follow_link(&mut self, label: &str) {
+        self.snapshot();
+        let window = self.driver.app().runtime().window(self.window).unwrap();
+        let tree = window.tree();
+        let target = tree
+            .subtree(tree.root())
+            .find_map(|id| {
+                let link = tree.link(id)?;
+                let text = tree.text(tree.parent(id)?)?;
+                (text.text.get(link.range.clone()) == Some(label)).then(|| tree.guard(id))
+            })
+            .unwrap_or_else(|| panic!("missing link {label:?}"));
+        self.act(
+            target,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
+        self.key(Key::Enter, Modifiers::empty());
+    }
+
+    fn expect_browser_command(&mut self, name: &str, data: &Value) {
+        let commands = self.driver.take_host_commands();
+        assert!(
+            commands.iter().any(|command| matches!(command,
+                HostCommand::NativeCommand { window, command }
+                    if *window == self.window && command.name == name && &command.data == data
+            )),
+            "expected Browser command {name:?} with {data}: {commands:?}"
+        );
+    }
+
     fn back(&mut self) {
         for phase in [BackPhase::Started, BackPhase::Completed] {
             self.dispatch(Input::Interaction(InteractionEvent::BackGesture {
@@ -710,6 +962,21 @@ impl Ui {
 
     async fn wait_for_node(&mut self, id: &str) {
         self.wait_for(id, |tree| node(tree, id).is_some()).await;
+    }
+
+    async fn wait_for_code(&mut self) {
+        self.wait_for("the settled Rust code block", |tree| {
+            tree.nodes
+                .iter()
+                .any(|node| node.shown && node.role == Some(Role::Code))
+                && tree.nodes.iter().any(|node| {
+                    node.shown
+                        && node.text.as_deref().is_some_and(|text| {
+                            text.contains("let handle = RuntimeHandle::connect_or_spawn_daemon")
+                        })
+                })
+        })
+        .await;
     }
 
     async fn wait_for_title(&mut self, title: &str) {
@@ -1125,7 +1392,7 @@ async fn capture_v2_screens() {
         ui.wait_for_model(&model).await;
         ui.send("Implement auto-spawn for the resident daemon.")
             .await;
-        ui.wait_for_node("message-code-block").await;
+        ui.wait_for_code().await;
         ui.wait_for_node("thread-details-float").await;
         ui.wait_for_node("turn-change-summary").await;
         ui.wait_for("the linked Diff card", |tree| {
@@ -1180,7 +1447,7 @@ async fn capture_v2_screens() {
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
         light_ui.wait_for_node("thread-details-float").await;
-        light_ui.wait_for_node("message-code-block").await;
+        light_ui.wait_for_code().await;
         light_ui.wait_for_node("turn-change-summary").await;
         light_ui
             .wait_for("the light workspace is projected", |tree| {
@@ -1197,7 +1464,7 @@ async fn capture_v2_screens() {
         mobile_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
-        mobile_ui.wait_for_node("message-code-block").await;
+        mobile_ui.wait_for_code().await;
         mobile_ui.wait_for_node("turn-change-summary").await;
         mobile_ui
             .wait_for("the compact workspace is projected", |tree| {

@@ -17,9 +17,7 @@ use octara_kit::{
         DataTableState,
         data_table::{Column, SortMode},
     },
-    icon_button,
-    markdown::markdown,
-    popover, separator, text_area, text_field,
+    icon_button, popover, separator, text_area, text_field,
 };
 use octoii_core::view::{
     ArtifactManifest, ChecklistStatus, DurableView, SurfaceContent, TableColumn, TableRow,
@@ -29,12 +27,13 @@ use octoii_runtime::{
     RuntimeHandle,
     workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff},
 };
+use serde_json::{Value, json};
 
 use crate::{
-    App, BrowserNavigation,
+    App,
     panel::{self, TabKey},
     syntax::{self, Language},
-    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED, ThemeVariant, WELL},
+    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED, ThemeVariant, WELL, mix},
 };
 
 pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) -> El {
@@ -832,8 +831,23 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
         .min_h(23)
         .min_w(0)
         .overflow_x(Overflow::Hidden)
-        .children(numbers)
-        .child(code(sign).w(12).shrink(0.).text_color(color).a11y_hidden())
+        .child(
+            row()
+                .min_h(23)
+                .shrink(0.)
+                .align(AlignItems::Center)
+                .gap(5)
+                .style_with(move |r, style| match color {
+                    DIFF_ADDED | DIFF_REMOVED => style.bg(mix(
+                        app.color(r, ColorToken::Surface),
+                        app.color(r, color),
+                        0.20,
+                    )),
+                    _ => style,
+                })
+                .children(numbers)
+                .child(code(sign).w(12).shrink(0.).text_color(color).a11y_hidden()),
+        )
         .child(
             source_code(
                 bind(move |r| syntax::highlight(&source, language, code_variant(r, app))),
@@ -868,7 +882,11 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
         .test_id(format!("panel-diff-line-{side}-{index}"))
         .label(format!("Comment on {part} line {number}"))
         .style_with(move |r, style| match color {
-            DIFF_ADDED | DIFF_REMOVED => style.bg(app.color(r, color).multiply_alpha(0.11)),
+            DIFF_ADDED | DIFF_REMOVED => style.bg(mix(
+                app.color(r, ColorToken::Surface),
+                app.color(r, color),
+                0.16,
+            )),
             _ => style,
         })
         .on_press(move |w| {
@@ -1373,35 +1391,44 @@ fn file_lines(
     let variant = b.memo(move |r| code_variant(r, app));
     let painted =
         b.memo(move |r| Arc::new(syntax::highlight_lines(&source, language, r.get(variant))));
-    let initial = b
-        .read(|r| owner.app.panel.anchor(r, &owner.thread, &owner.key))
-        .unwrap_or_else(|| initial.clone());
-    let range = b.signal(match initial {
-        ViewAnchor::Lines { start, end } if (1..=max).contains(&start) => {
-            Some((start, end.min(max).max(start)))
+    let initial = initial.clone();
+    let selection_owner = owner.clone();
+    let range = b.memo(move |r| {
+        let anchor = app
+            .panel
+            .anchor(r, &selection_owner.thread, &selection_owner.key);
+        match anchor.as_ref().unwrap_or(&initial) {
+            &ViewAnchor::Lines { start, end } if (1..=max).contains(&start) => {
+                Some((start, end.min(max).max(start)))
+            }
+            _ => None,
         }
-        _ => None,
     });
     let row_owner = owner.clone();
     let content = b.list_from((1..=max).map(|line| (line, ())));
     let scroll_id = "panel-file-content";
-    let jump_to = b.read(|r| r.get(range));
-    if let Some((start, _)) = jump_to.filter(|(start, _)| *start > 1) {
-        b.spawn("reveal file line", move |task| async move {
-            task.write(|w| w.reveal_row(scroll_id, start));
-        });
-    }
+    b.watch(
+        move |r| r.get(range).map(|(start, _)| start),
+        move |w, start, previous| {
+            if let Some(start) = start.filter(|start| *start > 1 || previous.is_some()) {
+                w.reveal_row(scroll_id, start);
+            }
+        },
+    );
     col()
         .grow(1.)
         .min_h(0)
         .min_w(0)
         .child(
             toolbar()
-                .child(quiet(bind(move |r| match r.get(range) {
-                    Some((line, end)) if line == end => format!("Line {line}"),
-                    Some((start, end)) => format!("Lines {start}–{end}"),
-                    None => "Select a line".into(),
-                })))
+                .child(
+                    quiet(bind(move |r| match r.get(range) {
+                        Some((line, end)) if line == end => format!("Line {line}"),
+                        Some((start, end)) => format!("Lines {start}–{end}"),
+                        None => "Select a line".into(),
+                    }))
+                    .test_id("panel-file-selection"),
+                )
                 .child(spacer())
                 .child(
                     button("Add reference", ControlSize::Sm, Variant::Ghost)
@@ -1482,7 +1509,6 @@ fn file_lines(
                         }
                         _ => (line, line),
                     };
-                    w.set(range, Some((start, end)));
                     owner.select(w, ViewAnchor::Lines { start, end });
                 })
             },
@@ -1611,7 +1637,7 @@ fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceContent) -> E
                     .as_ref()
                     .map(|summary| text(summary.clone()).text_weight(600)),
             )
-            .child(markdown(b, content))
+            .child(crate::prose::render(b, owner.app, &owner.thread, content))
             .children(metadata.iter().map(|item| {
                 surface_link(
                     &owner,
@@ -1898,7 +1924,9 @@ fn artifact_files(
                             .ok()
                             .filter(|content| !content.contains('\0'));
                         let preview = match &content {
-                            Some(value) if media_type == "text/markdown" => markdown(b, value),
+                            Some(value) if media_type == "text/markdown" => {
+                                crate::prose::render(b, owner.app, &owner.thread, value)
+                            }
                             Some(value) => code(value.clone())
                                 .text_wrap(TextWrap::Words)
                                 .selectable(true),
@@ -2160,27 +2188,204 @@ fn terminal_text(bytes: &[u8]) -> String {
     text
 }
 
+const BROWSER_NATIVE: &str = "panel-browser-native";
+const BROWSER_FIND: &str = "panel-browser-find";
+const BROWSER_FIND_QUERY: &str = "panel-browser-find-query";
+const BROWSER_FIND_COMMAND: &str = "panel.browser.find";
+const BROWSER_FOCUS_FIND_COMMAND: &str = "panel.browser.focus-find";
+const BROWSER_NAVIGATE_REQUEST: &str = "octoii.navigate";
+const BROWSER_PAGE_INFO: &str = r#"(() => {
+    const title = document.querySelector("h1")?.firstChild?.nodeValue?.trim().slice(0, 512);
+    if (title) window.webkit.messageHandlers.octara.postMessage({
+        type: "octoii.page_info", url: location.href.slice(0, 4096), title
+    });
+})()"#;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct BrowserPage {
+    url: Option<String>,
+    title: Option<String>,
+    loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+}
+
+enum BrowserAddress {
+    Page,
+    Editing(String),
+    Submitted(String),
+}
+
+#[derive(Clone, Copy)]
+struct BrowserState {
+    requested: Signal<String>,
+    page: Signal<BrowserPage>,
+    failure: Signal<Option<String>>,
+}
+
+impl BrowserState {
+    fn new(b: &mut BuildCx<'_>, url: String) -> Self {
+        Self {
+            requested: b.signal(url),
+            page: b.signal(BrowserPage::default()),
+            failure: b.signal(None),
+        }
+    }
+
+    fn address(self, r: &mut ReadCx<'_>, input: Signal<BrowserAddress>) -> String {
+        r.with(input, |input| match input {
+            BrowserAddress::Editing(draft) | BrowserAddress::Submitted(draft) => {
+                Some(draft.clone())
+            }
+            BrowserAddress::Page => None,
+        })
+        .or_else(|| r.with(self.page, |page| page.url.clone()))
+        .unwrap_or_else(|| r.get(self.requested))
+    }
+
+    fn submit(
+        self,
+        w: &mut WriteCx<'_>,
+        address: Signal<BrowserAddress>,
+        owner: &ViewOwner,
+    ) -> Result<(), &'static str> {
+        let input = w.read(|r| self.address(r, address));
+        let url = input.trim();
+        if !is_web_url(url) {
+            return Err("Enter an HTTP or HTTPS URL.");
+        }
+        w.set(address, BrowserAddress::Submitted(url.into()));
+        w.set(self.failure, None);
+        owner
+            .app
+            .panel
+            .set_browser_url(w, &owner.thread, url.into());
+        if w.set_if_changed(self.requested, url.into()) {
+            return Ok(());
+        }
+        if w.with(self.page, |page| page.url.as_deref() == Some(url)) {
+            w.send_native_command(BROWSER_NATIVE, "reload", Value::Null);
+        } else {
+            // Updating the authored URL to the same value does not load it again.
+            // A link may have taken this WebKit instance away from that URL.
+            let url = json!(url);
+            w.send_native_command(
+                BROWSER_NATIVE,
+                "evaluate_js",
+                json!({
+                    "request_id": BROWSER_NAVIGATE_REQUEST,
+                    "script": format!("window.location.href = {url}; void 0"),
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn on_event(
+        self,
+        w: &mut WriteCx<'_>,
+        owner: &ViewOwner,
+        address: Option<Signal<BrowserAddress>>,
+        event: &NativeEvent,
+    ) {
+        match event.name.as_str() {
+            "navigation" => {
+                let Ok(page) = serde_json::from_value::<BrowserPage>(event.data.clone()) else {
+                    return;
+                };
+                let previous_url = w.with(self.page, |page| page.url.clone());
+                if let Some(url) = page.url.as_ref().filter(|_| page.url != previous_url) {
+                    if let Some(address) = address
+                        && w.with(address, |value| {
+                            matches!(value, BrowserAddress::Submitted(_))
+                        })
+                    {
+                        w.set(address, BrowserAddress::Page);
+                    }
+                    if owner.key == TabKey::Browser && is_web_url(url) {
+                        owner
+                            .app
+                            .panel
+                            .set_browser_url(w, &owner.thread, url.clone());
+                    }
+                    w.set_if_changed(self.failure, None);
+                }
+                w.set_if_changed(self.page, page);
+            }
+            "load" => {
+                w.set_if_changed(self.failure, None);
+                if w.with(self.page, |page| {
+                    page.url.as_deref().is_some_and(is_web_url)
+                        && page
+                            .title
+                            .as_deref()
+                            .is_none_or(|title| title.trim().is_empty())
+                }) {
+                    w.send_native_command(
+                        BROWSER_NATIVE,
+                        "evaluate_js",
+                        json!({ "script": BROWSER_PAGE_INFO }),
+                    );
+                }
+            }
+            "post_message" => {
+                // Page messages may supplement a title but WebKit owns the URL and history.
+                let data = &event.data;
+                if data["type"] == "octoii.page_info"
+                    && let Some(url) = data["url"].as_str()
+                    && let Some(title) = data["title"].as_str()
+                    && w.with(self.page, |page| {
+                        !page.loading
+                            && page.url.as_deref() == Some(url)
+                            && page
+                                .title
+                                .as_deref()
+                                .is_none_or(|title| title.trim().is_empty())
+                    })
+                {
+                    let title = prefix(title.trim(), 512);
+                    if !title.is_empty() {
+                        w.update(self.page, |page| page.title = Some(title.into()));
+                    }
+                }
+            }
+            "fail" => {
+                let message = event.data["error"]
+                    .as_str()
+                    .unwrap_or("The page could not be loaded.");
+                w.set(self.failure, Some(message.into()));
+            }
+            "js_result" if event.data["request_id"] == BROWSER_NAVIGATE_REQUEST => {
+                if let Some(error) = event.data["error"].as_str() {
+                    w.set(self.failure, Some(error.into()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn browser_tab(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let existing = b
         .read(|r| app.panel.browser_url(r, thread))
         .unwrap_or_default();
-    let address = b.signal(existing.clone());
-    let requested = b.signal(existing);
-    let error = b.signal(None::<String>);
-    let thread = Arc::<str>::from(thread);
-    let submit_thread = thread.clone();
+    let address = b.signal(BrowserAddress::Page);
+    let state = BrowserState::new(b, existing);
+    let value = b.binding(
+        move |r| state.address(r, address),
+        move |w, draft| w.set(address, BrowserAddress::Editing(draft)),
+    );
+    let owner = ViewOwner::new(app, thread, TabKey::Browser, "browser".into());
+    let submit_owner = owner.clone();
+    let validation = b.signal(None);
     let submit = move |w: &mut WriteCx<'_>| {
-        let candidate = w.get(address);
-        let candidate = candidate.trim();
-        if !is_web_url(candidate) {
-            w.set(error, Some("Enter an HTTP or HTTPS URL.".into()));
-            return;
-        }
-        app.panel
-            .set_browser_url(w, &submit_thread, candidate.into());
-        w.set(error, None);
-        w.set(requested, candidate.into());
+        let error = state
+            .submit(w, address, &submit_owner)
+            .err()
+            .map(str::to_owned);
+        w.set_if_changed(validation, error);
     };
+    let has_url = b.memo(move |r| r.with(state.requested, |url| is_web_url(url)));
     col()
         .test_id("panel-browser")
         .size(rel(1.0))
@@ -2189,7 +2394,7 @@ fn browser_tab(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         .child(
             toolbar()
                 .child(
-                    text_field(address.into())
+                    text_field(value)
                         .test_id("panel-browser-url")
                         .label("Web address")
                         .placeholder("https://")
@@ -2204,196 +2409,333 @@ fn browser_tab(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                 ),
         )
         .child(separator())
+        .child(browser_error(validation, "panel-browser-error"))
         .child(show(
-            move |r| r.with(error, Option::is_some),
-            move |_| {
-                status(bind(move |r| r.get(error).unwrap_or_default()))
-                    .test_id("panel-browser-error")
-            },
+            move |r| !r.get(has_url),
+            |_| status("Enter a web address to open the browser."),
         ))
-        .child(keyed(
-            move |r| r.get(requested),
-            move |b, url| {
-                if url.is_empty() {
-                    return status("Enter a web address to open the browser.");
-                }
-                let owner = ViewOwner::new(app, &thread, TabKey::Browser, format!("browser:{url}"));
-                browser_content(b, owner, url, Some(address))
-            },
+        .child(show(
+            move |r| r.get(has_url),
+            move |b| browser_content(b, owner.clone(), state, Some(address)),
         ))
 }
 
 fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
-    browser_content(b, owner, url, None)
+    let state = BrowserState::new(b, url.into());
+    browser_content(b, owner, state, None)
+}
+
+fn browser_error(error: Signal<Option<String>>, id: &'static str) -> impl IntoView {
+    show(
+        move |r| r.with(error, Option::is_some),
+        move |_| status(bind(move |r| r.get(error).unwrap_or_default())).test_id(id),
+    )
 }
 
 fn browser_content(
     b: &mut BuildCx<'_>,
     owner: ViewOwner,
-    url: &str,
-    address: Option<Signal<String>>,
+    state: BrowserState,
+    address: Option<Signal<BrowserAddress>>,
 ) -> El {
     let platform = b.read(|r| owner.app.platform(r));
-    let native = platform.native_browser() && is_web_url(url);
-    let shown = b.signal(url.to_owned());
-    let failure = b.signal(None::<String>);
-    let stage = owner.clone();
-    let update = owner.clone();
-    let open = platform.clone();
+    let native =
+        platform.native_browser() && b.read(|r| r.with(state.requested, |url| is_web_url(url)));
     let app = owner.app;
-    let is_synthetic = owner.key == TabKey::Browser;
-    let web = native.then(|| {
-        native_view("web")
-            .native_slot(NativeSlot::Overlay)
-            .native_props(serde_json::json!({ "url": url }))
-            .role(Role::WebView)
-            .label("Web page")
-            .test_id("panel-browser-native")
-            .grow(1.0)
-            .min_h(0)
-            .min_w(0)
-            .on_native(move |w, event| match event.name.as_str() {
-                "load" => {
-                    w.set(failure, None);
-                    if let Some(url) = event
-                        .data
-                        .get("url")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|url| is_web_url(url))
-                    {
-                        w.set_if_changed(shown, url.into());
-                        if let Some(address) = address {
-                            w.set_if_changed(address, url.into());
-                        }
-                        if is_synthetic {
-                            update
-                                .app
-                                .panel
-                                .set_browser_url(w, &update.thread, url.into());
-                        }
-                    }
-                }
-                "fail" => {
-                    let message = event
-                        .data
-                        .get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("The page could not be loaded.");
-                    w.set(failure, Some(message.into()));
-                }
-                _ => {}
-            })
+    let actual_url = b.memo(move |r| {
+        if native {
+            r.with(state.page, |page| page.url.clone())
+                .unwrap_or_default()
+        } else {
+            r.get(state.requested)
+        }
     });
-    col()
+    let event_owner = owner.clone();
+    let mut body = col()
         .test_id("panel-browser-page")
         .min_h(0)
         .min_w(0)
         .grow(1.)
-        .basis(0)
+        .basis(0);
+    let find = native.then(|| BrowserFind::new(b, app));
+    if let Some(find) = find {
+        body = body
+            .on_command(BROWSER_FIND_COMMAND, move |w| find.open(w, app))
+            .on_command(BROWSER_FOCUS_FIND_COMMAND, |w| w.focus(BROWSER_FIND_QUERY))
+            .on_key(move |w, event| find.escape(w, event));
+    }
+
+    let open = platform.clone();
+    let tools = toolbar()
+        .gap(4)
+        .children(native.then(|| browser_navigation(state.page)))
         .child(
-            toolbar()
-                .children(native.then(|| {
-                    row().gap(2.0).children(
-                        [
-                            (icons::ARROW_LEFT, "Back", BrowserNavigation::Back),
-                            (icons::ARROW_RIGHT, "Forward", BrowserNavigation::Forward),
-                            (icons::REFRESH_CW, "Reload", BrowserNavigation::Reload),
-                        ]
-                        .map(|(glyph, label, navigation)| {
-                            let platform = platform.clone();
-                            icon_button(glyph, label).on_press(move |w| {
-                                if let Err(error) = platform.browser_navigation(navigation) {
-                                    app.report(w, error);
-                                }
-                            })
-                        }),
-                    )
-                }))
-                .child(
-                    quiet(bind(move |r| r.get(shown)))
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .min_w(0)
-                        .grow(1.),
-                )
-                .child(
-                    icon_button(icons::EXTERNAL_LINK, "Open in browser")
-                        .test_id("panel-browser-external")
-                        .disabled(bind(move |r| r.with(shown, |url| !is_web_url(url))))
-                        .on_press(move |w| {
-                            let url = w.get(shown);
-                            if let Err(error) = open.open_url(&url) {
-                                owner.app.report(w, error);
-                            }
-                        }),
-                )
-                .child(
-                    icon_button(icons::PAPERCLIP, "Add page reference")
-                        .test_id("panel-browser-reference")
-                        .on_press(move |w| {
-                            let url = platform
-                                .browser_location()
-                                .filter(|url| is_web_url(url))
-                                .unwrap_or_else(|| w.get(shown));
-                            let mut owner = stage.clone();
-                            if is_synthetic {
-                                owner.id = format!("browser:{url}");
-                            }
-                            if native {
-                                let (send, mut receive) = channel();
-                                platform.snapshot_browser(Box::new(move |result| {
-                                    let _ = send.send(result);
-                                }));
-                                let runtime = app.runtime(w);
-                                w.spawn_in(
-                                    app.scope,
-                                    "Capture browser evidence",
-                                    move |task| async move {
-                                        let Some(result) = task.recv(&mut receive).await else {
-                                            return;
-                                        };
-                                        let evidence = match result {
-                                            Ok(bytes) => runtime
-                                                .stage_evidence(
-                                                    &owner.thread,
-                                                    bytes,
-                                                    "image/png".into(),
-                                                )
-                                                .await
-                                                .map_err(|error| error.to_string()),
-                                            Err(error) => Err(error),
-                                        };
-                                        task.write(move |w| match evidence {
-                                            Ok(evidence) => owner.stage(
-                                                w,
-                                                ViewKind::Browser,
-                                                ViewAnchor::Whole,
-                                                evidence,
-                                                Some(url),
-                                            ),
-                                            Err(error) => app.report(w, error),
-                                        });
-                                    },
-                                );
-                            } else {
-                                owner.stage_text(
-                                    w,
-                                    ViewKind::Browser,
-                                    ViewAnchor::Whole,
-                                    &url,
-                                    None,
-                                );
-                            }
-                        }),
-                ),
+            quiet(bind(move |r| {
+                let page = r.get(state.page);
+                page.title
+                    .filter(|title| !title.trim().is_empty())
+                    .or(page.url)
+                    .unwrap_or_else(|| r.get(state.requested))
+            }))
+            .test_id("panel-browser-title")
+            .text_overflow(TextOverflow::Ellipsis)
+            .min_w(0)
+            .grow(1.),
         )
-        .child(show(
-            move |r| r.with(failure, Option::is_some),
-            move |_| {
-                status(bind(move |r| r.get(failure).unwrap_or_default()))
-                    .test_id("panel-browser-load-error")
+        .children(find.map(|find| {
+            icon_button(icons::SEARCH, "Find in page")
+                .test_id(BROWSER_FIND)
+                .on_press(move |w| find.open(w, app))
+        }))
+        .child(
+            icon_button(icons::EXTERNAL_LINK, "Open in browser")
+                .test_id("panel-browser-external")
+                .disabled(bind(move |r| r.with(actual_url, |url| !is_web_url(url))))
+                .on_press(move |w| {
+                    if let Err(error) = open.open_url(&w.get(actual_url)) {
+                        app.report(w, error);
+                    }
+                }),
+        )
+        .child(
+            icon_button(icons::PAPERCLIP, "Add page reference")
+                .test_id("panel-browser-reference")
+                .disabled(bind(move |r| {
+                    r.with(actual_url, |url| !is_web_url(url))
+                        || r.with(state.page, |page| page.loading)
+                }))
+                .on_press(move |w| {
+                    let url = w.get(actual_url);
+                    let mut owner = owner.clone();
+                    if owner.key == TabKey::Browser {
+                        owner.id = format!("browser:{url}");
+                    }
+                    if native {
+                        capture_browser(w, owner, url, platform.as_ref());
+                    } else {
+                        owner.stage_text(w, ViewKind::Browser, ViewAnchor::Whole, &url, None);
+                    }
+                }),
+        );
+    body.child(tools)
+        .children(find.map(BrowserFind::bar))
+        .child(browser_error(state.failure, "panel-browser-load-error"))
+        .children(native.then(|| {
+            native_view("web")
+                .native_slot(NativeSlot::Underlay)
+                .native_props(bind(move |r| json!({ "url": r.get(state.requested) })))
+                .role(Role::WebView)
+                .label("Web page")
+                .test_id(BROWSER_NATIVE)
+                .grow(1.)
+                .min_h(0)
+                .min_w(0)
+                .on_native(move |w, event| state.on_event(w, &event_owner, address, event))
+        }))
+        .children((!native).then(|| status("Embedded browsing is unavailable for this page.")))
+}
+
+fn browser_navigation(page: Signal<BrowserPage>) -> El {
+    row()
+        .gap(4)
+        .child(
+            browser_button(icons::ARROW_LEFT, "Back", "panel-browser-back", "go_back")
+                .disabled(bind(move |r| r.with(page, |page| !page.can_go_back))),
+        )
+        .child(
+            browser_button(
+                icons::ARROW_RIGHT,
+                "Forward",
+                "panel-browser-forward",
+                "go_forward",
+            )
+            .disabled(bind(move |r| r.with(page, |page| !page.can_go_forward))),
+        )
+        .child(keyed(
+            move |r| r.with(page, |page| page.loading),
+            move |_, loading| {
+                if *loading {
+                    browser_button(
+                        icons::SQUARE,
+                        "Stop loading",
+                        "panel-browser-stop",
+                        "stop_loading",
+                    )
+                } else {
+                    browser_button(
+                        icons::REFRESH_CW,
+                        "Reload",
+                        "panel-browser-reload",
+                        "reload",
+                    )
+                    .disabled(bind(move |r| r.with(page, |page| page.url.is_none())))
+                }
             },
         ))
-        .children(web)
+}
+
+fn browser_button(icon: icons::LucideIcon, label: &str, id: &str, command: &'static str) -> El {
+    icon_button(icon, label).test_id(id).on_press(move |w| {
+        w.send_native_command(BROWSER_NATIVE, command, Value::Null);
+    })
+}
+
+fn capture_browser(
+    w: &mut WriteCx<'_>,
+    owner: ViewOwner,
+    url: String,
+    platform: &dyn crate::PlatformBridge,
+) {
+    let (send, mut receive) = channel();
+    platform.snapshot_browser(
+        &url,
+        Box::new(move |result| {
+            let _ = send.send(result);
+        }),
+    );
+    let app = owner.app;
+    let runtime = app.runtime(w);
+    w.spawn_in(
+        app.scope,
+        "Capture browser evidence",
+        move |task| async move {
+            let Some(result) = task.recv(&mut receive).await else {
+                return;
+            };
+            let evidence = match result {
+                Ok(bytes) => runtime
+                    .stage_evidence(&owner.thread, bytes, "image/png".into())
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            task.write(move |w| match evidence {
+                Ok(evidence) => {
+                    owner.stage(w, ViewKind::Browser, ViewAnchor::Whole, evidence, Some(url))
+                }
+                Err(error) => app.report(w, error),
+            });
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+struct BrowserFind {
+    visible: Signal<bool>,
+    query: Signal<String>,
+}
+
+#[derive(Clone, Copy)]
+enum FindDirection {
+    Next,
+    Previous,
+}
+
+impl BrowserFind {
+    fn new(b: &mut BuildCx<'_>, app: App) -> Self {
+        let find = Self {
+            visible: b.signal(false),
+            query: b.signal(String::new()),
+        };
+        b.on_chord("mod+f".parse().expect("valid find shortcut"), |w| {
+            w.request_command(BROWSER_FIND_COMMAND);
+        });
+        // AppKit can deliver the key equivalent while WebKit owns first responder.
+        b.menus(move |r| {
+            if !browser_find_available(r, app) {
+                return Vec::new();
+            }
+            vec![Menu {
+                name: "Browser".into(),
+                items: vec![MenuItem::Action {
+                    id: BROWSER_FIND_COMMAND.into(),
+                    label: "Find in Page…".into(),
+                    enabled: true,
+                    checked: None,
+                    shortcut: Some("mod+f".into()),
+                }],
+            }]
+        });
+        find
+    }
+
+    fn open(self, w: &mut WriteCx<'_>, app: App) {
+        if !w.read(|r| browser_find_available(r, app)) {
+            return;
+        }
+        w.set_if_changed(self.visible, true);
+        w.request_command_after_commit(BROWSER_FOCUS_FIND_COMMAND);
+    }
+
+    fn close(self, w: &mut WriteCx<'_>) {
+        w.send_native_command(BROWSER_NATIVE, "clear_find", Value::Null);
+        w.set(self.visible, false);
+        w.set(self.query, String::new());
+        w.focus(BROWSER_FIND);
+    }
+
+    fn escape(self, w: &mut WriteCx<'_>, event: &KeyEvent) -> bool {
+        if event.key != Key::Escape || !event.modifiers.is_empty() || !w.get(self.visible) {
+            return false;
+        }
+        self.close(w);
+        true
+    }
+
+    fn search(self, w: &mut WriteCx<'_>, direction: FindDirection) {
+        let query = w.get(self.query);
+        if query.is_empty() {
+            w.send_native_command(BROWSER_NATIVE, "clear_find", Value::Null);
+        } else {
+            w.send_native_command(
+                BROWSER_NATIVE,
+                "find",
+                json!({"query": query, "backwards": matches!(direction, FindDirection::Previous)}),
+            );
+        }
+    }
+
+    fn bar(self) -> impl IntoView {
+        show(
+            move |r| r.get(self.visible),
+            move |_| {
+                toolbar()
+                    .test_id("panel-browser-find-bar")
+                    .child(
+                        text_field(self.query.into())
+                            .test_id(BROWSER_FIND_QUERY)
+                            .label("Find in page")
+                            .placeholder("Find in page")
+                            .grow(1.)
+                            .min_w(0)
+                            .on_key(move |w, event| self.escape(w, event))
+                            .on_input(move |w, _| self.search(w, FindDirection::Next))
+                            .on_submit(move |w| self.search(w, FindDirection::Next)),
+                    )
+                    .child(
+                        icon_button(icons::CHEVRON_UP, "Previous match")
+                            .test_id("panel-browser-find-previous")
+                            .on_press(move |w| self.search(w, FindDirection::Previous)),
+                    )
+                    .child(
+                        icon_button(icons::CHEVRON_DOWN, "Next match")
+                            .test_id("panel-browser-find-next")
+                            .on_press(move |w| self.search(w, FindDirection::Next)),
+                    )
+                    .child(
+                        icon_button(icons::X, "Close find")
+                            .test_id("panel-browser-find-close")
+                            .on_press(move |w| self.close(w)),
+                    )
+            },
+        )
+    }
+}
+
+fn browser_find_available(r: &mut ReadCx<'_>, app: App) -> bool {
+    !(r.get(app.commands_open)
+        || r.get(app.settings_open)
+        || (r.get(app.compact) && r.get(app.sidebar_open)))
 }
 
 fn is_web_url(value: &str) -> bool {

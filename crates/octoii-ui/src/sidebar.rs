@@ -22,6 +22,7 @@ use octoii_runtime::reactive::PeerPath;
 use crate::{
     App, Section,
     details::change_counts,
+    shell::chrome_padding,
     theme::{DIFF_ADDED, DIFF_REMOVED, POPOVER, SELECTED, SIDEBAR},
 };
 
@@ -62,9 +63,16 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .px(8.0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, SIDEBAR))
+        .bg(move |r: &mut ReadCx<'_>| {
+            let tint = app.color(r, SIDEBAR);
+            if matches!(app.window_material, WindowMaterial::Vibrancy(_)) && !r.get(app.compact) {
+                tint.multiply_alpha(0.84)
+            } else {
+                tint
+            }
+        })
         .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
-        .child(brand(app))
+        .child(brand(b, app))
         .child(toolbar(b, app, query, filter))
         .child(active_filter(app, filter))
         .child(navigation(app, pending))
@@ -350,11 +358,16 @@ fn active_filter(app: App, filter: Signal<ProjectFilter>) -> View {
     )
 }
 
-fn brand(app: App) -> El {
+fn brand(b: &mut BuildCx<'_>, app: App) -> El {
+    let chrome = chrome_padding(b);
     row()
-        .h(44.0)
+        .test_id("sidebar-header")
+        .window_drag_region(true)
         .shrink(0.0)
-        .pl(8.0)
+        .style_with(move |r, style| {
+            let chrome = r.get(chrome);
+            style.h(44.0_f32.max(chrome.bottom)).pl(8.0 + chrome.left)
+        })
         .align(AlignItems::Center)
         .gap(7.0)
         .child(icon(brand_mark()).size(21.0).a11y_hidden())

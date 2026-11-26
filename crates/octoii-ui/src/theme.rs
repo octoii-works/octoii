@@ -447,7 +447,7 @@ fn accent_text(accent: Color) -> Color {
     }
 }
 
-fn mix(base: Color, tint: Color, strength: f32) -> Color {
+pub(crate) fn mix(base: Color, tint: Color, strength: f32) -> Color {
     let [r, g, b, _] = base.components;
     let [tr, tg, tb, _] = tint.components;
     Color::new([

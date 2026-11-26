@@ -8,7 +8,7 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, Size, button, button_part, chip, collapsible, icon_button,
-    markdown::{Doc, Inline, Kind, Style as MarkdownStyle, markdown},
+    markdown::{Doc, Inline, Kind, Style as InlineStyle},
     popover,
 };
 use octoii_core::{
@@ -20,8 +20,8 @@ use octoii_core::{
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 
 use crate::{
-    App, WorkspaceDestination, composer, details, panel,
-    syntax::{self, Language},
+    App, WorkspaceDestination, composer, details, panel, prose,
+    shell::chrome_padding,
     theme::{SELECTED, WELL},
 };
 
@@ -43,7 +43,7 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
             move |b, id| match id.as_str() {
                 "" => col()
                     .h(rel(1.0))
-                    .child(header_bar(app, wide).child(header_title(app, None)))
+                    .child(header_bar(b, app, wide).child(header_title(app, None)))
                     .child(composer::new_thread(b, app)),
                 id => thread(b, app, id, wide),
             },
@@ -69,6 +69,7 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
         .min_h(0.0)
         .min_w(0.0)
         .child(header(
+            b,
             app,
             id,
             wide,
@@ -120,13 +121,31 @@ pub(crate) fn workspace(r: &mut ReadCx<'_>, app: App, id: &str) -> Option<Worksp
     })
 }
 
-fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
+fn header_bar(b: &mut BuildCx<'_>, app: App, wide: ReadSignal<bool>) -> El {
+    let chrome = chrome_padding(b);
     row()
         .test_id("thread-header")
-        .min_h(46.0)
+        .window_drag_region(true)
         .min_w(0.0)
         .shrink(0.0)
-        .style_with(move |r, style| style.px(if r.get(wide) { 20.0 } else { 12.0 }))
+        .style_with(move |r, style| {
+            let chrome = r.get(chrome);
+            let padding = if r.get(wide) { 20.0 } else { 12.0 };
+            let left = if r.get(app.compact) || !r.get(app.sidebar_open) {
+                chrome.left
+            } else {
+                0.0
+            };
+            let right = if r.get(app.panel_open) {
+                0.0
+            } else {
+                chrome.right
+            };
+            style
+                .min_h(46.0_f32.max(chrome.bottom))
+                .pl(padding + left)
+                .pr(padding + right)
+        })
         .gap(6.0)
         .align(AlignItems::Center)
         .child(show(
@@ -166,6 +185,7 @@ fn header_title(app: App, id: Option<&str>) -> El {
 }
 
 fn header(
+    b: &mut BuildCx<'_>,
     app: App,
     id: &str,
     wide: ReadSignal<bool>,
@@ -177,7 +197,7 @@ fn header(
     let open_id = id.to_owned();
     let diff_id = id.to_owned();
     let detail_id = id.to_owned();
-    header_bar(app, wide)
+    header_bar(b, app, wide)
         .child(
             row()
                 .min_w(0.0)
@@ -600,7 +620,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
             },
             move |b, seq, row| {
                 let body = if *seq == u64::MAX {
-                    live(b, projection)
+                    live(b, app, &id, projection)
                 } else {
                     entry(app, &id, *seq, row)
                 };
@@ -750,7 +770,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
             .children(parts.iter().enumerate().map(|(index, part)| {
                 match part {
                     MessagePart::Content(InputContent::InputText { text: source }) => {
-                        prose(b, app, thread, source)
+                        message_prose(b, app, thread, source)
                             .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
                             .rounded(14.0)
                             .px(14.0)
@@ -775,11 +795,11 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                     &format!("reasoning-{seq}"),
                     open.into(),
                     work_label(icons::BRAIN, "Thought"),
-                    move |b| work_branch(prose(b, app, &thread, &reasoning)),
+                    move |b| work_branch(message_prose(b, app, &thread, &reasoning)),
                 ));
             }
             if !reply.text.is_empty() {
-                body = body.child(prose(b, app, thread, &reply.text));
+                body = body.child(message_prose(b, app, thread, &reply.text));
             }
             body
         }
@@ -794,12 +814,13 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
         ThreadEvent::CompactionRecap { summary, .. } => {
             let open = b.signal(false);
             let summary = summary.clone();
+            let thread = thread.to_owned();
             collapsible(
                 b,
                 &format!("context-recap-{seq}"),
                 open.into(),
                 work_label(icons::LAYERS, "Context compacted"),
-                move |b| work_branch(markdown(b, summary.clone())),
+                move |b| work_branch(prose::render(b, app, &thread, &summary)),
             )
         }
         ThreadEvent::ApprovalResolved(resolution) => resolution
@@ -1091,7 +1112,7 @@ fn work_label(glyph: icons::LucideIcon, caption: impl IntoText) -> El {
         )
 }
 
-fn live(b: &mut BuildCx<'_>, projection: ReadSignal<SharedThread>) -> El {
+fn live(b: &mut BuildCx<'_>, app: App, thread: &str, projection: ReadSignal<SharedThread>) -> El {
     let text_buffer = stream_text(b, move |r| {
         r.with(projection, |thread| {
             thread
@@ -1120,6 +1141,7 @@ fn live(b: &mut BuildCx<'_>, projection: ReadSignal<SharedThread>) -> El {
                 .collect()
         })
     });
+    let reasoning_thread = thread.to_owned();
     col()
         .test_id("thread-live")
         .gap(4.0)
@@ -1127,13 +1149,14 @@ fn live(b: &mut BuildCx<'_>, projection: ReadSignal<SharedThread>) -> El {
         .child(show(
             move |r| r.with_text(reasoning, |reasoning| !reasoning.is_empty()),
             move |b| {
+                let thread = reasoning_thread.clone();
                 let open = b.signal(false);
                 collapsible(
                     b,
                     "live-reasoning",
                     open.into(),
                     work_label(icons::BRAIN, "Thinking"),
-                    move |b| work_branch(markdown(b, reasoning)),
+                    move |b| work_branch(prose::render(b, app, &thread, reasoning)),
                 )
             },
         ))
@@ -1143,7 +1166,7 @@ fn live(b: &mut BuildCx<'_>, projection: ReadSignal<SharedThread>) -> El {
             })
             .test_id(format!("live-call-{id}"))
         }))
-        .child(markdown(b, text_buffer).test_id("live-text"))
+        .child(prose::render(b, app, thread, text_buffer).test_id("live-text"))
 }
 
 fn stream_text(
@@ -1173,47 +1196,48 @@ fn stream_text(
     buffer
 }
 
-fn prose(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -> El {
-    let line_height = LineHeight::Relative(1.55);
-    if !(source.contains("{id=") || source.contains("```") || source.contains("~~~")) {
-        return markdown(b, source).line_height(line_height);
+fn message_prose(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -> El {
+    if !source.contains("{id=") {
+        return prose::render(b, app, thread, source);
     }
     let mut doc = Doc::new(false);
     doc.update(source);
     let references = reference_context(&doc);
     let mut from = 0;
-    let mut body = col().gap(14.0).min_w(0.0);
+    let mut body = col().gap(12.0).min_w(0.0);
     for block in doc.blocks() {
-        let raw = &source[block.source.clone()];
-        let render = match &block.kind {
-            Kind::Code { lang, text } => fenced_code(b, app, lang, text),
-            Kind::Paragraph(inline) if raw.contains("{id=") => {
-                let cards = paragraph_cards(raw, inline);
-                if cards.is_empty() {
-                    continue;
-                }
-                card_paragraph(b, app, thread, raw, &references, cards)
-            }
-            _ => continue,
+        let Kind::Paragraph(inline) = &block.kind else {
+            continue;
         };
+        let raw = &source[block.source.clone()];
+        let cards = paragraph_cards(raw, inline);
+        if cards.is_empty() {
+            continue;
+        }
         let before = &source[from..block.source.start];
         if !before.trim().is_empty() {
-            body = body.child(markdown_fragment(b, before, &references));
+            body = body.child(markdown_fragment(b, app, thread, before, &references));
         }
-        body = body.child(render);
+        body = body.child(card_paragraph(b, app, thread, raw, &references, cards));
         from = block.source.end;
     }
     if from == 0 {
-        return markdown(b, source).line_height(line_height);
+        return prose::render(b, app, thread, source);
     }
     if !source[from..].trim().is_empty() {
-        body = body.child(markdown_fragment(b, &source[from..], &references));
+        body = body.child(markdown_fragment(
+            b,
+            app,
+            thread,
+            &source[from..],
+            &references,
+        ));
     }
-    body.line_height(line_height)
+    body
 }
 
 // Reference definitions are invisible to the block renderer. Keep the document's definitions
-// available when the code or card renderer splits the surrounding Markdown into fragments.
+// available when a card splits the surrounding Markdown into fragments.
 fn reference_context(doc: &Doc) -> String {
     let source = doc.source();
     if !source.contains("]:") {
@@ -1226,104 +1250,24 @@ fn reference_context(doc: &Doc) -> String {
         let gap = &source[from..range.start];
         if gap.contains("]:") {
             context.push_str(gap);
-            context.push_str(
-                "
-
-",
-            );
+            context.push_str("\n\n");
         }
         from = range.end;
     }
     context
 }
 
-fn markdown_fragment(b: &mut BuildCx<'_>, source: &str, references: &str) -> El {
+fn markdown_fragment(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    source: &str,
+    references: &str,
+) -> El {
     if references.is_empty() {
-        markdown(b, source)
+        prose::render(b, app, thread, source)
     } else {
-        markdown(b, format!("{references}{source}"))
-    }
-}
-
-fn fenced_code(b: &mut BuildCx<'_>, app: App, info: &str, source: &str) -> El {
-    let language = Language::from_fence(info);
-    let caption = language_caption(language, info);
-    let source: Arc<str> = source.into();
-    let code = source.clone();
-    let rich = b.memo(move |r| {
-        let system = r.get(app.system);
-        let variant = r.with(app.theme, |theme| theme.active(system).variant);
-        syntax::highlight(&code, language, variant)
-    });
-    col()
-        .test_id("message-code-block")
-        .role(Role::Code)
-        .w(rel(1.0))
-        .min_w(0.0)
-        .rounded(8.0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
-        .child(
-            row()
-                .select_none()
-                .min_h(32.0)
-                .align(AlignItems::Center)
-                .pl(12.0)
-                .pr(3.0)
-                .child(
-                    text(caption)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .text_color(ColorToken::TextMuted)
-                        .text_size(FontSizeToken::Xs),
-                )
-                .child(
-                    icon_button(icons::COPY, "Copy code")
-                        .test_id("message-code-copy")
-                        .on_press(move |w| {
-                            w.request_service(
-                                ServiceRequest::WriteClipboardText {
-                                    text: source.to_string(),
-                                },
-                                |_, _| {},
-                            );
-                        }),
-                ),
-        )
-        .child(
-            row()
-                .test_id("message-code-scroll")
-                .w(rel(1.0))
-                .min_w(0.0)
-                .overflow_x(Overflow::Scroll)
-                .px(12.0)
-                .pt(7.0)
-                .pb(14.0)
-                .child(
-                    text(move |r: &mut ReadCx<'_>| r.get(rich))
-                        .test_id("message-code-text")
-                        .shrink(0.0)
-                        .style_with(move |r, style| style.text_family(app.code_family(r)))
-                        .text_size(FontSizeToken::Xs)
-                        .line_height(LineHeight::Relative(1.45))
-                        .text_wrap(TextWrap::None),
-                ),
-        )
-}
-
-fn language_caption(language: Language, info: &str) -> &str {
-    match language {
-        Language::Rust => "Rust",
-        Language::JavaScript => "JavaScript",
-        Language::TypeScript => "TypeScript",
-        Language::Python => "Python",
-        Language::Json => "JSON",
-        Language::Shell => "Shell",
-        Language::Toml => "TOML",
-        Language::Diff => "Diff",
-        Language::Plain if info.is_empty() => "Text",
-        Language::Plain => info,
+        prose::render(b, app, thread, format!("{references}{source}"))
     }
 }
 
@@ -1350,7 +1294,7 @@ fn card_paragraph(
         let before = source[from..range.start].trim();
         if !before.is_empty() {
             paragraph = paragraph.child(
-                markdown_fragment(b, before, references)
+                markdown_fragment(b, app, thread, before, references)
                     .min_w(0.0)
                     .max_w(rel(1.0)),
             );
@@ -1365,7 +1309,7 @@ fn card_paragraph(
     let after = source[from..].trim();
     if !after.is_empty() {
         paragraph = paragraph.child(
-            markdown_fragment(b, after, references)
+            markdown_fragment(b, app, thread, after, references)
                 .min_w(0.0)
                 .max_w(rel(1.0)),
         );
@@ -1394,7 +1338,7 @@ fn paragraph_cards(raw: &str, inline: &Inline) -> Vec<(Range<usize>, CardRef)> {
                 .map(|(start, _)| {
                     !inline.styles.iter().any(|(range, style)| {
                         range.contains(&start)
-                            && matches!(style, MarkdownStyle::Code | MarkdownStyle::Link(_))
+                            && matches!(style, InlineStyle::Code | InlineStyle::Link(_))
                     })
                 })
                 .collect()
@@ -1593,7 +1537,9 @@ fn reference_chip(
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
             let preview = match &reference.evidence {
-                octoii_core::view::ViewEvidence::Text { snippet } => markdown(b, snippet),
+                octoii_core::view::ViewEvidence::Text { snippet } => {
+                    prose::render(b, app, &thread, snippet)
+                }
                 octoii_core::view::ViewEvidence::Snapshot { media_type, .. } => {
                     text(format!("Snapshot · {media_type}"))
                 }
@@ -1704,7 +1650,7 @@ mod tests {
         assert_eq!(inline.text, "See example.");
         assert_eq!(
             inline.styles,
-            vec![(4..11, MarkdownStyle::Link("https://example.com".into()))],
+            vec![(4..11, InlineStyle::Link("https://example.com".into()))],
         );
     }
 

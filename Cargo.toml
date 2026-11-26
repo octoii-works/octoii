@@ -35,11 +35,11 @@ octoii-ai = "0.0.2"
 octoii-tunnel = "0.0.1"
 
 # Platform-agnostic UI and native host
-octara = "0.0.2"
-octara-kit = "0.0.2"
-octara-icons = "0.0.2"
-octara-host-native = "0.0.2"
-octara-inspect = "0.0.2"
+octara = "0.0.3"
+octara-kit = "0.0.3"
+octara-icons = "0.0.3"
+octara-host-native = "0.0.3"
+octara-inspect = "0.0.3"
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }

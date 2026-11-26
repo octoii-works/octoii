@@ -11,12 +11,19 @@ mod tests {
 
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSRunningApplication;
+    use octara::{
+        model::geometry::{Point, Size},
+        runtime::RestartState,
+    };
     use octoii_runtime::RuntimeHandle;
+    use octoii_ui::theme::ThemeSettings;
+
+    const MAIN: &str = "octoii.main";
 
     // Build the octoii CLI first, then set OCTOII_DESKTOP_TEST_CLI to that binary.
     // The test needs an Aqua login session for the native window and its first frame.
     #[test]
-    fn native_window_exit_keeps_spawned_daemon_available() {
+    fn native_chrome_and_restart_keep_the_daemon_available() {
         let Some(cli) = env::var_os("OCTOII_DESKTOP_TEST_CLI") else {
             return;
         };
@@ -28,43 +35,70 @@ mod tests {
                 .unwrap(),
         );
         let profile = fixture.profile();
-        let daemon = fixture.wrapper();
         let capture = fixture.0.path().join("first-frame.png");
-        let desktop = Command::new(env!("CARGO_BIN_EXE_octoii-desktop"))
-            .env_clear()
-            .env("HOME", fixture.0.path())
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("OCTOII_TEST_CLI", &cli)
-            .env("OCTOII_TEST_PID", fixture.pid_file())
-            .env("OCTARA_CAPTURE", &capture)
-            .env("OCTARA_CAPTURE_AFTER_MS", "0")
-            .arg("--data-dir")
-            .arg(&profile)
-            .arg("--daemon")
-            .arg(daemon)
-            .spawn()
-            .unwrap();
-        let mut desktop = WindowProcess(desktop);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !capture.is_file() {
-            assert!(
-                Instant::now() < deadline,
-                "the window never presented a frame"
-            );
-            assert!(
-                desktop.0.try_wait().unwrap().is_none(),
-                "the desktop exited before its first frame"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(fs::read(capture).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
-        autoreleasepool(|_| {
-            let pid = i32::try_from(desktop.0.id()).unwrap();
-            let application = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                .expect("the captured native window belongs to a running AppKit app");
-            assert!(application.terminate(), "AppKit rejected the quit request");
-        });
-        assert!(desktop.wait_for_exit().success());
+        let mut desktop = fixture.launch(&cli, &capture);
+        let opaque = desktop.frame(&capture);
+        let mut state = fixture.window_state();
+        let first = state.window_geometry[MAIN];
+        assert!(first.position.is_some());
+        assert!(state.values.is_empty());
+        assert_eq!(state.normal_window_geometry[MAIN], first);
+        assert_sidebar_chrome(&opaque, first.scale);
+        assert_eq!(opaque.get_pixel(4, 40)[3], 255);
+        desktop.quit();
+
+        let mut appearance = serde_json::to_value(ThemeSettings::default()).unwrap();
+        appearance["light"]["opaqueWindows"] = false.into();
+        appearance["dark"]["opaqueWindows"] = false.into();
+        fs::write(
+            profile.join("appearance.json"),
+            serde_json::to_vec(&appearance).unwrap(),
+        )
+        .unwrap();
+        let position = Point::new(112.0, 96.0);
+        let size = Size::new(936.0, 648.0);
+        let requested = octara::WindowGeometry {
+            position: Some(position),
+            size,
+            scale: 0.5,
+            ..first
+        };
+        state.window_geometry.insert(MAIN.into(), requested);
+        state.normal_window_geometry.insert(MAIN.into(), requested);
+        state
+            .values
+            .insert("octoii.sidebar-open".into(), serde_json::json!(false));
+        fs::write(
+            fixture.window_state_path(),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let capture = fixture.0.path().join("restored-frame.png");
+        let mut desktop = fixture.launch(&cli, &capture);
+        let vibrant = desktop.frame(&capture);
+        let state = fixture.window_state();
+        let restored = state.window_geometry[MAIN];
+        assert_eq!(restored.position, Some(position));
+        assert_eq!(restored.size, size);
+        assert_eq!(restored.scale, first.scale);
+        assert_eq!(state.normal_window_geometry[MAIN], restored);
+        assert!(state.values.is_empty());
+        assert_eq!(
+            vibrant.dimensions(),
+            (
+                (size.width * restored.scale).round() as u32,
+                (size.height * restored.scale).round() as u32
+            )
+        );
+        assert_sidebar_chrome(&vibrant, restored.scale);
+        let sidebar_alpha = vibrant.get_pixel(4, 40)[3];
+        assert!(
+            (200..240).contains(&sidebar_alpha),
+            "sidebar alpha was {sidebar_alpha}"
+        );
+        assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
+        desktop.quit();
 
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -78,9 +112,61 @@ mod tests {
         });
     }
 
+    fn assert_sidebar_chrome(frame: &image::RgbaImage, scale: f32) {
+        let pixel = |point: u32| (point as f32 * scale).round() as u32;
+        let background = frame.get_pixel(pixel(4), pixel(20));
+        let differs = |left, right| {
+            (pixel(left)..pixel(right)).any(|x| {
+                (pixel(14)..pixel(32)).any(|y| {
+                    let color = frame.get_pixel(x, y);
+                    color
+                        .0
+                        .iter()
+                        .zip(background.0)
+                        .any(|(a, b)| a.abs_diff(b) > 20)
+                })
+            })
+        };
+        assert!(
+            !differs(16, 70),
+            "sidebar content overlaps the traffic lights"
+        );
+        assert!(
+            differs(80, 200),
+            "sidebar branding did not render alongside the native chrome"
+        );
+    }
+
     struct WindowProcess(Child);
 
     impl WindowProcess {
+        fn frame(&mut self, path: &Path) -> image::RgbaImage {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !path.is_file() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the window never presented a frame"
+                );
+                assert!(
+                    self.0.try_wait().unwrap().is_none(),
+                    "the desktop exited before its first frame"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            image::open(path).unwrap().into_rgba8()
+        }
+
+        fn quit(&mut self) {
+            autoreleasepool(|_| {
+                let pid = i32::try_from(self.0.id()).unwrap();
+                let application =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                        .expect("the captured native window belongs to a running AppKit app");
+                assert!(application.terminate(), "AppKit rejected the quit request");
+            });
+            assert!(self.wait_for_exit().success());
+        }
+
         fn wait_for_exit(&mut self) -> ExitStatus {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -103,6 +189,33 @@ mod tests {
     struct Fixture(tempfile::TempDir);
 
     impl Fixture {
+        fn launch(&self, cli: &Path, capture: &Path) -> WindowProcess {
+            WindowProcess(
+                Command::new(env!("CARGO_BIN_EXE_octoii-desktop"))
+                    .env_clear()
+                    .env("HOME", self.0.path())
+                    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                    .env("OCTOII_TEST_CLI", cli)
+                    .env("OCTOII_TEST_PID", self.pid_file())
+                    .env("OCTARA_CAPTURE", capture)
+                    .env("OCTARA_CAPTURE_AFTER_MS", "0")
+                    .arg("--data-dir")
+                    .arg(self.profile())
+                    .arg("--daemon")
+                    .arg(self.wrapper())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn window_state_path(&self) -> PathBuf {
+            self.profile().join("window-state.json")
+        }
+
+        fn window_state(&self) -> RestartState {
+            serde_json::from_slice(&fs::read(self.window_state_path()).unwrap()).unwrap()
+        }
+
         fn profile(&self) -> PathBuf {
             self.0
                 .path()

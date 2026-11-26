@@ -3,10 +3,16 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
+    time::Duration,
 };
 
 use clap::Parser;
-use octara::AppDefinition;
+use octara::{
+    App, AppDefinition,
+    model::capture::FrameReceipt,
+    runtime::{RestartState, WindowId},
+};
+use octara_host_native::{ShellError, ShellHook};
 use octoii_runtime::{ReadProfile, RuntimeHandle};
 
 mod browser;
@@ -27,6 +33,7 @@ struct Options {
 
 struct ConnectedDesktop {
     application: AppDefinition,
+    directory: PathBuf,
     runtime: RuntimeHandle,
     executor: tokio::runtime::Runtime,
 }
@@ -34,10 +41,23 @@ struct ConnectedDesktop {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let ConnectedDesktop {
         application,
+        directory,
         runtime,
         executor,
     } = connect(Options::parse())?;
-    let result = octara_host_native::run_app(application);
+    let result = if env::var_os("OCTARA_RESTART_STATE").is_some() {
+        octara_host_native::run_app(application)
+    } else {
+        let memory = WindowMemory::open(directory);
+        let state = memory.last_state.clone();
+        let application = application.startup(move |app| {
+            if let Some(state) = state {
+                app.import_persisted(state);
+            }
+            Ok(())
+        });
+        octara_host_native::run_app_with_hook(application, memory)
+    };
     let shutdown = executor.block_on(runtime.shutdown());
     result?;
     shutdown.map_err(Into::into)
@@ -82,13 +102,86 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
                 directory.display()
             )
         })?;
-    let platform = Arc::new(Desktop::new(directory, daemon));
+    let platform = Arc::new(Desktop::new(directory.clone(), daemon));
     let application = octoii_ui::app(runtime.clone(), platform);
     Ok(ConnectedDesktop {
         application,
+        directory,
         runtime,
         executor,
     })
+}
+
+struct WindowMemory {
+    directory: PathBuf,
+    last_state: Option<RestartState>,
+}
+
+impl WindowMemory {
+    fn open(directory: PathBuf) -> Self {
+        let mut memory = Self {
+            directory,
+            last_state: None,
+        };
+        let path = memory.path();
+        match fs::read(&path).and_then(|bytes| {
+            serde_json::from_slice::<RestartState>(&bytes).map_err(io::Error::from)
+        }) {
+            Ok(state) => memory.last_state = Some(Self::geometry_only(state)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("octoii-desktop: cannot load {}: {error}", path.display()),
+        }
+        memory
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.join("window-state.json")
+    }
+
+    fn geometry_only(state: RestartState) -> RestartState {
+        RestartState {
+            values: Default::default(),
+            ..state
+        }
+    }
+
+    fn write(&self, state: &RestartState) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        serde_json::to_writer(&mut file, state)?;
+        file.persist(self.path()).map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+impl ShellHook for WindowMemory {
+    fn tick(
+        &mut self,
+        app: &mut App,
+        _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+    ) -> Result<Option<Duration>, ShellError> {
+        if let Some((_, window)) = app.runtime().windows().next() {
+            let geometry = window.window_geometry();
+            let previous = window
+                .options()
+                .persistence_key
+                .as_ref()
+                .and_then(|key| self.last_state.as_ref()?.window_geometry.get(key));
+            if geometry.position.is_none() || previous == Some(&geometry) {
+                return Ok(None);
+            }
+        }
+        let state = Self::geometry_only(app.export_persisted());
+        if !state.window_geometry.is_empty() && self.last_state.as_ref() != Some(&state) {
+            if let Err(error) = self.write(&state) {
+                eprintln!(
+                    "octoii-desktop: cannot save {}: {error}",
+                    self.path().display()
+                );
+            }
+            self.last_state = Some(state);
+        }
+        Ok(None)
+    }
 }
 
 fn open_profile(

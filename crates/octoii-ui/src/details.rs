@@ -42,6 +42,7 @@ pub(crate) fn float(
         .border(1.0)
         .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border))
         .bg(move |r: &mut ReadCx<'_>| app.color(r, POPOVER))
+        .style_with(move |r, style| style.opacity(if r.get(app.settings_open) { 0.0 } else { 1.0 }))
         .child(panel_content(b, app, thread, projection, open))
 }
 

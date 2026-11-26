@@ -12,7 +12,11 @@ use octoii_core::view::{ActiveViewContext, ViewAnchor, ViewKind, ViewTarget};
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 use serde::{Deserialize, Serialize};
 
-use crate::{App, views};
+use crate::{
+    App,
+    shell::{ChromePadding, chrome_padding},
+    views,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct PanelState {
@@ -471,14 +475,22 @@ pub(crate) fn active_context(
     })
 }
 
-pub(crate) fn panel(_b: &mut BuildCx<'_>, app: App) -> El {
+pub(crate) fn panel(b: &mut BuildCx<'_>, app: App) -> El {
+    let chrome = chrome_padding(b);
+    let toolbar_edges = b.memo(move |r| {
+        let mut chrome = r.get(chrome);
+        if !r.get(app.compact) && (!r.get(app.panel_filled) || r.get(app.sidebar_open)) {
+            chrome.left = 0.0;
+        }
+        chrome
+    });
     col()
         .test_id("right-panel")
         .label("Right panel")
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Background))
+        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
         .on_command("navigation.back", move |w| {
             if w.get(app.compact) {
                 w.set(app.panel_open, false);
@@ -488,15 +500,26 @@ pub(crate) fn panel(_b: &mut BuildCx<'_>, app: App) -> El {
             move |r| r.get(app.current).unwrap_or_default(),
             move |b, thread| {
                 if thread.is_empty() {
-                    views::status("Select a thread to open its views.")
+                    row()
+                        .window_drag_region(true)
+                        .style_with(move |r, style| {
+                            let chrome = r.get(toolbar_edges);
+                            style.pl(chrome.left).pr(chrome.right).min_h(chrome.bottom)
+                        })
+                        .child(views::status("Select a thread to open its views."))
                 } else {
-                    thread_panel(b, app, thread.clone())
+                    thread_panel(b, app, thread.clone(), toolbar_edges)
                 }
             },
         ))
 }
 
-fn thread_panel(b: &mut BuildCx<'_>, app: App, thread: String) -> El {
+fn thread_panel(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: String,
+    toolbar_edges: Memo<ChromePadding>,
+) -> El {
     let list_thread = thread.clone();
     let choices = b.derive_list(move |r| {
         tabs(app, r, &list_thread)
@@ -528,10 +551,16 @@ fn thread_panel(b: &mut BuildCx<'_>, app: App, thread: String) -> El {
         .child(
             row()
                 .test_id("panel-toolbar")
+                .window_drag_region(true)
                 .align(AlignItems::Center)
                 .gap(4)
-                .px(8)
-                .min_h(42)
+                .style_with(move |r, style| {
+                    let chrome = r.get(toolbar_edges);
+                    style
+                        .pl(8.0 + chrome.left)
+                        .pr(8.0 + chrome.right)
+                        .min_h(42.0_f32.max(chrome.bottom))
+                })
                 .shrink(0.0)
                 .child(show(
                     move |r| r.get(compact),

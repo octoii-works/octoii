@@ -136,6 +136,7 @@ pub(crate) struct App {
     pub workspace_info: Signal<BTreeMap<String, Arc<WorkspaceDiff>>>,
     pub theme: Signal<ThemeSettings>,
     pub system: Signal<ThemeVariant>,
+    pub window_material: WindowMaterial,
     pub launch_agent: Signal<Option<bool>>,
     pub last_sync: Signal<Option<String>>,
     error: Signal<Option<String>>,
@@ -154,6 +155,7 @@ impl App {
         platform: Arc<dyn PlatformBridge>,
         theme: ThemeSettings,
         system: ThemeVariant,
+        window_material: WindowMaterial,
     ) -> Self {
         let launch_agent = platform.launch_agent_installed().ok().flatten();
         let breakpoint = b.breakpoint();
@@ -194,6 +196,7 @@ impl App {
             workspace_info: b.signal(BTreeMap::new()),
             theme: b.signal(theme),
             system: b.signal(system),
+            window_material,
             launch_agent: b.signal(launch_agent),
             last_sync: b.signal(None),
             error: b.signal(None),
@@ -876,14 +879,55 @@ fn draft_title(draft: &str, file: Option<&DraftFile>) -> String {
     )
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ChromePadding {
+    pub left: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+pub(crate) fn chrome_padding(b: &mut BuildCx<'_>) -> Memo<ChromePadding> {
+    let chrome = b.window_chrome();
+    let viewport = b.viewport();
+    b.memo(move |r| {
+        let chrome = r.get(chrome);
+        let Some(rect) = chrome.traffic_light_rect else {
+            return ChromePadding {
+                left: chrome.leading_inset,
+                right: chrome.trailing_inset,
+                bottom: chrome.titlebar_height,
+            };
+        };
+        let width = r.get(viewport).width;
+        // Layout uses physical left/right. Native leading/trailing may follow RTL.
+        let inset = chrome.leading_inset.max(chrome.trailing_inset);
+        let bottom = rect.bottom();
+        if rect.x <= width - rect.right() {
+            ChromePadding {
+                left: inset.max(rect.right()),
+                bottom,
+                ..ChromePadding::default()
+            }
+        } else {
+            ChromePadding {
+                right: inset.max(width - rect.x),
+                bottom,
+                ..ChromePadding::default()
+            }
+        }
+    })
+}
+
 pub(crate) fn root(
     b: &mut BuildCx<'_>,
     runtime: RuntimeHandle,
     platform: Arc<dyn PlatformBridge>,
     theme: ThemeSettings,
     system: ThemeVariant,
+    window_material: WindowMaterial,
 ) -> View {
-    let app = App::new(b, runtime, platform, theme, system);
+    let app = App::new(b, runtime, platform, theme, system, window_material);
+    let vibrant = matches!(window_material, WindowMaterial::Vibrancy(_));
     let panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
     let viewport = b.viewport();
     let width = b.binding(
@@ -941,10 +985,14 @@ pub(crate) fn root(
         .style_with(move |r, style| {
             let system = r.get(app.system);
             let family = r.with(app.theme, |theme| theme.active(system).ui_family());
-            style
-                .bg(app.color(r, ColorToken::Background))
+            let style = style
                 .text_color(app.color(r, ColorToken::Text))
-                .text_family(family)
+                .text_family(family);
+            if vibrant {
+                style
+            } else {
+                style.bg(app.color(r, ColorToken::Background))
+            }
         })
         .on_command("octoii.new", move |w| app.begin_new(w))
         .on_command("octoii.commands", move |w| {
@@ -989,7 +1037,7 @@ pub(crate) fn root(
                         !(r.get(app.panel_open) && (r.get(app.compact) || r.get(app.panel_filled)))
                     },
                     move |_| {
-                        col()
+                        let body = col()
                             .grow(1.0)
                             .basis(0.0)
                             .min_w(0.0)
@@ -1002,14 +1050,26 @@ pub(crate) fn root(
                                     "Integrations" => crate::settings::integrations(b, app),
                                     _ => crate::thread::conversation(b, app),
                                 },
-                            ))
+                            ));
+                        if vibrant {
+                            body.bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
+                        } else {
+                            body
+                        }
                     },
                 ))
                 .child(show(
                     move |r| {
                         r.get(app.panel_open) && !r.get(app.compact) && !r.get(app.panel_filled)
                     },
-                    move |b| splitter(b, "panel-splitter", width),
+                    move |b| {
+                        let handle = splitter(b, "panel-splitter", width);
+                        if vibrant {
+                            handle.bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
+                        } else {
+                            handle
+                        }
+                    },
                 ))
                 .child(show(
                     move |r| r.get(app.panel_open),

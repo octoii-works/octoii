@@ -4540,7 +4540,9 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
 ]
 
 [[package]]
@@ -4595,9 +4597,9 @@ dependencies = [
 
 [[package]]
 name = "octara"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce258122a4e92597484d3bc865f0f13904146ce77a3227ddb1bcd465e0e023a"
+checksum = "b7a512785a27062b8349acd26006fb1efac9f24f4cbd9d2f44cdfe798b1d9ab1"
 dependencies = [
  "octara-macros",
  "octara-model",
@@ -4611,9 +4613,9 @@ dependencies = [
 
 [[package]]
 name = "octara-gpu"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2d942150a4cca6446afb632511ca09397dd9bb2f23cc061b74ce6ff2af465e"
+checksum = "80093e7f92b4ca5c790b48e9f92049a4042a397ecfdf526643c00e5102ccdee8"
 dependencies = [
  "octara-model",
  "octara-render",
@@ -4623,18 +4625,18 @@ dependencies = [
 
 [[package]]
 name = "octara-headless"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b27de24d90467ef89d845fe8964516a18d867de3dd230369ec6abb21b2c416d"
+checksum = "04952949a34ada164640a1dc93919254c934e83176bcf7a02810a19330507c44"
 dependencies = [
  "octara",
 ]
 
 [[package]]
 name = "octara-host-native"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27d75d24941d2758b4df655ce3e461c3470460157470c541bf2c773e1e3d5e94"
+checksum = "938f81862b6a86481ae09bec7b1f2dcabec257f411d22af3737fba644fbe9a0d"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -4666,18 +4668,18 @@ dependencies = [
 
 [[package]]
 name = "octara-icons"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2baff65f02f5baaee389a6ebb80e2cfad517bccebfe122f3ae93ec5ec0d03663"
+checksum = "bfd205ed5c31ec4a2910d4d1715846acc68c4f5368962415ffe81804f65b3c65"
 dependencies = [
  "octara-model",
 ]
 
 [[package]]
 name = "octara-inspect"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f7292f54bb88e80068b14121f968adff064836bb25e76672460cb93d67763f9"
+checksum = "18224b8e94bd469581a7568ef61f5e3b67f212300811302e71ef7572feb98f06"
 dependencies = [
  "js-sys",
  "octara",
@@ -4692,9 +4694,9 @@ dependencies = [
 
 [[package]]
 name = "octara-kit"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5403c65328863e3867c53195f2c39f1d5ccc20447fbdf18bc2251701b1fdf35"
+checksum = "7cc48b1d029c080b726f343c0d8d14d7b1daa54d9a008a5e785bacbd6832825d"
 dependencies = [
  "octara",
  "octara-headless",
@@ -4704,9 +4706,9 @@ dependencies = [
 
 [[package]]
 name = "octara-macros"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdb389fc4e7bc24b44175b838a4e72c66870f78b7dbb1826a3cedc0eb5db7eb3"
+checksum = "30f0fa219cce9dbede6a5acd7c666d53c1569252dee898fa17e9376894684e3b"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -4714,9 +4716,9 @@ dependencies = [
 
 [[package]]
 name = "octara-model"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58ae4c33b277ab9f69fdfdba4c5cffca708722b561f34ab439b9f55e5cfe187e"
+checksum = "0b403a44f78bc29355539439807de6e624ed2c272f471139bb27d8a782b53274"
 dependencies = [
  "bitflags 2.13.2",
  "color",
@@ -4729,9 +4731,9 @@ dependencies = [
 
 [[package]]
 name = "octara-pipeline"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c65e7e1faa455089c3c16c549395af78157f1aa03a1fbb2e805512933de4364"
+checksum = "9d4fab8ac51d8793f8b04f694f5d2a2caf8f87e8066a3abaac4dfa822659bc5a"
 dependencies = [
  "accesskit",
  "color",
@@ -4750,9 +4752,9 @@ dependencies = [
 
 [[package]]
 name = "octara-render"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87b8c3cfdc2b755271c7738ed0df98e41f657391912e087f57f946cda9d5b387"
+checksum = "7e9755efca54b9300be9664e96df30db7b89673334f3f987c47c1087b855ccd5"
 dependencies = [
  "bytemuck",
  "color",
@@ -4768,9 +4770,9 @@ dependencies = [
 
 [[package]]
 name = "octara-runtime"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d00d26fc08273379333868597d5a870eb1ee6e8088f5a05005a244a5da6ec237"
+checksum = "809ccc0dc26f587c9391994ed89a0ce2ab20a1f1cacec6b63d9b861c33414b50"
 dependencies = [
  "octara-model",
  "octara-tree",
@@ -4783,9 +4785,9 @@ dependencies = [
 
 [[package]]
 name = "octara-tree"
-version = "0.0.2"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36d7df40ef028a883d5491fc3c872a5aee4cdd42837063c1b953f701eaaee175"
+checksum = "c266246929e6321bbe1450db16d2dd29cd1ebe4d18772ccf0f56d0dceea53b49"
 dependencies = [
  "bitflags 2.13.2",
  "octara-model",

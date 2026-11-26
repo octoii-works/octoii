@@ -9,7 +9,7 @@ use objc2_app_kit::{NSApplication, NSWorkspace};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use octoii_daemon::launchd;
 use octoii_ui::{
-    BrowserNavigation, BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination,
+    BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination,
     theme::{ThemeSettings, ThemeVariant},
 };
 
@@ -79,16 +79,8 @@ impl PlatformBridge for Desktop {
         true
     }
 
-    fn browser_navigation(&self, navigation: BrowserNavigation) -> Result<(), String> {
-        browser::navigate(navigation)
-    }
-
-    fn browser_location(&self) -> Option<String> {
-        browser::location()
-    }
-
-    fn snapshot_browser(&self, done: BrowserSnapshotCallback) {
-        done(browser::snapshot());
+    fn snapshot_browser(&self, expected_url: &str, done: BrowserSnapshotCallback) {
+        done(browser::snapshot(expected_url));
     }
 
     fn open_workspace(&self, path: &Path, destination: WorkspaceDestination) -> Result<(), String> {

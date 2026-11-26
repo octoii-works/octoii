@@ -114,7 +114,7 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                     .style_with(move |r, style| {
                         let size = r.get(viewport);
                         style
-                            .w((size.width - 24.0).clamp(0.0, 800.0))
+                            .w((size.width - 24.0).clamp(0.0, 820.0))
                             .h((size.height - 24.0).clamp(0.0, 600.0))
                             .text_family(active(r, app, CodexThemeSpec::ui_family))
                     })
@@ -198,7 +198,7 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                             el().position(Position::Absolute)
                                 .inset(0.0)
                                 .size(rel(1.0))
-                                .bg(Color::BLACK.multiply_alpha(0.48)),
+                                .bg(Color::BLACK.multiply_alpha(0.72)),
                         ),
                     )
                     .child(dialog.panel(panel))
@@ -567,7 +567,10 @@ fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
                     }),
                     contrast_slider(b, app, contrast),
                 ),
-                settings_row("Opaque windows", opaque_switch(app, opaque)),
+                settings_row(
+                    "Opaque windows",
+                    opaque_switch(app, opaque).tooltip("Applies when the window opens"),
+                ),
                 theme_transfer(b, app).p(12.0),
             ],
         ))
@@ -646,6 +649,7 @@ fn opaque_switch(app: App, value: Binding<bool>) -> El {
         .child(thumb)
         .a11y_hidden();
     let control = el()
+        .test_id("settings-opaque-windows")
         .label("Opaque windows")
         .align(AlignItems::Center)
         .justify(JustifyContent::Center)
