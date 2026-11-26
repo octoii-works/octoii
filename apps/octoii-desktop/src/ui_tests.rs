@@ -315,9 +315,23 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     .await;
 }
 
-struct FixturePlatform;
+struct FixturePlatform {
+    variant: octoii_ui::theme::ThemeVariant,
+}
 
-impl octoii_ui::PlatformBridge for FixturePlatform {}
+impl Default for FixturePlatform {
+    fn default() -> Self {
+        Self {
+            variant: octoii_ui::theme::ThemeVariant::Light,
+        }
+    }
+}
+
+impl octoii_ui::PlatformBridge for FixturePlatform {
+    fn system_theme(&self) -> octoii_ui::theme::ThemeVariant {
+        self.variant
+    }
+}
 
 struct Ui {
     driver: HeadlessDriver,
@@ -326,9 +340,20 @@ struct Ui {
 
 impl Ui {
     fn launch(runtime: RuntimeHandle, size: Size) -> Self {
+        Self::launch_with_theme(runtime, size, octoii_ui::theme::ThemeVariant::Light)
+    }
+
+    fn launch_with_theme(
+        runtime: RuntimeHandle,
+        size: Size,
+        variant: octoii_ui::theme::ThemeVariant,
+    ) -> Self {
         let mut driver = HeadlessDriver::default();
         let windows = driver
-            .launch(octoii_ui::app(runtime, Arc::new(FixturePlatform)))
+            .launch(octoii_ui::app(
+                runtime,
+                Arc::new(FixturePlatform { variant }),
+            ))
             .unwrap();
         let [window] = windows.as_slice() else {
             panic!("expected one Octoii window")
@@ -346,6 +371,22 @@ impl Ui {
         }
         assert_eq!(ui.snapshot().viewport.size, size);
         ui
+    }
+
+    fn capture_png(&mut self, path: &Path) {
+        self.driver.app_mut().runtime_mut().settle().unwrap();
+        let receipt = self.execute(AgentCommand::Capture {
+            source: octara::model::capture::CaptureSource::Painted,
+            settle_ms: 0,
+        });
+        let picture = receipt.capture.expect("painted capture receipt").picture;
+        let image =
+            image::RgbaImage::from_raw(picture.width(), picture.height(), picture.into_rgba())
+                .expect("RGBA dimensions match");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        image.save(path).unwrap();
     }
 
     fn snapshot(&mut self) -> TreeSnapshot {
@@ -779,4 +820,146 @@ fn sse(events: impl IntoIterator<Item = Value>) -> Bytes {
         .map(|event| format!("data: {event}\n\n"))
         .collect::<String>()
         .into()
+}
+
+#[tokio::test]
+#[ignore = "visual parity capture harness; run with OCTOII_CAPTURE_DIR=... -- --ignored"]
+async fn capture_v2_screens() {
+    use octoii_ui::theme::ThemeVariant;
+
+    let out_dir = PathBuf::from(
+        std::env::var("OCTOII_CAPTURE_DIR").expect("set OCTOII_CAPTURE_DIR to save PNGs"),
+    );
+    let reply_md = concat!(
+        "Done. `RuntimeHandle::connect_or_spawn_daemon` now connects to `<data_dir>/daemon.sock` ",
+        "with UID peer verification and falls back to spawning a detached `octoii-daemon`.\n\n",
+        "- **Direct local reads**: Catalog, thread events, views, and artifacts stream via `TokioPackReader`.\n",
+        "- **Detached lifecycle**: Closing desktop frees 100% of GPU/AppKit resources while turns stay alive.\n\n",
+        "```rust\nlet handle = RuntimeHandle::connect_or_spawn_daemon(&data_dir, &daemon_bin).await?;\n```\n\n",
+        "All **144 workspace tests** pass with zero warnings."
+    );
+    let (models, model) = fixture_models(mock([
+        assistant_reply(reply_md),
+        response(tool_call(
+            "execute",
+            "execute-1",
+            json!({
+                "code": "return await tools.terminal({action:'close', id:'fixture-terminal'})"
+            }),
+        )),
+    ]));
+    with_daemon(models, move |profile| async move {
+        let workspace = git_workspace(profile.parent().unwrap());
+        let runtime = connect(&profile).await;
+
+        // 1. Empty / New Thread state (Dark)
+        let mut empty_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
+        empty_ui.capture_png(&out_dir.join("01-v2-empty-dark.png"));
+        empty_ui.close();
+
+        // Populate realistic threads
+        let main_thread = create_thread(
+            &runtime,
+            &model,
+            "Resident daemon UDS + TokioPackReader",
+            Some(workspace.clone()),
+        )
+        .await;
+        let ask_thread = create_thread(
+            &runtime,
+            &model,
+            "Approve LaunchAgent migration",
+            Some(workspace.clone()),
+        )
+        .await;
+        let _other = create_thread(
+            &runtime,
+            &model,
+            "Wire octoii-tunnel 0.0.1 peer sync",
+            Some(workspace.clone()),
+        )
+        .await;
+
+        let mut ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
+        ui.press(&sidebar_id(&main_thread));
+        ui.wait_for_title("Resident daemon UDS + TokioPackReader")
+            .await;
+        ui.wait_for_model(&model).await;
+        ui.send("Implement auto-spawn for the resident daemon over `<data_dir>/daemon.sock`.");
+        ui.wait_for("assistant reply rendered", |tree| {
+            has_text(tree, "All ")
+                || tree.nodes.iter().any(|n| {
+                    n.shown
+                        && n.text
+                            .as_deref()
+                            .is_some_and(|t| t.contains("144 workspace tests"))
+                })
+        })
+        .await;
+        // Open DetailsFloat
+        ui.press("thread-details");
+        ui.wait_for_node("thread-details-float").await;
+        ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
+
+        // Close details and open RightPanel with Changes + Files tabs
+        ui.press("thread-details-close");
+        ui.press("thread-changes");
+        ui.wait_for_node("panel-changes").await;
+        if ui.has("panel-diff-file-notes.txt") {
+            ui.press("panel-diff-file-notes.txt");
+            let _ = timeout(
+                Duration::from_secs(1),
+                ui.wait_for_node("panel-diff-line-unified-2"),
+            )
+            .await;
+        }
+        ui.press("panel-new-tab");
+        ui.press("panel-open-files");
+        ui.wait_for_node("panel-files").await;
+        ui.press("panel-tab-changes");
+        ui.wait_for_node("panel-changes").await;
+        ui.capture_png(&out_dir.join("07-v2-right-panel-changes-dark.png"));
+        ui.press("panel-hide");
+
+        // Trigger AskDock on ask_thread
+        ui.press(&sidebar_id(&ask_thread));
+        ui.wait_for_title("Approve LaunchAgent migration").await;
+        ui.wait_for_model(&model).await;
+        sleep(Duration::from_millis(150)).await;
+        ui.send("Run workspace verification & restart resident daemon");
+        advance_past_lease().await;
+        ui.wait_for_node("ask-dock").await;
+        ui.capture_png(&out_dir.join("03-v2-ask-dock-dark.png"));
+
+        // Open Settings
+        ui.press("sidebar-settings");
+        ui.wait_for_node("appearance-dark").await;
+        ui.capture_png(&out_dir.join("04-v2-settings-dark.png"));
+        ui.close();
+
+        // Light mode thread + details
+        let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Light);
+        light_ui.press(&sidebar_id(&main_thread));
+        light_ui
+            .wait_for_title("Resident daemon UDS + TokioPackReader")
+            .await;
+        light_ui.press("thread-details");
+        light_ui.wait_for_node("thread-details-float").await;
+        light_ui.capture_png(&out_dir.join("06-v2-thread-light.png"));
+        light_ui.close();
+
+        // Mobile 390x844 Dark
+        let mut mobile_ui =
+            Ui::launch_with_theme(runtime.clone(), SCREEN_COMPACT, ThemeVariant::Dark);
+        mobile_ui.press("show-sidebar");
+        mobile_ui.press(&sidebar_id(&main_thread));
+        mobile_ui
+            .wait_for_title("Resident daemon UDS + TokioPackReader")
+            .await;
+        mobile_ui.capture_png(&out_dir.join("05-v2-mobile-dark.png"));
+        mobile_ui.close();
+
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
 }
