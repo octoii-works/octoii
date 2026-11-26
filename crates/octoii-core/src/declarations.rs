@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MCP_BUDGET_BYTES: usize = 8 * 1024;
+const SCRIPT_ACCESS: &str = "Tool paths are nested properties. To call a tool found by search(), use name.split('.').reduce((object, part) => object[part], tools)(args).\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,14 +56,10 @@ pub fn script_tools(tools: &[ToolDeclaration]) -> String {
     let mcp_aliases = mcp_generator.render_new_aliases(&generator);
     let aliases = generator.render_new_aliases(&Generator::default());
     if mcp.len() + mcp_aliases.len() <= MCP_BUDGET_BYTES {
-        format!(
-            "<script_tools>\n{aliases}{mcp_aliases}interface ScriptTools {{\n{native}{mcp}}}\n</script_tools>"
-        )
+        format!("<script_tools>\n{SCRIPT_ACCESS}{aliases}{mcp_aliases}{native}{mcp}</script_tools>")
     } else {
         let index = render_overflow(mcp_names);
-        format!(
-            "<script_tools>\n{aliases}interface ScriptTools {{\n{native}}}\n{index}</script_tools>"
-        )
+        format!("<script_tools>\n{SCRIPT_ACCESS}{aliases}{native}{index}</script_tools>")
     }
 }
 
@@ -130,8 +127,12 @@ impl Generator {
         let mut output = String::new();
         for tool in tools {
             let args = self.render_root(&tool.input_schema);
-            let name = Value::String(tool.name.clone());
-            writeln!(output, "{name}(args:{args}):unknown;")
+            output.push_str("tools");
+            for part in tool.name.split('.') {
+                write!(output, "[{}]", Value::String(part.into()))
+                    .expect("writing to a String is infallible");
+            }
+            writeln!(output, "(args:{args}):Promise<unknown>;")
                 .expect("writing to a String is infallible");
         }
         output
@@ -292,6 +293,18 @@ mod tests {
     }
 
     #[test]
+    fn script_catalogue_describes_the_callable_nested_path_of_a_search_result() {
+        let tool = mcp("mcp.fixture.lookup-name".into(), json!({"type":"object"}));
+        let text = script_tools(std::slice::from_ref(&tool));
+        assert!(text.contains(r#"tools["mcp"]["fixture"]["lookup-name"]("#));
+        assert!(text.contains("name.split('.').reduce"));
+        assert_eq!(
+            search(&[tool], "lookup-name", Some(1))[0].name,
+            "mcp.fixture.lookup-name"
+        );
+    }
+
+    #[test]
     fn overflowing_catalog_has_a_bounded_index_and_search() {
         let tools = (0..4000)
             .map(|index| mcp(format!("service_{index}"), json!({"type":"object"})))
@@ -299,8 +312,7 @@ mod tests {
         let pattern = script_tools(&tools);
         assert!(
             pattern.len()
-                <= MCP_BUDGET_BYTES
-                    + "<script_tools>\ninterface ScriptTools {\n}\n</script_tools>".len()
+                <= MCP_BUDGET_BYTES + "<script_tools>\n</script_tools>".len() + SCRIPT_ACCESS.len()
         );
         assert!(pattern.contains("search(query, limit?)"));
         assert_eq!(search(&tools, "service_23", Some(1))[0].name, "service_23");

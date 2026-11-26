@@ -234,6 +234,7 @@ impl Node {
             live: thread.live.clone(),
             hub: self.hub.clone(),
             models: self.models.clone(),
+            openrouter_catalogue: Rc::default(),
             reviewer: self.config.reviewer_model.clone(),
         };
         let engine = DurableEngine::new(

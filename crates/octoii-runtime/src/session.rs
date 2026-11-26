@@ -64,13 +64,34 @@ impl ThreadSession<'_> {
                 Err(error) => return Err(error),
             }
         }
-        if self.engine.acquire().await?.is_none() {
+        if self.acquire_for_turn().await?.is_none() {
             self.queue(item).await?;
             return Ok(None);
         }
         let before = state(&self.runner.scope).await?.next_seq;
         submit_inbox(&self.runner.scope, self.runner.profile.timestamp(), item).await?;
         Ok(Some(before))
+    }
+
+    async fn acquire_for_turn(&mut self) -> Result<Option<u64>> {
+        if let Some(epoch) = self.engine.acquire().await? {
+            return Ok(Some(epoch));
+        }
+        let snapshot = self.runner.scope.reader().snapshot().await?;
+        let Some(lease) = snapshot
+            .head()
+            .and_then(|head| head.lease)
+            .filter(|lease| lease.owner == self.runner.profile.device_id())
+        else {
+            return Ok(None);
+        };
+        // A fresh session cannot reuse its device's preceding fenced epoch.
+        self.runner
+            .profile
+            .clock()
+            .sleep_until(lease.expires_at.physical_ms)
+            .await;
+        Ok(self.engine.acquire().await?)
     }
 
     pub(crate) async fn finish_turn(&mut self, before: u64) -> Result<TurnOutcome> {
@@ -373,8 +394,17 @@ mod tests {
             .unwrap();
         assert_eq!(source, code);
         assert!(checkpoint.batches.is_empty());
-        drop(session);
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        session.close().await;
+        assert!(
+            snapshot
+                .head()
+                .unwrap()
+                .lease
+                .unwrap()
+                .expires_at
+                .physical_ms
+                > node.profile().clock().now_ms()
+        );
         let mut resumed = node.thread_session(&thread).await.unwrap();
         let completion = tokio::time::timeout(
             std::time::Duration::from_secs(5),

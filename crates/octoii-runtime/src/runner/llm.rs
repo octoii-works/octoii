@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use octoii_ai::{
-    driver::Driver,
+    driver::{Connection, Driver},
     drivers,
     models::{Host, Models, Provider},
     transport::Network,
@@ -22,7 +22,7 @@ use octoii_core::{
 
 use crate::{Error, LocalProfile, Result, history::history};
 
-use super::ThreadRunner;
+use super::{ThreadRunner, catalogue::openrouter_models};
 
 pub(crate) struct ModelSession {
     pub(super) ai: AiProvider,
@@ -39,11 +39,10 @@ impl ModelSession {
                 .read(&self.provider)
                 .map_err(|_| Error::InvalidService("credential unavailable"))?
         {
-            let previous = profile.secret(secret).await?.map(|record| {
-                serde_json::from_str::<Credential>(&record.value).unwrap_or(Credential::ApiKey {
-                    api_key: record.value,
-                })
-            });
+            let previous = profile
+                .secret(secret)
+                .await?
+                .map(|record| decode_credential(&record.value));
             if previous.as_ref() != Some(&credential) {
                 profile
                     .set_secret(secret, serde_json::to_string(&credential)?)
@@ -53,11 +52,53 @@ impl ModelSession {
         Ok(())
     }
 }
+
+fn builtin_driver(name: &str) -> Option<Arc<dyn Driver>> {
+    Some(match name {
+        "openai" => Arc::new(drivers::OPENAI),
+        "openrouter" => Arc::new(drivers::OPENROUTER),
+        "deepseek" => Arc::new(drivers::DEEPSEEK),
+        "xai" => Arc::new(drivers::XAI),
+        "meta" => Arc::new(drivers::META),
+        "anthropic" => Arc::new(drivers::ANTHROPIC),
+        "ollama" => Arc::new(drivers::OLLAMA),
+        "lmstudio" => Arc::new(drivers::LMSTUDIO),
+        "zai" => Arc::new(drivers::ZAI),
+        "google" => Arc::new(drivers::GOOGLE),
+        _ => return None,
+    })
+}
+
+fn decode_credential(value: &str) -> Credential {
+    serde_json::from_str(value).unwrap_or_else(|_| Credential::ApiKey {
+        api_key: value.into(),
+    })
+}
+
+fn initial_credential(
+    stored: Option<&str>,
+    secret: &str,
+    connection: Connection,
+    environment: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<Credential>> {
+    if let Some(stored) = stored {
+        return Ok(Some(decode_credential(stored)));
+    }
+    match connection {
+        Connection::ApiKey { variable } => environment(variable)
+            .filter(|key| !key.trim().is_empty())
+            .map(|api_key| Some(Credential::ApiKey { api_key }))
+            .ok_or_else(|| Error::MissingProvider(secret.into())),
+        Connection::SignIn => Err(Error::MissingProvider(secret.into())),
+        Connection::Server | Connection::Agent { .. } => Ok(None),
+    }
+}
+
 impl ThreadRunner {
     pub(crate) async fn provider(&self, reference: &str) -> Result<ModelSession> {
         if let Some(models) = &self.models {
             if models.model(reference).is_none() {
-                return Err(Error::MissingProvider(reference.into()));
+                return Err(Error::UnknownModel(reference.into()));
             }
             return Ok(ModelSession {
                 ai: AiProvider {
@@ -74,33 +115,29 @@ impl ThreadRunner {
             .split_once('/')
             .ok_or_else(|| Error::MissingProvider(reference.into()))?;
         let config: Option<ProviderConfig> = self.profile.catalog_value(provider_key(name)).await?;
-        let mut provider =
-            if let Some(registered) = self.registrar.providers.iter().find(|p| p.id == name) {
-                registered.clone()
-            } else {
-                let driver: Arc<dyn Driver> = match config.as_ref().map(|c| c.protocol) {
-                    Some(ProviderProtocol::Responses) => Arc::new(drivers::OPENAI),
-                    Some(ProviderProtocol::Anthropic) => Arc::new(drivers::ANTHROPIC),
-                    Some(ProviderProtocol::Ollama) => Arc::new(drivers::OLLAMA),
-                    Some(ProviderProtocol::OpenAiCompatible) => {
-                        let mut driver = drivers::OLLAMA;
-                        driver.id = "openai";
-                        driver.name = "OpenAI compatible";
-                        driver.base_url = "https://api.openai.com/v1";
-                        driver.connection = octoii_ai::driver::Connection::ApiKey {
-                            variable: "OPENAI_API_KEY",
-                        };
-                        Arc::new(driver)
-                    }
-                    None => match name {
-                        "openai" => Arc::new(drivers::OPENAI),
-                        "anthropic" => Arc::new(drivers::ANTHROPIC),
-                        "ollama" => Arc::new(drivers::OLLAMA),
-                        _ => return Err(Error::MissingProvider(name.into())),
-                    },
-                };
-                Provider::of(driver)
+        let mut provider = if let Some(registered) =
+            self.registrar.providers.iter().find(|p| p.id == name)
+        {
+            registered.clone()
+        } else {
+            let driver: Arc<dyn Driver> = match config.as_ref().map(|c| c.protocol) {
+                Some(ProviderProtocol::Responses) => Arc::new(drivers::OPENAI),
+                Some(ProviderProtocol::Anthropic) => Arc::new(drivers::ANTHROPIC),
+                Some(ProviderProtocol::Ollama) => Arc::new(drivers::OLLAMA),
+                Some(ProviderProtocol::OpenAiCompatible) => {
+                    let mut driver = drivers::OLLAMA;
+                    driver.id = "openai";
+                    driver.name = "OpenAI compatible";
+                    driver.base_url = "https://api.openai.com/v1";
+                    driver.connection = Connection::ApiKey {
+                        variable: "OPENAI_API_KEY",
+                    };
+                    Arc::new(driver)
+                }
+                None => builtin_driver(name).ok_or_else(|| Error::MissingProvider(name.into()))?,
             };
+            Provider::of(driver)
+        };
         provider.id = name.into();
         if let Some(config) = &config {
             provider.settings.base_url = Some(config.endpoint.clone());
@@ -111,19 +148,29 @@ impl ThreadRunner {
             .map(|c| c.secret.clone())
             .unwrap_or_else(|| name.into());
         let record = self.profile.secret(&secret).await?;
-        if let Some(record) = &record {
-            let credential =
-                serde_json::from_str(&record.value).unwrap_or_else(|_| Credential::ApiKey {
-                    api_key: record.value.clone(),
-                });
+        if let Some(credential) = initial_credential(
+            record.as_ref().map(|record| record.value.as_str()),
+            &secret,
+            provider.driver.connection(),
+            |name| std::env::var(name).ok(),
+        )? {
             credentials
                 .keep(name, &credential)
                 .map_err(|_| Error::InvalidService("credential unavailable"))?;
-        } else if matches!(
-            provider.driver.connection(),
-            octoii_ai::driver::Connection::ApiKey { .. } | octoii_ai::driver::Connection::SignIn
-        ) {
-            return Err(Error::MissingProvider(secret));
+        }
+        let mut catalogue = octoii_ai::catalogue::bundled();
+        if provider.catalogue == "openrouter"
+            && !catalogue
+                .iter()
+                .any(|model| model.provider == provider.catalogue && model.id == id)
+            && let Some(model) = self
+                .openrouter_catalogue
+                .get_or_try_init(openrouter_models)
+                .await?
+                .iter()
+                .find(|model| model.id == id)
+        {
+            catalogue.push(model.clone());
         }
         let models = Arc::new(Models::new(
             Host {
@@ -143,13 +190,13 @@ impl ThreadRunner {
                 }),
             },
             vec![provider],
-            octoii_ai::catalogue::bundled(),
+            catalogue,
         ));
         if models.model(reference).is_none() {
             models.refresh().await;
         }
         if models.model(reference).is_none() {
-            return Err(Error::MissingProvider(format!("{name}/{id}")));
+            return Err(Error::UnknownModel(reference.into()));
         }
         Ok(ModelSession {
             ai: AiProvider {
@@ -228,7 +275,16 @@ impl ThreadRunner {
                 },
                 &turn_live,
             )
-            .await?;
+            .await;
+        turn_live.publish(LiveEvent::TurnStateChanged {
+            phase: if response.is_ok() {
+                "llm_finished"
+            } else {
+                "llm_failed"
+            }
+            .into(),
+        });
+        let response = response?;
         provider.persist(&self.profile).await?;
         let encoded = encode(&response)?;
         if encoded.len() > 48 * 1024 {
@@ -237,5 +293,60 @@ impl ThreadRunner {
             ));
         }
         Ok(encoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_driver_uses_its_canonical_id() {
+        for id in [
+            "openai",
+            "openrouter",
+            "deepseek",
+            "xai",
+            "meta",
+            "anthropic",
+            "ollama",
+            "lmstudio",
+            "zai",
+            "google",
+        ] {
+            assert_eq!(builtin_driver(id).unwrap().id(), id);
+        }
+        assert!(builtin_driver("unknown").is_none());
+    }
+
+    #[test]
+    fn vault_credentials_precede_the_declared_environment_key() {
+        let connection = drivers::OPENROUTER.connection();
+        let stored = initial_credential(Some("from-vault"), "openrouter", connection, |_| {
+            panic!("read the environment despite having a vault credential");
+        })
+        .unwrap();
+        assert_eq!(
+            stored,
+            Some(Credential::ApiKey {
+                api_key: "from-vault".into()
+            })
+        );
+
+        let environment = initial_credential(None, "openrouter", connection, |variable| {
+            assert_eq!(variable, "OPENROUTER_API_KEY");
+            Some("from-environment".into())
+        })
+        .unwrap();
+        assert_eq!(
+            environment,
+            Some(Credential::ApiKey {
+                api_key: "from-environment".into()
+            })
+        );
+        assert!(matches!(
+            initial_credential(None, "openrouter", connection, |_| Some(String::new())),
+            Err(Error::MissingProvider(name)) if name == "openrouter"
+        ));
     }
 }

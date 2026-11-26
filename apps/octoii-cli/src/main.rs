@@ -691,8 +691,11 @@ async fn interact(
             return Ok(());
         };
         let input = parse_input(&line, device)?;
-        if !handle_input(runtime, thread, input, &mode).await? {
-            return Ok(());
+        match handle_input(runtime, thread, input, &mode).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if error.is::<TurnFailed>() => eprintln!("{error}"),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -765,16 +768,81 @@ async fn handle_input(
 struct StreamingOutput {
     current: String,
     completed: VecDeque<String>,
+    reasoning: ReasoningLine,
+}
+
+#[derive(Default)]
+enum ReasoningLine {
+    #[default]
+    Closed,
+    Open,
 }
 
 impl StreamingOutput {
-    fn finish_line(&mut self) -> String {
-        if !self.current.is_empty() {
-            println!();
+    fn close_reasoning(&mut self, diagnostics: &mut impl Write) -> io::Result<()> {
+        if matches!(self.reasoning, ReasoningLine::Open) {
+            writeln!(diagnostics)?;
+            self.reasoning = ReasoningLine::Closed;
         }
-        std::mem::take(&mut self.current)
+        Ok(())
+    }
+
+    fn finish_line(
+        &mut self,
+        answer: &mut impl Write,
+        diagnostics: &mut impl Write,
+    ) -> io::Result<String> {
+        self.close_reasoning(diagnostics)?;
+        if !self.current.is_empty() {
+            writeln!(answer)?;
+        }
+        Ok(std::mem::take(&mut self.current))
+    }
+
+    fn event(
+        &mut self,
+        event: LiveEvent,
+        answer: &mut impl Write,
+        diagnostics: &mut impl Write,
+    ) -> io::Result<()> {
+        match event {
+            LiveEvent::TokenDelta(delta) => {
+                self.close_reasoning(diagnostics)?;
+                write!(answer, "{delta}")?;
+                answer.flush()?;
+                self.current.push_str(&delta);
+            }
+            LiveEvent::ReasoningDelta(delta) => {
+                if matches!(self.reasoning, ReasoningLine::Closed) {
+                    write!(diagnostics, "Reasoning · ")?;
+                    self.reasoning = ReasoningLine::Open;
+                }
+                write!(diagnostics, "{delta}")?;
+                diagnostics.flush()?;
+            }
+            LiveEvent::TurnStateChanged { phase } if phase == "llm_finished" => {
+                let completed = self.finish_line(answer, diagnostics)?;
+                self.completed.push_back(completed);
+            }
+            LiveEvent::TurnStateChanged { phase } if phase == "llm_failed" => {
+                self.finish_line(answer, diagnostics)?;
+            }
+            LiveEvent::ToolProgress { message, .. } => writeln!(diagnostics, "Running {message}")?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn already_displayed(&mut self, text: &str) -> bool {
+        self.completed
+            .pop_front()
+            .is_some_and(|streamed| streamed == text)
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct TurnFailed(String);
 
 async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> Result<()> {
     let mut live = runtime.subscribe_live(thread).await?;
@@ -794,7 +862,7 @@ async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> 
         tokio::select! {
             outcome = &mut work => break outcome?,
             event = live.recv() => match event {
-                Ok(event) => show_live(&mut output, event)?,
+                Ok(event) => output.event(event, &mut io::stdout(), &mut io::stderr())?,
                 Err(LiveRecvError::Empty | LiveRecvError::Lagged(_)) => {},
                 Err(LiveRecvError::Closed) => break work.await?,
             },
@@ -802,47 +870,28 @@ async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> 
     };
     loop {
         match live.try_recv() {
-            Ok(event) => show_live(&mut output, event)?,
+            Ok(event) => output.event(event, &mut io::stdout(), &mut io::stderr())?,
             Err(LiveRecvError::Lagged(_)) => {}
             Err(LiveRecvError::Empty | LiveRecvError::Closed) => break,
         }
     }
-    output.finish_line();
+    output.finish_line(&mut io::stdout(), &mut io::stderr())?;
+    display_turn(outcome, &mut output)
+}
+
+fn display_turn(outcome: TurnOutcome, output: &mut StreamingOutput) -> Result<()> {
     match outcome {
         TurnOutcome::Queued => println!("Queued"),
         TurnOutcome::Complete(events) => {
             for (_, event) in events {
-                if let ThreadEvent::AssistantTurn(answer) = &event
-                    && output
-                        .completed
-                        .pop_front()
-                        .is_some_and(|streamed| streamed == answer.text)
-                {
-                    continue;
+                match event {
+                    ThreadEvent::TurnFailed { summary } => return Err(TurnFailed(summary).into()),
+                    ThreadEvent::AssistantTurn(ref answer)
+                        if output.already_displayed(&answer.text) => {}
+                    _ => show_event(&event),
                 }
-                show_event(&event);
             }
         }
-    }
-    Ok(())
-}
-
-fn show_live(output: &mut StreamingOutput, event: LiveEvent) -> Result<()> {
-    match event {
-        LiveEvent::TokenDelta(delta) => {
-            print!("{delta}");
-            io::stdout().flush()?;
-            output.current.push_str(&delta);
-        }
-        LiveEvent::TurnStateChanged { phase } if phase == "llm_finished" => {
-            let completed = output.finish_line();
-            output.completed.push_back(completed);
-        }
-        LiveEvent::TurnStateChanged { phase } if phase == "llm_failed" => {
-            output.finish_line();
-        }
-        LiveEvent::ToolProgress { message, .. } => eprintln!("Running {message}"),
-        _ => {}
     }
     Ok(())
 }
@@ -957,6 +1006,47 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn streaming_prints_reasoning_and_only_once_matches_the_persisted_answer() {
+        let mut stream = StreamingOutput::default();
+        let mut answer = Vec::new();
+        let mut diagnostics = Vec::new();
+        for event in [
+            LiveEvent::ReasoningDelta("one ".into()),
+            LiveEvent::ReasoningDelta("two".into()),
+            LiveEvent::TokenDelta("exact ".into()),
+            LiveEvent::TokenDelta("answer".into()),
+            LiveEvent::TurnStateChanged {
+                phase: "llm_finished".into(),
+            },
+        ] {
+            stream.event(event, &mut answer, &mut diagnostics).unwrap();
+        }
+        assert_eq!(answer, b"exact answer\n");
+        assert_eq!(
+            String::from_utf8(diagnostics).unwrap(),
+            "Reasoning · one two\n"
+        );
+        assert!(stream.already_displayed("exact answer"));
+        assert!(!stream.already_displayed("exact answer"));
+    }
+
+    #[test]
+    fn failed_durable_turn_is_reported_to_the_command_caller() {
+        let failure = display_turn(
+            TurnOutcome::Complete(vec![(
+                0,
+                ThreadEvent::TurnFailed {
+                    summary: "provider disconnected".into(),
+                },
+            )]),
+            &mut StreamingOutput::default(),
+        )
+        .unwrap_err();
+        assert!(failure.is::<TurnFailed>());
+        assert_eq!(failure.to_string(), "provider disconnected");
+    }
 
     fn test_tunnel() -> TunnelServeConfig {
         TunnelServeConfig {

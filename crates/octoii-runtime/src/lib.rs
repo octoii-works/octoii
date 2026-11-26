@@ -90,6 +90,10 @@ pub enum Error {
     Tunnel(#[from] octoii_tunnel::TunnelError),
     #[error("no live execution service is configured for {0}")]
     MissingProvider(String),
+    #[error("model {0} is not in its provider's catalogue")]
+    UnknownModel(String),
+    #[error("OpenRouter model directory request failed: {0}")]
+    ModelCatalogue(#[from] reqwest::Error),
     #[error("a workspace must be a directory outside the local profile")]
     InvalidWorkspace,
     #[error("a scope with multiple lease-capable devices requires a shared sync hub for execution")]

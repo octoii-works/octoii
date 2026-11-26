@@ -606,7 +606,7 @@ mod tests {
         let input = test_input(
             Audience::Working,
             "execute",
-            json!({"code":"return await tools.mcp.format.display.name({name:search('display name', 1)[0].name});"}),
+            json!({"code":"const name = search('display name', 1)[0].name; const tool = name.split('.').reduce((object, part) => object[part], tools); return await tool({name});"}),
         );
         let output = tools.run(EffectId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);

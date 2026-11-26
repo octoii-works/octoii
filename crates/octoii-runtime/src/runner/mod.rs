@@ -1,4 +1,5 @@
 //! Dispatches durable effects to model, policy and tool capability handlers.
+mod catalogue;
 mod compact;
 mod files;
 mod llm;
@@ -41,6 +42,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) live: LiveEventBus,
     pub(crate) hub: Option<octoii_edge::EdgeSyncClient>,
     pub(crate) models: Option<Arc<Models>>,
+    pub(crate) openrouter_catalogue: Rc<tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>>,
     pub(crate) reviewer: Option<String>,
 }
 
