@@ -149,6 +149,15 @@ impl ReadProfile {
         self.refresh().await?;
         crate::services::read_mcp_servers(&self.scope(self.catalog_id)?).await
     }
+
+    pub(crate) async fn skills(&self) -> Result<Vec<octoii_core::memory::MemoryEntry>> {
+        let scope = self.scope(octoii_core::memory::memory_scope_id(self.authority_id()))?;
+        Ok(crate::memory::entries(&scope)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.scope_tag == "skill")
+            .collect())
+    }
     pub async fn thread(&self, id: &str) -> Result<ThreadSummary> {
         self.catalog_value(thread_key(id))
             .await?

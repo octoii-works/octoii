@@ -221,7 +221,7 @@ Visual reference: `/Users/devxiyang/code/archive/reference/octoii-v1/apps/web/sr
 
 - **Strict Dependency Hygiene**: depends only on `octara = "0.0.2"`, `octara-kit = "0.0.2"`, `octara-icons = "0.0.2"`, `octoii-core`, and `octoii-runtime` — zero `octara-host-native`, zero `octoii-daemon`, zero `octoii-ext-host`, zero OS FFI; compiles cleanly for both macOS and `aarch64-apple-ios`.
 - **Theme & Restraint (`theme.rs`)**:
-  - Light (`#ffffff` canvas, tinted `oklch` sidebar) and Dark (`#191919` canvas, `oklch(0.168 ...)` sidebar) with selectable OKLCH palettes (`default`, `deep-sea`, `lagoon`, `coral`, `sand`, `kelp`, `anemone`, `forest`, `lilac`), single hairline border color, three radii (`4 / 8 / 12`), and strict *"a box only for what asks the person to act, and for code; nothing is said twice"*.
+  - System, Light, and Dark appearance with independent light/dark `codex-theme-v1` tokens and paired Codex, GitHub, Linear, Notion, Dracula, Catppuccin, Nord, Tokyo Night, and Solarized presets. Derive levels from surface, ink, accent, and contrast. Appearance settings edit opacity and fonts and import or copy the theme string.
 - **120Hz Reactive Bridge (`bridge.rs`)**:
   - Runs an Octara `TaskCx` subscribed to `ReactiveStore::subscribe()`, using `Arc::ptr_eq` on `catalog` and each `threads[id]` to commit only changed rows into Octara `StateList` / `Signal` via `WriteCx` (never rebuilding full thread/message lists on `TokenDelta` or `TerminalChunk`).
 - **Command-Center Sidebar (`sidebar.rs`)**:

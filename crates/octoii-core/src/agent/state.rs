@@ -35,6 +35,8 @@ pub struct AgentState {
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
     pub active_watches: BTreeMap<WatchId, WatchRecord>,
     pub pending_approval: Option<ApprovalRequest>,
+    #[serde(default)]
+    pub(super) thread_grants: crate::permissions::Grants,
     pub(super) active_alarms: BTreeMap<String, WatchId>,
     pub(super) queued_inputs: VecDeque<UserMessage>,
     pub(super) queued_approvals: VecDeque<ApprovalRequest>,
@@ -76,6 +78,24 @@ pub enum InboxItem {
     Cancel,
     ResolveApproval(ApprovalResolution),
     Signal(InboxSignal),
+    SetViewVisibility {
+        id: ViewId,
+        visibility: ViewVisibility,
+    },
+    Watch(WatchControl),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewVisibility {
+    Open,
+    Closed,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ViewInboxNotice {
+    pub key: Vec<u8>,
+    pub id: ViewId,
 }
 
 /// Product relay envelope; receipt IDs and deduplication remain Siphon's.
@@ -112,6 +132,8 @@ impl InboxSignal {
 pub struct ApprovalRequest {
     pub id: String,
     pub kind: ApprovalKind,
+    #[serde(default)]
+    pub review_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -131,6 +153,7 @@ pub enum ApprovalDecision {
     Approve,
     Always,
     Deny,
+    ForThread,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -343,6 +366,13 @@ pub enum ArtifactMutation {
 pub enum WatchDirective {
     Register(WatchRecord),
     Cancel(WatchId),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchControl {
+    Update(WatchDirective),
+    Trigger(WatchId),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

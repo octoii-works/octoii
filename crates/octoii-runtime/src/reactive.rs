@@ -3,7 +3,10 @@ use crate::{Error, Result};
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
     agent::{AgentPhase, AgentState, ApprovalRequest, ThreadEvent, WatchRecord},
-    catalog::{DEVICES, DeviceProfile, THREADS, ThreadSummary, WORKSPACES, WorkspaceSpec},
+    catalog::{
+        DEVICES, DeviceProfile, MCP, McpConfig, McpTransport, SECRETS, THREADS, ThreadSummary,
+        WORKSPACES, WorkspaceSpec,
+    },
     schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
     stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
     view::{ArtifactManifest, DurableView},
@@ -15,7 +18,7 @@ use siphon_store::{
     AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -31,6 +34,8 @@ pub struct CatalogProjection {
     pub devices: BTreeMap<String, DeviceProfile>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
     pub peer_paths: BTreeMap<String, PeerPath>,
+    pub secret_names: BTreeSet<String>,
+    pub mcp_servers: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +159,7 @@ pub struct LiveProjection {
     pub reasoning: String,
     pub tools: BTreeMap<String, String>,
     pub terminals: BTreeMap<String, Arc<VecDeque<u8>>>,
+    pub terminal_offsets: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Default)]
@@ -466,7 +472,7 @@ fn catalog_index() -> SearchIndex {
 }
 
 fn is_catalog_key(key: &[u8]) -> bool {
-    [THREADS, DEVICES, WORKSPACES]
+    [THREADS, DEVICES, WORKSPACES, SECRETS, MCP]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -488,6 +494,27 @@ impl CatalogProjection {
                 change_record(&mut self.devices, id, value)?;
             } else if let Some(id) = key.strip_prefix(WORKSPACES) {
                 change_record(&mut self.workspaces, id, value)?;
+            } else if let Some(name) = key.strip_prefix(SECRETS) {
+                let name = str::from_utf8(name)
+                    .map_err(|_| Error::InvalidService("secret name is not UTF-8"))?;
+                if value.is_some() {
+                    self.secret_names.insert(name.into());
+                } else {
+                    self.secret_names.remove(name);
+                }
+            } else if let Some(name) = key.strip_prefix(MCP) {
+                let name = str::from_utf8(name)
+                    .map_err(|_| Error::InvalidService("MCP name is not UTF-8"))?;
+                if let Some(value) = value {
+                    let config: McpConfig = decode(value)?;
+                    let transport = match config.transport {
+                        McpTransport::Stdio { program, .. } => program,
+                        McpTransport::Http { endpoint, .. } => endpoint,
+                    };
+                    self.mcp_servers.insert(name.into(), transport);
+                } else {
+                    self.mcp_servers.remove(name);
+                }
             }
         }
         Ok(())
@@ -612,6 +639,8 @@ impl LiveProjection {
                 self.tools.insert(call_id, message);
             }
             LiveEvent::TerminalChunk { terminal, data } => {
+                let offset = self.terminal_offsets.entry(terminal.clone()).or_default();
+                *offset = offset.saturating_add(data.len() as u64);
                 let buffer = self.terminals.entry(terminal).or_default();
                 if data.len() >= TERMINAL_BUFFER_LIMIT {
                     let tail = data[data.len() - TERMINAL_BUFFER_LIMIT..].to_vec();
@@ -811,6 +840,7 @@ mod tests {
         );
         state.pending_approval = Some(ApprovalRequest {
             id: "ask-1".into(),
+            review_reason: None,
             kind: ApprovalKind::Question {
                 call_id: "call-1".into(),
                 tool_name: "question".into(),
@@ -1187,6 +1217,8 @@ mod tests {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: None,
+            parent_thread_id: None,
+            active_watch_count: 0,
             active_view_id: None,
             updated_hlc: HlcTimestamp {
                 physical_ms: 1,

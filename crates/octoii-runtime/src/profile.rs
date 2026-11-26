@@ -321,11 +321,18 @@ impl LocalProfile {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: metadata.workspace_id,
+            parent_thread_id: metadata.parent_thread_id,
+            active_watch_count: 0,
             active_view_id: None,
             updated_hlc: at,
         };
         self.set_catalog(thread_key(&summary.id), &summary).await?;
         Ok(summary)
+    }
+
+    pub async fn set_archived(&self, thread: &str, archived: bool) -> Result<()> {
+        self.update_thread_summary(thread, |summary| summary.archived = archived)
+            .await
     }
 
     pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
@@ -434,8 +441,22 @@ impl LocalProfile {
     }
 
     pub async fn delete_thread(&self, thread: &str) -> Result<()> {
-        self.thread(thread).await?;
-        self.remove_catalog(thread_key(thread)).await
+        let catalog = self.catalog();
+        let key = thread_key(thread);
+        loop {
+            let mut tx = catalog.begin().await?;
+            if catalog.get_in(&tx, &key).await?.is_none() {
+                return Err(Error::UnknownThread(thread.into()));
+            }
+            tx.delete(key.clone());
+            tx.delete(crate::workspace::baseline_key(thread));
+            let at = self.commit_time(tx.snapshot())?;
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn grants(&self, project: &str) -> Result<octoii_core::permissions::Grants> {
@@ -560,13 +581,41 @@ impl LocalProfile {
             AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,
             AgentPhase::Dormant => ThreadStatus::Dormant,
         };
-        let mut summary = self.thread(thread).await?;
-        if summary.status != current {
+        self.update_thread_summary(thread, |summary| {
             summary.status = current;
-            summary.updated_hlc = self.timestamp();
-            self.set_catalog(thread_key(thread), &summary).await?;
+            summary.active_watch_count = state.active_watches.len();
+        })
+        .await
+    }
+
+    async fn update_thread_summary(
+        &self,
+        thread: &str,
+        update: impl Fn(&mut ThreadSummary),
+    ) -> Result<()> {
+        let key = thread_key(thread);
+        let catalog = self.catalog();
+        loop {
+            let mut tx = catalog.begin().await?;
+            let bytes = catalog
+                .get_in(&tx, &key)
+                .await?
+                .ok_or_else(|| Error::UnknownThread(thread.into()))?;
+            let current: ThreadSummary = decode(bytes.as_ref())?;
+            let mut next = current.clone();
+            update(&mut next);
+            if next == current {
+                return Ok(());
+            }
+            let at = self.commit_time(tx.snapshot())?;
+            next.updated_hlc = at;
+            tx.put(key.clone(), encode(&next)?);
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok(())
     }
 
     pub async fn catalog_value<T: DeserializeOwned>(&self, key: Bytes) -> Result<Option<T>> {

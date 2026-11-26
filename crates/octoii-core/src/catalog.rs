@@ -42,6 +42,10 @@ pub struct ThreadSummary {
     pub archived: bool,
     pub status: ThreadStatus,
     pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    pub parent_thread_id: Option<ThreadId>,
+    #[serde(default)]
+    pub active_watch_count: usize,
     pub active_view_id: Option<ViewId>,
     #[serde(with = "hlc")]
     pub updated_hlc: HlcTimestamp,

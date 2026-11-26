@@ -7,10 +7,16 @@ use std::path::Path;
 
 use octoii_ai::models::Models;
 use octoii_core::{
-    agent::{ApprovalResolution, InboxItem, UserMessage, submit_inbox},
+    agent::{
+        ApprovalResolution, InboxItem, UserMessage, ViewVisibility, WatchControl, WatchDirective,
+        WatchRecord, WatchTrigger, submit_inbox,
+    },
     catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
+    llm::InputContent,
+    memory::MemoryEntry,
     permissions::Mode,
     stream::LiveReceiver,
+    view::ViewEvidence,
 };
 use octoii_edge::EdgeSyncClient;
 use siphon_store::DeviceId;
@@ -25,6 +31,10 @@ use crate::{
     ipc::{DaemonStatus, TurnOptions},
     reactive::ReactiveStore,
     session::{OpenThread, ThreadSession},
+    workspace::{
+        AttachmentData, AttachmentReply, DiffScope, ModelInfo, WorkspaceAction, WorkspaceDiff,
+        WorkspaceReply,
+    },
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -176,6 +186,152 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn configure_thread(&self, thread: &str, model: String, mode: Mode) -> Result<()> {
+        self.request(|done| Command::Configure(thread.into(), model, mode, done))
+            .await
+    }
+
+    pub async fn set_archived(&self, thread: &str, archived: bool) -> Result<()> {
+        self.request(|done| Command::Archive(thread.into(), archived, done))
+            .await
+    }
+
+    pub fn models() -> Vec<ModelInfo> {
+        static MODELS: std::sync::OnceLock<Vec<ModelInfo>> = std::sync::OnceLock::new();
+        MODELS
+            .get_or_init(|| {
+                octoii_ai::catalogue::bundled()
+                    .into_iter()
+                    .map(|model| ModelInfo {
+                        id: model.reference(),
+                        context_length: model.context_length,
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+
+    pub async fn workspace_diff(&self, thread: &str, scope: DiffScope) -> Result<WorkspaceDiff> {
+        match self.workspace(thread, WorkspaceAction::Diff(scope)).await? {
+            WorkspaceReply::Diff(diff) => Ok(diff),
+            _ => Err(Error::DaemonProtocol("expected workspace diff")),
+        }
+    }
+
+    pub async fn workspace_diff_revisions(
+        &self,
+        thread: &str,
+        old: Option<String>,
+        new: Option<String>,
+    ) -> Result<WorkspaceDiff> {
+        match self
+            .workspace(thread, WorkspaceAction::Revisions { old, new })
+            .await?
+        {
+            WorkspaceReply::Diff(diff) => Ok(diff),
+            _ => Err(Error::DaemonProtocol("expected workspace diff")),
+        }
+    }
+
+    pub async fn workspace_files(&self, thread: &str) -> Result<Vec<String>> {
+        match self.workspace(thread, WorkspaceAction::Files).await? {
+            WorkspaceReply::Files(files) => Ok(files),
+            _ => Err(Error::DaemonProtocol("expected workspace file paths")),
+        }
+    }
+
+    pub async fn workspace_file(&self, thread: &str, path: &str) -> Result<Vec<u8>> {
+        match self
+            .workspace(thread, WorkspaceAction::Read(path.into()))
+            .await?
+        {
+            WorkspaceReply::Bytes(data) => Ok(data),
+            _ => Err(Error::DaemonProtocol("expected workspace file bytes")),
+        }
+    }
+
+    pub async fn workspace_revert(&self, thread: &str, path: &str) -> Result<()> {
+        self.workspace_edit(thread, WorkspaceAction::Revert(path.into()))
+            .await
+    }
+
+    pub async fn workspace_commit(&self, thread: &str, message: &str) -> Result<()> {
+        self.workspace_edit(thread, WorkspaceAction::Commit(message.into()))
+            .await
+    }
+
+    async fn workspace_edit(&self, thread: &str, action: WorkspaceAction) -> Result<()> {
+        match self.workspace(thread, action).await? {
+            WorkspaceReply::Ack => Ok(()),
+            _ => Err(Error::DaemonProtocol(
+                "expected workspace edit acknowledgment",
+            )),
+        }
+    }
+
+    async fn workspace(&self, thread: &str, action: WorkspaceAction) -> Result<WorkspaceReply> {
+        self.request(|done| Command::Workspace(thread.into(), action, done))
+            .await
+    }
+
+    pub async fn artifact_file(&self, thread: &str, artifact: &str, path: &str) -> Result<Vec<u8>> {
+        self.request(|done| Command::Artifact(thread.into(), artifact.into(), path.into(), done))
+            .await
+    }
+
+    pub async fn attach_path(&self, thread: &str, path: PathBuf) -> Result<InputContent> {
+        self.attach(thread, AttachmentData::Path(path)).await
+    }
+
+    pub async fn attach_file(
+        &self,
+        thread: &str,
+        name: String,
+        media_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<InputContent> {
+        self.attach(
+            thread,
+            AttachmentData::File {
+                name,
+                media_type,
+                bytes,
+            },
+        )
+        .await
+    }
+
+    async fn attach(&self, thread: &str, attachment: AttachmentData) -> Result<InputContent> {
+        match self
+            .request(|done| Command::Attachment(thread.into(), attachment, done))
+            .await?
+        {
+            AttachmentReply::Content(content) => Ok(content),
+            _ => Err(Error::DaemonProtocol("expected staged attachment")),
+        }
+    }
+
+    pub async fn stage_evidence(
+        &self,
+        thread: &str,
+        bytes: Vec<u8>,
+        media_type: String,
+    ) -> Result<ViewEvidence> {
+        match self
+            .request(|done| {
+                Command::Attachment(
+                    thread.into(),
+                    AttachmentData::Snapshot { media_type, bytes },
+                    done,
+                )
+            })
+            .await?
+        {
+            AttachmentReply::Evidence(evidence) => Ok(evidence),
+            _ => Err(Error::DaemonProtocol("expected staged evidence")),
+        }
+    }
+
     pub async fn submit(&self, thread: &str, message: UserMessage) -> Result<TurnOutcome> {
         self.turn(thread, InboxItem::SubmitMessage(message)).await
     }
@@ -195,6 +351,46 @@ impl RuntimeHandle {
     ) -> Result<TurnOutcome> {
         self.turn(thread, InboxItem::ResolveApproval(resolution))
             .await
+    }
+
+    pub async fn set_view_visibility(
+        &self,
+        thread: &str,
+        id: String,
+        visibility: ViewVisibility,
+    ) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::SetViewVisibility { id, visibility })
+            .await
+    }
+
+    pub async fn control_watch(&self, thread: &str, control: WatchControl) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::Watch(control)).await
+    }
+
+    pub async fn schedule_watch(
+        &self,
+        thread: &str,
+        delay: std::time::Duration,
+        reason: String,
+    ) -> Result<TurnOutcome> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?;
+        let at =
+            u64::try_from(now.saturating_add(delay).as_millis()).map_err(std::io::Error::other)?;
+        if delay.is_zero() || reason.trim().is_empty() {
+            return Err(Error::InvalidService("give the timer a delay and a reason"));
+        }
+        let id: [u8; 16] = rand::random();
+        self.control_watch(
+            thread,
+            WatchControl::Update(WatchDirective::Register(WatchRecord {
+                id: hex::encode(id),
+                trigger: WatchTrigger::Timer { at },
+                reason,
+            })),
+        )
+        .await
     }
 
     async fn turn(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
@@ -261,6 +457,20 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn mcp_tool_names(&self, name: &str) -> Result<Vec<String>> {
+        self.request(|done| Command::McpTools(name.into(), done))
+            .await
+    }
+
+    pub async fn skills(&self) -> Result<Vec<MemoryEntry>> {
+        self.request(Command::Skills).await
+    }
+
+    pub async fn save_skill(&self, title: String, instructions: String) -> Result<()> {
+        self.request(|done| Command::SaveSkill(title, instructions, done))
+            .await
+    }
+
     pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
         self.request(|done| Command::RegisterWorkspace(path, done))
             .await
@@ -314,6 +524,11 @@ pub(crate) enum Command {
     },
     Open(String, Reply<ThreadSummary>),
     Delete(String, Reply<()>),
+    Configure(String, String, Mode, Reply<()>),
+    Archive(String, bool, Reply<()>),
+    Workspace(String, WorkspaceAction, Reply<WorkspaceReply>),
+    Artifact(String, String, String, Reply<Vec<u8>>),
+    Attachment(String, AttachmentData, Reply<AttachmentReply>),
     Turn(String, InboxItem, TurnOptions, Reply<TurnOutcome>),
     Queue(String, InboxItem, Reply<()>),
     FocusThread(Option<String>, Reply<()>),
@@ -326,6 +541,9 @@ pub(crate) enum Command {
     SetSecret(String, String, Reply<()>),
     SetMcp(String, McpConfig, Reply<()>),
     RemoveMcp(String, Reply<()>),
+    McpTools(String, Reply<Vec<String>>),
+    Skills(Reply<Vec<MemoryEntry>>),
+    SaveSkill(String, String, Reply<()>),
     RegisterWorkspace(PathBuf, Reply<WorkspaceSpec>),
     SetRemoteWorkspace(String, PeerTunnelConfig, Reply<()>),
     AddDevice(DeviceRequest, Reply<DeviceGrant>),
@@ -434,6 +652,23 @@ impl Worker {
                 }
                 Command::Open(thread, done) => reply(done, self.open(&thread).await),
                 Command::Delete(thread, done) => reply(done, self.delete(&thread).await),
+                Command::Configure(thread, model, mode, done) => {
+                    reply(done, self.node.configure_thread(&thread, model, mode).await)
+                }
+                Command::Archive(thread, archived, done) => reply(
+                    done,
+                    self.node.profile().set_archived(&thread, archived).await,
+                ),
+                Command::Workspace(thread, action, done) => {
+                    reply(done, self.node.workspace_action(&thread, action).await)
+                }
+                Command::Artifact(thread, artifact, path, done) => reply(
+                    done,
+                    self.node.artifact_file(&thread, &artifact, &path).await,
+                ),
+                Command::Attachment(thread, attachment, done) => {
+                    reply(done, self.node.attachment(&thread, attachment).await)
+                }
                 Command::Turn(thread, item, _options, done) => {
                     self.dispatch(&thread, ThreadCommand::Turn(item, done))
                         .await;
@@ -495,6 +730,13 @@ impl Worker {
                 }
                 Command::RemoveMcp(name, done) => {
                     reply(done, self.node.profile().remove_mcp(&name).await);
+                }
+                Command::McpTools(name, done) => {
+                    reply(done, self.node.profile().mcp_tool_names(&name).await)
+                }
+                Command::Skills(done) => reply(done, self.node.profile().skills().await),
+                Command::SaveSkill(title, body, done) => {
+                    reply(done, self.node.save_skill(title, body).await)
                 }
                 Command::RegisterWorkspace(path, done) => {
                     reply(done, self.node.profile().register_workspace(path).await);

@@ -64,21 +64,32 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
                 for part in parts {
                     match part {
                         MessagePart::Content(part) => content.push(part.clone()),
-                        MessagePart::ViewRef(reference) => match &reference.evidence {
-                            ViewEvidence::Text { snippet } => content.push(InputContent::text(
-                                format!("View {}: {snippet}", reference.view_id),
-                            )),
-                            ViewEvidence::Snapshot { blob, media_type } => {
-                                content.push(InputContent::InputImage {
-                                    file: octoii_core::llm::FileRef {
-                                        reference: format!("blob:{}", hex::encode(blob.encode())),
-                                        media_type: media_type.clone(),
-                                        filename: None,
-                                    },
-                                    detail: Default::default(),
-                                })
+                        MessagePart::ViewRef(reference) => {
+                            if let Some(note) = &reference.note {
+                                content.push(InputContent::text(format!(
+                                    "Comment on view {}: {note}",
+                                    reference.view_id
+                                )));
                             }
-                        },
+                            match &reference.evidence {
+                                ViewEvidence::Text { snippet } => content.push(InputContent::text(
+                                    format!("View {}: {snippet}", reference.view_id),
+                                )),
+                                ViewEvidence::Snapshot { blob, media_type } => {
+                                    content.push(InputContent::InputImage {
+                                        file: octoii_core::llm::FileRef {
+                                            reference: format!(
+                                                "blob:{}",
+                                                hex::encode(blob.encode())
+                                            ),
+                                            media_type: media_type.clone(),
+                                            filename: None,
+                                        },
+                                        detail: Default::default(),
+                                    })
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(active) = active_view {

@@ -7,7 +7,10 @@ use siphon_store::{
     AuthVerifier, ChunkStore, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
 };
 
-use super::{AgentError, AgentMachine, INBOX_TOPIC, InboxItem, ThreadEvent};
+use super::{
+    AgentError, AgentMachine, INBOX_TOPIC, InboxItem, ThreadEvent, VIEW_INBOX_TOPIC,
+    ViewInboxNotice,
+};
 use crate::schema::{EVENTS, INBOX, decode, encode, inbox_key};
 
 /// Publish an offline proposal even when the canonical head has another device's lease.
@@ -133,6 +136,16 @@ fn delivery(
 ) -> Result<RoutedSignal, AgentError> {
     match item {
         InboxItem::Signal(signal) => signal.routed(scope),
+        InboxItem::SetViewVisibility { id, .. } => {
+            let payload = encode(&ViewInboxNotice {
+                key: key.to_vec(),
+                id: id.clone(),
+            })?;
+            let mut delivery = inbox_signal(scope, key);
+            delivery.topic = Bytes::from_static(VIEW_INBOX_TOPIC);
+            delivery.payload = payload;
+            Ok(delivery)
+        }
         _ => Ok(inbox_signal(scope, key)),
     }
 }

@@ -1,0 +1,208 @@
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+
+use clap::Parser;
+use octara::AppDefinition;
+use octoii_runtime::{ReadProfile, RuntimeHandle};
+
+mod browser;
+mod platform;
+
+use platform::Desktop;
+
+#[derive(Default, Parser)]
+#[command(version, about = "Octoii desktop")]
+struct Options {
+    /// Profile directory (defaults to OCTOII_DATA_DIR, OCTOII_HOME or ~/.octoii).
+    #[arg(long, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+    /// Path to the octoii CLI (defaults to OCTOII_DAEMON, the sibling binary or PATH).
+    #[arg(long, value_name = "PATH")]
+    daemon: Option<PathBuf>,
+}
+
+struct ConnectedDesktop {
+    application: AppDefinition,
+    runtime: RuntimeHandle,
+    executor: tokio::runtime::Runtime,
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let ConnectedDesktop {
+        application,
+        runtime,
+        executor,
+    } = connect(Options::parse())?;
+    let result = octara_host_native::run_app(application);
+    let shutdown = executor.block_on(runtime.shutdown());
+    result?;
+    shutdown.map_err(Into::into)
+}
+
+/// Start the desktop from the environment of an Octara runner.
+pub fn startup() -> AppDefinition {
+    match connect(Options::default()) {
+        Ok(ConnectedDesktop { application, .. }) => application,
+        Err(error) => {
+            eprintln!("octoii-desktop: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
+    let data_dir = options
+        .data_dir
+        .or_else(|| env::var_os("OCTOII_DATA_DIR").map(PathBuf::from))
+        .or_else(|| env::var_os("OCTOII_HOME").map(PathBuf::from))
+        .or_else(|| env::home_dir().map(|home| home.join(".octoii")))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "specify --data-dir or set OCTOII_DATA_DIR",
+            )
+        })?;
+    let data_dir = std::path::absolute(data_dir)?;
+    let daemon = daemon_executable(options.daemon)?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    open_profile(&executor, &data_dir, &daemon)
+        .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
+    let directory = data_dir.canonicalize()?;
+    let runtime = executor
+        .block_on(RuntimeHandle::connect_or_spawn_daemon(&directory, &daemon))
+        .map_err(|error| {
+            format!(
+                "cannot connect to the daemon for {}: {error}",
+                directory.display()
+            )
+        })?;
+    let platform = Arc::new(Desktop::new(directory, daemon));
+    let application = octoii_ui::app(runtime.clone(), platform);
+    Ok(ConnectedDesktop {
+        application,
+        runtime,
+        executor,
+    })
+}
+
+fn open_profile(
+    tokio: &tokio::runtime::Runtime,
+    directory: &Path,
+    daemon: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match tokio.block_on(ReadProfile::open(directory)) {
+        Ok(_) => return Ok(()),
+        Err(octoii_runtime::Error::Uninitialized) if empty_or_missing(directory)? => {}
+        Err(error) => return Err(error.into()),
+    }
+    let output = Command::new(daemon)
+        .arg("--data-dir")
+        .arg(directory)
+        .arg("init")
+        .output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("octoii init failed ({}): {}", output.status, detail.trim()).into());
+    }
+    Ok(())
+}
+
+fn empty_or_missing(directory: &Path) -> io::Result<bool> {
+    match directory.symlink_metadata() {
+        Ok(_) => Ok(fs::read_dir(directory)?.next().transpose()?.is_none()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn daemon_executable(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let check = |path: &Path| -> io::Result<PathBuf> {
+        let canonical = path.canonicalize()?;
+        let metadata = fs::metadata(&canonical)?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected an executable file",
+            ));
+        }
+        Ok(canonical)
+    };
+    let configured = explicit.map(|path| ("--daemon", path)).or_else(|| {
+        env::var_os("OCTOII_DAEMON").map(|value| ("OCTOII_DAEMON", PathBuf::from(value)))
+    });
+    if let Some((setting, path)) = configured {
+        return check(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{setting} {}: {error}", path.display()),
+            )
+        });
+    }
+
+    let sibling = env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("octoii"));
+    let path = env::var_os("PATH");
+    sibling
+        .into_iter()
+        .chain(path.iter().flat_map(env::split_paths).map(|dir| dir.join("octoii")))
+        .find_map(|candidate| check(&candidate).ok())
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::NotFound,
+            "could not find the octoii CLI next to the desktop app or on PATH. Supply --daemon PATH or set OCTOII_DAEMON",
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn explicit_daemon_accepts_executables_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("octoii executable");
+        fs::write(&binary, "").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            daemon_executable(Some(binary.clone())).unwrap(),
+            binary.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn explicit_daemon_rejects_a_directory_or_nonexecutable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("octoii");
+        fs::write(&file, "").unwrap();
+        for path in [file, dir.path().to_owned()] {
+            let error = daemon_executable(Some(path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().starts_with("--daemon"));
+        }
+    }
+
+    #[test]
+    fn startup_does_not_initialize_a_nonempty_unrecognized_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("existing-data"), "keep").unwrap();
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = open_profile(&tokio, directory.path(), Path::new("unused")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<octoii_runtime::Error>(),
+            Some(octoii_runtime::Error::Uninitialized)
+        ));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}

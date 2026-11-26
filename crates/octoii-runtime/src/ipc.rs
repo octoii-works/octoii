@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_store::{DeviceId, ScopeId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::workspace::{AttachmentData, AttachmentReply, WorkspaceAction, WorkspaceReply};
 use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::PeerPath};
 
 pub const SOCKET_NAME: &str = "daemon.sock";
@@ -74,6 +75,28 @@ pub enum Request {
     RevokeDevice(#[serde(with = "WireDeviceId")] DeviceId),
     WatchChanges,
     WatchThread(String),
+    ConfigureThread {
+        thread: String,
+        model: String,
+        mode: Mode,
+    },
+    ArchiveThread {
+        thread: String,
+        archived: bool,
+    },
+    WorkspaceAction {
+        thread: String,
+        action: WorkspaceAction,
+    },
+    Attach {
+        thread: String,
+        attachment: AttachmentData,
+    },
+    McpTools(String),
+    SaveSkill {
+        title: String,
+        body: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +107,9 @@ pub enum Response {
     Turn(TurnReceipt),
     Workspace(String),
     Grant(DeviceGrant),
+    WorkspaceData(WorkspaceReply),
+    Attachment(#[serde(with = "value")] AttachmentReply),
+    ToolNames(Vec<String>),
 }
 
 pub type Reply = std::result::Result<Response, String>;

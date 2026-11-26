@@ -196,6 +196,8 @@ mod tests {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: None,
+            parent_thread_id: None,
+            active_watch_count: 0,
             active_view_id: None,
             updated_hlc: Default::default(),
         };

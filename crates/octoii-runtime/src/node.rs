@@ -99,6 +99,14 @@ impl Node {
     pub fn profile(&self) -> &LocalProfile {
         &self.profile
     }
+
+    pub(crate) fn profile_handle(&self) -> Rc<LocalProfile> {
+        self.profile.clone()
+    }
+
+    pub(crate) fn hub_client(&self) -> Option<&octoii_edge::EdgeSyncClient> {
+        self.hub.as_ref()
+    }
     pub fn live(&self, thread: &str) -> LiveEventBus {
         self.streams
             .borrow_mut()
@@ -117,7 +125,7 @@ impl Node {
             .watch_refs(WatchFilter::All)
     }
 
-    fn turn_gate(&self, thread: &str) -> Rc<Mutex<()>> {
+    pub(crate) fn turn_gate(&self, thread: &str) -> Rc<Mutex<()>> {
         let mut turns = self.turns.borrow_mut();
         if let Some(gate) = turns.get(thread).and_then(Weak::upgrade) {
             return gate;
@@ -140,6 +148,30 @@ impl Node {
             scope,
             live,
         })
+    }
+
+    pub(crate) async fn workspace_for_ui(
+        &self,
+        metadata: &ThreadMeta,
+        worktree: Option<&Path>,
+    ) -> Result<WorkspaceTools> {
+        self.host
+            .workspace(&self.profile, metadata, worktree)
+            .await
+            .map_err(Error::Extension)
+    }
+
+    pub(crate) async fn upload_attachment(
+        &self,
+        scope: &crate::ExecutionScope,
+        blob: siphon_db::BlobCap,
+    ) -> Result<()> {
+        if let Some(hub) = &self.hub {
+            self.profile
+                .upload_effect_blobs(scope, hub, vec![blob])
+                .await?;
+        }
+        Ok(())
     }
     pub(crate) async fn thread_session<'a>(
         &'a self,

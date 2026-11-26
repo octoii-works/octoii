@@ -1,0 +1,42 @@
+[package]
+name = "octoii-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii's native macOS desktop app."
+
+[package.metadata.octara]
+entry = "octoii_desktop::startup"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+clap.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSKeyValueCoding", "NSObject", "NSString", "NSURL", "NSValue"] }
+octara.workspace = true
+octara-host-native.workspace = true
+octoii-daemon.workspace = true
+octoii-runtime.workspace = true
+octoii-ui.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http = "1"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "libc"] }
+octara-inspect.workspace = true
+octoii-ai.workspace = true
+octoii-core.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "native_smoke"
+path = "src/native_smoke.rs"
+
+[lints]
+workspace = true

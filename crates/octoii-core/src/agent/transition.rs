@@ -11,12 +11,13 @@ use super::state::*;
 use super::tools::authorize;
 use super::{
     APPROVAL_TOPIC, AgentError, INBOX_TOPIC, LLM_EFFECT_KIND, THREAD_SIGNAL_TOPIC,
-    USER_CANCEL_TOPIC, USER_MESSAGE_TOPIC, USER_STEER_TOPIC, WATCH_TOPIC,
+    USER_CANCEL_TOPIC, USER_MESSAGE_TOPIC, USER_STEER_TOPIC, VIEW_INBOX_TOPIC, WATCH_TOPIC,
 };
 use crate::compaction::{COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction};
 use crate::llm::LlmResponse;
 use crate::permissions::{Bounds, Grants};
-use crate::schema::{INBOX, META, STATE, ThreadMeta, decode, encode, event_key};
+use crate::schema::{INBOX, META, STATE, ThreadMeta, decode, encode, event_key, view_key};
+use crate::view::DurableView;
 
 pub(super) struct Transition<'a> {
     pub(super) tx: &'a mut ScopeTx,
@@ -53,17 +54,39 @@ impl<'a> Transition<'a> {
         Ok(seq)
     }
 
-    pub(super) fn signal(&mut self, topic: &[u8], payload: Bytes) -> Result<(), AgentError> {
+    pub(super) fn signal(
+        &mut self,
+        topic: &[u8],
+        payload: Bytes,
+        policies: &BTreeMap<String, AgentToolPolicy>,
+    ) -> Result<(), AgentError> {
         match topic {
             INBOX_TOPIC if payload.starts_with(INBOX) => {
                 if let Some(item) = get::<InboxItem>(self.tx, &payload)? {
-                    self.input(item)?;
+                    self.input(item, policies)?;
                     self.tx.delete(payload);
+                }
+            }
+            VIEW_INBOX_TOPIC => {
+                let notice: ViewInboxNotice = decode(&payload)?;
+                if notice.key.starts_with(INBOX)
+                    && let Some(InboxItem::SetViewVisibility { id, visibility }) =
+                        get(self.tx, &notice.key)?
+                    && notice.id == id
+                {
+                    if let Some(mut view) = get::<DurableView>(self.tx, &view_key(&id))? {
+                        let open = visibility == ViewVisibility::Open;
+                        if view.open != open {
+                            view.open = open;
+                            self.apply_views(vec![ViewMutation::Put(view)])?;
+                        }
+                    }
+                    self.tx.delete(Bytes::from(notice.key));
                 }
             }
             USER_MESSAGE_TOPIC | USER_STEER_TOPIC => self.message(decode(&payload)?)?,
             USER_CANCEL_TOPIC => self.cancel()?,
-            APPROVAL_TOPIC => self.resolve_approval(decode(&payload)?)?,
+            APPROVAL_TOPIC => self.resolve_approval(decode(&payload)?, policies)?,
             SCRIPT_RESUME_TOPIC => {
                 if let Ok(outer_id) = std::str::from_utf8(&payload) {
                     self.resume_script(outer_id)?;
@@ -79,12 +102,24 @@ impl<'a> Transition<'a> {
         Ok(())
     }
 
-    fn input(&mut self, item: InboxItem) -> Result<(), AgentError> {
+    fn input(
+        &mut self,
+        item: InboxItem,
+        policies: &BTreeMap<String, AgentToolPolicy>,
+    ) -> Result<(), AgentError> {
         match item {
             InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => self.message(message),
             InboxItem::Cancel => self.cancel(),
-            InboxItem::ResolveApproval(resolution) => self.resolve_approval(resolution),
-            InboxItem::Signal(_) => Err(AgentError::Invalid(
+            InboxItem::ResolveApproval(resolution) => self.resolve_approval(resolution, policies),
+            InboxItem::Watch(WatchControl::Update(directive)) => self.apply_watch(directive),
+            InboxItem::Watch(WatchControl::Trigger(id)) => {
+                if let Some(watch) = self.state.active_watches.get(&id).cloned() {
+                    self.cancel_alarm(watch_alarm(&id));
+                    self.trigger_watch(watch, Some(json!({"manual": true})))?;
+                }
+                Ok(())
+            }
+            InboxItem::Signal(_) | InboxItem::SetViewVisibility { .. } => Err(AgentError::Invalid(
                 "relay envelopes must be forwarded as native signals",
             )),
         }
@@ -261,12 +296,16 @@ impl<'a> Transition<'a> {
                 }
             },
             PendingEffectMeta::Review { calls } => {
-                if let EffectOutcome::Completed(bytes) = outcome
-                    && decode::<ReviewDecision>(&bytes).is_ok_and(|decision| decision.approved)
-                {
-                    self.schedule_tools(authorize(calls))?;
-                } else {
-                    self.request_approval(ApprovalKind::ToolCalls(calls))?;
+                let decision = match outcome {
+                    EffectOutcome::Completed(bytes) => decode::<ReviewDecision>(&bytes).ok(),
+                    _ => None,
+                };
+                match decision {
+                    Some(decision) if decision.approved => self.schedule_tools(authorize(calls))?,
+                    decision => self.request_reviewed_approval(
+                        ApprovalKind::ToolCalls(calls),
+                        decision.map(|review| review.reason),
+                    )?,
                 }
                 self.advance_tools()
             }

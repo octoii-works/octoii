@@ -30,6 +30,20 @@ pub(crate) async fn configure_tools<E: Executor>(
     Ok(tools)
 }
 
+impl LocalProfile {
+    pub async fn mcp_tool_names(&self, name: &str) -> Result<Vec<String>> {
+        let config = self
+            .mcp_servers()
+            .await?
+            .remove(name)
+            .ok_or(Error::InvalidService("unknown MCP server"))?;
+        let client = mcp_client(self, config.transport).await?;
+        let result = client.list_tools().await;
+        client.close().await;
+        Ok(result?.into_iter().map(|tool| tool.name).collect())
+    }
+}
+
 pub(crate) async fn read_mcp_servers<C, R, A, K>(
     catalog: &ScopeReader<C, R, A, K>,
 ) -> Result<BTreeMap<String, McpConfig>>

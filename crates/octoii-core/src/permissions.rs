@@ -11,6 +11,7 @@ pub enum Mode {
     Default,
     Auto,
     FullAccess,
+    Plan,
 }
 
 impl std::str::FromStr for Mode {
@@ -20,7 +21,8 @@ impl std::str::FromStr for Mode {
             "default" => Ok(Self::Default),
             "auto" => Ok(Self::Auto),
             "full-access" => Ok(Self::FullAccess),
-            _ => Err("use default, auto or full-access".into()),
+            "plan" => Ok(Self::Plan),
+            _ => Err("use default, plan, auto or full-access".into()),
         }
     }
 }
@@ -177,7 +179,7 @@ fn normalize(path: &Path) -> Option<PathBuf> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("explorer audience cannot perform a mutating effect")]
+#[error("this thread cannot perform a mutating effect")]
 pub struct ExplorerDenied;
 
 pub fn weigh(
@@ -187,7 +189,7 @@ pub fn weigh(
     grants: &Grants,
     bounds: &Bounds,
 ) -> Result<Verdict, ExplorerDenied> {
-    if audience == Audience::Explorer {
+    if audience == Audience::Explorer || mode == Mode::Plan {
         return if matches!(effect, Effect::Reads) {
             Ok(Verdict::Go(Writes::Workspace))
         } else {
@@ -211,7 +213,7 @@ pub fn weigh(
                     Mode::Auto => {
                         octoii_shell::Line::read(line).is_ok_and(|line| line.is_read_only)
                     }
-                    Mode::FullAccess => unreachable!(),
+                    Mode::FullAccess | Mode::Plan => unreachable!(),
                 }
         }
         _ => false,
@@ -228,6 +230,34 @@ pub fn weigh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_mode_stays_read_only_even_with_existing_grants() {
+        let edits = Effect::Edits(vec![PathBuf::from("/workspace/src.rs")]);
+        let grants = patterns_of(&edits);
+        assert!(grants.cover(&edits));
+        assert!(
+            weigh(
+                &edits,
+                Mode::Plan,
+                Audience::Root,
+                &grants,
+                &Bounds::default()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            weigh(
+                &Effect::Reads,
+                Mode::Plan,
+                Audience::Root,
+                &grants,
+                &Bounds::default()
+            )
+            .unwrap(),
+            Verdict::Go(Writes::Workspace)
+        );
+    }
     #[test]
     fn modes_grants_and_explorer_are_effect_based() {
         let bounds = Bounds {

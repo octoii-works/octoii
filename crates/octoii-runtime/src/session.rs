@@ -179,6 +179,20 @@ impl ThreadSession<'_> {
             Ok(_) | Err(DurableError::LeaseUnavailable) => {}
             Err(error) => return Err(error.into()),
         }
+        if let Some(root) = self.runner.effective_root.as_deref()
+            && self.runner.workspace_host == self.runner.profile.device_id()
+            && matches!(
+                state(&scope).await?.phase,
+                AgentPhase::Idle | AgentPhase::Dormant
+            )
+            && let Err(error) = self
+                .runner
+                .profile
+                .finish_workspace_baseline(&self.thread.id, root)
+                .await
+        {
+            tracing::warn!(thread = %self.thread.id, %error, "could not freeze workspace changes");
+        }
         self.runner
             .profile
             .refresh_summary(&self.thread.id, &scope)

@@ -211,6 +211,15 @@ impl ThreadRunner {
     }
     pub(super) async fn llm(&self, payload: &[u8]) -> Result<Bytes> {
         let input: LlmTurnInput = decode(payload)?;
+        if let Some(root) = self.effective_root.as_deref()
+            && self.workspace_host == self.profile.device_id()
+            && let Err(error) = self
+                .profile
+                .begin_workspace_baseline(&self.metadata.thread_id, input.turn_id, root)
+                .await
+        {
+            tracing::warn!(thread = %self.metadata.thread_id, %error, "workspace baseline unavailable");
+        }
         let snapshot = self.scope.reader().snapshot().await?;
         let timeline = read_timeline(self.scope.reader(), &snapshot)
             .await?

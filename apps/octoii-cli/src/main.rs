@@ -907,6 +907,10 @@ async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> 
             InboxItem::ResolveApproval(resolution) => {
                 runtime.resolve_approval(thread, resolution).await
             }
+            InboxItem::SetViewVisibility { id, visibility } => {
+                runtime.set_view_visibility(thread, id, visibility).await
+            }
+            InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
             InboxItem::Signal(_) => Err(octoii_runtime::Error::UnsupportedTarget),
         }
     });

@@ -37,6 +37,8 @@ impl Transition<'_> {
         bounds: &Bounds,
         grants: &Grants,
     ) -> Result<(), AgentError> {
+        let mut effective_grants = grants.clone();
+        effective_grants.add(self.state.thread_grants.clone());
         let mut automatic = Vec::new();
         let mut gated = Vec::new();
         let mut reviews = Vec::new();
@@ -60,7 +62,14 @@ impl Transition<'_> {
             let verdict = (policy.effect)(&input.call.arguments)
                 .ok()
                 .and_then(|effect| {
-                    weigh(&effect, self.meta.mode, self.meta.audience, grants, bounds).ok()
+                    weigh(
+                        &effect,
+                        self.meta.mode,
+                        self.meta.audience,
+                        &effective_grants,
+                        bounds,
+                    )
+                    .ok()
                 });
             match verdict {
                 Some(Verdict::Go(writes)) => {
@@ -100,6 +109,14 @@ impl Transition<'_> {
     }
 
     pub(super) fn request_approval(&mut self, kind: ApprovalKind) -> Result<(), AgentError> {
+        self.request_reviewed_approval(kind, None)
+    }
+
+    pub(super) fn request_reviewed_approval(
+        &mut self,
+        kind: ApprovalKind,
+        review_reason: Option<String>,
+    ) -> Result<(), AgentError> {
         let seq = self.state.next_approval_seq;
         self.state.next_approval_seq = seq
             .checked_add(1)
@@ -107,6 +124,7 @@ impl Transition<'_> {
         self.offer_approval(ApprovalRequest {
             id: format!("approval-{seq}"),
             kind,
+            review_reason,
         })
     }
 
@@ -123,6 +141,7 @@ impl Transition<'_> {
     pub(super) fn resolve_approval(
         &mut self,
         resolution: ApprovalResolution,
+        policies: &BTreeMap<String, AgentToolPolicy>,
     ) -> Result<(), AgentError> {
         let Some(approval) = self
             .state
@@ -150,7 +169,23 @@ impl Transition<'_> {
                     payload,
                 });
             }
-            ApprovalKind::ToolCalls(calls) if decision == ApprovalDecision::Approve => {
+            ApprovalKind::ToolCalls(calls)
+                if matches!(
+                    decision,
+                    ApprovalDecision::Approve | ApprovalDecision::ForThread
+                ) =>
+            {
+                if decision == ApprovalDecision::ForThread {
+                    for call in &calls {
+                        if let Some(policy) = policies.get(&call.call.name)
+                            && let Ok(effect) = (policy.effect)(&call.call.arguments)
+                        {
+                            self.state
+                                .thread_grants
+                                .add(crate::permissions::patterns_of(&effect));
+                        }
+                    }
+                }
                 self.schedule_tools(authorize(calls))?;
             }
             ApprovalKind::ToolCalls(calls) => {
@@ -158,7 +193,7 @@ impl Transition<'_> {
                     self.record_tool_result(ThreadEvent::ToolResult {
                         call_id: call.call.id,
                         tool_name: call.call.name,
-                        output: json!({"error": "user denied tool approval"}),
+                        output: json!({"error": "user denied tool approval", "requested_instead": answer}),
                         is_error: true,
                         interrupted: false,
                         view_id: None,
@@ -169,12 +204,18 @@ impl Transition<'_> {
                 call_id, tool_name, ..
             } => {
                 let (output, is_error) = match (decision, answer) {
-                    (ApprovalDecision::Approve | ApprovalDecision::Always, Some(answer)) => {
-                        (json!({"answer": answer}), false)
-                    }
-                    (ApprovalDecision::Approve | ApprovalDecision::Always, None) => {
-                        (json!({"approved": true}), false)
-                    }
+                    (
+                        ApprovalDecision::Approve
+                        | ApprovalDecision::Always
+                        | ApprovalDecision::ForThread,
+                        Some(answer),
+                    ) => (json!({"answer": answer}), false),
+                    (
+                        ApprovalDecision::Approve
+                        | ApprovalDecision::Always
+                        | ApprovalDecision::ForThread,
+                        None,
+                    ) => (json!({"approved": true}), false),
                     (ApprovalDecision::Deny, _) => {
                         (json!({"error": "user dismissed question"}), true)
                     }
@@ -317,7 +358,7 @@ impl Transition<'_> {
         }))
     }
 
-    fn apply_views(&mut self, mutations: Vec<ViewMutation>) -> Result<(), AgentError> {
+    pub(super) fn apply_views(&mut self, mutations: Vec<ViewMutation>) -> Result<(), AgentError> {
         if mutations.is_empty() {
             return Ok(());
         }

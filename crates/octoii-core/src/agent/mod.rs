@@ -25,6 +25,7 @@ use crate::permissions::{Bounds, Grants};
 use crate::schema::{ARTIFACT_INDEX, INBOX, META, STATE, VIEW_INDEX, decode, view_key};
 
 pub const INBOX_TOPIC: &[u8] = b"octoii.inbox";
+const VIEW_INBOX_TOPIC: &[u8] = b"octoii.inbox.view";
 pub const USER_MESSAGE_TOPIC: &[u8] = b"octoii.user.message";
 pub const USER_STEER_TOPIC: &[u8] = b"octoii.user.steer";
 pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";
@@ -90,7 +91,7 @@ impl AgentMachine {
         let mut transition = Transition::new(tx)?;
         match event {
             DurableEvent::Signal { topic, payload, .. } => {
-                transition.signal(&topic, payload)?;
+                transition.signal(&topic, payload, &self.policies)?;
             }
             DurableEvent::Alarm { id, scheduled_at } => transition.alarm(id, scheduled_at)?,
             DurableEvent::EffectFinished { id, outcome } => {
@@ -116,6 +117,13 @@ impl DurableHandler for AgentMachine {
                 if topic.as_ref() == INBOX_TOPIC && payload.starts_with(INBOX) =>
             {
                 keys.push(payload.clone());
+            }
+            DurableEvent::Signal { topic, payload, .. } if topic.as_ref() == VIEW_INBOX_TOPIC => {
+                if let Ok(notice) = decode::<ViewInboxNotice>(payload)
+                    && notice.key.starts_with(INBOX)
+                {
+                    keys.extend([Bytes::from(notice.key), view_key(&notice.id)]);
+                }
             }
             DurableEvent::Signal { topic, payload, .. }
                 if topic.as_ref() == SCRIPT_RESUME_TOPIC =>

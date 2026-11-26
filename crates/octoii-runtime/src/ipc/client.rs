@@ -184,6 +184,55 @@ impl Client {
             ),
             Command::Open(thread, done) => reply(done, self.open_thread(&thread).await),
             Command::Delete(thread, done) => reply(done, self.delete_thread(&thread).await),
+            Command::Configure(thread, model, mode, done) => reply(
+                done,
+                self.ack(Request::ConfigureThread {
+                    thread,
+                    model,
+                    mode,
+                })
+                .await,
+            ),
+            Command::Archive(thread, archived, done) => reply(
+                done,
+                self.ack(Request::ArchiveThread { thread, archived }).await,
+            ),
+            Command::Workspace(thread, action, done) => {
+                let result = match self
+                    .request(Request::WorkspaceAction { thread, action })
+                    .await
+                {
+                    Ok(Response::WorkspaceData(data)) => Ok(data),
+                    Ok(_) => Err(Error::DaemonProtocol("expected workspace data")),
+                    Err(error) => Err(error),
+                };
+                reply(done, result);
+            }
+            Command::Artifact(thread, artifact, path, done) => {
+                let state = self.state.lock().await;
+                reply(
+                    done,
+                    state
+                        .profile
+                        .read_artifact_file(
+                            &thread,
+                            &artifact,
+                            &path,
+                            (0, crate::workspace::ARTIFACT_LIMIT),
+                            None,
+                        )
+                        .await
+                        .map(|bytes| bytes.to_vec()),
+                );
+            }
+            Command::Attachment(thread, attachment, done) => {
+                let result = match self.request(Request::Attach { thread, attachment }).await {
+                    Ok(Response::Attachment(data)) => Ok(data),
+                    Ok(_) => Err(Error::DaemonProtocol("expected attachment response")),
+                    Err(error) => Err(error),
+                };
+                reply(done, result);
+            }
             Command::Turn(thread, item, options, done) => {
                 reply(
                     done,
@@ -227,6 +276,26 @@ impl Client {
                 reply(done, self.ack(Request::SetMcp { name, config }).await);
             }
             Command::RemoveMcp(name, done) => reply(done, self.ack(Request::RemoveMcp(name)).await),
+            Command::McpTools(name, done) => {
+                let result = match self.request(Request::McpTools(name)).await {
+                    Ok(Response::ToolNames(names)) => Ok(names),
+                    Ok(_) => Err(Error::DaemonProtocol("expected MCP tool names")),
+                    Err(error) => Err(error),
+                };
+                reply(done, result);
+            }
+            Command::Skills(done) => {
+                let state = self.state.lock().await;
+                let result = async {
+                    state.profile.refresh().await?;
+                    state.profile.skills().await
+                }
+                .await;
+                reply(done, result);
+            }
+            Command::SaveSkill(title, body, done) => {
+                reply(done, self.ack(Request::SaveSkill { title, body }).await)
+            }
             Command::RegisterWorkspace(path, done) => {
                 reply(done, self.register_workspace(path).await);
             }

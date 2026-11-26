@@ -19,10 +19,13 @@ mod services;
 mod session;
 mod sync;
 mod threads;
+pub mod workspace;
 pub(crate) use coordination::ExecutionScope;
 pub use facade::{RuntimeConfig, RuntimeHandle};
 pub(crate) use node::Node;
 pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
+pub use siphon_store::DeviceId;
+pub use workspace::ModelInfo;
 pub mod hosting {
     //! Local execution controls for the headless host.
     pub use crate::node::Node;

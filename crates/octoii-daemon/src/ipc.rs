@@ -333,6 +333,28 @@ async fn execute(node: &Node, request: Request) -> Result<Response> {
             return Ok(Response::Thread(profile.thread(&thread).await?.id));
         }
         Request::DeleteThread(thread) => node.delete_thread(&thread).await?,
+        Request::ConfigureThread {
+            thread,
+            model,
+            mode,
+        } => node.configure_thread(&thread, model, mode).await?,
+        Request::ArchiveThread { thread, archived } => {
+            profile.set_archived(&thread, archived).await?
+        }
+        Request::WorkspaceAction { thread, action } => {
+            return Ok(Response::WorkspaceData(
+                node.workspace_action(&thread, action).await?,
+            ));
+        }
+        Request::Attach { thread, attachment } => {
+            return Ok(Response::Attachment(
+                node.attachment(&thread, attachment).await?,
+            ));
+        }
+        Request::McpTools(name) => {
+            return Ok(Response::ToolNames(profile.mcp_tool_names(&name).await?));
+        }
+        Request::SaveSkill { title, body } => node.save_skill(title, body).await?,
         Request::Turn {
             thread,
             item,
