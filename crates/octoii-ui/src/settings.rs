@@ -1,10 +1,11 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
 
 use octara::prelude::*;
+use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PickerOptions, Size as ControlSize, button, choice_row, combobox,
-    headless::{Choice, Selection},
-    slider, switch, text_area, text_field,
+    ButtonVariant, PickerOptions, Size as ControlSize, button, button_part, choice_row, combobox,
+    headless::{Choice, DialogState, Selection, SliderState, checkbox, range::Range},
+    icon_button, search_field, separator, text_area, text_field,
 };
 use octoii_core::{
     agent::{WatchControl, WatchDirective, WatchTrigger},
@@ -14,13 +15,402 @@ use octoii_runtime::PeerTunnelConfig;
 
 use crate::{
     App, LaunchAgentAction, Section,
+    sidebar::quiet_button,
     theme::{
-        AppearanceMode, CodexThemeSpec, ThemePreset, export_codex_theme, hex_rgb, parse_codex_theme,
+        AppearanceMode, CodexThemeSpec, POPOVER, SELECTED, SIDEBAR, ThemePreset, ThemeVariant,
+        WELL, export_codex_theme, hex_rgb, parse_codex_theme,
     },
 };
 
-pub(crate) fn settings(b: &mut BuildCx<'_>, app: App) -> El {
-    let daemon = col()
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SettingsPage {
+    General,
+    Models,
+    Workspaces,
+    Daemon,
+    Keybindings,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Models,
+        Self::Workspaces,
+        Self::Daemon,
+        Self::Keybindings,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Models => "Models",
+            Self::Workspaces => "Workspaces & Devices",
+            Self::Daemon => "Daemon",
+            Self::Keybindings => "Keybindings",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::General => "settings-general",
+            Self::Models => "settings-models",
+            Self::Workspaces => "settings-workspaces",
+            Self::Daemon => "settings-daemon",
+            Self::Keybindings => "settings-keybindings",
+        }
+    }
+
+    fn icon(self) -> icons::LucideIcon {
+        match self {
+            Self::General => icons::SLIDERS_HORIZONTAL,
+            Self::Models => icons::SPARKLES,
+            Self::Workspaces => icons::FOLDER,
+            Self::Daemon => icons::SERVER,
+            Self::Keybindings => icons::KEYBOARD,
+        }
+    }
+
+    fn search_terms(self) -> &'static str {
+        match self {
+            Self::General => {
+                "appearance theme system light dark colors surface ink accent palette preset contrast opaque windows transparency opacity font typography import export copy"
+            }
+            Self::Models => "default model provider credentials api key vault secret",
+            Self::Workspaces => {
+                "register workspace project directory path paired device enrollment grant peer remote relay address sync revoke"
+            }
+            Self::Daemon => "background service launchagent login startup pid sync",
+            Self::Keybindings => {
+                "keyboard shortcuts command palette composer send thread stop close sidebar views"
+            }
+        }
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let label = self.label().to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| label.contains(word) || self.search_terms().contains(word))
+    }
+}
+
+impl fmt::Display for SettingsPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
+    let dialog = DialogState::new(b, app.settings_open);
+    dialog
+        .root(
+            el().position(Position::Absolute).size(0.0).a11y_hidden(),
+            move |b| {
+                let viewport = b.viewport();
+                let compact = b.memo(move |r| r.get(viewport).width < 620.0);
+                let selected = b.signal(SettingsPage::General);
+                let panel = col()
+                    .test_id("settings")
+                    .style_with(move |r, style| {
+                        let size = r.get(viewport);
+                        style
+                            .w((size.width - 24.0).clamp(0.0, 800.0))
+                            .h((size.height - 24.0).clamp(0.0, 600.0))
+                            .text_family(active(r, app, CodexThemeSpec::ui_family))
+                    })
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .rounded(RadiusToken::Lg)
+                    .border(1.0)
+                    .border_color(themed_color(app, ColorToken::Border))
+                    .bg(themed_color(app, ColorToken::Background))
+                    .text_color(themed_color(app, ColorToken::Text))
+                    .shadow(ShadowToken::Lg)
+                    .overflow_x(Overflow::Hidden)
+                    .overflow_y(Overflow::Hidden)
+                    .child(
+                        row()
+                            .h(44.0)
+                            .shrink(0.0)
+                            .px(16.0)
+                            .gap(7.0)
+                            .align(AlignItems::Center)
+                            .bg(themed_color(app, POPOVER))
+                            .child(dialog.title(text("Settings").text_size(13.0)))
+                            .child(
+                                text("/")
+                                    .a11y_hidden()
+                                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                            )
+                            .child(
+                                text(bind(move |r| r.get(selected).label()))
+                                    .grow(1.0)
+                                    .text_size(13.0)
+                                    .text_weight(550),
+                            )
+                            .child(
+                                icon_button(icons::X, "Close settings")
+                                    .style(StyleProp::ColorMotion(Curve::Instant))
+                                    .text_color(themed_color(app, ColorToken::TextMuted))
+                                    .test_id("settings-close")
+                                    .on_press(move |w| dialog.set_open(w, false)),
+                            ),
+                    )
+                    .child(separator().bg(themed_color(app, ColorToken::Border)))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .style_with(move |r, style| {
+                                if r.get(compact) {
+                                    style.direction(FlexDirection::Column)
+                                } else {
+                                    style.direction(FlexDirection::Row)
+                                }
+                            })
+                            .child(settings_navigation(b, app, selected, compact))
+                            .child(
+                                el().a11y_hidden()
+                                    .shrink(0.0)
+                                    .bg(themed_color(app, ColorToken::Border))
+                                    .style_with(move |r, style| {
+                                        if r.get(compact) {
+                                            style.h(1.0)
+                                        } else {
+                                            style.w(1.0)
+                                        }
+                                    }),
+                            )
+                            .child(keyed(
+                                move |r| r.get(selected),
+                                move |b, page| settings_page(b, app, *page, compact),
+                            )),
+                    );
+
+                col()
+                    .position(Position::Absolute)
+                    .inset(0.0)
+                    .size(rel(1.0))
+                    .align(AlignItems::Center)
+                    .justify(JustifyContent::Center)
+                    .child(
+                        dialog.backdrop(
+                            el().position(Position::Absolute)
+                                .inset(0.0)
+                                .size(rel(1.0))
+                                .bg(Color::BLACK.multiply_alpha(0.48)),
+                        ),
+                    )
+                    .child(dialog.panel(panel))
+            },
+        )
+        .into()
+}
+
+fn themed_color(app: App, token: ColorToken) -> impl FnMut(&mut ReadCx<'_>) -> Color {
+    move |r| app.color(r, token)
+}
+
+fn style_control<C>(app: App, control: El<C>) -> El<C> {
+    control
+        .style(StyleProp::ColorMotion(Curve::Instant))
+        .bg(themed_color(app, ColorToken::Surface))
+        .border_color(themed_color(app, ColorToken::Border))
+        .text_color(themed_color(app, ColorToken::Text))
+}
+
+fn settings_action(
+    app: App,
+    label: &'static str,
+    click: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    style_control(app, action(label, click))
+}
+
+fn settings_navigation(
+    b: &mut BuildCx<'_>,
+    app: App,
+    selected: Signal<SettingsPage>,
+    compact: ReadSignal<bool>,
+) -> El {
+    let query = b.signal(String::new());
+    let matches = b.memo(move |r| {
+        let query = r.get(query).to_lowercase();
+        SettingsPage::ALL
+            .into_iter()
+            .filter(|page| page.matches(&query))
+            .collect::<Vec<_>>()
+    });
+    let select = move |w: &mut WriteCx<'_>, page| {
+        w.set_if_changed(selected, page);
+        w.set_if_changed(query, String::new());
+    };
+    col()
+        .role(Role::Navigation)
+        .label("Settings sections")
+        .shrink(0.0)
+        .min_w(0.0)
+        .p(8.0)
+        .gap(6.0)
+        .bg(themed_color(app, SIDEBAR))
+        .style_with(move |r, style| {
+            if r.get(compact) {
+                style.w(rel(1.0))
+            } else {
+                style.w(188.0)
+            }
+        })
+        .child(search_field(
+            "settings-search",
+            "Search settings",
+            query.into(),
+            |editor| {
+                style_control(app, editor)
+                    .min_w(0.0)
+                    .placeholder("Search settings")
+                    .on_submit(move |w| {
+                        if let Some(page) = w.get(matches).first().copied() {
+                            select(w, page);
+                        }
+                    })
+            },
+        ))
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .style_with(move |r, style| {
+                    if r.get(compact) {
+                        style.direction(FlexDirection::Row).wrap(FlexWrap::Wrap)
+                    } else {
+                        style.direction(FlexDirection::Column)
+                    }
+                })
+                .child(View::fragment(SettingsPage::ALL.map(|page| {
+                    show(
+                        move |r| r.with(matches, |matches| matches.contains(&page)),
+                        move |_| {
+                            quiet_button(
+                                app,
+                                row()
+                                    .gap(8.0)
+                                    .child(icon(page.icon().into()).size(14.0).a11y_hidden())
+                                    .child(text(page.label()).text_size(12.0).select_none()),
+                            )
+                            .style(StyleProp::ColorMotion(Curve::Instant))
+                            .test_id(page.id())
+                            .label(page.label())
+                            .shrink(0.0)
+                            .selected(move |r: &mut ReadCx<'_>| r.get(selected) == page)
+                            .bg(move |r: &mut ReadCx<'_>| {
+                                if r.get(selected) == page {
+                                    app.color(r, SELECTED)
+                                } else {
+                                    Color::TRANSPARENT
+                                }
+                            })
+                            .on_press(move |w| select(w, page))
+                        },
+                    )
+                })))
+                .child(show(
+                    move |r| r.with(matches, Vec::is_empty),
+                    move |_| {
+                        text("No settings found")
+                            .p(8.0)
+                            .text_size(12.0)
+                            .text_color(themed_color(app, ColorToken::TextMuted))
+                    },
+                )),
+        )
+}
+
+fn settings_page(
+    b: &mut BuildCx<'_>,
+    app: App,
+    page: SettingsPage,
+    compact: ReadSignal<bool>,
+) -> El {
+    let body = col().gap(18.0).child(
+        text(page.label())
+            .role(Role::Heading)
+            .level(2)
+            .text_size(18.0)
+            .text_weight(600),
+    );
+    let body = match page {
+        SettingsPage::General => body.child(appearance(b, app)),
+        SettingsPage::Models => body.child(settings_group(
+            app,
+            "Models & credentials",
+            [credentials(b, app).p(12.0)],
+        )),
+        SettingsPage::Workspaces => body
+            .child(settings_group(
+                app,
+                "Workspaces",
+                [workspaces(b, app).p(12.0)],
+            ))
+            .child(settings_group(
+                app,
+                "Paired devices",
+                [devices(b, app).p(12.0)],
+            )),
+        SettingsPage::Daemon => body.child(settings_group(
+            app,
+            "Background service",
+            [daemon(app).p(12.0)],
+        )),
+        SettingsPage::Keybindings => body.child(keybindings(app)),
+    };
+    body.test_id("settings-body")
+        .grow(1.0)
+        .basis(0.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .overflow_y(Overflow::Scroll)
+        .style_with(move |r, style| style.p(if r.get(compact) { 16.0 } else { 24.0 }))
+}
+
+fn settings_group(app: App, title: &'static str, rows: impl IntoIterator<Item = El>) -> El {
+    let mut card = col()
+        .min_w(0.0)
+        .border(1.0)
+        .border_color(themed_color(app, ColorToken::Border))
+        .rounded(RadiusToken::Md)
+        .bg(themed_color(app, WELL));
+    for (index, entry) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(separator().bg(themed_color(app, ColorToken::Border)));
+        }
+        card = card.child(entry);
+    }
+    col()
+        .gap(8.0)
+        .min_w(0.0)
+        .child(
+            text(title)
+                .role(Role::Heading)
+                .level(3)
+                .text_size(13.0)
+                .text_weight(600),
+        )
+        .child(card)
+}
+
+fn settings_row(label: impl IntoText, control: impl IntoView) -> El {
+    row()
+        .align(AlignItems::Center)
+        .gap(10.0)
+        .min_w(0.0)
+        .px(12.0)
+        .py(7.0)
+        .child(text(label).text_size(13.0).grow(1.0).min_w(0.0))
+        .child(control)
+}
+
+fn daemon(app: App) -> El {
+    col()
         .gap(8.0)
         .child(text(bind(move |r| {
             r.get(app.data.daemon).map_or_else(
@@ -28,18 +418,24 @@ pub(crate) fn settings(b: &mut BuildCx<'_>, app: App) -> El {
                 |status| format!("Daemon PID {}", status.pid),
             )
         })))
-        .child(
-            text(bind(move |r| match r.get(app.launch_agent) {
-                Some(true) => "LaunchAgent registered",
-                Some(false) => "LaunchAgent available",
-                None => "",
-            }))
-            .text_color(ColorToken::TextMuted),
-        )
+        .child(show(
+            move |r| r.get(app.launch_agent).is_some(),
+            move |_| {
+                text(bind(move |r| {
+                    if r.get(app.launch_agent).unwrap_or(false) {
+                        "LaunchAgent registered"
+                    } else {
+                        "LaunchAgent available"
+                    }
+                }))
+                .text_color(themed_color(app, ColorToken::TextMuted))
+            },
+        ))
         .child(
             row()
+                .wrap(FlexWrap::Wrap)
                 .gap(8.0)
-                .child(action("Sync now", move |w| app.sync(w)))
+                .child(settings_action(app, "Sync now", move |w| app.sync(w)))
                 .child(show(
                     move |r| r.get(app.launch_agent).is_some(),
                     move |_| {
@@ -47,11 +443,11 @@ pub(crate) fn settings(b: &mut BuildCx<'_>, app: App) -> El {
                             move |r| r.get(app.launch_agent).unwrap_or(false),
                             move |_, installed| {
                                 if *installed {
-                                    action("Uninstall LaunchAgent", move |w| {
+                                    settings_action(app, "Uninstall LaunchAgent", move |w| {
                                         app.launch_agent(w, LaunchAgentAction::Uninstall)
                                     })
                                 } else {
-                                    action("Enable at login", move |w| {
+                                    settings_action(app, "Enable at login", move |w| {
                                         app.launch_agent(w, LaunchAgentAction::Install)
                                     })
                                 }
@@ -59,24 +455,222 @@ pub(crate) fn settings(b: &mut BuildCx<'_>, app: App) -> El {
                         )
                     },
                 )),
-        );
-    page(app, "Settings", "settings")
-        .child(group("Appearance", appearance(b, app)))
-        .child(group("Models & credentials", credentials(b, app)))
-        .child(group("Workspaces", workspaces(b, app)))
-        .child(group("Paired devices", devices(b, app)))
-        .child(group("Daemon", daemon))
+        )
+}
+
+fn keybindings(app: App) -> El {
+    settings_group(
+        app,
+        "Shortcuts",
+        [
+            ("Command palette", "⌘K"),
+            ("New thread", "⌘N"),
+            ("Toggle sidebar", "⌘B"),
+            ("Toggle views", "⌥⌘B"),
+            ("Focus composer", "⌘L"),
+            ("Send message", "Return"),
+            ("Stop turn", "⌘."),
+            ("Close window", "⌘W"),
+            ("Dismiss dialog", "Esc"),
+        ]
+        .map(|(label, shortcut)| {
+            settings_row(
+                label,
+                text(shortcut)
+                    .px(6.0)
+                    .py(2.0)
+                    .rounded(RadiusToken::Sm)
+                    .border(1.0)
+                    .border_color(themed_color(app, ColorToken::Border))
+                    .text_size(12.0)
+                    .text_color(themed_color(app, ColorToken::TextMuted)),
+            )
+        }),
+    )
 }
 
 fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
+    let contrast = b.binding(
+        move |r| f64::from(active(r, app, |spec| spec.palette.contrast)),
+        move |w, value: f64| {
+            edit_theme(w, app, |spec| {
+                spec.palette.contrast = value.round().clamp(0.0, 100.0) as u8
+            })
+        },
+    );
+    let opaque = b.binding(
+        move |r| active(r, app, |spec| spec.palette.opaque_windows),
+        move |w, opaque| edit_theme(w, app, |spec| spec.palette.opaque_windows = opaque),
+    );
+
+    let preview = col()
+        .gap(8.0)
+        .p(12.0)
+        .child(text("Theme").text_size(13.0))
+        .child(
+            row().min_w(0.0).gap(8.0).child(View::fragment(
+                [
+                    ("System", "appearance-system", AppearanceMode::System),
+                    ("Light", "appearance-light", AppearanceMode::Light),
+                    ("Dark", "appearance-dark", AppearanceMode::Dark),
+                ]
+                .map(|(label, id, mode)| appearance_card(app, label, id, mode).into_view()),
+            )),
+        );
+    let colors = row()
+        .wrap(FlexWrap::Wrap)
+        .gap(10.0)
+        .p(12.0)
+        .child(theme_color(
+            b,
+            app,
+            "Surface",
+            ColorToken::Surface,
+            |s| s.palette.surface.clone(),
+            |s, value| s.palette.surface = value,
+        ))
+        .child(theme_color(
+            b,
+            app,
+            "Ink",
+            ColorToken::Text,
+            |s| s.palette.ink.clone(),
+            |s, value| s.palette.ink = value,
+        ))
+        .child(theme_color(
+            b,
+            app,
+            "Accent",
+            ColorToken::Accent,
+            |s| s.palette.accent.clone(),
+            |s, value| {
+                s.palette.accent = value;
+                s.palette.accent_source = Some("custom".into());
+            },
+        ));
+
+    col()
+        .gap(18.0)
+        .child(settings_group(
+            app,
+            "Appearance",
+            [
+                preview,
+                settings_row("Preset", preset_picker(b, app)),
+                colors,
+                settings_row(
+                    bind(move |r| {
+                        format!(
+                            "Contrast · {}",
+                            active(r, app, |spec| spec.palette.contrast)
+                        )
+                    }),
+                    contrast_slider(b, app, contrast),
+                ),
+                settings_row("Opaque windows", opaque_switch(app, opaque)),
+                theme_transfer(b, app).p(12.0),
+            ],
+        ))
+        .child(settings_group(
+            app,
+            "Typography",
+            [
+                theme_font(
+                    b,
+                    app,
+                    "UI font",
+                    |s| s.fonts.ui.clone(),
+                    |s, value| s.fonts.ui = value,
+                ),
+                theme_font(
+                    b,
+                    app,
+                    "Code font",
+                    |s| s.fonts.code.clone(),
+                    |s, value| s.fonts.code = value,
+                ),
+            ],
+        ))
+}
+
+fn contrast_slider(b: &mut BuildCx<'_>, app: App, value: Binding<f64>) -> El {
+    const THUMB: f32 = 14.0;
+    let state = SliderState::new(b, value, Range::new(0.0, 100.0, 1.0));
+    let track = canvas(move |r, canvas| {
+        let travel = (canvas.width() - THUMB).max(0.0);
+        let filled = travel * (state.value(r) / 100.0) as f32;
+        let x = THUMB / 2.0;
+        let y = canvas.height() / 2.0;
+        let accent = app.color(r, ColorToken::Accent);
+        canvas.fill(
+            &Path::rounded_rect(Rect::new(x, y - 2.0, travel, 4.0), 2.0),
+            app.color(r, ColorToken::Border),
+        );
+        canvas.fill(
+            &Path::rounded_rect(Rect::new(x, y - 2.0, filled, 4.0), 2.0),
+            accent,
+        );
+        canvas.fill(&Path::circle(point(x + filled, y), THUMB / 2.0), accent);
+    })
+    .test_id("theme-contrast")
+    .label("Contrast")
+    .w(200.0)
+    .max_w(rel(0.53))
+    .h(28.0)
+    .when(When::Touch, |style| style.min_h(44.0));
+    state.slider_with_thumb(focus_ring(track), THUMB)
+}
+
+fn opaque_switch(app: App, value: Binding<bool>) -> El {
+    let thumb = el()
+        .size(15.0)
+        .rounded(Radius::Full)
+        .bg(themed_color(app, ColorToken::Surface));
+    let track = row()
+        .w(32.0)
+        .h(20.0)
+        .p(2.0)
+        .align(AlignItems::Center)
+        .rounded(Radius::Full)
+        .style_with(move |r, style| {
+            if value.get(r) {
+                style
+                    .bg(app.color(r, ColorToken::Accent))
+                    .justify(JustifyContent::End)
+            } else {
+                style
+                    .bg(app.color(r, ColorToken::Border))
+                    .justify(JustifyContent::Start)
+            }
+        })
+        .child(thumb)
+        .a11y_hidden();
+    let control = el()
+        .label("Opaque windows")
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .when(When::Touch, |style| style.min_w(44.0).min_h(44.0))
+        .child(track);
+    checkbox::switch(focus_ring(control), value)
+}
+
+fn focus_ring(control: El) -> El {
+    control
+        .rounded(RadiusToken::Md)
+        .border(1.0)
+        .border_color(Color::TRANSPARENT)
+        .when(State::FOCUS_VISIBLE, |style| {
+            style.border_color(ColorToken::Focus)
+        })
+}
+
+fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
     let preset = b.binding(
         move |r| {
-            let system = r.get(app.system);
-            r.with(app.theme, |theme| {
-                let active = theme.active(system);
+            active(r, app, |spec| {
                 ThemePreset::ALL
                     .into_iter()
-                    .find(|preset| preset.spec(active.variant) == *active)
+                    .find(|preset| preset.spec(spec.variant) == *spec)
                     .map(|preset| preset.label().to_owned())
             })
         },
@@ -95,194 +689,334 @@ fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
             .into_iter()
             .map(|preset| (preset.label().to_owned(), Choice::new(preset.label()))),
     );
-    let contrast = b.binding(
-        move |r| f64::from(active(r, app, |spec| spec.contrast)),
-        move |w, value: f64| {
-            edit_theme(w, app, |spec| {
-                spec.contrast = value.round().clamp(0.0, 100.0) as u8
-            })
+    combobox(
+        "theme-preset",
+        "Theme preset",
+        Selection::Single(preset),
+        presets.read_only(),
+        PickerOptions::default(),
+        move |label| {
+            style_control(
+                app,
+                button_part(
+                    row()
+                        .gap(8.0)
+                        .child(text(bind(move |r| {
+                            let label = r.get(label);
+                            if label.is_empty() {
+                                "Custom".into()
+                            } else {
+                                label
+                            }
+                        })))
+                        .child(
+                            icon(icons::CHEVRONS_UP_DOWN.into())
+                                .size(12.0)
+                                .a11y_hidden(),
+                        ),
+                    ControlSize::Sm,
+                    ButtonVariant::Secondary,
+                ),
+            )
+            .min_w(114.0)
+        },
+        choice_row,
+    )
+}
+
+fn appearance_card(app: App, label: &'static str, id: &'static str, mode: AppearanceMode) -> El {
+    let chosen = move |r: &mut ReadCx<'_>| r.with(app.theme, |theme| theme.appearance == mode);
+    style_control(
+        app,
+        button_part(
+            col()
+                .gap(5.0)
+                .child(appearance_preview(app, mode))
+                .child(text(label).text_size(12.0).select_none().a11y_hidden()),
+            ControlSize::Sm,
+            ButtonVariant::Secondary,
+        ),
+    )
+    .test_id(id)
+    .label(label)
+    .selected(chosen)
+    .align(AlignItems::Stretch)
+    .p(6.0)
+    .grow(1.0)
+    .basis(0.0)
+    .min_w(0.0)
+    .border_color(move |r: &mut ReadCx<'_>| {
+        let token = if chosen(r) {
+            ColorToken::Accent
+        } else {
+            ColorToken::Border
+        };
+        app.color(r, token)
+    })
+    .on_press(move |w| app.set_appearance(w, mode))
+}
+
+fn appearance_preview(app: App, mode: AppearanceMode) -> El {
+    canvas(move |r, canvas| {
+        let size = canvas.size();
+        let bounds = Rect::new(0.0, 0.0, size.width, size.height);
+        r.with(app.theme, |theme| {
+            canvas.clip(bounds, 5.0, |canvas| match mode {
+                AppearanceMode::System => {
+                    let half = size.width / 2.0;
+                    canvas.clip(Rect::new(0.0, 0.0, half, size.height), 0.0, |canvas| {
+                        draw_preview(canvas, theme.spec(ThemeVariant::Light));
+                    });
+                    canvas.clip(Rect::new(half, 0.0, half, size.height), 0.0, |canvas| {
+                        draw_preview(canvas, theme.spec(ThemeVariant::Dark));
+                    });
+                }
+                AppearanceMode::Light => draw_preview(canvas, theme.spec(ThemeVariant::Light)),
+                AppearanceMode::Dark => draw_preview(canvas, theme.spec(ThemeVariant::Dark)),
+            });
+        });
+    })
+    .w(rel(1.0))
+    .h(58.0)
+    .a11y_hidden()
+}
+
+fn draw_preview(canvas: &mut Canvas, spec: &CodexThemeSpec) {
+    let size = canvas.size();
+    let sidebar = size.width * 0.24;
+    let inset = (size.width * 0.07).min(10.0);
+    let content = sidebar + inset;
+    let composer_width = (size.width - content - inset).max(0.0);
+    let composer_y = size.height - 16.0;
+    let color = |token| spec.color(token);
+    canvas.rect(
+        Rect::new(0.0, 0.0, size.width, size.height),
+        color(ColorToken::Surface),
+    );
+    canvas.rect(Rect::new(0.0, 0.0, sidebar, size.height), color(SIDEBAR));
+    canvas.rect(
+        Rect::new(sidebar, 0.0, 1.0, size.height),
+        color(ColorToken::Border),
+    );
+    for (y, width) in [(8.0, 0.52), (19.0, 0.4), (28.0, 0.48)] {
+        canvas.fill(
+            &Path::rounded_rect(Rect::new(inset, y, sidebar * width, 5.0), 2.5),
+            color(SELECTED),
+        );
+    }
+    let bubble_width = composer_width * 0.27;
+    canvas.fill(
+        &Path::rounded_rect(
+            Rect::new(size.width - inset - bubble_width, 9.0, bubble_width, 6.0),
+            3.0,
+        ),
+        color(SELECTED),
+    );
+    for (y, width) in [(21.0, 0.58), (30.0, 0.45)] {
+        canvas.fill(
+            &Path::rounded_rect(Rect::new(content, y, composer_width * width, 3.5), 2.0),
+            color(ColorToken::TextMuted),
+        );
+    }
+    canvas.fill(
+        &Path::rounded_rect(Rect::new(content, composer_y, composer_width, 10.0), 3.0),
+        color(WELL),
+    );
+    canvas.fill(
+        &Path::circle(point(size.width - inset - 5.0, composer_y + 5.0), 2.5),
+        color(ColorToken::Accent),
+    );
+}
+
+fn theme_color(
+    b: &mut BuildCx<'_>,
+    app: App,
+    label: &'static str,
+    token: ColorToken,
+    get: fn(&CodexThemeSpec) -> String,
+    set: fn(&mut CodexThemeSpec, String),
+) -> El {
+    let draft = theme_draft(b, app, get);
+    let binding = b.binding(
+        move |r| r.get(draft),
+        move |w, value: String| {
+            let color = value.trim();
+            if hex_rgb(color).is_some() && w.read(|r| active(r, app, get)) != color {
+                edit_theme(w, app, |spec| set(spec, color.to_owned()));
+            }
+            w.set_if_changed(draft, value);
         },
     );
-    let opaque = b.binding(
-        move |r| active(r, app, |spec| spec.opaque_windows),
-        move |w, opaque| edit_theme(w, app, |spec| spec.opaque_windows = opaque),
-    );
-    let import = b.signal(String::new());
-    let load = move |w: &mut WriteCx<'_>| match parse_codex_theme(w.get(import).trim()) {
-        Ok(spec) => {
-            w.update(app.theme, |theme| {
-                theme.appearance = match spec.variant {
-                    crate::theme::ThemeVariant::Light => AppearanceMode::Light,
-                    crate::theme::ThemeVariant::Dark => AppearanceMode::Dark,
-                };
-                theme.apply(spec);
-            });
-            w.set(import, String::new());
-        }
-        Err(error) => app.report(w, error),
+    let restore = move |w: &mut WriteCx<'_>| {
+        let value = w.read(|r| active(r, app, get));
+        w.set_if_changed(draft, value);
     };
     col()
-        .gap(10.0)
-        .child(
-            row().gap(4.0).child(View::fragment(
-                [
-                    ("System", AppearanceMode::System),
-                    ("Light", AppearanceMode::Light),
-                    ("Dark", AppearanceMode::Dark),
-                ]
-                .map(|(label, mode)| {
-                    action(label, move |w| app.set_appearance(w, mode))
-                        .test_id(format!("appearance-{}", label.to_lowercase()))
-                        .selected(bind(move |r| {
-                            r.with(app.theme, |theme| theme.appearance == mode)
-                        }))
-                        .into_view()
-                }),
-            )),
-        )
-        .child(combobox(
-            "theme-preset",
-            "Theme preset",
-            Selection::Single(preset),
-            presets.read_only(),
-            PickerOptions::default(),
-            |label| {
-                button("Theme preset", ControlSize::Md, ButtonVariant::Secondary).label(bind(
-                    move |r| {
-                        let label = r.get(label);
-                        if label.is_empty() {
-                            "Theme preset".into()
-                        } else {
-                            label
-                        }
-                    },
-                ))
-            },
-            choice_row,
-        ))
-        .child(theme_field(
-            b,
-            app,
-            "Surface",
-            |s| s.surface.clone(),
-            |s, value| s.surface = value,
-            ThemeField::Color,
-        ))
-        .child(theme_field(
-            b,
-            app,
-            "Ink",
-            |s| s.ink.clone(),
-            |s, value| s.ink = value,
-            ThemeField::Color,
-        ))
-        .child(theme_field(
-            b,
-            app,
-            "Accent",
-            |s| s.accent.clone(),
-            |s, value| s.accent = value,
-            ThemeField::Color,
-        ))
-        .child(text(bind(move |r| {
-            format!("Contrast · {}", active(r, app, |spec| spec.contrast))
-        })))
-        .child(slider(b, "theme-contrast", contrast, 0.0, 100.0, 1.0))
+        .gap(4.0)
+        .grow(1.0)
+        .basis(120.0)
+        .min_w(0.0)
+        .child(text(label).text_size(12.0))
         .child(
             row()
-                .gap(8.0)
                 .align(AlignItems::Center)
-                .child(switch(opaque).label("Opaque windows"))
-                .child(text("Opaque windows")),
+                .gap(6.0)
+                .child(
+                    el().size(15.0)
+                        .shrink(0.0)
+                        .rounded(RadiusToken::Sm)
+                        .border(1.0)
+                        .border_color(themed_color(app, ColorToken::Border))
+                        .bg(move |r: &mut ReadCx<'_>| app.color(r, token))
+                        .a11y_hidden(),
+                )
+                .child(
+                    style_control(app, text_field(binding))
+                        .label(label)
+                        .placeholder("#RRGGBB")
+                        .invalid_when(move |r| r.with(draft, |text| hex_rgb(text.trim()).is_none()))
+                        .on_submit(restore)
+                        .on_blur(restore)
+                        .px(6.0)
+                        .grow(1.0)
+                        .basis(0.0)
+                        .min_w(0.0),
+                ),
         )
-        .child(theme_field(
-            b,
-            app,
-            "UI font",
-            |s| s.fonts.ui.clone().unwrap_or_default(),
-            |s, value| s.fonts.ui = font(value),
-            ThemeField::Font,
-        ))
-        .child(theme_field(
-            b,
-            app,
-            "Code font",
-            |s| s.fonts.code.clone().unwrap_or_default(),
-            |s, value| s.fonts.code = font(value),
-            ThemeField::Font,
-        ))
+}
+
+fn theme_font(
+    b: &mut BuildCx<'_>,
+    app: App,
+    label: &'static str,
+    get: fn(&CodexThemeSpec) -> Option<String>,
+    set: fn(&mut CodexThemeSpec, Option<String>),
+) -> El {
+    let read = move |spec: &CodexThemeSpec| get(spec).unwrap_or_default();
+    let draft = theme_draft(b, app, read);
+    let save = move |w: &mut WriteCx<'_>| {
+        let value = font(w.get(draft).trim().to_owned());
+        if w.read(|r| active(r, app, get)) != value {
+            edit_theme(w, app, |spec| set(spec, value));
+        }
+        let saved = w.read(|r| active(r, app, read));
+        w.set_if_changed(draft, saved);
+    };
+    settings_row(
+        label,
+        style_control(app, text_field(draft.into()))
+            .label(label)
+            .placeholder("System default")
+            .on_submit(save)
+            .on_blur(save)
+            .w(224.0)
+            .max_w(rel(0.6))
+            .min_w(0.0),
+    )
+}
+
+fn theme_draft(
+    b: &mut BuildCx<'_>,
+    app: App,
+    get: impl Fn(&CodexThemeSpec) -> String + 'static,
+) -> Signal<String> {
+    let initial = b.read(|r| active(r, app, &get));
+    let draft = b.signal(initial);
+    b.watch(
+        move |r| active(r, app, &get),
+        move |w, value, _| {
+            w.set_if_changed(draft, value.clone());
+        },
+    );
+    draft
+}
+
+fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
+    let import = b.signal(String::new());
+    let status = b.signal(None::<Result<&'static str, String>>);
+    col()
+        .gap(8.0)
         .child(
-            text_area(import.into())
+            style_control(app, text_area(import.into()))
                 .rows(2, 3)
                 .label("Import theme")
                 .placeholder("codex-theme-v1:{…}")
-                .test_id("theme-import-text"),
+                .test_id("theme-import-text")
+                .on_input(move |w, _| {
+                    w.set_if_changed(status, None);
+                }),
         )
         .child(
             row()
+                .wrap(FlexWrap::Wrap)
                 .gap(8.0)
-                .child(action("Import theme", load).test_id("theme-import"))
                 .child(
-                    action("Copy theme", move |w| {
-                        let theme = w.read(|r| active(r, app, export_codex_theme));
+                    settings_action(app, "Import theme", move |w| {
+                        match parse_codex_theme(&w.get(import)) {
+                            Ok(spec) => {
+                                w.update(app.theme, |theme| {
+                                    theme.appearance = match spec.variant {
+                                        ThemeVariant::Light => AppearanceMode::Light,
+                                        ThemeVariant::Dark => AppearanceMode::Dark,
+                                    };
+                                    theme.apply(spec);
+                                });
+                                w.set(import, String::new());
+                                w.set(status, Some(Ok("Theme imported")));
+                            }
+                            Err(error) => w.set(status, Some(Err(error.to_string()))),
+                        }
+                    })
+                    .disabled(move |r: &mut ReadCx<'_>| {
+                        r.with(import, |text| text.trim().is_empty())
+                    })
+                    .test_id("theme-import"),
+                )
+                .child(
+                    settings_action(app, "Copy theme", move |w| {
+                        let text = w.read(|r| active(r, app, export_codex_theme));
                         w.request_service(
-                            ServiceRequest::WriteClipboardText { text: theme },
+                            ServiceRequest::WriteClipboardText { text },
                             move |w, outcome| {
-                                if let ServiceOutcome::Error(error) = outcome {
-                                    app.report(w, error);
-                                }
+                                let result = match outcome {
+                                    ServiceOutcome::ClipboardWritten => Ok("Theme copied"),
+                                    ServiceOutcome::Error(error) => Err(error.to_string()),
+                                    ServiceOutcome::ClipboardText(_)
+                                    | ServiceOutcome::FilePicked(_) => {
+                                        Err("The clipboard write did not complete".into())
+                                    }
+                                };
+                                w.set(status, Some(result));
                             },
                         );
                     })
                     .test_id("theme-copy"),
                 ),
         )
-}
-
-#[derive(Clone, Copy)]
-enum ThemeField {
-    Color,
-    Font,
-}
-
-fn theme_field(
-    b: &mut BuildCx<'_>,
-    app: App,
-    label: &'static str,
-    get: fn(&CodexThemeSpec) -> String,
-    set: fn(&mut CodexThemeSpec, String),
-    kind: ThemeField,
-) -> El {
-    let draft = b.signal(String::new());
-    b.watch(
-        move |r| active(r, app, get),
-        move |w, value, _| w.set(draft, value.clone()),
-    );
-    let save = move |w: &mut WriteCx<'_>| {
-        let value = w.get(draft).trim().to_owned();
-        if matches!(kind, ThemeField::Color) && hex_rgb(&value).is_none() {
-            app.report(w, "Use a #RRGGBB color");
-        } else {
-            edit_theme(w, app, |spec| set(spec, value));
-        }
-    };
-    row()
-        .gap(10.0)
-        .align(AlignItems::Center)
-        .child(text(label).w(90.0).shrink(0.0))
-        .child(
-            text_field(draft.into())
-                .label(label)
-                .placeholder(if matches!(kind, ThemeField::Color) {
-                    "#RRGGBB"
-                } else {
-                    "System default"
+        .child(show(
+            move |r| r.with(status, Option::is_some),
+            move |_| {
+                text(bind(move |r| {
+                    r.get(status).map_or_else(String::new, |result| {
+                        result.map(str::to_owned).unwrap_or_else(|error| error)
+                    })
+                }))
+                .live(Live::Polite)
+                .text_size(12.0)
+                .text_color(move |r: &mut ReadCx<'_>| {
+                    let invalid =
+                        r.with(status, |state| state.as_ref().is_some_and(Result::is_err));
+                    app.color(
+                        r,
+                        if invalid {
+                            ColorToken::Danger
+                        } else {
+                            ColorToken::TextMuted
+                        },
+                    )
                 })
-                .on_submit(save)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(action("Apply", save))
+            },
+        ))
 }
 
 fn font(value: String) -> Option<String> {
@@ -324,25 +1058,26 @@ fn credentials(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .gap(8.0)
         .child(
-            text_field(model)
+            style_control(app, text_field(model))
                 .label("Model identifier")
                 .placeholder("provider/model"),
         )
-        .child(each(names, |_, _, row| {
-            text(bind(move |r| row.read(r).unwrap_or_default())).text_color(ColorToken::TextMuted)
+        .child(each(names, move |_, _, row| {
+            text(bind(move |r| row.read(r).unwrap_or_default()))
+                .text_color(themed_color(app, ColorToken::TextMuted))
         }))
         .child(
-            text_field(name.into())
+            style_control(app, text_field(name.into()))
                 .label("Vault key")
                 .placeholder("Secret name"),
         )
         .child(
-            text_field(secret.into())
+            style_control(app, text_field(secret.into()))
                 .label("Secret value")
                 .placeholder("Secret value")
                 .secure(true),
         )
-        .child(action("Save credential", move |w| {
+        .child(settings_action(app, "Save credential", move |w| {
             let name = w.get(name).trim().to_owned();
             let value = w.get(secret);
             if name.is_empty() || value.is_empty() {
@@ -403,7 +1138,7 @@ fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
     });
     col()
         .gap(8.0)
-        .child(each(list, |_, _, entry| {
+        .child(each(list, move |_, _, entry| {
             text(bind(move |r| {
                 entry.with(r, |value| {
                     value
@@ -411,14 +1146,14 @@ fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                         .unwrap_or_default()
                 })
             }))
-            .text_color(ColorToken::TextMuted)
+            .text_color(themed_color(app, ColorToken::TextMuted))
         }))
         .child(
-            text_field(path.into())
+            style_control(app, text_field(path.into()))
                 .label("Workspace directory")
                 .placeholder("/path/to/project"),
         )
-        .child(action("Register workspace", move |w| {
+        .child(settings_action(app, "Register workspace", move |w| {
             let path = PathBuf::from(w.get(path).trim());
             if !path.is_absolute() {
                 app.report(w, "Enter an absolute workspace path");
@@ -450,18 +1185,18 @@ fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 col()
                     .gap(8.0)
                     .child(
-                        text_area(direct.into())
+                        style_control(app, text_area(direct.into()))
                             .rows(1, 3)
                             .label("Direct addresses")
                             .placeholder("Direct socket addresses, one per line"),
                     )
                     .child(
-                        text_area(relays.into())
+                        style_control(app, text_area(relays.into()))
                             .rows(1, 3)
                             .label("Relay URLs")
                             .placeholder("Relay URLs, one per line"),
                     )
-                    .child(action("Save remote workspace", move |w| {
+                    .child(settings_action(app, "Save remote workspace", move |w| {
                         let Some(workspace) = w.get(app.workspace) else {
                             return;
                         };
@@ -532,7 +1267,7 @@ fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                 move |_| {
                     row()
                         .gap(4.0)
-                        .child(action("Sync", move |w| {
+                        .child(settings_action(app, "Sync", move |w| {
                             if let Some(device) = w.get(device) {
                                 let runtime = app.runtime(w);
                                 app.run(
@@ -547,7 +1282,7 @@ fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                                 );
                             }
                         }))
-                        .child(action("Revoke", move |w| {
+                        .child(settings_action(app, "Revoke", move |w| {
                             let Some(device) = w.get(device) else {
                                 return;
                             };
@@ -575,12 +1310,12 @@ fn devices(b: &mut BuildCx<'_>, app: App) -> El {
             ))
         }))
         .child(
-            text_area(request.into())
+            style_control(app, text_area(request.into()))
                 .rows(2, 3)
                 .label("Device enrollment request")
                 .placeholder("Paste a device enrollment request"),
         )
-        .child(action("Add device", move |w| {
+        .child(settings_action(app, "Add device", move |w| {
             let request = match serde_json::from_str(&w.get(request)) {
                 Ok(request) => request,
                 Err(_) => {
@@ -599,7 +1334,7 @@ fn devices(b: &mut BuildCx<'_>, app: App) -> El {
         .child(show(
             move |r| r.get(grant).is_some(),
             move |_| {
-                action("Copy device grant", move |w| {
+                settings_action(app, "Copy device grant", move |w| {
                     if let Some(text) = w.get(grant) {
                         w.request_service(ServiceRequest::WriteClipboardText { text }, |_, _| {});
                     }

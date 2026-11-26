@@ -33,7 +33,8 @@ use octoii_runtime::{
 use crate::{
     App, BrowserNavigation,
     panel::{self, TabKey},
-    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED},
+    syntax::{self, Language},
+    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED, ThemeVariant, WELL},
 };
 
 pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) -> El {
@@ -235,6 +236,15 @@ fn code(label: impl IntoText) -> El {
         .text_wrap(TextWrap::None)
 }
 
+fn source_code(label: impl IntoText, app: App) -> El {
+    code(label).style_with(move |r, style| style.text_family(app.code_family(r)))
+}
+
+fn code_variant(r: &mut ReadCx<'_>, app: App) -> ThemeVariant {
+    let system = r.get(app.system);
+    r.with(app.theme, |theme| theme.active(system).variant)
+}
+
 fn selectable_row(content: El) -> El {
     button_part(content, ControlSize::Sm, Variant::Ghost)
         .min_w(0)
@@ -399,6 +409,7 @@ fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffSource) -> E
         .min_h(0)
         .child(
             toolbar()
+                .min_h(36)
                 .child(scope)
                 .child(spacer())
                 .child(keyed(
@@ -443,6 +454,7 @@ fn scope_menu(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let read_thread = thread.clone();
     let trigger = selectable_row(
         row()
+            .align(AlignItems::Center)
             .gap(5)
             .child(
                 text(bind(move |r| {
@@ -554,6 +566,7 @@ fn diff_body(
             col()
                 .test_id("panel-diff-files")
                 .max_h(134)
+                .p(4)
                 .overflow_y(Overflow::Scroll)
                 .children(visible.into_iter().map(|index| {
                     let file = &paths.files[index];
@@ -563,10 +576,17 @@ fn diff_body(
                     selectable_row(
                         row()
                             .w(rel(1.0))
+                            .align(AlignItems::Center)
                             .gap(6)
-                            .child(icon(icons::FILE_DIFF.into()).size(13).a11y_hidden())
+                            .child(
+                                icon(icons::FILE_DIFF.into())
+                                    .size(13)
+                                    .text_color(ColorToken::TextMuted)
+                                    .a11y_hidden(),
+                            )
                             .child(
                                 text(file.path.clone())
+                                    .text_size(FontSizeToken::Sm)
                                     .min_w(0)
                                     .grow(1.)
                                     .text_overflow(TextOverflow::Ellipsis),
@@ -574,6 +594,8 @@ fn diff_body(
                             .child(text(format!("+{}", file.added)).text_color(DIFF_ADDED))
                             .child(text(format!("−{}", file.removed)).text_color(DIFF_REMOVED)),
                     )
+                    .px(6)
+                    .py(0)
                     .test_id(format!("panel-diff-file-{}", file.path))
                     .style_with(move |r, style| {
                         if r.get(picked) == index {
@@ -621,6 +643,7 @@ struct LineComment {
 struct DiffReader {
     owner: ViewOwner,
     path: String,
+    language: Language,
     comparison: String,
     comment: Signal<Option<LineComment>>,
     draft: Signal<String>,
@@ -647,6 +670,7 @@ fn diff_file(
     let reader = Arc::new(DiffReader {
         owner,
         path: file.path.clone(),
+        language: Language::from_path(&file.path),
         comparison,
         comment,
         draft,
@@ -757,14 +781,16 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
     let Some(line) = line else {
         return el().min_w(0).min_h(23).bg(ColorToken::Surface);
     };
+    let app = reader.owner.app;
     if line.kind == DiffLineKind::Header {
-        return code(line.text)
+        return source_code(line.text, app)
             .test_id(format!("panel-diff-hunk-{index}"))
             .min_w(0)
-            .py(4)
+            .min_h(23)
+            .py(3)
             .px(10)
             .text_color(ColorToken::TextMuted)
-            .bg(ColorToken::Surface);
+            .style_with(move |r, style| style.bg(app.color(r, WELL)));
     }
     let number = |line: Option<u64>| line.map(|value| value.to_string()).unwrap_or_default();
     let (old, new, anchor, side) = match column {
@@ -790,13 +816,15 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
                 || matches!(column, DiffColumn::Old) == (index == 0);
             visible.then(|| {
                 code(number)
-                    .w(32)
+                    .w(28)
                     .shrink(0.)
                     .text_align(TextAlign::End)
                     .text_color(ColorToken::TextMuted)
                     .a11y_hidden()
             })
         });
+    let language = reader.language;
+    let source = line.text.clone();
     let visual = row()
         .align(AlignItems::Center)
         .gap(5)
@@ -806,7 +834,15 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
         .overflow_x(Overflow::Hidden)
         .children(numbers)
         .child(code(sign).w(12).shrink(0.).text_color(color).a11y_hidden())
-        .child(code(line.text.clone()).text_color(color).grow(1.).min_w(0));
+        .child(
+            source_code(
+                bind(move |r| syntax::highlight(&source, language, code_variant(r, app))),
+                app,
+            )
+            .text_color(color)
+            .grow(1.)
+            .min_w(0),
+        );
     let Some(number) = anchor else { return visual };
     let part = if matches!(column, DiffColumn::Old) || line.kind == DiffLineKind::Removed {
         "old"
@@ -827,9 +863,14 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
         .px(6)
         .py(0)
         .min_h(23)
+        .rounded(0)
         .justify(JustifyContent::Start)
         .test_id(format!("panel-diff-line-{side}-{index}"))
         .label(format!("Comment on {part} line {number}"))
+        .style_with(move |r, style| match color {
+            DIFF_ADDED | DIFF_REMOVED => style.bg(app.color(r, color).multiply_alpha(0.11)),
+            _ => style,
+        })
         .on_press(move |w| {
             let anchor = ViewAnchor::Lines {
                 start: number,
@@ -1089,6 +1130,7 @@ fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         .min_w(0)
         .child(
             toolbar()
+                .min_h(36)
                 .child(
                     icon_button(icons::FOLDER, "Toggle file tree")
                         .test_id("panel-files-tree-toggle")
@@ -1183,12 +1225,13 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
         viewport()
             .test_id("panel-file-tree")
             .label("Workspace file tree")
+            .p(4)
             .min_h(120)
             .max_h(170),
     )
     .child(tree.virtual_rows(
         VirtualOptions {
-            estimated_row_height: 26.0,
+            estimated_row_height: 24.0,
             ..VirtualOptions::default()
         },
         move |b, path, row_details| {
@@ -1202,8 +1245,12 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
             let thread = thread.clone();
             let content = selectable_row(
                 row()
-                    .gap(5)
-                    .child(el().w((details.depth * 14) as f32).shrink(0.).a11y_hidden())
+                    .align(AlignItems::Center)
+                    .gap(6)
+                    .children(
+                        (details.depth > 0)
+                            .then(|| el().w((details.depth * 14) as f32).shrink(0.).a11y_hidden()),
+                    )
                     .child(keyed(
                         move |r| {
                             if !is_branch {
@@ -1223,13 +1270,22 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
                                 }
                                 .into(),
                             )
-                            .size(14)
+                            .size(13)
+                            .text_color(ColorToken::TextMuted)
                             .a11y_hidden()
                         },
                     ))
-                    .child(text(label).text_overflow(TextOverflow::Ellipsis).min_w(0)),
+                    .child(
+                        text(label)
+                            .text_size(FontSizeToken::Sm)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .min_w(0),
+                    ),
             )
             .w(rel(1.0))
+            .px(6)
+            .py(0)
+            .min_h(24)
             .test_id(format!("panel-file-tree-{path}"))
             .style_with(move |r, style| {
                 if app.panel.file(r, &thread).as_ref() == Some(&active) {
@@ -1309,8 +1365,14 @@ fn file_lines(
     if text.is_empty() {
         return status("Empty file");
     }
-    let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
-    let max = lines.len() as u64;
+    let max = text.lines().count() as u64;
+    let app = owner.app;
+    let language = Language::from_path(&path);
+    let source = Arc::<str>::from(text);
+    let selected_source = source.clone();
+    let variant = b.memo(move |r| code_variant(r, app));
+    let painted =
+        b.memo(move |r| Arc::new(syntax::highlight_lines(&source, language, r.get(variant))));
     let initial = b
         .read(|r| owner.app.panel.anchor(r, &owner.thread, &owner.key))
         .unwrap_or_else(|| initial.clone());
@@ -1321,14 +1383,7 @@ fn file_lines(
         _ => None,
     });
     let row_owner = owner.clone();
-    let copy_lines = Arc::new(lines);
-    let selected_lines = copy_lines.clone();
-    let content = b.list_from(
-        copy_lines
-            .iter()
-            .enumerate()
-            .map(|(index, text)| (index as u64 + 1, text.clone())),
-    );
+    let content = b.list_from((1..=max).map(|line| (line, ())));
     let scroll_id = "panel-file-content";
     let jump_to = b.read(|r| r.get(range));
     if let Some((start, _)) = jump_to.filter(|(start, _)| *start > 1) {
@@ -1358,7 +1413,10 @@ fn file_lines(
                             };
                             let from = (start - 1) as usize;
                             let to = end as usize;
-                            let excerpt = excerpt(&selected_lines[from..to], 12 * 1024);
+                            let excerpt = excerpt(
+                                selected_source.lines().skip(from).take(to - from),
+                                12 * 1024,
+                            );
                             owner.stage_text(
                                 w,
                                 ViewKind::File,
@@ -1375,7 +1433,7 @@ fn file_lines(
                 estimated_row_height: 23.0,
                 ..VirtualOptions::default()
             },
-            move |_, line, value| {
+            move |_, line, _| {
                 let line = *line;
                 let owner = row_owner.clone();
                 button_part(
@@ -1390,9 +1448,14 @@ fn file_lines(
                                 .a11y_hidden(),
                         )
                         .child(
-                            code(bind(move |r| value.read(r).unwrap_or_default()))
-                                .min_w(0)
-                                .grow(1.),
+                            source_code(
+                                bind(move |r| {
+                                    r.with(painted, |lines| lines[(line - 1) as usize].clone())
+                                }),
+                                app,
+                            )
+                            .min_w(0)
+                            .grow(1.),
                         ),
                     ControlSize::Sm,
                     Variant::Ghost,
@@ -2405,7 +2468,7 @@ fn prefix(text: &str, limit: usize) -> &str {
     &text[..text.floor_char_boundary(limit)]
 }
 
-fn excerpt(lines: &[String], limit: usize) -> String {
+fn excerpt<'a>(lines: impl IntoIterator<Item = &'a str>, limit: usize) -> String {
     let mut text = String::new();
     for line in lines {
         if text.len() == limit {
@@ -2467,7 +2530,7 @@ mod tests {
 
     #[test]
     fn frozen_evidence_respects_unicode_boundaries() {
-        assert_eq!(excerpt(&["héllo".into(), "world".into()], 2), "h");
-        assert_eq!(excerpt(&["héllo".into(), "world".into()], 7), "héllo\n");
+        assert_eq!(excerpt(["héllo", "world"], 2), "h");
+        assert_eq!(excerpt(["héllo", "world"], 7), "héllo\n");
     }
 }

@@ -1,13 +1,10 @@
 use std::{collections::BTreeMap, future::Future, path::PathBuf, sync::Arc, time::Duration};
 
 use octara::prelude::*;
-use octara_kit::{
-    ButtonVariant, DialogOptions, Size as ControlSize, button, dialog, headless::DialogState,
-    splitter, text_field,
-};
+use octara_kit::{ButtonVariant, Size as ControlSize, button, headless::DialogState, splitter};
 use octoii_core::{
-    agent::{AgentPhase, ApprovalResolution, InboxItem, MessagePart, UserMessage},
-    llm::InputContent,
+    agent::{AgentPhase, ApprovalResolution, InboxItem, MessagePart, ThreadEvent, UserMessage},
+    llm::{InputContent, ReasoningEffort},
     permissions::Mode,
     view::ViewRef,
 };
@@ -52,6 +49,64 @@ pub(crate) struct Attachment {
     pub content: InputContent,
 }
 
+#[derive(Clone)]
+pub(crate) enum DraftFile {
+    Path(PathBuf),
+    Picked(Arc<PickedFile>),
+}
+
+impl DraftFile {
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Path(path) => path.file_name().map_or_else(
+                || "Attachment".into(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            Self::Picked(file) => file.name.clone(),
+        }
+    }
+
+    async fn attach(
+        self,
+        runtime: &RuntimeHandle,
+        thread: &str,
+    ) -> octoii_runtime::Result<Attachment> {
+        let name = self.name();
+        let content = match self {
+            Self::Path(path) => runtime.attach_path(thread, path).await?,
+            Self::Picked(file) => {
+                let file = Arc::unwrap_or_clone(file);
+                runtime
+                    .attach_file(thread, file.name, file.media_type, file.bytes)
+                    .await?
+            }
+        };
+        Ok(Attachment { name, content })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QueuedMessage {
+    id: u64,
+    after: Option<u64>,
+    message: UserMessage,
+}
+
+impl QueuedMessage {
+    pub(crate) fn summary(&self) -> String {
+        self.message
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                MessagePart::Content(InputContent::InputText { text }) if !text.is_empty() => {
+                    Some(text.trim().to_owned())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "Attachments".into())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct App {
     runtime: Signal<RuntimeHandle>,
@@ -65,12 +120,15 @@ pub(crate) struct App {
     pub panel_open: Signal<bool>,
     pub panel_filled: Signal<bool>,
     pub panel: PanelState,
-    pub details_open: Signal<bool>,
+    pub details_float: Signal<bool>,
     pub commands_open: Signal<bool>,
+    pub settings_open: Signal<bool>,
     pub draft: Signal<String>,
     drafts: Signal<BTreeMap<String, String>>,
     pub references: Signal<BTreeMap<String, Vec<ViewRef>>>,
     pub attachments: Signal<BTreeMap<String, Vec<Attachment>>>,
+    pub queued: Signal<BTreeMap<String, Vec<QueuedMessage>>>,
+    queue_seq: Signal<u64>,
     pub models: Signal<Vec<ModelInfo>>,
     pub model: Signal<String>,
     pub mode: Signal<Mode>,
@@ -81,9 +139,12 @@ pub(crate) struct App {
     pub launch_agent: Signal<Option<bool>>,
     pub last_sync: Signal<Option<String>>,
     error: Signal<Option<String>>,
-    creating: Signal<bool>,
-    title: Signal<String>,
-    new_model: Signal<String>,
+    pub new_draft: Signal<String>,
+    pub new_model: Signal<String>,
+    pub new_mode: Signal<Mode>,
+    pub new_files: Signal<Vec<DraftFile>>,
+    pub sending_new: Signal<bool>,
+    pub saving_effort: Signal<bool>,
 }
 
 impl App {
@@ -117,12 +178,15 @@ impl App {
             panel_open: b.persisted("octoii.panel-open", || false),
             panel_filled: b.persisted("octoii.panel-filled", || false),
             panel: PanelState::new(b),
-            details_open: b.signal(false),
+            details_float: b.persisted("octoii.details-float", || true),
             commands_open: b.signal(false),
+            settings_open: b.signal(false),
             draft: b.persisted("octoii.composer", String::new),
             drafts: b.persisted("octoii.drafts", BTreeMap::new),
             references: b.persisted("octoii.references", BTreeMap::new),
             attachments: b.signal(BTreeMap::new()),
+            queued: b.signal(BTreeMap::new()),
+            queue_seq: b.signal(0),
             models: b.signal(RuntimeHandle::models()),
             model: b.signal(model.clone()),
             mode: b.signal(Mode::Default),
@@ -133,9 +197,12 @@ impl App {
             launch_agent: b.signal(launch_agent),
             last_sync: b.signal(None),
             error: b.signal(None),
-            creating: b.signal(false),
-            title: b.signal(String::new()),
+            new_draft: b.persisted("octoii.new-draft", String::new),
             new_model: b.signal(model),
+            new_mode: b.signal(Mode::Default),
+            new_files: b.signal(Vec::new()),
+            sending_new: b.signal(false),
+            saving_effort: b.signal(false),
         };
         b.watch(
             move |r| r.get(compact),
@@ -179,24 +246,15 @@ impl App {
         let initial = runtime.reactive().snapshot();
         let selection = b
             .sample(app.current)
-            .filter(|id| initial.catalog.threads.contains_key(id))
-            .or_else(|| {
-                initial
-                    .catalog
-                    .threads
-                    .values()
-                    .filter(|t| !t.archived)
-                    .max_by_key(|t| t.updated_hlc)
-                    .map(|thread| thread.id.clone())
-            });
-        if let Some(id) = selection {
-            b.spawn("Restore thread selection", move |task| async move {
-                task.write(|w| {
-                    w.set_if_changed(app.current, Some(id.clone()));
+            .filter(|id| initial.catalog.threads.contains_key(id));
+        b.spawn("Restore thread selection", move |task| async move {
+            task.write(|w| {
+                w.set_if_changed(app.current, selection.clone());
+                if let Some(id) = selection {
                     app.open_selection(w, &id);
-                });
+                }
             });
-        }
+        });
         b.watch(
             move |r| {
                 let id = r.get(app.current)?;
@@ -273,14 +331,41 @@ impl App {
     }
 
     pub fn navigate(&self, w: &mut WriteCx<'_>, section: Section) {
+        if section == Section::Settings {
+            w.set(self.settings_open, true);
+            return;
+        }
+        w.set_if_changed(self.settings_open, false);
         w.set(self.section, section);
         if section != Section::Thread {
             w.set(self.panel_open, false);
-            w.set(self.details_open, false);
         }
         if w.get(self.compact) {
             w.set(self.sidebar_open, false);
         }
+    }
+
+    fn stash_draft(&self, w: &mut WriteCx<'_>) {
+        if let Some(thread) = w.get(self.current) {
+            let draft = w.get(self.draft);
+            w.update(self.drafts, |drafts| {
+                drafts.insert(thread, draft);
+            });
+        }
+    }
+
+    fn begin_new(&self, w: &mut WriteCx<'_>) {
+        self.stash_draft(w);
+        self.navigate(w, Section::Thread);
+        let catalog = w.get(self.data.catalog);
+        if w.get(self.current).is_some() {
+            w.set(self.new_model, catalog.preferences.model().to_owned());
+            w.set(self.new_mode, Mode::Default);
+        }
+        w.set(self.current, None);
+        w.set(self.panel_open, false);
+        w.set(self.panel_filled, false);
+        w.request_command_after_commit("octoii.focus");
     }
 
     pub fn select(&self, w: &mut WriteCx<'_>, id: &str) {
@@ -288,19 +373,13 @@ impl App {
         if w.get(self.current).as_deref() == Some(id) {
             return;
         }
-        if let Some(previous) = w.get(self.current) {
-            let draft = w.get(self.draft);
-            w.update(self.drafts, |drafts| {
-                drafts.insert(previous, draft);
-            });
-        }
+        self.stash_draft(w);
         let draft = w.read(|r| {
             r.with(self.drafts, |drafts| {
                 drafts.get(id).cloned().unwrap_or_default()
             })
         });
         w.set(self.draft, draft);
-        w.set(self.details_open, false);
         w.set(self.current, Some(id.to_owned()));
         self.open_selection(w, id);
     }
@@ -470,6 +549,24 @@ impl App {
         });
         let model = w.get(self.model);
         let mode = w.get(self.mode);
+        let queued = matches!(kind, SendKind::Queue).then(|| {
+            let id = w.get(self.queue_seq);
+            w.set(self.queue_seq, id + 1);
+            let after = current
+                .as_ref()
+                .and_then(|state| state.events.keys().next_back().copied());
+            w.update(self.queued, |queued| {
+                queued
+                    .entry(thread.clone())
+                    .or_default()
+                    .push(QueuedMessage {
+                        id,
+                        after,
+                        message: message.clone(),
+                    });
+            });
+            id
+        });
         let changed = current
             .and_then(|state| state.meta.clone())
             .is_some_and(|meta| (meta.model, meta.mode) != (model.clone(), mode));
@@ -500,21 +597,93 @@ impl App {
             if let Err(error) = result {
                 task.write(move |w| {
                     app.report(w, error);
-                    if w.get(app.current).as_deref() == Some(&thread) && w.get(app.draft).is_empty()
-                    {
-                        w.set(app.draft, draft);
-                    } else {
-                        w.update(app.drafts, |drafts| {
-                            drafts.entry(thread.clone()).or_insert(draft);
+                    if let Some(id) = queued {
+                        w.update(app.queued, |queued| {
+                            if let Some(entries) = queued.get_mut(&thread) {
+                                entries.retain(|entry| entry.id != id);
+                            }
                         });
                     }
-                    w.update(app.references, |stored| {
-                        stored.entry(thread.clone()).or_default().extend(references)
-                    });
-                    w.update(app.attachments, |stored| {
-                        stored.entry(thread).or_default().extend(files)
-                    });
+                    app.restore_draft(w, thread, draft, references, files);
                 });
+            }
+        });
+    }
+
+    fn restore_draft(
+        &self,
+        w: &mut WriteCx<'_>,
+        thread: String,
+        draft: String,
+        references: Vec<ViewRef>,
+        files: Vec<Attachment>,
+    ) {
+        if w.get(self.current).as_deref() == Some(&thread) && w.get(self.draft).is_empty() {
+            w.set(self.draft, draft);
+        } else {
+            w.update(self.drafts, |drafts| {
+                drafts.entry(thread.clone()).or_insert(draft);
+            });
+        }
+        if !references.is_empty() {
+            w.update(self.references, |stored| {
+                stored.entry(thread.clone()).or_default().extend(references)
+            });
+        }
+        if !files.is_empty() {
+            w.update(self.attachments, |stored| {
+                stored.entry(thread).or_default().extend(files)
+            });
+        }
+    }
+
+    pub(crate) fn reconcile_queue(&self, w: &mut WriteCx<'_>, thread: &str) {
+        let Some(state) = w.read(|r| self.data.thread(r, thread)) else {
+            return;
+        };
+        if !w.with(self.queued, |queued| {
+            queued
+                .get(thread)
+                .is_some_and(|entries| !entries.is_empty())
+        }) {
+            return;
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        w.update(self.queued, |queued| {
+            let entries = queued.get_mut(thread).expect("queued thread");
+            let start = entries.iter().map(|entry| entry.after).min().flatten();
+            for (&seq, event) in state
+                .events
+                .range((start.map_or(Unbounded, Excluded), Unbounded))
+            {
+                match event.as_ref() {
+                    ThreadEvent::UserMessage {
+                        parts,
+                        sender_device,
+                        ..
+                    } => {
+                        if let Some(index) = entries.iter().position(|entry| {
+                            entry.after.is_none_or(|watermark| seq > watermark)
+                                && entry.message.sender_device == *sender_device
+                                && same_parts(&entry.message.parts, parts)
+                        }) {
+                            entries.remove(index);
+                        }
+                    }
+                    ThreadEvent::TurnCancelled => entries
+                        .retain(|entry| entry.after.is_some_and(|watermark| seq <= watermark)),
+                    _ => {}
+                }
+                if entries.is_empty() {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                queued.remove(thread);
+            } else if let Some(last) = state.events.keys().next_back() {
+                for entry in entries {
+                    entry.after = entry.after.max(Some(*last));
+                }
             }
         });
     }
@@ -567,42 +736,144 @@ impl App {
         w.update(self.theme, |theme| theme.appearance = appearance);
     }
 
-    fn create(&self, w: &mut WriteCx<'_>) {
-        let title = w.get(self.title);
-        let model = w.get(self.new_model);
-        let mode = w.get(self.mode);
-        let workspace = w.get(self.workspace);
-        if title.trim().is_empty() || model.trim().is_empty() {
+    pub(crate) fn set_effort(&self, w: &mut WriteCx<'_>, model: String, effort: ReasoningEffort) {
+        if model.trim().is_empty() || w.get(self.saving_effort) {
             return;
         }
-        w.set(self.creating, false);
         let runtime = self.runtime(w);
         let app = *self;
-        self.run(
-            w,
-            "New thread",
-            async move {
-                match workspace {
-                    Some(workspace) => {
-                        runtime
-                            .create_thread_in_workspace(title, model, workspace, mode)
-                            .await
-                    }
-                    None => {
-                        runtime
-                            .create_thread(NewThread {
-                                title,
-                                model,
-                                mode,
-                                workspace: None,
-                            })
-                            .await
+        w.set(self.saving_effort, true);
+        w.spawn_in(self.scope, "Set reasoning effort", move |task| async move {
+            let result = runtime.set_model_defaults(model, Some(effort)).await;
+            task.write(|w| {
+                w.set(app.saving_effort, false);
+                if let Err(error) = result {
+                    app.report(w, error);
+                }
+            });
+        });
+    }
+
+    pub(crate) fn send_new(&self, w: &mut WriteCx<'_>) {
+        if w.get(self.sending_new) {
+            return;
+        }
+        let draft = w.get(self.new_draft);
+        let pending = w.get(self.new_files);
+        let model = w.get(self.new_model);
+        let mode = w.get(self.new_mode);
+        let workspace = w.get(self.workspace);
+        if (draft.trim().is_empty() && pending.is_empty()) || model.trim().is_empty() {
+            return;
+        }
+        let title = draft_title(&draft, pending.first());
+        w.set(self.sending_new, true);
+        let runtime = self.runtime(w);
+        let app = *self;
+        w.spawn_in(self.scope, "Start thread", move |task| async move {
+            let created = match workspace {
+                Some(workspace) => {
+                    runtime
+                        .create_thread_in_workspace(title, model, workspace, mode)
+                        .await
+                }
+                None => {
+                    runtime
+                        .create_thread(NewThread {
+                            title,
+                            model,
+                            mode,
+                            workspace: None,
+                        })
+                        .await
+                }
+            };
+            let summary = match created {
+                Ok(summary) => summary,
+                Err(error) => {
+                    task.write(|w| {
+                        w.set(app.sending_new, false);
+                        app.report(w, error);
+                    });
+                    return;
+                }
+            };
+            let mut files = Vec::new();
+            let mut failed = Vec::new();
+            let mut attachment_error = None;
+            for file in pending {
+                match file.clone().attach(&runtime, &summary.id).await {
+                    Ok(attachment) => files.push(attachment),
+                    Err(error) => {
+                        failed.push(file);
+                        attachment_error = Some(error);
                     }
                 }
-            },
-            move |w, summary| app.select(w, &summary.id),
-        );
+            }
+            task.write(|w| {
+                w.set(app.new_draft, String::new());
+                w.set(app.new_files, failed);
+                w.set(app.sending_new, false);
+                if w.get(app.current).is_none() && w.get(app.section) == Section::Thread {
+                    app.select(w, &summary.id);
+                }
+            });
+            if let Some(error) = attachment_error {
+                task.write(|w| {
+                    app.report(w, error);
+                    app.restore_draft(w, summary.id, draft, Vec::new(), files);
+                });
+                return;
+            }
+            let mut parts = Vec::new();
+            if !draft.trim().is_empty() {
+                parts.push(MessagePart::Content(InputContent::text(draft.clone())));
+            }
+            parts.extend(
+                files
+                    .iter()
+                    .map(|file| MessagePart::Content(file.content.clone())),
+            );
+            let message = UserMessage {
+                parts,
+                active_view: None,
+                sender_device: runtime.device_id(),
+            };
+            if let Err(error) = runtime.submit(&summary.id, message).await {
+                task.write(|w| {
+                    app.report(w, error);
+                    app.restore_draft(w, summary.id, draft, Vec::new(), files);
+                });
+            }
+        });
     }
+}
+
+fn same_parts(left: &[MessagePart], right: &[MessagePart]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| match (left, right) {
+                (MessagePart::Content(left), MessagePart::Content(right)) => left == right,
+                (MessagePart::ViewRef(left), MessagePart::ViewRef(right)) => left == right,
+                _ => false,
+            })
+}
+
+fn draft_title(draft: &str, file: Option<&DraftFile>) -> String {
+    let line = draft
+        .trim()
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .or_else(|| file.map(DraftFile::name))
+        .unwrap_or_else(|| "New thread".into());
+    line.char_indices().nth(68).map_or_else(
+        || line.clone(),
+        |(end, _)| format!("{}…", line[..end].trim_end()),
+    )
 }
 
 pub(crate) fn root(
@@ -613,7 +884,7 @@ pub(crate) fn root(
     system: ThemeVariant,
 ) -> View {
     let app = App::new(b, runtime, platform, theme, system);
-    let panel_width = b.persisted("octoii.panel-width", || 430.0_f32);
+    let panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
     let viewport = b.viewport();
     let width = b.binding(
         move |r| -r.get(panel_width),
@@ -675,12 +946,7 @@ pub(crate) fn root(
                 .text_color(app.color(r, ColorToken::Text))
                 .text_family(family)
         })
-        .on_command("octoii.new", move |w| {
-            w.set(app.title, String::new());
-            let model = w.get(app.data.catalog).preferences.model().to_owned();
-            w.set(app.new_model, model);
-            w.set(app.creating, true);
-        })
+        .on_command("octoii.new", move |w| app.begin_new(w))
         .on_command("octoii.commands", move |w| {
             w.update(app.commands_open, |open| *open = !*open)
         })
@@ -716,7 +982,7 @@ pub(crate) fn root(
                 .min_h(0.0)
                 .child(show(
                     move |r| r.get(app.sidebar_open) && !r.get(app.compact),
-                    move |b| crate::sidebar::sidebar(b, app).w(246.0).shrink(0.0).h(FILL),
+                    move |b| crate::sidebar::sidebar(b, app).w(256.0).shrink(0.0).h(FILL),
                 ))
                 .child(show(
                     move |r| {
@@ -732,7 +998,6 @@ pub(crate) fn root(
                                 move |r| format!("{:?}", r.get(app.section)),
                                 move |b, section| match section.as_str() {
                                     "Triage" => crate::triage::triage(b, app),
-                                    "Settings" => crate::settings::settings(b, app),
                                     "Automations" => crate::settings::automations(b, app),
                                     "Integrations" => crate::settings::integrations(b, app),
                                     _ => crate::thread::conversation(b, app),
@@ -799,7 +1064,7 @@ pub(crate) fn root(
                     })
             },
         ))
-        .child(new_thread(b, app))
+        .child(crate::settings::settings_modal(b, app))
         .child(crate::palette::palette(b, app))
         .into()
 }
@@ -854,48 +1119,4 @@ fn compact_sidebar(b: &mut BuildCx<'_>, app: App) -> View {
             },
         )
         .into()
-}
-
-fn new_thread(b: &mut BuildCx<'_>, app: App) -> View {
-    let open = b.binding(
-        move |r| r.get(app.creating),
-        move |w, open| w.set(app.creating, open),
-    );
-    dialog(
-        "new-thread",
-        "New thread",
-        open,
-        DialogOptions::default(),
-        move |b| {
-            let title = b.binding(
-                move |r| r.get(app.title),
-                move |w, title| w.set(app.title, title),
-            );
-            let model = b.binding(
-                move |r| r.get(app.new_model),
-                move |w, model| w.set(app.new_model, model),
-            );
-            col()
-                .gap(10.0)
-                .child(
-                    text_field(title)
-                        .test_id("new-thread-title")
-                        .label("Title")
-                        .placeholder("Thread title")
-                        .autofocus(),
-                )
-                .child(
-                    text_field(model)
-                        .test_id("new-thread-model")
-                        .label("Model")
-                        .placeholder("provider/model"),
-                )
-                .child(crate::settings::workspace_picker(b, app))
-                .child(
-                    button("Create thread", ControlSize::Md, ButtonVariant::Primary)
-                        .test_id("create-thread")
-                        .on_press(move |w| app.create(w)),
-                )
-        },
-    )
 }

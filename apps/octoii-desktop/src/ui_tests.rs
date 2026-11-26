@@ -27,7 +27,8 @@ use octoii_ai::{
 use octoii_core::{
     agent::{ApprovalDecision, MessagePart, ThreadEvent},
     llm::{
-        Body, Credential, CredentialStore, Credentials, MockTransport, Transport, TransportError,
+        Body, Credential, CredentialStore, Credentials, MockTransport, ReasoningEffort, Transport,
+        TransportError,
     },
     permissions::Mode,
     view::{ViewAnchor, ViewEvidence, ViewKind, ViewRef},
@@ -56,6 +57,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         let notes = create_thread(&runtime, &model, "Architecture notes", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
+        assert!(ui.has("new-thread-page"));
         ui.press(&sidebar_id(&planner));
         ui.wait_for_title("Release planner").await;
         ui.press(&sidebar_id(&notes));
@@ -67,11 +69,14 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         ui.wait_for_title("Release planner").await;
         assert!(!ui.has("command-palette"));
 
-        ui.press("thread-details");
+        ui.wait_for_node("thread-details-float").await;
         assert!(ui.has("thread-details-float"));
         assert!(!ui.has("thread-details-popover"));
         ui.press("thread-details-close");
         assert!(!ui.has("thread-details-float"));
+        ui.press("thread-details");
+        assert!(ui.has("thread-details-float"));
+        ui.press("thread-details-close");
 
         ui.press("sidebar-peers");
         let connected = format!("Local socket connected · PID {}", std::process::id());
@@ -113,6 +118,106 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         ui.press("panel-hide");
         assert!(!ui.has("right-panel"));
 
+        ui.press("sidebar-settings");
+        ui.wait_for_node("settings").await;
+        assert!(ui.has("settings-search"));
+        assert!(ui.has("appearance-system"));
+        assert!(ui.has("conversation"));
+        ui.press("settings-close");
+        assert!(!ui.has("settings"));
+        ui.wait_for_title("Release planner").await;
+
+        ui.tap("sidebar-search");
+        ui.text("Architecture");
+        ui.wait_for("sidebar search narrows the thread list", |tree| {
+            node(tree, &sidebar_id(&notes)).is_some() && node(tree, &sidebar_id(&planner)).is_none()
+        })
+        .await;
+        ui.press("sidebar-search-clear");
+        assert!(ui.has(&sidebar_id(&planner)));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
+    let (release, gate) = oneshot::channel();
+    let transport = Arc::new(GatedTransport {
+        transport: MockTransport::default(),
+        gate: Mutex::new(Some(gate)),
+        gate_on_remaining: 1,
+    });
+    transport.transport.responses.lock().unwrap().extend([
+        assistant_reply(STREAMED),
+        assistant_reply("The queued follow-up was received."),
+    ]);
+    let (models, model) = fixture_models(transport);
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        runtime
+            .set_model_defaults(model, Some(ReasoningEffort::Low))
+            .await
+            .unwrap();
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        assert!(ui.has("new-thread-page"));
+        assert!(!ui.has("new-thread-title"));
+        assert!(has_text(&ui.snapshot(), "What should we work on?"));
+        ui.send("Plan the first task").await;
+        ui.wait_for_title("Plan the first task").await;
+        ui.wait_for_node("live-text").await;
+        assert!(!ui.has("new-thread-page"));
+        ui.command("octoii.focus");
+        ui.text("Remember the follow-up");
+        ui.key(Key::Enter, Modifiers::META);
+        ui.wait_for_node("composer-queued").await;
+        assert!(has_text(&ui.snapshot(), "Remember the follow-up"));
+        release.send(()).unwrap();
+        ui.wait_for("the first turn settles", |tree| {
+            node(tree, "live-text").is_none() && has_text(tree, STREAMED)
+        })
+        .await;
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "queued follow-up renders as a settled response",
+            |tree| {
+                node(tree, "composer-queued").is_none()
+                    && has_text(tree, "The queued follow-up was received.")
+            },
+        )
+        .await;
+
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let threads = reader.threads().await.unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "Plan the first task");
+        let history = reader.history(&threads[0].id).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|(_, event)| matches!(event, ThreadEvent::UserMessage { .. }))
+                .count(),
+            2
+        );
+        ui.command("octoii.focus");
+        ui.key(Key::Up, Modifiers::empty());
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Remember the follow-up")
+        );
+        ui.key(Key::Up, Modifiers::empty());
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Plan the first task")
+        );
+        ui.key(Key::Down, Modifiers::empty());
+        ui.key(Key::Down, Modifiers::empty());
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(""));
+        ui.key(Key::Char('n'), Modifiers::META);
+        assert!(ui.has("new-thread-page"));
+        assert!(ui.has(&sidebar_id(&threads[0].id)));
         ui.close();
         runtime.shutdown().await.unwrap();
     })
@@ -192,6 +297,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     let transport = Arc::new(GatedTransport {
         transport: MockTransport::default(),
         gate: Mutex::new(Some(gate)),
+        gate_on_remaining: 0,
     });
     transport.transport.responses.lock().unwrap().extend([
         response(tool_call(
@@ -215,33 +321,51 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         let status = runtime.daemon_status().await.unwrap();
         let thread = create_thread(&runtime, &model, "Resident turn", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
         ui.wait_for_title("Resident turn").await;
         ui.wait_for_model(&model).await;
         assert!(!ui.has("sidebar-needs-you"));
-        ui.send("Ask a question");
+        ui.send("Ask a question").await;
         ui.wait_for_node("ask-dock").await;
         assert!(!ui.has("composer"));
         assert!(has_text(&ui.snapshot(), "Continue this turn?"));
         ui.tap("ask-answer");
         ui.text("Continue.");
         ui.press("ask-allow");
-        advance_past_lease().await;
-        ui.wait_for("inline answer is resolved", |tree| {
-            has_text(tree, "Question answered.") && node(tree, "sidebar-needs-you").is_none()
-        })
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "inline answer is resolved",
+            |tree| {
+                has_text(tree, "Question answered.") && node(tree, "sidebar-needs-you").is_none()
+            },
+        )
         .await;
         assert!(!ui.has("ask-dock"));
 
-        ui.send("Request permission");
-        advance_past_lease().await;
-        ui.wait_for_node("ask-effect-0").await;
+        ui.send("Request permission").await;
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "tool approval is requested",
+            |tree| node(tree, "ask-effect-0").is_some(),
+        )
+        .await;
         assert!(!ui.has("composer"));
+        assert!(ui.has("thread-waiting"));
+        assert!(!ui.has("ask-effect-0-details"));
+        ui.press("ask-effect-0-details-toggle");
+        assert!(ui.has("ask-effect-0-details"));
+        ui.press("ask-effect-0-details-toggle");
+        assert!(!ui.has("ask-effect-0-details"));
         ui.press("sidebar-needs-you");
         ui.node(&format!("triage-request-{thread}"));
         ui.node("triage-evidence");
         ui.press("triage-allow");
-        advance_past_lease().await;
-        ui.wait_for_node("triage-empty").await;
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "tool approval clears the inbox",
+            |tree| node(tree, "triage-empty").is_some(),
+        )
+        .await;
         assert!(!ui.has("sidebar-needs-you"));
         ui.press("triage-close");
 
@@ -330,6 +454,17 @@ impl Default for FixturePlatform {
 impl octoii_ui::PlatformBridge for FixturePlatform {
     fn system_theme(&self) -> octoii_ui::theme::ThemeVariant {
         self.variant
+    }
+
+    fn load_theme(&self) -> Option<octoii_ui::theme::ThemeSettings> {
+        use octoii_ui::theme::{AppearanceMode, ThemeSettings, ThemeVariant};
+        Some(ThemeSettings {
+            appearance: match self.variant {
+                ThemeVariant::Light => AppearanceMode::Light,
+                ThemeVariant::Dark => AppearanceMode::Dark,
+            },
+            ..ThemeSettings::default()
+        })
     }
 }
 
@@ -511,16 +646,19 @@ impl Ui {
         }
     }
 
-    fn send(&mut self, message: &str) {
-        let target = self.snapshot().target;
-        self.act(
-            target,
-            AgentAction::MenuCommand {
-                name: "octoii.focus".into(),
-            },
-        );
+    async fn send(&mut self, message: &str) {
+        self.command("octoii.focus");
         self.text(message);
+        self.wait_for("the composer is ready to send", |tree| {
+            node(tree, "composer-send").is_some_and(|node| node.interactive)
+        })
+        .await;
         self.press("composer-send");
+    }
+
+    fn command(&mut self, name: &str) {
+        let target = self.snapshot().target;
+        self.act(target, AgentAction::MenuCommand { name: name.into() });
     }
 
     fn back(&mut self) {
@@ -532,8 +670,18 @@ impl Ui {
         }
     }
 
-    async fn wait_for(&mut self, description: &str, mut ready: impl FnMut(&TreeSnapshot) -> bool) {
-        let deadline = Instant::now() + UPDATE_TIMEOUT;
+    async fn wait_for(&mut self, description: &str, ready: impl FnMut(&TreeSnapshot) -> bool) {
+        self.wait_for_within(UPDATE_TIMEOUT, description, ready)
+            .await;
+    }
+
+    async fn wait_for_within(
+        &mut self,
+        duration: Duration,
+        description: &str,
+        mut ready: impl FnMut(&TreeSnapshot) -> bool,
+    ) {
+        let deadline = Instant::now() + duration;
         loop {
             let snapshot = self.snapshot();
             if let Some(error) = node(&snapshot, "runtime-error") {
@@ -556,7 +704,7 @@ impl Ui {
                     .collect::<Vec<_>>();
                 panic!("timed out waiting for {description}; visible text: {visible:?}");
             }
-            sleep(Duration::from_millis(10)).await;
+            sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -572,7 +720,16 @@ impl Ui {
     async fn wait_for_model(&mut self, model: &str) {
         let name = model.rsplit('/').next().unwrap();
         self.wait_for(model, |tree| {
-            node(tree, "composer").is_some() && has_text(tree, name)
+            node(tree, "composer").is_some()
+                && tree.nodes.iter().any(|node| {
+                    node.shown
+                        && node.text.as_deref().is_some_and(|text| {
+                            text == name
+                                || text
+                                    .rsplit_once(" / ")
+                                    .is_some_and(|(_, label)| label == name)
+                        })
+                })
         })
         .await;
     }
@@ -653,11 +810,9 @@ async fn with_daemon<F: Future<Output = ()>>(models: Arc<Models>, test: impl FnO
     assert!(!profile.join(SOCKET_NAME).exists());
 }
 
-async fn advance_past_lease() {
-    // Each daemon turn gets its own fenced epoch. Siphon measures expiry on Tokio's clock.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(NodeConfig::default().lease.get() + 1)).await;
-    tokio::time::resume();
+fn turn_handoff_timeout() -> Duration {
+    // A fresh turn can wait for the incumbent daemon lease to expire.
+    Duration::from_millis(NodeConfig::default().lease.get()) + UPDATE_TIMEOUT
 }
 
 async fn connect(profile: &Path) -> RuntimeHandle {
@@ -677,6 +832,10 @@ async fn connect(profile: &Path) -> RuntimeHandle {
 }
 
 fn git_workspace(parent: &Path) -> PathBuf {
+    changed_workspace(parent, "notes.txt", "original notes\n", "updated notes\n")
+}
+
+fn changed_workspace(parent: &Path, file: &str, before: &str, after: &str) -> PathBuf {
     let workspace = parent.join("workspace");
     fs::create_dir(&workspace).unwrap();
     let git = |args: &[&str]| {
@@ -694,10 +853,10 @@ fn git_workspace(parent: &Path) -> PathBuf {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    git(&["init", "--quiet"]);
-    let path = workspace.join("notes.txt");
-    fs::write(&path, "original notes\n").unwrap();
-    git(&["add", "notes.txt"]);
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    let path = workspace.join(file);
+    fs::write(&path, before).unwrap();
+    git(&["add", file]);
     git(&[
         "-c",
         "user.name=Octoii UI fixture",
@@ -709,13 +868,14 @@ fn git_workspace(parent: &Path) -> PathBuf {
         "-m",
         "Fixture baseline",
     ]);
-    fs::write(path, "updated notes\n").unwrap();
+    fs::write(path, after).unwrap();
     workspace.canonicalize().unwrap()
 }
 
 struct GatedTransport {
     transport: MockTransport,
     gate: Mutex<Option<oneshot::Receiver<()>>>,
+    gate_on_remaining: usize,
 }
 
 impl Transport for GatedTransport {
@@ -724,7 +884,7 @@ impl Transport for GatedTransport {
         request: http::Request<Bytes>,
     ) -> BoxFuture<'static, Result<http::Response<Body>, TransportError>> {
         let response = self.transport.send(request);
-        let gate = if self.transport.responses.lock().unwrap().is_empty() {
+        let gate = if self.transport.responses.lock().unwrap().len() == self.gate_on_remaining {
             self.gate.lock().unwrap().take()
         } else {
             None
@@ -814,6 +974,61 @@ fn response(item: Value) -> Vec<Bytes> {
     ])]
 }
 
+fn capture_response(items: Vec<Value>) -> Vec<Bytes> {
+    let events = items.iter().enumerate().flat_map(|(index, item)| {
+        [
+            json!({"type":"response.output_item.added","output_index":index,"item":item}),
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
+        ]
+    });
+    vec![sse(events.chain([json!({
+        "type":"response.completed",
+        "response": {"id":"reply","status":"completed","output":items,"usage":{"input_tokens":48200,"output_tokens":3800}}
+    })]))]
+}
+
+/// Link the visible caption to the live View ID returned by the fixture daemon.
+struct VisualTransport(Arc<MockTransport>);
+
+impl Transport for VisualTransport {
+    fn send(
+        &self,
+        request: http::Request<Bytes>,
+    ) -> BoxFuture<'static, Result<http::Response<Body>, TransportError>> {
+        const MARK: &str = "CAPTURE_VIEW_ID";
+        if let Some(next) = self.0.responses.lock().unwrap().front_mut() {
+            for frame in next {
+                let text = std::str::from_utf8(frame).expect("fixture SSE is UTF-8");
+                if text.contains(MARK) {
+                    let body: Value =
+                        serde_json::from_slice(request.body()).expect("fixture request body");
+                    let id = returned_view_id(&body)
+                        .expect("the daemon acknowledged the presented View");
+                    *frame = text.replace(MARK, &id).into();
+                }
+            }
+        }
+        self.0.send(request)
+    }
+}
+
+fn returned_view_id(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(fields) => fields
+            .get("view_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| fields.values().find_map(returned_view_id)),
+        Value::Array(items) => items.iter().find_map(returned_view_id),
+        Value::String(text) if text.starts_with('{') || text.starts_with('[') => {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|value| returned_view_id(&value))
+        }
+        _ => None,
+    }
+}
+
 fn sse(events: impl IntoIterator<Item = Value>) -> Bytes {
     events
         .into_iter()
@@ -832,51 +1047,74 @@ async fn capture_v2_screens() {
     );
     let reply_md = concat!(
         "Done. `RuntimeHandle::connect_or_spawn_daemon` now connects to `<data_dir>/daemon.sock` ",
-        "with UID peer verification and falls back to spawning a detached `octoii-daemon`.\n\n",
-        "- **Direct local reads**: Catalog, thread events, views, and artifacts stream via `TokioPackReader`.\n",
-        "- **Detached lifecycle**: Closing desktop frees 100% of GPU/AppKit resources while turns stay alive.\n\n",
+        "with UID peer verification and falls back to spawning a detached `octoii-daemon` when the socket is absent or stale.\n\n",
+        "- **Direct local reads:** Catalog, thread events, views, and artifacts stream directly through lock-free `TokioPackReader` into the O(1) `ReactiveStore`.\n",
+        "- **Detached lifecycle:** Closing the desktop window frees 100% of GPU/AppKit resources while active turns and `octoii-tunnel` peers stay alive.\n\n",
         "```rust\nlet handle = RuntimeHandle::connect_or_spawn_daemon(&data_dir, &daemon_bin).await?;\n```\n\n",
         "All **144 workspace tests** pass with zero warnings."
     );
-    let (models, model) = fixture_models(mock([
-        assistant_reply(reply_md),
-        response(tool_call(
-            "execute",
-            "execute-1",
-            json!({
-                "code": "return await tools.terminal({action:'close', id:'fixture-terminal'})"
-            }),
-        )),
-    ]));
+    let before = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    Ok(UnixStream::connect(path).await?)\n}\n";
+    let after = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    let socket = UnixStream::connect(path).await?;\n    verify_peer_uid(&socket)?;\n    Ok(socket)\n}\n";
+    let write = format!(
+        "return await tools.write({});",
+        json!({"path":"ipc.rs","content":after})
+    );
+    let view = || {
+        tool_call(
+            "view",
+            "capture-view",
+            json!({"action":"present", "title":"IPC review",
+        "content":{"kind":"diff","old":"HEAD","path":"ipc.rs"}}),
+        )
+    };
+    let linked_reply = format!("{reply_md}\n\n::view{{id=CAPTURE_VIEW_ID}}");
+    let (models, model) = fixture_models(Arc::new(VisualTransport(mock([
+        capture_response(vec![
+            tool_call("execute", "write-1", json!({"code":write})),
+            view(),
+        ]),
+        capture_response(vec![assistant_item(&linked_reply)]),
+        response(view()),
+        capture_response(vec![
+            assistant_item(&linked_reply),
+            tool_call(
+                "execute",
+                "approval-1",
+                json!({
+                    "code":"return await tools.terminal({action:'close', id:'cargo-test'})"
+                }),
+            ),
+        ]),
+    ]))));
+
     with_daemon(models, move |profile| async move {
-        let workspace = git_workspace(profile.parent().unwrap());
+        let workspace = changed_workspace(profile.parent().unwrap(), "ipc.rs", before, after);
+        let named_workspace = workspace.with_file_name("octoii");
+        fs::rename(workspace, &named_workspace).unwrap();
         let runtime = connect(&profile).await;
-
-        // 1. Empty / New Thread state (Dark)
-        let mut empty_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
-        empty_ui.capture_png(&out_dir.join("01-v2-empty-dark.png"));
-        empty_ui.close();
-
-        // Populate realistic threads
-        let main_thread = create_thread(
+        runtime
+            .set_model_defaults(model.clone(), Some(ReasoningEffort::High))
+            .await
+            .unwrap();
+        create_thread(
             &runtime,
             &model,
-            "Resident daemon UDS + TokioPackReader",
-            Some(workspace.clone()),
+            "Wire octoii-tunnel 0.0.1 peer sync",
+            Some(named_workspace.clone()),
         )
         .await;
         let ask_thread = create_thread(
             &runtime,
             &model,
             "Approve LaunchAgent migration",
-            Some(workspace.clone()),
+            Some(named_workspace.clone()),
         )
         .await;
-        let _other = create_thread(
+        let main_thread = create_thread(
             &runtime,
             &model,
-            "Wire octoii-tunnel 0.0.1 peer sync",
-            Some(workspace.clone()),
+            "Resident daemon UDS + TokioPackReader",
+            Some(named_workspace),
         )
         .await;
 
@@ -885,70 +1123,73 @@ async fn capture_v2_screens() {
         ui.wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
         ui.wait_for_model(&model).await;
-        ui.send("Implement auto-spawn for the resident daemon over `<data_dir>/daemon.sock`.");
-        ui.wait_for("assistant reply rendered", |tree| {
-            has_text(tree, "All ")
-                || tree.nodes.iter().any(|n| {
-                    n.shown
-                        && n.text
-                            .as_deref()
-                            .is_some_and(|t| t.contains("144 workspace tests"))
-                })
+        ui.send("Implement auto-spawn for the resident daemon.")
+            .await;
+        ui.wait_for_node("message-code-block").await;
+        ui.wait_for_node("thread-details-float").await;
+        ui.wait_for_node("turn-change-summary").await;
+        ui.wait_for("the linked Diff card", |tree| {
+            tree.nodes.iter().any(|node| {
+                node.shown
+                    && node
+                        .test_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("thread-view-card-"))
+            })
         })
         .await;
-        // Open DetailsFloat
-        ui.press("thread-details");
-        ui.wait_for_node("thread-details-float").await;
         ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
 
-        // Close details and open RightPanel with Changes + Files tabs
-        ui.press("thread-details-close");
         ui.press("thread-changes");
-        ui.wait_for_node("panel-changes").await;
-        if ui.has("panel-diff-file-notes.txt") {
-            ui.press("panel-diff-file-notes.txt");
-            let _ = timeout(
-                Duration::from_secs(1),
-                ui.wait_for_node("panel-diff-line-unified-2"),
-            )
-            .await;
-        }
+        ui.wait_for_node("panel-diff-file-ipc.rs").await;
+        ui.press("panel-diff-file-ipc.rs");
+        ui.wait_for_node("panel-diff-line-unified-2").await;
         ui.press("panel-new-tab");
         ui.press("panel-open-files");
         ui.wait_for_node("panel-files").await;
         ui.press("panel-tab-changes");
-        ui.wait_for_node("panel-changes").await;
+        ui.wait_for_node("panel-diff-line-unified-2").await;
         ui.capture_png(&out_dir.join("07-v2-right-panel-changes-dark.png"));
         ui.press("panel-hide");
 
-        // Trigger AskDock on ask_thread
         ui.press(&sidebar_id(&ask_thread));
         ui.wait_for_title("Approve LaunchAgent migration").await;
         ui.wait_for_model(&model).await;
-        sleep(Duration::from_millis(150)).await;
-        ui.send("Run workspace verification & restart resident daemon");
-        advance_past_lease().await;
+        ui.send("Run workspace verification in the fixture").await;
         ui.wait_for_node("ask-dock").await;
+        assert!(has_text(&ui.snapshot(), "Waiting for you"));
         ui.capture_png(&out_dir.join("03-v2-ask-dock-dark.png"));
 
-        // Open Settings
+        ui.press(&sidebar_id(&main_thread));
+        ui.wait_for_title("Resident daemon UDS + TokioPackReader")
+            .await;
         ui.press("sidebar-settings");
         ui.wait_for_node("appearance-dark").await;
         ui.capture_png(&out_dir.join("04-v2-settings-dark.png"));
         ui.close();
 
-        // Light mode thread + details
+        let mut new_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
+        new_ui.wait_for_node("new-thread-page").await;
+        new_ui.wait_for_model(&model).await;
+        new_ui.capture_png(&out_dir.join("01-v2-new-thread-dark.png"));
+        new_ui.close();
+
         let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Light);
         light_ui.press(&sidebar_id(&main_thread));
         light_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
-        light_ui.press("thread-details");
         light_ui.wait_for_node("thread-details-float").await;
+        light_ui.wait_for_node("message-code-block").await;
+        light_ui.wait_for_node("turn-change-summary").await;
+        light_ui
+            .wait_for("the light workspace is projected", |tree| {
+                has_text(tree, "Worktree") && has_text(tree, "Detached HEAD")
+            })
+            .await;
         light_ui.capture_png(&out_dir.join("06-v2-thread-light.png"));
         light_ui.close();
 
-        // Mobile 390x844 Dark
         let mut mobile_ui =
             Ui::launch_with_theme(runtime.clone(), SCREEN_COMPACT, ThemeVariant::Dark);
         mobile_ui.press("show-sidebar");
@@ -956,6 +1197,14 @@ async fn capture_v2_screens() {
         mobile_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
+        mobile_ui.wait_for_node("message-code-block").await;
+        mobile_ui.wait_for_node("turn-change-summary").await;
+        mobile_ui
+            .wait_for("the compact workspace is projected", |tree| {
+                has_text(tree, "Worktree")
+            })
+            .await;
+        assert!(!mobile_ui.has("thread-details-float"));
         mobile_ui.capture_png(&out_dir.join("05-v2-mobile-dark.png"));
         mobile_ui.close();
 

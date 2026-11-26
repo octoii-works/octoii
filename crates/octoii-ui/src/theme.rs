@@ -9,7 +9,7 @@ use octara::prelude::{
     BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, Theme,
     contrast, rgb,
 };
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const SIDEBAR: ColorToken = ColorToken::custom("sidebar");
 pub const SELECTED: ColorToken = ColorToken::custom("selected");
@@ -80,17 +80,26 @@ pub struct SemanticColors {
 pub struct CodexThemeSpec {
     pub variant: ThemeVariant,
     pub code_theme_id: String,
+    #[serde(flatten)]
+    pub(crate) palette: ThemePalette,
+    #[serde(default)]
+    pub fonts: ThemeFonts,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThemePalette {
     #[serde(deserialize_with = "deserialize_hex")]
     pub surface: String,
     #[serde(deserialize_with = "deserialize_hex")]
     pub ink: String,
     #[serde(deserialize_with = "deserialize_hex")]
     pub accent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_source: Option<String>,
     #[serde(deserialize_with = "deserialize_contrast")]
     pub contrast: u8,
     pub opaque_windows: bool,
-    #[serde(default)]
-    pub fonts: ThemeFonts,
     pub semantic_colors: SemanticColors,
 }
 
@@ -113,7 +122,11 @@ impl Default for ThemeSettings {
 
 impl ThemeSettings {
     pub fn active(&self, system: ThemeVariant) -> &CodexThemeSpec {
-        match self.appearance.variant(system) {
+        self.spec(self.appearance.variant(system))
+    }
+
+    pub(crate) fn spec(&self, variant: ThemeVariant) -> &CodexThemeSpec {
+        match variant {
             ThemeVariant::Light => &self.light,
             ThemeVariant::Dark => &self.dark,
         }
@@ -200,16 +213,19 @@ impl ThemePreset {
         CodexThemeSpec {
             variant,
             code_theme_id: code.into(),
-            surface: surface.into(),
-            ink: ink.into(),
-            accent: accent.into(),
-            contrast: 50,
-            opaque_windows: true,
             fonts: ThemeFonts::default(),
-            semantic_colors: SemanticColors {
-                diff_added: added.into(),
-                diff_removed: removed.into(),
-                skill: skill.into(),
+            palette: ThemePalette {
+                surface: surface.into(),
+                ink: ink.into(),
+                accent: accent.into(),
+                accent_source: None,
+                contrast: 50,
+                opaque_windows: true,
+                semantic_colors: SemanticColors {
+                    diff_added: added.into(),
+                    diff_removed: removed.into(),
+                    skill: skill.into(),
+                },
             },
         }
     }
@@ -217,12 +233,54 @@ impl ThemePreset {
 
 pub type ThemeParseError = serde_json::Error;
 
+const CODEX_THEME_PREFIX: &str = "codex-theme-v1:";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardTheme {
+    code_theme_id: String,
+    theme: ClipboardThemeValues,
+    variant: ThemeVariant,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClipboardThemeValues {
+    #[serde(flatten)]
+    palette: ThemePalette,
+    #[serde(default, serialize_with = "serialize_clipboard_fonts")]
+    fonts: ThemeFonts,
+}
+
+fn serialize_clipboard_fonts<S: Serializer>(
+    fonts: &ThemeFonts,
+    output: S,
+) -> Result<S::Ok, S::Error> {
+    serde_json::json!({ "code": fonts.code, "ui": fonts.ui }).serialize(output)
+}
+
 pub fn parse_codex_theme(input: &str) -> Result<CodexThemeSpec, ThemeParseError> {
-    serde_json::from_str(input)
+    let input = input.trim();
+    let imported: ClipboardTheme =
+        serde_json::from_str(input.strip_prefix(CODEX_THEME_PREFIX).unwrap_or(input))?;
+    Ok(CodexThemeSpec {
+        variant: imported.variant,
+        code_theme_id: imported.code_theme_id,
+        palette: imported.theme.palette,
+        fonts: imported.theme.fonts,
+    })
 }
 
 pub fn export_codex_theme(spec: &CodexThemeSpec) -> String {
-    serde_json::to_string_pretty(spec).expect("theme fields are JSON values")
+    let clipboard = ClipboardTheme {
+        code_theme_id: spec.code_theme_id.clone(),
+        theme: ClipboardThemeValues {
+            palette: spec.palette.clone(),
+            fonts: spec.fonts.clone(),
+        },
+        variant: spec.variant,
+    };
+    let json = serde_json::to_string(&clipboard).expect("theme fields are JSON values");
+    format!("{CODEX_THEME_PREFIX}{json}")
 }
 
 /// Return the RGB value of the exact hex string used by the interchange format.
@@ -270,10 +328,11 @@ impl CodexThemeSpec {
     /// Customized colors should be committed only after validating them with [hex_rgb].
     pub fn color(&self, token: ColorToken) -> Color {
         let color = |value: &str| hex_rgb(value).expect("valid theme color");
-        let surface = color(&self.surface);
-        let ink = color(&self.ink);
-        let accent = color(&self.accent);
-        let strength = f32::from(self.contrast.min(100)) / 100.0;
+        let palette = &self.palette;
+        let surface = color(&palette.surface);
+        let ink = color(&palette.ink);
+        let accent = color(&palette.accent);
+        let strength = f32::from(palette.contrast.min(100)) / 100.0;
         let dark = self.variant == ThemeVariant::Dark;
         match token {
             ColorToken::Background => {
@@ -282,7 +341,7 @@ impl CodexThemeSpec {
                     red,
                     green,
                     blue,
-                    if self.opaque_windows { 1.0 } else { 0.96 },
+                    if palette.opaque_windows { 1.0 } else { 0.96 },
                 ])
             }
             ColorToken::Surface => surface,
@@ -311,9 +370,9 @@ impl CodexThemeSpec {
             }
             ColorToken::AccentText => accent_text(accent),
             ColorToken::Warning => rgb(if dark { 0xe7b969 } else { 0x8a5611 }),
-            ColorToken::Danger | DIFF_REMOVED => color(&self.semantic_colors.diff_removed),
-            ColorToken::Success | DIFF_ADDED => color(&self.semantic_colors.diff_added),
-            SKILL => color(&self.semantic_colors.skill),
+            ColorToken::Danger | DIFF_REMOVED => color(&palette.semantic_colors.diff_removed),
+            ColorToken::Success | DIFF_ADDED => color(&palette.semantic_colors.diff_added),
+            SKILL => color(&palette.semantic_colors.skill),
             ColorToken::Custom(_) => octara::model::theme::MISSING,
         }
     }
@@ -423,13 +482,63 @@ mod tests {
         for preset in ThemePreset::ALL {
             for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
                 let spec = preset.spec(variant);
-                let json = export_codex_theme(&spec);
-                assert!(json.contains("\"codeThemeId\""));
-                assert!(json.contains("\"opaqueWindows\""));
-                assert!(json.contains("\"diffAdded\""));
-                assert_eq!(parse_codex_theme(&json).unwrap(), spec);
+                let exported = export_codex_theme(&spec);
+                let bare = exported.strip_prefix(CODEX_THEME_PREFIX).unwrap();
+                let json: serde_json::Value = serde_json::from_str(bare).unwrap();
+                assert_eq!(json.as_object().unwrap().len(), 3);
+                assert_eq!(json["codeThemeId"], spec.code_theme_id);
+                assert_eq!(json["variant"], serde_json::json!(variant));
+                assert_eq!(json["theme"]["opaqueWindows"], spec.palette.opaque_windows);
+                assert_eq!(
+                    json["theme"]["fonts"],
+                    serde_json::json!({"code": null, "ui": null})
+                );
+                assert_eq!(
+                    json["theme"]["semanticColors"]["diffAdded"],
+                    spec.palette.semantic_colors.diff_added
+                );
+                assert_eq!(parse_codex_theme(&exported).unwrap(), spec);
+                assert_eq!(parse_codex_theme(bare).unwrap(), spec);
             }
         }
+    }
+
+    #[test]
+    fn imported_accent_source_and_named_fonts_survive_export() {
+        let input = r##"codex-theme-v1:{
+          "codeThemeId": "codex",
+          "theme": {
+            "accent": "#3f6d91",
+            "accentSource": "custom",
+            "contrast": 64,
+            "fonts": { "code": "Menlo", "ui": null },
+            "ink": "#171717",
+            "opaqueWindows": false,
+            "semanticColors": {"diffAdded": "#257a4d", "diffRemoved": "#a3383c", "skill": "#6739ba"},
+            "surface": "#f8fafc"
+          },
+          "variant": "light"
+        }"##;
+        let spec = parse_codex_theme(input).unwrap();
+        assert_eq!(spec.palette.accent_source.as_deref(), Some("custom"));
+        assert_eq!(spec.fonts.code.as_deref(), Some("Menlo"));
+        assert_eq!(spec.fonts.ui, None);
+        assert_eq!(parse_codex_theme(&export_codex_theme(&spec)).unwrap(), spec);
+    }
+
+    #[test]
+    fn stored_preferences_keep_their_flat_per_variant_shape() {
+        let settings = ThemeSettings::default();
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["appearance"], "system");
+        assert_eq!(json["dark"]["surface"], "#181818");
+        assert_eq!(json["dark"]["codeThemeId"], "codex-dark");
+        assert_eq!(json["dark"]["fonts"], serde_json::json!({}));
+        assert!(json["dark"].get("theme").is_none());
+        assert_eq!(
+            serde_json::from_value::<ThemeSettings>(json).unwrap(),
+            settings
+        );
     }
 
     #[test]
@@ -438,7 +547,7 @@ mod tests {
         let json = export_codex_theme(&spec);
         assert!(parse_codex_theme(&json.replace("#ffffff", "#fff")).is_err());
         assert!(parse_codex_theme(&json.replace("#cf222e", "#cf22zg")).is_err());
-        assert!(parse_codex_theme(&json.replace("\"contrast\": 50", "\"contrast\": 101")).is_err());
+        assert!(parse_codex_theme(&json.replace("\"contrast\":50", "\"contrast\":101")).is_err());
     }
 
     #[test]
@@ -458,10 +567,10 @@ mod tests {
     #[test]
     fn contrast_changes_chrome_and_preserves_imported_semantic_colors() {
         let mut spec = ThemePreset::Codex.spec(ThemeVariant::Dark);
-        spec.contrast = 0;
+        spec.palette.contrast = 0;
         let low = spec.theme();
-        spec.contrast = 100;
-        spec.opaque_windows = false;
+        spec.palette.contrast = 100;
+        spec.palette.opaque_windows = false;
         let high = spec.theme();
         let surface = high.get(ColorToken::Surface);
         assert_eq!(surface, rgb(0x181818));

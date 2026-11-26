@@ -1,5 +1,6 @@
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     fmt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -8,9 +9,14 @@ use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size as KitSize, button_part, headless::PopoverState, icon_button,
+    ButtonVariant, Size as KitSize, button_part,
+    headless::{Choice, ContextMenuState, MenuState, PopoverState},
+    icon_button, popover, search_field,
 };
-use octoii_core::catalog::{ThreadStatus, ThreadSummary};
+use octoii_core::{
+    agent::AgentPhase,
+    catalog::{ThreadStatus, ThreadSummary},
+};
 use octoii_runtime::reactive::PeerPath;
 
 use crate::{
@@ -20,22 +26,32 @@ use crate::{
 };
 
 pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
-    let summaries = app.data.summaries.read_only();
-    let active = summaries.filter(b, |thread| !thread.archived);
-    let active = active.sort_by(b, |thread| {
-        let standing = match thread.status {
-            ThreadStatus::WaitingApproval => 0,
-            ThreadStatus::Running => 1,
-            ThreadStatus::Idle => 2,
-            ThreadStatus::Dormant => 3,
-        };
-        (!thread.pinned, standing, Reverse(thread.updated_hlc))
-    });
-    let groups = active.group_by(b, |thread| ProjectKey(thread.workspace_id.clone()));
-    let settled = summaries.filter(b, |thread| thread.archived);
-    let settled = settled.sort_by(b, |thread| Reverse(thread.updated_hlc));
-    let pending = b.memo(move |r| app.data.approvals(r).len());
+    let query = b.signal(String::new());
+    let filter = b.signal(ProjectFilter::All);
     let settled_open = b.signal(false);
+    b.watch(
+        move |r| r.with(query, |query| !query.trim().is_empty()),
+        move |w, searching, _| {
+            if *searching {
+                w.set_if_changed(settled_open, true);
+            }
+        },
+    );
+    let threads = visible_threads(b, app, query, filter);
+    let active = threads.filter(b, |shelf| *shelf == Shelf::Active);
+    let settled = threads.filter(b, |shelf| *shelf == Shelf::Settled);
+    let pending = b.memo(move |r| app.data.approvals(r).len());
+    let children = b.memo(move |r| {
+        r.with(app.data.catalog, |catalog| {
+            let mut counts = BTreeMap::new();
+            for thread in catalog.threads.values().filter(|thread| !thread.archived) {
+                if let Some(parent) = &thread.parent_thread_id {
+                    *counts.entry(parent.clone()).or_insert(0usize) += 1;
+                }
+            }
+            counts
+        })
+    });
     let now = clock(b);
 
     col()
@@ -45,10 +61,12 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .h(rel(1.0))
         .min_h(0.0)
         .min_w(0.0)
-        .px(10.0)
+        .px(8.0)
         .bg(move |r: &mut ReadCx<'_>| app.color(r, SIDEBAR))
         .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
         .child(brand(app))
+        .child(toolbar(b, app, query, filter))
+        .child(active_filter(app, filter))
         .child(navigation(app, pending))
         .child(
             col()
@@ -56,52 +74,285 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
                 .min_h(0.0)
                 .grow(1.0)
                 .overflow_y(Overflow::Scroll)
-                .pt(16.0)
-                .gap(6.0)
+                .pt(6.0)
+                .gap(2.0)
                 .child(show(
-                    move |r| r.len(summaries) == 0,
-                    move |_| quiet_text(app, "No threads yet").px(8.0).py(7.0),
+                    move |r| r.len(threads) == 0,
+                    move |_| {
+                        quiet_text(app, move |r: &mut ReadCx<'_>| {
+                            if r.len(app.data.summaries) == 0 {
+                                "No threads yet"
+                            } else {
+                                "No threads found"
+                            }
+                        })
+                        .test_id("sidebar-empty")
+                        .px(8.0)
+                        .py(7.0)
+                    },
                 ))
-                .child(each(groups.read_only(), move |b, key, _| {
-                    project_group(b, app, active, key.0.clone(), now)
+                .child(each(active, move |b, id, _| {
+                    thread_row(b, app, id, now, children)
                 }))
                 .child(show(
                     move |r| r.len(settled) > 0,
-                    move |_| settled_shelf(app, settled, settled_open, now),
+                    move |_| settled_shelf(app, settled, settled_open, now, children),
                 )),
         )
         .child(
             row()
                 .test_id("sidebar-footer")
                 .align(AlignItems::Center)
+                .shrink(0.0)
                 .gap(4.0)
                 .pt(7.0)
                 .pb(8.0)
                 .child(
                     icon_button(icons::SETTINGS, "Settings")
                         .test_id("sidebar-settings")
-                        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
                         .on_press(move |w| app.navigate(w, Section::Settings)),
                 )
-                .child(peers(b, app)),
+                .child(peers(b, app))
+                .child(spacer().grow(1.0))
+                .child(quick_navigation(b, app)),
         )
 }
 
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct ProjectKey(Option<String>);
+#[derive(Clone, Eq, PartialEq, Hash)]
+enum ProjectFilter {
+    All,
+    Workspace(String),
+    Unassigned,
+}
 
-impl fmt::Display for ProjectKey {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shelf {
+    Active,
+    Settled,
+}
+
+impl fmt::Display for ProjectFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Some(id) => write!(f, "workspace-{id}"),
-            None => f.write_str("no-workspace"),
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Workspace(id) => write!(f, "project-{id}"),
+            Self::Unassigned => f.write_str("unassigned"),
         }
     }
 }
 
+impl ProjectFilter {
+    fn label(&self, r: &mut ReadCx<'_>, app: App) -> String {
+        match self {
+            Self::All => "All projects".into(),
+            Self::Workspace(id) => r.with(app.data.catalog, |catalog| {
+                catalog
+                    .workspaces
+                    .get(id)
+                    .map_or_else(|| id.clone(), |project| project.name.clone())
+            }),
+            Self::Unassigned => "No project".into(),
+        }
+    }
+
+    fn includes(&self, thread: &ThreadSummary) -> bool {
+        match self {
+            Self::All => true,
+            Self::Workspace(id) => thread.workspace_id.as_ref() == Some(id),
+            Self::Unassigned => thread.workspace_id.is_none(),
+        }
+    }
+}
+
+fn visible_threads(
+    b: &mut BuildCx<'_>,
+    app: App,
+    query: Signal<String>,
+    filter: Signal<ProjectFilter>,
+) -> ReadList<String, Shelf> {
+    b.derive_list(move |r| {
+        let query = r.with(query, |query| query.trim().to_lowercase());
+        let filter = r.get(filter);
+        r.with(app.data.catalog, |catalog| {
+            let mut threads = catalog
+                .threads
+                .values()
+                .filter(|thread| {
+                    if !filter.includes(thread) {
+                        return false;
+                    }
+                    let project = thread
+                        .workspace_id
+                        .as_ref()
+                        .and_then(|id| catalog.workspaces.get(id));
+                    query.is_empty()
+                        || thread_title(Some(thread)).to_lowercase().contains(&query)
+                        || project
+                            .is_some_and(|project| project.name.to_lowercase().contains(&query))
+                })
+                .collect::<Vec<_>>();
+            threads.sort_by_key(|thread| {
+                let standing = match thread.status {
+                    ThreadStatus::WaitingApproval => 0,
+                    ThreadStatus::Running => 1,
+                    ThreadStatus::Idle => 2,
+                    ThreadStatus::Dormant => 3,
+                };
+                (
+                    thread.archived,
+                    !thread.archived && !thread.pinned,
+                    if thread.archived { 0 } else { standing },
+                    Reverse(thread.updated_hlc),
+                )
+            });
+            threads
+                .into_iter()
+                .map(|thread| {
+                    let shelf = if thread.archived {
+                        Shelf::Settled
+                    } else {
+                        Shelf::Active
+                    };
+                    (thread.id.clone(), shelf)
+                })
+                .collect()
+        })
+    })
+}
+
+fn toolbar(
+    b: &mut BuildCx<'_>,
+    app: App,
+    query: Signal<String>,
+    filter: Signal<ProjectFilter>,
+) -> El {
+    row()
+        .test_id("sidebar-toolbar")
+        .align(AlignItems::Center)
+        .shrink(0.0)
+        .gap(4.0)
+        .pl(8.0)
+        .pb(3.0)
+        .child(
+            search_field("sidebar-search", "Search threads", query.into(), |editor| {
+                editor
+                    .px(1.0)
+                    .py(4.0)
+                    .bg(Color::TRANSPARENT)
+                    .border_color(Color::TRANSPARENT)
+                    .text_size(13.0)
+            })
+            .min_w(0.0)
+            .grow(1.0)
+            .gap(5.0),
+        )
+        .child(project_filter(b, app, filter))
+        .child(
+            icon_button(icons::SQUARE_PEN, "New thread")
+                .test_id("sidebar-new-thread")
+                .tooltip("New thread  ⌘N")
+                .on_press(|w| w.request_command("octoii.new")),
+        )
+}
+
+fn project_filter(b: &mut BuildCx<'_>, app: App, filter: Signal<ProjectFilter>) -> El {
+    let open = b.signal(false);
+    let options = b.derive_list(move |r| {
+        r.with(app.data.catalog, |catalog| {
+            let mut options = catalog
+                .workspaces
+                .values()
+                .map(|project| {
+                    (
+                        ProjectFilter::Workspace(project.id.clone()),
+                        project.name.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            options.sort_by(|(_, left), (_, right)| left.cmp(right));
+            options.insert(0, (ProjectFilter::All, "All projects".into()));
+            if catalog
+                .threads
+                .values()
+                .any(|thread| thread.workspace_id.is_none())
+            {
+                options.push((ProjectFilter::Unassigned, "No project".into()));
+            }
+            options
+        })
+    });
+    let trigger = icon_button(icons::LIST_FILTER, "Filter by project")
+        .selected(move |r: &mut ReadCx<'_>| r.get(filter) != ProjectFilter::All)
+        .bg(move |r: &mut ReadCx<'_>| {
+            if r.get(filter) == ProjectFilter::All {
+                Color::TRANSPARENT
+            } else {
+                app.color(r, SELECTED)
+            }
+        });
+    popover(
+        "sidebar-filter",
+        open.into(),
+        Placement::BELOW.align(Align::End).fit(true),
+        trigger,
+        move |_| {
+            col()
+                .min_w(168.0)
+                .max_w(224.0)
+                .max_h(280.0)
+                .overflow_y(Overflow::Scroll)
+                .child(each(options, move |_, key, name| {
+                    let select = key.clone();
+                    let current = key.clone();
+                    quiet_button(
+                        app,
+                        text(move |r: &mut ReadCx<'_>| {
+                            name.with(r, |name| name.cloned().unwrap_or_default())
+                        })
+                        .min_w(0.0)
+                        .text_overflow(TextOverflow::Ellipsis),
+                    )
+                    .test_id(format!("sidebar-filter-{key}"))
+                    .selected(move |r: &mut ReadCx<'_>| r.with(filter, |filter| *filter == current))
+                    .on_press(move |w| {
+                        w.set(filter, select.clone());
+                        w.set(open, false);
+                    })
+                }))
+        },
+    )
+}
+
+fn active_filter(app: App, filter: Signal<ProjectFilter>) -> View {
+    show(
+        move |r| r.get(filter) != ProjectFilter::All,
+        move |_| {
+            row()
+                .test_id("sidebar-filter-active")
+                .align(AlignItems::Center)
+                .gap(5.0)
+                .px(7.0)
+                .rounded(RadiusToken::Md)
+                .bg(SELECTED)
+                .child(metadata_icon(icons::FOLDER_OPEN))
+                .child(
+                    quiet_text(app, move |r: &mut ReadCx<'_>| r.get(filter).label(r, app))
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(
+                    icon_button(icons::X, "Clear project filter")
+                        .test_id("sidebar-filter-clear")
+                        .on_press(move |w| w.set(filter, ProjectFilter::All)),
+                )
+        },
+    )
+}
+
 fn brand(app: App) -> El {
     row()
-        .h(48.0)
+        .h(44.0)
         .shrink(0.0)
         .pl(8.0)
         .align(AlignItems::Center)
@@ -110,12 +361,12 @@ fn brand(app: App) -> El {
         .child(
             text("Octoii")
                 .test_id("sidebar-brand")
-                .text_size(17.0)
-                .text_weight(650)
+                .text_size(23.0)
+                .text_weight(700)
                 .grow(1.0),
         )
         .child(
-            icon_button(icons::PANEL_LEFT_CLOSE, "Hide sidebar")
+            icon_button(icons::PANEL_LEFT, "Hide sidebar")
                 .test_id("sidebar-collapse")
                 .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
                 .on_press(move |w| w.set(app.sidebar_open, false)),
@@ -151,16 +402,7 @@ fn navigation(app: App, pending: ReadSignal<usize>) -> El {
     col()
         .test_id("sidebar-actions")
         .gap(1.0)
-        .child(
-            action(app, icons::SQUARE_PEN, "New thread")
-                .test_id("sidebar-new-thread")
-                .tooltip("New thread  ⌘N")
-                .child(show(
-                    move |r| !r.get(app.compact),
-                    move |_| quiet_text(app, "⌘N").a11y_hidden(),
-                ))
-                .on_press(|w| w.request_command("octoii.new")),
-        )
+        .shrink(0.0)
         .child(show(
             move |r| r.get(pending) > 0,
             move |_| {
@@ -189,20 +431,45 @@ fn navigation(app: App, pending: ReadSignal<usize>) -> El {
                 .on_press(move |w| app.navigate(w, Section::Triage))
             },
         ))
-        .child(
-            action(app, icons::ALARM_CLOCK, "Automations")
-                .test_id("sidebar-automations")
-                .selected(move |r: &mut ReadCx<'_>| r.get(app.section) == Section::Automations)
-                .bg(move |r: &mut ReadCx<'_>| section_fill(r, app, Section::Automations))
-                .on_press(move |w| app.navigate(w, Section::Automations)),
-        )
-        .child(
-            action(app, icons::PLUG, "Skills & MCP")
-                .test_id("sidebar-integrations")
-                .selected(move |r: &mut ReadCx<'_>| r.get(app.section) == Section::Integrations)
-                .bg(move |r: &mut ReadCx<'_>| section_fill(r, app, Section::Integrations))
-                .on_press(move |w| app.navigate(w, Section::Integrations)),
-        )
+}
+
+fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
+    let open = b.signal(false);
+    popover(
+        "sidebar-tools",
+        open.into(),
+        Placement::ABOVE.align(Align::End).fit(true),
+        icon_button(icons::ELLIPSIS, "More sidebar tools")
+            .size(24.0)
+            .text_color(ColorToken::TextMuted),
+        move |_| {
+            col().min_w(150.0).children(
+                [
+                    (
+                        icons::ALARM_CLOCK,
+                        "Automations",
+                        "sidebar-automations",
+                        Section::Automations,
+                    ),
+                    (
+                        icons::PLUG,
+                        "Skills & MCP",
+                        "sidebar-integrations",
+                        Section::Integrations,
+                    ),
+                ]
+                .map(|(glyph, title, id, section)| {
+                    action(app, glyph, title)
+                        .test_id(id)
+                        .text_weight(400)
+                        .on_press(move |w| {
+                            w.set(open, false);
+                            app.navigate(w, section);
+                        })
+                }),
+            )
+        },
+    )
 }
 
 fn section_fill(r: &mut ReadCx<'_>, app: App, section: Section) -> Color {
@@ -245,332 +512,488 @@ pub(crate) fn quiet_text(app: App, content: impl IntoText) -> El {
         .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
 }
 
-fn project_group(
-    b: &mut BuildCx<'_>,
-    app: App,
-    threads: ReadList<String, ThreadSummary>,
-    key: Option<String>,
-    now: Signal<u64>,
-) -> El {
-    let open = b.signal(true);
-    let id = match &key {
-        Some(key) => format!("sidebar-project-{key}"),
-        None => "sidebar-unassigned".into(),
-    };
-    let membership = key.clone();
-    let project = b.memo(move |r| project_context(r, app, key.as_deref()));
-    let rows = threads.filter(b, move |thread| thread.workspace_id == membership);
-    let rows_id = format!("{id}-rows");
-    col()
-        .test_id(id.clone())
-        .child(
-            disclosure(
-                app,
-                open,
-                &format!("{id}-toggle"),
-                move |r: &mut ReadCx<'_>| r.get(project).0,
-            )
-            .controls(rows_id.clone())
-            .child(show(
-                move |r| r.with(project, |project| project.1.is_some()),
-                move |_| {
-                    quiet_text(app, move |r: &mut ReadCx<'_>| {
-                        r.get(project).1.unwrap_or_default()
-                    })
-                    .text_overflow(TextOverflow::Ellipsis)
-                },
-            )),
-        )
-        .child(thread_rows(app, rows, open, now).id(rows_id))
-}
-
-fn project_context(r: &mut ReadCx<'_>, app: App, id: Option<&str>) -> (String, Option<String>) {
-    let local = app.local_device(r);
-    r.with(app.data.catalog, |catalog| {
-        let title = match id {
-            Some(id) => catalog
-                .workspaces
-                .get(id)
-                .map(|workspace| workspace.name.clone())
-                .unwrap_or_else(|| "Workspace unavailable".into()),
-            None => "No project".into(),
-        };
-        let host = id
-            .and_then(|id| catalog.workspaces.get(id))
-            .filter(|workspace| workspace.host_device_id != local)
-            .map(|workspace| {
-                let device = catalog
-                    .devices
-                    .iter()
-                    .find(|(_, device)| device.id == workspace.host_device_id);
-                match device {
-                    Some((key, profile)) => match catalog.peer_paths.get(key) {
-                        Some(path) => format!("{} · {}", profile.name, path_label(path)),
-                        None => profile.name.clone(),
-                    },
-                    None => "Remote".into(),
-                }
-            });
-        (title, host)
-    })
-}
-
 fn settled_shelf(
     app: App,
-    threads: ReadList<String, ThreadSummary>,
+    threads: ReadList<String, Shelf>,
     open: Signal<bool>,
     now: Signal<u64>,
+    children: ReadSignal<BTreeMap<String, usize>>,
 ) -> El {
     col()
         .test_id("sidebar-settled")
         .child(
-            disclosure(app, open, "sidebar-settled-toggle", "Settled")
-                .controls("sidebar-settled-rows")
-                .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
-                    r.len(threads).to_string()
+            quiet_button(
+                app,
+                row()
+                    .gap(5.0)
+                    .child(keyed(
+                        move |r| r.get(open),
+                        |_, open| {
+                            let glyph = if *open {
+                                icons::CHEVRON_DOWN
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            };
+                            icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
+                        },
+                    ))
+                    .child(text("Settled").grow(1.0))
+                    .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
+                        r.len(threads).to_string()
+                    })),
+            )
+            .test_id("sidebar-settled-toggle")
+            .controls("sidebar-settled-rows")
+            .expanded(open)
+            .text_color(ColorToken::TextMuted)
+            .text_size(12.0)
+            .on_press(move |w| w.update(open, |open| *open = !*open)),
+        )
+        .child(
+            col()
+                .id("sidebar-settled-rows")
+                .gap(2.0)
+                .child(each(threads, move |_, id, _| {
+                    let id = id.clone();
+                    let selected = id.clone();
+                    col().child(show(
+                        move |r| {
+                            r.get(open)
+                                || r.with(app.current, |active| active.as_ref() == Some(&selected))
+                        },
+                        move |b| thread_row(b, app, &id, now, children),
+                    ))
                 })),
         )
-        .child(thread_rows(app, threads, open, now).id("sidebar-settled-rows"))
-}
-
-fn thread_rows(
-    app: App,
-    threads: ReadList<String, ThreadSummary>,
-    open: Signal<bool>,
-    now: Signal<u64>,
-) -> El {
-    col()
-        .pl(8.0)
-        .gap(1.0)
-        .child(each(threads, move |_, id, row| {
-            let selected = id.clone();
-            let id = id.clone();
-            col().child(show(
-                move |r| {
-                    r.get(open) || r.with(app.current, |active| active.as_ref() == Some(&selected))
-                },
-                move |b| thread_row(b, app, &id, row.clone(), now),
-            ))
-        }))
-}
-
-fn disclosure(app: App, open: Signal<bool>, id: &str, title: impl IntoText) -> El {
-    quiet_button(
-        app,
-        row()
-            .gap(5.0)
-            .child(keyed(
-                move |r| r.get(open),
-                |_, open| {
-                    let glyph = if *open {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    };
-                    icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
-                },
-            ))
-            .child(
-                text(title)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .text_overflow(TextOverflow::Ellipsis),
-            ),
-    )
-    .test_id(id.to_owned())
-    .expanded(open)
-    .text_size(12.0)
-    .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
-    .on_press(move |w| {
-        let expanded = w.get(open);
-        w.set(open, !expanded);
-    })
 }
 
 fn thread_row(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
-    row_signal: RowSignal<String, ThreadSummary>,
     now: Signal<u64>,
+    children: ReadSignal<BTreeMap<String, usize>>,
 ) -> El {
-    let press_id = id.to_owned();
-    let selected_id = id.to_owned();
-    let color_id = id.to_owned();
-    let title = row_signal.clone();
-    let pinned = row_signal.clone();
-    let standing = row_signal.clone();
-    let age = row_signal.clone();
-    let label = row_signal.clone();
-    let lineage = row_signal.clone();
-    let id_for_changes = id.to_owned();
-    let changes = b.memo(move |r| {
-        r.with(app.workspace_info, |map| {
-            let diff = map.get(&id_for_changes)?;
-            (!diff.files.is_empty()).then(|| change_counts(diff))
+    let summary = app.data.summaries.read_only().row(id.to_owned());
+    let workspace = summary.clone();
+    let project = b.memo(move |r| {
+        let workspace = workspace.with(r, |thread| {
+            thread.and_then(|thread| thread.workspace_id.clone())
+        });
+        r.with(app.data.catalog, |catalog| match workspace {
+            Some(id) => catalog
+                .workspaces
+                .get(&id)
+                .map_or(id, |project| project.name.clone()),
+            None => "No project".into(),
         })
     });
-    let open = quiet_button(
-        app,
-        row()
-            .min_w(0.0)
-            .gap(7.0)
-            .child(show(
-                move |r| {
-                    lineage.with(r, |thread| {
-                        thread.is_some_and(|thread| thread.parent_thread_id.is_some())
-                    })
-                },
-                move |_| {
-                    icon(icons::CORNER_DOWN_RIGHT.into())
-                        .size(11.0)
-                        .shrink(0.0)
-                        .a11y_hidden()
-                        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
-                },
-            ))
-            .child(el().size(6.0).shrink(0.0).rounded(3.0).a11y_hidden().bg(
-                move |r: &mut ReadCx<'_>| {
-                    let token = standing.with(r, |summary| summary.map(status_color));
-                    token.map_or(Color::TRANSPARENT, |token| app.color(r, token))
-                },
-            ))
-            .child(show(
-                move |r| pinned.with(r, |thread| thread.is_some_and(|thread| thread.pinned)),
-                move |_| {
-                    icon(icons::PIN.into())
-                        .size(11.0)
-                        .shrink(0.0)
-                        .a11y_hidden()
-                        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
-                },
-            ))
+    let pin = summary.clone();
+    let lineage = summary.clone();
+    let title = summary.clone();
+    let label = summary.clone();
+    let press = id.to_owned();
+    let selected = id.to_owned();
+    let count = id.to_owned();
+    let model_id = id.to_owned();
+    let status_id = id.to_owned();
+    let catalog_status = summary.clone();
+    let status = b.memo(move |r| {
+        if catalog_status.with(r, |thread| thread.is_some_and(|thread| thread.archived)) {
+            return ThreadStatus::Idle;
+        }
+        let live = r.with_row(app.data.threads, &status_id, |thread| {
+            thread.map(|thread| {
+                if thread.pending_approval.is_some() {
+                    return ThreadStatus::WaitingApproval;
+                }
+                match thread.phase {
+                    AgentPhase::Idle => ThreadStatus::Idle,
+                    AgentPhase::RunningLlm | AgentPhase::RunningTools => ThreadStatus::Running,
+                    AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,
+                    AgentPhase::Dormant => ThreadStatus::Dormant,
+                }
+            })
+        });
+        live.unwrap_or_else(|| {
+            catalog_status.with(r, |thread| {
+                thread.map_or(ThreadStatus::Idle, |thread| thread.status)
+            })
+        })
+    });
+    let model = b.memo(move |r| {
+        r.with_row(app.data.threads, &model_id, |thread| {
+            thread
+                .and_then(|thread| thread.meta.as_ref())
+                .map(|meta| meta.model.as_str())
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned)
+        })
+    });
+
+    let content = row()
+        .min_w(0.0)
+        .align(AlignItems::Center)
+        .gap(6.0)
+        .child(project_badge(app, project))
+        .child(show(
+            move |r| pin.with(r, |thread| thread.is_some_and(|thread| thread.pinned)),
+            move |_| metadata_icon(icons::PIN),
+        ))
+        .child(
+            quiet_text(app, move |r: &mut ReadCx<'_>| r.get(project))
+                .min_w(0.0)
+                .grow(1.0)
+                .basis(0.0)
+                .max_lines(1)
+                .text_size(12.0)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(child_count(b.memo(move |r| {
+            r.with(children, |counts| counts.get(&count).copied().unwrap_or(0))
+        })))
+        .child(thread_changes(b, app, id, summary.clone(), status))
+        .child(thread_status(summary.clone(), status, now));
+
+    let trigger = button_part(
+        col()
+            .gap(3.0)
+            .align(AlignItems::Stretch)
+            .child(content)
             .child(
-                text(move |r: &mut ReadCx<'_>| title.with(r, thread_title))
-                    .grow(1.0)
+                row()
+                    .align(AlignItems::Center)
                     .min_w(0.0)
-                    .text_overflow(TextOverflow::Ellipsis),
-            )
-            .child(show(
-                move |r| r.with(changes, Option::is_some),
-                move |_| {
-                    row()
-                        .gap(3.0)
-                        .shrink(0.0)
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| {
-                                format!("+{}", r.get(changes).unwrap_or_default().1)
+                    .gap(5.0)
+                    .child(show(
+                        move |r| {
+                            lineage.with(r, |thread| {
+                                thread.is_some_and(|thread| thread.parent_thread_id.is_some())
                             })
-                            .text_size(11.0)
-                            .text_color(move |r: &mut ReadCx<'_>| app.color(r, DIFF_ADDED)),
-                        )
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| {
-                                format!("−{}", r.get(changes).unwrap_or_default().2)
-                            })
-                            .text_size(11.0)
-                            .text_color(move |r: &mut ReadCx<'_>| app.color(r, DIFF_REMOVED)),
-                        )
-                },
-            ))
-            .child(show(
-                move |r| r.with(changes, Option::is_none),
-                move |_| {
-                    let age = age.clone();
-                    quiet_text(app, move |r: &mut ReadCx<'_>| {
-                        let now = r.get(now);
-                        age.with(r, |thread| {
-                            thread.map_or_else(String::new, |thread| {
-                                if !thread.archived && thread.status == ThreadStatus::Running {
-                                    working_time(now, thread.updated_hlc.physical_ms)
-                                } else {
-                                    relative_time(now, thread.updated_hlc.physical_ms)
-                                }
-                            })
-                        })
-                    })
-                },
-            )),
+                        },
+                        move |_| metadata_icon(icons::CORNER_DOWN_RIGHT),
+                    ))
+                    .child(
+                        text(move |r: &mut ReadCx<'_>| title.with(r, thread_title))
+                            .grow(1.0)
+                            .basis(0.0)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis),
+                    )
+                    .child(show(
+                        move |r| r.with(model, Option::is_some),
+                        move |_| model_label(model),
+                    )),
+            ),
+        KitSize::Sm,
+        ButtonVariant::Ghost,
     )
     .test_id(format!("sidebar-thread-{id}"))
     .label(move |r: &mut ReadCx<'_>| {
+        let phase = r.get(status);
         label.with(r, |thread| {
-            let name = thread_title(thread);
-            let state = thread.map_or("", |thread| {
-                if thread.archived {
-                    "Settled"
-                } else {
-                    match thread.status {
-                        ThreadStatus::Idle => "Idle",
-                        ThreadStatus::Running => "Working",
-                        ThreadStatus::WaitingApproval => "Needs you",
-                        ThreadStatus::Dormant => "Dormant",
-                    }
-                }
-            });
-            format!("{name}, {state}")
+            let title = thread_title(thread);
+            let state = match thread {
+                Some(thread) if thread.archived => "Settled",
+                Some(_) => match phase {
+                    ThreadStatus::Idle => "Idle",
+                    ThreadStatus::Running => "Working",
+                    ThreadStatus::WaitingApproval => "Needs you",
+                    ThreadStatus::Dormant => "Dormant",
+                },
+                None => return title,
+            };
+            format!("{title}, {state}")
         })
     })
-    .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected_id))
-    .bg(move |r: &mut ReadCx<'_>| {
-        if selected_thread(r, app, &color_id) {
-            app.color(r, SELECTED)
-        } else {
-            Color::TRANSPARENT
-        }
-    })
-    .on_press(move |w| app.select(w, &press_id))
+    .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
+    .on_press(move |w| app.select(w, &press))
     .grow(1.0)
-    .min_w(0.0);
-
-    let action = id.to_owned();
-    row()
-        .min_w(0.0)
-        .align(AlignItems::Center)
-        .child(open)
-        .child(keyed(
-            move |r| {
-                row_signal.with(r, |summary| match summary {
-                    Some(thread) if thread.archived => "restore",
-                    Some(thread)
-                        if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) =>
-                    {
-                        "settle"
-                    }
-                    _ => "",
-                })
-            },
-            move |_, mode| match *mode {
-                "restore" => {
-                    let id = action.clone();
-                    settlement_button(
-                        app,
-                        icons::UNDO_2,
-                        "Restore thread",
-                        format!("sidebar-restore-{}", id),
-                    )
-                    .on_press(move |w| app.set_archived(w, &id, false))
-                }
-                "settle" => {
-                    let id = action.clone();
-                    settlement_button(
-                        app,
-                        icons::CHECK,
-                        "Settle thread",
-                        format!("sidebar-settle-{}", id),
-                    )
-                    .on_press(move |w| app.set_archived(w, &id, true))
-                }
-                _ => el(),
-            },
-        ))
+    .basis(0.0)
+    .min_w(0.0)
+    .align(AlignItems::Stretch)
+    .justify(JustifyContent::Center)
+    .min_h(48.0)
+    .px(7.0)
+    .py(5.0)
+    .text_size(13.0)
+    .text_weight(400)
+    .text_color(ColorToken::TextMuted);
+    thread_actions(b, app, id, summary, trigger)
 }
 
-fn settlement_button(app: App, icon: icons::LucideIcon, title: &str, id: String) -> El {
-    icon_button(icon, title)
-        .size(22.0)
-        .test_id(id)
-        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+pub(crate) fn project_badge(app: App, project: ReadSignal<String>) -> El {
+    row()
+        .size(16.0)
+        .shrink(0.0)
+        .rounded(4.0)
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Success).multiply_alpha(0.16))
+        .text_color(ColorToken::Success)
+        .a11y_hidden()
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                r.with(project, |project| {
+                    project
+                        .chars()
+                        .next()
+                        .map(|mark| mark.to_lowercase().collect::<String>())
+                        .unwrap_or_default()
+                })
+            })
+            .text_size(10.0)
+            .text_weight(600),
+        )
+}
+
+fn metadata_icon(glyph: icons::LucideIcon) -> El {
+    icon(glyph.into())
+        .size(12.0)
+        .shrink(0.0)
+        .text_color(ColorToken::TextMuted)
+        .a11y_hidden()
+}
+
+fn child_count(count: ReadSignal<usize>) -> View {
+    show(
+        move |r| r.get(count) > 0,
+        move |_| {
+            row()
+                .gap(3.0)
+                .align(AlignItems::Center)
+                .shrink(0.0)
+                .child(metadata_icon(icons::BOT))
+                .child(text(move |r: &mut ReadCx<'_>| r.get(count).to_string()).text_size(11.0))
+        },
+    )
+}
+
+fn thread_changes(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<String, ThreadSummary>,
+    status: ReadSignal<ThreadStatus>,
+) -> View {
+    let id = id.to_owned();
+    let counts = b.memo(move |r| {
+        if !matches!(r.get(status), ThreadStatus::Idle | ThreadStatus::Dormant)
+            || !summary.with(r, |thread| thread.is_some_and(|thread| !thread.archived))
+        {
+            return None;
+        }
+        r.with(app.workspace_info, |map| {
+            let diff = map.get(&id)?;
+            (!diff.files.is_empty()).then(|| change_counts(diff))
+        })
+    });
+    show(
+        move |r| r.with(counts, Option::is_some),
+        move |_| {
+            row()
+                .gap(3.0)
+                .shrink(0.0)
+                .text_size(11.0)
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        format!("+{}", r.get(counts).unwrap_or_default().1)
+                    })
+                    .text_color(DIFF_ADDED),
+                )
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        format!("−{}", r.get(counts).unwrap_or_default().2)
+                    })
+                    .text_color(DIFF_REMOVED),
+                )
+        },
+    )
+}
+
+fn thread_status(
+    summary: RowSignal<String, ThreadSummary>,
+    status: ReadSignal<ThreadStatus>,
+    now: Signal<u64>,
+) -> El {
+    row()
+        .align(AlignItems::Center)
+        .shrink(0.0)
+        .child(show(
+            move |r| r.get(status) == ThreadStatus::WaitingApproval,
+            move |_| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(4.0)
+                    .text_color(ColorToken::Warning)
+                    .child(
+                        icon(icons::SHIELD_QUESTION_MARK.into())
+                            .size(12.0)
+                            .a11y_hidden(),
+                    )
+                    .child(text("Waiting for you").text_size(11.0))
+            },
+        ))
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                let now = r.get(now);
+                let status = r.get(status);
+                summary.with(r, |thread| {
+                    thread.map_or_else(String::new, |thread| {
+                        let updated = thread.updated_hlc.physical_ms;
+                        match (thread.archived, status) {
+                            (false, ThreadStatus::WaitingApproval) => String::new(),
+                            (false, ThreadStatus::Running) => working_time(now, updated),
+                            _ => relative_time(now, updated),
+                        }
+                    })
+                })
+            })
+            .text_size(11.0)
+            .text_color(move |r: &mut ReadCx<'_>| {
+                if r.get(status) == ThreadStatus::Running {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::TextMuted
+                }
+            }),
+        )
+}
+
+fn model_label(model: ReadSignal<Option<String>>) -> El {
+    row()
+        .align(AlignItems::Center)
+        .w(16.0)
+        .shrink(0.0)
+        .tooltip(move |r: &mut ReadCx<'_>| r.get(model).unwrap_or_default())
+        .child(metadata_icon(icons::CPU))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Settlement {
+    Settle,
+    Restore,
+    InProgress,
+}
+
+impl Settlement {
+    fn from_summary(summary: Option<&ThreadSummary>) -> Self {
+        match summary {
+            Some(thread) if thread.archived => Self::Restore,
+            Some(thread) if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) => {
+                Self::Settle
+            }
+            _ => Self::InProgress,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Settle | Self::InProgress => "Settle thread",
+            Self::Restore => "Restore thread",
+        }
+    }
+
+    fn action_id(self, id: &str) -> String {
+        match self {
+            Self::Settle | Self::InProgress => format!("sidebar-settle-{id}"),
+            Self::Restore => format!("sidebar-restore-{id}"),
+        }
+    }
+
+    fn apply(self, w: &mut WriteCx<'_>, app: App, id: &str) {
+        match self {
+            Self::Settle => app.set_archived(w, id, true),
+            Self::Restore => app.set_archived(w, id, false),
+            Self::InProgress => {}
+        }
+    }
+}
+
+fn thread_actions(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<String, ThreadSummary>,
+    trigger: El,
+) -> El {
+    const ITEM: &str = "settlement";
+    let settlement = b.memo(move |r| summary.with(r, Settlement::from_summary));
+    let open = b.signal(false);
+    let choices = b.derive_list(move |r| {
+        let action = r.get(settlement);
+        vec![(
+            ITEM,
+            Choice::new(action.label()).disabled(action == Settlement::InProgress),
+        )]
+    });
+    let menu = MenuState::new(b, Binding::from(open), choices);
+    let context = ContextMenuState::new(b, menu);
+    let id = id.to_owned();
+    let selected_id = id.clone();
+    let panel_id = format!("sidebar-thread-menu-{id}");
+    let actions_id = format!("sidebar-thread-actions-{id}");
+    let trigger = context.trigger(
+        trigger,
+        Placement::BELOW.align(Align::End).fit(true),
+        move |_| {
+            let action_id = id.clone();
+            menu.items(
+                col()
+                    .test_id(panel_id.clone())
+                    .min_w(144.0)
+                    .p(4.0)
+                    .rounded(RadiusToken::Md)
+                    .border(1.0)
+                    .border_color(ColorToken::Border)
+                    .bg(POPOVER)
+                    .shadow(ShadowToken::Lg)
+                    .child(
+                        menu.item(
+                            quiet_button(
+                                app,
+                                text(move |r: &mut ReadCx<'_>| r.get(settlement).label()),
+                            )
+                            .test_id({
+                                let id = id.clone();
+                                move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)
+                            })
+                            .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
+                            &ITEM,
+                        ),
+                    ),
+            )
+        },
+    );
+    row()
+        .group("sidebar-thread")
+        .w(rel(1.0))
+        .rounded(RadiusToken::Md)
+        .bg(move |r: &mut ReadCx<'_>| {
+            if selected_thread(r, app, &selected_id) {
+                app.color(r, SELECTED)
+            } else {
+                Color::TRANSPARENT
+            }
+        })
+        .align(AlignItems::Center)
+        .min_w(0.0)
+        .child(trigger)
+        .child(show(
+            move |r| r.get(settlement) != Settlement::InProgress,
+            move |_| {
+                icon_button(icons::ELLIPSIS, "Thread actions")
+                    .test_id(actions_id.clone())
+                    .preserve_focus_on_press()
+                    .display(Display::None)
+                    .when(When::GroupHover("sidebar-thread"), |p| {
+                        p.display(Display::Flex)
+                    })
+                    .when(When::Touch, |p| p.display(Display::Flex))
+                    .on_press(move |w| menu.set_open(w, true))
+            },
+        ))
 }
 
 fn selected_thread(r: &mut ReadCx<'_>, app: App, id: &str) -> bool {
@@ -584,14 +1007,6 @@ pub(crate) fn thread_title(thread: Option<&ThreadSummary>) -> String {
         .filter(|title| !title.is_empty())
         .unwrap_or("Untitled thread")
         .to_owned()
-}
-
-fn status_color(thread: &ThreadSummary) -> ColorToken {
-    match thread.status {
-        ThreadStatus::Running => ColorToken::Accent,
-        ThreadStatus::WaitingApproval => ColorToken::Warning,
-        ThreadStatus::Idle | ThreadStatus::Dormant => ColorToken::TextMuted,
-    }
 }
 
 fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {

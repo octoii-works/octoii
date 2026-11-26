@@ -15,11 +15,15 @@ use octoii_core::{
     agent::{AgentPhase, MessagePart, ThreadEvent},
     catalog::WorkspaceSpec,
     llm::{InputContent, ToolCall},
-    view::{CardRef, ViewRef},
+    view::{CardRef, ViewKind, ViewPayload, ViewRef, ViewTarget},
 };
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 
-use crate::{App, WorkspaceDestination, composer, details, panel};
+use crate::{
+    App, WorkspaceDestination, composer, details, panel,
+    syntax::{self, Language},
+    theme::{SELECTED, WELL},
+};
 
 type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
 
@@ -37,16 +41,10 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
         .child(keyed(
             move |r| r.get(app.current).unwrap_or_default(),
             move |b, id| match id.as_str() {
-                "" => col().h(rel(1.0)).child(header(app, None, wide)).child(
-                    col()
-                        .grow(1.0)
-                        .align(AlignItems::Center)
-                        .justify(JustifyContent::Center)
-                        .child(
-                            text("Select a thread or start a new one")
-                                .text_color(ColorToken::TextMuted),
-                        ),
-                ),
+                "" => col()
+                    .h(rel(1.0))
+                    .child(header_bar(app, wide).child(header_title(app, None)))
+                    .child(composer::new_thread(b, app)),
                 id => thread(b, app, id, wide),
             },
         ))
@@ -56,11 +54,28 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
     let thread_id = id.to_owned();
     let projection = b.memo(move |r| SharedThread(app.data.thread(r, &thread_id)));
     let details_id = id.to_owned();
+    let can_float = b.memo(move |r| r.get(wide) && !r.get(app.panel_open));
+    let compact_details = b.signal(false);
+    b.watch(
+        move |r| (r.get(can_float), r.get(app.panel_open)),
+        move |w, (room, panel_open), _| {
+            if *room || *panel_open {
+                w.set_if_changed(compact_details, false);
+            }
+        },
+    );
     col()
         .h(rel(1.0))
         .min_h(0.0)
         .min_w(0.0)
-        .child(header(app, Some(id), wide))
+        .child(header(
+            app,
+            id,
+            wide,
+            projection,
+            can_float,
+            compact_details,
+        ))
         .child(
             row()
                 .grow(1.0)
@@ -77,8 +92,8 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
                         .child(composer::dock(app, id, projection)),
                 )
                 .child(show(
-                    move |r| r.get(wide) && r.get(app.details_open),
-                    move |b| details::float(b, app, &details_id, projection),
+                    move |r| r.get(can_float) && r.get(app.details_float),
+                    move |b| details::float(b, app, &details_id, projection, app.details_float),
                 )),
         )
 }
@@ -105,14 +120,14 @@ pub(crate) fn workspace(r: &mut ReadCx<'_>, app: App, id: &str) -> Option<Worksp
     })
 }
 
-fn header(app: App, id: Option<&str>, wide: ReadSignal<bool>) -> El {
-    let title_id = id.map(str::to_owned);
-    let mut bar = row()
+fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
+    row()
         .test_id("thread-header")
-        .min_h(48.0)
+        .min_h(46.0)
+        .min_w(0.0)
         .shrink(0.0)
-        .px(12.0)
-        .gap(4.0)
+        .style_with(move |r, style| style.px(if r.get(wide) { 20.0 } else { 12.0 }))
+        .gap(6.0)
         .align(AlignItems::Center)
         .child(show(
             move |r| r.get(app.compact) || !r.get(app.sidebar_open),
@@ -122,121 +137,228 @@ fn header(app: App, id: Option<&str>, wide: ReadSignal<bool>) -> El {
                     .on_press(move |w| w.set(app.sidebar_open, true))
             },
         ))
+}
+
+fn header_title(app: App, id: Option<&str>) -> El {
+    let id = id.map(str::to_owned);
+    text(move |r: &mut ReadCx<'_>| {
+        let Some(id) = &id else {
+            return "New thread".to_owned();
+        };
+        r.with_row(app.data.summaries, id, |row| row.map(|t| t.title.clone()))
+            .or_else(|| {
+                app.data
+                    .thread(r, id)?
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.title.clone())
+            })
+            .unwrap_or_else(|| "Thread".to_owned())
+    })
+    .test_id("thread-title")
+    .role(Role::Heading)
+    .level(1)
+    .min_w(0.0)
+    .max_lines(1)
+    .text_overflow(TextOverflow::Ellipsis)
+    .text_size(FontSizeToken::Sm)
+    .text_weight(500)
+}
+
+fn header(
+    app: App,
+    id: &str,
+    wide: ReadSignal<bool>,
+    projection: ReadSignal<SharedThread>,
+    can_float: ReadSignal<bool>,
+    compact_details: Signal<bool>,
+) -> El {
+    let workspace_id = id.to_owned();
+    let open_id = id.to_owned();
+    let diff_id = id.to_owned();
+    let detail_id = id.to_owned();
+    header_bar(app, wide)
         .child(
-            col()
+            row()
+                .min_w(0.0)
                 .grow(1.0)
                 .basis(0.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(move |r: &mut ReadCx<'_>| {
-                        let Some(id) = title_id.as_ref() else {
-                            return "Threads".to_owned();
-                        };
-                        r.with_row(app.data.summaries, id, |row| row.map(|t| t.title.clone()))
-                            .or_else(|| {
-                                app.data
-                                    .thread(r, id)?
-                                    .meta
-                                    .as_ref()
-                                    .map(|meta| meta.title.clone())
-                            })
-                            .unwrap_or_else(|| "Thread".to_owned())
-                    })
-                    .test_id("thread-title")
-                    .role(Role::Heading)
-                    .level(1)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .text_size(FontSizeToken::Sm)
-                    .text_weight(600),
-                )
-                .children(id.map(|id| {
-                    let id = id.to_owned();
-                    text(move |r: &mut ReadCx<'_>| {
-                        workspace(r, app, &id).map_or_else(String::new, |workspace| {
-                            let host = details::host_name(r, app, &workspace);
-                            format!("{} · {host}", workspace.name)
-                        })
-                    })
-                    .test_id("thread-workspace")
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .text_size(FontSizeToken::Xs)
-                    .text_color(ColorToken::TextMuted)
-                })),
-        );
-    if let Some(id) = id {
-        let path_id = id.to_owned();
-        let diff_id = id.to_owned();
-        let detail_id = id.to_owned();
-        bar = bar
-            .child(show(
-                move |r| {
-                    !r.get(app.compact) && details::local_workspace_path(r, app, &path_id).is_some()
-                },
-                {
-                    let id = id.to_owned();
-                    move |b| open_menu(b, app, &id)
-                },
-            ))
-            .child(
-                button(
-                    move |r: &mut ReadCx<'_>| {
-                        r.with(app.workspace_info, |workspaces| {
-                            workspaces.get(&diff_id).map_or_else(
-                                || "Changes".to_owned(),
-                                |diff| {
-                                    let (_, added, removed) = details::change_counts(diff);
-                                    format!("+{added} −{removed}")
-                                },
-                            )
+                .gap(6.0)
+                .align(AlignItems::Center)
+                .child(keyed_by(
+                    "header-workspace",
+                    move |r| workspace(r, app, &workspace_id).map(|workspace| workspace.name),
+                    move |b, name| {
+                        name.as_deref()
+                            .map_or_else(el, |name| project_crumb(b, app, wide, name))
+                    },
+                ))
+                .child(header_title(app, Some(id)))
+                .child(show(
+                    move |r| {
+                        r.with(projection, |p| {
+                            p.0.as_ref().is_some_and(|t| t.pending_approval.is_some())
                         })
                     },
-                    Size::Sm,
-                    ButtonVariant::Ghost,
+                    move |_| waiting_pill(app),
+                )),
+        )
+        .child(
+            row()
+                .role(Role::Group)
+                .label("View controls")
+                .shrink(0.0)
+                .gap(4.0)
+                .align(AlignItems::Center)
+                .child(show(
+                    move |r| {
+                        !r.get(app.compact)
+                            && details::local_workspace_path(r, app, &open_id).is_some()
+                    },
+                    {
+                        let id = id.to_owned();
+                        move |b| open_menu(b, app, &id)
+                    },
+                ))
+                .child(
+                    button_part(
+                        row()
+                            .align(AlignItems::Center)
+                            .child(show(
+                                move |r| r.get(app.compact),
+                                |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
+                            ))
+                            .child(show(
+                                move |r| !r.get(app.compact),
+                                move |_| {
+                                    let id = diff_id.clone();
+                                    text(move |r: &mut ReadCx<'_>| {
+                                        r.with(app.workspace_info, |workspaces| {
+                                            workspaces
+                                                .get(&id)
+                                                .filter(|diff| !diff.files.is_empty())
+                                                .map_or_else(
+                                                    || "Changes".to_owned(),
+                                                    |diff| {
+                                                        let (_, added, removed) =
+                                                            details::change_counts(diff);
+                                                        format!("+{added} −{removed}")
+                                                    },
+                                                )
+                                        })
+                                    })
+                                },
+                            )),
+                        Size::Sm,
+                        ButtonVariant::Ghost,
+                    )
+                    .test_id("thread-changes")
+                    .label("Changes")
+                    .on_press(move |w| toggle_changes(w, app)),
                 )
-                .test_id("thread-changes")
-                .label("Changes")
-                .on_press(move |w| toggle_changes(w, app)),
-            )
-            .child(keyed(
-                move |r| r.get(wide),
-                move |_, wide| {
-                    let trigger = icon_button(icons::INFO, "Thread details");
-                    if *wide {
-                        trigger
-                            .test_id("thread-details")
-                            .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.details_open)))
-                            .on_press(move |w| {
-                                let open = !w.get(app.details_open);
-                                w.set(app.details_open, open);
-                            })
-                    } else {
-                        let id = detail_id.clone();
-                        popover(
-                            "thread-details",
-                            app.details_open.into(),
-                            Placement::BELOW.fit(true),
-                            trigger,
-                            move |b| details::content(b, app, &id),
-                        )
-                    }
-                },
-            ))
-            .child(
-                icon_button(icons::PANEL_RIGHT, "Toggle right panel")
-                    .test_id("thread-panel-toggle")
-                    .on_press(move |w| {
-                        let open = !w.get(app.panel_open);
-                        w.set(app.panel_open, open);
-                        if !open {
-                            w.set(app.panel_filled, false);
+                .child(keyed(
+                    move |r| r.get(can_float),
+                    move |_, room| {
+                        let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
+                        if *room {
+                            trigger
+                                .test_id("thread-details")
+                                .expanded_state(move |r: &mut ReadCx<'_>| {
+                                    Some(r.get(app.details_float))
+                                })
+                                .bg(move |r: &mut ReadCx<'_>| {
+                                    if r.get(app.details_float) {
+                                        app.color(r, SELECTED)
+                                    } else {
+                                        Color::TRANSPARENT
+                                    }
+                                })
+                                .on_press(move |w| {
+                                    w.update(app.details_float, |open| *open = !*open)
+                                })
+                        } else {
+                            let id = detail_id.clone();
+                            popover(
+                                "thread-details",
+                                compact_details.into(),
+                                Placement::BELOW.fit(true),
+                                trigger,
+                                move |b| details::content(b, app, &id, projection, compact_details),
+                            )
                         }
-                    }),
-            );
-    }
-    bar
+                    },
+                ))
+                .child(
+                    icon_button(icons::PANEL_RIGHT, "Toggle right panel")
+                        .test_id("thread-panel-toggle")
+                        .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.panel_open)))
+                        .on_press(move |w| {
+                            let open = !w.get(app.panel_open);
+                            w.set(app.panel_open, open);
+                            if !open {
+                                w.set(app.panel_filled, false);
+                            }
+                        }),
+                ),
+        )
+}
+
+fn project_crumb(b: &mut BuildCx<'_>, app: App, wide: ReadSignal<bool>, name: &str) -> El {
+    let name = name.to_owned();
+    let mark = b.signal(name.clone());
+    row()
+        .test_id("thread-workspace")
+        .role(Role::Group)
+        .label(name.clone())
+        .min_w(0.0)
+        .gap(6.0)
+        .align(AlignItems::Center)
+        .child(crate::sidebar::project_badge(app, mark.read_only()))
+        .child(show(
+            move |r| r.get(wide),
+            move |_| {
+                row()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .align(AlignItems::Center)
+                    .text_size(FontSizeToken::Sm)
+                    .text_color(ColorToken::TextMuted)
+                    .child(
+                        text(&name)
+                            .max_w(160.0)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis),
+                    )
+                    .child(text("/").a11y_hidden())
+            },
+        ))
+}
+
+fn waiting_pill(app: App) -> El {
+    row()
+        .test_id("thread-waiting")
+        .role(Role::Status)
+        .label("Waiting for you")
+        .live(Live::Polite)
+        .shrink(0.0)
+        .h(20.0)
+        .px(6.0)
+        .gap(4.0)
+        .align(AlignItems::Center)
+        .rounded(7.0)
+        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Warning).multiply_alpha(0.16))
+        .text_color(ColorToken::Warning)
+        .child(
+            icon(icons::SHIELD_QUESTION_MARK.into())
+                .size(12.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text("Waiting for you")
+                .text_size(FontSizeToken::Xs)
+                .a11y_hidden(),
+        )
 }
 
 fn toggle_changes(w: &mut WriteCx<'_>, app: App) {
@@ -251,7 +373,9 @@ fn toggle_changes(w: &mut WriteCx<'_>, app: App) {
     if active {
         w.set(app.panel_open, false);
         w.set(app.panel_filled, false);
-    } else {
+    } else if let Some(thread) = w.get(app.current) {
+        app.panel
+            .set_change_scope(w, &thread, DiffScope::Uncommitted);
         panel::open_changes(w, &app, None);
     }
 }
@@ -463,7 +587,8 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .basis(0.0)
         .min_h(0.0)
         .min_w(0.0)
-        .pt(12.0)
+        .pt(6.0)
+        .pb(16.0)
         .overflow_y(Overflow::Scroll)
         .follow_tail()
         .selectable(true)
@@ -548,23 +673,24 @@ fn turn_changes(
             let Some((files, added, removed)) = counts else {
                 return el();
             };
-            let title = if *files == 1 {
-                "1 file changed".to_owned()
-            } else {
-                format!("{files} files changed")
-            };
+            let title = details::changed_files(*files);
             button_part(
                 row()
                     .gap(8.0)
                     .align(AlignItems::Center)
-                    .child(icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden())
-                    .child(text(title).text_weight(500))
-                    .child(text(format!("+{added} −{removed}")).text_color(ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted)
+                    .child(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
+                    .child(text(&title))
+                    .child(details::diff_counts(*added, *removed))
+                    .child(icon(icons::CHEVRON_RIGHT.into()).size(12.0).a11y_hidden()),
                 Size::Sm,
                 ButtonVariant::Ghost,
             )
             .test_id("turn-change-summary")
-            .label("Review changes from the last turn")
+            .ml(-8.0)
+            .label(format!(
+                "Review {title} from the last turn, +{added} −{removed}"
+            ))
             .align_self(AlignItems::Start)
             .on_press(move |w| {
                 if let Some(thread) = w.get(app.current) {
@@ -580,7 +706,7 @@ fn transcript_width(body: El) -> El {
     body.w(rel(1.0))
         .max_w(760.0)
         .align_self(AlignItems::Center)
-        .px(18.0)
+        .px(22.0)
 }
 
 fn entry(app: App, thread: &str, seq: u64, source: RowSignal<u64, TimelineRow>) -> El {
@@ -619,15 +745,15 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
             .test_id(format!("user-message-{seq}"))
             .align_self(AlignItems::End)
             .min_w(0.0)
-            .max_w(rel(0.84))
+            .max_w(rel(0.72))
             .gap(4.0)
             .children(parts.iter().enumerate().map(|(index, part)| {
                 match part {
                     MessagePart::Content(InputContent::InputText { text: source }) => {
                         prose(b, app, thread, source)
-                            .bg(ColorToken::Surface)
-                            .rounded(RadiusToken::Lg)
-                            .px(12.0)
+                            .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+                            .rounded(14.0)
+                            .px(14.0)
                             .py(8.0)
                     }
                     MessagePart::Content(content) => chip(attachment_name(content))
@@ -642,13 +768,14 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
             let mut body = col().gap(5.0).test_id(format!("assistant-message-{seq}"));
             if let Some(reasoning) = reply.reasoning.as_ref().filter(|text| !text.is_empty()) {
                 let reasoning = reasoning.clone();
+                let thread = thread.to_owned();
                 let open = b.signal(false);
                 body = body.child(collapsible(
                     b,
                     &format!("reasoning-{seq}"),
                     open.into(),
                     work_label(icons::BRAIN, "Thought"),
-                    move |b| work_branch(markdown(b, reasoning.clone())),
+                    move |b| work_branch(prose(b, app, &thread, &reasoning)),
                 ));
             }
             if !reply.text.is_empty() {
@@ -942,17 +1069,15 @@ fn work_branch(content: impl IntoView) -> El {
 
 fn work_label(glyph: icons::LucideIcon, caption: impl IntoText) -> El {
     row()
-        .h(28.0)
+        .min_h(20.0)
         .min_w(0.0)
         .align(AlignItems::Center)
-        .gap(7.0)
+        .gap(6.0)
         .text_color(ColorToken::TextMuted)
         .child(
             row()
-                .size(20.0)
+                .size(16.0)
                 .shrink(0.0)
-                .rounded(Radius::Full)
-                .bg(ColorToken::Surface)
                 .justify(JustifyContent::Center)
                 .align(AlignItems::Center)
                 .child(icon(glyph.into()).size(12.0).a11y_hidden()),
@@ -1049,35 +1174,157 @@ fn stream_text(
 }
 
 fn prose(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -> El {
-    if !source.contains("{id=") {
-        return markdown(b, source);
+    let line_height = LineHeight::Relative(1.55);
+    if !(source.contains("{id=") || source.contains("```") || source.contains("~~~")) {
+        return markdown(b, source).line_height(line_height);
     }
     let mut doc = Doc::new(false);
     doc.update(source);
+    let references = reference_context(&doc);
     let mut from = 0;
-    let mut body = col().gap(8.0).min_w(0.0);
+    let mut body = col().gap(14.0).min_w(0.0);
     for block in doc.blocks() {
-        let Kind::Paragraph(inline) = &block.kind else {
-            continue;
-        };
         let raw = &source[block.source.clone()];
-        let cards = paragraph_cards(raw, inline);
-        if cards.is_empty() {
-            continue;
+        let render = match &block.kind {
+            Kind::Code { lang, text } => fenced_code(b, app, lang, text),
+            Kind::Paragraph(inline) if raw.contains("{id=") => {
+                let cards = paragraph_cards(raw, inline);
+                if cards.is_empty() {
+                    continue;
+                }
+                card_paragraph(b, app, thread, raw, &references, cards)
+            }
+            _ => continue,
+        };
+        let before = &source[from..block.source.start];
+        if !before.trim().is_empty() {
+            body = body.child(markdown_fragment(b, before, &references));
         }
-        if !source[from..block.source.start].trim().is_empty() {
-            body = body.child(markdown(b, &source[from..block.source.start]));
-        }
-        body = body.child(card_paragraph(b, app, thread, raw, cards));
+        body = body.child(render);
         from = block.source.end;
     }
     if from == 0 {
-        return markdown(b, source);
+        return markdown(b, source).line_height(line_height);
     }
     if !source[from..].trim().is_empty() {
-        body = body.child(markdown(b, &source[from..]));
+        body = body.child(markdown_fragment(b, &source[from..], &references));
     }
-    body
+    body.line_height(line_height)
+}
+
+// Reference definitions are invisible to the block renderer. Keep the document's definitions
+// available when the code or card renderer splits the surrounding Markdown into fragments.
+fn reference_context(doc: &Doc) -> String {
+    let source = doc.source();
+    if !source.contains("]:") {
+        return String::new();
+    }
+    let mut context = String::new();
+    let mut from = 0;
+    let ranges = doc.blocks().iter().map(|block| block.source.clone());
+    for range in ranges.chain(std::iter::once(source.len()..source.len())) {
+        let gap = &source[from..range.start];
+        if gap.contains("]:") {
+            context.push_str(gap);
+            context.push_str(
+                "
+
+",
+            );
+        }
+        from = range.end;
+    }
+    context
+}
+
+fn markdown_fragment(b: &mut BuildCx<'_>, source: &str, references: &str) -> El {
+    if references.is_empty() {
+        markdown(b, source)
+    } else {
+        markdown(b, format!("{references}{source}"))
+    }
+}
+
+fn fenced_code(b: &mut BuildCx<'_>, app: App, info: &str, source: &str) -> El {
+    let language = Language::from_fence(info);
+    let caption = language_caption(language, info);
+    let source: Arc<str> = source.into();
+    let code = source.clone();
+    let rich = b.memo(move |r| {
+        let system = r.get(app.system);
+        let variant = r.with(app.theme, |theme| theme.active(system).variant);
+        syntax::highlight(&code, language, variant)
+    });
+    col()
+        .test_id("message-code-block")
+        .role(Role::Code)
+        .w(rel(1.0))
+        .min_w(0.0)
+        .rounded(8.0)
+        .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+        .child(
+            row()
+                .select_none()
+                .min_h(32.0)
+                .align(AlignItems::Center)
+                .pl(12.0)
+                .pr(3.0)
+                .child(
+                    text(caption)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .text_color(ColorToken::TextMuted)
+                        .text_size(FontSizeToken::Xs),
+                )
+                .child(
+                    icon_button(icons::COPY, "Copy code")
+                        .test_id("message-code-copy")
+                        .on_press(move |w| {
+                            w.request_service(
+                                ServiceRequest::WriteClipboardText {
+                                    text: source.to_string(),
+                                },
+                                |_, _| {},
+                            );
+                        }),
+                ),
+        )
+        .child(
+            row()
+                .test_id("message-code-scroll")
+                .w(rel(1.0))
+                .min_w(0.0)
+                .overflow_x(Overflow::Scroll)
+                .px(12.0)
+                .pt(7.0)
+                .pb(14.0)
+                .child(
+                    text(move |r: &mut ReadCx<'_>| r.get(rich))
+                        .test_id("message-code-text")
+                        .shrink(0.0)
+                        .style_with(move |r, style| style.text_family(app.code_family(r)))
+                        .text_size(FontSizeToken::Xs)
+                        .line_height(LineHeight::Relative(1.45))
+                        .text_wrap(TextWrap::None),
+                ),
+        )
+}
+
+fn language_caption(language: Language, info: &str) -> &str {
+    match language {
+        Language::Rust => "Rust",
+        Language::JavaScript => "JavaScript",
+        Language::TypeScript => "TypeScript",
+        Language::Python => "Python",
+        Language::Json => "JSON",
+        Language::Shell => "Shell",
+        Language::Toml => "TOML",
+        Language::Diff => "Diff",
+        Language::Plain if info.is_empty() => "Text",
+        Language::Plain => info,
+    }
 }
 
 fn card_paragraph(
@@ -1085,6 +1332,7 @@ fn card_paragraph(
     app: App,
     thread: &str,
     source: &str,
+    references: &str,
     cards: Vec<(Range<usize>, CardRef)>,
 ) -> El {
     let mut paragraph = if cards
@@ -1101,7 +1349,11 @@ fn card_paragraph(
     for (range, card) in cards {
         let before = source[from..range.start].trim();
         if !before.is_empty() {
-            paragraph = paragraph.child(markdown(b, before).min_w(0.0).max_w(rel(1.0)));
+            paragraph = paragraph.child(
+                markdown_fragment(b, before, references)
+                    .min_w(0.0)
+                    .max_w(rel(1.0)),
+            );
         }
         paragraph = paragraph.child(match card {
             CardRef::InlineView(view) => view_chip(app, thread, &view),
@@ -1112,7 +1364,11 @@ fn card_paragraph(
     }
     let after = source[from..].trim();
     if !after.is_empty() {
-        paragraph = paragraph.child(markdown(b, after).min_w(0.0).max_w(rel(1.0)));
+        paragraph = paragraph.child(
+            markdown_fragment(b, after, references)
+                .min_w(0.0)
+                .max_w(rel(1.0)),
+        );
     }
     paragraph
 }
@@ -1178,16 +1434,118 @@ fn view_chip(app: App, thread: &str, view: &str) -> El {
 }
 
 fn view_card(app: App, thread: &str, view: &str) -> El {
-    row()
-        .gap(4.0)
-        .align(AlignItems::Center)
-        .child(
-            icon(icons::PANEL_TOP.into())
-                .size(14.0)
-                .text_color(ColorToken::TextMuted)
-                .a11y_hidden(),
-        )
-        .child(view_chip(app, thread, view))
+    let id = view.to_owned();
+    let thread = thread.to_owned();
+    let read_id = id.clone();
+    let read_thread = thread.clone();
+    col()
+        .test_id(format!("thread-view-card-{view}"))
+        .w(rel(1.0))
+        .min_w(0.0)
+        .child(keyed_by(
+            "inline-view-card",
+            move |r| {
+                app.data
+                    .thread(r, &read_thread)?
+                    .views
+                    .get(&read_id)
+                    .cloned()
+            },
+            move |_, view| {
+                let Some(view) = view else {
+                    return view_chip(app, &thread, &id);
+                };
+                let kind = match view.kind() {
+                    ViewKind::Surface => "Surface",
+                    ViewKind::File => "File",
+                    ViewKind::Diff => "Diff",
+                    ViewKind::Artifact => "Artifact",
+                    ViewKind::Browser => "Browser",
+                    ViewKind::Terminal => "Terminal",
+                };
+                let summary = format!("{kind} · Revision {}", view.revision);
+                let target = match &view.content {
+                    ViewPayload::Target(ViewTarget::Diff { old, new, path }) => {
+                        let range = format!(
+                            "{} → {}",
+                            old.as_deref().unwrap_or("HEAD"),
+                            new.as_deref().unwrap_or("Working tree"),
+                        );
+                        Some(match path {
+                            Some(path) => format!("{path} · {range}"),
+                            None => range,
+                        })
+                    }
+                    ViewPayload::Target(ViewTarget::File { path, .. }) => Some(path.clone()),
+                    _ => None,
+                };
+                let owner = thread.clone();
+                let open_view = id.clone();
+                button_part(
+                    col()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .min_w(0.0)
+                                .gap(10.0)
+                                .align(AlignItems::Center)
+                                .child(
+                                    icon(icons::PANEL_TOP.into())
+                                        .size(14.0)
+                                        .text_color(ColorToken::TextMuted)
+                                        .shrink(0.0)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    col()
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(text(&view.title).text_size(FontSizeToken::Sm))
+                                        .child(card_caption(summary)),
+                                ),
+                        )
+                        .children(target.map(card_caption))
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .align(AlignItems::Center)
+                                .child(card_caption(if view.kind() == ViewKind::Diff {
+                                    "Open diff"
+                                } else {
+                                    "Open view"
+                                }))
+                                .child(
+                                    icon(icons::ARROW_UP_RIGHT.into())
+                                        .size(11.0)
+                                        .text_color(ColorToken::TextMuted)
+                                        .a11y_hidden(),
+                                ),
+                        ),
+                    Size::Sm,
+                    ButtonVariant::Ghost,
+                )
+                .test_id(format!("thread-view-{id}"))
+                .label(format!("Open {}", view.title))
+                .align(AlignItems::Start)
+                .w(rel(1.0))
+                .px(12.0)
+                .py(10.0)
+                .rounded(12.0)
+                .border(1.0)
+                .border_color(ColorToken::Border)
+                .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+                .on_press(move |w| panel::open_view(w, &app, &owner, &open_view))
+            },
+        ))
+}
+
+fn card_caption(caption: impl IntoText) -> El {
+    text(caption)
+        .text_size(FontSizeToken::Xs)
+        .text_weight(400)
+        .text_color(ColorToken::TextMuted)
+        .text_wrap(TextWrap::Words)
 }
 
 pub(crate) fn thread_link(app: App, id: &str) -> El {
@@ -1320,6 +1678,34 @@ mod tests {
         assert_eq!(calls[0].children[0].key, 4);
         assert!(call_failed(&calls[0]));
         assert!(!call_failed(&calls[1]));
+    }
+
+    #[test]
+    fn reference_links_in_prose_keep_definitions_across_fences() {
+        let source = "See [example][link].
+
+~~~text
+[ignored]: literal
+~~~
+
+[link]: https://example.com
+";
+        let mut doc = Doc::new(false);
+        doc.update(source);
+        let references = reference_context(&doc);
+        let before = &source[doc.blocks()[0].source.clone()];
+        assert!(!references.contains("ignored"));
+
+        let mut fragment = Doc::new(false);
+        fragment.update(&format!("{references}{before}"));
+        let Kind::Paragraph(inline) = &fragment.blocks()[0].kind else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(inline.text, "See example.");
+        assert_eq!(
+            inline.styles,
+            vec![(4..11, MarkdownStyle::Link("https://example.com".into()))],
+        );
     }
 
     #[test]

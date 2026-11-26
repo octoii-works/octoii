@@ -1,5 +1,6 @@
 //! Shared Octoii workspace and conversation UI.
 
+mod ask;
 mod bridge;
 mod composer;
 mod details;
@@ -8,6 +9,7 @@ mod panel;
 mod settings;
 mod shell;
 mod sidebar;
+mod syntax;
 pub mod theme;
 mod thread;
 mod triage;

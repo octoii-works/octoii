@@ -1,21 +1,23 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, FileDrop, PickerOptions, Size, button, choice_row, combobox, file_dropzone,
+    ButtonVariant, FileDrop, PickerOptions, Size, button, button_part, choice_row, combobox,
+    file_dropzone,
     headless::{Choice, Selection},
-    icon_button,
-    markdown::markdown,
-    popover, removable_chip, text_area, text_field,
+    icon_button, popover, removable_chip,
 };
 use octoii_core::{
-    agent::{AgentPhase, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResolution},
+    agent::{AgentPhase, MessagePart, ThreadEvent},
+    llm::{InputContent, ReasoningEffort},
     permissions::Mode,
     view::CardRef,
 };
 
 use crate::{
     App, details,
-    thread::{SharedThread, code_block, keyed_by, workspace},
+    shell::DraftFile,
+    theme::{ThemeVariant, WELL},
+    thread::{SharedThread, keyed_by, workspace},
 };
 
 use octoii_runtime::workspace::ATTACHMENT_LIMIT;
@@ -25,12 +27,12 @@ pub(crate) fn dock(app: App, thread: &str, projection: ReadSignal<SharedThread>)
     col()
         .test_id("thread-dock")
         .w(rel(1.0))
-        .max_w(760.0)
+        .max_w(812.0)
         .align_self(AlignItems::Center)
         .shrink(0.0)
-        .px(18.0)
-        .pt(6.0)
-        .pb(10.0)
+        .px(22.0)
+        .pt(5.0)
+        .pb(16.0)
         .child(keyed_by(
             "approval-dock",
             move |r| {
@@ -56,22 +58,82 @@ pub(crate) fn dock(app: App, thread: &str, projection: ReadSignal<SharedThread>)
                                 .cloned()
                         })
                     });
-                    return request.map_or_else(el, |request| ask_dock(b, app, &thread, request));
+                    return request
+                        .map_or_else(el, |request| crate::ask::ask_dock(b, app, &thread, request));
                 }
                 composer(b, app, &thread, projection)
             },
         ))
 }
 
-fn dock_card(app: App) -> El {
+#[derive(Clone)]
+enum Target {
+    New,
+    Thread(String),
+}
+
+impl Target {
+    fn fields(&self, app: App) -> (Signal<String>, Signal<String>, Signal<Mode>) {
+        match self {
+            Self::New => (app.new_draft, app.new_model, app.new_mode),
+            Self::Thread(_) => (app.draft, app.model, app.mode),
+        }
+    }
+
+    fn send(&self, w: &mut WriteCx<'_>, app: App) {
+        match self {
+            Self::New => app.send_new(w),
+            Self::Thread(thread) => app.submit(w, thread),
+        }
+    }
+
+    fn attach(&self, w: &mut WriteCx<'_>, app: App, file: DraftFile) {
+        match self {
+            Self::New if !w.get(app.sending_new) => {
+                w.update(app.new_files, |files| files.push(file))
+            }
+            Self::New => {}
+            Self::Thread(thread) => match file {
+                DraftFile::Path(path) => app.attach(w, thread, path),
+                DraftFile::Picked(file) => {
+                    app.attach_picked(w, thread, std::sync::Arc::unwrap_or_clone(file))
+                }
+            },
+        }
+    }
+}
+
+pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
+    let projects = project_picker(b, app);
     col()
-        .gap(5.0)
+        .test_id("new-thread-page")
+        .grow(1.0)
+        .min_h(0.0)
         .min_w(0.0)
-        .p(8.0)
-        .rounded(RadiusToken::Lg)
-        .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border))
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Background))
+        .overflow_y(Overflow::Scroll)
+        .justify(JustifyContent::Center)
+        .align(AlignItems::Center)
+        .px(22.0)
+        .py(24.0)
+        .child(
+            col()
+                .w(rel(1.0))
+                .max_w(768.0)
+                .child(
+                    col()
+                        .align(AlignItems::Center)
+                        .gap(3.0)
+                        .pb(22.0)
+                        .child(
+                            text("What should we work on?")
+                                .text_size(26.0)
+                                .text_weight(400)
+                                .text_align(TextAlign::Center),
+                        )
+                        .child(projects),
+                )
+                .child(compose_box(b, app, Target::New, None)),
+        )
 }
 
 fn composer(
@@ -80,131 +142,319 @@ fn composer(
     thread: &str,
     projection: ReadSignal<SharedThread>,
 ) -> El {
-    let files_thread = thread.to_owned();
-    let editor_thread = thread.to_owned();
-    let queue_thread = thread.to_owned();
-    let buttons_thread = thread.to_owned();
+    col()
+        .gap(4.0)
+        .child(queued_strip(b, app, thread, projection))
+        .child(compose_box(
+            b,
+            app,
+            Target::Thread(thread.to_owned()),
+            Some(projection),
+        ))
+        .child(environment(b, app, thread))
+}
+
+fn compose_box(
+    b: &mut BuildCx<'_>,
+    app: App,
+    target: Target,
+    projection: Option<ReadSignal<SharedThread>>,
+) -> El {
+    let (draft, model, mode) = target.fields(app);
+    let recall = b.signal(None::<usize>);
     let running = b.memo(move |r| {
-        r.with(projection, |projection| {
-            projection.0.as_ref().is_some_and(|thread| {
-                matches!(
-                    thread.phase,
-                    AgentPhase::RunningLlm | AgentPhase::RunningTools
-                )
+        projection.is_some_and(|projection| {
+            r.with(projection, |projection| {
+                projection.0.as_ref().is_some_and(|thread| {
+                    matches!(
+                        thread.phase,
+                        AgentPhase::RunningLlm | AgentPhase::RunningTools
+                    )
+                })
             })
         })
     });
-    let send_thread = thread.to_owned();
-    let has_content = b.memo(move |r| has_draft(r, app, &send_thread));
+    let has_content = b.memo({
+        let target = target.clone();
+        move |r| match &target {
+            Target::New => {
+                r.with(draft, |draft| !draft.trim().is_empty())
+                    || r.with(app.new_files, |files| !files.is_empty())
+            }
+            Target::Thread(thread) => has_draft(r, app, thread),
+        }
+    });
     let can_send = b.memo(move |r| {
         r.get(has_content)
-            && !r.get(app.model).is_empty()
-            && r.with(projection, |projection| {
+            && !r.get(model).trim().is_empty()
+            && !r.get(app.saving_effort)
+            && match projection {
+                None => !r.get(app.sending_new),
+                Some(projection) => r.with(projection, |projection| {
+                    projection
+                        .0
+                        .as_ref()
+                        .is_some_and(|thread| thread.meta.is_some())
+                }),
+            }
+    });
+    let (chips, mentions) = match &target {
+        Target::New => (new_file_chips(app), el()),
+        Target::Thread(thread) => (
+            draft_chips(b, app, thread),
+            mention_suggestions(b, app, thread),
+        ),
+    };
+    let editor_target = target.clone();
+    let key_target = target.clone();
+    let drop_target = target.clone();
+    let button_target = target.clone();
+    let attach = attach_button(b, app, target);
+    let model_picker = model_picker(b, app, model);
+    let effort = effort_picker(b, app, model);
+    let mode = mode_picker(b, app, mode);
+    col()
+        .test_id("composer-card")
+        .min_w(0.0)
+        .min_h(110.0)
+        .p(12.0)
+        .gap(0.0)
+        .rounded(RadiusToken::Lg)
+        .border(1.0)
+        .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border))
+        .bg(move |r: &mut ReadCx<'_>| {
+            let system = r.get(app.system);
+            let token = r.with(app.theme, |theme| match theme.active(system).variant {
+                ThemeVariant::Light => ColorToken::Surface,
+                ThemeVariant::Dark => WELL,
+            });
+            app.color(r, token)
+        })
+        .on_file_drop(move |w, files| attach_dropped(w, app, &drop_target, files))
+        .child(chips)
+        .child(
+            textarea()
+                .bind_value(draft)
+                .test_id("composer")
+                .label("Message")
+                .placeholder(move |r: &mut ReadCx<'_>| {
+                    std::sync::Arc::<str>::from(match (r.get(running), projection.is_some()) {
+                        (true, _) => "Steer this turn…",
+                        (false, true) => "Ask anything. @ to mention",
+                        _ => "Ask anything",
+                    })
+                })
+                .w(rel(1.0))
+                .min_w(0.0)
+                .px(4.0)
+                .py(3.0)
+                .text_size(14.0)
+                .rows(1, 6)
+                .disabled(move |r: &mut ReadCx<'_>| projection.is_none() && r.get(app.sending_new))
+                .submit_on_enter()
+                .on_input(move |w, _| {
+                    w.set_if_changed(recall, None);
+                })
+                .on_submit(move |w| {
+                    if w.get(can_send) {
+                        w.set_if_changed(recall, None);
+                        editor_target.send(w, app);
+                    }
+                })
+                .on_key(move |w, key| {
+                    if key.modifiers.is_empty() && matches!(key.key, Key::Up | Key::Down) {
+                        return projection.is_some_and(|projection| {
+                            recall_message(w, projection, draft, recall, key.key)
+                        });
+                    }
+                    if key.key != Key::Enter
+                        || !matches!(key.modifiers, Modifiers::META | Modifiers::CTRL)
+                    {
+                        return false;
+                    }
+                    if !key.repeat && w.get(can_send) {
+                        w.set_if_changed(recall, None);
+                        match &key_target {
+                            Target::Thread(thread) if w.get(running) => app.queue(w, thread),
+                            _ => key_target.send(w, app),
+                        }
+                    }
+                    true
+                }),
+        )
+        .child(mentions)
+        .child(
+            row()
+                .align(AlignItems::Center)
+                .min_w(0.0)
+                .gap(6.0)
+                .mt(Length::Auto)
+                .child(attach)
+                .child(model_picker)
+                .child(effort)
+                .child(mode)
+                .child(spacer().grow(1.0).min_w(0.0))
+                .child(keyed_by(
+                    "send-action",
+                    move |r| (r.get(running), r.get(has_content)),
+                    move |_, (running, has_content)| {
+                        let target = button_target.clone();
+                        if let Target::Thread(id) = &target
+                            && *running
+                            && !*has_content
+                        {
+                            let id = id.clone();
+                            return icon_button(icons::SQUARE, "Stop")
+                                .test_id("composer-stop")
+                                .tooltip("Stop work (⌘.)")
+                                .size(32.0)
+                                .shrink(0.0)
+                                .rounded(Radius::Full)
+                                .on_press(move |w| app.stop(w, &id));
+                        }
+                        icon_button(icons::ARROW_UP, if *running { "Steer" } else { "Send" })
+                            .test_id("composer-send")
+                            .tooltip(if *running {
+                                "Steer now · ⌘↵ queues the next turn"
+                            } else {
+                                "Send message"
+                            })
+                            .size(32.0)
+                            .shrink(0.0)
+                            .rounded(Radius::Full)
+                            .style_with(move |r, p| {
+                                let (bg, fg) = if r.get(can_send) {
+                                    (ColorToken::Accent, ColorToken::AccentText)
+                                } else {
+                                    (ColorToken::SurfacePressed, ColorToken::TextMuted)
+                                };
+                                p.bg(app.color(r, bg)).text_color(app.color(r, fg))
+                            })
+                            .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))
+                            .on_press(move |w| {
+                                w.set_if_changed(recall, None);
+                                target.send(w, app);
+                            })
+                    },
+                )),
+        )
+}
+
+fn recall_message(
+    w: &mut WriteCx<'_>,
+    projection: ReadSignal<SharedThread>,
+    draft: Signal<String>,
+    recalled: Signal<Option<usize>>,
+    key: Key,
+) -> bool {
+    let index = match (key, w.get(recalled)) {
+        (Key::Up, None) if w.with(draft, |draft| draft.is_empty()) => 0,
+        (Key::Up, Some(index)) => index + 1,
+        (Key::Down, Some(0)) => {
+            w.set(recalled, None);
+            w.set(draft, String::new());
+            return true;
+        }
+        (Key::Down, Some(index)) => index - 1,
+        _ => return false,
+    };
+    let message = w.with(projection, |projection| {
+        projection
+            .0
+            .as_ref()?
+            .events
+            .values()
+            .rev()
+            .filter_map(|event| {
+                let ThreadEvent::UserMessage { parts, .. } = event.as_ref() else {
+                    return None;
+                };
+                let body = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Content(InputContent::InputText { text }) => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!body.is_empty()).then_some(body)
+            })
+            .nth(index)
+    });
+    if let Some(message) = message {
+        w.set(recalled, Some(index));
+        w.set(draft, message);
+        return true;
+    }
+    false
+}
+
+fn queued_strip(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    projection: ReadSignal<SharedThread>,
+) -> El {
+    let thread = thread.to_owned();
+    b.watch(
+        move |r| {
+            r.with(projection, |projection| {
                 projection
                     .0
-                    .as_ref()
-                    .is_some_and(|thread| thread.meta.is_some())
+                    .as_ref()?
+                    .events
+                    .last_key_value()
+                    .map(|(seq, _)| *seq)
             })
+        },
+        {
+            let thread = thread.clone();
+            move |w, _, _| app.reconcile_queue(w, &thread)
+        },
+    );
+    let messages = b.memo(move |r| {
+        r.with(app.queued, |queued| {
+            queued
+                .get(&thread)
+                .into_iter()
+                .flatten()
+                .map(|message| message.summary())
+                .collect::<Vec<_>>()
+        })
     });
-    let model = model_picker(b, app);
-    let mode = mode_picker(b, app);
-    let environment = environment(b, app, thread);
-    let chips = draft_chips(b, app, thread);
-    let mentions = mention_suggestions(b, app, thread);
-    col()
-        .gap(2.0)
-        .child(
-            dock_card(app)
-                .test_id("composer-card")
-                .on_file_drop(move |w, files| attach_dropped(w, app, &files_thread, files))
-                .child(chips)
-                .child(
-                    textarea()
-                        .bind_value(app.draft)
-                        .test_id("composer")
-                        .label("Message")
-                        .placeholder(move |r: &mut ReadCx<'_>| {
-                            let value = if r.get(running) {
-                                "Steer this turn…"
-                            } else {
-                                "Ask anything…"
-                            };
-                            std::sync::Arc::<str>::from(value)
-                        })
-                        .w(rel(1.0))
-                        .px(4.0)
-                        .py(3.0)
-                        .text_size(FontSizeToken::Sm)
-                        .rows(1, 6)
-                        .submit_on_enter()
-                        .on_submit(move |w| {
-                            if w.get(can_send) {
-                                app.submit(w, &editor_thread);
-                            }
-                        })
-                        .on_key(move |w, key| {
-                            if key.key != Key::Enter
-                                || (key.modifiers != Modifiers::META
-                                    && key.modifiers != Modifiers::CTRL)
-                            {
-                                return false;
-                            }
-                            if !key.repeat && w.get(can_send) {
-                                if w.get(running) {
-                                    app.queue(w, &queue_thread);
-                                } else {
-                                    app.submit(w, &queue_thread);
-                                }
-                            }
-                            true
-                        }),
-                )
-                .child(mentions)
+    el().child(keyed_by(
+        "queued-messages",
+        move |r| r.get(messages),
+        move |_, messages| {
+            if messages.is_empty() {
+                return el();
+            }
+            col()
+                .test_id("composer-queued")
+                .px(12.0)
+                .py(6.0)
+                .gap(3.0)
+                .rounded(RadiusToken::Md)
+                .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                .text_size(12.0)
                 .child(
                     row()
+                        .gap(6.0)
                         .align(AlignItems::Center)
-                        .gap(4.0)
-                        .min_w(0.0)
-                        .child(attach_button(b, app, thread))
-                        .child(spacer().grow(1.0))
-                        .child(model)
-                        .child(mode)
-                        .child(keyed_by(
-                            "send-action",
-                            move |r| (r.get(running), r.get(has_content)),
-                            move |_, (running, has_content)| {
-                                let id = buttons_thread.clone();
-                                if *running && !*has_content {
-                                    return icon_button(icons::SQUARE, "Stop")
-                                        .test_id("composer-stop")
-                                        .tooltip("Stop work (⌘.)")
-                                        .rounded(Radius::Full)
-                                        .on_press(move |w| app.stop(w, &id));
-                                }
-                                icon_button(
-                                    icons::ARROW_UP,
-                                    if *running { "Steer" } else { "Send" },
-                                )
-                                .test_id("composer-send")
-                                .tooltip(if *running {
-                                    "Steer now · ⌘↵ queues the next turn"
-                                } else {
-                                    "Send message"
-                                })
-                                .rounded(Radius::Full)
-                                .bg(ColorToken::Accent)
-                                .text_color(ColorToken::AccentText)
-                                .when(State::HOVER, |p| {
-                                    p.bg(ColorToken::AccentHover)
-                                        .text_color(ColorToken::AccentText)
-                                })
-                                .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))
-                                .on_press(move |w| app.submit(w, &id))
-                            },
-                        )),
-                ),
-        )
-        .child(environment)
+                        .child(icon(icons::CLOCK.into()).size(13.0).a11y_hidden())
+                        .child(text(format!("Queued · {}", messages.len()))),
+                )
+                .children(messages.iter().take(3).map(|message| {
+                    text(message)
+                        .pl(19.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                }))
+        },
+    ))
 }
 
 fn has_draft(r: &mut ReadCx<'_>, app: App, thread: &str) -> bool {
@@ -298,16 +548,51 @@ fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     ))
 }
 
-fn attach_button(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
+fn new_file_chips(app: App) -> El {
+    el().child(keyed_by(
+        "new-attachments",
+        move |r| {
+            r.with(app.new_files, |files| {
+                files.iter().map(DraftFile::name).collect::<Vec<_>>()
+            })
+        },
+        move |_, files| {
+            if files.is_empty() {
+                return el();
+            }
+            row()
+                .gap(4.0)
+                .wrap(FlexWrap::Wrap)
+                .children(files.iter().enumerate().map(|(index, name)| {
+                    removable_chip(name, |remove| {
+                        remove.on_press(move |w| {
+                            if !w.get(app.sending_new) {
+                                w.update(app.new_files, |files| {
+                                    if index < files.len() {
+                                        files.remove(index);
+                                    }
+                                });
+                            }
+                        })
+                    })
+                    .max_w(rel(1.0))
+                }))
+        },
+    ))
+}
+
+fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El {
     let open = b.signal(false);
-    let thread = thread.to_owned();
     popover(
         "composer-attach",
         open.into(),
         Placement::ABOVE.fit(true),
-        icon_button(icons::PLUS, "Attach files"),
+        icon_button(icons::PAPERCLIP, "Attach files")
+            .size(28.0)
+            .shrink(0.0)
+            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted)),
         move |_| {
-            let thread = thread.clone();
+            let target = target.clone();
             file_dropzone(
                 "composer-dropzone",
                 "Choose or drop files",
@@ -315,8 +600,10 @@ fn attach_button(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                 ATTACHMENT_LIMIT,
                 move |w, drop| {
                     match drop {
-                        FileDrop::Dropped(files) => attach_dropped(w, app, &thread, &files),
-                        FileDrop::Picked(file) => app.attach_picked(w, &thread, file),
+                        FileDrop::Dropped(files) => attach_dropped(w, app, &target, &files),
+                        FileDrop::Picked(file) => {
+                            target.attach(w, app, DraftFile::Picked(file.into()))
+                        }
                         FileDrop::Error(error) => {
                             app.report(w, format!("Could not attach file: {error:?}"))
                         }
@@ -329,16 +616,30 @@ fn attach_button(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     )
 }
 
-fn attach_dropped(w: &mut WriteCx<'_>, app: App, thread: &str, files: &[DroppedFile]) {
+fn attach_dropped(w: &mut WriteCx<'_>, app: App, target: &Target, files: &[DroppedFile]) {
     for file in files {
         match file {
-            DroppedFile::Path(path) => app.attach(w, thread, path.clone()),
+            DroppedFile::Path(path) => target.attach(w, app, DraftFile::Path(path.clone())),
             DroppedFile::Name(_) => app.report(w, "Choose the file from the attachment menu"),
         }
     }
 }
 
-fn model_picker(b: &mut BuildCx<'_>, app: App) -> View {
+fn provider_label(id: &str) -> &str {
+    match id {
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        "anthropic" => "Anthropic",
+        "google" => "Google",
+        "deepseek" => "DeepSeek",
+        "xai" => "xAI",
+        "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
+        other => other,
+    }
+}
+
+fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> View {
     let choices = b.derive_list(move |r| {
         r.with(app.models, |models| {
             models
@@ -348,12 +649,22 @@ fn model_picker(b: &mut BuildCx<'_>, app: App) -> View {
         })
     });
     let selected = b.binding(
-        move |r| {
-            let model = r.get(app.model);
-            (!model.is_empty()).then_some(model)
-        },
-        move |w, choice| w.set(app.model, choice.unwrap_or_default()),
+        move |r| r.with(model, |model| (!model.is_empty()).then(|| model.clone())),
+        move |w, choice| w.set(model, choice.unwrap_or_default()),
     );
+    let label = b.memo(move |r| {
+        let id = r.get(model);
+        let compact = r.get(app.compact);
+        let Some((provider, _)) = id.split_once('/') else {
+            return id;
+        };
+        let short = id.rsplit('/').next().unwrap_or(&id);
+        if compact {
+            short.to_owned()
+        } else {
+            format!("{} / {short}", provider_label(provider))
+        }
+    });
     combobox(
         "composer-model",
         "Model",
@@ -361,54 +672,156 @@ fn model_picker(b: &mut BuildCx<'_>, app: App) -> View {
         choices,
         PickerOptions::default(),
         move |_| {
-            button(
-                move |r: &mut ReadCx<'_>| {
-                    let id = r.get(app.model);
-                    id.rsplit('/')
-                        .next()
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or("Model")
-                        .to_owned()
-                },
-                Size::Sm,
-                ButtonVariant::Ghost,
+            picker_button(
+                app,
+                icons::SPARKLES,
+                "Model for the next turn",
+                label,
+                PickerLabels::Always,
             )
-            .min_w(0.0)
-            .max_w(136.0)
-            .max_lines(1)
-            .text_overflow(TextOverflow::Ellipsis)
-            .tooltip("Model for the next turn")
+            .style_with(move |r, p| p.max_w(if r.get(app.compact) { 121.0 } else { 173.0 }))
         },
         choice_row,
     )
 }
 
-fn mode_picker(b: &mut BuildCx<'_>, app: App) -> El {
+#[derive(Clone, Copy)]
+enum PickerLabels {
+    Always,
+    Wide,
+}
+
+fn picker_button(
+    app: App,
+    glyph: icons::LucideIcon,
+    hint: &'static str,
+    label: ReadSignal<String>,
+    visibility: PickerLabels,
+) -> El {
+    button_part(
+        row()
+            .gap(4.0)
+            .align(AlignItems::Center)
+            .min_w(0.0)
+            .child(icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden())
+            .child(show(
+                move |r| matches!(visibility, PickerLabels::Always) || !r.get(app.compact),
+                move |_| {
+                    text(bind(move |r| r.get(label)))
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                },
+            ))
+            .child(
+                icon(icons::CHEVRON_DOWN.into())
+                    .size(11.0)
+                    .shrink(0.0)
+                    .a11y_hidden(),
+            ),
+        Size::Sm,
+        ButtonVariant::Ghost,
+    )
+    .min_w(0.0)
+    .h(28.0)
+    .px(4.0)
+    .text_weight(400)
+    .text_size(12.5)
+    .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+    .label(hint)
+    .tooltip(hint)
+}
+
+fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> El {
     let open = b.signal(false);
+    let effort = b.memo(move |r| {
+        let model = r.get(model);
+        r.with(app.data.catalog, |catalog| {
+            catalog.preferences.reasoning_for(&model)
+        })
+    });
+    let label = b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned());
+    popover(
+        "composer-effort",
+        open.into(),
+        Placement::ABOVE.fit(true),
+        picker_button(
+            app,
+            icons::BRAIN,
+            "Reasoning effort for the default model",
+            label,
+            PickerLabels::Wide,
+        ),
+        move |_| {
+            col().children(
+                [
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ]
+                .into_iter()
+                .map(|option| {
+                    button(effort_label(option), Size::Sm, ButtonVariant::Ghost)
+                        .test_id(format!(
+                            "composer-effort-{}",
+                            effort_label(option).to_lowercase()
+                        ))
+                        .selected(move |r: &mut ReadCx<'_>| r.get(effort) == Some(option))
+                        .on_press(move |w| {
+                            let model = w.get(model);
+                            app.set_effort(w, model, option);
+                            w.set(open, false);
+                        })
+                }),
+            )
+        },
+    )
+}
+
+fn effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "None",
+        ReasoningEffort::Minimal => "Minimal",
+        ReasoningEffort::Low => "Low",
+        ReasoningEffort::Medium => "Medium",
+        ReasoningEffort::High => "High",
+        ReasoningEffort::Xhigh => "Extra high",
+        ReasoningEffort::Max => "Max",
+    }
+}
+
+fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> El {
+    let open = b.signal(false);
+    let label = b.memo(move |r| mode_label(r.get(mode)).to_owned());
     popover(
         "composer-mode",
         open.into(),
         Placement::ABOVE.fit(true),
-        button(
-            move |r: &mut ReadCx<'_>| mode_label(r.get(app.mode)).to_owned(),
-            Size::Sm,
-            ButtonVariant::Ghost,
-        )
-        .label("Mode")
-        .tooltip("Permission mode for the next turn"),
+        picker_button(
+            app,
+            icons::SHIELD,
+            "Permission mode",
+            label,
+            PickerLabels::Wide,
+        ),
         move |_| {
-            col().children([Mode::Default, Mode::Plan].into_iter().map(|mode| {
-                button(mode_label(mode), Size::Sm, ButtonVariant::Ghost)
-                    .test_id(format!(
-                        "composer-mode-{}",
-                        mode_label(mode).to_ascii_lowercase().replace(' ', "-")
-                    ))
-                    .selected(move |r: &mut ReadCx<'_>| r.get(app.mode) == mode)
-                    .on_press(move |w| {
-                        w.set(app.mode, mode);
-                        w.set(open, false);
-                    })
-            }))
+            col().children(
+                [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
+                    .into_iter()
+                    .map(|option| {
+                        button(mode_label(option), Size::Sm, ButtonVariant::Ghost)
+                            .test_id(format!(
+                                "composer-mode-{}",
+                                mode_label(option).to_ascii_lowercase()
+                            ))
+                            .selected(move |r: &mut ReadCx<'_>| r.get(mode) == option)
+                            .on_press(move |w| {
+                                w.set(mode, option);
+                                w.set(open, false);
+                            })
+                    }),
+            )
         },
     )
 }
@@ -416,10 +829,59 @@ fn mode_picker(b: &mut BuildCx<'_>, app: App) -> El {
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Default => "Default",
-        Mode::Plan => "Plan",
         Mode::Auto => "Auto",
-        Mode::FullAccess => "Full access",
+        Mode::FullAccess => "Full",
+        Mode::Plan => "Plan",
     }
+}
+
+fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
+    let choices = b.derive_list(move |r| {
+        let local = app.local_device(r);
+        let mut choices = vec![(String::new(), Choice::new("No workspace"))];
+        r.with(app.data.catalog, |catalog| {
+            choices.extend(catalog.workspaces.values().map(|workspace| {
+                let place = if workspace.host_device_id == local {
+                    "Local"
+                } else {
+                    "Remote"
+                };
+                (
+                    workspace.id.clone(),
+                    Choice::new(&workspace.name)
+                        .description(format!("{place} · {}", workspace.root_path)),
+                )
+            }));
+        });
+        choices
+    });
+    let selected = b.binding(
+        move |r| Some(r.get(app.workspace).unwrap_or_default()),
+        move |w, choice| w.set(app.workspace, choice.filter(|id| !id.is_empty())),
+    );
+    combobox(
+        "new-thread-workspace",
+        "Project or workspace",
+        Selection::Single(selected),
+        choices,
+        PickerOptions::default(),
+        move |label| {
+            button_part(
+                row()
+                    .gap(5.0)
+                    .align(AlignItems::Center)
+                    .child(text(bind(move |r| r.get(label))))
+                    .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
+                Size::Sm,
+                ButtonVariant::Ghost,
+            )
+            .max_w(320.0)
+            .text_size(13.0)
+            .text_weight(400)
+            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+        },
+        choice_row,
+    )
 }
 
 fn environment(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -602,224 +1064,4 @@ fn mention(draft: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((start, token))
-}
-
-fn ask_dock(b: &mut BuildCx<'_>, app: App, thread: &str, request: ApprovalRequest) -> El {
-    let answer = b.signal(String::new());
-    let thread = thread.to_owned();
-    match request.kind {
-        ApprovalKind::Question { prompt, .. } => {
-            let deny = decision(app, &thread, &request.id, ApprovalDecision::Deny, None);
-            let approve = decision(
-                app,
-                &thread,
-                &request.id,
-                ApprovalDecision::Approve,
-                Some(answer),
-            );
-            let submit = decision(
-                app,
-                &thread,
-                &request.id,
-                ApprovalDecision::Approve,
-                Some(answer),
-            );
-            ask_card(app, "Question", icons::MESSAGE_SQUARE)
-                .child(
-                    markdown(b, &prompt)
-                        .test_id("ask-prompt")
-                        .max_h(150.0)
-                        .overflow_y(Overflow::Scroll),
-                )
-                .child(
-                    text_area(answer.into())
-                        .test_id("ask-answer")
-                        .label("Answer")
-                        .placeholder("Your answer")
-                        .rows(1, 4)
-                        .submit_on_enter()
-                        .on_submit(move |w| {
-                            if !w.get(answer).trim().is_empty() {
-                                submit(w);
-                            }
-                        }),
-                )
-                .child(
-                    row()
-                        .justify(JustifyContent::End)
-                        .gap(4.0)
-                        .child(
-                            button("Skip", Size::Sm, ButtonVariant::Ghost)
-                                .test_id("ask-deny")
-                                .on_press(deny),
-                        )
-                        .child(
-                            button("Reply", Size::Sm, ButtonVariant::Primary)
-                                .test_id("ask-allow")
-                                .disabled(move |r: &mut ReadCx<'_>| {
-                                    r.with(answer, |answer| answer.trim().is_empty())
-                                })
-                                .on_press(approve),
-                        ),
-                )
-        }
-        ApprovalKind::ToolCalls(calls) => {
-            let deny = decision(
-                app,
-                &thread,
-                &request.id,
-                ApprovalDecision::Deny,
-                Some(answer),
-            );
-            let approve = decision(app, &thread, &request.id, ApprovalDecision::Approve, None);
-            let always = decision(app, &thread, &request.id, ApprovalDecision::Always, None);
-            let for_thread = decision(app, &thread, &request.id, ApprovalDecision::ForThread, None);
-            let more = b.signal(false);
-            ask_card(app, "Permission required", icons::SHIELD_QUESTION_MARK)
-                .child(
-                    col()
-                        .gap(3.0)
-                        .max_h(180.0)
-                        .overflow_y(Overflow::Scroll)
-                        .children(calls.iter().enumerate().map(|(index, call)| {
-                            let rendered = call
-                                .call
-                                .arguments
-                                .get("command")
-                                .or_else(|| call.call.arguments.get("line"))
-                                .and_then(|arg| arg.as_str())
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| call.call.arguments.to_string());
-                            col()
-                                .gap(3.0)
-                                .child(
-                                    text(&call.call.name)
-                                        .text_size(FontSizeToken::Xs)
-                                        .text_weight(600),
-                                )
-                                .child(
-                                    code_block(app, rendered)
-                                        .test_id(format!("ask-effect-{index}")),
-                                )
-                        })),
-                )
-                .children(request.review_reason.as_ref().map(|reason| {
-                    col()
-                        .gap(3.0)
-                        .test_id("ask-review")
-                        .max_h(100.0)
-                        .overflow_y(Overflow::Scroll)
-                        .child(
-                            text("Auto Reviewer")
-                                .text_size(FontSizeToken::Xs)
-                                .text_weight(600),
-                        )
-                        .child(markdown(b, reason).text_color(ColorToken::TextMuted))
-                }))
-                .child(
-                    text_field(answer.into())
-                        .test_id("ask-deny-reason")
-                        .label("What to do instead")
-                        .placeholder("What to do instead (optional)"),
-                )
-                .child(
-                    row()
-                        .justify(JustifyContent::End)
-                        .gap(4.0)
-                        .child(popover(
-                            "ask-more",
-                            more.into(),
-                            Placement::ABOVE.fit(true),
-                            button("More", Size::Sm, ButtonVariant::Ghost),
-                            move |_| {
-                                let always = always.clone();
-                                let for_thread = for_thread.clone();
-                                col()
-                                    .child(
-                                        button(
-                                            "Allow in this thread",
-                                            Size::Sm,
-                                            ButtonVariant::Ghost,
-                                        )
-                                        .test_id("ask-for-thread")
-                                        .on_press(
-                                            move |w| {
-                                                w.set(more, false);
-                                                for_thread(w);
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        button("Always allow", Size::Sm, ButtonVariant::Ghost)
-                                            .test_id("ask-always")
-                                            .on_press(move |w| {
-                                                w.set(more, false);
-                                                always(w);
-                                            }),
-                                    )
-                            },
-                        ))
-                        .child(
-                            button("Deny", Size::Sm, ButtonVariant::Ghost)
-                                .test_id("ask-deny")
-                                .on_press(deny),
-                        )
-                        .child(
-                            button("Allow", Size::Sm, ButtonVariant::Primary)
-                                .test_id("ask-allow")
-                                .on_press(approve),
-                        ),
-                )
-        }
-    }
-}
-
-fn decision(
-    app: App,
-    thread: &str,
-    id: &str,
-    decision: ApprovalDecision,
-    answer: Option<Signal<String>>,
-) -> impl Fn(&mut WriteCx<'_>) + Clone + 'static {
-    let thread = thread.to_owned();
-    let id = id.to_owned();
-    move |w| {
-        let answer = answer.and_then(|answer| {
-            w.read(|r| {
-                r.with(answer, |answer| {
-                    let answer = answer.trim();
-                    (!answer.is_empty()).then(|| answer.to_owned())
-                })
-            })
-        });
-        app.resolve(
-            w,
-            &thread,
-            ApprovalResolution {
-                id: id.clone(),
-                decision,
-                answer,
-            },
-        );
-    }
-}
-
-fn ask_card(app: App, title: &str, glyph: icons::LucideIcon) -> El {
-    dock_card(app)
-        .test_id("ask-dock")
-        .role(Role::Group)
-        .label(title)
-        .border_color(ColorToken::Warning)
-        .child(
-            row()
-                .align(AlignItems::Center)
-                .gap(6.0)
-                .child(
-                    icon(glyph.into())
-                        .size(15.0)
-                        .text_color(ColorToken::Warning)
-                        .a11y_hidden(),
-                )
-                .child(text(title).text_weight(600).text_size(FontSizeToken::Sm)),
-        )
 }
