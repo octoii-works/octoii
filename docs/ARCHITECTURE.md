@@ -195,7 +195,7 @@ Eliminates manual reconciliation of durable vs. streaming state in UI code:
 ## 9. Workspace Blueprint & Phased Rollout
 
 ```text
-octoii-next/
+octoii/
 ├── Cargo.toml
 ├── AGENTS.md
 ├── docs/

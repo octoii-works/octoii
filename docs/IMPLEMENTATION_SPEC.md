@@ -11,7 +11,7 @@
 ## 0. Target Workspace Layout (Non-Octara Complete Stack)
 
 ```text
-octoii-next/
+octoii/
 ├── Cargo.toml
 ├── AGENTS.md
 ├── docs/
