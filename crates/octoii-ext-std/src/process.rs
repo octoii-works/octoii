@@ -5,12 +5,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use octoii_core::stream::{LiveEvent, LiveEventBus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_sandbox::{
     ChildProcess, CommandSpec, Executor, ProcessExit, PtyControl, PtyReader, PtySize,
 };
-use tokio::task::spawn_blocking;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::capture::{Capture, ShellCapture};
@@ -26,18 +28,36 @@ struct Shell<P> {
     capture: Option<Capture>,
 }
 
-pub(crate) struct Processes<P, T> {
-    shells: RefCell<BTreeMap<String, Rc<Shell<P>>>>,
-    terminals: RefCell<BTreeMap<String, Handle<T>>>,
-    pumps: RefCell<BTreeMap<String, tokio::task::JoinHandle<()>>>,
+struct Terminal<T> {
+    handle: Handle<T>,
+    pump: TerminalPump,
 }
 
-impl<P, T> Default for Processes<P, T> {
+pub(crate) struct Processes<P: ChildProcess, T: PtyControl> {
+    shells: RefCell<BTreeMap<String, Rc<Shell<P>>>>,
+    terminals: RefCell<BTreeMap<String, Terminal<T>>>,
+}
+
+impl<P: ChildProcess, T: PtyControl> Default for Processes<P, T> {
     fn default() -> Self {
         Self {
             shells: RefCell::default(),
             terminals: RefCell::default(),
-            pumps: RefCell::default(),
+        }
+    }
+}
+
+impl<P: ChildProcess, T: PtyControl> Drop for Processes<P, T> {
+    fn drop(&mut self) {
+        let terminals = self.terminals.get_mut();
+        for terminal in terminals.values_mut() {
+            terminal.pump.stop();
+        }
+        for terminal in terminals.values() {
+            terminate_on_drop(&terminal.handle);
+        }
+        for shell in self.shells.get_mut().values() {
+            terminate_on_drop(&shell.handle);
         }
     }
 }
@@ -122,6 +142,9 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
             } => {
                 let shell = self.find_shell(&id)?;
                 let exit = control(&shell.handle, |child| Ok(child.try_wait()?)).await?;
+                if exit.is_some() {
+                    self.remove_shell(&id, &shell);
+                }
                 shell
                     .report(
                         &id,
@@ -138,6 +161,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
             } => {
                 let shell = self.find_shell(&id)?;
                 let exit = control(&shell.handle, terminate).await?;
+                self.remove_shell(&id, &shell);
                 let mut result = shell
                     .report(
                         &id,
@@ -147,7 +171,6 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
                     )
                     .await?;
                 result["status"] = json!("closed");
-                self.shells.borrow_mut().remove(&id);
                 Ok(result)
             }
         }
@@ -198,54 +221,34 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
             .ok_or(Error::Missing("shell process"))
     }
 
+    fn remove_shell(&self, id: &str, shell: &Rc<Shell<P>>) {
+        let mut shells = self.shells.borrow_mut();
+        if shells.get(id).is_some_and(|entry| Rc::ptr_eq(entry, shell)) {
+            shells.remove(id);
+        }
+    }
+
     pub(crate) async fn open_terminal<E: Executor<Process = P, PtyControl = T>>(
         &self,
         executor: &E,
         spec: CommandSpec,
         id: &str,
         size: PtySize,
-        live: &octoii_core::stream::LiveEventBus,
+        live: &LiveEventBus,
     ) -> Result<Value> {
         if self.terminals.borrow().len() >= MAX_HANDLES {
             return Err(Error::invalid("too many open terminals"));
         }
-        let (mut reader, terminal) = executor
+        let (reader, terminal) = executor
             .open_pty(spec, checked_size(size)?)
             .await?
             .into_parts();
         let pid = terminal.identity().pid;
-        let events = live.clone();
-        let terminal_id = id.to_owned();
-        let pump = spawn_blocking(move || {
-            let mut bytes = [0; 8192];
-            loop {
-                match reader.read_timeout(&mut bytes, Duration::from_millis(50)) {
-                    Ok(0) => break,
-                    Ok(count) => events.publish(octoii_core::stream::LiveEvent::TerminalChunk {
-                        terminal: terminal_id.clone(),
-                        data: bytes[..count].to_vec(),
-                    }),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(error) => {
-                        events.publish(octoii_core::stream::LiveEvent::ToolProgress {
-                            call_id: terminal_id.clone(),
-                            message: error.to_string(),
-                        });
-                        break;
-                    }
-                }
-            }
-        });
-        self.pumps.borrow_mut().insert(id.into(), pump);
-        self.terminals
-            .borrow_mut()
-            .insert(id.to_owned(), Arc::new(Mutex::new(terminal)));
+        let terminal = Terminal {
+            handle: Arc::new(Mutex::new(terminal)),
+            pump: TerminalPump::start(reader, id.to_owned(), live.clone()),
+        };
+        self.terminals.borrow_mut().insert(id.to_owned(), terminal);
         Ok(json!({ "id": id, "pid": pid, "status": "running" }))
     }
 
@@ -253,7 +256,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
         self.terminals
             .borrow()
             .get(id)
-            .cloned()
+            .map(|terminal| Arc::clone(&terminal.handle))
             .ok_or(Error::Missing("terminal"))
     }
 
@@ -262,8 +265,8 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
         for id in terminals {
             self.terminal_close(&id).await?;
         }
-        let shells = std::mem::take(&mut *self.shells.borrow_mut());
-        for (_, shell) in shells {
+        let shells = self.shells.borrow().clone();
+        for (id, shell) in shells {
             control(&shell.handle, |child| {
                 if child.try_wait()?.is_none() {
                     terminate(child)?;
@@ -271,6 +274,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
                 Ok(())
             })
             .await?;
+            self.remove_shell(&id, &shell);
             if let Some(capture) = &shell.capture {
                 capture.finish().await?;
             }
@@ -320,16 +324,86 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
     }
 
     pub(crate) async fn terminal_close(&self, id: &str) -> Result<Value> {
-        let terminal = self.find_terminal(id)?;
-        let exit = control(&terminal, terminate).await?;
-        self.terminals.borrow_mut().remove(id);
-        let pump = self.pumps.borrow_mut().remove(id);
-        if let Some(pump) = pump {
-            pump.await.map_err(Error::external)?;
+        let handle = self.find_terminal(id)?;
+        let exit = control(&handle, terminate).await?;
+        let terminal = {
+            let mut terminals = self.terminals.borrow_mut();
+            if terminals
+                .get(id)
+                .is_some_and(|terminal| Arc::ptr_eq(&terminal.handle, &handle))
+            {
+                terminals.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(terminal) = terminal {
+            terminal.pump.finish().await?;
         }
         let mut result = status(id, Some(exit));
         result["status"] = json!("closed");
         Ok(result)
+    }
+}
+
+struct TerminalPump {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl TerminalPump {
+    fn start(mut reader: impl PtyReader + 'static, id: String, live: LiveEventBus) -> Self {
+        let (stop, mut stopping) = oneshot::channel();
+        let task = spawn_blocking(move || {
+            let mut bytes = [0; 8192];
+            while matches!(
+                stopping.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                match reader.read_timeout(&mut bytes, Duration::from_millis(50)) {
+                    Ok(0) => break,
+                    Ok(count) => live.publish(LiveEvent::TerminalChunk {
+                        terminal: id.clone(),
+                        data: bytes[..count].to_vec(),
+                    }),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => {
+                        live.publish(LiveEvent::ToolProgress {
+                            call_id: id.clone(),
+                            message: error.to_string(),
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    fn stop(&mut self) {
+        // Closing the channel stops a running reader after its current read.
+        drop(self.stop.take());
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        self.stop();
+        (&mut self.task).await.map_err(Error::external)
+    }
+}
+
+impl Drop for TerminalPump {
+    fn drop(&mut self) {
+        self.stop();
+        self.task.abort();
     }
 }
 
@@ -374,6 +448,13 @@ fn terminate(child: &mut impl ChildProcess) -> Result<ProcessExit> {
     Ok(child.wait()?)
 }
 
+fn terminate_on_drop(handle: &Handle<impl ChildProcess>) {
+    let mut child = handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = terminate(&mut *child);
+}
+
 pub(crate) fn command_spec(
     root: &Path,
     cwd: Option<PathBuf>,
@@ -414,6 +495,7 @@ fn status(id: &str, exit: Option<ProcessExit>) -> Value {
 mod tests {
     use super::*;
     use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError, reap_orphan};
+    use std::num::NonZeroUsize;
 
     fn fixture() -> (tempfile::TempDir, PathBuf, LocalExecutor) {
         let temp = tempfile::tempdir().unwrap();
@@ -499,6 +581,149 @@ mod tests {
         assert_eq!(result["stdout"]["offset"], 6);
         assert_eq!(result["stderr"]["text"], "second");
         assert_eq!(result["stderr"]["offset"], 5);
+    }
+
+    #[tokio::test]
+    async fn status_reclaims_sequential_timed_out_shells_past_the_handle_limit() {
+        let (_temp, root, executor) = fixture();
+        let processes = Processes::default();
+        for index in 0..MAX_HANDLES + 5 {
+            let id = format!("job-{index}");
+            let result = processes
+                .shell(
+                    &executor,
+                    &root,
+                    None,
+                    &id,
+                    json!({ "action": "run", "command": "exit 7", "timeout_ms": 0 }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["status"], "running");
+
+            let query = json!({ "action": "status", "id": id });
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let result = processes
+                        .shell(&executor, &root, None, "unused", query.clone())
+                        .await
+                        .unwrap();
+                    if result["status"] == "exited" {
+                        break result;
+                    }
+                    sleep(POLL_INTERVAL).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result["code"], 7);
+        }
+        assert!(processes.shells.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn drop_terminates_retained_children_and_releases_their_pumps() {
+        let (_temp, root, executor) = fixture();
+        let capture = ShellCapture::new().unwrap();
+        let processes = Processes::default();
+        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
+        let mut events = live.subscribe();
+        let command = "printf ready; exec /bin/sleep 30";
+        let result = processes
+            .shell(
+                &executor,
+                &root,
+                Some(&capture),
+                "job",
+                json!({ "action": "run", "command": command, "timeout_ms": 0 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "running");
+        processes
+            .open_terminal(
+                &executor,
+                command_spec(&root, None, Some(command.into())),
+                "terminal",
+                PtySize { rows: 24, cols: 80 },
+                &live,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                events.recv().await,
+                Ok(LiveEvent::TerminalChunk { .. })
+            ));
+            loop {
+                let result = processes
+                    .shell(
+                        &executor,
+                        &root,
+                        Some(&capture),
+                        "unused",
+                        json!({ "action": "status", "id": "job" }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result["status"], "running");
+                if result["stdout"]["text"] == "ready" {
+                    break;
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // In-flight controls can still hold a reference to each child.
+        let child = Arc::clone(&processes.shells.borrow()["job"].handle);
+        let terminal = processes.find_terminal("terminal").unwrap();
+        let pump = processes.terminals.borrow()["terminal"]
+            .pump
+            .task
+            .abort_handle();
+        drop(processes);
+
+        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(terminal.lock().unwrap().try_wait().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pump.is_finished() || capture.root().read_dir().unwrap().next().is_some() {
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_running_terminal_pump_does_not_need_eof() {
+        let (_temp, root, executor) = fixture();
+        let spec = command_spec(&root, None, Some("printf ready; exec /bin/sleep 30".into()));
+        let (reader, mut terminal) = executor
+            .open_pty(spec, PtySize { rows: 24, cols: 80 })
+            .await
+            .unwrap()
+            .into_parts();
+        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
+        let mut events = live.subscribe();
+        let pump = TerminalPump::start(reader, "terminal".into(), live);
+        let task = pump.task.abort_handle();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                events.recv().await,
+                Ok(LiveEvent::TerminalChunk { .. })
+            ));
+            drop(pump);
+            while !task.is_finished() {
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(terminal.try_wait().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -680,7 +905,6 @@ mod tests {
             );
             processes.close_all().await.unwrap();
             assert!(processes.terminals.borrow().is_empty());
-            assert!(processes.pumps.borrow().is_empty());
             assert!(reap_orphan(identity).is_err());
         };
         tokio::time::timeout(Duration::from_secs(5), work)
