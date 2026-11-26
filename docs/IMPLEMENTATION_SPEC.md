@@ -1,14 +1,14 @@
-# Octoii v2 — Implementation Specification (Non-Octara Complete Stack)
+# Octoii v2.1 — Implementation Specification (Clean Non-Octara Stack)
 
 > **Foundations**:
 > - `siphon-*`: `git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3"`
 > - `octoii-ai`: `"0.0.2"` (`crates.io`)
 > - `quickjs-ng`: `v0.18.0` (embedded C11 inside `crates/octoii-script` only)
-> - `octara`: `"0.0.1"` (`crates.io`, deferred to O3–O4 desktop/mobile apps)
+> - `octara`: `"0.0.2"` (`crates.io`, O3–O4 desktop/mobile apps; `octoii-runtime` exposes a `Send + Sync` `RuntimeHandle` + O(1) `ReactiveStore` ready to bind into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
 
 ---
 
-## 0. Target Workspace Layout (Non-Octara Complete Stack)
+## 0. Workspace Layout & Mandatory Rules
 
 ```text
 octoii/
@@ -20,159 +20,157 @@ octoii/
 ├── crates/
 │   ├── octoii-script/     # QuickJS-NG v0.18.0 deterministic replayable JS sandbox
 │   ├── octoii-shell/      # Shell command line AST parser for Effect permission weighing
-│   ├── octoii-core/       # Scope schemas, AgentMachine, octoii-ai 0.0.2, Permissions/Grants/Review,
-│   │                      # Window/Compaction, View/ViewRef, Extension/Registrar, Routing, DST
-│   ├── octoii-ext-std/    # Standard cross-platform extensions (base, memory, skills, coding/PDF,
-│   │                      # artifact, view, web_fetch, web_search, watch, thread, delegate,
-│   │                      # question, terminals w/ split PTY streaming, mcp, git context/diff/worktree)
+│   ├── octoii-core/       # Scope schemas, modular AgentMachine (agent/{mod,state,transition,script,io}),
+│   │                      # octoii-ai 0.0.2, Permissions/Grants/Review, Window/Compaction,
+│   │                      # View/ViewRef, Extension/Registrar, Routing, DST
+│   ├── octoii-ext-std/    # True self-contained cross-platform extensions (iOS-safe, zero ToolRuntime monolith)
 │   ├── octoii-ext-host/   # Optional desktop/host extensions (browser and native host drivers)
 │   ├── octoii-edge/       # Zero-trust SyncHubHandler (wasm32), HubCoordinatedRefStore, transports, mTLS RemoteExec
-│   ├── octoii-runtime/    # All-platform embeddable local node (TokioPackStore/Reader, shared NodeCache,
-│   │                      # Profile, DeviceRoster, Sync, ThreadSession, ReactiveStore)
-│   └── octoii-daemon/     # Thin headless always-on host (Lease loop, RemoteExecServer, WebhookService, pollers)
+│   ├── octoii-runtime/    # All-platform embeddable local node:
+│   │                      # facade.rs (Send+Sync RuntimeHandle ⇄ LocalSet worker),
+│   │                      # node.rs, session.rs (OpenThread/ThreadSession/TurnOutcome),
+│   │                      # runner/{mod,llm,compact,review,tool,files}.rs, history.rs,
+│   │                      # reactive.rs (O(1) Arc structural sharing + full meta/state/live projection),
+│   │                      # profile.rs, reader.rs, sync.rs, membership.rs, remote.rs
+│   └── octoii-daemon/     # Thin headless always-on host (On-Demand Lease Scheduler, RemoteExecServer, Webhooks, pollers)
 └── apps/
     └── octoii-cli/        # Fast CLI over octoii-runtime (read-only concurrent with running daemon!)
 ```
 
 ### Mandatory Engineering Rules
-1. Follow `AGENTS.md` strictly: Clean Code, zero boolean flag parameters, KISS/YAGNI, zero legacy shims, inline `#[cfg(test)] mod tests`.
-2. **Pin all 5 Siphon crates to `tag = "v0.0.3"`** — never vendor Siphon. Use Siphon `v0.0.3`'s real APIs:
-   - `ScopeReader::new(access, refs, auth, config, cache: Arc<NodeCache>)` + `Scope::new(reader, signer, pool)`
-   - `Scope::begin_non_fenced()` & `Scope::commit_non_fenced(...)` for offline `inbox/` writes on foreign-leased scopes
-   - `TokioPackStore::open` (writer) & `TokioPackReader::open` + `refresh()` (concurrent readers; I/O offloaded to Tokio blocking pool)
-   - `DurableEngine::run()` native concurrent effects, instant cancellation, and release-before-`LeaseLost` (no `Spawner`)
-   - `PtyProcess::into_parts() -> (PtyReader, PtyControl)` with `PtyReader::read_timeout` for live streaming PTYs
-   - `ChunkCap` by reference / explicit clone; keys auto-zeroized on drop
-3. **Use `octoii-ai = "0.0.2"`** for all model calls, multimodal `InputContent`, `FileRef`, `Usage`, `catalogue::Model`, `Credentials`, and `Transport`. Delete hand-rolled `openai.rs`, `anthropic.rs`, and `sse.rs`.
-4. **Zero warnings**: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `octoii-edge` `wasm32` check must pass cleanly.
+1. Follow `AGENTS.md` strictly: Clean Code, small cohesive modules/functions, zero boolean flag parameters, KISS/YAGNI, zero legacy shims/aliases, one concept in one place, inline `#[cfg(test)] mod tests`.
+2. **Pin all 5 Siphon crates to `tag = "v0.0.3"`** — never vendor Siphon, no `[patch]`, no C code outside `crates/octoii-script`, zero `unsafe` outside `crates/octoii-script`.
+3. **Use `octoii-ai = "0.0.2"`** for all model calls, multimodal `InputContent`, `FileRef`, `Usage`, `catalogue::Model`, `Credentials`, and `Transport`.
+4. **Zero warnings & cross-target clean**:
+   - `cargo test --workspace`
+   - `cargo clippy --workspace --all-targets -- -D warnings`
+   - `cargo check -p octoii-edge --target wasm32-unknown-unknown`
+   - `cargo check -p octoii-runtime --target aarch64-apple-ios --lib`
+   - `cargo fmt --all -- --check`
 
 ---
 
-## 1. `crates/octoii-script` (QuickJS-NG `v0.18.0` Deterministic Engine)
+## 1. Pillar 1 — True Self-Contained `Extension` & `Registrar` Architecture
 
-- Build **`quickjs-ng v0.18.0`** C11 sources (`dtoa.c`, `libregexp.c`, `libunicode.c`, `quickjs.c` + minimal `src/engine.c` wrapper) via `cc` in `build.rs` (zero external system C deps; builds cleanly on macOS, iOS, Linux, Windows).
-- Public Rust API:
-  - `Limits { memory_max: usize (64 MiB default), steps_max: u64 (1_000_000 default) }`
-  - `Search` trait: synchronous `search(&self, query: &str, limit: usize) -> String` (query up to 1024 UTF-8 bytes, limit default 5, clamped `1..=20`)
-  - `Host<'a> { namespace: &'a str, functions: &'a [&'a str], limits: Limits, seed: u64, search: Option<&'a dyn Search> }`
-  - `Progress { Waiting(Vec<Call>), Returned(Option<String>), Threw(Thrown), OutOfSteps }`
-  - `Script::start(source, host, time_ms)` + `Script::settle(settlements, time_ms)` — deterministic across restarts when replayed with identical `source`, `seed`, `search` data, and `(time_ms, settlement)` history.
-  - Exposes `tools.*` async bindings, `search(query, limit?)`, `text(value)`, `image(block)`, and `console.log`.
-- Tests: loops, `Promise.all`, deterministic `Math.random()` & `Date.now()` replay across engine restarts, `search()` binding, `OutOfSteps` & memory limit enforcement, error stack formatting.
+### Root Cause Being Replaced
+Previously `octoii-ext-std` used a monolithic 1150-line `ToolRuntime::run` switch, a central `declarations.rs`, a central `effect_of()` match, a central `audience()` match, hollow `macro_rules! extension!` wrappers, and a duplicate `Audience::Explorer` allowlist hardcoded inside `script.rs`.
 
----
-
-## 2. `crates/octoii-shell` (Shell AST Permission Parser)
-
-- Pure-Rust shell command line parser (`Line::read(line: &str) -> Result<ParsedLine>`) handling pipelines, `&&`/`||`/`;`, subshells, env prefixes, quoting, and redirections.
-- Extracts:
-  - `commands: Vec<String>` (normalized command invocations)
-  - `patterns: Vec<String>` (canonical grant patterns such as `git push *`, `cargo test *`)
-  - `is_read_only: bool` (conservative static classification: only provably read-only commands without output redirections classify as read-only; unknown/unparseable syntax never bypasses approval!)
-- Tests: compound lines, pipes, redirections (`>`/`>>`), command substitution `$()`, env vars, quoting, grant pattern matching.
+### Target Design
+1. **One Concept, One Place**:
+   - Delete `ToolRuntime::run(...)`, `extensions.rs::effect_of(...)`, `extensions.rs::audience(...)`, `macro_rules! extension!`, and the central hardcoded `declarations()` table.
+   - Each tool is a dedicated, self-contained `impl Tool` struct inside its own module (`coding.rs`, `artifact.rs`, `view.rs`, `web_fetch.rs`, `web_search.rs`, `watch.rs`, `thread.rs`, `delegate.rs`, `question.rs`, `process.rs` / `terminal.rs`, `memory.rs`, `skills.rs`, `mcp.rs`, `script.rs`) implementing `declaration()`, `effect()`, `audience()`, `exposure()`, and `exec()`.
+2. **Composable Narrow Capability Injection (`ToolServices`)**:
+   - Extensions receive lightweight shared services (`ToolServices<E, S>`: confined + optional unrestricted `Executor`, workspace root, `ScopeStorage` + `BlobStager`, `LiveEventBus`, `ProcessRegistry`, `ShellCapture`, `MemoryHost`, `ThreadHost`, `WebSearchProvider`, `McpRegistry`, clock) instead of a god-object dispatcher.
+3. **Registrar-Driven `ExecuteExtension` (Zero Hardcoded Tool Lists)**:
+   - `Registrar` exposes `tool_declarations(&self, audience: Audience) -> Vec<ToolDeclaration>` (or finalized snapshot) after all standard + host extensions (`octoii-ext-std` + `octoii-ext-host`, e.g., `browser`) have registered.
+   - `ExecuteExtension` reads the finalized `Registrar` catalog (filtering `tool.exposure() != Exposure::Direct` and `tool.audience().admits(audience)`) instead of a hardcoded list.
+   - Result: `Audience::Explorer` is enforced in one place (`Tool::audience()` + `permissions::weigh`), and `browser` or any future custom extension is automatically callable inside `tools.*` and discoverable via `search(query, limit?)`.
 
 ---
 
-## 3. `crates/octoii-core` (Upgraded Product Kernel)
+## 2. Pillar 2 — Dedicated `script/<outer_call_id>` Checkpoints, Batch Replay & Kernel Hardening
 
-### 3.1 `octoii-ai 0.0.2` Model Layer (`llm.rs`)
-- Replace hand-rolled `openai.rs`, `anthropic.rs`, `sse.rs` with a clean adapter over **`octoii-ai = "0.0.2"`**:
-  - Maps `ThreadEvent`s + `ViewRef` evidence (`BlobCap` → `FileRef` / `InputContent::Image` / text) into `octoii_ai::vocabulary::Request`.
-  - Streams `octoii_ai` deltas directly into `LiveEventBus` (`TokenDelta`, `ReasoningDelta`) and returns `AssistantTurn { text, reasoning, tool_calls, usage: octoii_ai::vocabulary::Usage }`.
-  - Exposes `ModelCatalogue` (`octoii_ai::catalogue::Model` with `context_length`, `Features`, `InputLimits`) and `Credentials` / `Transport` injection (with deterministic `MockTransport` / `MockLlmProvider` for unit tests and DST).
+### 2.1 Multi-Script Support & Batch-Exact Deterministic Replay
+- **Storage layout**:
+  - `AgentState` stays tiny O(1) control metadata: replaces `active_script_state: Option<ScriptState>` with `active_scripts: BTreeMap<String, ScriptSlot>` keyed by `outer_call_id` (`ScriptSlot { outer: ToolEffectInput, checkpoint_key: Bytes, pending: BTreeMap<String, u32>, pending_batch: Vec<SettledCall>, now_ms: i64 }`).
+  - Each active script persists its durable `ScriptCheckpoint` under its own fenced key `script/<outer_call_id>` (read via `AgentMachine::read_keys` on demand; deleted when the script completes, throws, or cancels). Large script sources or frozen tool catalogs live as FastCDC `BlobCap`s referenced by `ScriptCheckpoint`, keeping Prolly-tree records strictly below Siphon's 64 KiB node boundary!
+- **Batch-Exact Replay (`batches: Vec<SettledBatch>`)**:
+  - When a script yields `Progress::Waiting(calls)`, all newly emitted calls are recorded and routed through `AgentMachine`'s single permission/review/approval pipeline.
+  - As calls in the active step settle, their outcomes collect in `pending_batch`. Once `pending` drains (or when a step batch completes), `AgentMachine` commits a `SettledBatch { time_ms, settlements: Vec<SettledCall> }` into `script/<outer_call_id>` and reschedules the outer `execute` effect.
+  - On replay in `script.rs`, the engine executes `Script::start(&source, &host, began_ms)` and replays each historical `SettledBatch` with `script.settle(&batch_settlements, batch.time_ms)` while **tracking any still-unsettled calls emitted during earlier batches** (never overwriting/dropping newly emitted calls across interleaved `await` patterns such as `const p1 = a(); const p2 = b(); await p1; await c(); await p2;`).
+- **Parallel `execute` Calls**: Two or more `execute` calls in the same `AssistantTurn` run and suspend independently under their own `outer_call_id` slots without clobbering each other.
 
-### 3.2 Effect-Based Permission, Grants & Second-Model Review Engine (`permissions.rs`)
-- `Mode`: `Default | Auto | FullAccess` (stored in `ThreadMeta`).
-- `Effect`: `Reads | Browses | Calls | Delegates | External | Edits(Vec<PathBuf>) | Runs { line: String, cwd: Option<PathBuf> } | Acts { tool: String }`.
-- `Writes`: `Workspace | Anywhere`.
-- `Verdict`: `Go(Writes) | Ask | Review`.
-- `Grants { commands: Vec<String>, paths: Vec<String>, tools: Vec<String> }` persisted per project in `Catalog` (`grant/<project_id>`), with `patterns_of(&Effect)` and `Grants::cover(&Effect)` (using `octoii-shell::Line::read` + `globset`).
-- `Mode::Auto` routes `Verdict::Review` to a dedicated `"llm.review"` `DurableEngine` effect judged by a reviewer model before executing the tool!
-
-### 3.3 Zero-Copy Window & Automatic Context Compaction (`compaction.rs`)
-- Constants: `RESERVE_TOKENS = 16 * 1024`, `KEPT_TOKENS = 20_000`.
-- `tokens(window)` uses last assistant reply's real `Usage` + `bytes / 4` estimation for trailing events.
-- `is_full(window, model.context_length)` triggers an atomic `"llm.compact"` effect (also triggered on provider context-overflow error).
-- `cut(window) -> Option<Cut>` cuts strictly before `UserMessage` or `AssistantTurn` boundaries, never splitting a `ToolCall` from its `ToolResult`, keeping the initiating `UserMessage`, and appending a `CompactionRecap` event that advances `state.active_window_start` without mutating or copying historical `e/<seq>` entries.
-
-### 3.4 `Extension` & `Registrar` Contracts (`extension.rs`)
-- `Extension` trait (`name`, `title`, `description`, `build(self: Box<Self>, registrar: &mut Registrar)`).
-- `Registrar` registers:
-  - Tools (`Tool` trait declaring `Effect`, `Exposure`, `Audience`, JSON Schema, `exec`)
-  - Context Tellers (`Teller` producing ordered prompt sections per turn)
-  - Providers (`octoii_ai::models::Provider`)
-  - `WorkspacePreparer` (e.g., git worktree preparation on Thread start)
-  - `on_thread_deleted` cleanup callbacks.
-
-### 3.5 Offline `inbox/` via Siphon `v0.0.3` `commit_non_fenced`
-- Offline/non-lease-holder peers write `inbox/<hlc>_<device>` via **`Scope::begin_non_fenced()` + `Scope::commit_non_fenced()`** even when their cached head already holds another device's active Lease!
-- Assert in `sim.rs` DST that:
-  1. An offline iPhone that ALREADY synced Mac's active Lease head can still publish an `inbox/` message/approval offline;
-  2. Trying to mutate `e/` or `state` via `commit_non_fenced` is strictly rejected by Siphon `v0.0.3`;
-  3. On reconnect, VPS (or Mac) merges the offline `inbox/` cleanly without losing or disturbing its active Lease epoch, and all 3 devices converge byte-for-byte!
+### 2.2 `AgentMachine` & Compaction/Review Hardening
+- **Modular `octoii-core/src/agent/`**: Split the 1067-line `agent.rs` cleanly into `agent/{mod,state,transition,script,io}.rs`.
+- **Monotonic Approval IDs**: Add `next_approval_seq: u64` to `AgentState` so every `ApprovalRequest` (direct tool ask, failed auto-review fallback, queued question) receives a globally unique ID within the thread even when multiple approvals queue concurrently before `next_seq` advances.
+- **Window-Bounded `compact()` & `review()`**:
+  - `compact()` MUST filter events through `Window::entries()` (`*seq >= window.start && *seq < cut.from && Some(*seq) != cut.kept_user`, automatically excluding prior `CompactionRecap` records) so a 2nd, 3rd, … Nth compaction never re-feeds already-compacted seq `0..window.start` history!
+  - `Auto` mode `review()` MUST read from `Window::new(&timeline, active_window_start)` (plus recap if present, capped cleanly for the reviewer model) instead of serializing the entire raw `seq 0..` timeline.
 
 ---
 
-## 4. `crates/octoii-ext-std` & `crates/octoii-ext-host`
+## 3. Pillar 3 — Modular `octoii-runtime` & `Send + Sync` `RuntimeHandle` Facade
 
-Compose standard and host capabilities through `Extension`-based packages:
-- **`octoii-ext-std`** (cross-platform, iOS-safe):
-  - `BaseExtension` (environment & instructions teller)
-  - `MemoryExtension` (`Memory` Scope read/write + `TrigramIndex` recall teller)
-  - `SkillsExtension` (reusable skill discovery & teller)
-  - `CodingExtension` (`read` text/image/PDF via `lopdf`, `write`, `edit`, `glob`, `grep`, `shell` with separate stdout/stderr capture & timeout→continuable background handle)
-  - `ExecuteExtension` (deterministic QuickJS-NG `v0.18.0` via `octoii-script`, persisting `ScriptState { began_ms, settled }` in Thread state for deterministic replay across approvals/crashes + synchronous `search(query, limit?)` over budgeted MCP catalog)
-  - `ArtifactExtension` (`files` + `local_files` → FastCDC `BlobCap`, returns `view_id`)
-  - `ViewExtension` (`present`/`update`/`show`/`list`/`close`, 4 `SurfaceContent` primitives)
-  - `WebFetchExtension` (DNS-level SSRF + redirect checks + HTML→Markdown) & `WebSearchExtension` (pluggable search provider trait)
-  - `WatchExtension` (`github_pr`, `timer` on Siphon `Alarm`, `webhook`, `cancel`)
-  - `ThreadExtension` (`read | send`), `DelegateExtension`, `QuestionExtension`
-  - `TerminalExtension` — **upgraded to Siphon `v0.0.3` `PtyProcess::into_parts() -> (PtyReader, PtyControl)`**: dedicated reader pump calls `PtyReader::read_timeout` and streams **`LiveEvent::TerminalChunk`** into `LiveEventBus` while `PtyControl` handles `write`, `resize`, `try_wait`, and `terminate` concurrently with zero blocking/deadlock on macOS!
-  - `McpExtension` (budgeted catalog + stdio/HTTP JSON-RPC client)
-  - `GitExtension` (repo context teller, worktree `WorkspacePreparer`, `diff` View reader — no model-facing `tools.git`)
-- **`octoii-ext-host`** (optional heavy desktop/VPS extensions, excluded from iOS):
-  - `BrowserExtension` (`BrowserDriver` trait + `open(url | artifact)` returning `view_id` + sandboxed HTML/CDP driver)
+### 3.1 Clean Internal Module Decomposition
+Break the 1533-line `execute.rs` monolith into focused modules:
+- `facade.rs` — `RuntimeHandle` (`Clone + Send + Sync`) + single-threaded `LocalSet` worker owning `Node` + automatic `ReactiveStore` bindings (`bind_catalog` + per-opened-thread `bind_thread`).
+- `node.rs` — `Node`, `NodeConfig`, `ExecutionHost`, `WorkspaceTools`.
+- `session.rs` — `OpenThread`, `ThreadSession`, `TurnOutcome`, `drive()`, inbox forwarding, signal flushing.
+- `runner/mod.rs`, `runner/llm.rs`, `runner/compact.rs`, `runner/review.rs`, `runner/tool.rs`, `runner/files.rs` — cleanly separated `EffectRunner` handlers.
+- `history.rs` — `ThreadEvent` → `LlmMessage` conversion, `ViewRef` evidence projection, deferred steer pairing, multimodal `result_content`.
+- Keep `profile.rs`, `reader.rs`, `reactive.rs`, `sync.rs`, `membership.rs`, `remote.rs`, `coordination.rs`, `executor.rs`, `services.rs`, `memory.rs`, `threads.rs`.
 
----
-
-## 5. `crates/octoii-runtime`, `crates/octoii-daemon`, `crates/octoii-edge`, & `apps/octoii-cli`
-
-- **`octoii-runtime`** (split cleanly out of `octoii-daemon`; all-platform embeddable for macOS/iOS Octara, CLI, and daemon):
-  - `LocalProfile` backed by **`TokioPackStore`** (writer) and **`TokioPackReader`** (concurrent read-only handles!) + shared **`Arc<NodeCache>`** across `Catalog`, `Memory`, and all open `Thread` `ScopeReader`s.
-  - `DeviceRoster` enrollment/revocation (`PersonalMembership`), `Sync` coordinator + lazy `BlobCap` reads, `ThreadSession` driving `DurableEngine::run()` with concurrent effects and instant stop/cancel.
-  - **`ReactiveStore`** (`CatalogProjection` + `ThreadProjection`): merges durable `siphon-db::KeyDiff` + ephemeral `LiveEventBus` (`TokenDelta`, `ReasoningDelta`, `ToolProgress`, `TerminalChunk`, `ViewTouched`) + local viewport focus etiquette into a single UI-ready subscription stream for Octara Signals and CLI.
-- **`octoii-daemon`** (thin always-on headless host depending on `octoii-runtime` + `octoii-ext-host`):
-  - Multi-thread Lease scheduler loop using `HubCoordinatedRefStore`
-  - `RemoteExecServer` (mTLS over `octoii-edge`)
-  - `WebhookService` + background `watch` pollers (`github_pr`)
-- **`octoii-edge`**:
-  - Upgrade to Siphon `v0.0.3` (`ScopeReader`, `ParentCommit`, `ChunkCap` refs) while keeping `SyncHubHandler` `wasm32`-clean!
-- **`apps/octoii-cli`**:
-  - Built on `octoii-runtime`; read commands (`threads`, `views`, `search`, `devices`) open **`TokioPackReader`** so CLI works seamlessly **concurrently while `octoii-daemon` holds the writer lock on the same local profile**!
+### 3.2 `RuntimeHandle` (`Clone + Send + Sync`) for Octara `0.0.2` (macOS & iOS) & CLI
+- Because Siphon `Scope`/`DurableEngine` traits stay `!Send` for `wasm32`, `RuntimeHandle` is the **sole thread-safe application boundary**:
+  - Starts a dedicated `LocalSet` worker (either on a dedicated OS thread or injected into a caller's `LocalSet`) owning `Node` and `ReactiveStore`.
+  - Exposes `Send + Sync` async methods:
+    - `reactive(&self) -> ReactiveStore`
+    - `create_thread`, `open_thread` (ensures `ReactiveStore::bind_thread` is active), `delete_thread`
+    - `submit`, `steer`, `cancel`, `resolve_approval`, `queue`
+    - `focus_thread`, `focus_view`, `search`, `sync_now`
+    - `shutdown(&self)` (graceful drain & resource cleanup)
+- Preserves `ReadProfile` (`TokioPackReader`) for concurrent read-only CLI inspection while `octoii-daemon` holds the writer lock on the same profile.
 
 ---
 
-### Implemented runtime boundaries
+## 4. Pillar 4 — 120Hz O(1) Structural-Sharing `ReactiveStore`
 
-- Public runtime APIs use `OpenThread`, `ThreadSession`, and `TurnOutcome`: `Node::open_thread`, `Node::thread_session`, and `Node::submit`. `AgentMachine` remains the deterministic, zero-I/O Thread state machine. Permission classification is lexical; the executor's FD-bound `PathPolicy` enforces actual filesystem access.
-- Cross-Thread relay envelopes travel through the ordinary non-fenced inbox and retain the original Siphon `SignalId`. The lease holder calls Siphon's `enqueue_signal` before deleting the envelope. Siphon receipts cover retries after a sender or receiver crash; Octoii adds no duplicate receipt store.
-- Each Thread has its own live bus. Stream generations and commit watermarks reconcile tokens with committed replies and cancellation, while device-local focus stays outside replicated state.
-- Siphon's 64 KiB Prolly-node boundary also bounds durable control records. Tool results above 16 KiB become complete FastCDC artifact resources; control payloads stay below 48 KiB. Execute uses a frozen BlobCap catalogue snapshot, a 24 KiB source/checkpoint budget, and at most 32 calls per batch. Requests that exceed control budgets return explicit errors. QuickJS itself retains its separate 64 MiB / 1,000,000-step default limits.
-- Model image derivatives honor catalogue image dimensions and byte limits without modifying frozen source blobs. Model attachments and artifacts use the same lazy, retained-key BlobCap reader.
+- **Zero Double-Cloning / Structural Sharing**:
+  - Hold `Arc<Projection>` inside the store; `Projection` holds `catalog: Arc<CatalogProjection>` and `threads: BTreeMap<String, Arc<ThreadProjection>>` (and each terminal buffer is a bounded ring/chunked buffer inside `Arc<Vec<u8>>` or `Arc<TerminalBuffer>`).
+  - Mutate via `Arc::make_mut` so publishing a `TokenDelta` or `TerminalChunk` clones **only** the single modified `ThreadProjection` (and the outer `Projection` map spine), then sends the exact same `Arc<Projection>` to `watch::Sender` without a second deep clone.
+- **Complete UI State Projection**:
+  - `ThreadProjection` projects:
+    - `meta: Option<ThreadMeta>` (from key `meta`)
+    - `phase: AgentPhase`, `pending_approval: Option<ApprovalRequest>`, `active_watches: BTreeMap<String, WatchEntry>`, `active_window_start: u64` (from key `state`)
+    - `events: BTreeMap<u64, Arc<ThreadEvent>>` (from `e/*`)
+    - `views: BTreeMap<String, Arc<DurableView>>` (from `v/*`)
+    - `live`: streaming `text`, `reasoning`, `tools`, `terminals`, `committed_watermark`, `committed_generation`, `active_generation`
+  - `bind_thread` decodes `meta`, `state`, `e/*`, and `v/*` incrementally on every `KeyDiff`, and skips re-parsing unchanged keys.
+- **Octara `0.0.2` Integration Invariant**:
+  - `ReactiveStore` stays `Clone + Send + Sync` with `subscribe() -> watch::Receiver<Arc<Projection>>` and `snapshot() -> Arc<Projection>`, ready for Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer` projection in O3/O4.
 
 ---
 
-## 6. Verification Checklist (Before Final Push)
-1. `cargo test --workspace` — 100% green, including:
-   - Siphon `v0.0.3` concurrent local access: live `octoii-daemon` holding writer lock + concurrent `octoii-cli` / `TokioPackReader` reading newly committed threads/views/search results!
-   - Siphon `v0.0.3` offline `inbox/` on cached foreign-leased Thread (`commit_non_fenced`) + strict rejection of `FencedOnly` writes + 3-device byte-for-byte convergence!
-   - Siphon `v0.0.3` split PTY live streaming: concurrent `LiveEvent::TerminalChunk` streaming + `write` + `resize` + `terminate` + hang-free macOS process-group reaping under heavy output!
-   - `octoii-ai 0.0.2` multimodal `InputContent` + `catalogue::Model` + streaming mock `Transport` tests (zero hand-rolled `openai`/`anthropic`/`sse` files remaining)!
-   - `octoii-script` QuickJS-NG `v0.18.0` deterministic replay across settled calls, `Promise.all`, `search()`, memory/step limits!
-   - `octoii-shell` + `permissions.rs` (`default` / `auto` second-model `Verdict::Review` / `full-access` / persistent `Grants` / `Audience::Explorer` zero-bypass)!
-   - `compaction.rs` step-boundary cuts never splitting `ToolCall`/`ToolResult` + zero-copy recap!
-   - `ReactiveStore` merging durable `KeyDiff` + ephemeral `LiveEventBus` cleanly!
-   - Hub-coordinated dual-daemon Lease arbitration + signed `DeviceRoster` revocation + mTLS `RemoteExec` loopback + `octoii-edge` `wasm32` check!
+## 5. Pillar 5 — On-Demand `octoii-daemon` Scheduler & Process Lifecycle Cleanup
+
+- **On-Demand Thread Activation (`octoii-daemon/src/scheduler.rs`)**:
+  - Replace the unconditional "spawn a permanent `run_thread` worker for every non-archived thread" loop with lightweight demand inspection:
+    - Inspect each non-archived thread scope cheaply via `ScopeReader` (`state` + `inbox/` prefix scan + Siphon pending alarm/signal check) WITHOUT creating a `ThreadSession`, `Registrar`, git worktree, `ShellCapture`, or acquiring a Lease!
+    - Spawn a `ThreadSession` worker **only** when the thread has pending work (non-empty `inbox/`, non-empty `pending_effects`, a due Siphon `Alarm`, or `phase` is `RunningLlm` / `RunningTools`).
+    - Once the thread settles to `Idle`, `Dormant`, or `WaitingApproval` with no pending `inbox/` or `pending_effects`, the worker cleanly flushes signals, updates `Catalog` summary, releases its Lease and session resources, and exits!
+- **Process Registry Hygiene (`octoii-ext-std/src/process.rs`)**:
+  - When `ShellArgs::Status` observes `exit.is_some()`, finish capture, return the final report, and **remove the exited handle from `self.shells`** (so the 64-handle cap only counts genuinely live shells).
+  - Implement `Drop` on `Processes` / `ProcessRegistry` to terminate remaining child processes/PTYs and abort/drain lingering PTY reader pump tasks if a `ThreadSession` is dropped without `delete()`.
+
+---
+
+## 6. Runtime Boundaries (Preserved)
+
+- Siphon's 64 KiB Prolly-node boundary bounds durable control records: tool results above 16 KiB spill cleanly to complete FastCDC artifact resources; control payloads stay below 48 KiB; large `execute` sources/catalogs use FastCDC `BlobCap` references; at most 32 concurrent calls per script batch; QuickJS itself retains its separate 64 MiB / 1,000,000-step default limits.
+- Cross-Thread relay envelopes travel through the ordinary non-fenced inbox and retain the original Siphon `SignalId`; lease holders call Siphon `enqueue_signal` before deleting the envelope so native receipts handle crash retries.
+- Permission classification is lexical (`octoii-shell` + `permissions.rs`); the executor's FD-bound `PathPolicy` enforces actual filesystem access.
+- Model image derivatives honor `octoii-ai` catalogue `InputLimits` without modifying frozen source blobs; attachments and artifacts share the lazy `BlobCap` reader.
+
+---
+
+## 7. Verification Checklist (Before Local Completion)
+
+1. `cargo test --workspace` — 100% green, covering all v2.0 scenarios PLUS explicit new regression tests for all 5 v2.1 pillars:
+   - **Pillar 1**: Self-contained extensions — `execute` calls a host-registered extension (`browser` or mock host tool) via `Registrar` with zero hardcoded tool lists; `Audience::Explorer` rejects mutations uniformly via `Tool::audience()` + `permissions::weigh`.
+   - **Pillar 2**:
+     - Repeated compaction (2nd compaction does NOT re-feed seq `0..active_window_start` or prior recaps);
+     - `Auto` mode `review()` on a compacted thread sends only the active `Window` (not seq `0..`);
+     - QuickJS `execute` interleaved `await` (`const p1 = a(); const p2 = b(); await p1; await c(); await p2;`) replays cleanly with zero dropped calls and zero infinite loops;
+     - Two concurrent `execute` calls in the same `AssistantTurn` both suspend, resume, and complete cleanly without clobbering each other's checkpoints;
+     - Queued concurrent approvals receive distinct monotonic `ApprovalRequest.id` values.
+   - **Pillar 3**: `RuntimeHandle` (`Clone + Send + Sync`) driven from a separate OS / multi-threaded Tokio task submits turns, resolves approvals, streams live updates via `ReactiveStore`, and shuts down cleanly.
+   - **Pillar 4**: `ReactiveStore` projects `meta`, `phase`, `pending_approval`, `active_watches`, `events`, `views`, and `live`, AND preserves pointer identity (`Arc::ptr_eq`) for untouched threads & `CatalogProjection` across `TokenDelta` / `TerminalChunk` updates (proving O(1) structural sharing!).
+   - **Pillar 5**:
+     - `octoii-daemon` scheduler does NOT acquire leases or activate sessions for idle historical threads, activates on-demand when an `inbox/` item or due `Alarm` arrives, and releases resources upon returning to `Idle`/`Dormant`;
+     - Exited background `shell` handles are reclaimed on `Status` (more than 64 sequential timed-out shells succeed), and dropping `Processes` reaps live terminals/pumps cleanly.
+   - All existing Siphon `v0.0.3` tests: concurrent `TokioPackReader` + live daemon writer, foreign-leased offline `commit_non_fenced` `inbox/` + 3-device convergence, hub detached proposal & lazy `BlobCap`, split PTY high-output streaming, `octoii-ai 0.0.2` multimodal/streaming, mTLS `RemoteExec`, signed `DeviceRoster` revocation.
 2. `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
-3. Zero `vendor/siphon/` — all 5 Siphon crates pinned to `tag = "v0.0.3"`; `octoii-ai` pinned to `"0.0.2"`.
-4. Clean milestone commits prepared locally for controller review; push only after that review authorizes it.
+3. `cargo check -p octoii-edge --target wasm32-unknown-unknown` — passes cleanly.
+4. `cargo check -p octoii-runtime --target aarch64-apple-ios --lib` — passes cleanly.
+5. `cargo fmt --all -- --check` & `git diff --check` — passes cleanly.
+6. Clean local milestone commits prepared on `main` (do NOT push; report back to controller for review before pushing).
