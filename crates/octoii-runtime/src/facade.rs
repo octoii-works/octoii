@@ -1,11 +1,14 @@
-//! Thread-safe application commands backed by a local execution worker.
+//! Thread-safe application commands for embedded and daemon-backed runtimes.
 
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
+
+#[cfg(unix)]
+use std::path::Path;
 
 use octoii_ai::models::Models;
 use octoii_core::{
     agent::{ApprovalResolution, InboxItem, UserMessage, submit_inbox},
-    catalog::ThreadSummary,
+    catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
     permissions::Mode,
     stream::LiveReceiver,
 };
@@ -17,8 +20,9 @@ use tokio::{
 };
 
 use crate::{
-    Error, ExecutionHost, LocalProfile, NewThread, Node, NodeConfig, PeerTunnelConfig, Result,
-    TurnOutcome,
+    DeviceGrant, DeviceRequest, Error, ExecutionHost, LocalProfile, LocalScope, NewThread, Node,
+    NodeConfig, PeerTunnelConfig, Result, TurnOutcome,
+    ipc::{DaemonStatus, TurnOptions},
     reactive::ReactiveStore,
     session::{OpenThread, ThreadSession},
 };
@@ -49,6 +53,7 @@ pub struct RuntimeHandle {
     store: ReactiveStore,
     closed: watch::Receiver<()>,
     device: DeviceId,
+    turn_options: TurnOptions,
 }
 
 impl RuntimeHandle {
@@ -57,6 +62,51 @@ impl RuntimeHandle {
         config: RuntimeConfig,
         host: impl FnOnce() -> Box<dyn ExecutionHost> + Send + 'static,
     ) -> Result<Self> {
+        Self::launch(move |receiver, store, ready| {
+            start_worker(config, host, receiver, store, ready)
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    pub async fn connect_daemon(data_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(data_dir.as_ref().to_owned(), None).await
+    }
+
+    /// Start the daemon with the supplied executable if the socket is absent or stale.
+    #[cfg(unix)]
+    pub async fn connect_or_spawn_daemon(
+        data_dir: impl AsRef<Path>,
+        executable: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::connect(
+            data_dir.as_ref().to_owned(),
+            Some(executable.as_ref().to_owned()),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn connect(directory: PathBuf, executable: Option<PathBuf>) -> Result<Self> {
+        Self::launch(move |receiver, store, ready| {
+            crate::ipc::client::serve(directory, executable, receiver, store, ready)
+        })
+        .await
+    }
+
+    pub fn with_daemon_turn_options(mut self, options: TurnOptions) -> Self {
+        self.turn_options = options;
+        self
+    }
+
+    async fn launch<F>(
+        worker: impl FnOnce(mpsc::Receiver<Command>, ReactiveStore, Reply<DeviceId>) -> F
+        + Send
+        + 'static,
+    ) -> Result<Self>
+    where
+        F: Future<Output = ()> + 'static,
+    {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (ready, started) = oneshot::channel();
         let (running, closed) = watch::channel(());
@@ -71,10 +121,7 @@ impl RuntimeHandle {
                 {
                     Ok(runtime) => {
                         let local = LocalSet::new();
-                        local.block_on(
-                            &runtime,
-                            start_worker(config, host, receiver, projection, ready),
-                        );
+                        local.block_on(&runtime, worker(receiver, projection, ready));
                     }
                     Err(error) => reply(ready, Err(error.into())),
                 }
@@ -86,6 +133,7 @@ impl RuntimeHandle {
             store,
             closed,
             device,
+            turn_options: TurnOptions::default(),
         })
     }
 
@@ -150,7 +198,7 @@ impl RuntimeHandle {
     }
 
     async fn turn(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
-        self.request(|done| Command::Turn(thread.into(), item, done))
+        self.request(|done| Command::Turn(thread.into(), item, self.turn_options.clone(), done))
             .await
     }
 
@@ -181,7 +229,12 @@ impl RuntimeHandle {
     }
 
     pub async fn sync_now(&self) -> Result<()> {
-        self.request(Command::Sync).await
+        self.request(|done| Command::Sync(None, done)).await
+    }
+
+    pub async fn sync_to(&self, endpoint: &str) -> Result<()> {
+        self.request(|done| Command::Sync(Some(endpoint.into()), done))
+            .await
     }
 
     pub async fn sync_peer(&self, device: DeviceId, config: PeerTunnelConfig) -> Result<()> {
@@ -189,7 +242,49 @@ impl RuntimeHandle {
             .await
     }
 
-    /// Drain accepted commands, stop bindings and close the profile.
+    pub async fn daemon_status(&self) -> Result<DaemonStatus> {
+        self.request(Command::DaemonStatus).await
+    }
+
+    pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
+        self.request(|done| Command::SetSecret(name.into(), value, done))
+            .await
+    }
+
+    pub async fn set_mcp(&self, name: &str, config: &McpConfig) -> Result<()> {
+        self.request(|done| Command::SetMcp(name.into(), config.clone(), done))
+            .await
+    }
+
+    pub async fn remove_mcp(&self, name: &str) -> Result<()> {
+        self.request(|done| Command::RemoveMcp(name.into(), done))
+            .await
+    }
+
+    pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
+        self.request(|done| Command::RegisterWorkspace(path, done))
+            .await
+    }
+
+    pub async fn set_remote_workspace(
+        &self,
+        workspace: &str,
+        config: PeerTunnelConfig,
+    ) -> Result<()> {
+        self.request(|done| Command::SetRemoteWorkspace(workspace.into(), config, done))
+            .await
+    }
+
+    pub async fn add_device(&self, request: DeviceRequest) -> Result<DeviceGrant> {
+        self.request(|done| Command::AddDevice(request, done)).await
+    }
+
+    pub async fn revoke_device(&self, device: DeviceId) -> Result<()> {
+        self.request(|done| Command::RevokeDevice(device, done))
+            .await
+    }
+
+    /// Close this runtime's bindings and profile. A connected daemon keeps running.
     pub async fn shutdown(&self) -> Result<()> {
         let _ = self.commands.send(Command::Shutdown).await;
         let _ = self.closed.clone().changed().await;
@@ -206,9 +301,9 @@ impl RuntimeHandle {
     }
 }
 
-type Reply<T> = oneshot::Sender<Result<T>>;
+pub(crate) type Reply<T> = oneshot::Sender<Result<T>>;
 
-enum Command {
+pub(crate) enum Command {
     Create(NewThread, Reply<ThreadSummary>),
     CreateInWorkspace {
         title: String,
@@ -219,14 +314,22 @@ enum Command {
     },
     Open(String, Reply<ThreadSummary>),
     Delete(String, Reply<()>),
-    Turn(String, InboxItem, Reply<TurnOutcome>),
+    Turn(String, InboxItem, TurnOptions, Reply<TurnOutcome>),
     Queue(String, InboxItem, Reply<()>),
     FocusThread(Option<String>, Reply<()>),
     FocusView(String, String, Reply<()>),
     Search(String, Reply<Vec<ThreadSummary>>),
     Live(String, Reply<LiveReceiver>),
-    Sync(Reply<()>),
+    Sync(Option<String>, Reply<()>),
     SyncPeer(DeviceId, PeerTunnelConfig, Reply<()>),
+    DaemonStatus(Reply<DaemonStatus>),
+    SetSecret(String, String, Reply<()>),
+    SetMcp(String, McpConfig, Reply<()>),
+    RemoveMcp(String, Reply<()>),
+    RegisterWorkspace(PathBuf, Reply<WorkspaceSpec>),
+    SetRemoteWorkspace(String, PeerTunnelConfig, Reply<()>),
+    AddDevice(DeviceRequest, Reply<DeviceGrant>),
+    RevokeDevice(DeviceId, Reply<()>),
     Shutdown,
 }
 
@@ -236,7 +339,7 @@ enum ThreadCommand {
     Delete(Reply<()>),
 }
 
-fn reply<T>(done: Reply<T>, result: Result<T>) {
+pub(crate) fn reply<T>(done: Reply<T>, result: Result<T>) {
     let _ = done.send(result);
 }
 
@@ -261,46 +364,44 @@ async fn start_worker(
         node = node.with_models(models);
     }
     let node = Rc::new(node);
-    let (catalog_ready, initialized) = oneshot::channel();
-    let catalog = tokio::task::spawn_local({
-        let node = Rc::clone(&node);
-        let store = store.clone();
-        async move {
-            match store
-                .prepare_catalog_binding(node.profile().catalog().reader())
-                .await
-            {
-                Ok(binding) => {
-                    reply(catalog_ready, Ok(()));
-                    if let Err(error) = binding.await {
-                        tracing::warn!(%error, "catalog projection stopped");
-                    }
-                }
-                Err(error) => reply(catalog_ready, Err(error)),
-            }
-        }
-    });
-    match initialized.await {
-        Ok(Ok(())) => reply(ready, Ok(device)),
-        Ok(Err(error)) => return reply(ready, Err(error)),
-        Err(_) => return reply(ready, Err(Error::RuntimeStopped)),
-    }
+    let catalog = match bind_catalog(node.profile().catalog(), store.clone()).await {
+        Ok(binding) => binding,
+        Err(error) => return reply(ready, Err(error)),
+    };
+    reply(ready, Ok(device));
     Worker {
         node,
         store,
+        catalog: Some(catalog),
         bindings: BTreeMap::new(),
         sessions: BTreeMap::new(),
         tasks: JoinSet::new(),
     }
     .serve(commands)
     .await;
-    catalog.abort();
-    let _ = catalog.await;
+}
+
+async fn bind_catalog(catalog: Rc<LocalScope>, store: ReactiveStore) -> Result<JoinHandle<()>> {
+    let (catalog_ready, initialized) = oneshot::channel();
+    let binding = tokio::task::spawn_local(async move {
+        match store.prepare_catalog_binding(catalog.reader()).await {
+            Ok(binding) => {
+                reply(catalog_ready, Ok(()));
+                if let Err(error) = binding.await {
+                    tracing::warn!(%error, "catalog projection stopped");
+                }
+            }
+            Err(error) => reply(catalog_ready, Err(error)),
+        }
+    });
+    initialized.await.map_err(|_| Error::RuntimeStopped)??;
+    Ok(binding)
 }
 
 struct Worker {
     node: Rc<Node>,
     store: ReactiveStore,
+    catalog: Option<JoinHandle<()>>,
     bindings: BTreeMap<String, JoinHandle<()>>,
     sessions: BTreeMap<String, mpsc::Sender<ThreadCommand>>,
     tasks: JoinSet<()>,
@@ -333,7 +434,7 @@ impl Worker {
                 }
                 Command::Open(thread, done) => reply(done, self.open(&thread).await),
                 Command::Delete(thread, done) => reply(done, self.delete(&thread).await),
-                Command::Turn(thread, item, done) => {
+                Command::Turn(thread, item, _options, done) => {
                     self.dispatch(&thread, ThreadCommand::Turn(item, done))
                         .await;
                 }
@@ -366,16 +467,58 @@ impl Worker {
                     let opened = self.open(&thread).await;
                     reply(done, opened.map(|_| self.node.live(&thread).subscribe()));
                 }
-                Command::Sync(done) => {
+                Command::Sync(endpoint, done) => {
                     let node = Rc::clone(&self.node);
-                    self.tasks
-                        .spawn_local(async move { reply(done, node.sync_now().await) });
+                    self.tasks.spawn_local(async move {
+                        let result = match endpoint {
+                            Some(endpoint) => match crate::sync_client(&endpoint) {
+                                Ok(client) => node.profile().sync(&client).await,
+                                Err(error) => Err(error),
+                            },
+                            None => node.sync_now().await,
+                        };
+                        reply(done, result);
+                    });
                 }
                 Command::SyncPeer(device, config, done) => {
                     let node = Rc::clone(&self.node);
                     self.tasks.spawn_local(async move {
                         reply(done, node.profile().sync_peer(device, config).await);
                     });
+                }
+                Command::DaemonStatus(done) => reply(done, Err(Error::NotDaemonRuntime)),
+                Command::SetSecret(name, value, done) => {
+                    reply(done, self.node.profile().set_secret(&name, value).await);
+                }
+                Command::SetMcp(name, config, done) => {
+                    reply(done, self.node.profile().set_mcp(&name, &config).await);
+                }
+                Command::RemoveMcp(name, done) => {
+                    reply(done, self.node.profile().remove_mcp(&name).await);
+                }
+                Command::RegisterWorkspace(path, done) => {
+                    reply(done, self.node.profile().register_workspace(path).await);
+                }
+                Command::SetRemoteWorkspace(workspace, config, done) => {
+                    reply(
+                        done,
+                        self.node
+                            .profile()
+                            .set_remote_workspace(&workspace, config)
+                            .await,
+                    );
+                }
+                Command::AddDevice(request, done) => {
+                    let catalog = self.node.profile().catalog();
+                    let result = self.node.profile().add_device(&request).await;
+                    self.refresh_catalog_binding(catalog).await;
+                    reply(done, result);
+                }
+                Command::RevokeDevice(device, done) => {
+                    let catalog = self.node.profile().catalog();
+                    let result = self.node.profile().revoke_device(device).await;
+                    self.refresh_catalog_binding(catalog).await;
+                    reply(done, result);
                 }
                 Command::Shutdown => commands.close(),
             }
@@ -389,6 +532,30 @@ impl Worker {
         }
         for binding in self.bindings.into_values() {
             let _ = binding.await;
+        }
+        if let Some(catalog) = self.catalog {
+            catalog.abort();
+            let _ = catalog.await;
+        }
+    }
+
+    async fn refresh_catalog_binding(&mut self, old: Rc<LocalScope>) {
+        let catalog = self.node.profile().catalog();
+        if Rc::ptr_eq(&old, &catalog)
+            && self
+                .catalog
+                .as_ref()
+                .is_some_and(|binding| !binding.is_finished())
+        {
+            return;
+        }
+        if let Some(binding) = self.catalog.take() {
+            binding.abort();
+            let _ = binding.await;
+        }
+        match bind_catalog(catalog, self.store.clone()).await {
+            Ok(binding) => self.catalog = Some(binding),
+            Err(error) => tracing::warn!(%error, "could not refresh catalog projection"),
         }
     }
 

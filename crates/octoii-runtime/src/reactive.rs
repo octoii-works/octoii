@@ -6,9 +6,10 @@ use octoii_core::{
     catalog::{DEVICES, DeviceProfile, THREADS, ThreadSummary, WORKSPACES, WorkspaceSpec},
     schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
     stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
-    view::DurableView,
+    view::{ArtifactManifest, DurableView},
 };
 use octoii_tunnel::{Path, PeerId, Via};
+use serde::{Deserialize, Serialize};
 use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader, ScopeSnapshot};
 use siphon_store::{
     AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
@@ -21,6 +22,7 @@ use std::{
 use tokio::sync::watch;
 
 const VIEWS: &[u8] = b"v/";
+const ARTIFACTS: &[u8] = b"a/";
 const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
@@ -31,10 +33,19 @@ pub struct CatalogProjection {
     pub peer_paths: BTreeMap<String, PeerPath>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPath {
+    #[serde(with = "WireVia")]
     pub via: Via,
     pub rtt_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Via")]
+enum WireVia {
+    Direct,
+    Ice,
+    Relay,
 }
 
 impl From<Path> for PeerPath {
@@ -130,6 +141,7 @@ pub struct ThreadProjection {
     pub active_window_start: u64,
     pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
     pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
+    pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub live: LiveProjection,
 }
 
@@ -189,7 +201,7 @@ impl ReactiveStore {
         Arc::clone(&self.updates.borrow())
     }
 
-    fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
+    pub(crate) fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
         self.updates.send_if_modified(|projection| {
             if projection.catalog.peer_paths.get(peer).copied() == path {
                 return false;
@@ -501,6 +513,7 @@ enum ThreadKey<'a> {
     State,
     Event(u64),
     View(&'a [u8]),
+    Artifact(&'a [u8]),
 }
 
 fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Option<&[u8]>)> {
@@ -510,6 +523,7 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
             META => ThreadKey::Meta,
             STATE => ThreadKey::State,
             _ if key.starts_with(VIEWS) => ThreadKey::View(&key[VIEWS.len()..]),
+            _ if key.starts_with(ARTIFACTS) => ThreadKey::Artifact(&key[ARTIFACTS.len()..]),
             _ => ThreadKey::Event(u64::from_be_bytes(
                 key.strip_prefix(EVENTS)?.try_into().ok()?,
             )),
@@ -532,6 +546,8 @@ impl ThreadProjection {
                     self.pending_approval = state.pending_approval;
                     self.active_watches = state.active_watches;
                     self.active_window_start = state.active_window_start;
+                    self.live.committed_watermark =
+                        self.live.committed_watermark.max(state.live_watermark);
                 }
                 ThreadKey::Event(seq) => {
                     if let Some(value) = value {
@@ -549,6 +565,16 @@ impl ThreadProjection {
                         Arc::make_mut(&mut self.views).insert(id.into(), Arc::new(decode(value)?));
                     } else {
                         Arc::make_mut(&mut self.views).remove(id);
+                    }
+                }
+                ThreadKey::Artifact(id) => {
+                    let id = str::from_utf8(id)
+                        .map_err(|_| Error::InvalidService("artifact key is not UTF-8"))?;
+                    if let Some(value) = value {
+                        Arc::make_mut(&mut self.artifacts)
+                            .insert(id.into(), Arc::new(decode(value)?));
+                    } else {
+                        Arc::make_mut(&mut self.artifacts).remove(id);
                     }
                 }
             }
@@ -613,6 +639,24 @@ struct ScopeBinding<'a, C, R, A, K> {
     heads: RefWatch,
 }
 
+pub(crate) async fn initial_diffs<C, R, A, K>(
+    reader: &ScopeReader<C, R, A, K>,
+    snapshot: &ScopeSnapshot,
+) -> Result<Vec<KeyDiff>>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+{
+    Ok(reader
+        .range(snapshot, KeyRange::default())
+        .await?
+        .into_iter()
+        .map(|(key, value)| KeyDiff::Put { key, value })
+        .collect())
+}
+
 impl<'a, C, R, A, K> ScopeBinding<'a, C, R, A, K>
 where
     C: ChunkStore,
@@ -631,13 +675,7 @@ where
     }
 
     async fn initial_diffs(&self) -> Result<Vec<KeyDiff>> {
-        Ok(self
-            .reader
-            .range(&self.snapshot, KeyRange::default())
-            .await?
-            .into_iter()
-            .map(|(key, value)| KeyDiff::Put { key, value })
-            .collect())
+        initial_diffs(self.reader, &self.snapshot).await
     }
 
     async fn diffs_at(&mut self, head: SignedRefHead) -> Result<Vec<KeyDiff>> {

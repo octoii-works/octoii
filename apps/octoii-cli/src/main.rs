@@ -15,7 +15,7 @@ use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{Daemon, HostExecution, TunnelServeConfig};
 use octoii_runtime::{
     LocalProfile, NewThread, NodeConfig, PeerTunnelConfig, ReadProfile, RuntimeConfig,
-    RuntimeHandle, TurnOutcome,
+    RuntimeHandle, TurnOutcome, ipc::TurnOptions,
 };
 use siphon_store::DeviceId;
 
@@ -105,7 +105,7 @@ enum Command {
         #[arg(long)]
         continuous: bool,
     },
-    /// Start a headless worker for the local profile.
+    /// Run the local daemon or manage its resident service.
     Daemon {
         #[arg(long, value_name = "URL")]
         sync: Option<String>,
@@ -113,7 +113,19 @@ enum Command {
         relays: Vec<String>,
         #[arg(long, value_name = "LOOPBACK:PORT")]
         webhook_listen: Option<SocketAddr>,
+        #[command(subcommand)]
+        command: Option<DaemonCommand>,
     },
+}
+
+#[derive(Debug, Eq, PartialEq, Subcommand)]
+enum DaemonCommand {
+    /// Show the local daemon and macOS LaunchAgent status.
+    Status,
+    /// Install and start the macOS LaunchAgent.
+    Install,
+    /// Stop and remove the macOS LaunchAgent.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -252,33 +264,29 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    run_with_secret_reader(cli, read_secret).await
+}
+
+async fn run_with_secret_reader(cli: Cli, read_secret: fn() -> Result<String>) -> Result<()> {
     let directory = data_dir(cli.data_dir)?;
-    if matches!(cli.command, Command::Init) {
-        let profile = LocalProfile::init(&directory).await?;
-        println!("{}", hex::encode(profile.device_id().0));
-        return Ok(());
-    }
-    if let Command::Devices { command } = cli.command {
-        return devices(&directory, command).await;
-    }
-    if let Command::Mcp { command } = cli.command {
-        return mcp(&directory, command).await;
-    }
-    let command = match cli.command {
+    match cli.command {
+        Command::Init => {
+            let profile = LocalProfile::init(&directory).await?;
+            println!("{}", hex::encode(profile.device_id().0));
+        }
+        Command::Devices { command } => devices(&directory, command).await?,
+        Command::Mcp { command } => mcp(&directory, command).await?,
         Command::Threads => {
             print_threads(ReadProfile::open(&directory).await?.threads().await?);
-            return Ok(());
         }
         Command::Search { query } => {
             print_threads(ReadProfile::open(&directory).await?.search(&query).await?);
-            return Ok(());
         }
         Command::Views {
             thread_id,
             artifact,
         } => {
             views(&ReadProfile::open(&directory).await?, &thread_id, artifact).await?;
-            return Ok(());
         }
         Command::New {
             workspace,
@@ -287,7 +295,8 @@ async fn run(cli: Cli) -> Result<()> {
             title,
             mode,
         } => {
-            let runtime = start_runtime(RuntimeConfig::new(directory)).await?;
+            let workspace = workspace.map(std::path::absolute).transpose()?;
+            let runtime = start_runtime(&directory).await?;
             let result = match workspace_id {
                 Some(workspace_id) => {
                     runtime
@@ -307,7 +316,6 @@ async fn run(cli: Cli) -> Result<()> {
             };
             runtime.shutdown().await?;
             println!("{}", result?.id);
-            return Ok(());
         }
         Command::Interact {
             thread_id,
@@ -316,33 +324,22 @@ async fn run(cli: Cli) -> Result<()> {
             hub,
             reviewer_model,
         } => {
-            let hub = hub
-                .as_deref()
-                .map(octoii_runtime::sync_client)
-                .transpose()?;
-            let mut config = RuntimeConfig::new(directory);
-            config.node = NodeConfig {
-                lease: NonZeroU64::new(if hub.is_some() { 15_000 } else { 2_000 })
-                    .expect("positive execution lease"),
-                reviewer_model,
-            };
-            let needs_sync = hub.is_some();
-            config.hub = hub;
-            let runtime = start_runtime(config).await?;
+            let runtime = chat_runtime(
+                directory,
+                TurnOptions {
+                    hub,
+                    reviewer_model,
+                },
+            )
+            .await?;
             let mode = if queue {
                 InteractionMode::Queued
             } else {
                 InteractionMode::Live
             };
-            let result = async {
-                if needs_sync {
-                    runtime.sync_now().await?;
-                }
-                interact(&runtime, &thread_id, message, mode).await
-            }
-            .await;
+            let result = interact(&runtime, &thread_id, message, mode).await;
             runtime.shutdown().await?;
-            return result;
+            result?;
         }
         Command::Sync {
             endpoint,
@@ -351,11 +348,10 @@ async fn run(cli: Cli) -> Result<()> {
             direct_addrs,
             continuous,
         } => {
-            let mut config = RuntimeConfig::new(directory);
             let target = match (endpoint, peer) {
                 (Some(endpoint), None) => {
-                    config.hub = Some(octoii_runtime::sync_client(&endpoint)?);
-                    SyncTarget::Hub
+                    octoii_runtime::sync_client(&endpoint)?;
+                    SyncTarget::Hub(endpoint)
                 }
                 (None, Some(device)) => SyncTarget::Peer {
                     device,
@@ -372,7 +368,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .into());
                 }
             };
-            let runtime = start_runtime(config).await?;
+            let runtime = start_runtime(&directory).await?;
             let result = if continuous {
                 tokio::select! {
                     result = runtime_sync_loop(&runtime, &target) => result,
@@ -382,22 +378,23 @@ async fn run(cli: Cli) -> Result<()> {
                 target.sync(&runtime).await.map_err(Into::into)
             };
             runtime.shutdown().await?;
-            return result;
+            result?;
         }
-        command => command,
-    };
-    let profile = LocalProfile::open(&directory).await?;
-    match command {
         Command::Workspaces { command } => match command {
             Some(WorkspaceCommand::Add { path }) => {
-                println!("{}", profile.register_workspace(path).await?.id);
+                let path = std::path::absolute(path)?;
+                let runtime = start_runtime(&directory).await?;
+                let workspace = runtime.register_workspace(path).await;
+                runtime.shutdown().await?;
+                println!("{}", workspace?.id);
             }
             Some(WorkspaceCommand::Remote {
                 workspace_id,
                 relays,
                 direct_addrs,
             }) => {
-                profile
+                let runtime = start_runtime(&directory).await?;
+                let result = runtime
                     .set_remote_workspace(
                         &workspace_id,
                         PeerTunnelConfig {
@@ -405,10 +402,12 @@ async fn run(cli: Cli) -> Result<()> {
                             direct_addrs,
                         },
                     )
-                    .await?;
+                    .await;
+                runtime.shutdown().await?;
+                result?;
             }
             None => {
-                for workspace in profile.workspaces().await? {
+                for workspace in ReadProfile::open(&directory).await?.workspaces().await? {
                     println!(
                         "{}\t{}\t{}\t{}",
                         workspace.id,
@@ -422,10 +421,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Secrets { command } => match command {
             SecretCommand::Set { name } => {
                 let value = read_secret()?;
-                profile.set_secret(&name, value).await?;
+                let runtime = start_runtime(&directory).await?;
+                let result = runtime.set_secret(&name, value).await;
+                runtime.shutdown().await?;
+                result?;
             }
             SecretCommand::List => {
-                for name in profile.secret_names().await? {
+                for name in ReadProfile::open(&directory).await?.secret_names().await? {
                     println!("{name}");
                 }
             }
@@ -434,14 +436,30 @@ async fn run(cli: Cli) -> Result<()> {
             sync,
             relays,
             webhook_listen,
+            command: Some(command),
+        } => {
+            if sync.is_some() || !relays.is_empty() || webhook_listen.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--sync, --relay, and --webhook-listen are foreground daemon options",
+                )
+                .into());
+            }
+            daemon_command(&directory, command).await?;
+        }
+        Command::Daemon {
+            sync,
+            relays,
+            webhook_listen,
+            command: None,
         } => {
             let tunnel = TunnelServeConfig {
                 relays,
                 ..TunnelServeConfig::default()
             };
+            let profile = LocalProfile::open(&directory).await?;
             Box::pin(daemon(profile, sync, tunnel, webhook_listen)).await?;
         }
-        _ => unreachable!(),
     }
     Ok(())
 }
@@ -475,10 +493,10 @@ async fn mcp(directory: &Path, command: McpCommand) -> Result<()> {
                     },
                 ),
             };
-            LocalProfile::open(directory)
-                .await?
-                .set_mcp(&name, &McpConfig { transport })
-                .await?;
+            let runtime = start_runtime(directory).await?;
+            let result = runtime.set_mcp(&name, &McpConfig { transport }).await;
+            runtime.shutdown().await?;
+            result?;
         }
         McpCommand::List => {
             for (name, config) in ReadProfile::open(directory).await?.mcp_servers().await? {
@@ -490,10 +508,10 @@ async fn mcp(directory: &Path, command: McpCommand) -> Result<()> {
             }
         }
         McpCommand::Remove { name } => {
-            LocalProfile::open(directory)
-                .await?
-                .remove_mcp(&name)
-                .await?;
+            let runtime = start_runtime(directory).await?;
+            let result = runtime.remove_mcp(&name).await;
+            runtime.shutdown().await?;
+            result?;
         }
     }
     Ok(())
@@ -507,68 +525,58 @@ fn parse_device_id(input: &str) -> std::result::Result<DeviceId, String> {
 }
 
 async fn devices(directory: &Path, command: Option<DeviceCommand>) -> Result<()> {
-    let command = match command {
+    match command {
         Some(DeviceCommand::Request { name }) => {
             let request = LocalProfile::device_request(directory, name)?;
             println!("{}", serde_json::to_string(&request)?);
-            return Ok(());
         }
         Some(DeviceCommand::Join { grant, authority }) => {
             let grant = serde_json::from_slice(&std::fs::read(grant)?)?;
             let profile = LocalProfile::join(directory, grant, authority).await?;
             println!("{}", hex::encode(profile.device_id().0));
-            return Ok(());
         }
-        None => {
-            for device in ReadProfile::open(directory).await?.devices().await? {
-                println!(
-                    "{}\t{}\t{}",
-                    hex::encode(device.id.0),
-                    device.name,
-                    device.os
-                );
-            }
-            return Ok(());
-        }
-        command => command,
-    };
-    let mut profile = LocalProfile::open(directory).await?;
-    match command {
-        Some(DeviceCommand::Request { .. } | DeviceCommand::Join { .. }) => unreachable!(),
         Some(DeviceCommand::Add { request, hub }) => {
             let request = serde_json::from_slice(&std::fs::read(request)?)?;
-            let grant = profile.add_device(&request).await?;
+            let runtime = start_runtime(directory).await?;
+            let grant = runtime.add_device(request).await;
+            runtime.shutdown().await?;
+            let grant = grant?;
             if let Some(hub) = hub {
-                publish_rosters(&profile, &hub).await?;
+                publish_rosters(directory, &hub).await?;
             }
             println!("{}", serde_json::to_string(&grant)?);
         }
         Some(DeviceCommand::Revoke { device, hub }) => {
-            profile.revoke_device(device).await?;
+            let runtime = start_runtime(directory).await?;
+            let result = runtime.revoke_device(device).await;
+            runtime.shutdown().await?;
+            result?;
             if let Some(hub) = hub {
-                publish_rosters(&profile, &hub).await?;
+                publish_rosters(directory, &hub).await?;
             }
         }
         Some(DeviceCommand::Export { device }) => {
-            println!(
-                "{}",
-                serde_json::to_string(&profile.export_device(device)?)?
-            );
+            let grant = ReadProfile::open(directory).await?.export_device(device)?;
+            println!("{}", serde_json::to_string(&grant)?);
         }
-        Some(DeviceCommand::Publish { endpoint }) => publish_rosters(&profile, &endpoint).await?,
-        Some(DeviceCommand::Authority) => println!("{}", hex::encode(profile.authority_id().0)),
+        Some(DeviceCommand::Publish { endpoint }) => publish_rosters(directory, &endpoint).await?,
+        Some(DeviceCommand::Authority) => {
+            let profile = ReadProfile::open(directory).await?;
+            println!("{}", hex::encode(profile.authority_id().0));
+        }
         Some(DeviceCommand::Roster { thread_id, memory }) => {
+            let profile = ReadProfile::open(directory).await?;
             let id = match (thread_id, memory) {
                 (Some(thread), _) => profile.thread(&thread).await?.scope_id,
                 (None, true) => octoii_core::memory::memory_scope_id(profile.authority_id()),
-                (None, false) => profile.catalog().id(),
+                (None, false) => profile.catalog_id(),
             };
             io::stdout()
                 .lock()
                 .write_all(&profile.roster(id)?.encode()?)?;
         }
         None => {
-            for device in profile.devices().await? {
+            for device in ReadProfile::open(directory).await?.devices().await? {
                 println!(
                     "{}\t{}\t{}",
                     hex::encode(device.id.0),
@@ -581,9 +589,9 @@ async fn devices(directory: &Path, command: Option<DeviceCommand>) -> Result<()>
     Ok(())
 }
 
-async fn publish_rosters(profile: &LocalProfile, endpoint: &str) -> Result<()> {
+async fn publish_rosters(directory: &Path, endpoint: &str) -> Result<()> {
     let hub = octoii_runtime::sync_client(endpoint)?;
-    for roster in profile.current_rosters()? {
+    for roster in ReadProfile::open(directory).await?.current_rosters()? {
         hub.publish_roster(&roster).await?;
     }
     Ok(())
@@ -658,8 +666,53 @@ enum Input {
     Skip,
 }
 
-async fn start_runtime(config: RuntimeConfig) -> Result<RuntimeHandle> {
+#[cfg(unix)]
+async fn connect_daemon(directory: &Path) -> Result<Option<RuntimeHandle>> {
+    match RuntimeHandle::connect_daemon(directory).await {
+        Ok(runtime) => Ok(Some(runtime)),
+        Err(octoii_runtime::Error::DaemonUnavailable(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn connect_daemon(_: &Path) -> Result<Option<RuntimeHandle>> {
+    Ok(None)
+}
+
+async fn start_runtime(directory: &Path) -> Result<RuntimeHandle> {
+    match connect_daemon(directory).await? {
+        Some(runtime) => Ok(runtime),
+        None => standalone_runtime(RuntimeConfig::new(directory.to_owned())).await,
+    }
+}
+
+async fn standalone_runtime(config: RuntimeConfig) -> Result<RuntimeHandle> {
     Ok(RuntimeHandle::start(config, || Box::new(HostExecution)).await?)
+}
+
+async fn chat_runtime(directory: PathBuf, options: TurnOptions) -> Result<RuntimeHandle> {
+    if let Some(runtime) = connect_daemon(&directory).await? {
+        return Ok(runtime.with_daemon_turn_options(options));
+    }
+    let mut config = RuntimeConfig::new(directory);
+    config.hub = options
+        .hub
+        .as_deref()
+        .map(octoii_runtime::sync_client)
+        .transpose()?;
+    let needs_sync = config.hub.is_some();
+    config.node = NodeConfig {
+        lease: NonZeroU64::new(if needs_sync { 15_000 } else { 2_000 })
+            .expect("positive execution lease"),
+        reviewer_model: options.reviewer_model,
+    };
+    let runtime = standalone_runtime(config).await?;
+    if needs_sync && let Err(error) = runtime.sync_now().await {
+        runtime.shutdown().await?;
+        return Err(error.into());
+    }
+    Ok(runtime)
 }
 
 async fn interact(
@@ -944,7 +997,7 @@ fn show_event(event: &ThreadEvent) {
 }
 
 enum SyncTarget {
-    Hub,
+    Hub(String),
     Peer {
         device: DeviceId,
         addresses: PeerTunnelConfig,
@@ -954,7 +1007,7 @@ enum SyncTarget {
 impl SyncTarget {
     async fn sync(&self, runtime: &RuntimeHandle) -> octoii_runtime::Result<()> {
         match self {
-            Self::Hub => runtime.sync_now().await,
+            Self::Hub(endpoint) => runtime.sync_to(endpoint).await,
             Self::Peer { device, addresses } => runtime.sync_peer(*device, addresses.clone()).await,
         }
     }
@@ -967,6 +1020,66 @@ async fn runtime_sync_loop(runtime: &RuntimeHandle, target: &SyncTarget) -> Resu
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+async fn daemon_command(directory: &Path, command: DaemonCommand) -> Result<()> {
+    match command {
+        DaemonCommand::Status => {
+            if let Some(runtime) = connect_daemon(directory).await? {
+                let status = runtime.daemon_status().await;
+                runtime.shutdown().await?;
+                let status = status?;
+                println!(
+                    "Daemon running (PID {}, device {})",
+                    status.pid,
+                    hex::encode(status.device.0)
+                );
+            } else {
+                println!("Daemon stopped");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let status = octoii_daemon::launchd::status()?;
+                let state = match (status.installed, status.loaded) {
+                    (true, true) => "installed and loaded",
+                    (true, false) => "installed",
+                    (false, true) => "loaded",
+                    (false, false) => "absent",
+                };
+                println!("LaunchAgent {state} ({})", status.plist.display());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        DaemonCommand::Install => {
+            ReadProfile::open(directory).await?;
+            if !octoii_daemon::launchd::status()?.loaded
+                && let Some(runtime) = connect_daemon(directory).await?
+            {
+                runtime.shutdown().await?;
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "stop the running daemon for this profile before installing the LaunchAgent",
+                )
+                .into());
+            }
+            octoii_daemon::launchd::install(directory, &std::env::current_exe()?)?;
+            println!("LaunchAgent installed");
+        }
+        #[cfg(target_os = "macos")]
+        DaemonCommand::Uninstall => {
+            octoii_daemon::launchd::uninstall()?;
+            println!("LaunchAgent removed");
+        }
+        #[cfg(not(target_os = "macos"))]
+        DaemonCommand::Install | DaemonCommand::Uninstall => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon install and uninstall require macOS. Use octoii daemon to run in the foreground.",
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 async fn daemon(
@@ -996,7 +1109,6 @@ async fn daemon(
     tokio::select! {
         result = Box::pin(daemon.run(tunnel, inbox)) => result?,
         result = ingest => result?,
-        interrupted = tokio::signal::ctrl_c() => interrupted?,
     }
     Ok(())
 }
@@ -1055,6 +1167,37 @@ mod tests {
         }
     }
 
+    async fn commit_test_view(
+        profile: &LocalProfile,
+        thread: &ThreadSummary,
+    ) -> octoii_core::view::DurableView {
+        use octoii_core::view::{DurableView, SurfaceContent, ViewPayload};
+
+        let view = DurableView {
+            id: "live".into(),
+            title: "new view".into(),
+            revision: 1,
+            open: true,
+            content: ViewPayload::Surface(SurfaceContent::Detail {
+                summary: None,
+                markdown: "committed while daemon runs".into(),
+                metadata: vec![],
+            }),
+        };
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let mut tx = scope.begin().await.unwrap();
+        tx.put(
+            octoii_core::schema::view_key(&view.id),
+            octoii_core::schema::encode(&view).unwrap(),
+        );
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        scope
+            .commit(tx, at, siphon_store::Durability::FullSync)
+            .await
+            .unwrap();
+        view
+    }
+
     fn args(directory: &Path, command: &[&str]) -> Cli {
         Cli::try_parse_from(
             ["octoii", "--data-dir", directory.to_str().unwrap()]
@@ -1102,7 +1245,10 @@ mod tests {
                 .is_err()
         );
         let daemon = args(Path::new("/tmp"), &["daemon", "--relay", relay]);
-        assert!(matches!(daemon.command, Command::Daemon { relays, .. } if relays == [relay]));
+        assert!(matches!(
+            daemon.command,
+            Command::Daemon { relays, command: None, .. } if relays == [relay]
+        ));
         let workspace = args(
             Path::new("/tmp"),
             &["workspaces", "remote", "workspace", "--direct", ip],
@@ -1110,6 +1256,31 @@ mod tests {
         assert!(matches!(workspace.command, Command::Workspaces {
             command: Some(WorkspaceCommand::Remote { workspace_id, direct_addrs, .. })
         } if workspace_id == "workspace" && direct_addrs == [ip.parse::<SocketAddr>().unwrap()]));
+    }
+
+    #[tokio::test]
+    async fn daemon_accepts_lifecycle_commands_and_separates_foreground_options() {
+        let path = Path::new("/tmp");
+        for (subcommand, expected) in [
+            ("status", DaemonCommand::Status),
+            ("install", DaemonCommand::Install),
+            ("uninstall", DaemonCommand::Uninstall),
+        ] {
+            let cli = args(path, &["daemon", subcommand]);
+            assert!(matches!(
+                cli.command,
+                Command::Daemon { command: Some(command), .. } if command == expected
+            ));
+        }
+        assert!(Cli::try_parse_from(["octoii", "daemon", "--data-dir", "/tmp", "status"]).is_ok());
+        let invalid = args(path, &["daemon", "--relay", "https://x.invalid", "status"]);
+        assert!(
+            run(invalid)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("foreground")
+        );
     }
 
     #[tokio::test]
@@ -1262,6 +1433,164 @@ mod tests {
         assert_eq!(queue.len(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_reads_and_writes_through_a_running_daemon() {
+        use std::sync::Arc;
+
+        use octoii_ai::{
+            drivers,
+            models::{Host, Models, Provider},
+        };
+        use octoii_core::llm::{
+            Credential, CredentialStore, Credentials, MockTransport, catalogue,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let profile = LocalProfile::init(path).await.unwrap();
+        let device = profile.device_id();
+        let credentials = Arc::new(CredentialStore::default());
+        credentials
+            .keep(
+                "openai",
+                &Credential::ApiKey {
+                    api_key: "cli-test".into(),
+                },
+            )
+            .unwrap();
+        let transport = Arc::new(MockTransport::default());
+        transport.responses.lock().unwrap().push_back(vec![
+            concat!(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"daemon answer\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"daemon answer\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":2}}}\n\n",
+            )
+            .into(),
+        ]);
+        let models = Arc::new(Models::new(
+            Host {
+                credentials,
+                transport,
+                new_id: Arc::new(|| "cli-test".into()),
+                clock: Arc::new(|| 0),
+            },
+            vec![Provider::of(Arc::new(drivers::OPENAI))],
+            catalogue::bundled(),
+        ));
+        let daemon = Daemon::new(profile, None).with_models(models);
+        let reader = ReadProfile::open(path).await.unwrap();
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        let exercise = async {
+            let runtime = loop {
+                if let Some(runtime) = connect_daemon(path).await.unwrap() {
+                    break runtime;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let status = runtime.daemon_status().await.unwrap();
+            assert_eq!(status.device, device);
+            runtime.shutdown().await.unwrap();
+            assert!(LocalProfile::open(path).await.is_err());
+
+            run(args(path, &["new", "--title", "Created in the daemon"]))
+                .await
+                .unwrap();
+            let thread = reader.threads().await.unwrap().pop().unwrap();
+            run(args(path, &["chat", &thread.id, "Say hello"]))
+                .await
+                .unwrap();
+            assert!(reader.history(&thread.id).await.unwrap().iter().any(
+                |(_, event)| matches!(event, ThreadEvent::AssistantTurn(answer) if answer.text == "daemon answer")
+            ));
+
+            run_with_secret_reader(args(path, &["secrets", "set", "mcp-test"]), || {
+                Ok("test credential".into())
+            })
+            .await
+            .unwrap();
+            run(args(path, &["secrets", "list"])).await.unwrap();
+            assert_eq!(reader.secret_names().await.unwrap(), ["mcp-test"]);
+
+            run(args(
+                path,
+                &[
+                    "mcp",
+                    "add",
+                    "http",
+                    "test-server",
+                    "https://mcp.example.invalid",
+                    "--bearer-secret",
+                    "mcp-test",
+                ],
+            ))
+            .await
+            .unwrap();
+            run(args(path, &["mcp", "list"])).await.unwrap();
+            assert!(
+                reader
+                    .mcp_servers()
+                    .await
+                    .unwrap()
+                    .contains_key("test-server")
+            );
+            run(args(path, &["mcp", "remove", "test-server"]))
+                .await
+                .unwrap();
+            assert!(reader.mcp_servers().await.unwrap().is_empty());
+
+            let view = commit_test_view(daemon.profile(), &thread).await;
+            run(args(path, &["threads"])).await.unwrap();
+            run(args(path, &["views", &thread.id])).await.unwrap();
+            assert_eq!(reader.views(&thread.id).await.unwrap(), [view]);
+            stop.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                daemon.run_until(test_tunnel(), None, async {
+                    let _ = stopping.await;
+                }),
+                Box::pin(exercise)
+            )
+            .0
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(!path.join(octoii_runtime::ipc::SOCKET_NAME).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_does_not_fall_back_after_daemon_protocol_failure() {
+        use octoii_runtime::ipc::SOCKET_NAME;
+        use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        drop(LocalProfile::init(path).await.unwrap());
+        let listener = UnixListener::bind(path.join(SOCKET_NAME)).unwrap();
+        let fake_daemon = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_u32(0).await.unwrap();
+        };
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(fake_daemon, run(args(path, &["new"])))
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(
+            ReadProfile::open(path)
+                .await
+                .unwrap()
+                .threads()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn read_commands_observe_new_commits_while_a_live_daemon_holds_the_writer_lock() {
         let directory = tempfile::tempdir().unwrap();
@@ -1296,29 +1625,7 @@ mod tests {
                 scope.reader().cache(),
                 daemon.profile().cache()
             ));
-            let view = octoii_core::view::DurableView {
-                id: "live".into(),
-                title: "new view".into(),
-                revision: 1,
-                open: true,
-                content: octoii_core::view::ViewPayload::Surface(
-                    octoii_core::view::SurfaceContent::Detail {
-                        summary: None,
-                        markdown: "committed while daemon runs".into(),
-                        metadata: vec![],
-                    },
-                ),
-            };
-            let mut tx = scope.begin().await.unwrap();
-            tx.put(
-                octoii_core::schema::view_key(&view.id),
-                octoii_core::schema::encode(&view).unwrap(),
-            );
-            let at = daemon.profile().commit_time(tx.snapshot()).unwrap();
-            scope
-                .commit(tx, at, siphon_store::Durability::FullSync)
-                .await
-                .unwrap();
+            let view = commit_test_view(daemon.profile(), &thread).await;
             assert_eq!(reader.threads().await.unwrap().len(), 2);
             assert_eq!(reader.search("concurrent").await.unwrap()[0].id, thread.id);
             assert_eq!(reader.views(&thread.id).await.unwrap()[0], view);

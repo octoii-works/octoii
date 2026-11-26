@@ -17,6 +17,7 @@ octoii-core.workspace = true
 octoii-edge = { workspace = true, default-features = false }
 octoii-ext-std.workspace = true
 octoii-tunnel.workspace = true
+postcard.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -31,6 +32,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["user"] }
 
 [dev-dependencies]
 http = "1"

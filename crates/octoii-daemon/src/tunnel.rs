@@ -140,6 +140,115 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn peer_path_crosses_uds_without_replacing_unrelated_thread_projections() {
+        use octoii_core::permissions::Mode;
+        use octoii_runtime::{NewThread, RuntimeHandle};
+        use octoii_tunnel::Via;
+
+        let owner_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let peer_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let first = owner
+            .create_thread(NewThread {
+                title: "Open thread".into(),
+                model: "fixture/unused".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let other = owner
+            .create_thread(NewThread {
+                title: "Unrelated thread".into(),
+                model: "fixture/unused".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let request = LocalProfile::device_request(peer_dir.path(), "Peer".into()).unwrap();
+        let grant = owner.add_device(&request).await.unwrap();
+        let peer = LocalProfile::join(peer_dir.path(), grant, owner.authority_id())
+            .await
+            .unwrap();
+        let (handler, inbox) = PeerSyncHandler::new();
+        let router = Router::builder()
+            .authorizer(peer.tunnel_authorizer().unwrap())
+            .route(SYNC_ALPN, handler)
+            .build();
+        let peer_tunnel = peer.bind_tunnel(&router, &[], &[]).await.unwrap();
+        let direct_addrs = peer_tunnel.addr().direct;
+        assert!(!direct_addrs.is_empty());
+        let peer_key = hex::encode(peer.device_id().0);
+        let daemon = crate::Daemon::new(owner, None);
+        let (stop, stopped) = oneshot::channel();
+        let server = daemon.run_until(
+            TunnelServeConfig {
+                relays: vec![],
+                stun: vec![],
+            },
+            None,
+            async {
+                let _ = stopped.await;
+            },
+        );
+        let exercise = async {
+            let client = loop {
+                match RuntimeHandle::connect_daemon(owner_dir.path()).await {
+                    Ok(client) => break client,
+                    Err(Error::DaemonUnavailable(_)) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    Err(error) => panic!("daemon connection failed: {error}"),
+                }
+            };
+            client.open_thread(&first.id).await.unwrap();
+            client.open_thread(&other.id).await.unwrap();
+            let store = client.reactive();
+            let before = store.snapshot();
+            let mut updates = store.subscribe();
+            let paths = async {
+                updates
+                    .wait_for(|p| p.catalog.peer_paths.contains_key(&peer_key))
+                    .await
+                    .unwrap()
+                    .clone()
+            };
+            let (synced, during) = tokio::join!(
+                client.sync_peer(
+                    peer.device_id(),
+                    PeerTunnelConfig {
+                        relays: vec![],
+                        direct_addrs
+                    }
+                ),
+                paths,
+            );
+            synced.unwrap();
+            assert_eq!(during.catalog.peer_paths[&peer_key].via, Via::Direct);
+            assert!(Arc::ptr_eq(
+                &before.threads[&other.id],
+                &during.threads[&other.id]
+            ));
+            assert!(Arc::ptr_eq(
+                &before.threads[&first.id],
+                &during.threads[&first.id]
+            ));
+            client.shutdown().await.unwrap();
+            stop.send(()).unwrap();
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(20), async {
+                let (served, ()) = tokio::join!(server, exercise);
+                served.unwrap();
+            }) => result.unwrap(),
+            result = peer.serve_peer_sync(inbox) => panic!("peer sync stopped: {result:?}"),
+        }
+        assert!(!owner_dir.path().join("daemon.sock").exists());
+        peer_tunnel.close().await;
+    }
+
+    #[tokio::test]
     async fn one_daemon_tunnel_syncs_and_confines_every_registered_workspace() {
         let root = tempfile::tempdir().unwrap();
         let one = root.path().join("one");
@@ -147,7 +256,7 @@ mod tests {
         std::fs::create_dir(&one).unwrap();
         std::fs::create_dir(&two).unwrap();
         std::fs::write(two.join("protected.txt"), b"other workspace").unwrap();
-        let mut owner = LocalProfile::init(&root.path().join("owner"))
+        let owner = LocalProfile::init(&root.path().join("owner"))
             .await
             .unwrap();
         let first = owner.register_workspace(one).await.unwrap();

@@ -1,0 +1,360 @@
+//! Length-prefixed local daemon control messages and ephemeral events.
+
+#[cfg(unix)]
+pub(crate) mod client;
+mod value;
+
+use std::{
+    io::{self, ErrorKind},
+    path::PathBuf,
+};
+
+use octoii_core::{
+    agent::InboxItem,
+    catalog::McpConfig,
+    permissions::Mode,
+    stream::{LiveEnvelope, LiveEvent},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use siphon_store::{DeviceId, ScopeId};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::PeerPath};
+
+pub const SOCKET_NAME: &str = "daemon.sock";
+const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Status,
+    CreateThread(NewThread),
+    CreateThreadInWorkspace {
+        title: String,
+        model: String,
+        workspace: String,
+        mode: Mode,
+    },
+    OpenThread(String),
+    DeleteThread(String),
+    Turn {
+        thread: String,
+        #[serde(with = "value")]
+        item: InboxItem,
+        options: TurnOptions,
+    },
+    Queue {
+        thread: String,
+        #[serde(with = "value")]
+        item: InboxItem,
+    },
+    SyncNow {
+        endpoint: Option<String>,
+    },
+    SyncPeer {
+        #[serde(with = "WireDeviceId")]
+        device: DeviceId,
+        config: PeerTunnelConfig,
+    },
+    SetSecret {
+        name: String,
+        value: String,
+    },
+    SetMcp {
+        name: String,
+        #[serde(with = "value")]
+        config: McpConfig,
+    },
+    RemoveMcp(String),
+    RegisterWorkspace(PathBuf),
+    SetRemoteWorkspace {
+        workspace: String,
+        config: PeerTunnelConfig,
+    },
+    AddDevice(DeviceRequest),
+    RevokeDevice(#[serde(with = "WireDeviceId")] DeviceId),
+    WatchChanges,
+    WatchThread(String),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Response {
+    Status(DaemonStatus),
+    Ack,
+    Thread(String),
+    Turn(TurnReceipt),
+    Workspace(String),
+    Grant(DeviceGrant),
+}
+
+pub type Reply = std::result::Result<Response, String>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    #[serde(with = "WireDeviceId")]
+    pub device: DeviceId,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct TurnOptions {
+    pub hub: Option<String>,
+    pub reviewer_model: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TurnReceipt {
+    Queued,
+    /// The first and last committed event sequence numbers, inclusive.
+    Complete(Option<(u64, u64)>),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Event {
+    ScopeChanged(#[serde(with = "WireScopeId")] ScopeId),
+    PeerPath {
+        peer: String,
+        path: Option<PeerPath>,
+    },
+    Live(#[serde(with = "WireEnvelope")] LiveEnvelope),
+}
+
+/// Read a bounded frame consisting of a big-endian length and a postcard payload.
+pub async fn read_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<T> {
+    let length = reader.read_u32().await?;
+    if length == 0 || length > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid IPC frame length",
+        ));
+    }
+    let mut bytes = vec![0; length as usize];
+    reader.read_exact(&mut bytes).await?;
+    let (value, remaining) = postcard::take_from_bytes(&bytes)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    if !remaining.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "trailing data in IPC frame",
+        ));
+    }
+    Ok(value)
+}
+
+pub async fn write_frame<T: Serialize>(
+    writer: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+) -> io::Result<()> {
+    let bytes = postcard::to_allocvec(value)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let length = u32::try_from(bytes.len())
+        .ok()
+        .filter(|length| (1..=MAX_FRAME_LEN).contains(length))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid IPC frame length"))?;
+    writer.write_u32(length).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "DeviceId")]
+struct WireDeviceId([u8; 32]);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ScopeId")]
+struct WireScopeId([u8; 16]);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LiveEnvelope")]
+struct WireEnvelope {
+    sequence: u64,
+    generation: Option<u64>,
+    #[serde(with = "WireLiveEvent")]
+    event: LiveEvent,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LiveEvent")]
+enum WireLiveEvent {
+    TokenDelta(String),
+    ReasoningDelta(String),
+    ToolProgress { call_id: String, message: String },
+    TerminalChunk { terminal: String, data: Vec<u8> },
+    ViewTouched { id: String, revision: u64 },
+    TurnStateChanged { phase: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::{
+        agent::{InboxSignal, MessagePart, UserMessage},
+        catalog::McpTransport,
+        llm::{FileRef, InputContent},
+        view::{ActiveViewContext, ViewAnchor, ViewKind},
+    };
+    use octoii_tunnel::Via;
+    use serde_json::{json, to_value};
+    use tokio::io::duplex;
+
+    async fn roundtrip<T: Serialize + DeserializeOwned>(message: T) -> T {
+        let (mut writer, mut reader) = duplex(8192);
+        let received = async { read_frame(&mut reader).await.unwrap() };
+        let (sent, received) = tokio::join!(write_frame(&mut writer, &message), received);
+        sent.unwrap();
+        received
+    }
+
+    #[tokio::test]
+    async fn roundtrips_turns_with_tagged_content_and_options() {
+        let item = InboxItem::SubmitMessage(UserMessage {
+            parts: vec![
+                MessagePart::Content(InputContent::text("Read this file")),
+                MessagePart::Content(InputContent::InputFile {
+                    file: FileRef {
+                        reference: "sha256:file".into(),
+                        media_type: "text/plain".into(),
+                        filename: None,
+                    },
+                }),
+            ],
+            active_view: Some(ActiveViewContext {
+                view_id: "main".into(),
+                kind: ViewKind::File,
+                location: ViewAnchor::Lines { start: 1, end: 5 },
+            }),
+            sender_device: DeviceId([1; 32]),
+        });
+        let expected = to_value(&item).unwrap();
+        let Request::Turn {
+            thread,
+            item,
+            options,
+        } = roundtrip(Request::Turn {
+            thread: "thread".into(),
+            item,
+            options: TurnOptions {
+                hub: Some("tcp://127.0.0.1:7300".into()),
+                reviewer_model: Some("test/reviewer".into()),
+            },
+        })
+        .await
+        else {
+            panic!("expected turn");
+        };
+        assert_eq!(thread, "thread");
+        assert_eq!(to_value(item).unwrap(), expected);
+        assert_eq!(options.hub.as_deref(), Some("tcp://127.0.0.1:7300"));
+        assert_eq!(options.reviewer_model.as_deref(), Some("test/reviewer"));
+
+        let payload = json!({"values": [u64::MAX, -20, 0.5, null, {"nested": true}]});
+        let Request::Queue {
+            item: InboxItem::Signal(signal),
+            ..
+        } = roundtrip(Request::Queue {
+            thread,
+            item: InboxItem::Signal(InboxSignal {
+                id: [2; 16],
+                topic: "test".into(),
+                payload: payload.clone(),
+            }),
+        })
+        .await
+        else {
+            panic!("expected queued signal");
+        };
+        assert_eq!(signal.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn roundtrips_configuration_and_live_events() {
+        for transport in [
+            McpTransport::Stdio {
+                program: "fixture".into(),
+                args: vec!["--test".into()],
+                env: [("MODE".into(), "test".into())].into(),
+            },
+            McpTransport::Http {
+                endpoint: "http://127.0.0.1/mcp".into(),
+                bearer_secret: Some("fixture".into()),
+            },
+        ] {
+            let expected = McpConfig { transport };
+            let Request::SetMcp { name, config } = roundtrip(Request::SetMcp {
+                name: "fixture".into(),
+                config: expected.clone(),
+            })
+            .await
+            else {
+                panic!("expected MCP config");
+            };
+            assert_eq!(name, "fixture");
+            assert_eq!(config, expected);
+        }
+
+        for event in [
+            LiveEvent::TokenDelta("hello".into()),
+            LiveEvent::ReasoningDelta("thinking".into()),
+            LiveEvent::ToolProgress {
+                call_id: "call".into(),
+                message: "working".into(),
+            },
+            LiveEvent::TerminalChunk {
+                terminal: "tty".into(),
+                data: vec![0, 0xfe, 0xff],
+            },
+            LiveEvent::ViewTouched {
+                id: "main".into(),
+                revision: 8,
+            },
+            LiveEvent::TurnStateChanged {
+                phase: "running_llm".into(),
+            },
+        ] {
+            let expected = LiveEnvelope {
+                sequence: 23,
+                generation: Some(4),
+                event,
+            };
+            let Event::Live(actual) = roundtrip(Event::Live(expected.clone())).await else {
+                panic!("expected live event");
+            };
+            assert_eq!(actual, expected);
+        }
+        let expected = PeerPath {
+            via: Via::Ice,
+            rtt_ms: 5,
+        };
+        let Event::PeerPath { peer, path } = roundtrip(Event::PeerPath {
+            peer: "peer".into(),
+            path: Some(expected),
+        })
+        .await
+        else {
+            panic!("expected peer path");
+        };
+        assert_eq!(peer, "peer");
+        assert_eq!(path, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_and_trailing_frames() {
+        let (mut writer, mut reader) = duplex(32);
+        writer.write_u32(MAX_FRAME_LEN + 1).await.unwrap();
+        assert!(
+            matches!(read_frame::<Request>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
+        );
+
+        let mut bytes = postcard::to_allocvec(&Request::Status).unwrap();
+        bytes.push(0);
+        writer
+            .write_u32(bytes.len().try_into().unwrap())
+            .await
+            .unwrap();
+        writer.write_all(&bytes).await.unwrap();
+        assert!(
+            matches!(read_frame::<Request>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
+        );
+    }
+}

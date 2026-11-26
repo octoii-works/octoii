@@ -62,7 +62,7 @@ mod tests {
     async fn roster_authorized_profiles_converge_catalog_and_thread_bytes_over_a_direct_tunnel() {
         let owner_dir = tempfile::tempdir().unwrap();
         let peer_dir = tempfile::tempdir().unwrap();
-        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
         let thread = owner
             .create_thread(NewThread {
                 title: "Direct peer sync".into(),

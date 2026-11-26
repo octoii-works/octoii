@@ -1,29 +1,48 @@
 //! Multi-thread leases and always-on observers belong to the host.
 use crate::{
-    HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, observer::GitHubObserver,
+    HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, ipc::IpcServer,
+    observer::GitHubObserver,
 };
+use octoii_ai::models::Models;
 use octoii_core::catalog::ThreadSummary;
 use octoii_edge::EdgeSyncClient;
-use octoii_runtime::{NodeConfig, hosting::Node};
-use std::{collections::BTreeSet, rc::Rc, time::Duration};
-use tokio::task::{JoinSet, LocalSet};
+use octoii_runtime::{NodeConfig, hosting::Node, reactive::ReactiveStore};
+use std::{collections::BTreeSet, future, rc::Rc, sync::Arc, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+    task::{JoinSet, LocalSet},
+};
 
 pub struct Daemon {
     node: Rc<Node>,
+    peer_paths: ReactiveStore,
 }
 
 type Workers = JoinSet<(String, Result<()>)>;
 
 impl Daemon {
-    pub fn new(profile: LocalProfile, hub: Option<EdgeSyncClient>) -> Self {
+    pub fn new(mut profile: LocalProfile, hub: Option<EdgeSyncClient>) -> Self {
+        let peer_paths = ReactiveStore::default();
+        profile.observe_peer_paths(peer_paths.clone());
         let mut node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
         if let Some(hub) = hub {
             node = node.with_hub(hub);
         }
         Self {
             node: Rc::new(node),
+            peer_paths,
         }
     }
+
+    pub fn with_models(self, models: Arc<Models>) -> Self {
+        let node = Rc::into_inner(self.node).expect("daemon owns its node outside a run");
+        Self {
+            node: Rc::new(node.with_models(models)),
+            peer_paths: self.peer_paths,
+        }
+    }
+
     pub fn profile(&self) -> &LocalProfile {
         self.node.profile()
     }
@@ -32,16 +51,59 @@ impl Daemon {
         tunnel: TunnelServeConfig,
         webhooks: Option<WebhookInbox>,
     ) -> Result<()> {
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        self.run_until(tunnel, webhooks, async {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+        })
+        .await
+    }
+
+    /// Stop accepting work at shutdown and let active turns reach quiescence.
+    pub async fn run_until(
+        &self,
+        tunnel: TunnelServeConfig,
+        webhooks: Option<WebhookInbox>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
         LocalSet::new()
-            .run_until(Box::pin(self.serve(tunnel, webhooks)))
+            .run_until(Box::pin(self.serve(tunnel, webhooks, shutdown)))
             .await
     }
-    async fn serve(&self, tunnel: TunnelServeConfig, webhooks: Option<WebhookInbox>) -> Result<()> {
+    async fn serve(
+        &self,
+        tunnel: TunnelServeConfig,
+        webhooks: Option<WebhookInbox>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let ipc = IpcServer::bind(self.profile().directory()).await?;
         let tunnel = tunnel.bind(self.profile()).await?;
+        let (stop, stopping) = watch::channel(());
+        let local = async {
+            tokio::try_join!(
+                ipc.serve(
+                    Rc::clone(&self.node),
+                    self.peer_paths.clone(),
+                    stopping.clone()
+                ),
+                self.schedule(webhooks, stopping),
+            )?;
+            Ok(())
+        };
+        let stop_on_shutdown = async move {
+            shutdown.await;
+            drop(stop);
+            // Keep the tunnel and sync services available as local work drains.
+            future::pending::<Result<()>>().await
+        };
         tokio::select! {
-            result = self.schedule(webhooks) => result,
+            result = local => result,
             result = tunnel.serve(self.profile()) => result,
             () = self.sync() => Ok(()),
+            result = stop_on_shutdown => result,
         }
     }
 
@@ -54,7 +116,11 @@ impl Daemon {
         }
     }
 
-    async fn schedule(&self, mut webhooks: Option<WebhookInbox>) -> Result<()> {
+    async fn schedule(
+        &self,
+        mut webhooks: Option<WebhookInbox>,
+        mut stopping: watch::Receiver<()>,
+    ) -> Result<()> {
         let mut running = BTreeSet::new();
         let mut workers = JoinSet::new();
         let mut pollers = JoinSet::new();
@@ -64,6 +130,7 @@ impl Daemon {
         let mut poll = tokio::time::interval(Duration::from_secs(30));
         loop {
             tokio::select! {
+                _ = stopping.changed() => break,
                 _ = tick.tick() => {
                     self.activate_ready_threads(&mut running, &mut workers).await?;
                 },
@@ -81,14 +148,15 @@ impl Daemon {
                     let _ = request.accepted.send(accepted.is_ok());
                 },
                 Some(result) = workers.join_next() => {
-                    let (id, result) = result.map_err(std::io::Error::other)?;
-                    running.remove(&id);
-                    if let Err(error) = result {
-                        tracing::warn!(thread = %id, %error, "thread worker stopped");
-                    }
+                    running.remove(&report_worker(result)?);
                 }
             }
         }
+        pollers.shutdown().await;
+        while let Some(result) = workers.join_next().await {
+            report_worker(result)?;
+        }
+        Ok(())
     }
 
     async fn activate_ready_threads(
@@ -128,6 +196,16 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+fn report_worker(
+    result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+) -> Result<String> {
+    let (id, result) = result.map_err(std::io::Error::other)?;
+    if let Err(error) = result {
+        tracing::warn!(thread = %id, %error, "thread worker stopped");
+    }
+    Ok(id)
 }
 
 async fn poll_watches(node: Rc<Node>, observer: GitHubObserver) -> Result<()> {
@@ -261,7 +339,10 @@ mod tests {
                     },
                     host.clone(),
                 ));
-                let daemon = Daemon { node: node.clone() };
+                let daemon = Daemon {
+                    node: node.clone(),
+                    peer_paths: ReactiveStore::default(),
+                };
                 let profile = node.profile();
                 let idle_scope = profile.scope(idle.scope_id).unwrap();
                 let timer_scope = profile.scope(timer.scope_id).unwrap();

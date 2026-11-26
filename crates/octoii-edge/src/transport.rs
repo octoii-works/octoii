@@ -76,6 +76,16 @@ enum Connection {
 }
 
 impl EdgeSyncClient {
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        match (&self.endpoint, &other.endpoint) {
+            (Endpoint::Http { url: left, .. }, Endpoint::Http { url: right, .. })
+            | (Endpoint::WebSocket(left), Endpoint::WebSocket(right)) => left == right,
+            (Endpoint::Tcp(left), Endpoint::Tcp(right)) => left == right,
+            (Endpoint::Tunnel(left), Endpoint::Tunnel(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
     /// Use an HTTP(S) hub URL. Its path defaults to `/sync`.
     pub fn http(mut url: Url) -> Self {
         if url.path() == "/" {

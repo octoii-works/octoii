@@ -68,7 +68,7 @@ pub struct RemoteWorkspace {
 }
 
 impl LocalProfile {
-    pub(crate) fn observe_peer_paths(&mut self, store: ReactiveStore) {
+    pub fn observe_peer_paths(&mut self, store: ReactiveStore) {
         self.tunnel.paths = Some(Arc::new(PeerPathBindings::new(store)));
     }
 
@@ -428,7 +428,7 @@ mod tests {
         let workspace_dir = tempfile::tempdir().unwrap();
         let root = workspace_dir.path().canonicalize().unwrap();
         fs::write(root.join("note.txt"), "remote").unwrap();
-        let mut client = LocalProfile::init(client_dir.path()).await.unwrap();
+        let client = LocalProfile::init(client_dir.path()).await.unwrap();
         let request = LocalProfile::device_request(host_dir.path(), "host".into()).unwrap();
         let grant = client.add_device(&request).await.unwrap();
         let host = LocalProfile::join(host_dir.path(), grant, client.authority_id())

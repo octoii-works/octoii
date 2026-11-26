@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -18,10 +18,11 @@ use octoii_core::{
 };
 use octoii_ext_std::{BlobLoader, ToolServices};
 use siphon_durable::{Clock, DurableEngine};
-use siphon_store::{DeviceId, ScopeId};
+use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
+use tokio::sync::Mutex;
 
 use crate::{
-    Error, ExecutorHandle, LocalProfile, Result,
+    Error, ExecutorHandle, LocalProfile, Result, TurnOutcome,
     runner::{ThreadRunner, selector},
     session::{OpenThread, ThreadSession, WorkStatus, expired_local_lease, inspect_work, state},
 };
@@ -68,6 +69,7 @@ pub struct Node {
     profile: Rc<LocalProfile>,
     config: NodeConfig,
     streams: RefCell<BTreeMap<String, LiveEventBus>>,
+    turns: RefCell<BTreeMap<String, Weak<Mutex<()>>>>,
     pending_proposals: RefCell<BTreeSet<ScopeId>>,
     hub: Option<octoii_edge::EdgeSyncClient>,
     host: Rc<dyn ExecutionHost>,
@@ -79,6 +81,7 @@ impl Node {
             profile: Rc::new(profile),
             config,
             streams: RefCell::default(),
+            turns: RefCell::default(),
             pending_proposals: RefCell::default(),
             hub: None,
             host,
@@ -96,7 +99,7 @@ impl Node {
     pub fn profile(&self) -> &LocalProfile {
         &self.profile
     }
-    pub(crate) fn live(&self, thread: &str) -> LiveEventBus {
+    pub fn live(&self, thread: &str) -> LiveEventBus {
         self.streams
             .borrow_mut()
             .entry(thread.into())
@@ -105,6 +108,24 @@ impl Node {
     }
     pub(crate) fn forget_live(&self, thread: &str) {
         self.streams.borrow_mut().remove(thread);
+    }
+    pub fn watch_refs(&self) -> RefWatch {
+        self.profile
+            .catalog()
+            .reader()
+            .refs()
+            .watch_refs(WatchFilter::All)
+    }
+
+    fn turn_gate(&self, thread: &str) -> Rc<Mutex<()>> {
+        let mut turns = self.turns.borrow_mut();
+        if let Some(gate) = turns.get(thread).and_then(Weak::upgrade) {
+            return gate;
+        }
+        turns.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Rc::new(Mutex::new(()));
+        turns.insert(thread.into(), Rc::downgrade(&gate));
+        gate
     }
     pub(crate) async fn open_thread(&self, thread: &str) -> Result<OpenThread> {
         let summary = self.profile.thread(thread).await?;
@@ -123,6 +144,15 @@ impl Node {
     pub(crate) async fn thread_session<'a>(
         &'a self,
         thread: &'a OpenThread,
+    ) -> Result<ThreadSession<'a>> {
+        self.prepare_session(thread, self.config.reviewer_model.clone())
+            .await
+    }
+
+    async fn prepare_session<'a>(
+        &'a self,
+        thread: &'a OpenThread,
+        reviewer: Option<String>,
     ) -> Result<ThreadSession<'a>> {
         let snapshot = thread.scope.reader().snapshot().await?;
         let metadata: ThreadMeta = decode(
@@ -235,7 +265,7 @@ impl Node {
             hub: self.hub.clone(),
             models: self.models.clone(),
             openrouter_catalogue: Rc::default(),
-            reviewer: self.config.reviewer_model.clone(),
+            reviewer,
         };
         let engine = DurableEngine::new(
             &*thread.scope,
@@ -265,15 +295,60 @@ impl Node {
             })
         })
     }
-    #[cfg(test)]
-    pub(crate) async fn submit(&self, thread: &str, item: InboxItem) -> Result<crate::TurnOutcome> {
+    pub async fn submit(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
+        self.submit_with_options(thread, item, None, None).await
+    }
+
+    pub async fn submit_with_options(
+        &self,
+        thread: &str,
+        item: InboxItem,
+        hub: Option<&str>,
+        reviewer_model: Option<String>,
+    ) -> Result<TurnOutcome> {
+        if let Some(endpoint) = hub {
+            let requested = crate::sync_client(endpoint)?;
+            if !self
+                .hub
+                .as_ref()
+                .is_some_and(|hub| hub.same_endpoint(&requested))
+            {
+                return Err(Error::InvalidService(
+                    "chat --hub must match the resident daemon's --sync coordinator",
+                ));
+            }
+        }
+        let gate = self.turn_gate(thread);
+        let Ok(_turn) = gate.try_lock() else {
+            self.queue(thread, &item).await?;
+            return Ok(TurnOutcome::Queued);
+        };
         let thread = self.open_thread(thread).await?;
-        let mut session = self.thread_session(&thread).await?;
+        let reviewer = reviewer_model.or_else(|| self.config.reviewer_model.clone());
+        let mut session = self.prepare_session(&thread, reviewer).await?;
         let result = session.submit(item).await;
         session.close().await;
         result
     }
-    pub(crate) async fn queue(&self, thread: &str, item: &InboxItem) -> Result<()> {
+    pub async fn delete_thread(&self, thread: &str) -> Result<()> {
+        let gate = self.turn_gate(thread);
+        let _turn = match gate.try_lock() {
+            Ok(turn) => turn,
+            Err(_) => {
+                self.queue(thread, &InboxItem::Cancel).await?;
+                gate.lock().await
+            }
+        };
+        let open = self.open_thread(thread).await?;
+        let mut session = self.thread_session(&open).await?;
+        let result = session.delete().await;
+        session.close().await;
+        result?;
+        self.forget_live(thread);
+        Ok(())
+    }
+
+    pub async fn queue(&self, thread: &str, item: &InboxItem) -> Result<()> {
         let summary = self.profile.thread(thread).await?;
         if self.hub.is_some() {
             let open = self.open_thread(thread).await?;
@@ -299,6 +374,8 @@ impl Node {
     }
 
     async fn queue_in_session(&self, thread: &OpenThread, item: &InboxItem) -> Result<()> {
+        let gate = self.turn_gate(&thread.summary.id);
+        let _turn = gate.lock().await;
         let mut session = self.thread_session(thread).await?;
         let result = session.queue(item).await;
         session.close().await;
@@ -338,6 +415,10 @@ impl Node {
     }
 
     pub async fn run_pending_thread(&self, thread: &str) -> Result<()> {
+        let gate = self.turn_gate(thread);
+        let Ok(_turn) = gate.try_lock() else {
+            return Ok(());
+        };
         let summary = self.profile.thread(thread).await?;
         let scope = self
             .profile
@@ -346,7 +427,7 @@ impl Node {
         if !self.needs_worker(scope.id(), status) {
             return Ok(());
         }
-        let live = LiveEventBus::new(NonZeroUsize::new(256).unwrap());
+        let live = self.live(thread);
         live.advance_watermark(state(&scope).await?.live_watermark);
         let thread = OpenThread {
             summary,
@@ -363,7 +444,7 @@ impl Node {
         Ok(())
     }
 
-    pub(crate) async fn sync_now(&self) -> Result<()> {
+    pub async fn sync_now(&self) -> Result<()> {
         let hub = self.hub.as_ref().ok_or(Error::MissingSyncEndpoint)?;
         self.profile.sync(hub).await
     }
@@ -610,7 +691,7 @@ pub(crate) mod tests {
             )}),
         ))]);
         let (peer_models, _, _) = models(vec![response(words("resumed"))]);
-        let mut owner = LocalProfile::init(&root.path().join("owner"))
+        let owner = LocalProfile::init(&root.path().join("owner"))
             .await
             .unwrap();
         let thread = owner

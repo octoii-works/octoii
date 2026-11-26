@@ -28,7 +28,7 @@ pub fn sync_client(endpoint: &str) -> Result<EdgeSyncClient> {
 impl LocalProfile {
     pub async fn sync(&self, client: &EdgeSyncClient) -> Result<()> {
         self.refresh_tunnel_roster()?;
-        self.sync_scope(client, self.catalog(), &catalog_policies())
+        self.sync_scope(client, &self.catalog(), &catalog_policies())
             .await?;
         let memory = self.scope(memory_scope_id(self.authority_id()))?;
         self.sync_scope(client, &memory, &memory_policies()).await?;
@@ -451,7 +451,7 @@ mod tests {
         let owner_dir = tempfile::tempdir().unwrap();
         let member_dir = tempfile::tempdir().unwrap();
         let hub_dir = tempfile::tempdir().unwrap();
-        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
         let authority = owner.authority_id();
         let authority_key = ed25519_dalek::VerifyingKey::from_bytes(&authority.0).unwrap();
         let thread = owner
@@ -535,7 +535,7 @@ mod tests {
         let phone_dir = tempfile::tempdir().unwrap();
         let vps_dir = tempfile::tempdir().unwrap();
         let hub_dir = tempfile::tempdir().unwrap();
-        let mut mac = LocalProfile::init(mac_dir.path()).await.unwrap();
+        let mac = LocalProfile::init(mac_dir.path()).await.unwrap();
         let thread = mac
             .create_thread(NewThread {
                 title: "offline branch".into(),

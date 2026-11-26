@@ -3,6 +3,7 @@ mod coordination;
 mod executor;
 mod facade;
 mod history;
+pub mod ipc;
 pub use executor::ExecutorHandle;
 mod membership;
 mod memory;
@@ -112,6 +113,14 @@ pub enum Error {
     InvalidSyncEndpoint,
     #[error("the local runtime worker has stopped")]
     RuntimeStopped,
+    #[error("the daemon is unavailable at {0}")]
+    DaemonUnavailable(std::path::PathBuf),
+    #[error("the daemon rejected the request: {0}")]
+    Daemon(String),
+    #[error("invalid local daemon response: {0}")]
+    DaemonProtocol(&'static str),
+    #[error("this runtime is embedded in the current process")]
+    NotDaemonRuntime,
     #[error("no synchronization endpoint is configured")]
     MissingSyncEndpoint,
     #[error(transparent)]

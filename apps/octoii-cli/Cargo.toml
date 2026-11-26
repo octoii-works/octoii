@@ -27,6 +27,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+octoii-ai.workspace = true
 tempfile = "3"
 
 [[bin]]

@@ -1,0 +1,729 @@
+//! Local control requests and transient events on the resident daemon socket.
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
+
+use nix::unistd::geteuid;
+use octoii_core::stream::LiveRecvError;
+use octoii_runtime::{
+    TurnOutcome,
+    hosting::Node,
+    ipc::{
+        DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME, TurnReceipt, read_frame,
+        write_frame,
+    },
+    reactive::ReactiveStore,
+};
+use siphon_store::RefWatch;
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite},
+    net::{UnixListener, UnixStream},
+    sync::watch,
+    task::JoinSet,
+    time::timeout,
+};
+
+use crate::Result;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct IpcServer {
+    listener: UnixListener,
+    socket: SocketFile,
+}
+
+impl IpcServer {
+    pub(crate) async fn bind(directory: &Path) -> io::Result<Self> {
+        let path = directory.join(SOCKET_NAME);
+        let uid = geteuid().as_raw();
+        remove_stale_socket(&path, uid).await?;
+        let listener = UnixListener::bind(&path)?;
+        let socket = SocketFile {
+            identity: SocketIdentity::read(&path, uid)?,
+            path,
+        };
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        Ok(Self { listener, socket })
+    }
+
+    pub(crate) async fn serve(
+        self,
+        node: Rc<Node>,
+        peer_paths: ReactiveStore,
+        mut shutdown: watch::Receiver<()>,
+    ) -> Result<()> {
+        let (close, closing) = watch::channel(());
+        let mut peers = JoinSet::new();
+        let result = loop {
+            tokio::select! {
+                _ = shutdown.changed() => break Ok(()),
+                accepted = self.listener.accept() => {
+                    let (stream, _) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => break Err(error),
+                    };
+                    if let Err(error) = verify_peer(&stream, self.socket.identity.uid) {
+                        tracing::debug!(%error, "rejected IPC peer");
+                        continue;
+                    }
+                    peers.spawn_local(connection(
+                        stream,
+                        Rc::clone(&node),
+                        peer_paths.clone(),
+                        closing.clone(),
+                    ));
+                }
+                Some(result) = peers.join_next() => log_connection(result),
+            }
+        };
+
+        // The close signal interrupts handshakes and event streams. A decoded RPC
+        // owns its execution until completion, independently of the client socket.
+        drop(close);
+        drop(self);
+        while let Some(result) = peers.join_next().await {
+            log_connection(result);
+        }
+        result?;
+        Ok(())
+    }
+}
+
+fn verify_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
+    if stream.peer_cred()?.uid() != uid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "daemon IPC requires the same user ID",
+        ));
+    }
+    Ok(())
+}
+
+fn log_connection(result: std::result::Result<io::Result<()>, tokio::task::JoinError>) {
+    match result {
+        Ok(Err(error))
+            if !matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ) =>
+        {
+            tracing::debug!(%error, "IPC connection stopped");
+        }
+        Err(error) => tracing::warn!(%error, "IPC connection task failed"),
+        _ => {}
+    }
+}
+
+struct SocketFile {
+    path: PathBuf,
+    identity: SocketIdentity,
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if let Err(error) = self.identity.remove(&self.path) {
+            tracing::warn!(path = %self.path.display(), %error, "cannot remove daemon socket");
+        }
+    }
+}
+
+struct SocketIdentity {
+    uid: u32,
+    device: u64,
+    inode: u64,
+}
+
+impl SocketIdentity {
+    fn read(path: &Path, uid: u32) -> io::Result<Self> {
+        let info = fs::symlink_metadata(path)?;
+        if !info.file_type().is_socket() || info.uid() != uid {
+            return Err(io::Error::new(
+                ErrorKind::AddrInUse,
+                format!(
+                    "{} is not a socket owned by the daemon user",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            uid,
+            device: info.dev(),
+            inode: info.ino(),
+        })
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(info)
+                if info.file_type().is_socket()
+                    && info.uid() == self.uid
+                    && info.dev() == self.device
+                    && info.ino() == self.inode =>
+            {
+                match fs::remove_file(path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+async fn remove_stale_socket(path: &Path, uid: u32) -> io::Result<()> {
+    let identity = match SocketIdentity::read(path, uid) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match timeout(IO_TIMEOUT, UnixStream::connect(path)).await? {
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("an active daemon is listening on {}", path.display()),
+        )),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => identity.remove(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn connection(
+    mut stream: UnixStream,
+    node: Rc<Node>,
+    paths: ReactiveStore,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    let request = tokio::select! {
+        biased;
+        _ = closing.changed() => return Ok(()),
+        frame = timeout(IO_TIMEOUT, read_frame(&mut stream)) => frame??,
+    };
+    let watch = match request {
+        Request::WatchChanges => Watch::Changes(node.watch_refs(), paths),
+        Request::WatchThread(thread) => Watch::Thread(thread),
+        request => {
+            let reply: Reply = execute(&node, request)
+                .await
+                .map_err(|error| error.to_string());
+            return send(&mut stream, &reply).await;
+        }
+    };
+    let (mut reader, writer) = stream.split();
+    let mut byte = [0];
+    tokio::select! {
+        _ = closing.changed() => Ok(()),
+        read = reader.read(&mut byte) => match read? {
+            0 => Ok(()),
+            _ => Err(io::Error::new(ErrorKind::InvalidData, "unexpected input after watch request")),
+        },
+        result = watch.serve(&node, writer) => result,
+    }
+}
+
+async fn send(
+    writer: &mut (impl AsyncWrite + Unpin),
+    value: &impl serde::Serialize,
+) -> io::Result<()> {
+    timeout(IO_TIMEOUT, write_frame(writer, value)).await?
+}
+
+enum Watch {
+    Changes(RefWatch, ReactiveStore),
+    Thread(String),
+}
+
+impl Watch {
+    async fn serve(self, node: &Node, mut writer: impl AsyncWrite + Unpin) -> io::Result<()> {
+        match self {
+            Self::Changes(scopes, paths) => watch_changes(&mut writer, scopes, paths).await,
+            Self::Thread(thread) => {
+                if let Err(error) = node.profile().thread(&thread).await {
+                    let reply: Reply = Err(error.to_string());
+                    return send(&mut writer, &reply).await;
+                }
+                let mut live = node.live(&thread).subscribe();
+                send(&mut writer, &Reply::Ok(Response::Ack)).await?;
+                loop {
+                    match live.recv_envelope().await {
+                        Ok(envelope) => send(&mut writer, &Event::Live(envelope)).await?,
+                        Err(LiveRecvError::Lagged(_)) => continue,
+                        Err(LiveRecvError::Closed) => return Ok(()),
+                        Err(LiveRecvError::Empty) => unreachable!("waiting receiver is empty"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn watch_changes(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut refs: RefWatch,
+    paths: ReactiveStore,
+) -> io::Result<()> {
+    let mut paths = paths.subscribe();
+    let mut published = paths.borrow_and_update().catalog.clone();
+    send(writer, &Reply::Ok(Response::Ack)).await?;
+    for (peer, path) in &published.peer_paths {
+        send(
+            writer,
+            &Event::PeerPath {
+                peer: peer.clone(),
+                path: Some(*path),
+            },
+        )
+        .await?;
+    }
+    loop {
+        tokio::select! {
+            head = refs.recv() => {
+                let Some(head) = head else { return Ok(()); };
+                send(writer, &Event::ScopeChanged(head.scope_id)).await?;
+            }
+            changed = paths.changed() => {
+                changed.map_err(io::Error::other)?;
+                let current = paths.borrow_and_update().catalog.clone();
+                for (peer, path) in &current.peer_paths {
+                    if published.peer_paths.get(peer) != Some(path) {
+                        send(writer, &Event::PeerPath { peer: peer.clone(), path: Some(*path) }).await?;
+                    }
+                }
+                for peer in published.peer_paths.keys() {
+                    if !current.peer_paths.contains_key(peer) {
+                        send(writer, &Event::PeerPath { peer: peer.clone(), path: None }).await?;
+                    }
+                }
+                published = current;
+            }
+        }
+    }
+}
+
+async fn execute(node: &Node, request: Request) -> Result<Response> {
+    let profile = node.profile();
+    match request {
+        Request::Status => {
+            return Ok(Response::Status(DaemonStatus {
+                pid: std::process::id(),
+                device: profile.device_id(),
+            }));
+        }
+        Request::CreateThread(new) => {
+            return Ok(Response::Thread(profile.create_thread(new).await?.id));
+        }
+        Request::CreateThreadInWorkspace {
+            title,
+            model,
+            workspace,
+            mode,
+        } => {
+            let thread = profile
+                .create_thread_in_workspace(title, model, &workspace, mode)
+                .await?;
+            return Ok(Response::Thread(thread.id));
+        }
+        Request::OpenThread(thread) => {
+            return Ok(Response::Thread(profile.thread(&thread).await?.id));
+        }
+        Request::DeleteThread(thread) => node.delete_thread(&thread).await?,
+        Request::Turn {
+            thread,
+            item,
+            options,
+        } => {
+            let outcome = node
+                .submit_with_options(
+                    &thread,
+                    item,
+                    options.hub.as_deref(),
+                    options.reviewer_model,
+                )
+                .await?;
+            let receipt = match outcome {
+                TurnOutcome::Queued => TurnReceipt::Queued,
+                TurnOutcome::Complete(events) => TurnReceipt::Complete(
+                    events
+                        .first()
+                        .zip(events.last())
+                        .map(|(first, last)| (first.0, last.0)),
+                ),
+            };
+            return Ok(Response::Turn(receipt));
+        }
+        Request::Queue { thread, item } => node.queue(&thread, &item).await?,
+        Request::SyncNow {
+            endpoint: Some(endpoint),
+        } => {
+            profile
+                .sync(&octoii_runtime::sync_client(&endpoint)?)
+                .await?
+        }
+        Request::SyncNow { endpoint: None } => node.sync_now().await?,
+        Request::SyncPeer { device, config } => profile.sync_peer(device, config).await?,
+        Request::SetSecret { name, value } => profile.set_secret(&name, value).await?,
+        Request::SetMcp { name, config } => profile.set_mcp(&name, &config).await?,
+        Request::RemoveMcp(name) => profile.remove_mcp(&name).await?,
+        Request::RegisterWorkspace(path) => {
+            return Ok(Response::Workspace(
+                profile.register_workspace(path).await?.id,
+            ));
+        }
+        Request::SetRemoteWorkspace { workspace, config } => {
+            profile.set_remote_workspace(&workspace, config).await?
+        }
+        Request::AddDevice(request) => {
+            return Ok(Response::Grant(profile.add_device(&request).await?));
+        }
+        Request::RevokeDevice(device) => profile.revoke_device(device).await?,
+        Request::WatchChanges | Request::WatchThread(_) => {
+            unreachable!("watch requests use streaming connections")
+        }
+    }
+    Ok(Response::Ack)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::unix::fs::symlink,
+        sync::{Arc, Mutex},
+    };
+
+    use bytes::Bytes;
+    use futures_util::{StreamExt, future::BoxFuture, stream};
+    use octoii_ai::{
+        drivers,
+        models::{Host, Models, Provider},
+    };
+    use octoii_core::{
+        agent::{InboxItem, MessagePart, ThreadEvent, UserMessage},
+        llm::{
+            Body, Credential, CredentialStore, Credentials, InputContent, MockTransport, Transport,
+            TransportError,
+        },
+        permissions::Mode,
+        stream::LiveEvent,
+    };
+    use octoii_runtime::{NewThread, ReadProfile, RuntimeHandle};
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    use crate::{Daemon, LocalProfile, TunnelServeConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn recovers_only_stale_socket_and_cleans_up_its_own_inode() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_NAME);
+        let stale = UnixListener::bind(&socket).unwrap();
+        drop(stale);
+        let server = IpcServer::bind(directory.path()).await.unwrap();
+        assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        assert!(
+            matches!(IpcServer::bind(directory.path()).await, Err(error) if error.kind() == ErrorKind::AddrInUse)
+        );
+        assert!(UnixStream::connect(&socket).await.is_ok());
+
+        let original = directory.path().join("original.sock");
+        fs::rename(&socket, &original).unwrap();
+        let _replacement = UnixListener::bind(&socket).unwrap();
+        drop(server);
+        assert!(UnixStream::connect(&socket).await.is_ok());
+        assert!(original.exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_regular_files_and_symlinks_at_the_socket_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_NAME);
+        fs::write(&socket, b"unrelated").unwrap();
+        assert!(IpcServer::bind(directory.path()).await.is_err());
+        assert_eq!(fs::read(&socket).unwrap(), b"unrelated");
+        fs::remove_file(&socket).unwrap();
+        let target = directory.path().join("stale.sock");
+        drop(UnixListener::bind(&target).unwrap());
+        symlink(&target, &socket).unwrap();
+        assert!(IpcServer::bind(directory.path()).await.is_err());
+        assert_eq!(fs::read_link(&socket).unwrap(), target);
+        assert!(target.exists());
+    }
+
+    #[tokio::test]
+    async fn peer_uid_must_match_the_daemon_uid() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let uid = geteuid().as_raw();
+        verify_peer(&server, uid).unwrap();
+        assert_eq!(
+            verify_peer(&server, uid ^ 1).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnected_turn_keeps_running_and_reconnected_runtime_reads_the_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("profile");
+        let workspace = directory.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let profile = LocalProfile::init(&data).await.unwrap();
+        let device = profile.device_id();
+        let (release, gate) = oneshot::channel();
+        let (models, model) = fixture_models(gate);
+        let daemon = Daemon::new(profile, None).with_models(models);
+        let (shutdown, stopped) = oneshot::channel();
+        let run = daemon.run_until(test_tunnel(), None, async {
+            let _ = stopped.await;
+        });
+
+        let clients = async {
+            let socket = data.join(SOCKET_NAME);
+            let mut status = open_request(&socket, Request::Status).await;
+            assert!(
+                matches!(read_frame::<Reply>(&mut status).await.unwrap(), Ok(Response::Status(status)) if status.pid == std::process::id() && status.device == device)
+            );
+            let runtime = RuntimeHandle::connect_daemon(&data).await.unwrap();
+            let other = runtime
+                .create_thread(NewThread {
+                    title: "Idle history".into(),
+                    model: model.clone(),
+                    workspace: None,
+                    mode: Mode::Default,
+                })
+                .await
+                .unwrap();
+            runtime.open_thread(&other.id).await.unwrap();
+            let thread = runtime
+                .create_thread(NewThread {
+                    title: "Disconnected turn".into(),
+                    model,
+                    workspace: Some(workspace),
+                    mode: Mode::FullAccess,
+                })
+                .await
+                .unwrap();
+            runtime.open_thread(&thread.id).await.unwrap();
+            let mut live = runtime.subscribe_live(&thread.id).await.unwrap();
+            let store = runtime.reactive();
+            let mut projection = store.subscribe();
+            let idle = store.snapshot().threads[&other.id].clone();
+            let command = open_request(
+                &socket,
+                Request::Turn {
+                    thread: thread.id.clone(),
+                    item: InboxItem::SubmitMessage(UserMessage {
+                        sender_device: device,
+                        parts: vec![MessagePart::Content(InputContent::text("run the fixture"))],
+                        active_view: None,
+                    }),
+                    options: Default::default(),
+                },
+            )
+            .await;
+
+            let expected_terminal = b"terminal-data";
+            let mut terminal = Vec::new();
+            let mut saw_token = false;
+            while terminal.len() < expected_terminal.len() || !saw_token {
+                match live.recv().await.unwrap() {
+                    LiveEvent::TerminalChunk { data, .. } => terminal.extend(data),
+                    LiveEvent::TokenDelta(text) if text == "still running" => saw_token = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(terminal, expected_terminal);
+            let streamed = projection
+                .wait_for(|snapshot| {
+                    let live = &snapshot.threads[&thread.id].live;
+                    live.text == "still running"
+                        && live
+                            .terminals
+                            .values()
+                            .any(|bytes| bytes.iter().eq(expected_terminal))
+                })
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&idle, &streamed.threads[&other.id]));
+            drop(streamed);
+            drop(command);
+            runtime.shutdown().await.unwrap();
+
+            let resumed = RuntimeHandle::connect_daemon(&data).await.unwrap();
+            resumed.open_thread(&thread.id).await.unwrap();
+            let mut resumed_projection = resumed.reactive().subscribe();
+            release.send(()).unwrap();
+            let artifact_id = {
+                let persisted = resumed_projection
+                    .wait_for(|snapshot| {
+                        snapshot.threads[&thread.id]
+                            .events
+                            .values()
+                            .any(|event| has_finished(event))
+                    })
+                    .await
+                    .unwrap();
+                assert!(persisted.threads[&thread.id].live.text.is_empty());
+                let artifacts = &persisted.threads[&thread.id].artifacts;
+                let report = artifacts
+                    .values()
+                    .find(|artifact| artifact.title == "IPC report")
+                    .unwrap();
+                report.id.clone()
+            };
+            let reader = ReadProfile::open(&data).await.unwrap();
+            let history = reader.history(&thread.id).await.unwrap();
+            assert!(history.iter().any(|(_, event)| has_finished(event)));
+            assert!(!reader.views(&thread.id).await.unwrap().is_empty());
+            let contents = reader
+                .read_artifact_file(&thread.id, &artifact_id, "report.txt", (0, 1024), None)
+                .await
+                .unwrap();
+            assert_eq!(contents.as_ref(), b"persisted from daemon");
+            assert_eq!(reader.thread(&other.id).await.unwrap(), other);
+            resumed.shutdown().await.unwrap();
+            shutdown.send(()).unwrap();
+        };
+
+        timeout(Duration::from_secs(15), async {
+            let (result, ()) = tokio::join!(run, clients);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(!data.join(SOCKET_NAME).exists());
+    }
+
+    fn has_finished(event: &ThreadEvent) -> bool {
+        matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == "still running")
+    }
+
+    async fn open_request(socket: &Path, request: Request) -> UnixStream {
+        let mut stream = loop {
+            match UnixStream::connect(socket).await {
+                Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("daemon socket: {error}"),
+            }
+        };
+        write_frame(&mut stream, &request).await.unwrap();
+        stream
+    }
+
+    fn test_tunnel() -> TunnelServeConfig {
+        TunnelServeConfig {
+            relays: vec![],
+            stun: vec![],
+        }
+    }
+
+    struct GatedTransport {
+        transport: MockTransport,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl Transport for GatedTransport {
+        fn send(
+            &self,
+            request: http::Request<Bytes>,
+        ) -> BoxFuture<'static, std::result::Result<http::Response<Body>, TransportError>> {
+            let response = self.transport.send(request);
+            let gate = if self.transport.requests.lock().unwrap().len() == 2 {
+                self.gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                let response = response.await?;
+                let Some(gate) = gate else {
+                    return Ok(response);
+                };
+                let (parts, body) = response.into_parts();
+                let prefix = Bytes::from_static(b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"still running\"}\n\n");
+                let body = stream::iter([Ok(prefix)]).chain(
+                    stream::once(async move {
+                        gate.await.unwrap();
+                        body
+                    })
+                    .flatten(),
+                );
+                Ok(http::Response::from_parts(parts, Box::pin(body) as Body))
+            })
+        }
+    }
+
+    fn fixture_models(gate: oneshot::Receiver<()>) -> (Arc<Models>, String) {
+        let terminal = json!({"type":"function_call","call_id":"terminal","name":"execute",
+            "arguments":json!({"code": r#"
+                const terminal = await tools.terminal({action:'open',command:'printf terminal-data; exec /bin/sleep 1'});
+                const report = await tools.artifact({action:'create',title:'IPC report',files:{'report.txt':'persisted from daemon'}});
+                return {terminal, report};
+            "#}).to_string(),"status":"completed"});
+        let message = json!({"type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":"still running"}]});
+        let transport = MockTransport::default();
+        transport.responses.lock().unwrap().extend([
+            vec![fixture_response(terminal)],
+            vec![fixture_response(message)],
+        ]);
+        let catalogue = octoii_ai::catalogue::bundled();
+        let model = catalogue
+            .iter()
+            .find(|model| {
+                model.provider == "openai"
+                    && model
+                        .context_length
+                        .is_some_and(|length| length > 32 * 1024)
+            })
+            .unwrap()
+            .reference();
+        let credentials = Arc::new(CredentialStore::default());
+        credentials
+            .keep(
+                "openai",
+                &Credential::ApiKey {
+                    api_key: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let models = Models::new(
+            Host {
+                credentials,
+                transport: Arc::new(GatedTransport {
+                    transport,
+                    gate: Mutex::new(Some(gate)),
+                }),
+                new_id: Arc::new(|| "fixture".into()),
+                clock: Arc::new(|| 1000),
+            },
+            vec![Provider::of(Arc::new(drivers::OPENAI))],
+            catalogue,
+        );
+        (Arc::new(models), model)
+    }
+
+    fn fixture_response(item: serde_json::Value) -> Bytes {
+        let events = [
+            json!({"type":"response.output_item.added","output_index":0,"item":item}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[item],"usage":{"input_tokens":100,"output_tokens":10}}}),
+        ];
+        events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+            .into()
+    }
+}

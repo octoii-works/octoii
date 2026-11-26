@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{collections::BTreeMap, fs};
+use std::{cell::RefCell, collections::BTreeMap, fs, rc::Rc};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -22,7 +22,7 @@ use octoii_core::{
     schema::STATE,
 };
 use rand::{RngCore, rngs::OsRng};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeConfig, ScopeSnapshot};
 use siphon_durable::Clock;
 use siphon_store::{
@@ -30,6 +30,7 @@ use siphon_store::{
     RefStore, ScopeId,
 };
 use siphon_tokio::{TokioClock, TokioPackStore, TokioWorkPool};
+use tokio::sync::Mutex;
 
 use crate::{Error, Result, remote::TunnelState};
 
@@ -39,6 +40,7 @@ pub use crate::membership::{DeviceGrant, DeviceRequest, ScopeAuthority, ScopeVer
 pub type LocalScope =
     Scope<TokioPackStore, TokioPackStore, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
+#[derive(Deserialize, Serialize)]
 pub struct NewThread {
     pub title: String,
     pub model: String,
@@ -52,7 +54,8 @@ pub struct LocalProfile {
     cache: Arc<NodeCache>,
     identity: Identity,
     membership: Membership,
-    catalog: LocalScope,
+    catalog: RefCell<Rc<LocalScope>>,
+    roster_changes: Mutex<()>,
     clock: TokioClock,
     pub(crate) tunnel: TunnelState,
 }
@@ -63,7 +66,7 @@ impl LocalProfile {
         let identity = Identity::create(path)?;
         Membership::create_owner(path, &identity)?;
         let profile = Self::from_store(path, store, identity)?;
-        if profile.roster(profile.catalog.id())?.devices[&profile.device_id()]
+        if profile.roster(profile.catalog().id())?.devices[&profile.device_id()]
             .permissions
             .contains(&siphon_store::Permission::Admin)
         {
@@ -91,7 +94,8 @@ impl LocalProfile {
             cache,
             identity,
             membership,
-            catalog,
+            catalog: RefCell::new(Rc::new(catalog)),
+            roster_changes: Mutex::new(()),
             clock: TokioClock::new(),
             tunnel: TunnelState::default(),
         })
@@ -115,8 +119,9 @@ impl LocalProfile {
         Self::from_store(path, store, identity)
     }
 
-    pub async fn add_device(&mut self, request: &DeviceRequest) -> Result<DeviceGrant> {
-        self.membership.add(request, self.catalog.id())?;
+    pub async fn add_device(&self, request: &DeviceRequest) -> Result<DeviceGrant> {
+        let _change = self.roster_changes.lock().await;
+        self.membership.add(request, self.catalog().id())?;
         self.refresh_tunnel_roster()?;
         self.refresh_catalog()?;
         let device = DeviceProfile {
@@ -133,16 +138,17 @@ impl LocalProfile {
         self.export_device(request.device)
     }
 
-    pub async fn revoke_device(&mut self, device: DeviceId) -> Result<()> {
+    pub async fn revoke_device(&self, device: DeviceId) -> Result<()> {
+        let _change = self.roster_changes.lock().await;
         self.membership
-            .revoke(device, self.catalog.id(), self.device_id())?;
+            .revoke(device, self.catalog().id(), self.device_id())?;
         self.refresh_tunnel_roster()?;
         self.refresh_catalog()?;
         self.publish_roster_heads().await
     }
 
     pub fn export_device(&self, device: DeviceId) -> Result<DeviceGrant> {
-        self.membership.export(device, self.catalog.id())
+        self.membership.export(device, self.catalog().id())
     }
 
     pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
@@ -150,11 +156,12 @@ impl LocalProfile {
     }
 
     pub(crate) fn signed_catalog_roster(&self) -> Result<DeviceRoster> {
-        self.membership.signed_roster_on_disk(self.catalog.id())
+        self.membership.signed_roster_on_disk(self.catalog().id())
     }
 
-    fn refresh_catalog(&mut self) -> Result<()> {
-        self.catalog = self.scope(self.catalog.id())?;
+    fn refresh_catalog(&self) -> Result<()> {
+        let id = self.catalog().id();
+        self.catalog.replace(Rc::new(self.scope(id)?));
         Ok(())
     }
 
@@ -188,11 +195,11 @@ impl LocalProfile {
 
     pub fn scope_authority(&self, id: ScopeId) -> Result<ScopeAuthority> {
         self.membership
-            .authority_for(id, self.catalog.id(), &self.identity)
+            .authority_for(id, self.catalog().id(), &self.identity)
     }
 
-    pub fn catalog(&self) -> &LocalScope {
-        &self.catalog
+    pub fn catalog(&self) -> Rc<LocalScope> {
+        Rc::clone(&self.catalog.borrow())
     }
 
     pub fn scope(&self, id: ScopeId) -> Result<LocalScope> {
@@ -232,9 +239,9 @@ impl LocalProfile {
 
     async fn register_local_device(&self) -> Result<()> {
         let id = self.device_id();
-        let snapshot = self.catalog.reader().snapshot().await?;
-        if self
-            .catalog
+        let catalog = self.catalog();
+        let snapshot = catalog.reader().snapshot().await?;
+        if catalog
             .reader()
             .get(&snapshot, &device_key(id))
             .await?
@@ -411,10 +418,11 @@ impl LocalProfile {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
+        let catalog = self.catalog();
         let index = SearchIndex::load(
-            self.catalog.reader(),
+            catalog.reader(),
             SearchScope::Catalog,
-            GcsParams::basic(self.catalog.id().0),
+            GcsParams::basic(catalog.id().0),
         )
         .await?;
         index
@@ -443,9 +451,9 @@ impl LocalProfile {
     ) -> Result<()> {
         let key = octoii_core::catalog::grant_key(project);
         loop {
-            let mut tx = self.catalog.begin().await?;
-            let mut grants: octoii_core::permissions::Grants = self
-                .catalog
+            let catalog = self.catalog();
+            let mut tx = catalog.begin().await?;
+            let mut grants: octoii_core::permissions::Grants = catalog
                 .get_in(&tx, &key)
                 .await?
                 .map(|v| decode(v.as_ref()))
@@ -454,7 +462,7 @@ impl LocalProfile {
             grants.add(more.clone());
             tx.put(key.clone(), encode(&grants)?);
             let at = self.commit_time(tx.snapshot())?;
-            match self.catalog.commit(tx, at, Durability::FullSync).await {
+            match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
                 Err(siphon_db::DbError::Conflict) => continue,
                 Err(e) => return Err(e.into()),
@@ -487,7 +495,7 @@ impl LocalProfile {
     }
 
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
-        crate::services::read_mcp_servers(self.catalog.reader()).await
+        crate::services::read_mcp_servers(self.catalog().reader()).await
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
@@ -502,8 +510,9 @@ impl LocalProfile {
     }
 
     pub async fn secret_names(&self) -> Result<Vec<String>> {
-        let snapshot = self.catalog.reader().snapshot().await?;
-        self.catalog
+        let catalog = self.catalog();
+        let snapshot = catalog.reader().snapshot().await?;
+        catalog
             .reader()
             .range(&snapshot, KeyRange::prefix(SECRETS))
             .await?
@@ -520,7 +529,7 @@ impl LocalProfile {
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
-        let current = self.membership.current(self.catalog.id())?;
+        let current = self.membership.current(self.catalog().id())?;
         let mut devices = self.catalog_values::<DeviceProfile>(DEVICES).await?;
         devices.retain(|device| current.devices.contains_key(&device.id));
         Ok(devices)
@@ -561,8 +570,9 @@ impl LocalProfile {
     }
 
     pub async fn catalog_value<T: DeserializeOwned>(&self, key: Bytes) -> Result<Option<T>> {
-        let snapshot = self.catalog.reader().snapshot().await?;
-        self.catalog
+        let catalog = self.catalog();
+        let snapshot = catalog.reader().snapshot().await?;
+        catalog
             .reader()
             .get(&snapshot, &key)
             .await?
@@ -571,8 +581,9 @@ impl LocalProfile {
     }
 
     async fn catalog_values<T: DeserializeOwned>(&self, prefix: &[u8]) -> Result<Vec<T>> {
-        let snapshot = self.catalog.reader().snapshot().await?;
-        self.catalog
+        let catalog = self.catalog();
+        let snapshot = catalog.reader().snapshot().await?;
+        catalog
             .reader()
             .range(&snapshot, KeyRange::prefix(prefix))
             .await?
@@ -584,10 +595,11 @@ impl LocalProfile {
     pub async fn set_catalog(&self, key: Bytes, value: &impl Serialize) -> Result<()> {
         let value = encode(value)?;
         loop {
-            let mut tx = self.catalog.begin().await?;
+            let catalog = self.catalog();
+            let mut tx = catalog.begin().await?;
             let at = self.commit_time(tx.snapshot())?;
             tx.put(key.clone(), value.clone());
-            match self.catalog.commit(tx, at, Durability::FullSync).await {
+            match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
                 Err(siphon_db::DbError::Conflict) => continue,
                 Err(error) => return Err(error.into()),
@@ -597,10 +609,11 @@ impl LocalProfile {
 
     async fn remove_catalog(&self, key: Bytes) -> Result<()> {
         loop {
-            let mut tx = self.catalog.begin().await?;
+            let catalog = self.catalog();
+            let mut tx = catalog.begin().await?;
             tx.delete(key.clone());
             let at = self.commit_time(tx.snapshot())?;
-            match self.catalog.commit(tx, at, Durability::FullSync).await {
+            match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
                 Err(siphon_db::DbError::Conflict) => continue,
                 Err(error) => return Err(error.into()),
@@ -744,7 +757,7 @@ mod tests {
         let owner_dir = tempfile::tempdir().unwrap();
         let phone_dir = tempfile::tempdir().unwrap();
         let vps_dir = tempfile::tempdir().unwrap();
-        let mut owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
         let authority = owner.authority_id();
         let catalog = owner.catalog().id();
         let initial = owner
