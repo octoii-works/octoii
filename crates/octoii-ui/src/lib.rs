@@ -1,9 +1,12 @@
 //! Shared Octoii workspace and conversation UI.
 
-mod ask;
+mod approval;
+mod automations;
 mod bridge;
 mod composer;
+mod design;
 mod details;
+mod integrations;
 mod palette;
 mod panel;
 mod prose;
@@ -13,7 +16,6 @@ mod sidebar;
 mod syntax;
 pub mod theme;
 mod thread;
-mod triage;
 mod views;
 
 use std::{path::Path, sync::Arc};

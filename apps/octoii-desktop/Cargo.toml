@@ -32,6 +32,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunn
 octara-inspect.workspace = true
 octoii-ai.workspace = true
 octoii-core.workspace = true
+siphon-db.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

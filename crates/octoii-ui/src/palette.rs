@@ -1,5 +1,6 @@
 use octara::prelude::*;
 use octara_kit::{command_palette, headless::Choice};
+use std::collections::BTreeMap;
 
 use crate::{
     App, Section,
@@ -32,9 +33,36 @@ fn panels() -> [(TabKey, &'static str); 6] {
 
 pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
     let open = b.binding(
-        move |r| r.get(app.commands_open),
-        move |w, open| w.set(app.commands_open, open),
+        move |r| r.get(app.layout.commands_open),
+        move |w, open| w.set(app.layout.commands_open, open),
     );
+    let projects = b.memo(move |r| {
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .workspaces
+                .iter()
+                .map(|(id, workspace)| (id.clone(), workspace.name.clone()))
+                .collect::<BTreeMap<_, _>>()
+        })
+    });
+    let threads = app
+        .data
+        .summaries
+        .read_only()
+        .sort_by(b, |thread| thread.id.clone())
+        .map_with(b, projects, |thread, projects| {
+            let title = if thread.title.is_empty() {
+                "Untitled thread"
+            } else {
+                &thread.title
+            };
+            let project = thread
+                .workspace_id
+                .as_ref()
+                .and_then(|id| projects.get(id))
+                .map_or("Thread", String::as_str);
+            Choice::new(title).description(project)
+        });
     let choices = b.derive_list(move |r| {
         let mut choices = vec![
             (
@@ -62,7 +90,7 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                 Choice::new(preset.label()).description("Theme"),
             )
         }));
-        if r.get(app.current).is_some() {
+        if r.get(app.layout.current).is_some() {
             choices.extend(panels().into_iter().map(|(key, title)| {
                 (
                     format!("panel/{key}"),
@@ -70,22 +98,9 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                 )
             }));
         }
-        let catalog = r.get(app.data.catalog);
-        choices.extend(catalog.threads.values().map(|thread| {
-            let title = if thread.title.is_empty() {
-                "Untitled thread"
-            } else {
-                &thread.title
-            };
-            let project = thread
-                .workspace_id
-                .as_ref()
-                .and_then(|id| catalog.workspaces.get(id))
-                .map_or("Thread", |workspace| &workspace.name);
-            (
-                format!("thread/{}", thread.id),
-                Choice::new(title).description(project),
-            )
+        choices.extend(r.keys(threads).into_iter().filter_map(|id| {
+            r.get_row(threads, &id)
+                .map(|choice| (format!("thread/{id}"), choice))
         }));
         choices
     });
@@ -119,7 +134,7 @@ fn dispatch(w: &mut WriteCx<'_>, app: App, command: &str) {
             crate::settings::apply_preset(w, app, preset);
         }
     } else if let Some(key) = command.strip_prefix("panel/")
-        && let Some(thread) = w.get(app.current)
+        && let Some(thread) = w.get(app.layout.current)
         && let Some((tab, _)) = panels().into_iter().find(|(tab, _)| tab.to_string() == key)
     {
         open_tab(w, app, &thread, tab);

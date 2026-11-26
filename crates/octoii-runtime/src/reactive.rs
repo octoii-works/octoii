@@ -143,9 +143,11 @@ pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
     pub phase: AgentPhase,
     pub pending_approval: Option<ApprovalRequest>,
-    pub active_watches: BTreeMap<WatchId, WatchRecord>,
+    pub active_watches: Arc<BTreeMap<WatchId, WatchRecord>>,
     pub active_window_start: u64,
     pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
+    /// Advances when the event log changes anywhere other than its append-only tail.
+    pub history_revision: u64,
     pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub live: LiveProjection,
@@ -156,9 +158,11 @@ pub struct LiveProjection {
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
     pub active_generation: Option<u64>,
+    /// Advances whenever the streamed text is cleared, even if the update is coalesced.
+    pub text_revision: u64,
     pub text: String,
     pub reasoning: String,
-    pub tools: BTreeMap<String, String>,
+    pub tools: Arc<BTreeMap<String, String>>,
     pub terminals: BTreeMap<String, Arc<VecDeque<u8>>>,
     pub terminal_offsets: BTreeMap<String, u64>,
 }
@@ -575,7 +579,7 @@ impl ThreadProjection {
                     let state: AgentState = value.map(decode).transpose()?.unwrap_or_default();
                     self.phase = state.phase;
                     self.pending_approval = state.pending_approval;
-                    self.active_watches = state.active_watches;
+                    self.active_watches = Arc::new(state.active_watches);
                     self.active_window_start = state.active_window_start;
                     self.live.committed_watermark =
                         self.live.committed_watermark.max(state.live_watermark);
@@ -584,9 +588,16 @@ impl ThreadProjection {
                     if let Some(value) = value {
                         let event = decode(value)?;
                         self.live.commit_event(seq, &event);
+                        if self
+                            .events
+                            .last_key_value()
+                            .is_some_and(|(&last, _)| seq <= last)
+                        {
+                            self.history_revision += 1;
+                        }
                         Arc::make_mut(&mut self.events).insert(seq, Arc::new(event));
-                    } else {
-                        Arc::make_mut(&mut self.events).remove(&seq);
+                    } else if Arc::make_mut(&mut self.events).remove(&seq).is_some() {
+                        self.history_revision += 1;
                     }
                 }
                 ThreadKey::View(id) => {
@@ -629,9 +640,10 @@ impl LiveProjection {
         self.committed_generation = self.committed_generation.max(generation);
         if !matches!((generation, self.active_generation), (Some(committed), Some(active)) if committed < active)
         {
-            self.text.clear();
-            self.reasoning.clear();
-            self.tools.clear();
+            self.clear_text();
+            if !self.tools.is_empty() {
+                self.tools = Arc::default();
+            }
         }
     }
 
@@ -640,7 +652,7 @@ impl LiveProjection {
             LiveEvent::TokenDelta(text) => self.text.push_str(&text),
             LiveEvent::ReasoningDelta(text) => self.reasoning.push_str(&text),
             LiveEvent::ToolProgress { call_id, message } => {
-                self.tools.insert(call_id, message);
+                Arc::make_mut(&mut self.tools).insert(call_id, message);
             }
             LiveEvent::TerminalChunk { terminal, data } => {
                 let offset = self.terminal_offsets.entry(terminal.clone()).or_default();
@@ -656,12 +668,15 @@ impl LiveProjection {
                     bytes.extend(data);
                 }
             }
-            LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
-                self.text.clear();
-                self.reasoning.clear();
-            }
+            LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => self.clear_text(),
             LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
         }
+    }
+
+    fn clear_text(&mut self) {
+        self.text_revision += 1;
+        self.text.clear();
+        self.reasoning.clear();
     }
 }
 
@@ -744,6 +759,43 @@ mod tests {
             key: key.into(),
             value: encode(record).unwrap(),
         }
+    }
+
+    #[test]
+    fn revisions_distinguish_appends_from_coalesced_history_and_text_rewrites() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let event = |seq| put(event_key(seq), &ThreadEvent::ThreadSignal(seq.into()));
+        store.durable(&source, &[event(2), event(3)]).unwrap();
+        assert_eq!(store.snapshot().threads["thread"].history_revision, 0);
+        store.durable(&source, &[event(1), event(4)]).unwrap();
+        assert_eq!(store.snapshot().threads["thread"].history_revision, 1);
+        store
+            .durable(&source, &[KeyDiff::Delete { key: event_key(2) }, event(5)])
+            .unwrap();
+        let before = store.snapshot().threads["thread"].clone();
+        assert_eq!(before.history_revision, 2);
+
+        store
+            .live("thread", LiveEvent::TokenDelta("old".into()))
+            .unwrap();
+        store
+            .live(
+                "thread",
+                LiveEvent::TurnStateChanged {
+                    phase: "running_llm".into(),
+                },
+            )
+            .unwrap();
+        store
+            .live("thread", LiveEvent::TokenDelta("new".into()))
+            .unwrap();
+        let after = store.snapshot().threads["thread"].clone();
+        assert_eq!(after.live.text_revision, before.live.text_revision + 1);
+        assert_eq!(after.live.text, "new");
+        assert_eq!(after.history_revision, before.history_revision);
+        assert!(Arc::ptr_eq(&after.active_watches, &before.active_watches));
+        assert!(Arc::ptr_eq(&after.events, &before.events));
     }
 
     #[tokio::test]

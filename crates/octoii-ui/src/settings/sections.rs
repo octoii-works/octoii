@@ -1,0 +1,452 @@
+//! Settings sections: Models, Workspaces, Devices, Daemon, and Keybindings.
+
+use std::path::PathBuf;
+
+use octara::prelude::*;
+use octara_kit::{
+    ButtonVariant, PickerOptions, Size as ControlSize, button, choice_row, combobox,
+    headless::{Choice, Selection},
+    text_area, text_field,
+};
+use octoii_runtime::PeerTunnelConfig;
+
+use crate::{
+    App, LaunchAgentAction,
+    design::{
+        controls::{compact_setting_row, setting_list, themed_control},
+        surface::{section_heading, themed_color},
+        tokens::{RADIUS_SM, SPACE_2, SPACE_3},
+    },
+};
+
+fn secondary_action(
+    app: App,
+    label: &'static str,
+    click: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    themed_control(
+        app,
+        button(label, ControlSize::Sm, ButtonVariant::Secondary),
+    )
+    .on_press(click)
+}
+
+pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
+    let model = b.binding(
+        move |r| r.get(app.composer.model),
+        move |w, model| w.set(app.composer.model, model),
+    );
+    let name = b.signal(String::new());
+    let secret = b.signal(String::new());
+    let names = b.derive_list(move |r| {
+        r.get(app.data.catalog)
+            .secret_names
+            .iter()
+            .map(|name| (name.clone(), name.clone()))
+            .collect()
+    });
+    col()
+        .gap(SPACE_3)
+        .child(section_heading("Models & credentials"))
+        .child(
+            themed_control(app, text_field(model))
+                .label("Model identifier")
+                .placeholder("provider/model"),
+        )
+        .child(each(names, move |_, _, row| {
+            text(bind(move |r| row.read(r).unwrap_or_default()))
+                .text_size(13.0)
+                .text_color(themed_color(app, ColorToken::TextMuted))
+        }))
+        .child(
+            themed_control(app, text_field(name.into()))
+                .label("Vault key")
+                .placeholder("Secret name"),
+        )
+        .child(
+            themed_control(app, text_field(secret.into()))
+                .label("Secret value")
+                .placeholder("Secret value")
+                .secure(true),
+        )
+        .child(
+            secondary_action(app, "Save credential", move |w| {
+                let name = w.get(name).trim().to_owned();
+                let value = w.get(secret);
+                if name.is_empty() || value.is_empty() {
+                    return;
+                }
+                w.set(secret, String::new());
+                let runtime = app.runtime(w);
+                app.run(
+                    w,
+                    "Save credential",
+                    async move { runtime.set_secret(&name, value).await },
+                    |_, ()| {},
+                );
+            })
+            .align_self(AlignItems::Start),
+        )
+}
+
+fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
+    let choice = b.binding(
+        move |r| Some(r.get(app.composer.workspace).unwrap_or_default()),
+        move |w, id: Option<String>| w.set(app.composer.workspace, id.filter(|id| !id.is_empty())),
+    );
+    let options = b.derive_list(move |r| {
+        let mut choices = vec![(String::new(), Choice::new("No workspace"))];
+        choices.extend(
+            r.get(app.data.catalog)
+                .workspaces
+                .values()
+                .map(|workspace| {
+                    (
+                        workspace.id.clone(),
+                        Choice::new(&workspace.name).description(&workspace.root_path),
+                    )
+                }),
+        );
+        choices
+    });
+    combobox(
+        "workspace-picker",
+        "Workspace",
+        Selection::Single(choice),
+        options,
+        PickerOptions::default(),
+        |label| button("Workspace", ControlSize::Md, ButtonVariant::Secondary).label(label),
+        choice_row,
+    )
+}
+
+pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
+    let path = b.signal(String::new());
+    let direct = b.signal(String::new());
+    let relays = b.signal(String::new());
+    let list = b.derive_list(move |r| {
+        r.get(app.data.catalog)
+            .workspaces
+            .values()
+            .map(|workspace| (workspace.id.clone(), workspace.clone()))
+            .collect()
+    });
+    col()
+        .gap(SPACE_3)
+        .child(section_heading("Workspaces"))
+        .child(each(list, move |_, _, entry| {
+            text(bind(move |r| {
+                entry.with(r, |value| {
+                    value
+                        .map(|w| format!("{}  ·  {}", w.name, w.root_path))
+                        .unwrap_or_default()
+                })
+            }))
+            .text_size(13.0)
+            .text_color(themed_color(app, ColorToken::TextMuted))
+        }))
+        .child(
+            themed_control(app, text_field(path.into()))
+                .label("Workspace directory")
+                .placeholder("/path/to/project"),
+        )
+        .child(
+            row()
+                .gap(SPACE_2)
+                .align(AlignItems::Center)
+                .child(secondary_action(app, "Register workspace", move |w| {
+                    let path = PathBuf::from(w.get(path).trim());
+                    if !path.is_absolute() {
+                        app.report(w, "Enter an absolute workspace path");
+                        return;
+                    }
+                    let runtime = app.runtime(w);
+                    app.run(
+                        w,
+                        "Register workspace",
+                        async move { runtime.register_workspace(path).await },
+                        |_, _| {},
+                    );
+                }))
+                .child(workspace_picker(b, app)),
+        )
+        .child(show(
+            move |r| {
+                let Some(id) = r.get(app.composer.workspace) else {
+                    return false;
+                };
+                let local = app.local_device(r);
+                r.with(app.data.catalog, |catalog| {
+                    catalog
+                        .workspaces
+                        .get(&id)
+                        .is_some_and(|spec| spec.host_device_id != local)
+                })
+            },
+            move |_| {
+                col()
+                    .gap(SPACE_2)
+                    .child(
+                        themed_control(app, text_area(direct.into()))
+                            .rows(1, 3)
+                            .label("Direct addresses")
+                            .placeholder("Direct socket addresses, one per line"),
+                    )
+                    .child(
+                        themed_control(app, text_area(relays.into()))
+                            .rows(1, 3)
+                            .label("Relay URLs")
+                            .placeholder("Relay URLs, one per line"),
+                    )
+                    .child(
+                        secondary_action(app, "Save remote workspace", move |w| {
+                            let Some(workspace) = w.get(app.composer.workspace) else {
+                                return;
+                            };
+                            let direct = w.get(direct);
+                            let direct_addrs = match direct
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::parse)
+                                .collect::<Result<Vec<_>, _>>()
+                            {
+                                Ok(addresses) => addresses,
+                                Err(_) => {
+                                    app.report(w, "Enter valid direct socket addresses");
+                                    return;
+                                }
+                            };
+                            let relays = w
+                                .get(relays)
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            let config = PeerTunnelConfig {
+                                direct_addrs,
+                                relays,
+                            };
+                            let runtime = app.runtime(w);
+                            app.run(
+                                w,
+                                "Configure remote workspace",
+                                async move {
+                                    runtime.set_remote_workspace(&workspace, config).await
+                                },
+                                |_, ()| {},
+                            );
+                        })
+                        .align_self(AlignItems::Start),
+                    )
+            },
+        ))
+}
+
+pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
+    let devices = b.derive_list(move |r| {
+        r.get(app.data.catalog)
+            .devices
+            .iter()
+            .map(|(id, device)| (id.clone(), device.clone()))
+            .collect()
+    });
+    let request = b.signal(String::new());
+    let grant = b.signal(None::<String>);
+    col()
+        .gap(SPACE_3)
+        .child(section_heading("Paired devices"))
+        .child(each(devices, move |b, _, entry| {
+            let device = b.memo(move |r| entry.read(r));
+            row()
+                .gap(SPACE_2)
+                .align(AlignItems::Center)
+                .min_w(0.0)
+                .child(
+                    text(bind(move |r| {
+                        r.get(device)
+                            .map(|device| format!("{}  ·  {}", device.name, device.os))
+                            .unwrap_or_default()
+                    }))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .text_size(13.0)
+                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                )
+                .child(show(
+                    move |r| {
+                        r.get(device)
+                            .is_some_and(|device| device.id != app.local_device(r))
+                    },
+                    move |_| {
+                        row()
+                            .gap(SPACE_2)
+                            .child(secondary_action(app, "Sync", move |w| {
+                                if let Some(device) = w.get(device) {
+                                    let runtime = app.runtime(w);
+                                    app.run(
+                                        w,
+                                        "Sync peer",
+                                        async move {
+                                            runtime
+                                                .sync_peer(device.id, PeerTunnelConfig::default())
+                                                .await
+                                        },
+                                        |_, ()| {},
+                                    );
+                                }
+                            }))
+                            .child(secondary_action(app, "Revoke", move |w| {
+                                let Some(device) = w.get(device) else {
+                                    return;
+                                };
+                                w.ask(
+                                    Ask::Prompt {
+                                        level: PromptLevel::Warning,
+                                        message: format!("Revoke {}?", device.name),
+                                        detail: None,
+                                        answers: vec!["Revoke".into(), "Cancel".into()],
+                                    },
+                                    move |w, answer| {
+                                        if matches!(answer, Answer::Prompt(Some(0))) {
+                                            let runtime = app.runtime(w);
+                                            app.run(
+                                                w,
+                                                "Revoke device",
+                                                async move {
+                                                    runtime.revoke_device(device.id).await
+                                                },
+                                                |_, ()| {},
+                                            );
+                                        }
+                                    },
+                                );
+                            }))
+                    },
+                ))
+        }))
+        .child(
+            themed_control(app, text_area(request.into()))
+                .rows(2, 3)
+                .label("Device enrollment request")
+                .placeholder("Paste a device enrollment request"),
+        )
+        .child(
+            row()
+                .gap(SPACE_2)
+                .child(secondary_action(app, "Add device", move |w| {
+                    let request = match serde_json::from_str(&w.get(request)) {
+                        Ok(request) => request,
+                        Err(_) => {
+                            app.report(w, "Enter a valid device enrollment request");
+                            return;
+                        }
+                    };
+                    let runtime = app.runtime(w);
+                    app.run(
+                        w,
+                        "Add device",
+                        async move { runtime.add_device(request).await },
+                        move |w, value| w.set(grant, serde_json::to_string(&value).ok()),
+                    );
+                }))
+                .child(show(
+                    move |r| r.get(grant).is_some(),
+                    move |_| {
+                        secondary_action(app, "Copy device grant", move |w| {
+                            if let Some(text) = w.get(grant) {
+                                w.request_service(
+                                    ServiceRequest::WriteClipboardText { text },
+                                    |_, _| {},
+                                );
+                            }
+                        })
+                    },
+                )),
+        )
+}
+
+pub(super) fn daemon(app: App) -> El {
+    col()
+        .gap(SPACE_3)
+        .child(section_heading("Background service"))
+        .child(
+            text(bind(move |r| {
+                r.get(app.data.daemon).map_or_else(
+                    || "Local runtime".to_owned(),
+                    |status| format!("Daemon PID {}", status.pid),
+                )
+            }))
+            .text_size(14.0),
+        )
+        .child(show(
+            move |r| r.get(app.status.launch_agent).is_some(),
+            move |_| {
+                text(bind(move |r| {
+                    if r.get(app.status.launch_agent).unwrap_or(false) {
+                        "LaunchAgent registered"
+                    } else {
+                        "LaunchAgent available"
+                    }
+                }))
+                .text_size(13.0)
+                .text_color(themed_color(app, ColorToken::TextMuted))
+            },
+        ))
+        .child(
+            row()
+                .wrap(FlexWrap::Wrap)
+                .gap(SPACE_2)
+                .child(secondary_action(app, "Sync now", move |w| app.sync(w)))
+                .child(show(
+                    move |r| r.get(app.status.launch_agent).is_some(),
+                    move |_| {
+                        keyed(
+                            move |r| r.get(app.status.launch_agent).unwrap_or(false),
+                            move |_, installed| {
+                                if *installed {
+                                    secondary_action(app, "Uninstall LaunchAgent", move |w| {
+                                        app.launch_agent(w, LaunchAgentAction::Uninstall)
+                                    })
+                                } else {
+                                    secondary_action(app, "Enable at login", move |w| {
+                                        app.launch_agent(w, LaunchAgentAction::Install)
+                                    })
+                                }
+                            },
+                        )
+                    },
+                )),
+        )
+}
+
+pub(super) fn keybindings(app: App) -> El {
+    setting_list(
+        app,
+        [
+            ("Command palette", "⌘K"),
+            ("New thread", "⌘N"),
+            ("Toggle sidebar", "⌘B"),
+            ("Toggle views", "⌥⌘B"),
+            ("Focus composer", "⌘L"),
+            ("Send message", "Return"),
+            ("Stop turn", "⌘."),
+            ("Close window", "⌘W"),
+            ("Dismiss dialog", "Esc"),
+        ]
+        .map(|(label, shortcut)| {
+            compact_setting_row(
+                label,
+                text(shortcut)
+                    .px(SPACE_2)
+                    .py(2.0)
+                    .rounded(RADIUS_SM)
+                    .border(1.0)
+                    .border_color(themed_color(app, ColorToken::Border))
+                    .text_size(12.0)
+                    .text_color(themed_color(app, ColorToken::TextMuted)),
+            )
+        }),
+    )
+}

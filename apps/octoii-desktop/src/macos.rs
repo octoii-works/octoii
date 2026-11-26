@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap::Parser;
@@ -112,9 +112,12 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
     })
 }
 
+const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+
 struct WindowMemory {
     directory: PathBuf,
     last_state: Option<RestartState>,
+    pending: Option<(RestartState, Instant)>,
 }
 
 impl WindowMemory {
@@ -122,6 +125,7 @@ impl WindowMemory {
         let mut memory = Self {
             directory,
             last_state: None,
+            pending: None,
         };
         let path = memory.path();
         match fs::read(&path).and_then(|bytes| {
@@ -151,6 +155,28 @@ impl WindowMemory {
         file.persist(self.path()).map_err(|error| error.error)?;
         Ok(())
     }
+
+    fn flush_pending(&mut self) {
+        let Some((state, _)) = self.pending.take() else {
+            return;
+        };
+        if self.last_state.as_ref() == Some(&state) {
+            return;
+        }
+        if let Err(error) = self.write(&state) {
+            eprintln!(
+                "octoii-desktop: cannot save {}: {error}",
+                self.path().display()
+            );
+        }
+        self.last_state = Some(state);
+    }
+}
+
+impl Drop for WindowMemory {
+    fn drop(&mut self) {
+        self.flush_pending();
+    }
 }
 
 impl ShellHook for WindowMemory {
@@ -159,26 +185,37 @@ impl ShellHook for WindowMemory {
         app: &mut App,
         _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
     ) -> Result<Option<Duration>, ShellError> {
-        if let Some((_, window)) = app.runtime().windows().next() {
+        let now = Instant::now();
+        let unchanged = app.runtime().windows().next().is_some_and(|(_, window)| {
             let geometry = window.window_geometry();
-            let previous = window
-                .options()
-                .persistence_key
+            let current = self
+                .pending
                 .as_ref()
-                .and_then(|key| self.last_state.as_ref()?.window_geometry.get(key));
-            if geometry.position.is_none() || previous == Some(&geometry) {
-                return Ok(None);
+                .map(|(state, _)| state)
+                .or(self.last_state.as_ref())
+                .and_then(|state| {
+                    window
+                        .options()
+                        .persistence_key
+                        .as_ref()
+                        .and_then(|key| state.window_geometry.get(key))
+                });
+            geometry.position.is_none() || current == Some(&geometry)
+        });
+        if !unchanged {
+            let state = Self::geometry_only(app.export_persisted());
+            if !state.window_geometry.is_empty() && self.last_state.as_ref() != Some(&state) {
+                self.pending = Some((state, now));
+                return Ok(Some(WINDOW_SAVE_DEBOUNCE));
             }
         }
-        let state = Self::geometry_only(app.export_persisted());
-        if !state.window_geometry.is_empty() && self.last_state.as_ref() != Some(&state) {
-            if let Err(error) = self.write(&state) {
-                eprintln!(
-                    "octoii-desktop: cannot save {}: {error}",
-                    self.path().display()
-                );
+        if let Some((_, updated_at)) = &self.pending {
+            let elapsed = now.saturating_duration_since(*updated_at);
+            if elapsed >= WINDOW_SAVE_DEBOUNCE {
+                self.flush_pending();
+            } else {
+                return Ok(Some(WINDOW_SAVE_DEBOUNCE - elapsed));
             }
-            self.last_state = Some(state);
         }
         Ok(None)
     }

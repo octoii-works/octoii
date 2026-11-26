@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button_part, icon_button, progress, separator};
+use octara_kit::{ButtonVariant, Size, button_part, icon_button, progress};
 use octoii_core::{
     agent::ThreadEvent,
     catalog::{ThreadStatus, WorkspaceSpec},
@@ -15,9 +15,15 @@ use octoii_runtime::{
 };
 
 use crate::{
-    App, panel,
-    theme::{DIFF_ADDED, DIFF_REMOVED, POPOVER},
-    thread::{SharedThread, keyed_by, thread_link, workspace},
+    App,
+    bridge::{EventChanges, SharedEvents, SharedThread, SharedWatches},
+    design::{
+        controls::{diff_badge, thread_link},
+        keyed_by,
+        surface::{floating_card, hairline_divider},
+        tokens::{DETAILS_FLOAT_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+    },
+    panel,
 };
 
 pub(crate) fn float(
@@ -27,22 +33,20 @@ pub(crate) fn float(
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    col()
+    floating_card(app, DETAILS_FLOAT_WIDTH)
         .test_id("thread-details-float")
-        .align_self(AlignItems::Start)
-        .shrink(0.0)
-        .w(280.0)
-        .min_w(0.0)
-        .max_h(rel(0.95))
-        .mt(12.0)
-        .mx(12.0)
+        .max_h(rel(0.92))
+        .mt(SPACE_4)
+        .mr(SPACE_4)
+        .ml(SPACE_3)
         .overflow_y(Overflow::Scroll)
-        .rounded(RadiusToken::Lg)
-        .shadow(ShadowToken::Lg)
-        .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border))
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, POPOVER))
-        .style_with(move |r, style| style.opacity(if r.get(app.settings_open) { 0.0 } else { 1.0 }))
+        .style_with(move |r, style| {
+            style.opacity(if r.get(app.layout.settings_open) {
+                0.0
+            } else {
+                1.0
+            })
+        })
         .child(panel_content(b, app, thread, projection, open))
 }
 
@@ -68,24 +72,45 @@ fn panel_content(
 ) -> El {
     let workspace_id = thread.to_owned();
     let lineage_id = thread.to_owned();
-    let mut cached = None;
-    let mut spending_summary = None;
+    let mut spending = SpendingCache::default();
     let usage = b.memo(move |r| {
         r.with(projection, |projection| {
             let Some(thread) = &projection.0 else {
-                cached = None;
-                spending_summary = None;
+                spending = SpendingCache::default();
                 return None;
             };
-            if !cached.as_ref().is_some_and(|(events, start)| {
-                Arc::ptr_eq(events, &thread.events) && *start == thread.active_window_start
-            }) {
-                spending_summary = spending(thread);
-                cached = Some((thread.events.clone(), thread.active_window_start));
-            }
-            spending_summary.clone()
+            spending.update(thread)
         })
     });
+    let mut cached_model = None::<Arc<str>>;
+    let model = b.memo(move |r| {
+        r.with(projection, |projection| {
+            let model = projection
+                .0
+                .as_ref()
+                .and_then(|thread| thread.meta.as_ref())
+                .map(|meta| meta.model.as_str());
+            if cached_model.as_deref() != model {
+                cached_model = model.map(Arc::from);
+            }
+            cached_model.clone()
+        })
+    });
+    let created = b.memo(move |r| {
+        r.with(projection, |projection| {
+            Some(
+                projection
+                    .0
+                    .as_ref()?
+                    .meta
+                    .as_ref()?
+                    .created_hlc
+                    .physical_ms,
+            )
+        })
+    });
+    let children = child_threads(b, app, thread);
+    let children = b.memo(move |r| child_rows(r, children));
     col()
         .test_id("thread-details-content")
         .role(Role::Group)
@@ -98,27 +123,28 @@ fn panel_content(
             move |b, info| workspace_section(b, info.as_ref(), open),
         ))
         .child(repository(app, thread))
-        .child(activities(app, thread, projection))
+        .child(activities(b, app, thread, projection))
         .child(keyed_by(
             "thread-lineage",
             move |r| {
-                let (parent, children) = lineage(r, app, &lineage_id);
-                let updated = r.with_row(app.data.summaries, &lineage_id, |row| {
-                    row.map(|summary| summary.updated_hlc.physical_ms)
-                });
-                let span = updated.and_then(|updated| {
-                    r.with(projection, |p| {
-                        let start = p.0.as_ref()?.meta.as_ref()?.created_hlc.physical_ms;
-                        updated.checked_sub(start).filter(|span| *span >= 1000)
+                let (parent, updated) = r.with_row(app.data.summaries, &lineage_id, |row| {
+                    row.map_or((None, None), |summary| {
+                        (
+                            summary.parent_thread_id.clone(),
+                            Some(summary.updated_hlc.physical_ms),
+                        )
                     })
                 });
-                (parent, children, span)
+                let span = updated
+                    .and_then(|updated| updated.checked_sub(r.get(created)?))
+                    .filter(|span| *span >= 1000);
+                (parent, r.get(children), span)
             },
             move |_, (parent, children, span)| {
                 if parent.is_none() && children.is_empty() && span.is_none() {
                     return el();
                 }
-                section("Lineage and timing")
+                section(app, "Lineage and timing")
                     .children(
                         parent
                             .iter()
@@ -138,26 +164,19 @@ fn panel_content(
             "thread-spending",
             move |r| {
                 let usage = r.get(usage)?;
-                let model = r.with(projection, |projection| {
-                    projection
-                        .0
-                        .as_ref()?
-                        .meta
-                        .as_ref()
-                        .map(|meta| meta.model.clone())
-                });
-                let limit = r.with(app.models, |models| {
+                let model = r.get(model);
+                let limit = r.with(app.composer.models, |models| {
                     models
                         .iter()
-                        .find(|model_info| Some(&model_info.id) == model.as_ref())?
+                        .find(|model_info| Some(model_info.id.as_str()) == model.as_deref())?
                         .context_length
                 });
                 Some((usage, limit))
             },
-            |b, usage| {
+            move |b, usage| {
                 usage
                     .as_ref()
-                    .map_or_else(el, |(usage, limit)| usage_section(b, usage, *limit))
+                    .map_or_else(el, |(usage, limit)| usage_section(b, app, usage, *limit))
             },
         ))
 }
@@ -171,7 +190,7 @@ struct WorkspaceDetails {
 }
 
 fn workspace_details(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<WorkspaceDetails> {
-    let workspace = workspace(r, app, thread)?;
+    let workspace = app.data.workspace(r, thread)?;
     let local = workspace.host_device_id == app.local_device(r);
     let host = host_name(r, app, &workspace);
     let connection = (!local)
@@ -216,7 +235,7 @@ fn workspace_root(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<String> 
 }
 
 pub(crate) fn local_workspace_path(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<PathBuf> {
-    let workspace = workspace(r, app, thread)?;
+    let workspace = app.data.workspace(r, thread)?;
     if workspace.host_device_id != app.local_device(r) {
         return None;
     }
@@ -235,16 +254,18 @@ fn workspace_section(
     let header = row()
         .min_w(0.0)
         .align(AlignItems::Center)
-        .gap(4.0)
-        .pl(12.0)
-        .pr(5.0);
+        .gap(SPACE_2)
+        .pl(SPACE_4)
+        .pr(SPACE_2);
     let Some(info) = info else {
         return header
+            .py(SPACE_2)
             .child(
                 text("Thread details")
                     .min_w(0.0)
                     .grow(1.0)
-                    .text_size(FontSizeToken::Sm),
+                    .text_size(13.0)
+                    .text_weight(500),
             )
             .child(close);
     };
@@ -257,7 +278,7 @@ fn workspace_section(
     col()
         .role(Role::Group)
         .label("Workspace and host")
-        .py(4.0)
+        .py(SPACE_2)
         .child(
             header
                 .child(
@@ -331,14 +352,7 @@ pub(crate) fn changed_files(files: usize) -> String {
 }
 
 pub(crate) fn diff_counts(added: u64, removed: u64) -> El {
-    row()
-        .shrink(0.0)
-        .gap(4.0)
-        .text_size(FontSizeToken::Xs)
-        .children(
-            (added > 0 || removed == 0).then(|| text(format!("+{added}")).text_color(DIFF_ADDED)),
-        )
-        .children((removed > 0).then(|| text(format!("−{removed}")).text_color(DIFF_REMOVED)))
+    diff_badge(added, removed)
 }
 
 fn repository(app: App, thread: &str) -> View {
@@ -364,7 +378,7 @@ fn repository(app: App, thread: &str) -> View {
                 return el();
             }
             let owner = owner.clone();
-            section("Repository")
+            section(app, "Repository")
                 .children(
                     branch
                         .as_ref()
@@ -380,7 +394,8 @@ fn repository(app: App, thread: &str) -> View {
                     .test_id("thread-details-changes")
                     .label(format!("Review {title}, +{added} −{removed}"))
                     .on_press(move |w| {
-                        app.panel
+                        app.layout
+                            .panel
                             .set_change_scope(w, &owner, DiffScope::Uncommitted);
                         panel::open_changes(w, &app, None);
                     })
@@ -389,34 +404,49 @@ fn repository(app: App, thread: &str) -> View {
     )
 }
 
-fn activities(app: App, thread: &str, projection: ReadSignal<SharedThread>) -> View {
+fn activities(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    projection: ReadSignal<SharedThread>,
+) -> View {
     let owner = thread.to_owned();
+    let views = panel::durable_views(b, app.data.threads, thread);
+    let terminals = b.memo(move |r| {
+        r.with(views, |views| {
+            views
+                .iter()
+                .flat_map(|views| views.0.values())
+                .filter(|view| view.open && view.kind() == ViewKind::Terminal)
+                .map(|view| (view.id.clone(), view.title.clone()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let active_watches = b.memo(move |r| {
+        r.with(projection, |projection| {
+            projection
+                .0
+                .as_ref()
+                .map(|thread| SharedWatches(thread.active_watches.clone()))
+        })
+    });
+    let watches = b.memo(move |r| {
+        r.with(active_watches, |watches| {
+            watches
+                .iter()
+                .flat_map(|watches| watches.0.values())
+                .map(|watch| (watch.id.clone(), watch.reason.clone()))
+                .collect::<Arc<[_]>>()
+        })
+    });
     keyed_by(
         "thread-activities",
-        move |r| {
-            r.with(projection, |projection| {
-                let Some(thread) = &projection.0 else {
-                    return (Vec::new(), Vec::new());
-                };
-                let terminals = thread
-                    .views
-                    .values()
-                    .filter(|view| view.open && view.kind() == ViewKind::Terminal)
-                    .map(|view| (view.id.clone(), view.title.clone()))
-                    .collect::<Vec<_>>();
-                let watches = thread
-                    .active_watches
-                    .values()
-                    .map(|watch| (watch.id.clone(), watch.reason.clone()))
-                    .collect::<Vec<_>>();
-                (terminals, watches)
-            })
-        },
+        move |r| (r.get(terminals), r.get(watches)),
         move |_, (terminals, watches)| {
             if terminals.is_empty() && watches.is_empty() {
                 return el();
             }
-            section("Terminals and watches")
+            section(app, "Terminals and watches")
                 .children(terminals.iter().map(|(id, title)| {
                     let view = id.clone();
                     let owner = owner.clone();
@@ -455,42 +485,36 @@ struct Child {
     status: ThreadStatus,
 }
 
-fn lineage(r: &mut ReadCx<'_>, app: App, thread: &str) -> (Option<String>, Vec<Child>) {
-    r.with(app.data.catalog, |catalog| {
-        let parent = catalog
-            .threads
-            .get(thread)
-            .and_then(|thread| thread.parent_thread_id.clone());
-        let children = catalog
-            .threads
-            .values()
-            .filter(|summary| summary.parent_thread_id.as_deref() == Some(thread))
-            .map(|summary| Child {
-                id: summary.id.clone(),
-                status: summary.status,
-            })
-            .collect();
-        (parent, children)
+fn child_threads(b: &mut BuildCx<'_>, app: App, thread: &str) -> ReadList<String, Child> {
+    let id = thread.to_owned();
+    let children = app.data.summaries.read_only().filter(b, move |summary| {
+        summary.parent_thread_id.as_deref() == Some(id.as_str())
+    });
+    children.map(b, |summary| Child {
+        id: summary.id.clone(),
+        status: summary.status,
     })
 }
 
+fn child_rows(r: &mut ReadCx<'_>, children: ReadList<String, Child>) -> Vec<Child> {
+    let mut keys = r.keys(children);
+    // Catalog order is by key. The source list can receive appended rows.
+    keys.sort_unstable();
+    keys.into_iter()
+        .filter_map(|key| r.get_row(children, &key))
+        .collect()
+}
+
 pub(crate) fn now(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
-    let id = thread.to_owned();
-    let children = b.memo(move |r| {
-        lineage(r, app, &id)
-            .1
-            .into_iter()
-            .filter(|child| {
-                matches!(
-                    child.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                )
-            })
-            .collect::<Vec<_>>()
+    let children = child_threads(b, app, thread).filter(b, |child| {
+        matches!(
+            child.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        )
     });
     el().child(keyed_by(
         "active-children",
-        move |r| r.get(children),
+        move |r| child_rows(r, children),
         move |_, children| {
             if children.is_empty() {
                 return el();
@@ -548,40 +572,58 @@ struct Spending {
     usage: Usage,
 }
 
-fn spending(thread: &ThreadProjection) -> Option<Spending> {
-    let mut total = Usage::default();
-    let mut context = None;
-    let mut found = false;
-    let mut complete_cost = true;
-    for (&seq, event) in thread.events.iter() {
-        let ThreadEvent::AssistantTurn(reply) = event.as_ref() else {
-            continue;
-        };
-        found = true;
-        if seq >= thread.active_window_start {
-            context = reply.context_tokens.or(Some(reply.usage.input_tokens));
-        }
-        let usage = reply.usage;
-        total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
-        total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
-        total.cached_tokens = total.cached_tokens.saturating_add(usage.cached_tokens);
-        complete_cost &= usage.cost_nanodollars.is_some();
-        if let Some(cost) = usage.cost_nanodollars {
-            total.cost_nanodollars = Some(total.cost_nanodollars.unwrap_or(0).saturating_add(cost));
-        }
-    }
-    if !complete_cost {
-        total.cost_nanodollars = None;
-    }
-    found.then_some(Spending {
-        context,
-        usage: total,
-    })
+#[derive(Default)]
+struct SpendingCache {
+    source: Option<SharedEvents>,
+    total: Option<Usage>,
+    latest_context: Option<(u64, u64)>,
 }
 
-fn usage_section(b: &mut BuildCx<'_>, spending: &Spending, limit: Option<u64>) -> El {
+impl SpendingCache {
+    fn update(&mut self, thread: &ThreadProjection) -> Option<Spending> {
+        let events = SharedEvents::from(thread);
+        if let Some(changes) = events.changes_since(self.source.as_ref()) {
+            let range = match changes {
+                EventChanges::Append(range) => range,
+                EventChanges::Reset(range) => {
+                    self.total = None;
+                    self.latest_context = None;
+                    range
+                }
+            };
+            for (&seq, event) in range {
+                let ThreadEvent::AssistantTurn(reply) = event.as_ref() else {
+                    continue;
+                };
+                let usage = reply.usage;
+                self.latest_context =
+                    Some((seq, reply.context_tokens.unwrap_or(usage.input_tokens)));
+                let total = self.total.get_or_insert(Usage {
+                    cost_nanodollars: Some(0),
+                    ..Usage::default()
+                });
+                total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+                total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+                total.cached_tokens = total.cached_tokens.saturating_add(usage.cached_tokens);
+                total.cost_nanodollars = total
+                    .cost_nanodollars
+                    .zip(usage.cost_nanodollars)
+                    .map(|(left, right)| left.saturating_add(right));
+            }
+            self.source = Some(events);
+        }
+        Some(Spending {
+            context: self
+                .latest_context
+                .and_then(|(seq, context)| (seq >= thread.active_window_start).then_some(context)),
+            usage: self.total?,
+        })
+    }
+}
+
+fn usage_section(b: &mut BuildCx<'_>, app: App, spending: &Spending, limit: Option<u64>) -> El {
     let usage = spending.usage;
-    let mut body = section("Context and spending").test_id("thread-details-usage");
+    let mut body = section(app, "Context and spending").test_id("thread-details-usage");
     if let (Some(used), Some(limit)) = (spending.context, limit.filter(|limit| *limit > 0)) {
         body = body
             .child(detail_row(
@@ -643,22 +685,23 @@ fn token_count(tokens: u64) -> String {
     )
 }
 
-fn section(label: &str) -> El {
+fn section(app: App, label: &str) -> El {
     col()
         .role(Role::Group)
         .label(label)
         .min_w(0.0)
-        .px(12.0)
-        .pb(5.0)
-        .child(separator().mb(5.0))
+        .px(SPACE_4)
+        .pb(SPACE_3)
+        .gap(SPACE_1)
+        .child(hairline_divider(app).mb(SPACE_2))
 }
 
 fn detail_row(glyph: icons::LucideIcon, label: impl IntoText, end: Option<El>) -> El {
     row()
-        .min_h(25.0)
+        .min_h(28.0)
         .min_w(0.0)
         .align(AlignItems::Center)
-        .gap(8.0)
+        .gap(SPACE_2)
         .child(
             icon(glyph.into())
                 .size(14.0)
@@ -672,7 +715,7 @@ fn detail_row(glyph: icons::LucideIcon, label: impl IntoText, end: Option<El>) -
                 .grow(1.0)
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
-                .text_size(FontSizeToken::Sm),
+                .text_size(13.0),
         )
         .children(end)
 }
@@ -694,4 +737,49 @@ fn detail_button(content: El) -> El {
         .min_w(0.0)
         .justify(JustifyContent::Start)
         .text_weight(400)
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_core::llm::LlmResponse;
+
+    use super::*;
+
+    #[test]
+    fn spending_follows_appends_compaction_and_rewrites() {
+        let mut thread = ThreadProjection::default();
+        let mut cache = SpendingCache::default();
+        assert!(cache.update(&thread).is_none());
+        let turn = |input_tokens, cost_nanodollars| {
+            Arc::new(ThreadEvent::AssistantTurn(LlmResponse {
+                usage: Usage {
+                    input_tokens,
+                    output_tokens: 3,
+                    cost_nanodollars,
+                    ..Usage::default()
+                },
+                ..LlmResponse::default()
+            }))
+        };
+        Arc::make_mut(&mut thread.events).insert(1, turn(10, Some(25)));
+        assert_eq!(
+            cache.update(&thread).unwrap().usage.cost_nanodollars,
+            Some(25)
+        );
+        Arc::make_mut(&mut thread.events).insert(3, turn(20, None));
+        let spent = cache.update(&thread).unwrap();
+        assert_eq!(spent.context, Some(20));
+        assert_eq!(spent.usage.input_tokens, 30);
+        assert_eq!(spent.usage.output_tokens, 6);
+        assert_eq!(spent.usage.cost_nanodollars, None);
+        thread.active_window_start = 4;
+        let compacted = cache.update(&thread).unwrap();
+        assert_eq!(compacted.context, None);
+        assert_eq!(compacted.usage, spent.usage);
+        Arc::make_mut(&mut thread.events).remove(&3);
+        thread.history_revision += 1;
+        let rewritten = cache.update(&thread).unwrap();
+        assert_eq!(rewritten.usage.input_tokens, 10);
+        assert_eq!(rewritten.usage.cost_nanodollars, Some(25));
+    }
 }

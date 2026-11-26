@@ -74,3 +74,7 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Keep the macOS UI test binary within the compact unwind section's 16 MiB limit.
+[profile.test.package.octoii-ui]
+opt-level = 1

@@ -15,7 +15,7 @@ use octara::{
     BackPhase, EditorEvent, HostCommand, HostReply, Input, InteractionEvent, TextEdit,
     model::native::{NativeEvent, NativeSlot},
     prelude::{
-        A11yAction, Key, KeyEvent, Modifiers, Role, Size, VibrancyMaterial, WindowId,
+        A11yAction, Key, KeyEvent, Modifiers, Role, Size, Vec2, VibrancyMaterial, WindowId,
         WindowMaterial, WindowViewport, point,
     },
 };
@@ -31,17 +31,21 @@ use octoii_ai::{
 use octoii_core::{
     agent::{ApprovalDecision, MessagePart, ThreadEvent},
     llm::{
-        Body, Credential, CredentialStore, Credentials, MockTransport, ReasoningEffort, Transport,
-        TransportError,
+        Body, Credential, CredentialStore, Credentials, InputContent, MockTransport,
+        ReasoningEffort, Transport, TransportError,
     },
     permissions::Mode,
+    schema::{encode, event_key},
+    stream::LiveEvent,
     view::{ViewAnchor, ViewEvidence, ViewKind, ViewRef},
 };
 use octoii_daemon::{Daemon, LocalProfile, TunnelServeConfig};
 use octoii_runtime::{
-    NewThread, NodeConfig, ReadProfile, RuntimeHandle, ipc::SOCKET_NAME, workspace::DiffScope,
+    DeviceId, NewThread, NodeConfig, ReadProfile, RuntimeHandle, ipc::SOCKET_NAME,
+    reactive::Source, workspace::DiffScope,
 };
 use serde_json::{Value, json};
+use siphon_db::KeyDiff;
 use tokio::{
     sync::oneshot,
     time::{Instant, sleep, timeout},
@@ -51,6 +55,156 @@ const SCREEN_WIDE: Size = Size::new(1280.0, 800.0);
 const SCREEN_COMPACT: Size = Size::new(390.0, 844.0);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMED: &str = "The daemon finished the resident turn.";
+
+#[tokio::test]
+async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Long transcript", None).await;
+        let other = create_thread(&runtime, &model, "Other transcript", None).await;
+        runtime.open_thread(&thread).await.unwrap();
+        let store = runtime.reactive();
+        let source = Source::Thread(thread.clone());
+        let user_message = |seq| KeyDiff::Put {
+            key: event_key(seq),
+            value: encode(&ThreadEvent::UserMessage {
+                parts: vec![MessagePart::Content(InputContent::InputText {
+                    text: format!("History turn {seq:02}"),
+                })],
+                active_view: None,
+                sender_device: DeviceId([0; 32]),
+            })
+            .unwrap(),
+        };
+        store
+            .durable(&source, &(1..=28).map(user_message).collect::<Vec<_>>())
+            .unwrap();
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_node("thread-row-28").await;
+        let initial = ui.snapshot();
+        assert!(has_text(&initial, "Load earlier turns · 16 earlier"));
+        assert!(node(&initial, "thread-row-17").is_some());
+        assert!(node(&initial, "thread-row-16").is_none());
+        ui.wheel_transcript(-10_000.0);
+        let prior_row = ui.node("thread-row-17").target;
+        ui.press("thread-load-earlier");
+
+        let loaded = ui.snapshot();
+        assert!(has_text(&loaded, "Load earlier turns · 4 earlier"));
+        assert!(node(&loaded, "thread-row-16").is_some());
+        assert!(node(&loaded, "thread-row-28").is_some());
+        assert_eq!(node(&loaded, "thread-row-17").unwrap().target, prior_row);
+        let scroll = node(&loaded, "thread-transcript")
+            .unwrap()
+            .scroll_offset
+            .unwrap()
+            .y;
+        assert!(scroll > 0.0);
+        store.durable(&source, &[user_message(29)]).unwrap();
+        ui.wait_for_node("thread-row-29").await;
+        assert!(has_text(&ui.snapshot(), "Load earlier turns · 4 earlier"));
+        assert!(ui.has("thread-row-16"));
+        assert_eq!(
+            ui.node("thread-transcript").scroll_offset.unwrap().y,
+            scroll
+        );
+
+        // The first turn of the previous page becomes available when scrolling back.
+        ui.wheel_transcript(-10_000.0);
+        assert!(ui.has("thread-row-5"));
+        assert!(!ui.has("thread-row-4"));
+        ui.press(&sidebar_id(&other));
+        ui.wait_for_title("Other transcript").await;
+        assert!(!ui.has("thread-load-earlier"));
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_node("thread-row-29").await;
+        assert!(has_text(&ui.snapshot(), "Load earlier turns · 17 earlier"));
+        assert!(!ui.has("thread-row-17"));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Streaming rows", None).await;
+        runtime.open_thread(&thread).await.unwrap();
+        let store = runtime.reactive();
+        let prelude = KeyDiff::Put {
+            key: event_key(0),
+            value: encode(&ThreadEvent::TurnFailed {
+                summary: "Previous run".into(),
+            })
+            .unwrap(),
+        };
+        store
+            .durable(&Source::Thread(thread.clone()), &[prelude])
+            .unwrap();
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_node("thread-row-0").await;
+        let history = ui.node("thread-row-0").target;
+        store
+            .live(
+                &thread,
+                LiveEvent::ToolProgress {
+                    call_id: "task".into(),
+                    message: "Working".into(),
+                },
+            )
+            .unwrap();
+        ui.wait_for_node("live-call-task").await;
+        let tool = ui.node("live-call-task").target;
+        let report = Instant::now();
+        let mut expected = String::new();
+        for _ in 0..16 {
+            for _ in 0..32 {
+                store
+                    .live(&thread, LiveEvent::TokenDelta("λ".into()))
+                    .unwrap();
+                expected.push('λ');
+            }
+            ui.wait_for("the complete streamed prefix", |tree| {
+                has_text(tree, &expected)
+            })
+            .await;
+            assert_eq!(ui.node("thread-row-0").target, history);
+            assert_eq!(ui.node("live-call-task").target, tool);
+        }
+        eprintln!(
+            "512 text chunks across 16 Octara UI advances: {:?}",
+            report.elapsed()
+        );
+        store
+            .live(
+                &thread,
+                LiveEvent::TurnStateChanged {
+                    phase: "running_llm".into(),
+                },
+            )
+            .unwrap();
+        store
+            .live(&thread, LiveEvent::TokenDelta("New stream".into()))
+            .unwrap();
+        ui.wait_for("replacement stream after a coalesced reset", |tree| {
+            has_text(tree, "New stream")
+        })
+        .await;
+        assert!(!has_text(&ui.snapshot(), &expected));
+        assert_eq!(ui.node("thread-row-0").target, history);
+        assert_eq!(ui.node("live-call-task").target, tool);
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn markdown_links_reposition_files_and_leave_https_to_the_host() {
@@ -255,11 +409,11 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         ui.send("Review the changes").await;
         ui.wait_for_code("let change = true;").await;
         let dock_width = ui.width("thread-dock");
-        assert_eq!(ui.font_size("Review the change."), 15.0);
+        assert_eq!(ui.font_size("Review the change."), 14.0);
         assert_eq!(ui.font_size("let change = true;"), 12.0);
 
         ui.press("sidebar-settings");
-        assert!(has_text(&ui.snapshot(), "ChatGPT"));
+        assert!(has_text(&ui.snapshot(), "Default"));
         assert!(!ui.has("appearance-content-font-size"));
         ui.press("appearance-advanced");
         ui.replace_text("appearance-ui-font-size", "16");
@@ -321,10 +475,10 @@ async fn appearance_preferences_apply_to_the_open_thread() {
             platform.saved_theme.lock().unwrap().as_ref() == Some(&ThemeSettings::default())
         })
         .await;
-        assert!(has_text(&ui.snapshot(), "ChatGPT"));
+        assert!(has_text(&ui.snapshot(), "Default"));
         ui.press("theme-copy");
         let exported =
-            octoii_ui::theme::export_codex_theme(&ThemePreset::ChatGPT.spec(ThemeVariant::Light));
+            octoii_ui::theme::export_codex_theme(&ThemePreset::Default.spec(ThemeVariant::Light));
         assert!(
             ui.driver
                 .take_host_commands()
@@ -353,7 +507,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
                     .as_ref()
                     .is_some_and(|theme| {
                         theme.active(ThemeVariant::Light) == &imported
-                            && theme.light == ThemePreset::ChatGPT.spec(ThemeVariant::Light)
+                            && theme.light == ThemePreset::Default.spec(ThemeVariant::Light)
                     })
         })
         .await;
@@ -929,6 +1083,15 @@ impl Ui {
 
     fn width(&mut self, id: &str) -> f32 {
         self.node(id).geometry.unwrap().rect.w
+    }
+
+    fn wheel_transcript(&mut self, vertical: f32) {
+        self.dispatch(Input::Interaction(InteractionEvent::Wheel {
+            pos: point(550.0, 200.0),
+            delta: Vec2::new(0.0, vertical),
+            phase: octara::model::input::WheelPhase::Discrete,
+            mods: Modifiers::empty(),
+        }));
     }
 
     fn font_size(&mut self, text: &str) -> f32 {
@@ -1592,6 +1755,29 @@ async fn capture_v2_screens() {
         })
         .await;
         ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
+
+        if let Some(work_trigger) = ui
+            .snapshot()
+            .nodes
+            .iter()
+            .filter_map(|node| node.test_id.as_deref())
+            .find(|id| id.starts_with("work-") && id.ends_with("-trigger"))
+            .map(str::to_owned)
+        {
+            ui.press(&work_trigger);
+            if let Some(call_trigger) = ui
+                .snapshot()
+                .nodes
+                .iter()
+                .filter_map(|node| node.test_id.as_deref())
+                .find(|id| id.starts_with("call-") && id.ends_with("-trigger"))
+                .map(str::to_owned)
+            {
+                ui.press(&call_trigger);
+            }
+            ui.capture_png(&out_dir.join("08-v2-thread-tools-expanded-dark.png"));
+            ui.press(&work_trigger);
+        }
 
         ui.press("thread-changes");
         ui.wait_for_node("panel-diff-file-ipc.rs").await;

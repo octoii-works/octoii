@@ -1,0 +1,469 @@
+use std::fmt;
+
+use octara::prelude::*;
+use octara_icons as icons;
+use octara_kit::{
+    ButtonVariant, Size as KitSize, button_part,
+    headless::{Choice, ContextMenuState, MenuState},
+    icon_button,
+};
+use octoii_core::{
+    agent::AgentPhase,
+    catalog::{ThreadStatus, ThreadSummary},
+};
+
+use crate::{
+    App, Section,
+    design::{
+        controls::{nav_row, quiet_text},
+        tokens::{SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
+    },
+    details::change_counts,
+    sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
+    theme::{DIFF_ADDED, DIFF_REMOVED, POPOVER, SELECTED},
+};
+
+pub(super) fn thread_row(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    now: Signal<u64>,
+    projects: ReadSignal<ProjectNames>,
+) -> El {
+    let summary = app.data.summaries.read_only().row(id.to_owned());
+    let workspace = summary.clone();
+    let project = b.memo(move |r| {
+        let workspace = workspace.with(r, |thread| {
+            thread.and_then(|thread| thread.workspace_id.clone())
+        });
+        workspace.map_or_else(
+            || "No project".into(),
+            |id| ProjectFilter::Workspace(id).label(r, projects),
+        )
+    });
+    let pin = summary.clone();
+    let lineage = summary.clone();
+    let title = summary.clone();
+    let label = summary.clone();
+    let press = id.to_owned();
+    let selected = id.to_owned();
+    let count = id.to_owned();
+    let model_id = id.to_owned();
+    let status_id = id.to_owned();
+    let catalog_status = summary.clone();
+    let status = b.memo(move |r| {
+        if catalog_status.with(r, |thread| thread.is_some_and(|thread| thread.archived)) {
+            return ThreadStatus::Idle;
+        }
+        let live = r.with_row(app.data.threads, &status_id, |thread| {
+            thread.map(|thread| {
+                if thread.pending_approval.is_some() {
+                    return ThreadStatus::WaitingApproval;
+                }
+                match thread.phase {
+                    AgentPhase::Idle => ThreadStatus::Idle,
+                    AgentPhase::RunningLlm | AgentPhase::RunningTools => ThreadStatus::Running,
+                    AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,
+                    AgentPhase::Dormant => ThreadStatus::Dormant,
+                }
+            })
+        });
+        live.unwrap_or_else(|| {
+            catalog_status.with(r, |thread| {
+                thread.map_or(ThreadStatus::Idle, |thread| thread.status)
+            })
+        })
+    });
+    let model = b.memo(move |r| {
+        r.with_row(app.data.threads, &model_id, |thread| {
+            thread
+                .and_then(|thread| thread.meta.as_ref())
+                .map(|meta| meta.model.as_str())
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned)
+        })
+    });
+
+    let primary_row = row()
+        .align(AlignItems::Center)
+        .min_w(0.0)
+        .gap(SPACE_2)
+        .child(show(
+            move |r| {
+                lineage.with(r, |thread| {
+                    thread.is_some_and(|thread| thread.parent_thread_id.is_some())
+                })
+            },
+            move |_| metadata_icon(icons::CORNER_DOWN_RIGHT),
+        ))
+        .child(
+            text(move |r: &mut ReadCx<'_>| title.with(r, thread_title))
+                .grow(1.0)
+                .basis(0.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .text_size(13.0)
+                .text_weight(450)
+                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(thread_status(b, summary.clone(), status, now));
+
+    let meta_row = row()
+        .min_w(0.0)
+        .align(AlignItems::Center)
+        .gap(SPACE_1 + 2.0)
+        .child(project_badge(app, project))
+        .child(show(
+            move |r| pin.with(r, |thread| thread.is_some_and(|thread| thread.pinned)),
+            move |_| metadata_icon(icons::PIN),
+        ))
+        .child(
+            quiet_text(app, move |r: &mut ReadCx<'_>| r.get(project))
+                .min_w(0.0)
+                .grow(1.0)
+                .basis(0.0)
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(child_count(b.memo(move |r| {
+            r.get_row(app.data.child_counts, &count).unwrap_or_default()
+        })))
+        .child(thread_changes(b, app, id, summary.clone(), status))
+        .child(show(
+            move |r| r.with(model, Option::is_some),
+            move |_| model_label(model),
+        ));
+
+    let trigger = button_part(
+        col()
+            .gap(SPACE_1)
+            .align(AlignItems::Stretch)
+            .child(primary_row)
+            .child(meta_row),
+        KitSize::Sm,
+        ButtonVariant::Ghost,
+    )
+    .test_id(format!("sidebar-thread-{id}"))
+    .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
+    .label(move |r: &mut ReadCx<'_>| {
+        let phase = r.get(status);
+        label.with(r, |thread| {
+            let title = thread_title(thread);
+            let state = match thread {
+                Some(thread) if thread.archived => "Settled",
+                Some(_) => match phase {
+                    ThreadStatus::Idle => "Idle",
+                    ThreadStatus::Running => "Working",
+                    ThreadStatus::WaitingApproval => "Needs you",
+                    ThreadStatus::Dormant => "Dormant",
+                },
+                None => return title,
+            };
+            format!("{title}, {state}")
+        })
+    })
+    .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
+    .on_press(move |w| app.select(w, &press))
+    .grow(1.0)
+    .basis(0.0)
+    .min_w(0.0)
+    .align(AlignItems::Stretch)
+    .justify(JustifyContent::Center)
+    .min_h(THREAD_ROW_HEIGHT)
+    .px(SPACE_2 + 2.0)
+    .py(SPACE_2)
+    .text_size(13.0)
+    .text_weight(400)
+    .text_color(ColorToken::TextMuted);
+    thread_actions(b, app, id, summary, trigger)
+}
+
+fn child_count(count: ReadSignal<usize>) -> View {
+    show(
+        move |r| r.get(count) > 0,
+        move |_| {
+            row()
+                .gap(3.0)
+                .align(AlignItems::Center)
+                .shrink(0.0)
+                .child(metadata_icon(icons::BOT))
+                .child(text(move |r: &mut ReadCx<'_>| r.get(count).to_string()).text_size(11.0))
+        },
+    )
+}
+
+fn thread_changes(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<String, ThreadSummary>,
+    status: ReadSignal<ThreadStatus>,
+) -> View {
+    let id = id.to_owned();
+    let counts = b.memo(move |r| {
+        if !matches!(r.get(status), ThreadStatus::Idle | ThreadStatus::Dormant)
+            || !summary.with(r, |thread| thread.is_some_and(|thread| !thread.archived))
+        {
+            return None;
+        }
+        r.with(app.workspace_info, |map| {
+            let diff = map.get(&id)?;
+            (!diff.files.is_empty()).then(|| change_counts(diff))
+        })
+    });
+    show(
+        move |r| r.with(counts, Option::is_some),
+        move |_| {
+            row()
+                .gap(3.0)
+                .shrink(0.0)
+                .text_size(11.0)
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        format!("+{}", r.get(counts).unwrap_or_default().1)
+                    })
+                    .text_color(DIFF_ADDED),
+                )
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        format!("−{}", r.get(counts).unwrap_or_default().2)
+                    })
+                    .text_color(DIFF_REMOVED),
+                )
+        },
+    )
+}
+
+fn thread_status(
+    b: &mut BuildCx<'_>,
+    summary: RowSignal<String, ThreadSummary>,
+    status: ReadSignal<ThreadStatus>,
+    now: Signal<u64>,
+) -> El {
+    let elapsed = b.memo(move |r| {
+        let (archived, updated) = summary.with(r, |thread| {
+            thread.map(|thread| (thread.archived, thread.updated_hlc.physical_ms))
+        })?;
+        if updated == 0 {
+            return None;
+        }
+        match (archived, r.get(status)) {
+            (false, ThreadStatus::WaitingApproval) => None,
+            (false, ThreadStatus::Running) => Some(working_time(r.get(now), updated)),
+            _ => Some(relative_time(r.get(now), updated)),
+        }
+    });
+    row()
+        .align(AlignItems::Center)
+        .shrink(0.0)
+        .child(show(
+            move |r| r.get(status) == ThreadStatus::WaitingApproval,
+            move |_| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(4.0)
+                    .text_color(ColorToken::Warning)
+                    .child(
+                        icon(icons::SHIELD_QUESTION_MARK.into())
+                            .size(12.0)
+                            .a11y_hidden(),
+                    )
+                    .child(text("Waiting for you").text_size(11.0))
+            },
+        ))
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                r.get(elapsed)
+                    .map_or_else(String::new, |age| age.to_string())
+            })
+            .text_size(11.0)
+            .text_color(move |r: &mut ReadCx<'_>| {
+                if r.get(status) == ThreadStatus::Running {
+                    ColorToken::Accent
+                } else {
+                    ColorToken::TextMuted
+                }
+            }),
+        )
+}
+
+fn model_label(model: ReadSignal<Option<String>>) -> El {
+    row()
+        .align(AlignItems::Center)
+        .w(16.0)
+        .shrink(0.0)
+        .tooltip(move |r: &mut ReadCx<'_>| r.get(model).unwrap_or_default())
+        .child(metadata_icon(icons::CPU))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Settlement {
+    Settle,
+    Restore,
+    InProgress,
+}
+
+impl Settlement {
+    fn from_summary(summary: Option<&ThreadSummary>) -> Self {
+        match summary {
+            Some(thread) if thread.archived => Self::Restore,
+            Some(thread) if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) => {
+                Self::Settle
+            }
+            _ => Self::InProgress,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Settle | Self::InProgress => "Settle thread",
+            Self::Restore => "Restore thread",
+        }
+    }
+
+    fn action_id(self, id: &str) -> String {
+        match self {
+            Self::Settle | Self::InProgress => format!("sidebar-settle-{id}"),
+            Self::Restore => format!("sidebar-restore-{id}"),
+        }
+    }
+
+    fn apply(self, w: &mut WriteCx<'_>, app: App, id: &str) {
+        match self {
+            Self::Settle => app.set_archived(w, id, true),
+            Self::Restore => app.set_archived(w, id, false),
+            Self::InProgress => {}
+        }
+    }
+}
+
+fn thread_actions(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<String, ThreadSummary>,
+    trigger: El,
+) -> El {
+    const ITEM: &str = "settlement";
+    let settlement = b.memo(move |r| summary.with(r, Settlement::from_summary));
+    let open = b.signal(false);
+    let choices = b.derive_list(move |r| {
+        let action = r.get(settlement);
+        vec![(
+            ITEM,
+            Choice::new(action.label()).disabled(action == Settlement::InProgress),
+        )]
+    });
+    let menu = MenuState::new(b, Binding::from(open), choices);
+    let context = ContextMenuState::new(b, menu);
+    let id = id.to_owned();
+    let selected_id = id.clone();
+    let panel_id = format!("sidebar-thread-menu-{id}");
+    let actions_id = format!("sidebar-thread-actions-{id}");
+    let trigger = context.trigger(
+        trigger,
+        Placement::BELOW.align(Align::End).fit(true),
+        move |_| {
+            let action_id = id.clone();
+            menu.items(
+                col()
+                    .test_id(panel_id.clone())
+                    .min_w(144.0)
+                    .p(4.0)
+                    .rounded(RadiusToken::Md)
+                    .border(1.0)
+                    .border_color(ColorToken::Border)
+                    .bg(POPOVER)
+                    .shadow(ShadowToken::Lg)
+                    .child(
+                        menu.item(
+                            nav_row(
+                                app,
+                                text(move |r: &mut ReadCx<'_>| r.get(settlement).label()),
+                            )
+                            .test_id({
+                                let id = id.clone();
+                                move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)
+                            })
+                            .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
+                            &ITEM,
+                        ),
+                    ),
+            )
+        },
+    );
+    row()
+        .group("sidebar-thread")
+        .w(rel(1.0))
+        .rounded(RadiusToken::Md)
+        .bg(move |r: &mut ReadCx<'_>| {
+            if selected_thread(r, app, &selected_id) {
+                app.color(r, SELECTED)
+            } else {
+                Color::TRANSPARENT
+            }
+        })
+        .align(AlignItems::Center)
+        .min_w(0.0)
+        .child(trigger)
+        .child(show(
+            move |r| r.get(settlement) != Settlement::InProgress,
+            move |_| {
+                icon_button(icons::ELLIPSIS, "Thread actions")
+                    .test_id(actions_id.clone())
+                    .preserve_focus_on_press()
+                    .display(Display::None)
+                    .when(When::GroupHover("sidebar-thread"), |p| {
+                        p.display(Display::Flex)
+                    })
+                    .when(When::Touch, |p| p.display(Display::Flex))
+                    .on_press(move |w| menu.set_open(w, true))
+            },
+        ))
+}
+
+fn selected_thread(r: &mut ReadCx<'_>, app: App, id: &str) -> bool {
+    r.get(app.layout.section) == Section::Thread
+        && r.with(app.layout.current, |current| current.as_deref() == Some(id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadAge {
+    Now,
+    Seconds(u64),
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+}
+
+impl fmt::Display for ThreadAge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Now => f.write_str("now"),
+            Self::Seconds(seconds) => write!(f, "{seconds}s"),
+            Self::Minutes(minutes) => write!(f, "{minutes}m"),
+            Self::Hours(hours) => write!(f, "{hours}h"),
+            Self::Days(days) => write!(f, "{days}d"),
+        }
+    }
+}
+
+fn relative_time(now: u64, updated: u64) -> ThreadAge {
+    let minutes = now.saturating_sub(updated) / 60_000;
+    match minutes {
+        0 => ThreadAge::Now,
+        1..60 => ThreadAge::Minutes(minutes),
+        60..1440 => ThreadAge::Hours(minutes / 60),
+        _ => ThreadAge::Days(minutes / 1440),
+    }
+}
+
+fn working_time(now: u64, began: u64) -> ThreadAge {
+    let seconds = now.saturating_sub(began) / 1000;
+    if seconds < 60 {
+        ThreadAge::Seconds(seconds)
+    } else {
+        relative_time(now, began)
+    }
+}

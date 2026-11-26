@@ -1,0 +1,533 @@
+mod row;
+
+use std::{
+    cmp::Reverse,
+    collections::BTreeSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use octara::prelude::*;
+use octara_icons as icons;
+use octoii_core::catalog::{ThreadStatus, ThreadSummary};
+
+use crate::{
+    App,
+    design::controls::{nav_row, quiet_text},
+};
+
+use self::row::thread_row;
+use super::{ProjectFilter, ProjectNames};
+use crate::bridge::thread_title_text;
+
+pub(super) fn threads(
+    b: &mut BuildCx<'_>,
+    app: App,
+    query: Signal<String>,
+    filter: Signal<ProjectFilter>,
+    projects: ReadSignal<ProjectNames>,
+) -> El {
+    let search = thread_search(b, query, filter, projects);
+    let settled_open = b.signal(false);
+    b.watch(
+        move |r| r.with(query, |query| !query.trim().is_empty()),
+        move |w, searching, _| {
+            if *searching {
+                w.set_if_changed(settled_open, true);
+            }
+        },
+    );
+    let summaries = app.data.summaries.read_only();
+    let matches = summaries.filter_with(b, search, ThreadSearch::includes);
+    let threads = sorted_shelves(b, matches);
+    let active = threads.filter(b, |shelf| *shelf == Shelf::Active);
+    let settled = threads.filter(b, |shelf| *shelf == Shelf::Settled);
+    let now = clock(b);
+
+    col()
+        .test_id("sidebar-threads")
+        .min_h(0.0)
+        .grow(1.0)
+        .overflow_y(Overflow::Scroll)
+        .pt(6.0)
+        .gap(2.0)
+        .child(show(
+            move |r| r.len(threads) == 0,
+            move |_| {
+                quiet_text(app, move |r: &mut ReadCx<'_>| {
+                    if r.len(app.data.summaries) == 0 {
+                        "No threads yet"
+                    } else {
+                        "No threads found"
+                    }
+                })
+                .test_id("sidebar-empty")
+                .px(8.0)
+                .py(7.0)
+            },
+        ))
+        .child(each(active, move |b, id, _| {
+            thread_row(b, app, id, now, projects)
+        }))
+        .child(show(
+            move |r| r.len(settled) > 0,
+            move |_| settled_shelf(app, settled, settled_open, now, projects),
+        ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shelf {
+    Active,
+    Settled,
+}
+
+#[derive(PartialEq)]
+struct ThreadSearch {
+    query: String,
+    project: ProjectFilter,
+    matching_workspaces: BTreeSet<String>,
+}
+
+impl ThreadSearch {
+    fn includes(thread: &ThreadSummary, search: &Self) -> bool {
+        search.project.includes(thread.workspace_id.as_deref())
+            && (search.query.is_empty()
+                || thread
+                    .workspace_id
+                    .as_ref()
+                    .is_some_and(|id| search.matching_workspaces.contains(id))
+                || thread_title_text(Some(thread))
+                    .to_lowercase()
+                    .contains(&search.query))
+    }
+}
+
+fn thread_search(
+    b: &mut BuildCx<'_>,
+    query: Signal<String>,
+    filter: Signal<ProjectFilter>,
+    projects: ReadSignal<ProjectNames>,
+) -> ReadSignal<ThreadSearch> {
+    let query = b.memo(move |r| r.with(query, |query| query.trim().to_lowercase()));
+    b.memo(move |r| {
+        let query = r.get(query);
+        let project = r.get(filter);
+        let matching_workspaces = if query.is_empty() || project == ProjectFilter::Unassigned {
+            BTreeSet::new()
+        } else {
+            r.with(projects, |projects| {
+                projects
+                    .iter()
+                    .filter(|(id, name)| {
+                        project.includes(Some(id)) && name.label.to_lowercase().contains(&query)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+        };
+        ThreadSearch {
+            query,
+            project,
+            matching_workspaces,
+        }
+    })
+}
+
+fn sorted_shelves(
+    b: &mut BuildCx<'_>,
+    threads: ReadList<String, ThreadSummary>,
+) -> ReadList<String, Shelf> {
+    threads
+        .sort_by(b, |thread| {
+            let standing = match thread.status {
+                ThreadStatus::WaitingApproval => 0,
+                ThreadStatus::Running => 1,
+                ThreadStatus::Idle => 2,
+                ThreadStatus::Dormant => 3,
+            };
+            (
+                thread.archived,
+                !thread.archived && !thread.pinned,
+                if thread.archived { 0 } else { standing },
+                Reverse(thread.updated_hlc),
+                // Octara breaks equal sort keys by when a row joined the view.
+                thread.id.clone(),
+            )
+        })
+        .map(b, |thread| {
+            if thread.archived {
+                Shelf::Settled
+            } else {
+                Shelf::Active
+            }
+        })
+}
+
+fn settled_shelf(
+    app: App,
+    threads: ReadList<String, Shelf>,
+    open: Signal<bool>,
+    now: Signal<u64>,
+    projects: ReadSignal<ProjectNames>,
+) -> El {
+    col()
+        .test_id("sidebar-settled")
+        .child(
+            nav_row(
+                app,
+                row()
+                    .gap(5.0)
+                    .child(keyed(
+                        move |r| r.get(open),
+                        |_, open| {
+                            let glyph = if *open {
+                                icons::CHEVRON_DOWN
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            };
+                            icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
+                        },
+                    ))
+                    .child(text("Settled").grow(1.0))
+                    .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
+                        r.len(threads).to_string()
+                    })),
+            )
+            .test_id("sidebar-settled-toggle")
+            .controls("sidebar-settled-rows")
+            .expanded(open)
+            .text_color(ColorToken::TextMuted)
+            .text_size(12.0)
+            .on_press(move |w| w.update(open, |open| *open = !*open)),
+        )
+        .child(
+            col()
+                .id("sidebar-settled-rows")
+                .gap(2.0)
+                .child(each(threads, move |_, id, _| {
+                    let id = id.clone();
+                    let selected = id.clone();
+                    col().child(show(
+                        move |r| {
+                            r.get(open)
+                                || r.with(app.layout.current, |active| {
+                                    active.as_ref() == Some(&selected)
+                                })
+                        },
+                        move |b| thread_row(b, app, &id, now, projects),
+                    ))
+                })),
+        )
+}
+
+fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default();
+    let now = b.signal(base);
+    b.spawn("sidebar-clock", move |task| async move {
+        let start = task.now();
+        let mut ticks = task.interval(Duration::from_secs(10));
+        loop {
+            let elapsed = ticks.tick().await.saturating_sub(start).as_millis() as u64;
+            if task
+                .write(|w| w.set(now, base.saturating_add(elapsed)))
+                .is_none()
+            {
+                break;
+            }
+        }
+    });
+    now
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
+
+    use octara::runtime::ReactiveWorld;
+    use octoii_runtime::reactive::Projection;
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        bridge::Bridge,
+        sidebar::{project_names, thread_title},
+    };
+
+    fn summary(id: &str) -> ThreadSummary {
+        serde_json::from_value(json!({
+            "id": id,
+            "scope_id": "00000000000000000000000000000000",
+            "title": "Thread",
+            "pinned": false,
+            "archived": false,
+            "status": "idle",
+            "updated_hlc": { "physical_ms": 1, "logical": 0, "node_id": 0 },
+        }))
+        .unwrap()
+    }
+
+    fn workspace(name: &str) -> octoii_core::catalog::WorkspaceSpec {
+        serde_json::from_value(json!({
+            "id": "project",
+            "name": name,
+            "root_path": "/work",
+            "host_device_id": "0".repeat(64),
+            "sync_scope_id": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn summary_updates_are_keyed_under_catalog_and_live_traffic() {
+        const ROWS: usize = 512;
+        let id = "thread-256".to_owned();
+        let mut previous = Projection::default();
+        previous.threads.insert(id.clone(), Arc::default());
+        let catalog = Arc::make_mut(&mut previous.catalog);
+        catalog
+            .workspaces
+            .insert("project".into(), workspace("Project"));
+        for index in 0..ROWS {
+            let id = format!("thread-{index:03}");
+            let mut thread = summary(&id);
+            thread.workspace_id = Some("project".into());
+            catalog.threads.insert(id, thread);
+        }
+
+        let mut world = ReactiveWorld::new();
+        let scope = world.root_scope();
+        let predicates = Rc::new(Cell::new(0));
+        let subscribers = Rc::new(Cell::new(0));
+        let (bridge, matches, shelves, titles) = {
+            let b = &mut world.build(scope, None);
+            let bridge = Bridge::new(b, &previous);
+            let query = b.signal("  PrOjEcT  ".to_owned());
+            let project = b.signal(ProjectFilter::All);
+            let projects = project_names(b, bridge.catalog);
+            let search = thread_search(b, query, project, projects);
+            let matches = bridge.summaries.read_only().filter_with(b, search, {
+                let predicates = predicates.clone();
+                move |row, search| {
+                    predicates.set(predicates.get() + 1);
+                    ThreadSearch::includes(row, search)
+                }
+            });
+            let shelves = sorted_shelves(b, matches);
+            let titles = previous
+                .catalog
+                .threads
+                .keys()
+                .cloned()
+                .map(|id| {
+                    let subscribers = subscribers.clone();
+                    b.memo(move |r| {
+                        subscribers.set(subscribers.get() + 1);
+                        r.with_row(bridge.summaries, &id, thread_title)
+                    })
+                })
+                .collect::<Vec<_>>();
+            (bridge, matches, shelves, titles)
+        };
+        let r = &mut world.read();
+        assert_eq!(r.len(shelves), ROWS);
+        assert!(titles.iter().all(|title| r.get(*title) == "Thread"));
+        let mut summaries_cursor = r.list_cursor(bridge.summaries);
+        let mut matches_cursor = r.list_cursor(matches);
+        let mut shelves_cursor = r.list_cursor(shelves);
+        assert_eq!(
+            (predicates.replace(0), subscribers.replace(0)),
+            (ROWS, ROWS)
+        );
+
+        let mut changed = previous.clone();
+        Arc::make_mut(&mut changed.catalog)
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .title = "Renamed".into();
+        let start = Instant::now();
+        bridge.apply(&mut world.write(scope, None), &previous, &changed);
+        world.flush_derivations();
+        let elapsed = start.elapsed();
+        assert_eq!(world.read().get(titles[256]), "Renamed");
+        assert_eq!((predicates.replace(0), subscribers.replace(0)), (1, 1));
+        let r = &mut world.read();
+        assert_eq!(
+            r.list_changes(bridge.summaries, &mut summaries_cursor),
+            Changes::Delta(vec![ListDelta::Update(id.clone())])
+        );
+        assert_eq!(
+            r.list_changes(matches, &mut matches_cursor),
+            Changes::Delta(vec![ListDelta::Update(id.clone())])
+        );
+        assert_eq!(
+            r.list_changes(shelves, &mut shelves_cursor),
+            Changes::Delta(vec![])
+        );
+        eprintln!(
+            "{ROWS} summaries, one title change: 1 predicate, 1 subscriber, 1 summary delta, 1 filter delta, 0 shelf deltas in {elapsed:?}"
+        );
+
+        let mut moved = changed.clone();
+        Arc::make_mut(&mut moved.catalog)
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .updated_hlc
+            .physical_ms += 1;
+        let start = Instant::now();
+        bridge.apply(&mut world.write(scope, None), &changed, &moved);
+        world.flush_derivations();
+        let elapsed = start.elapsed();
+        assert_eq!((predicates.replace(0), subscribers.replace(0)), (1, 1));
+        let r = &mut world.read();
+        assert_eq!(r.row(shelves, 0), Some(id.clone()));
+        assert_eq!(
+            r.list_changes(bridge.summaries, &mut summaries_cursor),
+            Changes::Delta(vec![ListDelta::Update(id.clone())])
+        );
+        assert_eq!(
+            r.list_changes(matches, &mut matches_cursor),
+            Changes::Delta(vec![ListDelta::Update(id.clone())])
+        );
+        assert_eq!(
+            r.list_changes(shelves, &mut shelves_cursor),
+            Changes::Delta(vec![ListDelta::Move {
+                key: id.clone(),
+                to: 0
+            }])
+        );
+        eprintln!(
+            "{ROWS} summaries, one timestamp change: 1 predicate, 1 subscriber, 1 summary delta, 1 filter delta, 1 shelf move in {elapsed:?}"
+        );
+
+        let mut catalog_only = moved.clone();
+        let catalog = Arc::make_mut(&mut catalog_only.catalog);
+        catalog.secret_names.insert("secret".into());
+        catalog.workspaces.get_mut("project").unwrap().root_path = "/moved".into();
+        let mut live_only = catalog_only.clone();
+        Arc::make_mut(live_only.threads.get_mut(&id).unwrap())
+            .live
+            .text
+            .push_str("token");
+        live_only.focused_views.insert(id, "terminal".into());
+
+        let start = Instant::now();
+        bridge.apply(&mut world.write(scope, None), &moved, &catalog_only);
+        world.flush_derivations();
+        bridge.apply(&mut world.write(scope, None), &catalog_only, &live_only);
+        world.flush_derivations();
+        let elapsed = start.elapsed();
+        assert_eq!((predicates.get(), subscribers.get()), (0, 0));
+        let r = &mut world.read();
+        assert_eq!(
+            r.list_changes(bridge.summaries, &mut summaries_cursor),
+            Changes::Delta(vec![])
+        );
+        assert_eq!(
+            r.list_changes(matches, &mut matches_cursor),
+            Changes::Delta(vec![])
+        );
+        assert_eq!(
+            r.list_changes(shelves, &mut shelves_cursor),
+            Changes::Delta(vec![])
+        );
+        eprintln!(
+            "{ROWS} summaries, unrelated catalog and live updates: 0 predicates, subscribers, or sidebar list deltas in {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_preserves_tie_order_and_settled_membership_across_changes() {
+        let mut initial = Projection::default();
+        let catalog = Arc::make_mut(&mut initial.catalog);
+        let mut child = summary("c");
+        child.parent_thread_id = Some("b".into());
+        child.workspace_id = Some("project".into());
+        catalog.threads.insert("b".into(), summary("b"));
+        catalog.threads.insert("c".into(), child);
+        catalog
+            .workspaces
+            .insert("project".into(), workspace("Project"));
+
+        let mut world = ReactiveWorld::new();
+        let scope = world.root_scope();
+        let (bridge, query, project, active, settled) = {
+            let b = &mut world.build(scope, None);
+            let bridge = Bridge::new(b, &initial);
+            let query = b.signal(String::new());
+            let project = b.signal(ProjectFilter::All);
+            let projects = project_names(b, bridge.catalog);
+            let search = thread_search(b, query, project, projects);
+            let matches =
+                bridge
+                    .summaries
+                    .read_only()
+                    .filter_with(b, search, ThreadSearch::includes);
+            let threads = sorted_shelves(b, matches);
+            (
+                bridge,
+                query,
+                project,
+                threads.filter(b, |shelf| *shelf == Shelf::Active),
+                threads.filter(b, |shelf| *shelf == Shelf::Settled),
+            )
+        };
+        assert_eq!(world.read().keys(active), ["b", "c"]);
+        assert_eq!(
+            world.read().get_row(bridge.child_counts, &"b".into()),
+            Some(1)
+        );
+
+        let mut inserted = initial.clone();
+        let catalog = Arc::make_mut(&mut inserted.catalog);
+        catalog.threads.insert("a".into(), summary("a"));
+        catalog.threads.get_mut("c").unwrap().parent_thread_id = Some("a".into());
+        bridge.apply(&mut world.write(scope, None), &initial, &inserted);
+        assert_eq!(world.read().keys(active), ["a", "b", "c"]);
+        assert_eq!(world.read().get_row(bridge.child_counts, &"b".into()), None);
+        assert_eq!(
+            world.read().get_row(bridge.child_counts, &"a".into()),
+            Some(1)
+        );
+
+        let mut archived = inserted.clone();
+        let catalog = Arc::make_mut(&mut archived.catalog);
+        catalog.threads.get_mut("c").unwrap().archived = true;
+        catalog.threads.get_mut("b").unwrap().status = ThreadStatus::Running;
+        bridge.apply(&mut world.write(scope, None), &inserted, &archived);
+        assert_eq!(world.read().keys(active), ["b", "a"]);
+        assert_eq!(world.read().keys(settled), ["c"]);
+        assert_eq!(world.read().get_row(bridge.child_counts, &"a".into()), None);
+
+        world.write(scope, None).set(query, " PROJECT ".into());
+        assert_eq!(world.read().len(active), 0);
+        assert_eq!(world.read().keys(settled), ["c"]);
+        let mut renamed = archived.clone();
+        Arc::make_mut(&mut renamed.catalog)
+            .workspaces
+            .get_mut("project")
+            .unwrap()
+            .name = "Renamed".into();
+        bridge.apply(&mut world.write(scope, None), &archived, &renamed);
+        assert_eq!(world.read().len(settled), 0);
+
+        let mut w = world.write(scope, None);
+        w.set(query, String::new());
+        w.set(project, ProjectFilter::Unassigned);
+        assert_eq!(w.keys(active), ["b", "a"]);
+        assert_eq!(w.len(settled), 0);
+        w.set(project, ProjectFilter::Workspace("project".into()));
+        assert_eq!(w.keys(settled), ["c"]);
+
+        let mut removed = renamed.clone();
+        let threads = &mut Arc::make_mut(&mut removed.catalog).threads;
+        threads.remove("a");
+        threads.remove("c");
+        bridge.apply(&mut w, &renamed, &removed);
+        assert_eq!(w.keys(bridge.summaries), ["b"]);
+        assert_eq!(w.len(settled), 0);
+    }
+}

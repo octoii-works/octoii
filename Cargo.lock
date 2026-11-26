@@ -4933,6 +4933,7 @@ dependencies = [
  "octoii-runtime",
  "octoii-ui",
  "serde_json",
+ "siphon-db",
  "tempfile",
  "tokio",
 ]

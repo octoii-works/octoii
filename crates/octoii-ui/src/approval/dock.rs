@@ -5,12 +5,21 @@ use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, Size, button, button_part, markdown::markdown, popover, text_area, text_field,
 };
-use octoii_core::{
-    agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResolution, ToolEffectInput},
-    llm::ToolCall,
-};
+use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
-use crate::{App, theme::WELL, thread::code_block};
+use super::{
+    RequestKey, answer_text, arguments_json, can_always, nonblank_argument, shortcut_decision,
+    tool_action,
+};
+use crate::{
+    App,
+    design::{
+        code::code_block,
+        surface::themed_color,
+        tokens::{RADIUS_LG, SPACE_2, SPACE_4},
+    },
+    theme::WELL,
+};
 
 pub(crate) fn ask_dock(
     b: &mut BuildCx<'_>,
@@ -20,8 +29,10 @@ pub(crate) fn ask_dock(
 ) -> El {
     let approval = Approval {
         app,
-        thread: thread.to_owned(),
-        request: request.id,
+        key: RequestKey {
+            thread: thread.to_owned(),
+            request: request.id,
+        },
         text: b.signal(String::new()),
         submitting: b.signal(false).into(),
     };
@@ -34,8 +45,7 @@ pub(crate) fn ask_dock(
 #[derive(Clone)]
 struct Approval {
     app: App,
-    thread: String,
-    request: String,
+    key: RequestKey,
     text: Signal<String>,
     submitting: Binding<bool>,
 }
@@ -49,46 +59,22 @@ enum Answer {
 
 impl Approval {
     fn submit(&self, w: &mut WriteCx<'_>, decision: ApprovalDecision, content: Answer) -> bool {
-        let current = w.read(|r| {
-            !self.submitting.get(r)
-                && self.app.data.thread(r, &self.thread).is_some_and(|thread| {
-                    thread
-                        .pending_approval
-                        .as_ref()
-                        .is_some_and(|request| request.id == self.request)
-                })
-        });
+        let current = w.read(|r| !self.submitting.get(r) && self.key.is_current(r, self.app));
         if !current {
             return false;
         }
         let answer = match content {
             Answer::Omit => None,
-            Answer::Optional | Answer::Required => w.with(self.text, |text| {
-                let text = text.trim();
-                (!text.is_empty()).then(|| text.to_owned())
-            }),
+            Answer::Optional | Answer::Required => w.with(self.text, |text| answer_text(text)),
         };
         if matches!(content, Answer::Required) && answer.is_none() {
             return false;
         }
         self.submitting.set(w, true);
-        let runtime = self.app.runtime(w);
-        let resolution = ApprovalResolution {
-            id: self.request.clone(),
-            decision,
-            answer,
-        };
-        let thread = self.thread.clone();
-        let app = self.app;
         let submitting = self.submitting;
-        w.spawn_in(app.scope, "Resolve approval", move |task| async move {
-            if let Err(error) = runtime.resolve_approval(&thread, resolution).await {
-                task.write(|w| {
-                    if submitting.is_alive(w) {
-                        submitting.set(w, false);
-                    }
-                    app.report(w, error);
-                });
+        self.key.dispatch(w, self.app, decision, answer, move |w| {
+            if submitting.is_alive(w) {
+                submitting.set(w, false);
             }
         });
         true
@@ -125,7 +111,7 @@ impl Approval {
 fn question(b: &mut BuildCx<'_>, approval: Approval, prompt: &str) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
-    card("Question", icons::MESSAGE_SQUARE)
+    card(approval.app, "Question", icons::MESSAGE_SQUARE)
         .child(
             markdown(b, prompt)
                 .test_id("ask-prompt")
@@ -173,7 +159,7 @@ fn permission(
 ) -> El {
     let title = match calls {
         [] => "Allow this request?".to_owned(),
-        [call] => prompt(&call.call),
+        [call] => prompt(call),
         _ => format!("Allow these {} actions?", calls.len()),
     };
     let mut preview = col()
@@ -182,11 +168,11 @@ fn permission(
         .max_h(180.0)
         .overflow_y(Overflow::Scroll);
     for (index, call) in calls.iter().enumerate() {
-        let title = (calls.len() > 1).then(|| prompt(&call.call));
+        let title = (calls.len() > 1).then(|| prompt(call));
         preview = preview.child(effect(b, &approval, index, call, title));
     }
     let submitting = approval.submitting;
-    card(title, icons::SHIELD_QUESTION_MARK)
+    card(approval.app, title, icons::SHIELD_QUESTION_MARK)
         .child(preview)
         .children(
             review
@@ -254,7 +240,7 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     let open = b.signal(false);
     let submitting = approval.submitting;
     let approval = approval.clone();
-    let in_project = calls.iter().all(|call| call.workspace_id.is_some());
+    let in_project = can_always(calls);
     let trigger = button_part(
         el().child(icon(icons::ELLIPSIS.into()).size(14.0).a11y_hidden()),
         Size::Sm,
@@ -307,19 +293,18 @@ fn shortcuts(
     calls: &[ToolEffectInput],
 ) -> impl Fn(&mut WriteCx<'_>, &KeyEvent) -> bool + 'static {
     let approval = approval.clone();
-    let thread = (!calls.is_empty()).then_some(ApprovalDecision::ForThread);
-    move |w, event| {
-        if event.repeat || !event.modifiers.difference(Modifiers::SHIFT).is_empty() {
-            return false;
+    let has_calls = !calls.is_empty();
+    move |w, event| match shortcut_decision(event) {
+        Some(ApprovalDecision::Approve) => {
+            approval.submit(w, ApprovalDecision::Approve, Answer::Omit)
         }
-        match event.key {
-            Key::Char('y' | 'Y') => approval.submit(w, ApprovalDecision::Approve, Answer::Omit),
-            Key::Char('n' | 'N') => approval.submit(w, ApprovalDecision::Deny, Answer::Optional),
-            Key::Char('a' | 'A') => {
-                thread.is_some_and(|decision| approval.submit(w, decision, Answer::Omit))
-            }
-            _ => false,
+        Some(ApprovalDecision::Deny) => {
+            approval.submit(w, ApprovalDecision::Deny, Answer::Optional)
         }
+        Some(ApprovalDecision::ForThread) if has_calls => {
+            approval.submit(w, ApprovalDecision::ForThread, Answer::Omit)
+        }
+        _ => false,
     }
 }
 
@@ -330,15 +315,14 @@ fn effect(
     input: &ToolEffectInput,
     title: Option<String>,
 ) -> El {
-    let call = &input.call;
-    let command = call_field(call, "command").or_else(|| call_field(call, "line"));
+    let command = nonblank_argument(input, "command").or_else(|| nonblank_argument(input, "line"));
     let target = ["path", "url", "target", "title", "id", "query"]
         .into_iter()
-        .find_map(|key| call_field(call, key));
+        .find_map(|key| nonblank_argument(input, key));
     let cwd = working_directory(b, approval.app, input);
     let expanded = b.signal(false);
     let details_id = format!("ask-effect-{index}-details");
-    let arguments = serde_json::to_string_pretty(&call.arguments).expect("tool arguments are JSON");
+    let arguments = arguments_json(input);
     let mut preview = col()
         .test_id(format!("ask-effect-{index}"))
         .min_w(0.0)
@@ -349,8 +333,8 @@ fn effect(
             .child(el().h(1.0).mb(3.0).bg(ColorToken::Border).a11y_hidden());
     }
     preview = preview.children(title.map(|title| text(title).text_size(12.0).text_weight(500)));
-    let terminal_input = match (call.name.as_str(), call_field(call, "action")) {
-        ("terminal", Some("write")) => call_field(call, "data"),
+    let terminal_input = match tool_action(input) {
+        ("terminal", Some("write")) => nonblank_argument(input, "data"),
         _ => None,
     };
     if let Some(command) = command.or(terminal_input) {
@@ -383,7 +367,7 @@ fn effect(
         );
     }
     let app = approval.app;
-    let tool = call.name.clone();
+    let tool = input.call.name.clone();
     preview
         .child(
             button_part(
@@ -432,16 +416,8 @@ fn effect(
         ))
 }
 
-fn call_field<'a>(call: &'a ToolCall, key: &str) -> Option<&'a str> {
-    call.arguments
-        .get(key)?
-        .as_str()
-        .filter(|value| !value.trim().is_empty())
-}
-
 fn working_directory(b: &mut BuildCx<'_>, app: App, input: &ToolEffectInput) -> Option<String> {
-    let call = &input.call;
-    let cwd = call_field(call, "cwd");
+    let cwd = nonblank_argument(input, "cwd");
     let root = input.workspace_id.as_ref().and_then(|id| {
         b.read(|r| {
             r.with(app.data.catalog, |catalog| {
@@ -459,9 +435,8 @@ fn working_directory(b: &mut BuildCx<'_>, app: App, input: &ToolEffectInput) -> 
     }
 }
 
-fn prompt(call: &ToolCall) -> String {
-    let name = call.name.as_str();
-    match (name, call_field(call, "action")) {
+fn prompt(input: &ToolEffectInput) -> String {
+    match tool_action(input) {
         ("shell", Some("run") | None) => "Run this command?".into(),
         ("shell", Some("cancel")) => "Cancel this command?".into(),
         ("terminal", Some("open")) => "Open a terminal?".into(),
@@ -478,35 +453,37 @@ fn prompt(call: &ToolCall) -> String {
     }
 }
 
-fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
+fn card(app: App, title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
     col()
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())
         .min_w(0.0)
-        .gap(7.0)
-        .p(16.0)
-        .rounded(RadiusToken::Lg)
+        .gap(SPACE_2)
+        .p(SPACE_4)
+        .rounded(RADIUS_LG)
         .border(1.0)
-        .border_color(ColorToken::Border)
-        .bg(WELL)
+        .border_color(move |r: &mut ReadCx<'_>| {
+            app.color(r, ColorToken::Border).multiply_alpha(0.8)
+        })
+        .bg(themed_color(app, WELL))
         .child(
             row()
                 .align(AlignItems::Center)
-                .gap(8.0)
+                .gap(SPACE_2)
                 .child(
                     icon(glyph.into())
                         .size(15.0)
                         .shrink(0.0)
-                        .text_color(ColorToken::Warning)
+                        .text_color(themed_color(app, ColorToken::Warning))
                         .a11y_hidden(),
                 )
                 .child(
                     text(title)
                         .min_w(0.0)
                         .text_wrap(TextWrap::Words)
-                        .text_size(13.0)
+                        .text_size(13.5)
                         .text_weight(500),
                 ),
         )

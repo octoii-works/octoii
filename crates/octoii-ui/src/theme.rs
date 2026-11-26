@@ -21,7 +21,7 @@ pub const POPOVER: ColorToken = ColorToken::custom("popover");
 
 pub(crate) const MIN_FONT_SIZE: u16 = 8;
 pub(crate) const MAX_FONT_SIZE: u16 = 32;
-const DEFAULT_UI_FONT_SIZE: u16 = 14;
+const DEFAULT_UI_FONT_SIZE: u16 = 13;
 
 const CUSTOM: [ColorToken; 7] = [
     SIDEBAR,
@@ -156,10 +156,10 @@ impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
-            light: ThemePreset::ChatGPT.spec(ThemeVariant::Light),
-            dark: ThemePreset::ChatGPT.spec(ThemeVariant::Dark),
+            light: ThemePreset::Default.spec(ThemeVariant::Light),
+            dark: ThemePreset::Default.spec(ThemeVariant::Dark),
             ui_font_size: DEFAULT_UI_FONT_SIZE,
-            content_font_size: 15,
+            content_font_size: 14,
             code_font_size: 12,
             reduce_motion: ReduceMotion::System,
             separate_modes: false,
@@ -214,8 +214,7 @@ impl ThemeSettings {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThemePreset {
-    ChatGPT,
-    Codex,
+    Default,
     GitHub,
     Linear,
     Notion,
@@ -227,9 +226,8 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 10] = [
-        Self::ChatGPT,
-        Self::Codex,
+    pub const ALL: [Self; 9] = [
+        Self::Default,
         Self::GitHub,
         Self::Linear,
         Self::Notion,
@@ -242,8 +240,7 @@ impl ThemePreset {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ChatGPT => "ChatGPT",
-            Self::Codex => "Codex",
+            Self::Default => "Default",
             Self::GitHub => "GitHub",
             Self::Linear => "Linear",
             Self::Notion => "Notion",
@@ -258,10 +255,8 @@ impl ThemePreset {
     pub fn spec(self, variant: ThemeVariant) -> CodexThemeSpec {
         use ThemeVariant::{Dark, Light};
         let (code, surface, ink, accent) = match (self, variant) {
-            (Self::ChatGPT, Light) => ("codex", "#ffffff", "#1a1c1f", "#3a83f7"),
-            (Self::ChatGPT, Dark) => ("codex", "#181818", "#ffffff", "#3a83f7"),
-            (Self::Codex, Light) => ("codex-light", "#ffffff", "#171717", "#0169cc"),
-            (Self::Codex, Dark) => ("codex-dark", "#181818", "#f3f3f3", "#3898ff"),
+            (Self::Default, Light) => ("codex", "#ffffff", "#1a1c1f", "#3a83f7"),
+            (Self::Default, Dark) => ("codex", "#181818", "#ffffff", "#3a83f7"),
             (Self::GitHub, Light) => ("github-light", "#ffffff", "#1f2328", "#0969da"),
             (Self::GitHub, Dark) => ("github-dark", "#0d1117", "#e6edf3", "#58a6ff"),
             (Self::Linear, Light) => ("linear-light", "#ffffff", "#24252a", "#5e6ad2"),
@@ -280,13 +275,13 @@ impl ThemePreset {
             (Self::Solarized, Dark) => ("solarized-dark", "#002b36", "#b1c3c5", "#48a9e6"),
         };
         let (added, removed, skill, contrast) = match (self, variant) {
-            (Self::ChatGPT, Light) => ("#00a240", "#ba2623", "#924ff7", 45),
-            (Self::ChatGPT, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 60),
+            (Self::Default, Light) => ("#00a240", "#ba2623", "#924ff7", 45),
+            (Self::Default, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 60),
             (_, Light) => ("#1a7f37", "#cf222e", "#7c3aed", 50),
             (_, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 50),
         };
         let (accent_source, opaque_windows) = match self {
-            Self::ChatGPT => (Some("chatgpt".into()), false),
+            Self::Default => (Some("chatgpt".into()), false),
             _ => (None, true),
         };
         CodexThemeSpec {
@@ -573,14 +568,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chatgpt_preset_matches_the_official_clipboard_bytes() {
+    fn default_preset_matches_the_official_clipboard_bytes() {
         let light = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":45,"fonts":{"code":null,"ui":null},"ink":"#1a1c1f","opaqueWindows":false,"semanticColors":{"diffAdded":"#00a240","diffRemoved":"#ba2623","skill":"#924ff7"},"surface":"#ffffff"},"variant":"light"}"##;
         let dark = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":60,"fonts":{"code":null,"ui":null},"ink":"#ffffff","opaqueWindows":false,"semanticColors":{"diffAdded":"#40c977","diffRemoved":"#fa423e","skill":"#ad7bf9"},"surface":"#181818"},"variant":"dark"}"##;
 
         let defaults = ThemeSettings::default();
         for (variant, original) in [(ThemeVariant::Light, light), (ThemeVariant::Dark, dark)] {
             let parsed = parse_codex_theme(original).unwrap();
-            assert_eq!(parsed, ThemePreset::ChatGPT.spec(variant));
+            assert_eq!(parsed, ThemePreset::Default.spec(variant));
             assert_eq!(defaults.active(variant), &parsed);
             assert_eq!(export_codex_theme(&parsed).as_bytes(), original.as_bytes());
         }
@@ -663,7 +658,7 @@ mod tests {
                 saved.content_font_size,
                 saved.code_font_size
             ),
-            (14, 15, 12)
+            (13, 14, 12)
         );
         assert_eq!(saved.reduce_motion, ReduceMotion::System);
         assert_eq!(saved.diff_markers, DiffMarkers::Color);
@@ -684,11 +679,11 @@ mod tests {
 
     #[test]
     fn invalid_colors_and_contrast_are_rejected() {
-        let spec = ThemePreset::Codex.spec(ThemeVariant::Light);
+        let spec = ThemePreset::Default.spec(ThemeVariant::Light);
         let json = export_codex_theme(&spec);
         assert!(parse_codex_theme(&json.replace("#ffffff", "#fff")).is_err());
-        assert!(parse_codex_theme(&json.replace("#cf222e", "#cf22zg")).is_err());
-        assert!(parse_codex_theme(&json.replace("\"contrast\":50", "\"contrast\":101")).is_err());
+        assert!(parse_codex_theme(&json.replace("#ba2623", "#ba26zg")).is_err());
+        assert!(parse_codex_theme(&json.replace("\"contrast\":45", "\"contrast\":101")).is_err());
     }
 
     #[test]
@@ -699,7 +694,7 @@ mod tests {
         assert_eq!(settings.active(ThemeVariant::Light), &light);
         assert_eq!(
             settings.active(ThemeVariant::Dark),
-            &ThemePreset::ChatGPT.spec(ThemeVariant::Dark)
+            &ThemePreset::Default.spec(ThemeVariant::Dark)
         );
         settings.appearance = AppearanceMode::Light;
         assert_eq!(settings.active(ThemeVariant::Dark), &light);
@@ -719,10 +714,10 @@ mod tests {
             (70, 70)
         );
         settings.separate_modes = true;
-        settings.select_preset(ThemePreset::ChatGPT, ThemeVariant::Dark);
+        settings.select_preset(ThemePreset::Default, ThemeVariant::Dark);
         assert_eq!(
             settings.light,
-            ThemePreset::ChatGPT.spec(ThemeVariant::Light)
+            ThemePreset::Default.spec(ThemeVariant::Light)
         );
         assert_eq!(settings.dark.palette.contrast, 70);
         assert_eq!(settings.dark.palette.surface, "#2e3440");
@@ -738,7 +733,7 @@ mod tests {
 
     #[test]
     fn contrast_changes_chrome_and_preserves_imported_semantic_colors() {
-        let mut spec = ThemePreset::Codex.spec(ThemeVariant::Dark);
+        let mut spec = ThemePreset::Default.spec(ThemeVariant::Dark);
         spec.palette.contrast = 0;
         let low = spec.theme();
         spec.palette.contrast = 100;
