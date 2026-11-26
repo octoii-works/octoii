@@ -8,14 +8,17 @@ description = "Octoii v2 always-on headless execution node and RemoteExec host."
 
 [dependencies]
 axum = "0.8"
+url = "2.5"
 async-trait = "0.1"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 hex = "0.4"
 octoii-core.workspace = true
-octoii-edge.workspace = true
-octoii-tools.workspace = true
+octoii-runtime.workspace = true
+octoii-ext-host.workspace = true
+octoii-edge = { workspace = true, features = ["host"] }
+octoii-ext-std.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls-pemfile = "2"

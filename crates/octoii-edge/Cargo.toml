@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii v2 edge sync and RemoteExec transport bridge (Cloudflare DO/R2 compatible + peer sync)."
 
+[features]
+default = []
+host = ["dep:axum", "dep:clap"]
+
 [dependencies]
 async-lock = "3"
 blake3.workspace = true
@@ -15,8 +19,8 @@ siphon-store.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-axum = { version = "0.8", features = ["ws"] }
-clap.workspace = true
+axum = { version = "0.8", features = ["ws"], optional = true }
+clap = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
@@ -34,3 +38,8 @@ siphon-durable.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "octoii-hub"
+path = "src/bin/octoii-hub.rs"
+required-features = ["host"]

@@ -119,8 +119,8 @@ pub(crate) async fn matched_signals(
         .filter(|thread| !thread.archived)
     {
         let scope = profile.scope(thread.scope_id)?;
-        let snapshot = scope.snapshot().await?;
-        let Some(value) = scope.get(&snapshot, STATE).await? else {
+        let snapshot = scope.reader().snapshot().await?;
+        let Some(value) = scope.reader().get(&snapshot, STATE).await? else {
             continue;
         };
         let state: AgentState = decode(value.as_ref())?;

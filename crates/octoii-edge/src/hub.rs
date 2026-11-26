@@ -45,6 +45,7 @@ impl HubCredential {
         };
         let mut proof = SignedRefHead {
             version: SignedRefHead::VERSION,
+            kind: siphon_store::RefHeadKind::Canonical,
             scope_id: scope,
             epoch: 0,
             seq: 0,
@@ -507,6 +508,7 @@ mod tests {
         let store = MemStore::new();
         let mut previous = SignedRefHead {
             version: SignedRefHead::VERSION,
+            kind: siphon_store::RefHeadKind::Canonical,
             scope_id: scope,
             epoch: 1,
             seq: 0,

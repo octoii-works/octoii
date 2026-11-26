@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use siphon_db::{
-    DerivedIndex, FlatStateIndex, GcsFilterIndex, GcsParams, KeyDiff, KeyRange, Scope,
-    TrigramIndex, WorkPool,
+    DerivedIndex, FlatStateIndex, GcsFilterIndex, GcsParams, KeyDiff, KeyRange, ScopeReader,
+    TrigramIndex,
 };
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
@@ -64,8 +64,8 @@ impl SearchIndex {
         }
     }
 
-    pub async fn load<C, R, A, K, W>(
-        scope: &Scope<C, R, A, K, W>,
+    pub async fn load<C, R, A, K>(
+        scope: &ScopeReader<C, R, A, K>,
         source: SearchScope,
         params: GcsParams,
     ) -> siphon_db::Result<Self>
@@ -74,11 +74,10 @@ impl SearchIndex {
         R: RefStore,
         A: AuthVerifier,
         K: ScopeKeyResolver,
-        W: WorkPool,
     {
         let snapshot = scope.snapshot().await?;
         let mut index = Self::new(source, params);
-        index.apply_range(scope.read_range(&snapshot, source.range()).await?);
+        index.apply_range(scope.range(&snapshot, source.range()).await?);
         Ok(index)
     }
 
@@ -156,6 +155,10 @@ fn thread_text(event: ThreadEvent) -> Option<String> {
                 .iter()
                 .filter_map(|part| match part {
                     MessagePart::Text(text) => Some(text.as_str()),
+                    MessagePart::Content(crate::llm::InputContent::InputText { text }) => {
+                        Some(text.as_str())
+                    }
+                    MessagePart::Content(_) => None,
                     MessagePart::ViewRef(reference) => match &reference.evidence {
                         ViewEvidence::Text { snippet } => Some(snippet.as_str()),
                         ViewEvidence::Snapshot { .. } => reference.note.as_deref(),
@@ -167,7 +170,7 @@ fn thread_text(event: ThreadEvent) -> Option<String> {
         ThreadEvent::AssistantTurn(turn) => Some(turn.text),
         ThreadEvent::ViewUpdated { title, .. } => Some(title),
         ThreadEvent::WatchTriggered { reason, .. } => Some(reason),
-        ThreadEvent::CompactionCheckpoint { summary, .. }
+        ThreadEvent::CompactionRecap { summary, .. }
         | ThreadEvent::InterruptNotice { summary, .. }
         | ThreadEvent::TurnFailed { summary } => Some(summary),
         _ => None,

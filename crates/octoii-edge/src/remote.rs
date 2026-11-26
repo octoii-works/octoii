@@ -1,3 +1,4 @@
+#[cfg(feature = "host")]
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
 use std::io::{self, Read, Write};
@@ -8,31 +9,39 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+#[cfg(feature = "host")]
+use rustls::{ServerConfig, ServerConnection};
 use siphon_sandbox::remote::{
     MAX_REMOTE_DATA_LEN, MAX_REMOTE_FRAME_LEN, RemoteError, RemoteFrame, RemoteOutput,
     RemoteRequest, RemoteResponse,
 };
 use siphon_sandbox::{
-    ChildProcess, CommandSpec, Executor, GrepMatch, ProcessExit, ProcessIdentity, PtyProcess,
-    PtySize, Result, SandboxError,
+    ChildProcess, CommandSpec, Executor, GrepMatch, ProcessExit, ProcessIdentity, PtyControl,
+    PtyProcess, PtyReader, PtySize, Result, SandboxError,
 };
+#[cfg(feature = "host")]
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+#[cfg(feature = "host")]
 use tokio::sync::Semaphore;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "host")]
 const MAX_PROCESSES: usize = 64;
+#[cfg(feature = "host")]
 const MAX_SESSIONS: usize = 64;
 const READY: &[u8] = b"octoii-remote-exec/v1";
 
 /// A workspace endpoint over mutual TLS. The supplied TLS configuration
 /// determines which client certificates may act on this workspace.
+#[cfg(feature = "host")]
 pub struct RemoteExecServer<E> {
     executor: Arc<E>,
     tls: Arc<ServerConfig>,
 }
 
+#[cfg(feature = "host")]
 impl<E: Executor + Send + Sync + 'static> RemoteExecServer<E> {
     pub fn new(executor: E, tls: ServerConfig) -> Self {
         Self {
@@ -70,6 +79,7 @@ fn configure(socket: &TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host")]
 fn serve_connection<E: Executor>(
     socket: TcpStream,
     tls: Arc<ServerConfig>,
@@ -147,41 +157,47 @@ fn read_frame(stream: &mut impl Read) -> Result<Option<RemoteFrame>> {
     Ok(Some(RemoteFrame::decode(frame.into())?))
 }
 
+#[cfg(feature = "host")]
 type ProcessKey = (u32, u64);
 
+#[cfg(feature = "host")]
 fn process_key(process: ProcessIdentity) -> ProcessKey {
     (process.pid, process.start_time)
 }
 
-enum Process<P, T> {
+#[cfg(feature = "host")]
+enum Process<P, R, T> {
     Command(P),
-    Pty(T),
+    Pty(R, T),
 }
 
-impl<P: ChildProcess, T: PtyProcess> Process<P, T> {
+#[cfg(feature = "host")]
+impl<P: ChildProcess, R: PtyReader, T: PtyControl> Process<P, R, T> {
     fn child(&mut self) -> &mut dyn ChildProcess {
         match self {
             Self::Command(child) => child,
-            Self::Pty(child) => child,
+            Self::Pty(_, child) => child,
         }
     }
 
     fn pty(&mut self) -> Result<&mut T> {
         match self {
-            Self::Pty(pty) => Ok(pty),
+            Self::Pty(_, pty) => Ok(pty),
             Self::Command(_) => Err(SandboxError::Unsupported(
-                "piped command I/O is unavailable in Siphon v0.0.1",
+                "piped command I/O is unavailable in Siphon v0.0.3",
             )),
         }
     }
 }
 
-struct ProcessSession<P: ChildProcess, T: PtyProcess> {
-    children: HashMap<ProcessKey, Process<P, T>>,
+#[cfg(feature = "host")]
+struct ProcessSession<P: ChildProcess, R: PtyReader, T: PtyControl> {
+    children: HashMap<ProcessKey, Process<P, R, T>>,
     terminated: VecDeque<(ProcessKey, ProcessExit)>,
 }
 
-impl<P: ChildProcess, T: PtyProcess> Default for ProcessSession<P, T> {
+#[cfg(feature = "host")]
+impl<P: ChildProcess, R: PtyReader, T: PtyControl> Default for ProcessSession<P, R, T> {
     fn default() -> Self {
         Self {
             children: HashMap::new(),
@@ -190,7 +206,8 @@ impl<P: ChildProcess, T: PtyProcess> Default for ProcessSession<P, T> {
     }
 }
 
-impl<P: ChildProcess, T: PtyProcess> Drop for ProcessSession<P, T> {
+#[cfg(feature = "host")]
+impl<P: ChildProcess, R: PtyReader, T: PtyControl> Drop for ProcessSession<P, R, T> {
     fn drop(&mut self) {
         for child in self.children.values_mut() {
             let _ = child.child().terminate();
@@ -198,10 +215,11 @@ impl<P: ChildProcess, T: PtyProcess> Drop for ProcessSession<P, T> {
     }
 }
 
-impl<P: ChildProcess, T: PtyProcess> ProcessSession<P, T> {
+#[cfg(feature = "host")]
+impl<P: ChildProcess, R: PtyReader, T: PtyControl> ProcessSession<P, R, T> {
     async fn dispatch(
         &mut self,
-        executor: &impl Executor<Process = P, Pty = T>,
+        executor: &impl Executor<Process = P, PtyReader = R, PtyControl = T>,
         request: RemoteRequest,
     ) -> Result<RemoteResponse> {
         match request {
@@ -215,9 +233,10 @@ impl<P: ChildProcess, T: PtyProcess> ProcessSession<P, T> {
             }
             RemoteRequest::OpenPty { command, size } => {
                 self.reserve_process()?;
-                let pty = executor.open_pty(command, size).await?;
-                let id = pty.identity();
-                self.children.insert(process_key(id), Process::Pty(pty));
+                let (reader, control) = executor.open_pty(command, size).await?.into_parts();
+                let id = control.identity();
+                self.children
+                    .insert(process_key(id), Process::Pty(reader, control));
                 Ok(RemoteResponse::Started(id))
             }
             RemoteRequest::ReadFile(path) => {
@@ -240,14 +259,27 @@ impl<P: ChildProcess, T: PtyProcess> ProcessSession<P, T> {
                 stream: RemoteOutput::Pty,
                 max_bytes,
             } => {
-                let pty = self.process(process)?.pty()?;
+                let Process::Pty(reader, _) = self.process(process)? else {
+                    return Err(SandboxError::Invalid("process is not a terminal"));
+                };
                 let mut output = vec![0; max_bytes as usize];
-                let count = pty.read(&mut output)?;
+                let count = match reader.read_timeout(&mut output, Duration::from_millis(25)) {
+                    Ok(count) => count,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        return Ok(RemoteResponse::Running);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 output.truncate(count);
                 Ok(RemoteResponse::Output(output.into()))
             }
             RemoteRequest::ReadOutput { .. } | RemoteRequest::CloseInput(_) => Err(
-                SandboxError::Unsupported("piped command I/O is unavailable in Siphon v0.0.1"),
+                SandboxError::Unsupported("piped command I/O is unavailable in Siphon v0.0.3"),
             ),
             RemoteRequest::WriteInput { process, bytes } => {
                 let count = self.process(process)?.pty()?.write(&bytes)?;
@@ -300,7 +332,7 @@ impl<P: ChildProcess, T: PtyProcess> ProcessSession<P, T> {
         Ok(())
     }
 
-    fn process(&mut self, id: ProcessIdentity) -> Result<&mut Process<P, T>> {
+    fn process(&mut self, id: ProcessIdentity) -> Result<&mut Process<P, R, T>> {
         self.children
             .get_mut(&process_key(id))
             .ok_or(SandboxError::ProcessChanged)
@@ -446,16 +478,26 @@ fn expected<T>(value: Option<T>) -> Result<T> {
 
 impl Executor for RemoteExecutor {
     type Process = RemoteChild;
-    type Pty = RemotePty;
+    type PtyReader = RemotePtyReader;
+    type PtyControl = RemotePty;
 
     async fn spawn_cmd(&self, command: CommandSpec) -> Result<Self::Process> {
         self.start_process(RemoteRequest::SpawnCmd(command)).await
     }
 
-    async fn open_pty(&self, command: CommandSpec, size: PtySize) -> Result<Self::Pty> {
-        self.start_process(RemoteRequest::OpenPty { command, size })
-            .await
-            .map(RemotePty)
+    async fn open_pty(
+        &self,
+        command: CommandSpec,
+        size: PtySize,
+    ) -> Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
+        let child = self
+            .start_process(RemoteRequest::OpenPty { command, size })
+            .await?;
+        let reader = RemotePtyReader {
+            executor: self.clone(),
+            id: child.id,
+        };
+        Ok(PtyProcess::new(reader, RemotePty(child)))
     }
 
     async fn read_file(&self, path: &Path) -> Result<Bytes> {
@@ -592,17 +634,21 @@ impl ChildProcess for RemotePty {
     }
 }
 
-impl Read for RemotePty {
+pub struct RemotePtyReader {
+    executor: RemoteExecutor,
+    id: ProcessIdentity,
+}
+
+impl Read for RemotePtyReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
         }
         let max_bytes = output.len().min(MAX_REMOTE_DATA_LEN);
         let response = self
-            .0
             .executor
             .request_blocking(RemoteRequest::ReadOutput {
-                process: self.identity(),
+                process: self.id,
                 stream: RemoteOutput::Pty,
                 max_bytes: max_bytes as u32,
             })
@@ -612,10 +658,27 @@ impl Read for RemotePty {
                 output[..bytes.len()].copy_from_slice(&bytes);
                 Ok(bytes.len())
             }
+            RemoteResponse::Running => Err(io::ErrorKind::WouldBlock.into()),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid RemoteExec PTY output",
             )),
+        }
+    }
+}
+
+impl PtyReader for RemotePtyReader {
+    fn read_timeout(&mut self, output: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.read(output) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                result => return result,
+            }
         }
     }
 }
@@ -656,7 +719,7 @@ impl Write for RemotePty {
     }
 }
 
-impl PtyProcess for RemotePty {
+impl PtyControl for RemotePty {
     fn resize(&mut self, size: PtySize) -> Result<()> {
         let response = self.0.executor.request_blocking(RemoteRequest::Resize {
             process: self.identity(),
@@ -666,7 +729,7 @@ impl PtyProcess for RemotePty {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, feature = "host", any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer,
@@ -777,14 +840,20 @@ mod tests {
                 env: Default::default(),
                 cwd: Some(root),
             };
-            let mut pty = client
+            let pty = client
                 .open_pty(command, PtySize { rows: 20, cols: 80 })
                 .await
                 .unwrap();
             let mut output = [0; 5];
-            pty.read_exact(&mut output).unwrap();
+            let (mut reader, mut control) = pty.into_parts();
+            let mut offset = 0;
+            while offset < output.len() {
+                offset += reader
+                    .read_timeout(&mut output[offset..], Duration::from_secs(2))
+                    .unwrap();
+            }
             assert_eq!(&output, b"hello");
-            assert_eq!(pty.wait().unwrap().code, Some(0));
+            assert_eq!(control.wait().unwrap().code, Some(0));
         };
         tokio::select! {
             result = server.serve(listener) => panic!("RemoteExec server stopped: {result:?}"),

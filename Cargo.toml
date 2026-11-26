@@ -1,9 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/octoii-script",
+    "crates/octoii-shell",
     "crates/octoii-core",
-    "crates/octoii-tools",
+    "crates/octoii-ext-std",
+    "crates/octoii-ext-host",
     "crates/octoii-edge",
+    "crates/octoii-runtime",
     "crates/octoii-daemon",
     "apps/octoii-cli",
 ]
@@ -15,17 +19,24 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Siphon v0.0.1 substrate (standard Cargo git tag; never vendored)
-siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
-siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
-siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
-siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
-siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1" }
+# Siphon v0.0.3 substrate (standard Cargo git tag; never vendored)
+siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+
+# Model vocabulary, catalogue and provider drivers
+octoii-ai = "0.0.2"
 
 # Workspace crates
+octoii-script = { path = "crates/octoii-script" }
+octoii-shell = { path = "crates/octoii-shell" }
+octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
-octoii-tools = { path = "crates/octoii-tools" }
-octoii-edge = { path = "crates/octoii-edge" }
+octoii-ext-std = { path = "crates/octoii-ext-std" }
+octoii-edge = { path = "crates/octoii-edge", default-features = false }
+octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }
 
 # Pure-Rust ecosystem crates

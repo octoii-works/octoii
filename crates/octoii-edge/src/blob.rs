@@ -25,13 +25,13 @@ impl<'a, S: ChunkStore + Clone> HubBlobAccess<'a, S> {
 
     /// Upload all ciphertext addressed by this capability before publishing a
     /// scope head that references it.
-    pub async fn upload_blob(&self, cap: BlobCap, crypto: &ChunkCrypto) -> Result<()> {
+    pub async fn upload_blob(&self, cap: &BlobCap, crypto: &ChunkCrypto) -> Result<()> {
         let ids: Vec<_> = BlobStore::new(&self.reader, crypto)
             .reachable_ids(cap)
             .await?
             .into_iter()
             .collect();
-        let _pin = self.local.pin_batch(&ids)?;
+        let _pin = self.local.pin_batch(&ids).await?;
         self.hub.lock().await.upload(self.local, &ids).await
     }
 
@@ -39,7 +39,7 @@ impl<'a, S: ChunkStore + Clone> HubBlobAccess<'a, S> {
     /// Siphon authenticates and decrypts the result on the local device.
     pub async fn read_blob_range(
         &self,
-        cap: BlobCap,
+        cap: &BlobCap,
         crypto: &ChunkCrypto,
         offset: u64,
         len: usize,

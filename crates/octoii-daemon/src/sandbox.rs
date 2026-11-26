@@ -82,3 +82,10 @@ fn sandbox(workspace: Option<&Path>, capture: Option<&Path>) -> PlatformSandbox 
     }
     PlatformSandbox::Seatbelt { profile }
 }
+
+pub(crate) fn unrestricted() -> Result<LocalExecutor> {
+    Ok(LocalExecutor::new(
+        PathPolicy::new([std::path::PathBuf::from("/")])?,
+        PlatformSandbox::None,
+    ))
+}

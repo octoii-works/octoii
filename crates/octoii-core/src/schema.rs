@@ -29,6 +29,7 @@ pub struct ThreadMeta {
     pub thread_id: ThreadId,
     pub title: String,
     pub model: String,
+    pub mode: crate::permissions::Mode,
     pub workspace_id: Option<WorkspaceId>,
     pub parent_thread_id: Option<ThreadId>,
     pub audience: Audience,

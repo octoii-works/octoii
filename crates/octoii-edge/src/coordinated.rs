@@ -63,7 +63,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
             }
             let result = hub
                 .receive(
-                    self.mirror.chunks(),
+                    self.mirror.reader().chunks(),
                     (&self.membership.0, &self.membership.1),
                     head,
                 )
@@ -113,17 +113,18 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
         }
         let mut hub = self.client.hub(self.mirror.id(), &self.credential).await?;
         let hash = next.hash()?;
-        let snapshot = self.mirror.snapshot_at(Some(next.clone())).await?;
+        let snapshot = self.mirror.reader().snapshot_at(Some(next.clone())).await?;
         // The parent is already authoritative. Stage the complete current
         // tree and delta chain, then let the hub decide the one winning CAS.
         let ids: Vec<_> = self
             .mirror
+            .reader()
             .reachable_ids(&snapshot, 0)
             .await?
             .into_iter()
             .collect();
-        let _retention = self.mirror.chunks().pin_batch(&ids)?;
-        hub.upload(self.mirror.chunks(), &ids).await?;
+        let _retention = self.mirror.reader().chunks().pin_batch(&ids).await?;
+        hub.upload(self.mirror.reader().chunks(), &ids).await?;
         match hub.cas(Some(expected), &next).await {
             Ok(()) => {}
             Err(EdgeError::Conflict) => {
@@ -194,10 +195,36 @@ where
 impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPool> RefStore
     for HubCoordinatedRefStore<C, R, A, K, W>
 {
+    async fn get_branch_ref(
+        &self,
+        scope: ScopeId,
+        writer: siphon_store::DeviceId,
+    ) -> siphon_store::Result<Option<SignedRefHead>> {
+        self.mirror
+            .reader()
+            .refs()
+            .get_branch_ref(scope, writer)
+            .await
+    }
+
+    async fn cas_branch_ref(
+        &self,
+        scope: ScopeId,
+        expected: Option<RefHash>,
+        head: SignedRefHead,
+        durability: Durability,
+    ) -> siphon_store::Result<CasOutcome> {
+        self.mirror
+            .reader()
+            .refs()
+            .cas_branch_ref(scope, expected, head, durability)
+            .await
+    }
+
     async fn get_ref(&self, scope: ScopeId) -> siphon_store::Result<Option<SignedRefHead>> {
         self.check_scope(scope)?;
         let _serial = self.serial.lock().await;
-        let current = self.mirror.refs().get_ref(scope).await?;
+        let current = self.mirror.reader().refs().get_ref(scope).await?;
         let lease = current.as_ref().and_then(|head| head.lease);
         let budget = self.active_budget(lease).map_err(store_error)?;
         let head = before_lease_expiry(budget, Box::pin(self.remote_head(current)))
@@ -216,7 +243,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
         self.check_scope(scope)?;
         let expected = expected.ok_or(StoreError::Unauthorized)?;
         let _serial = self.serial.lock().await;
-        let current = self.mirror.refs().get_ref(scope).await?;
+        let current = self.mirror.reader().refs().get_ref(scope).await?;
         if current.as_ref().map(SignedRefHead::hash).transpose()? != Some(expected) {
             return Ok(CasOutcome::Conflict { current });
         }
@@ -240,7 +267,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
     }
 
     fn watch_refs(&self, filter: WatchFilter) -> RefWatch {
-        self.mirror.refs().watch_refs(match filter {
+        self.mirror.reader().refs().watch_refs(match filter {
             WatchFilter::All => WatchFilter::Scope(self.mirror.id()),
             filter => filter,
         })
@@ -268,7 +295,7 @@ fn store_error(error: EdgeError) -> StoreError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use std::num::NonZeroU64;
     use std::sync::Arc;
@@ -350,11 +377,14 @@ mod tests {
             Padding::None,
         );
         Scope::new(
-            access,
-            refs,
-            Arc::clone(auth),
+            siphon_db::ScopeReader::new(
+                access,
+                refs,
+                Arc::clone(auth),
+                ScopeConfig::new(ID),
+                std::sync::Arc::new(siphon_db::NodeCache::default()),
+            ),
             signer.clone(),
-            ScopeConfig::new(ID),
             InlineWorkPool,
         )
     }
@@ -444,7 +474,7 @@ mod tests {
                 (None, Some(1)) => (&b, &a),
                 outcomes => panic!("expected exactly one lease winner, got {outcomes:?}"),
             };
-            let observed = observer.snapshot().await.unwrap();
+            let observed = observer.reader().snapshot().await.unwrap();
             let old = observed.head().unwrap().lease.unwrap();
             let mut fast = DurableEngine::new(
                 observer,
@@ -477,19 +507,20 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mirror = &observer.refs().mirror;
+            let mirror = &observer.reader().refs().mirror;
             assert_eq!(
-                mirror.snapshot().await.unwrap().ref_hash(),
+                mirror.reader().snapshot().await.unwrap().ref_hash(),
                 observed.ref_hash()
             );
             assert_eq!(
-                observer.snapshot().await.unwrap().ref_hash(),
+                observer.reader().snapshot().await.unwrap().ref_hash(),
                 Some(latest.hash)
             );
-            let caught_up = mirror.snapshot().await.unwrap();
+            let caught_up = mirror.reader().snapshot().await.unwrap();
             assert_eq!(caught_up.ref_hash(), Some(latest.hash));
             assert_eq!(
                 mirror
+                    .reader()
                     .get(&caught_up, b"second")
                     .await
                     .unwrap()

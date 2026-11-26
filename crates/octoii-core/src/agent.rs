@@ -17,10 +17,12 @@ use thiserror::Error;
 pub use io::{drain_inbox, inbox_signal, read_timeline, submit_inbox};
 pub use types::*;
 
+use crate::compaction::{COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction};
 use crate::llm::LlmResponse;
+use crate::permissions::{Bounds, Grants, Verdict, weigh};
 use crate::schema::{
-    ARTIFACT_INDEX, Audience, INBOX, META, STATE, ThreadMeta, VIEW_INDEX, artifact_key, decode,
-    encode, event_key, view_key,
+    ARTIFACT_INDEX, INBOX, META, STATE, ThreadMeta, VIEW_INDEX, artifact_key, decode, encode,
+    event_key, view_key,
 };
 use crate::view::{ArtifactIndex, ArtifactSummary, DurableView, ViewIndex, ViewSummary};
 
@@ -31,6 +33,8 @@ pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";
 pub const APPROVAL_TOPIC: &[u8] = b"octoii.approval.resolve";
 pub const WATCH_TOPIC: &[u8] = b"octoii.watch.trigger";
 pub const THREAD_SIGNAL_TOPIC: &[u8] = b"octoii.thread.signal";
+pub const REVIEW_EFFECT_KIND: &[u8] = b"llm.review";
+pub const GRANT_EFFECT_KIND: &[u8] = b"catalog.grant";
 pub const LLM_EFFECT_KIND: &[u8] = b"llm.turn";
 pub const TOOL_EFFECT_PREFIX: &str = "tool.";
 
@@ -54,15 +58,27 @@ pub enum AgentError {
 #[derive(Default)]
 pub struct AgentMachine {
     policies: BTreeMap<String, AgentToolPolicy>,
+    bounds: Bounds,
+    grants: Grants,
 }
 
 impl AgentMachine {
     pub fn new(policies: BTreeMap<String, AgentToolPolicy>) -> Self {
-        Self { policies }
+        Self {
+            policies,
+            bounds: Bounds::default(),
+            grants: Grants::default(),
+        }
+    }
+
+    pub fn with_permissions(mut self, bounds: Bounds, grants: Grants) -> Self {
+        self.bounds = bounds;
+        self.grants = grants;
+        self
     }
 
     fn transition(
-        &self,
+        &mut self,
         tx: &mut ScopeTx,
         event: DurableEvent,
     ) -> Result<Vec<Directive>, AgentError> {
@@ -80,7 +96,13 @@ impl AgentMachine {
             }
             DurableEvent::Alarm { id, scheduled_at } => transition.alarm(id, scheduled_at)?,
             DurableEvent::EffectFinished { id, outcome } => {
-                transition.finish_effect(id, outcome, &self.policies)?;
+                transition.finish_effect(
+                    id,
+                    outcome,
+                    &self.policies,
+                    &self.bounds,
+                    &mut self.grants,
+                )?;
             }
             DurableEvent::LeaseAcquired { .. } | DurableEvent::LeaseLost => unreachable!(),
         }
@@ -205,10 +227,21 @@ impl<'a> Transition<'a> {
 
     fn cancel(&mut self) -> Result<(), AgentError> {
         let effects = std::mem::take(&mut self.state.pending_effects);
+        let mut cancelled = BTreeSet::new();
         for (id, effect) in effects {
             self.directives.push(Directive::CancelEffect { id });
-            if let PendingEffectMeta::Tool { call_id, tool_name } = effect {
-                self.cancelled_tool(call_id, tool_name)?;
+            match effect {
+                PendingEffectMeta::Tool { call_id, tool_name } => {
+                    cancelled.insert(call_id.clone());
+                    self.cancelled_tool(call_id, tool_name)?;
+                }
+                PendingEffectMeta::Review { calls } | PendingEffectMeta::Grant { calls } => {
+                    for call in calls {
+                        cancelled.insert(call.call.id.clone());
+                        self.cancelled_tool(call.call.id, call.call.name)?;
+                    }
+                }
+                _ => {}
             }
         }
         let approvals = self
@@ -231,6 +264,11 @@ impl<'a> Transition<'a> {
                 }
             }
         }
+        if let Some(script) = self.state.active_script_state.take() {
+            if !cancelled.contains(&script.outer.call.id) {
+                self.cancelled_tool(script.outer.call.id, script.outer.call.name)?;
+            }
+        }
         self.state.queued_inputs.clear();
         self.state.wake_pending = false;
         self.state.dormancy_requested = false;
@@ -241,7 +279,7 @@ impl<'a> Transition<'a> {
     }
 
     fn cancelled_tool(&mut self, call_id: String, tool_name: String) -> Result<(), AgentError> {
-        self.append(ThreadEvent::ToolResult {
+        self.record_tool_result(ThreadEvent::ToolResult {
             call_id,
             tool_name,
             output: json!({"error": "turn cancelled"}),
@@ -269,6 +307,7 @@ impl<'a> Transition<'a> {
         let input = LlmTurnInput {
             turn_id,
             through_seq,
+            active_window_start: self.state.active_window_start,
             model: self.meta.model.clone(),
             workspace_id: self.meta.workspace_id.clone(),
             audience: self.meta.audience,
@@ -326,14 +365,74 @@ impl<'a> Transition<'a> {
         id: EffectId,
         outcome: EffectOutcome,
         policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &mut Grants,
     ) -> Result<(), AgentError> {
         let Some(effect) = self.state.pending_effects.remove(&id) else {
             return Ok(());
         };
         match effect {
-            PendingEffectMeta::Llm => self.finish_llm(id, outcome, policies),
+            PendingEffectMeta::Llm => self.finish_llm(id, outcome, policies, bounds, grants),
+            PendingEffectMeta::Compact => match outcome {
+                EffectOutcome::Completed(bytes) => {
+                    let recap: Compaction = decode(&bytes)?;
+                    if recap.cut.from <= self.state.active_window_start
+                        || recap.cut.from >= self.state.next_seq
+                    {
+                        return self.llm_failed("compaction did not advance the window".into());
+                    }
+                    self.state.active_window_start = recap.cut.from;
+                    self.append(ThreadEvent::CompactionRecap {
+                        cut: recap.cut,
+                        summary: recap.summary,
+                    })?;
+                    self.schedule_llm()
+                }
+                EffectOutcome::Interrupted { started_epoch } => {
+                    self.interrupt(id, started_epoch, "Compaction interrupted")?;
+                    self.finish_turn()
+                }
+                EffectOutcome::Failed(bytes) => {
+                    self.llm_failed(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            },
+            PendingEffectMeta::Review { calls } => {
+                if let EffectOutcome::Completed(bytes) = outcome {
+                    let decision: ReviewDecision = decode(&bytes)?;
+                    if decision.approved {
+                        self.schedule_tools(authorize(calls))?;
+                        return self.advance_tools();
+                    }
+                }
+                self.request_approval(ApprovalRequest {
+                    id: format!("review-{}", self.state.next_seq),
+                    kind: ApprovalKind::ToolCalls(calls),
+                })?;
+                self.advance_tools()
+            }
+            PendingEffectMeta::Grant { calls } => {
+                match outcome {
+                    EffectOutcome::Completed(bytes) => {
+                        grants.add(decode(&bytes)?);
+                        self.schedule_tools(authorize(calls))?;
+                    }
+                    _ => {
+                        for call in calls {
+                            self.record_tool_result(ThreadEvent::ToolResult {
+                                call_id: call.call.id,
+                                tool_name: call.call.name,
+                                output: json!({"error":"could not persist project grants"}),
+                                is_error: true,
+                                interrupted: false,
+                                view_id: None,
+                            })?;
+                        }
+                    }
+                }
+                self.advance_tools()
+            }
             PendingEffectMeta::Tool { call_id, tool_name } => {
-                self.finish_tool(id, call_id, tool_name, outcome)
+                self.finish_tool(id, call_id, tool_name, outcome, policies, bounds, grants)
             }
         }
     }
@@ -343,12 +442,34 @@ impl<'a> Transition<'a> {
         id: EffectId,
         outcome: EffectOutcome,
         policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
     ) -> Result<(), AgentError> {
         let response: LlmResponse = match outcome {
             EffectOutcome::Completed(data) => match decode(&data) {
                 Ok(response) => response,
                 Err(error) => return self.llm_failed(format!("invalid LLM response: {error}")),
             },
+            EffectOutcome::Failed(error) if error.as_ref() == CONTEXT_OVERFLOW => {
+                let input = LlmTurnInput {
+                    turn_id: self.state.active_turn_id.unwrap_or(0),
+                    through_seq: self.state.next_seq.saturating_sub(1),
+                    active_window_start: self.state.active_window_start,
+                    model: self.meta.model.clone(),
+                    workspace_id: self.meta.workspace_id.clone(),
+                    audience: self.meta.audience,
+                };
+                let id = self.effect_id("octoii/v2/compact", COMPACT_EFFECT_KIND);
+                self.state
+                    .pending_effects
+                    .insert(id, PendingEffectMeta::Compact);
+                self.directives.push(Directive::ScheduleEffect {
+                    id,
+                    kind: Bytes::from_static(COMPACT_EFFECT_KIND),
+                    payload: encode(&input)?,
+                });
+                return Ok(());
+            }
             EffectOutcome::Failed(error) => {
                 return self.llm_failed(String::from_utf8_lossy(&error).into_owned());
             }
@@ -367,19 +488,30 @@ impl<'a> Transition<'a> {
         }
 
         let calls = response.tool_calls.clone();
-        let assistant_seq = self.append(ThreadEvent::AssistantTurn(response))?;
+        self.append(ThreadEvent::AssistantTurn(response))?;
         if calls.is_empty() {
             return self.finish_turn();
         }
 
+        for call in &calls {
+            self.append(ThreadEvent::ToolCall(call.clone()))?;
+        }
+        self.route_calls(calls, policies, bounds, grants)
+    }
+
+    fn route_calls(
+        &mut self,
+        calls: Vec<crate::llm::ToolCall>,
+        policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
+    ) -> Result<(), AgentError> {
         let mut automatic = Vec::new();
         let mut gated = Vec::new();
+        let mut reviews = Vec::new();
         for call in calls {
-            self.append(ThreadEvent::ToolCall(call.clone()))?;
-            let Some(policy) = policies.get(&call.name).filter(|policy| {
-                self.meta.audience != Audience::Explorer || policy.allowed_in_explorer
-            }) else {
-                self.append(ThreadEvent::ToolResult {
+            let Some(policy) = policies.get(&call.name) else {
+                self.record_tool_result(ThreadEvent::ToolResult {
                     call_id: call.id,
                     tool_name: call.name,
                     output: json!({"error": "tool unavailable for this thread"}),
@@ -389,20 +521,57 @@ impl<'a> Transition<'a> {
                 })?;
                 continue;
             };
-            let input = ToolEffectInput {
+            let mut input = ToolEffectInput {
+                invocation: if self
+                    .state
+                    .active_script_state
+                    .as_ref()
+                    .is_some_and(|s| s.pending.contains_key(&call.id))
+                {
+                    Invocation::Script
+                } else {
+                    Invocation::Direct
+                },
                 call,
+                writes: crate::permissions::Writes::Workspace,
                 selector: policy.selector.clone(),
                 audience: self.meta.audience,
                 workspace_id: self.meta.workspace_id.clone(),
             };
-            match policy.approval {
-                ApprovalPolicy::Automatic => automatic.push(input),
-                ApprovalPolicy::Required => gated.push(input),
+            let verdict = (policy.effect)(&input.call.arguments)
+                .ok()
+                .and_then(|effect| {
+                    weigh(&effect, self.meta.mode, self.meta.audience, grants, bounds).ok()
+                });
+            match verdict {
+                Some(Verdict::Go(writes)) => {
+                    input.writes = writes;
+                    automatic.push(input);
+                }
+                Some(Verdict::Ask) => gated.push(input),
+                Some(Verdict::Review) => reviews.push(input),
+                None => {
+                    self.record_tool_result(ThreadEvent::ToolResult { call_id:input.call.id, tool_name:input.call.name, output:json!({"error":"effect denied for this audience or invalid arguments"}), is_error:true, interrupted:false, view_id:None })?;
+                }
             }
+        }
+        if !reviews.is_empty() {
+            let id = self.effect_id("octoii/v2/review", REVIEW_EFFECT_KIND);
+            let payload = encode(&ReviewInput {
+                calls: reviews.clone(),
+            })?;
+            self.state
+                .pending_effects
+                .insert(id, PendingEffectMeta::Review { calls: reviews });
+            self.directives.push(Directive::ScheduleEffect {
+                id,
+                kind: Bytes::from_static(REVIEW_EFFECT_KIND),
+                payload,
+            });
         }
         if !gated.is_empty() {
             self.request_approval(ApprovalRequest {
-                id: format!("tools-{assistant_seq}"),
+                id: format!("tools-{}", self.state.next_seq),
                 kind: ApprovalKind::ToolCalls(gated),
             })?;
         }
@@ -449,12 +618,24 @@ impl<'a> Transition<'a> {
         self.append(ThreadEvent::ApprovalResolved(resolution))?;
         self.state.pending_approval = None;
         match approval.kind {
+            ApprovalKind::ToolCalls(calls) if decision == ApprovalDecision::Always => {
+                let id = self.effect_id("octoii/v2/grant", GRANT_EFFECT_KIND);
+                let payload = encode(&calls)?;
+                self.state
+                    .pending_effects
+                    .insert(id, PendingEffectMeta::Grant { calls });
+                self.directives.push(Directive::ScheduleEffect {
+                    id,
+                    kind: Bytes::from_static(GRANT_EFFECT_KIND),
+                    payload,
+                });
+            }
             ApprovalKind::ToolCalls(calls) if decision == ApprovalDecision::Approve => {
-                self.schedule_tools(calls)?;
+                self.schedule_tools(authorize(calls))?;
             }
             ApprovalKind::ToolCalls(calls) => {
                 for call in calls {
-                    self.append(ThreadEvent::ToolResult {
+                    self.record_tool_result(ThreadEvent::ToolResult {
                         call_id: call.call.id,
                         tool_name: call.call.name,
                         output: json!({"error": "user denied tool approval"}),
@@ -468,13 +649,17 @@ impl<'a> Transition<'a> {
                 call_id, tool_name, ..
             } => {
                 let (output, is_error) = match (decision, answer) {
-                    (ApprovalDecision::Approve, Some(answer)) => (json!({"answer": answer}), false),
-                    (ApprovalDecision::Approve, None) => (json!({"approved": true}), false),
+                    (ApprovalDecision::Approve | ApprovalDecision::Always, Some(answer)) => {
+                        (json!({"answer": answer}), false)
+                    }
+                    (ApprovalDecision::Approve | ApprovalDecision::Always, None) => {
+                        (json!({"approved": true}), false)
+                    }
                     (ApprovalDecision::Deny, _) => {
                         (json!({"error": "user dismissed question"}), true)
                     }
                 };
-                self.append(ThreadEvent::ToolResult {
+                self.record_tool_result(ThreadEvent::ToolResult {
                     call_id,
                     tool_name,
                     output,
@@ -491,6 +676,15 @@ impl<'a> Transition<'a> {
     }
 
     fn advance_tools(&mut self) -> Result<(), AgentError> {
+        if let Some(script) = self
+            .state
+            .active_script_state
+            .as_ref()
+            .filter(|s| s.pending.is_empty())
+        {
+            let outer = script.outer.clone();
+            if !self.state.pending_effects.values().any(|effect| matches!(effect, PendingEffectMeta::Tool { call_id, .. } if call_id == &outer.call.id)) { self.schedule_tools(vec![outer])?; }
+        }
         if self.state.pending_approval.is_some() {
             self.state.phase = AgentPhase::WaitingApproval;
         } else if !self.state.pending_effects.is_empty() {
@@ -513,7 +707,25 @@ impl<'a> Transition<'a> {
         call_id: String,
         tool_name: String,
         outcome: EffectOutcome,
+        policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
     ) -> Result<(), AgentError> {
+        if let EffectOutcome::Completed(bytes) = &outcome {
+            if let Ok(output) = decode::<ToolEffectOutput>(bytes) {
+                if let Some(yielded) = output.script {
+                    return self.suspend_script(yielded, policies, bounds, grants);
+                }
+            }
+        }
+        if self
+            .state
+            .active_script_state
+            .as_ref()
+            .is_some_and(|s| s.outer.call.id == call_id)
+        {
+            self.state.active_script_state = None;
+        }
         let event = match outcome {
             EffectOutcome::Completed(data) => match decode(&data) {
                 Ok(output) => self.apply_tool_output(id, call_id, tool_name, output)?,
@@ -531,7 +743,7 @@ impl<'a> Transition<'a> {
             EffectOutcome::Interrupted { started_epoch } => {
                 let summary =
                     format!("{tool_name} was interrupted with an unknown external outcome");
-                self.append(ThreadEvent::ToolResult {
+                self.record_tool_result(ThreadEvent::ToolResult {
                     call_id,
                     tool_name,
                     output: json!({"error": summary}),
@@ -544,9 +756,70 @@ impl<'a> Transition<'a> {
             }
         };
         if let Some(event) = event {
-            self.append(event)?;
+            self.record_tool_result(event)?;
         }
         self.advance_tools()
+    }
+
+    fn suspend_script(
+        &mut self,
+        mut yielded: ScriptYield,
+        policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
+    ) -> Result<(), AgentError> {
+        let outer_call_id = yielded.state.outer.call.id.clone();
+        let mut calls = Vec::new();
+        for call in yielded.calls {
+            let id = format!("script-{outer_call_id}-{}", call.id);
+            yielded.state.pending.insert(id.clone(), call.id);
+            calls.push(crate::llm::ToolCall {
+                id,
+                name: call.function,
+                arguments: call.arguments,
+            });
+        }
+        self.state.active_script_state = Some(yielded.state);
+        for call in &calls {
+            self.append(ThreadEvent::ScriptToolCall {
+                outer_call_id: outer_call_id.clone(),
+                call: call.clone(),
+            })?;
+        }
+        self.route_calls(calls, policies, bounds, grants)
+    }
+
+    fn record_tool_result(&mut self, event: ThreadEvent) -> Result<u64, AgentError> {
+        if let ThreadEvent::ToolResult {
+            call_id,
+            output,
+            is_error,
+            ..
+        } = &event
+        {
+            if let Some(script) = &mut self.state.active_script_state {
+                if let Some(id) = script.pending.remove(call_id) {
+                    let outer_call_id = script.outer.call.id.clone();
+                    let time_ms = script.now_ms;
+                    script.settled.push(Settled {
+                        call_id: id,
+                        time_ms,
+                        outcome: if *is_error {
+                            Err(output.to_string())
+                        } else {
+                            Ok(output.clone())
+                        },
+                    });
+                    return self.append(ThreadEvent::ScriptToolResult {
+                        outer_call_id,
+                        call_id: call_id.clone(),
+                        output: output.clone(),
+                        is_error: *is_error,
+                    });
+                }
+            }
+        }
+        self.append(event)
     }
 
     fn apply_tool_output(
@@ -556,6 +829,11 @@ impl<'a> Transition<'a> {
         tool_name: String,
         output: ToolEffectOutput,
     ) -> Result<Option<ThreadEvent>, AgentError> {
+        if let (Some(at), Some(script)) =
+            (output.completed_ms, self.state.active_script_state.as_mut())
+        {
+            script.now_ms = at;
+        }
         let view_id = output
             .views
             .first()
@@ -745,6 +1023,16 @@ impl<'a> Transition<'a> {
         })?;
         Ok(())
     }
+}
+
+fn authorize(calls: Vec<ToolEffectInput>) -> Vec<ToolEffectInput> {
+    calls
+        .into_iter()
+        .map(|mut call| {
+            call.writes = crate::permissions::Writes::Anywhere;
+            call
+        })
+        .collect()
 }
 
 fn get<T: DeserializeOwned>(tx: &ScopeTx, key: &[u8]) -> Result<Option<T>, AgentError> {

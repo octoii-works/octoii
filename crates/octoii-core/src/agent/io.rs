@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use siphon_db::{KeyRange, Scope, ScopeSnapshot, WorkPool};
+use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, WorkPool};
 use siphon_durable::{Clock, DurableEngine, EffectRunner, RoutedSignal, SignalId, SignalReceipt};
 use siphon_store::{
     AuthVerifier, ChunkStore, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
@@ -8,7 +8,7 @@ use siphon_store::{
 use super::{AgentError, AgentMachine, INBOX_TOPIC, InboxItem, ThreadEvent};
 use crate::schema::{EVENTS, INBOX, decode, encode, inbox_key};
 
-/// Publish an input to the thread inbox under the substrate's current writer fence.
+/// Publish an offline proposal even when the canonical head has another device's lease.
 pub async fn submit_inbox<C, R, A, K, W>(
     scope: &Scope<C, R, A, K, W>,
     mut at: HlcTimestamp,
@@ -21,14 +21,30 @@ where
     K: ScopeKeyResolver,
     W: WorkPool,
 {
-    let tx = scope.begin().await?;
+    let tx = scope.begin_non_fenced().await?;
     if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= at) {
         at.observe(head.hlc, at.physical_ms)?;
     }
     let key = inbox_key(at, scope.writer());
     let mut tx = tx;
     tx.put(key.clone(), encode(item)?);
-    scope.commit(tx, at, Durability::FullSync).await?;
+    if tx
+        .snapshot()
+        .head()
+        .and_then(|head| head.lease)
+        .is_some_and(|lease| lease.owner != scope.writer())
+    {
+        scope
+            .commit_non_fenced(
+                tx,
+                at,
+                &crate::schema::thread_policies(),
+                Durability::FullSync,
+            )
+            .await?;
+    } else {
+        scope.commit(tx, at, Durability::FullSync).await?;
+    }
     Ok(key)
 }
 
@@ -38,7 +54,7 @@ where
 /// timeline update. A crashed forwarder can retry without duplicating input.
 pub async fn drain_inbox<C, R, A, K, W, T, E>(
     scope: &Scope<C, R, A, K, W>,
-    engine: &mut DurableEngine<'_, C, R, A, K, W, AgentMachine, T, E>,
+    engine: &mut DurableEngine<'_, Scope<C, R, A, K, W>, AgentMachine, T, E>,
 ) -> Result<usize, AgentError>
 where
     C: ChunkStore,
@@ -50,9 +66,10 @@ where
     E: EffectRunner,
 {
     let mut queued = 0;
-    let snapshot = scope.snapshot().await?;
+    let snapshot = scope.reader().snapshot().await?;
     for key in scope
-        .read_range(&snapshot, KeyRange::prefix(INBOX))
+        .reader()
+        .range(&snapshot, KeyRange::prefix(INBOX))
         .await?
         .into_keys()
     {
@@ -75,8 +92,8 @@ pub fn inbox_signal(scope: siphon_store::ScopeId, key: Bytes) -> RoutedSignal {
     }
 }
 
-pub async fn read_timeline<C, R, A, K, W>(
-    scope: &Scope<C, R, A, K, W>,
+pub async fn read_timeline<C, R, A, K>(
+    scope: &ScopeReader<C, R, A, K>,
     snapshot: &ScopeSnapshot,
 ) -> Result<Vec<(u64, ThreadEvent)>, AgentError>
 where
@@ -84,10 +101,9 @@ where
     R: RefStore,
     A: AuthVerifier,
     K: ScopeKeyResolver,
-    W: WorkPool,
 {
     scope
-        .read_range(snapshot, KeyRange::prefix(EVENTS))
+        .range(snapshot, KeyRange::prefix(EVENTS))
         .await?
         .into_iter()
         .map(|(key, value)| {

@@ -5,10 +5,15 @@ use serde::{Deserialize, Serialize};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
-use crate::llm::OpenAiApi;
 use crate::schema::{
     ThreadId, ViewId, WorkspaceId, device_id, hlc, named_key, optional_scope_id, scope_id,
 };
+
+pub const GRANTS: &[u8] = b"grant/";
+
+pub fn grant_key(project_id: &str) -> Bytes {
+    named_key("grant/", project_id)
+}
 
 pub const THREADS: &[u8] = b"t/";
 pub const WORKSPACES: &[u8] = b"w/";
@@ -86,7 +91,9 @@ pub struct ProviderConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProtocol {
-    OpenAi(OpenAiApi),
+    Responses,
+    ChatCompletions,
+    Ollama,
     Anthropic,
 }
 

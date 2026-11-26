@@ -23,17 +23,18 @@ pub use roster::HubRosterVerifier;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
 #[cfg(not(target_arch = "wasm32"))]
-pub use transport::{
-    EdgeSyncClient, PeerSyncConnection, receive_sync_frame, send_sync_frame, serve_sync_http,
-    serve_sync_tcp,
-};
+pub use transport::{EdgeSyncClient, PeerSyncConnection, receive_sync_frame, send_sync_frame};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(all(not(target_arch = "wasm32"), feature = "host"))]
+pub use remote::RemoteExecServer;
 #[cfg(not(target_arch = "wasm32"))]
-pub use remote::{RemoteExecServer, RemoteExecutor};
+pub use remote::RemoteExecutor;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rustls;
+#[cfg(all(not(target_arch = "wasm32"), feature = "host"))]
+pub use transport::{serve_sync_http, serve_sync_tcp};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeError {

@@ -3,11 +3,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::Router;
-use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade, ws};
-use axum::routing::post;
 use bytes::{Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use reqwest::Url;
 use siphon_db::sync::{
@@ -21,8 +18,7 @@ use siphon_store::{
     WatermarkTracker,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
 use crate::coordinated::replay_lease_history;
@@ -30,7 +26,7 @@ use crate::hub::{
     CAS_HEAD, FRAME, GET_CHUNK, GET_HEAD, GET_REF_HISTORY, HAS_CHUNKS, MAX_MESSAGE, PUT_CHUNK,
     check_encrypted_chunk, decode_response,
 };
-use crate::{EdgeError, HubCredential, Result, SyncHubHandler};
+use crate::{EdgeError, HubCredential, Result};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -203,7 +199,7 @@ impl EdgeSyncClient {
         let mut hub = self.hub(scope.id(), credential).await?;
         let remote = hub.head().await?;
         let remote_hash = remote.as_ref().map(SignedRefHead::hash).transpose()?;
-        let local = scope.snapshot().await?;
+        let local = scope.reader().snapshot().await?;
         if local.ref_hash() == remote_hash {
             return Ok(());
         }
@@ -216,7 +212,9 @@ impl EdgeSyncClient {
             if merge_at <= head.hlc {
                 merge_at.observe(head.hlc, merge_at.physical_ms)?;
             }
-            let (verified, _pin) = hub.receive(scope.chunks(), membership, head).await?;
+            let (verified, _pin) = hub
+                .receive(scope.reader().chunks(), membership, head)
+                .await?;
             match scope
                 .merge_head(verified.clone(), merge_at, policies, Durability::FullSync)
                 .await
@@ -235,7 +233,7 @@ impl EdgeSyncClient {
                 }
             }
         }
-        let local = scope.snapshot().await?;
+        let local = scope.reader().snapshot().await?;
         if local.ref_hash() == remote_hash {
             return Ok(());
         }
@@ -243,28 +241,29 @@ impl EdgeSyncClient {
             .head()
             .ok_or(EdgeError::Protocol("scope head vanished"))?;
         let ids: Vec<_> = scope
+            .reader()
             .reachable_ids(&local, usize::MAX)
             .await?
             .into_iter()
             .collect();
-        let _pin = scope.chunks().pin_batch(&ids)?;
+        let _pin = scope.reader().chunks().pin_batch(&ids).await?;
         let blob_caps = blobs(&local).await?;
         if !blob_caps.is_empty() {
             let access = self
-                .blob_access(scope.id(), credential, scope.chunks())
+                .blob_access(scope.id(), credential, scope.reader().chunks())
                 .await?;
             for cap in blob_caps {
-                upload_retained_blob(&access, cap, &local, scope.id(), membership.1).await?;
+                upload_retained_blob(&access, &cap, &local, scope.id(), membership.1).await?;
             }
         }
-        hub.upload(scope.chunks(), &ids).await?;
+        hub.upload(scope.reader().chunks(), &ids).await?;
         hub.cas(remote_hash, head).await
     }
 }
 
 async fn upload_retained_blob<S: ChunkStore + Clone>(
     access: &crate::HubBlobAccess<'_, S>,
-    cap: BlobCap,
+    cap: &BlobCap,
     local: &ScopeSnapshot,
     scope: ScopeId,
     keys: &impl ScopeKeyResolver,
@@ -282,13 +281,10 @@ async fn upload_retained_blob<S: ChunkStore + Clone>(
         outcome => return outcome,
     };
     let current = local.head().map_or(0, |head| head.key_epoch);
-    let mut epochs = keys.retained_epochs(scope);
-    epochs.retain(|epoch| *epoch < current);
-    epochs.sort_unstable_by(|a, b| b.cmp(a));
-    for epoch in epochs {
-        let key = keys
-            .resolve_scope_key(scope, epoch)
-            .map_err(StoreError::from)?;
+    for epoch in (0..current).rev() {
+        let Ok(key) = keys.resolve_scope_key(scope, epoch) else {
+            continue;
+        };
         let crypto = ChunkCrypto::new(
             scope,
             epoch,
@@ -468,7 +464,7 @@ impl ConnectedHub<'_> {
             if let Some(action) = actions.pop_front() {
                 actions.extend(match action {
                     SyncAction::Read { transfer, ids } => {
-                        retention.extend(store.pin_batch(&ids)?);
+                        retention.extend(store.pin_batch(&ids).await?);
                         let values = store.get_batch(&ids).await?;
                         if values.len() != ids.len() {
                             return Err(EdgeError::Protocol("invalid local chunk batch"));
@@ -481,7 +477,7 @@ impl ConnectedHub<'_> {
                             .into_iter()
                             .map(|chunk| (chunk.id, chunk.wire))
                             .collect();
-                        retention.extend(store.pin_batch(&ids)?);
+                        retention.extend(store.pin_batch(&ids).await?);
                         store.put_batch(&batch, Durability::FullSync).await?;
                         session.confirm_stored(transfer, &ids)?
                     }
@@ -541,10 +537,6 @@ impl<M: ScopeKeyResolver> ScopeKeyResolver for BorrowedMembership<'_, M> {
         epoch: u32,
     ) -> std::result::Result<ScopeKey, KeyError> {
         self.0.resolve_scope_key(scope, epoch)
-    }
-
-    fn retained_epochs(&self, scope: ScopeId) -> Vec<u32> {
-        self.0.retained_epochs(scope)
     }
 }
 
@@ -658,105 +650,122 @@ async fn read_message(
     Ok(Some(body.into()))
 }
 
-/// Listen for length-prefixed binary hub requests.
-pub async fn serve_sync_tcp<S: ChunkStore + RefStore, A: AuthVerifier>(
-    listener: TcpListener,
-    hub: &SyncHubHandler<S, A>,
-) -> Result<()> {
-    let mut connections = FuturesUnordered::new();
-    loop {
-        tokio::select! {
-            stream = listener.accept(), if connections.len() < 128 => {
-                let (stream, _) = stream?;
-                connections.push(serve_tcp_connection(stream, hub));
-            }
-            _ = connections.next(), if !connections.is_empty() => {}
-        }
-    }
-}
-
-async fn serve_tcp_connection<S: ChunkStore + RefStore, A: AuthVerifier>(
-    mut stream: TcpStream,
-    hub: &SyncHubHandler<S, A>,
-) -> Result<()> {
-    stream.set_nodelay(true)?;
-    while let Some(request) =
-        with_timeout(REQUEST_TIMEOUT, read_message(&mut stream, MAX_MESSAGE)).await?
-    {
-        let body = hub.handle_with_clock(request, unix_millis).await;
-        with_timeout(
-            REQUEST_TIMEOUT,
-            write_message(&mut stream, body, MAX_MESSAGE),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-type HubProxy = mpsc::Sender<(Bytes, oneshot::Sender<Bytes>)>;
-
-/// Serve binary HTTP POST and WebSocket requests at `/sync`.
-pub async fn serve_sync_http<S: ChunkStore + RefStore, A: AuthVerifier>(
-    listener: TcpListener,
-    hub: &SyncHubHandler<S, A>,
-) -> Result<()> {
-    let (send, mut recv) = mpsc::channel::<(Bytes, oneshot::Sender<Bytes>)>(32);
-    let app = Router::new()
-        .route("/sync", post(http_request).get(websocket_upgrade))
-        .layer(DefaultBodyLimit::max(MAX_MESSAGE))
-        .with_state(send);
-    let server = axum::serve(listener, app).into_future();
-    tokio::pin!(server);
-    loop {
-        tokio::select! {
-            result = &mut server => return result.map_err(EdgeError::from),
-            Some((request, response)) = recv.recv() => {
-                let body = hub.handle_with_clock(request, unix_millis).await;
-                let _ = response.send(body);
+#[cfg(feature = "host")]
+mod host {
+    use super::*;
+    use crate::SyncHubHandler;
+    use axum::{
+        Router,
+        extract::{DefaultBodyLimit, State, WebSocketUpgrade, ws},
+        routing::post,
+    };
+    use futures_util::stream::FuturesUnordered;
+    use tokio::{
+        net::TcpListener,
+        sync::{mpsc, oneshot},
+    };
+    /// Listen for length-prefixed binary hub requests.
+    pub async fn serve_sync_tcp<S: ChunkStore + RefStore, A: AuthVerifier>(
+        listener: TcpListener,
+        hub: &SyncHubHandler<S, A>,
+    ) -> Result<()> {
+        let mut connections = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                stream = listener.accept(), if connections.len() < 128 => {
+                    let (stream, _) = stream?;
+                    connections.push(serve_tcp_connection(stream, hub));
+                }
+                _ = connections.next(), if !connections.is_empty() => {}
             }
         }
     }
-}
 
-async fn proxy_request(proxy: &HubProxy, bytes: Bytes) -> Option<Bytes> {
-    let (send, recv) = oneshot::channel();
-    proxy.send((bytes, send)).await.ok()?;
-    recv.await.ok()
-}
+    async fn serve_tcp_connection<S: ChunkStore + RefStore, A: AuthVerifier>(
+        mut stream: TcpStream,
+        hub: &SyncHubHandler<S, A>,
+    ) -> Result<()> {
+        stream.set_nodelay(true)?;
+        while let Some(request) =
+            with_timeout(REQUEST_TIMEOUT, read_message(&mut stream, MAX_MESSAGE)).await?
+        {
+            let body = hub.handle_with_clock(request, unix_millis).await;
+            with_timeout(
+                REQUEST_TIMEOUT,
+                write_message(&mut stream, body, MAX_MESSAGE),
+            )
+            .await?;
+        }
+        Ok(())
+    }
 
-async fn http_request(
-    State(proxy): State<HubProxy>,
-    bytes: Bytes,
-) -> std::result::Result<Bytes, axum::http::StatusCode> {
-    proxy_request(&proxy, bytes)
-        .await
-        .ok_or(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-}
+    type HubProxy = mpsc::Sender<(Bytes, oneshot::Sender<Bytes>)>;
 
-async fn websocket_upgrade(
-    socket: WebSocketUpgrade,
-    State(proxy): State<HubProxy>,
-) -> axum::response::Response {
-    socket
-        .max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |mut socket| async move {
-            while let Some(Ok(message)) = socket.recv().await {
-                match message {
-                    ws::Message::Binary(bytes) => {
-                        let Some(bytes) = proxy_request(&proxy, bytes).await else {
-                            break;
-                        };
-                        if socket.send(ws::Message::Binary(bytes)).await.is_err() {
-                            break;
-                        }
-                    }
-                    ws::Message::Ping(_) | ws::Message::Pong(_) => {}
-                    _ => break,
+    /// Serve binary HTTP POST and WebSocket requests at `/sync`.
+    pub async fn serve_sync_http<S: ChunkStore + RefStore, A: AuthVerifier>(
+        listener: TcpListener,
+        hub: &SyncHubHandler<S, A>,
+    ) -> Result<()> {
+        let (send, mut recv) = mpsc::channel::<(Bytes, oneshot::Sender<Bytes>)>(32);
+        let app = Router::new()
+            .route("/sync", post(http_request).get(websocket_upgrade))
+            .layer(DefaultBodyLimit::max(MAX_MESSAGE))
+            .with_state(send);
+        let server = axum::serve(listener, app).into_future();
+        tokio::pin!(server);
+        loop {
+            tokio::select! {
+                result = &mut server => return result.map_err(EdgeError::from),
+                Some((request, response)) = recv.recv() => {
+                    let body = hub.handle_with_clock(request, unix_millis).await;
+                    let _ = response.send(body);
                 }
             }
-        })
+        }
+    }
+
+    async fn proxy_request(proxy: &HubProxy, bytes: Bytes) -> Option<Bytes> {
+        let (send, recv) = oneshot::channel();
+        proxy.send((bytes, send)).await.ok()?;
+        recv.await.ok()
+    }
+
+    async fn http_request(
+        State(proxy): State<HubProxy>,
+        bytes: Bytes,
+    ) -> std::result::Result<Bytes, axum::http::StatusCode> {
+        proxy_request(&proxy, bytes)
+            .await
+            .ok_or(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn websocket_upgrade(
+        socket: WebSocketUpgrade,
+        State(proxy): State<HubProxy>,
+    ) -> axum::response::Response {
+        socket
+            .max_message_size(MAX_MESSAGE)
+            .max_frame_size(MAX_MESSAGE)
+            .on_upgrade(move |mut socket| async move {
+                while let Some(Ok(message)) = socket.recv().await {
+                    match message {
+                        ws::Message::Binary(bytes) => {
+                            let Some(bytes) = proxy_request(&proxy, bytes).await else {
+                                break;
+                            };
+                            if socket.send(ws::Message::Binary(bytes)).await.is_err() {
+                                break;
+                            }
+                        }
+                        ws::Message::Ping(_) | ws::Message::Pong(_) => {}
+                        _ => break,
+                    }
+                }
+            })
+    }
 }
+#[cfg(feature = "host")]
+pub use host::{serve_sync_http, serve_sync_tcp};
 
 async fn with_timeout<T>(timeout: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(timeout, future)
@@ -774,7 +783,7 @@ pub(crate) fn unix_millis() -> Result<u64> {
         .map_err(|_| EdgeError::Protocol("clock out of range"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests {
     use std::sync::Arc;
 
@@ -784,6 +793,8 @@ mod tests {
     use siphon_store::{DeviceId, EncryptedChunkAccess, MemStore, StaticMembership};
 
     use super::*;
+    use crate::SyncHubHandler;
+    use tokio::net::TcpListener;
 
     const SCOPE: ScopeId = ScopeId([51; 16]);
     const SECRET: &[u8] = b"private scope value";
@@ -809,11 +820,14 @@ mod tests {
             Padding::None,
         );
         Scope::new(
-            access,
-            store,
-            membership,
+            siphon_db::ScopeReader::new(
+                access,
+                store,
+                membership,
+                ScopeConfig::new(SCOPE),
+                std::sync::Arc::new(siphon_db::NodeCache::default()),
+            ),
             signer,
-            ScopeConfig::new(SCOPE),
             InlineWorkPool,
         )
     }
@@ -852,8 +866,8 @@ mod tests {
                 tx.put("secret", SECRET);
                 let mut blob = vec![0; 2 * 1024 * 1024];
                 rand::rngs::StdRng::seed_from_u64(20).fill_bytes(&mut blob);
-                let initial = origin.snapshot().await.unwrap();
-                let blobs = BlobStore::new(origin.chunks(), initial.crypto());
+                let initial = origin.reader().snapshot().await.unwrap();
+                let blobs = BlobStore::new(origin.reader().chunks(), initial.crypto());
                 let (cap, pin) = blobs.write(blob.as_slice(), Durability::FullSync).await.unwrap().into_parts();
                 tx.put("artifact", cap.encode().to_vec());
                 tx.retain(pin);
@@ -861,7 +875,7 @@ mod tests {
                 let mac = HubCredential::new(mac, None, 0);
                 let phone_credential = HubCredential::new(phone.clone(), None, 0);
                 let policies = MergePolicies::new(MergePolicy::LwwHlc);
-                let blob_ids: Vec<_> = blobs.reachable_ids(cap).await.unwrap().into_iter().collect();
+                let blob_ids: Vec<_> = blobs.reachable_ids(&cap).await.unwrap().into_iter().collect();
                 http_client.sync_scope_with_blobs(
                     &origin,
                     &mac,
@@ -869,12 +883,12 @@ mod tests {
                     timestamp(2),
                     &policies,
                     async |snapshot| {
-                        let encoded = origin.get(snapshot, b"artifact").await?.unwrap();
+                        let encoded = origin.reader().get(snapshot, b"artifact").await?.unwrap();
                         Ok(vec![BlobCap::decode(encoded.as_ref())?])
                     },
                 ).await.unwrap();
-                let snapshot = origin.snapshot().await.unwrap();
-                let ids: Vec<_> = origin.reachable_ids(&snapshot, usize::MAX).await.unwrap().into_iter().collect();
+                let snapshot = origin.reader().snapshot().await.unwrap();
+                let ids: Vec<_> = origin.reader().reachable_ids(&snapshot, usize::MAX).await.unwrap().into_iter().collect();
                 for ciphertext in storage.get_batch(&ids).await.unwrap() {
                     let ciphertext = ciphertext.unwrap();
                     check_encrypted_chunk(&ciphertext).unwrap();
@@ -883,18 +897,18 @@ mod tests {
                 for client in [websocket, tcp_client] {
                     let destination = replica(phone.clone(), Arc::clone(&membership));
                     client.sync_scope(&destination, &phone_credential, (&membership, &membership), timestamp(3), &policies).await.unwrap();
-                    let received = destination.snapshot().await.unwrap();
+                    let received = destination.reader().snapshot().await.unwrap();
                     assert_eq!(received.ref_hash(), snapshot.ref_hash());
-                    assert_eq!(destination.get(&received, b"secret").await.unwrap().unwrap().as_ref(), SECRET);
-                    assert!(!destination.chunks().has_batch(&[cap.id()]).await.unwrap()[0]);
-                    let encoded = destination.get(&received, b"artifact").await.unwrap().unwrap();
+                    assert_eq!(destination.reader().get(&received, b"secret").await.unwrap().unwrap().as_ref(), SECRET);
+                    assert!(!destination.reader().chunks().has_batch(&[cap.id()]).await.unwrap()[0]);
+                    let encoded = destination.reader().get(&received, b"artifact").await.unwrap().unwrap();
                     let received_cap = BlobCap::decode(encoded.as_ref()).unwrap();
-                    let range = client.blob_access(SCOPE, &phone_credential, destination.chunks()).await.unwrap()
-                        .read_blob_range(received_cap, received.crypto(), 200, 100).await.unwrap();
+                    let range = client.blob_access(SCOPE, &phone_credential, destination.reader().chunks()).await.unwrap()
+                        .read_blob_range(&received_cap, received.crypto(), 200, 100).await.unwrap();
                     assert_eq!(range.as_ref(), &blob[200..300]);
-                    assert!(destination.chunks().has_batch(&blob_ids).await.unwrap().contains(&false));
-                    let cached = BlobStore::new(destination.chunks(), received.crypto())
-                        .read_range(received_cap, 200, 100).await.unwrap();
+                    assert!(destination.reader().chunks().has_batch(&blob_ids).await.unwrap().contains(&false));
+                    let cached = BlobStore::new(destination.reader().chunks(), received.crypto())
+                        .read_range(&received_cap, 200, 100).await.unwrap();
                     assert_eq!(range, cached);
                 }
             };

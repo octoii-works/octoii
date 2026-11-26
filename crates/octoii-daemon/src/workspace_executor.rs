@@ -2,24 +2,22 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use octoii_core::catalog::WorkspaceSpec;
-use octoii_tools::ShellCapture;
+use octoii_ext_std::ShellCapture;
 use siphon_sandbox::{
-    ChildProcess, CommandSpec, Executor, GrepMatch, LocalExecutor, PtyProcess, PtySize,
+    ChildProcess, CommandSpec, Executor, GrepMatch, LocalExecutor, PtyControl, PtyProcess,
+    PtyReader, PtySize,
 };
 use siphon_store::DeviceId;
 
-use crate::{
-    LocalProfile, Result,
-    remote::{RemoteWorkspace, remote_workspace_root},
-    sandbox,
-};
+use crate::{LocalProfile, Result, sandbox};
+use octoii_runtime::{RemoteWorkspace, remote_workspace_root};
 
 pub(crate) enum WorkspaceExecutor {
     Local(LocalExecutor),
     Remote(RemoteWorkspace),
 }
 
-pub(crate) struct WorkspaceTools {
+pub(crate) struct HostWorkspace {
     pub executor: WorkspaceExecutor,
     pub directory: Option<PathBuf>,
     pub host: DeviceId,
@@ -27,7 +25,7 @@ pub(crate) struct WorkspaceTools {
     pub shell_capture: Option<ShellCapture>,
 }
 
-impl WorkspaceTools {
+impl HostWorkspace {
     pub(crate) async fn resolve(profile: &LocalProfile, workspace: Option<&str>) -> Result<Self> {
         let local = profile.device_id();
         let Some(id) = workspace else {
@@ -75,7 +73,8 @@ impl WorkspaceTools {
 
 impl Executor for WorkspaceExecutor {
     type Process = Box<dyn ChildProcess + Send>;
-    type Pty = Box<dyn PtyProcess + Send>;
+    type PtyReader = Box<dyn PtyReader>;
+    type PtyControl = Box<dyn PtyControl>;
 
     async fn spawn_cmd(&self, command: CommandSpec) -> siphon_sandbox::Result<Self::Process> {
         match self {
@@ -90,13 +89,23 @@ impl Executor for WorkspaceExecutor {
         &self,
         command: CommandSpec,
         size: PtySize,
-    ) -> siphon_sandbox::Result<Self::Pty> {
-        match self {
-            Self::Local(executor) => Ok(Box::new(executor.open_pty(command, size).await?)),
-            Self::Remote(workspace) => Ok(Box::new(
-                workspace.connect().await?.open_pty(command, size).await?,
-            )),
-        }
+    ) -> siphon_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
+        let (reader, control): (Box<dyn PtyReader>, Box<dyn PtyControl>) = match self {
+            Self::Local(executor) => {
+                let (r, c) = executor.open_pty(command, size).await?.into_parts();
+                (Box::new(r), Box::new(c))
+            }
+            Self::Remote(workspace) => {
+                let (r, c) = workspace
+                    .connect()
+                    .await?
+                    .open_pty(command, size)
+                    .await?
+                    .into_parts();
+                (Box::new(r), Box::new(c))
+            }
+        };
+        Ok(PtyProcess::new(reader, control))
     }
 
     async fn read_file(&self, path: &Path) -> siphon_sandbox::Result<Bytes> {
@@ -134,13 +143,13 @@ mod tests {
     use octoii_core::llm::ToolCall;
     use octoii_core::routing::DeviceSelector;
     use octoii_core::schema::Audience;
-    use octoii_tools::ToolRuntime;
+    use octoii_ext_std::ToolRuntime;
     use serde_json::json;
     use siphon_durable::EffectId;
     use siphon_sandbox::SandboxError;
 
     use super::*;
-    use crate::NewThread;
+    use octoii_runtime::NewThread;
 
     #[tokio::test]
     async fn local_workspace_captures_shell_output_inside_the_platform_policy() {
@@ -154,11 +163,12 @@ mod tests {
             .create_thread(NewThread {
                 title: "local workspace".into(),
                 model: "fixture".into(),
+                mode: octoii_core::permissions::Mode::Default,
                 workspace: Some(work),
             })
             .await
             .unwrap();
-        let tools = WorkspaceTools::resolve(&profile, thread.workspace_id.as_deref())
+        let tools = HostWorkspace::resolve(&profile, thread.workspace_id.as_deref())
             .await
             .unwrap();
         assert!(matches!(tools.executor, WorkspaceExecutor::Local(_)));
@@ -180,6 +190,8 @@ mod tests {
                 name: "shell".into(),
                 arguments: json!({"action": "run", "command": "printf success; printf diagnostic >&2"}),
             },
+            invocation: octoii_core::agent::Invocation::Direct,
+            writes: octoii_core::permissions::Writes::Workspace,
             selector: DeviceSelector::WorkspaceHost(thread.workspace_id.clone().unwrap()),
             audience: Audience::Root,
             workspace_id: thread.workspace_id,

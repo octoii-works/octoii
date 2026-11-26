@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::{RoutedSignal, SignalId};
 
-use crate::{LocalProfile, Result, coordination::ExecutionScope};
+use crate::{LocalProfile, Result};
+use octoii_runtime::ExecutionScope;
 
 pub(crate) struct GitHubObserver {
     client: Client,
@@ -69,8 +70,8 @@ impl GitHubObserver {
         profile: &LocalProfile,
         scope: &ExecutionScope,
     ) -> Result<Vec<RoutedSignal>> {
-        let snapshot = scope.snapshot().await?;
-        let Some(value) = scope.get(&snapshot, STATE).await? else {
+        let snapshot = scope.reader().snapshot().await?;
+        let Some(value) = scope.reader().get(&snapshot, STATE).await? else {
             return Ok(Vec::new());
         };
         let state: AgentState = decode(value.as_ref())?;

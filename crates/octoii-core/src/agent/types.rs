@@ -25,6 +25,8 @@ pub enum AgentPhase {
 pub struct AgentState {
     pub phase: AgentPhase,
     pub next_seq: u64,
+    pub active_window_start: u64,
+    pub active_script_state: Option<ScriptState>,
     pub active_turn_id: Option<u64>,
     #[serde(with = "effect_map")]
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
@@ -41,6 +43,9 @@ pub struct AgentState {
 #[serde(rename_all = "snake_case")]
 pub enum PendingEffectMeta {
     Llm,
+    Compact,
+    Grant { calls: Vec<ToolEffectInput> },
+    Review { calls: Vec<ToolEffectInput> },
     Tool { call_id: String, tool_name: String },
 }
 
@@ -48,6 +53,7 @@ pub enum PendingEffectMeta {
 #[serde(rename_all = "snake_case")]
 pub enum MessagePart {
     Text(String),
+    Content(crate::llm::InputContent),
     ViewRef(ViewRef),
 }
 
@@ -89,6 +95,7 @@ pub enum ApprovalKind {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
+    Always,
     Deny,
 }
 
@@ -110,6 +117,16 @@ pub enum ThreadEvent {
     },
     AssistantTurn(LlmResponse),
     ToolCall(ToolCall),
+    ScriptToolCall {
+        outer_call_id: String,
+        call: ToolCall,
+    },
+    ScriptToolResult {
+        outer_call_id: String,
+        call_id: String,
+        output: Value,
+        is_error: bool,
+    },
     ToolResult {
         call_id: String,
         tool_name: String,
@@ -145,8 +162,8 @@ pub enum ThreadEvent {
         started_epoch: u64,
         summary: String,
     },
-    CompactionCheckpoint {
-        through_seq: u64,
+    CompactionRecap {
+        cut: crate::compaction::Cut,
         summary: String,
     },
 }
@@ -161,32 +178,75 @@ impl From<UserMessage> for ThreadEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ApprovalPolicy {
-    Automatic,
-    Required,
-}
+pub type EffectResolver = std::rc::Rc<dyn Fn(&Value) -> Result<crate::permissions::Effect, String>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentToolPolicy {
     pub selector: DeviceSelector,
-    pub approval: ApprovalPolicy,
-    pub allowed_in_explorer: bool,
+    pub effect: EffectResolver,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptState {
+    pub source: String,
+    pub seed: u64,
+    pub began_ms: i64,
+    pub now_ms: i64,
+    pub settled: Vec<Settled>,
+    pub functions: Vec<String>,
+    pub catalog: Vec<crate::declarations::ToolDeclaration>,
+    pub outer: ToolEffectInput,
+    pub pending: BTreeMap<String, u32>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptYield {
+    pub state: ScriptState,
+    pub calls: Vec<ScriptCall>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptCall {
+    pub id: u32,
+    pub function: String,
+    pub arguments: Value,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Settled {
+    pub call_id: u32,
+    pub time_ms: i64,
+    pub outcome: Result<Value, String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReviewInput {
+    pub calls: Vec<ToolEffectInput>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReviewDecision {
+    pub approved: bool,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LlmTurnInput {
     pub turn_id: u64,
     pub through_seq: u64,
+    pub active_window_start: u64,
     pub model: String,
     pub workspace_id: Option<WorkspaceId>,
     pub audience: Audience,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Invocation {
+    Direct,
+    Script,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ToolEffectInput {
     pub call: ToolCall,
     pub selector: DeviceSelector,
+    pub invocation: Invocation,
+    pub writes: crate::permissions::Writes,
     pub audience: Audience,
     pub workspace_id: Option<WorkspaceId>,
 }
@@ -194,6 +254,8 @@ pub struct ToolEffectInput {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ToolEffectOutput {
     pub result: Value,
+    pub script: Option<ScriptYield>,
+    pub completed_ms: Option<i64>,
     pub is_error: bool,
     pub views: Vec<ViewMutation>,
     pub artifacts: Vec<ArtifactMutation>,

@@ -1,0 +1,318 @@
+//! Permission decisions depend on declared effects, never on model intent.
+
+use crate::schema::Audience;
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Default,
+    Auto,
+    FullAccess,
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value {
+            "default" => Ok(Self::Default),
+            "auto" => Ok(Self::Auto),
+            "full-access" => Ok(Self::FullAccess),
+            _ => Err("use default, auto or full-access".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Reads,
+    Browses,
+    Calls,
+    Delegates,
+    External,
+    Edits(Vec<PathBuf>),
+    Runs { line: String, cwd: Option<PathBuf> },
+    Acts { tool: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Writes {
+    Workspace,
+    Anywhere,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    Go(Writes),
+    Ask,
+    Review,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Grants {
+    pub commands: Vec<String>,
+    pub paths: Vec<String>,
+    pub tools: Vec<String>,
+}
+
+pub fn patterns_of(effect: &Effect) -> Grants {
+    match effect {
+        Effect::Edits(paths) => Grants {
+            paths: paths
+                .iter()
+                .map(|p| globset::escape(&p.to_string_lossy()))
+                .collect(),
+            ..Default::default()
+        },
+        Effect::Runs { line, .. } => Grants {
+            commands: octoii_shell::Line::read(line).map_or_else(|_| vec![], |line| line.patterns),
+            ..Default::default()
+        },
+        Effect::Acts { tool } => Grants {
+            tools: vec![tool.clone()],
+            ..Default::default()
+        },
+        _ => Grants::default(),
+    }
+}
+
+impl Grants {
+    pub fn cover(&self, effect: &Effect) -> bool {
+        match effect {
+            Effect::Edits(paths) => {
+                !paths.is_empty()
+                    && paths.iter().all(|path| {
+                        self.paths.iter().any(|pattern| {
+                            globset::Glob::new(pattern)
+                                .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+                        })
+                    })
+            }
+            Effect::Runs { line, .. } => octoii_shell::Line::read(line).is_ok_and(|parsed| {
+                !parsed.commands.is_empty()
+                    && parsed
+                        .ast
+                        .iter()
+                        .all(|command| command.redirects.is_empty())
+                    && parsed.commands.iter().all(|command| {
+                        self.commands.iter().any(|pattern| {
+                            let prefix = pattern.strip_suffix(" *").unwrap_or(pattern);
+                            command == prefix
+                                || pattern.ends_with(" *")
+                                    && command.starts_with(&format!("{prefix} "))
+                        })
+                    })
+            }),
+            Effect::Acts { tool } => self.tools.contains(tool),
+            _ => false,
+        }
+    }
+
+    pub fn add(&mut self, more: Self) {
+        for (kept, added) in [
+            (&mut self.commands, more.commands),
+            (&mut self.paths, more.paths),
+            (&mut self.tools, more.tools),
+        ] {
+            for value in added {
+                if !kept.contains(&value) {
+                    kept.push(value);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Sandbox {
+    Confined,
+    #[default]
+    Unconfined,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Bounds {
+    pub workspace: Option<PathBuf>,
+    pub places: Vec<PathBuf>,
+    pub sandbox: Sandbox,
+}
+
+impl Bounds {
+    pub fn contains(&self, path: &Path) -> bool {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(root) = &self.workspace {
+            root.join(path)
+        } else {
+            return false;
+        };
+        let Ok(path) = resolved(&path) else {
+            return false;
+        };
+        self.workspace
+            .iter()
+            .chain(&self.places)
+            .any(|root| resolved(root).is_ok_and(|root| path.starts_with(root)))
+    }
+}
+
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            _ => normalized.push(part),
+        }
+    }
+    if normalized.exists() {
+        return normalized.canonicalize();
+    }
+    let name = normalized
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("invalid path"))?;
+    Ok(resolved(
+        normalized
+            .parent()
+            .ok_or_else(|| std::io::Error::other("invalid path"))?,
+    )?
+    .join(name))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("explorer audience cannot perform a mutating effect")]
+pub struct ExplorerDenied;
+
+pub fn weigh(
+    effect: &Effect,
+    mode: Mode,
+    audience: Audience,
+    grants: &Grants,
+    bounds: &Bounds,
+) -> Result<Verdict, ExplorerDenied> {
+    if audience == Audience::Explorer {
+        return if matches!(effect, Effect::Reads) {
+            Ok(Verdict::Go(Writes::Workspace))
+        } else {
+            Err(ExplorerDenied)
+        };
+    }
+    if mode == Mode::FullAccess || grants.cover(effect) {
+        return Ok(Verdict::Go(Writes::Anywhere));
+    }
+    let automatic = match effect {
+        Effect::Reads | Effect::Browses | Effect::Calls | Effect::Delegates => true,
+        Effect::Edits(paths) => !paths.is_empty() && paths.iter().all(|p| bounds.contains(p)),
+        Effect::Runs { line, cwd } => {
+            let cwd_valid = cwd.as_ref().is_none_or(|path| bounds.contains(path));
+            cwd_valid
+                && match mode {
+                    Mode::Default => {
+                        bounds.sandbox == Sandbox::Confined
+                            && octoii_shell::Line::read(line).is_ok()
+                    }
+                    Mode::Auto => {
+                        octoii_shell::Line::read(line).is_ok_and(|line| line.is_read_only)
+                    }
+                    Mode::FullAccess => unreachable!(),
+                }
+        }
+        _ => false,
+    };
+    Ok(if automatic {
+        Verdict::Go(Writes::Workspace)
+    } else if mode == Mode::Auto {
+        Verdict::Review
+    } else {
+        Verdict::Ask
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn modes_grants_and_explorer_are_effect_based() {
+        let bounds = Bounds {
+            workspace: Some(std::env::temp_dir()),
+            sandbox: Sandbox::Confined,
+            ..Default::default()
+        };
+        let runs = Effect::Runs {
+            line: "cargo test".into(),
+            cwd: None,
+        };
+        assert_eq!(
+            weigh(
+                &runs,
+                Mode::Default,
+                Audience::Root,
+                &Grants::default(),
+                &bounds
+            )
+            .unwrap(),
+            Verdict::Go(Writes::Workspace)
+        );
+        assert_eq!(
+            weigh(
+                &runs,
+                Mode::Auto,
+                Audience::Root,
+                &Grants::default(),
+                &bounds
+            )
+            .unwrap(),
+            Verdict::Review
+        );
+        let grants = patterns_of(&Effect::Runs {
+            line: "git push origin main && cargo test".into(),
+            cwd: None,
+        });
+        assert!(grants.cover(&runs));
+        assert!(!grants.cover(&Effect::Runs {
+            line: "git push origin main; rm file".into(),
+            cwd: None
+        }));
+        assert!(!grants.cover(&Effect::Runs {
+            line: "git push > /etc/x".into(),
+            cwd: None
+        }));
+        assert!(
+            weigh(
+                &runs,
+                Mode::FullAccess,
+                Audience::Explorer,
+                &grants,
+                &bounds
+            )
+            .is_err()
+        );
+        assert_eq!(
+            weigh(
+                &Effect::External,
+                Mode::Default,
+                Audience::Root,
+                &grants,
+                &bounds
+            )
+            .unwrap(),
+            Verdict::Ask
+        );
+        assert_eq!(
+            weigh(
+                &Effect::External,
+                Mode::FullAccess,
+                Audience::Root,
+                &grants,
+                &bounds
+            )
+            .unwrap(),
+            Verdict::Go(Writes::Anywhere)
+        );
+    }
+}

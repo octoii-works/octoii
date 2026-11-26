@@ -13,9 +13,10 @@ use octoii_core::agent::{
 };
 use octoii_core::catalog::ThreadSummary;
 use octoii_core::stream::{LiveEvent, LiveRecvError};
-use octoii_daemon::{
-    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, RemoteClientConfig,
-    RemoteExecConfig,
+use octoii_daemon::{Daemon, HostExecution, RemoteExecConfig};
+use octoii_runtime::{
+    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, ReadProfile,
+    RemoteClientConfig,
 };
 use siphon_store::DeviceId;
 
@@ -41,10 +42,12 @@ enum Command {
         /// Attach an existing workspace by ID.
         #[arg(long)]
         workspace_id: Option<String>,
-        #[arg(long, default_value = "gpt-4.1-mini")]
+        #[arg(long, default_value = "openai/gpt-5.4")]
         model: String,
         #[arg(long, default_value = "New thread")]
         title: String,
+        #[arg(long, default_value = "default")]
+        mode: octoii_core::permissions::Mode,
     },
     /// Open a thread or send a message.
     Chat {
@@ -56,6 +59,8 @@ enum Command {
         /// Coordinate live execution through this sync hub.
         #[arg(long, conflicts_with = "queue", value_name = "URL")]
         hub: Option<String>,
+        #[arg(long)]
+        reviewer_model: Option<String>,
     },
     /// List threads.
     Threads,
@@ -234,24 +239,44 @@ async fn run(cli: Cli) -> Result<()> {
     if let Command::Devices { command } = cli.command {
         return devices(&directory, command).await;
     }
-    let profile = LocalProfile::open(&directory)?;
-    match cli.command {
+    let command = match cli.command {
+        Command::Threads => {
+            print_threads(ReadProfile::open(&directory).await?.threads().await?);
+            return Ok(());
+        }
+        Command::Search { query } => {
+            print_threads(ReadProfile::open(&directory).await?.search(&query).await?);
+            return Ok(());
+        }
+        Command::Views {
+            thread_id,
+            artifact,
+        } => {
+            views(&ReadProfile::open(&directory).await?, &thread_id, artifact).await?;
+            return Ok(());
+        }
+        command => command,
+    };
+    let profile = LocalProfile::open(&directory).await?;
+    match command {
         Command::Init => unreachable!(),
         Command::New {
             workspace,
             workspace_id,
             model,
             title,
+            mode,
         } => {
             let thread = match workspace_id {
                 Some(workspace_id) => {
                     profile
-                        .create_thread_in_workspace(title, model, &workspace_id)
+                        .create_thread_in_workspace(title, model, &workspace_id, mode)
                         .await?
                 }
                 None => {
                     profile
                         .create_thread(NewThread {
+                            mode,
                             title,
                             model,
                             workspace,
@@ -266,8 +291,12 @@ async fn run(cli: Cli) -> Result<()> {
             message,
             queue,
             hub,
+            reviewer_model,
         } => {
-            let hub = hub.as_deref().map(octoii_daemon::sync_client).transpose()?;
+            let hub = hub
+                .as_deref()
+                .map(octoii_runtime::sync_client)
+                .transpose()?;
             if let Some(client) = &hub {
                 Box::pin(profile.sync(client)).await?;
             }
@@ -276,7 +305,9 @@ async fn run(cli: Cli) -> Result<()> {
                 NodeConfig {
                     lease: NonZeroU64::new(if hub.is_some() { 15_000 } else { 2_000 })
                         .expect("positive chat lease"),
+                    reviewer_model,
                 },
+                Rc::new(HostExecution),
             );
             let node = match hub {
                 Some(client) => node.with_hub(client),
@@ -289,7 +320,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             Box::pin(chat(&node, &thread_id, message, mode)).await?;
         }
-        Command::Threads => print_threads(profile.threads().await?),
+        Command::Threads | Command::Search { .. } | Command::Views { .. } => unreachable!(),
         Command::Workspaces { command } => match command {
             Some(WorkspaceCommand::Add { path }) => {
                 println!("{}", profile.register_workspace(path).await?.id);
@@ -327,13 +358,6 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::Views {
-            thread_id,
-            artifact,
-        } => {
-            Box::pin(views(&profile, &thread_id, artifact)).await?;
-        }
-        Command::Search { query } => print_threads(profile.search(&query).await?),
         Command::Secrets { command } => match command {
             SecretCommand::Set { name } => {
                 let value = read_secret()?;
@@ -350,7 +374,7 @@ async fn run(cli: Cli) -> Result<()> {
             endpoint,
             continuous,
         } => {
-            let client = octoii_daemon::sync_client(&endpoint)?;
+            let client = octoii_runtime::sync_client(&endpoint)?;
             if continuous {
                 tokio::select! {
                     result = Box::pin(sync_loop(&profile, &client)) => result?,
@@ -389,9 +413,20 @@ async fn devices(directory: &Path, command: Option<DeviceCommand>) -> Result<()>
             println!("{}", hex::encode(profile.device_id().0));
             return Ok(());
         }
+        None => {
+            for device in ReadProfile::open(directory).await?.devices().await? {
+                println!(
+                    "{}\t{}\t{}",
+                    hex::encode(device.id.0),
+                    device.name,
+                    device.os
+                );
+            }
+            return Ok(());
+        }
         command => command,
     };
-    let mut profile = LocalProfile::open(directory)?;
+    let mut profile = LocalProfile::open(directory).await?;
     match command {
         Some(DeviceCommand::Request { .. } | DeviceCommand::Join { .. }) => unreachable!(),
         Some(DeviceCommand::Add { request, hub }) => {
@@ -441,19 +476,19 @@ async fn devices(directory: &Path, command: Option<DeviceCommand>) -> Result<()>
 }
 
 async fn publish_rosters(profile: &LocalProfile, endpoint: &str) -> Result<()> {
-    let hub = octoii_daemon::sync_client(endpoint)?;
+    let hub = octoii_runtime::sync_client(endpoint)?;
     for roster in profile.current_rosters()? {
         hub.publish_roster(&roster).await?;
     }
     Ok(())
 }
 
-async fn views(profile: &LocalProfile, thread: &str, args: ArtifactArgs) -> Result<()> {
+async fn views(profile: &ReadProfile, thread: &str, args: ArtifactArgs) -> Result<()> {
     if let (Some(artifact), Some(path)) = (args.artifact, args.file) {
         let hub = args
             .hub
             .as_deref()
-            .map(octoii_daemon::sync_client)
+            .map(octoii_runtime::sync_client)
             .transpose()?;
         let bytes = profile
             .read_artifact_file(
@@ -752,7 +787,7 @@ async fn daemon(
 ) -> Result<()> {
     let client = endpoint
         .as_deref()
-        .map(octoii_daemon::sync_client)
+        .map(octoii_runtime::sync_client)
         .transpose()?;
     let (webhook, inbox) = match webhook_listen {
         Some(address) => {
@@ -761,7 +796,7 @@ async fn daemon(
         }
         None => (None, None),
     };
-    let node = Node::new(profile, NodeConfig::default());
+    let node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
     let node = Rc::new(match &client {
         Some(client) => node.with_hub(client.clone()),
         None => node,
@@ -787,10 +822,10 @@ async fn daemon(
         }
     };
     let execution = async {
-        let node = Rc::clone(&node);
+        let daemon = Daemon::new(Rc::clone(&node));
         match inbox {
-            Some(inbox) => Box::pin(node.run_with_webhooks(inbox)).await,
-            None => Box::pin(node.run()).await,
+            Some(inbox) => Box::pin(daemon.run_with_webhooks(inbox)).await,
+            None => Box::pin(daemon.run()).await,
         }
     };
     tokio::select! {
@@ -826,7 +861,7 @@ mod tests {
         run(args(path, &["new", "--title", "PackStore smoke"]))
             .await
             .unwrap();
-        let profile = LocalProfile::open(path).unwrap();
+        let profile = LocalProfile::open(path).await.unwrap();
         let thread = profile.threads().await.unwrap().pop().unwrap();
         profile
             .set_secret("test", "hidden-string".into())
@@ -844,13 +879,14 @@ mod tests {
         run(args(path, &["search", "smoke"])).await.unwrap();
         run(args(path, &["secrets", "list"])).await.unwrap();
         run(args(path, &["devices"])).await.unwrap();
-        let profile = LocalProfile::open(path).unwrap();
+        let profile = LocalProfile::open(path).await.unwrap();
         assert_eq!(profile.search("smoke").await.unwrap().len(), 1);
         assert_eq!(profile.secret_names().await.unwrap(), ["test"]);
         let scope = profile.scope(thread.scope_id).unwrap();
-        let snapshot = scope.snapshot().await.unwrap();
+        let snapshot = scope.reader().snapshot().await.unwrap();
         let queue = scope
-            .read_range(
+            .reader()
+            .range(
                 &snapshot,
                 siphon_db::KeyRange::prefix(octoii_core::schema::INBOX),
             )

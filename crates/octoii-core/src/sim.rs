@@ -16,7 +16,7 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::json;
     use siphon_db::{
-        BlobStore, DbError, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot,
+        BlobStore, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot,
         sync::{
             ApplyOutcome, SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession,
             TransferPlan, WireChunk,
@@ -27,17 +27,16 @@ mod tests {
         AuthorizedRefStore, ChunkPin, ChunkStore, CipherSuite, Codec, DeviceId, DeviceRoster,
         Durability, EncryptedChunkAccess, FaultInjectingStore, HlcTimestamp, MasterRootKey,
         MemStore, Padding, Permission, PersonalMembership, PersonalVerifier, RefStore,
-        RosterDevice, ScopeId, ScopeKeyMode, StorageFault, StoreError, TieredStore,
-        WatermarkTracker,
+        RosterDevice, ScopeId, ScopeKeyMode, StorageFault, TieredStore, WatermarkTracker,
     };
 
     use crate::{
         agent::{
-            AgentError, AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
-            ApprovalPolicy, ApprovalResolution, ArtifactMutation, InboxItem, LLM_EFFECT_KIND,
-            LlmTurnInput, MessagePart, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait,
-            UserMessage, ViewMutation, WatchDirective, WatchRecord, WatchTrigger, drain_inbox,
-            read_timeline, submit_inbox,
+            AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
+            ApprovalResolution, ArtifactMutation, InboxItem, LLM_EFFECT_KIND, LlmTurnInput,
+            MessagePart, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait, UserMessage,
+            ViewMutation, WatchDirective, WatchRecord, WatchTrigger, drain_inbox, read_timeline,
+            submit_inbox,
         },
         llm::{LlmProvider, LlmRequest, LlmResponse, MockLlmProvider, ToolCall},
         routing::DeviceSelector,
@@ -84,7 +83,6 @@ mod tests {
         vps: Replica,
         mac_executor: Replica<Authority>,
         vps_executor: Replica<Authority>,
-        incoming: Replica,
         relay: Storage,
         verifier: Verifier,
         membership: Membership,
@@ -149,14 +147,6 @@ mod tests {
                 vps: replica(&vps_signer),
                 mac_executor: executor(&mac_signer),
                 vps_executor: executor(&vps_signer),
-                incoming: open_scope(
-                    relay.clone(),
-                    Self::store(),
-                    &vps_signer,
-                    &verifier,
-                    &membership,
-                    config,
-                ),
                 relay,
                 verifier,
                 membership,
@@ -190,6 +180,7 @@ mod tests {
                     thread_id: "thread".into(),
                     title: "Recovery".into(),
                     model: "mock".into(),
+                    mode: crate::permissions::Mode::Default,
                     workspace_id: None,
                     parent_thread_id: None,
                     audience: Audience::Root,
@@ -207,7 +198,13 @@ mod tests {
         async fn pull<S: RefStore, R: RefStore>(&self, source: &Replica<S>, receiver: &Replica<R>) {
             let mut source = self.peer(source).await;
             let mut receiver = self.peer(receiver).await;
-            receiver.session.start_catalog();
+            if !source
+                .snapshot
+                .head()
+                .is_some_and(|head| head.is_detached())
+            {
+                receiver.session.start_catalog();
+            }
             for _ in 0..256 {
                 let mut progressed = false;
                 progressed |= forward(&mut source, &mut receiver).await;
@@ -220,12 +217,17 @@ mod tests {
         }
 
         async fn peer<'a, R: RefStore>(&self, scope: &'a Replica<R>) -> Peer<'a, R> {
-            let snapshot = scope.snapshot().await.unwrap();
-            let session = SyncSession::new(
+            let canonical = scope.reader().snapshot().await.unwrap();
+            let snapshot = scope
+                .reader()
+                .snapshot_non_fenced(scope.writer())
+                .await
+                .unwrap();
+            let mut session = SyncSession::new(
                 self.verifier.clone(),
                 self.membership.clone(),
                 WatermarkTracker::new(),
-                snapshot.head().cloned(),
+                canonical.head().cloned(),
                 SyncOptions {
                     preference: SyncPreference::Merkle,
                     suite: SUITE,
@@ -235,6 +237,11 @@ mod tests {
                 },
             )
             .unwrap();
+            if snapshot.head().is_some_and(|head| head.is_detached()) {
+                session
+                    .offer_detached(snapshot.head().unwrap().clone())
+                    .unwrap();
+            }
             Peer {
                 scope,
                 snapshot,
@@ -260,11 +267,14 @@ mod tests {
             Padding::None,
         );
         Scope::new(
-            access,
-            refs,
-            verifier.clone(),
+            siphon_db::ScopeReader::new(
+                access,
+                refs,
+                verifier.clone(),
+                config,
+                std::sync::Arc::new(siphon_db::NodeCache::default()),
+            ),
             signer.clone(),
-            config,
             InlineWorkPool,
         )
     }
@@ -293,7 +303,7 @@ mod tests {
     impl<R: RefStore> Peer<'_, R> {
         async fn perform(&mut self, actions: Vec<SyncAction>) {
             let mut pending = VecDeque::from(actions);
-            let chunks = self.scope.chunks();
+            let chunks = self.scope.reader().chunks();
             while let Some(action) = pending.pop_front() {
                 match action {
                     SyncAction::Prepare {
@@ -302,18 +312,19 @@ mod tests {
                         assert_eq!(self.snapshot.commit_cap(), Some(commit));
                         let ids: Vec<_> = self
                             .scope
+                            .reader()
                             .reachable_ids(&self.snapshot, usize::MAX)
                             .await
                             .unwrap()
                             .into_iter()
                             .collect();
-                        self.pins.extend(chunks.pin_batch(&ids).unwrap());
+                        self.pins.extend(chunks.pin_batch(&ids).await.unwrap());
                         self.session
                             .start_transfer(transfer, TransferPlan::Merkle { commit: None })
                             .unwrap();
                     }
                     SyncAction::Read { transfer, ids } => {
-                        self.pins.extend(chunks.pin_batch(&ids).unwrap());
+                        self.pins.extend(chunks.pin_batch(&ids).await.unwrap());
                         let wires = chunks.get_batch(&ids).await.unwrap();
                         pending.extend(
                             self.session
@@ -338,7 +349,7 @@ mod tests {
                         chunks: data,
                     } => {
                         let ids = data.iter().map(|chunk| chunk.id).collect::<Vec<_>>();
-                        self.pins.extend(chunks.pin_batch(&ids).unwrap());
+                        self.pins.extend(chunks.pin_batch(&ids).await.unwrap());
                         let batch = data
                             .into_iter()
                             .map(|chunk| (chunk.id, chunk.wire))
@@ -354,19 +365,43 @@ mod tests {
                         expected,
                         head,
                     } => {
-                        assert_eq!(self.scope.snapshot().await.unwrap().ref_hash(), expected);
-                        let adopted = self
-                            .scope
-                            .adopt_head(*head, Durability::FullSync)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(adopted.hash, transfer.head);
-                        pending.extend(
-                            self.session
-                                .confirm_apply(transfer, ApplyOutcome::Published)
-                                .unwrap(),
+                        assert_eq!(
+                            self.scope.reader().snapshot().await.unwrap().ref_hash(),
+                            expected
                         );
+                        if head.is_detached() {
+                            let current = self.scope.reader().snapshot().await.unwrap();
+                            let mut at = current.head().unwrap().hlc;
+                            at.observe(head.hlc, at.physical_ms + 1).unwrap();
+                            self.scope
+                                .merge_head(*head, at, &thread_policies(), Durability::FullSync)
+                                .await
+                                .unwrap();
+                            let canonical = self
+                                .scope
+                                .reader()
+                                .snapshot()
+                                .await
+                                .unwrap()
+                                .head()
+                                .unwrap()
+                                .clone();
+                            pending
+                                .extend(self.session.confirm_merge(transfer, canonical).unwrap());
+                        } else {
+                            let adopted = self
+                                .scope
+                                .adopt_head(*head, Durability::FullSync)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(adopted.hash, transfer.head);
+                            pending.extend(
+                                self.session
+                                    .confirm_apply(transfer, ApplyOutcome::Published)
+                                    .unwrap(),
+                            );
+                        }
                     }
                     SyncAction::ServeSnapshot { .. } | SyncAction::Rebuild { .. } => {
                         panic!("snapshot action in a Merkle transfer");
@@ -440,18 +475,20 @@ mod tests {
         }
     }
 
-    fn policy(approval: ApprovalPolicy) -> AgentToolPolicy {
+    fn policy(effect: crate::permissions::Effect) -> AgentToolPolicy {
         AgentToolPolicy {
             selector: DeviceSelector::Local,
-            approval,
-            allowed_in_explorer: false,
+            effect: Rc::new(move |_| Ok(effect.clone())),
         }
     }
 
     fn machine() -> AgentMachine {
         AgentMachine::new(BTreeMap::from([
-            ("write".into(), policy(ApprovalPolicy::Automatic)),
-            ("publish".into(), policy(ApprovalPolicy::Required)),
+            ("write".into(), policy(crate::permissions::Effect::Calls)),
+            (
+                "publish".into(),
+                policy(crate::permissions::Effect::External),
+            ),
         ]))
     }
 
@@ -464,8 +501,8 @@ mod tests {
     }
 
     async fn read_record<T: DeserializeOwned>(replica: &Replica<impl RefStore>, key: &[u8]) -> T {
-        let view = replica.snapshot().await.unwrap();
-        let value = replica.get(&view, key).await.unwrap().unwrap();
+        let view = replica.reader().snapshot().await.unwrap();
+        let value = replica.reader().get(&view, key).await.unwrap().unwrap();
         decode(value.as_ref()).unwrap()
     }
 
@@ -539,6 +576,30 @@ mod tests {
             ));
         }
 
+        // Cache the Mac's already-active lease before disconnecting the phone.
+        cluster.pull(mac_scope, &cluster.iphone).await;
+        let cached = cluster.iphone.reader().snapshot().await.unwrap();
+        assert_eq!(
+            cached.head().unwrap().lease.unwrap().owner,
+            mac_scope.writer()
+        );
+        let canonical = cached.ref_hash();
+        for key in [STATE, b"e/forbidden"] {
+            let mut tx = cluster.iphone.begin_non_fenced().await.unwrap();
+            tx.put(key, b"forbidden" as &[u8]);
+            assert!(
+                cluster
+                    .iphone
+                    .commit_non_fenced(
+                        tx,
+                        cluster.at(1_003),
+                        &thread_policies(),
+                        Durability::FullSync
+                    )
+                    .await
+                    .is_err()
+            );
+        }
         submit_inbox(
             &cluster.iphone,
             cluster.at(1_003),
@@ -561,17 +622,23 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(
+            cluster.iphone.reader().snapshot().await.unwrap().ref_hash(),
+            canonical
+        );
+        let branch = cluster
+            .iphone
+            .reader()
+            .snapshot_non_fenced(cluster.iphone.writer())
+            .await
+            .unwrap();
+        assert!(branch.head().unwrap().is_detached());
+        assert_eq!(branch.head().unwrap().epoch, 1);
         cluster.pull(mac_scope, &cluster.vps).await;
-        // A local replica already observing the other owner's lease cannot append
-        // an inbox row to that ref. The offline phone forked from epoch zero.
-        assert!(matches!(
-            submit_inbox(&cluster.vps, cluster.at(1_005), &InboxItem::Cancel).await,
-            Err(AgentError::Db(DbError::Store(StoreError::EpochFenced)))
-        ));
 
         cluster.at(1_060);
-        let old = vps_scope.snapshot().await.unwrap();
-        let blob = BlobStore::new(vps_scope.chunks(), old.crypto())
+        let old = vps_scope.reader().snapshot().await.unwrap();
+        let blob = BlobStore::new(vps_scope.reader().chunks(), old.crypto())
             .write(ARTIFACT_DATA, Durability::FullSync)
             .await
             .unwrap();
@@ -596,7 +663,7 @@ mod tests {
                     ArtifactEntry {
                         media_type: "text/plain".into(),
                         size: ARTIFACT_DATA.len() as u64,
-                        blob: blob.cap(),
+                        blob: blob.cap().clone(),
                     },
                 )]),
             })],
@@ -619,28 +686,26 @@ mod tests {
         );
         assert_eq!(vps.acquire().await.unwrap(), Some(2));
 
-        let before = vps_scope.snapshot().await.unwrap().ref_hash();
+        let before = vps_scope.reader().snapshot().await.unwrap().ref_hash();
         assert!(matches!(
             mac.finish_effect(ticket, Ok(Bytes::new())).await,
             Err(DurableError::EpochFenced)
         ));
-        assert_eq!(vps_scope.snapshot().await.unwrap().ref_hash(), before);
+        assert_eq!(
+            vps_scope.reader().snapshot().await.unwrap().ref_hash(),
+            before
+        );
 
-        // The session keeps its rollback watermark. Receive the older divergent
-        // head in a separate incoming replica, then use Siphon's authenticated merge.
-        cluster.pull(&cluster.iphone, &cluster.incoming).await;
-        let incoming = cluster.incoming.snapshot().await.unwrap();
-        assert_eq!(incoming.head().unwrap().epoch, 0);
-        vps_scope
-            .merge_head(
-                incoming.head().unwrap().clone(),
-                cluster.at(1_061),
-                &thread_policies(),
-                Durability::FullSync,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        // The detached offer transfers authenticated ciphertext and merges through
+        // Siphon's non-fenced policy validation without disturbing the active lease.
+        cluster.pull(&cluster.iphone, vps_scope).await;
+        let merged = vps_scope.reader().snapshot().await.unwrap();
+        assert_eq!(merged.head().unwrap().lease.unwrap().epoch, 2);
+        assert_eq!(
+            merged.head().unwrap().lease.unwrap().owner,
+            vps_scope.writer()
+        );
+        cluster.at(1_062);
 
         assert_eq!(drain_inbox(vps_scope, &mut vps).await.unwrap(), 2);
         assert_eq!(drain_inbox(vps_scope, &mut vps).await.unwrap(), 0);
@@ -657,8 +722,10 @@ mod tests {
             *trace.borrow(),
             ["llm.turn", "tool.write", "tool.publish", "llm.turn"]
         );
-        let authoritative = vps_scope.snapshot().await.unwrap();
-        let timeline = read_timeline(vps_scope, &authoritative).await.unwrap();
+        let authoritative = vps_scope.reader().snapshot().await.unwrap();
+        let timeline = read_timeline((vps_scope).reader(), &authoritative)
+            .await
+            .unwrap();
         assert_eq!(
             timeline.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
             (0..timeline.len() as u64).collect::<Vec<_>>()
@@ -693,7 +760,8 @@ mod tests {
             ThreadEvent::AssistantTurn(ref reply) if reply.text == "Report complete"));
         assert!(
             vps_scope
-                .read_range(&authoritative, KeyRange::prefix(INBOX))
+                .reader()
+                .range(&authoritative, KeyRange::prefix(INBOX))
                 .await
                 .unwrap()
                 .is_empty()
@@ -706,7 +774,7 @@ mod tests {
 
         for replica in [&cluster.mac, &cluster.iphone, &cluster.vps] {
             cluster.pull(vps_scope, replica).await;
-            let snapshot = replica.snapshot().await.unwrap();
+            let snapshot = replica.reader().snapshot().await.unwrap();
             assert_eq!(snapshot.root(), authoritative.root());
             assert_eq!(snapshot.ref_hash(), authoritative.ref_hash());
         }
@@ -714,26 +782,31 @@ mod tests {
         assert_eq!((view.kind(), view.revision), (ViewKind::Surface, 1));
         let manifest: ArtifactManifest =
             read_record(&cluster.iphone, &artifact_key("report-data")).await;
-        let cap = manifest.files["report.txt"].blob;
+        let cap = manifest.files["report.txt"].blob.clone();
         assert_eq!(
             cluster
                 .iphone
+                .reader()
                 .chunks()
                 .has_batch(&[cap.id()])
                 .await
                 .unwrap(),
             [false]
         );
-        let cache = TieredStore::new(cluster.iphone.chunks().clone(), cluster.relay.clone());
-        let phone = cluster.iphone.snapshot().await.unwrap();
+        let cache = TieredStore::new(
+            cluster.iphone.reader().chunks().clone(),
+            cluster.relay.clone(),
+        );
+        let phone = cluster.iphone.reader().snapshot().await.unwrap();
         let downloaded = BlobStore::new(&cache, phone.crypto())
-            .read_range(cap, 0, ARTIFACT_DATA.len())
+            .read_range(&cap, 0, ARTIFACT_DATA.len())
             .await
             .unwrap();
         assert_eq!(downloaded.as_ref(), ARTIFACT_DATA);
         assert_eq!(
             cluster
                 .iphone
+                .reader()
                 .chunks()
                 .has_batch(&[cap.id()])
                 .await
@@ -769,7 +842,7 @@ mod tests {
         );
         let machine = AgentMachine::new(BTreeMap::from([(
             "watch".into(),
-            policy(ApprovalPolicy::Automatic),
+            policy(crate::permissions::Effect::Calls),
         )]));
         let mac_scope = &cluster.mac_executor;
         let mut mac = DurableEngine::new(
@@ -823,8 +896,10 @@ mod tests {
         let state: AgentState = read_record(vps_scope, STATE).await;
         assert_eq!(state.phase, AgentPhase::Idle);
         assert!(state.active_watches.is_empty());
-        let snapshot = vps_scope.snapshot().await.unwrap();
-        let timeline = read_timeline(vps_scope, &snapshot).await.unwrap();
+        let snapshot = vps_scope.reader().snapshot().await.unwrap();
+        let timeline = read_timeline((vps_scope).reader(), &snapshot)
+            .await
+            .unwrap();
         assert_eq!(
             timeline
                 .iter()

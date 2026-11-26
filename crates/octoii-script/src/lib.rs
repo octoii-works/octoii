@@ -1,0 +1,793 @@
+//! Scripts: JavaScript run on QuickJS, each on an engine of its own, as the body of an async function, with the host's
+//! functions under a global object it names, a call of one a promise the host settles. A script is stepped until it
+//! waits on the calls it made, returns, throws or spends its steps, each step at the time its host gives; bounded by
+//! steps and memory; its clock and its random numbers the host's. Given the same times, seed, search binding and
+//! settlements, a script runs alike, as a host that replays it needs. A script stays on the thread it was started on.
+
+mod engine;
+
+use std::ffi::{c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+
+/// What a script may spend: the bytes of its memory, and its steps — the engine's interrupt ticks and searches,
+/// counted so a script stops at the same point every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub memory_max: usize,
+    pub steps_max: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory_max: 64 << 20,
+            steps_max: 1_000_000,
+        }
+    }
+}
+
+/// A synchronous search of data fixed for the script and its replays.
+pub trait Search: std::fmt::Debug {
+    /// Returns up to `limit` matches as a serialized JSON array, without side effects.
+    fn search(&self, query: &str, limit: usize) -> String;
+}
+
+/// What a script is given: the global object the host's functions are under, by its name, as Math holds its own, and
+/// the functions, each `group.name` under it; what it may spend; the seed of its random numbers; optionally `search`.
+#[derive(Debug, Clone, Copy)]
+pub struct Host<'a> {
+    pub namespace: &'a str,
+    pub functions: &'a [&'a str],
+    pub limits: Limits,
+    pub seed: u64,
+    /// Installs synchronous `search(query, limit?)`. The query holds up to 1024 UTF-8 bytes and may be empty to
+    /// list matches. The limit defaults to 5 and accepts integers from 1 through 20.
+    pub search: Option<&'a dyn Search>,
+}
+
+/// A call a script made: its id, which settles it; the function, `group.name` under the namespace; its argument, as
+/// JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub id: u32,
+    pub function: String,
+    pub arguments: String,
+}
+
+/// What a script threw: an error's name, message and stack, the stack's places in `script.js` as the script's own
+/// lines and columns; any other value its JSON as the message, named `Thrown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thrown {
+    pub name: String,
+    pub message: String,
+    pub stack: String,
+}
+
+/// Where a step left a script: waiting on calls, returned optional JSON, threw, or ran past its steps.
+/// An undefined return produces no value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Waiting(Vec<Call>),
+    Returned(Option<String>),
+    Threw(Thrown),
+    OutOfSteps,
+}
+
+/// The call a settlement names is none the script waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("no-such-call")]
+pub struct NoSuchCall;
+
+/// One host outcome in a deterministic settlement batch.
+#[derive(Debug, Clone, Copy)]
+pub struct Settlement<'a> {
+    pub id: u32,
+    pub outcome: Result<&'a str, &'a str>,
+}
+
+/// A script on an engine of its own.
+#[derive(Debug)]
+pub struct Script<'a> {
+    engine: NonNull<engine::Engine>,
+    // The engine keeps a pointer to this allocation while it is live.
+    _search: Option<Rc<SearchBinding<'a>>>,
+}
+
+#[derive(Debug)]
+struct SearchBinding<'a>(&'a dyn Search);
+
+impl<'a> Script<'a> {
+    /// Starts `source`, JavaScript, as `host` says, its clock telling `time_ms` — milliseconds since 1970 — and runs it
+    /// to where its first step leaves it.
+    ///
+    /// # Panics
+    /// Where there is no memory for an engine.
+    #[must_use]
+    pub fn start(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
+        let functions: Vec<engine::Name> = host
+            .functions
+            .iter()
+            .map(|function| engine::Name::of(function))
+            .collect();
+        let search = host.search.map(|search| Rc::new(SearchBinding(search)));
+        let binding = search
+            .as_ref()
+            .map_or(ptr::null(), |binding| Rc::as_ptr(binding).cast());
+        // SAFETY: the names outlive this call, which copies them. The search binding outlives the engine.
+        let made = unsafe {
+            engine::engine_new(
+                engine::Name::of(host.namespace),
+                functions.as_ptr(),
+                functions.len(),
+                host.limits.memory_max,
+                host.limits.steps_max,
+                host.seed,
+                search_host,
+                binding,
+            )
+        };
+        let mut script = Self {
+            engine: NonNull::new(made).expect("memory for a script's engine"),
+            _search: search,
+        };
+        // SAFETY: the engine is the script's, and the source outlives the call.
+        let status = unsafe {
+            engine::engine_run(
+                script.engine.as_ptr(),
+                source.as_ptr().cast::<c_char>(),
+                source.len(),
+                time_ms,
+            )
+        };
+        let step = script.progress_of(status);
+        (script, step)
+    }
+
+    /// Runs it on, its clock telling `time_ms`, until it waits on calls, returns, throws or spends its steps. A script
+    /// that came to an end stays as it ended.
+    pub fn resume(&mut self, time_ms: i64) -> Progress {
+        // SAFETY: the engine is the script's.
+        let status = unsafe { engine::engine_step(self.engine.as_ptr(), time_ms) };
+        self.progress_of(status)
+    }
+
+    /// Settles call `id`: with the JSON `Ok` holds, or rejected with an Error whose message `Err` holds. JSON that does
+    /// not parse rejects it with what parsing threw.
+    ///
+    /// # Errors
+    /// `NoSuchCall` where the script waits on no call of that id.
+    pub fn resolve(&mut self, id: u32, outcome: Result<&str, &str>) -> Result<(), NoSuchCall> {
+        let (ok, text) = match outcome {
+            Ok(json) => (1, json),
+            Err(message) => (0, message),
+        };
+        // SAFETY: the engine is the script's, and the text outlives the call, which copies it.
+        let settled = unsafe {
+            engine::engine_settle(
+                self.engine.as_ptr(),
+                id,
+                ok,
+                text.as_ptr().cast::<c_char>(),
+                text.len(),
+            )
+        };
+        if settled == 0 {
+            Ok(())
+        } else {
+            Err(NoSuchCall)
+        }
+    }
+
+    /// Settle a batch atomically at the host's clock, then drain ready jobs.
+    pub fn settle(
+        &mut self,
+        settlements: &[Settlement<'_>],
+        time_ms: i64,
+    ) -> Result<Progress, NoSuchCall> {
+        for settlement in settlements {
+            self.resolve(settlement.id, settlement.outcome)?;
+        }
+        Ok(self.resume(time_ms))
+    }
+
+    /// The lines it wrote to its console since they were last taken.
+    pub fn output(&mut self) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        // SAFETY: the engine is the script's; `push_text` is handed `lines`, which outlives the call.
+        unsafe {
+            engine::engine_output(
+                self.engine.as_ptr(),
+                push_text,
+                (&raw mut lines).cast::<c_void>(),
+            )
+        };
+        lines
+    }
+
+    /// Image blocks explicitly emitted by the script, as JSON snapshots.
+    pub fn images(&mut self) -> Vec<String> {
+        let mut images = Vec::new();
+        // SAFETY: the engine is live and the callback receives the vector for this call only.
+        unsafe {
+            engine::engine_images(
+                self.engine.as_ptr(),
+                push_text,
+                (&raw mut images).cast::<c_void>(),
+            )
+        };
+        images
+    }
+
+    /// The steps it spent.
+    #[must_use]
+    pub fn steps(&self) -> u64 {
+        // SAFETY: the engine is the script's.
+        unsafe { engine::engine_steps(self.engine.as_ptr()) }
+    }
+
+    fn progress_of(&mut self, status: i32) -> Progress {
+        let engine = self.engine.as_ptr();
+        match status {
+            engine::WAITING => {
+                let mut calls: Vec<Call> = Vec::new();
+                // SAFETY: the engine is the script's; `push_call` is handed `calls`, which outlives the call.
+                unsafe {
+                    engine::engine_calls(engine, push_call, (&raw mut calls).cast::<c_void>())
+                };
+                Progress::Waiting(calls)
+            }
+            engine::RETURNED => {
+                let mut returned: Vec<String> = Vec::new();
+                // SAFETY: as above.
+                unsafe {
+                    engine::engine_returned(engine, push_text, (&raw mut returned).cast::<c_void>())
+                };
+                Progress::Returned(returned.pop())
+            }
+            engine::THREW => {
+                let mut thrown = None;
+                // SAFETY: as above.
+                unsafe {
+                    engine::engine_thrown(engine, keep_thrown, (&raw mut thrown).cast::<c_void>())
+                };
+                Progress::Threw(thrown.unwrap_or_else(|| Thrown {
+                    name: String::new(),
+                    message: String::new(),
+                    stack: String::new(),
+                }))
+            }
+            _ => Progress::OutOfSteps,
+        }
+    }
+}
+
+impl Drop for Script<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the engine is the script's, and freed once, here.
+        unsafe { engine::engine_free(self.engine.as_ptr()) };
+    }
+}
+
+unsafe extern "C" fn search_host(
+    binding: *const c_void,
+    query: *const c_char,
+    query_len: usize,
+    limit: usize,
+    receive: engine::TextFn,
+    to: *mut c_void,
+) -> engine::SearchStatus {
+    // SAFETY: the script holds the binding until the engine is freed, and the engine holds the query for this call.
+    let search = unsafe { (*binding.cast::<SearchBinding<'_>>()).0 };
+    // SAFETY: QuickJS gave the engine a non-null string of this length, which it has yet to free.
+    let bytes = unsafe { std::slice::from_raw_parts(query.cast::<u8>(), query_len) };
+    let Ok(query) = std::str::from_utf8(bytes) else {
+        return engine::SearchStatus::InvalidQuery;
+    };
+    match catch_unwind(AssertUnwindSafe(|| search.search(query, limit))) {
+        Ok(json) => {
+            // SAFETY: the engine copies the result during this call.
+            unsafe { receive(to, json.as_ptr().cast::<c_char>(), json.len()) };
+            engine::SearchStatus::Ok
+        }
+        Err(payload) => {
+            // A panic payload can itself panic on drop. Neither panic can unwind into the engine.
+            std::mem::forget(payload);
+            engine::SearchStatus::Failed
+        }
+    }
+}
+
+/// The text of `len` bytes at `bytes`, as UTF-8, what is not read as U+FFFD.
+///
+/// # Safety
+/// `bytes` points to `len` bytes, or `len` is 0.
+unsafe fn text(bytes: *const c_char, len: usize) -> String {
+    if len == 0 {
+        return String::new();
+    }
+    // SAFETY: as the caller says.
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) })
+        .into_owned()
+}
+
+unsafe extern "C" fn push_text(to: *mut c_void, bytes: *const c_char, len: usize) {
+    // SAFETY: the engine hands back what it was given, a `Vec<String>`, and bytes of `len`.
+    unsafe { (*to.cast::<Vec<String>>()).push(text(bytes, len)) };
+}
+
+unsafe extern "C" fn push_call(
+    to: *mut c_void,
+    id: u32,
+    function: *const c_char,
+    function_len: usize,
+    arguments: *const c_char,
+    arguments_len: usize,
+) {
+    // SAFETY: the engine hands back what it was given, a `Vec<Call>`, and texts of their lengths.
+    unsafe {
+        (*to.cast::<Vec<Call>>()).push(Call {
+            id,
+            function: text(function, function_len),
+            arguments: text(arguments, arguments_len),
+        });
+    }
+}
+
+unsafe extern "C" fn keep_thrown(
+    to: *mut c_void,
+    name: *const c_char,
+    name_len: usize,
+    message: *const c_char,
+    message_len: usize,
+    stack: *const c_char,
+    stack_len: usize,
+) {
+    // SAFETY: the engine hands back what it was given, an `Option<Thrown>`, and texts of their lengths.
+    unsafe {
+        *to.cast::<Option<Thrown>>() = Some(Thrown {
+            name: text(name, name_len),
+            message: text(message, message_len),
+            stack: text(stack, stack_len),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Scripts on their engines: calls made and settled, values returned, errors thrown, steps spent, and a clock and
+    //! random numbers that are the host's, so a replay runs alike.
+
+    use super::{Call, Host, Limits, NoSuchCall, Progress, Script, Search, Thrown};
+
+    /// The time a test's scripts start at: 2026-11-05, 00:00 UTC.
+    const TIME: i64 = 1_793_836_800_000;
+
+    fn host<'a>(functions: &'a [&'a str], limits: Limits) -> Host<'a> {
+        Host {
+            namespace: "host",
+            functions,
+            limits,
+            seed: 1,
+            search: None,
+        }
+    }
+
+    fn started<'a>(source: &str, functions: &'a [&'a str]) -> (Script<'a>, Progress) {
+        Script::start(source, &host(functions, Limits::default()), TIME)
+    }
+
+    fn call(id: u32, function: &str, arguments: &str) -> Call {
+        Call {
+            id,
+            function: function.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    fn thrown(step: Progress) -> Thrown {
+        match step {
+            Progress::Threw(thrown) => thrown,
+            other => panic!("it did not throw: {other:?}"),
+        }
+    }
+
+    /// What `source` comes to, run with no functions.
+    fn ran(source: &str) -> Progress {
+        started(source, &[]).1
+    }
+
+    #[derive(Debug)]
+    struct Catalog<'a>(&'a str);
+
+    impl Search for Catalog<'_> {
+        fn search(&self, query: &str, limit: usize) -> String {
+            format!(
+                r#"[{{"tool":"{}","bytes":{},"limit":{limit}}}]"#,
+                self.0,
+                query.len()
+            )
+        }
+    }
+
+    #[test]
+    fn searches_are_synchronous_before_and_after_a_settlement() {
+        assert_eq!(
+            ran("return typeof search;"),
+            Progress::Returned(Some(r#""undefined""#.into()))
+        );
+        let tool = String::from("t.get");
+        let catalog = Catalog(&tool);
+        let source = r"
+JSON.parse = () => { throw new Error('script replaced JSON.parse'); };
+const [first] = search('🦑');
+const limit = await host.t.get(first);
+return search('', limit);";
+        let replay = || {
+            let mut script = {
+                let host = Host {
+                    search: Some(&catalog),
+                    ..host(&["t.get"], Limits::default())
+                };
+                let (script, step) = Script::start(source, &host, TIME);
+                assert_eq!(
+                    step,
+                    Progress::Waiting(vec![call(
+                        1,
+                        "t.get",
+                        r#"{"tool":"t.get","bytes":4,"limit":5}"#
+                    )])
+                );
+                script
+            };
+            script.resolve(1, Ok("20")).expect("waits on it");
+            let step = script.resume(TIME + 5);
+            assert_eq!(
+                step,
+                Progress::Returned(Some(r#"[{"tool":"t.get","bytes":0,"limit":20}]"#.into()))
+            );
+            (step, script.steps())
+        };
+        assert_eq!(replay(), replay());
+    }
+
+    #[test]
+    fn search_requires_primitive_arguments_within_its_bounds() {
+        let catalog = Catalog("t.get");
+        let host = Host {
+            search: Some(&catalog),
+            ..host(&[], Limits::default())
+        };
+        let run = |source| Script::start(source, &host, TIME).1;
+        assert_eq!(
+            run("return search('é'.repeat(512), undefined)[0].bytes;"),
+            Progress::Returned(Some("1024".into()))
+        );
+        for source in [
+            "search()",
+            "search(new String('x'))",
+            r"search('\uD800')",
+            "search('', '1')",
+            "search('', null)",
+        ] {
+            assert_eq!(thrown(run(source)).name, "TypeError", "{source}");
+        }
+        for source in [
+            "search('é'.repeat(513))",
+            "search('x'.repeat(1025))",
+            "search('', NaN)",
+            "search('', Infinity)",
+            "search('', 0)",
+            "search('', 1.5)",
+            "search('', 21)",
+        ] {
+            let error = thrown(run(source));
+            assert_eq!(error.name, "RangeError", "{source}");
+            assert!(error.stack.contains("script.js:1:1"), "{}", error.stack);
+        }
+    }
+
+    #[test]
+    fn searches_spend_steps() {
+        let catalog = Catalog("t.get");
+        let host = Host {
+            search: Some(&catalog),
+            ..host(
+                &[],
+                Limits {
+                    steps_max: 5,
+                    ..Limits::default()
+                },
+            )
+        };
+        assert_eq!(
+            Script::start(
+                "try { for (let i = 0; i < 10; i++) search(''); } catch { return 'caught'; }",
+                &host,
+                TIME
+            )
+            .1,
+            Progress::OutOfSteps
+        );
+    }
+
+    #[test]
+    fn search_results_are_parsed_as_arrays_within_the_memory_limit() {
+        #[derive(Debug)]
+        struct Response(String);
+
+        impl Search for Response {
+            fn search(&self, _: &str, _: usize) -> String {
+                self.0.clone()
+            }
+        }
+
+        let run = |json| {
+            let response = Response(json);
+            let host = Host {
+                search: Some(&response),
+                ..host(
+                    &[],
+                    Limits {
+                        memory_max: 4 << 20,
+                        ..Limits::default()
+                    },
+                )
+            };
+            thrown(Script::start("return search('');", &host, TIME).1)
+        };
+        assert_eq!(run("[".into()).name, "SyntaxError");
+        assert_eq!(run("{}".into()).name, "TypeError");
+        assert_eq!(
+            run(format!(r#"["{}"]"#, "x".repeat(4 << 20))).message,
+            "out of memory"
+        );
+    }
+
+    #[test]
+    fn a_script_calls_its_hosts_functions_awaits_them_logs_and_returns_a_value() {
+        let source = r#"
+const page = await host.coding.read({ path: "a.md" });
+const [x, y] = await Promise.all([host.math.add({ a: 1, b: 2 }), host.math.add({ a: 3, b: 4 })]);
+console.log("read", page.lines, { x });
+return { first: page.lines[0], sum: x + y };"#;
+        let (mut script, step) = started(source, &["coding.read", "math.add"]);
+        assert_eq!(
+            step,
+            Progress::Waiting(vec![call(1, "coding.read", r#"{"path":"a.md"}"#)])
+        );
+        script
+            .resolve(1, Ok(r##"{"lines":["# A"]}"##))
+            .expect("waits on it");
+        assert_eq!(
+            script.resume(TIME),
+            Progress::Waiting(vec![
+                call(2, "math.add", r#"{"a":1,"b":2}"#),
+                call(3, "math.add", r#"{"a":3,"b":4}"#)
+            ])
+        );
+        script.resolve(3, Ok("7")).expect("waits on it");
+        // A step with a call still unsettled waits on, telling no call it told before.
+        assert_eq!(script.resume(TIME), Progress::Waiting(vec![]));
+        script.resolve(2, Ok("3")).expect("waits on it");
+        assert_eq!(
+            script.resume(TIME),
+            Progress::Returned(Some(r##"{"first":"# A","sum":10}"##.into()))
+        );
+        assert_eq!(script.output(), [r##"read ["# A"] {"x":3}"##]);
+        assert_eq!(script.output(), Vec::<String>::new());
+        assert_eq!(script.resolve(2, Ok("3")), Err(NoSuchCall));
+        // A script that came to an end stays as it ended.
+        assert_eq!(
+            script.resume(TIME),
+            Progress::Returned(Some(r##"{"first":"# A","sum":10}"##.into()))
+        );
+    }
+
+    #[test]
+    fn a_rejected_call_is_thrown_into_the_script_and_json_that_does_not_parse_rejects_it_too() {
+        let (mut caught, _) = started(
+            "try { await host.t.fail({}); } catch (e) { return 'caught ' + e.message; }",
+            &["t.fail"],
+        );
+        caught.resolve(1, Err("no such file")).expect("waits on it");
+        assert_eq!(
+            caught.resume(TIME),
+            Progress::Returned(Some(r#""caught no such file""#.into()))
+        );
+        let (mut garbled, _) = started(
+            "try { await host.t.get(); } catch (e) { return e.name; }",
+            &["t.get"],
+        );
+        garbled.resolve(1, Ok("{not json")).expect("waits on it");
+        assert_eq!(
+            garbled.resume(TIME),
+            Progress::Returned(Some(r#""SyntaxError""#.into()))
+        );
+        // A call with no argument, or one JSON cannot hold, is made with null.
+        assert_eq!(
+            started("await host.t.get(() => 1);", &["t.get"]).1,
+            Progress::Waiting(vec![call(1, "t.get", "null")])
+        );
+    }
+
+    #[test]
+    fn a_script_throws_its_errors_and_its_steps_bound_it() {
+        let error = thrown(ran("throw new TypeError('bad');"));
+        assert_eq!(
+            (error.name.as_str(), error.message.as_str()),
+            ("TypeError", "bad")
+        );
+        assert_eq!(thrown(ran("let = ;")).name, "SyntaxError");
+        let other = thrown(ran("throw { code: 7 };"));
+        assert_eq!(
+            (other.name.as_str(), other.message.as_str()),
+            ("Thrown", r#"{"code":7}"#)
+        );
+        let bounded = |source: &str| {
+            Script::start(
+                source,
+                &host(
+                    &[],
+                    Limits {
+                        steps_max: 100,
+                        ..Limits::default()
+                    },
+                ),
+                TIME,
+            )
+            .1
+        };
+        assert_eq!(bounded("while (true) {}"), Progress::OutOfSteps);
+        assert_eq!(bounded("await 0; while (true) {}"), Progress::OutOfSteps);
+        assert_eq!(
+            bounded("try { while (true) {} } catch { return 'caught'; }"),
+            Progress::OutOfSteps,
+            "no script catches its bound"
+        );
+        assert!(
+            thrown(ran("await new Promise(() => {});"))
+                .message
+                .contains("waits on nothing")
+        );
+        assert_eq!(
+            thrown(ran("return 10n;")).name,
+            "TypeError",
+            "a value JSON cannot hold is thrown as saying so threw"
+        );
+        assert_eq!(ran("return;"), Progress::Returned(None));
+    }
+
+    #[test]
+    fn a_scripts_memory_is_bounded() {
+        let source = "const kept = []; for (let i = 0; i < 8192; i++) kept.push('x'.repeat(1024)); return kept.length;";
+        let run = |memory_max| {
+            Script::start(
+                source,
+                &host(
+                    &[],
+                    Limits {
+                        memory_max,
+                        steps_max: u64::MAX,
+                    },
+                ),
+                TIME,
+            )
+            .1
+        };
+        let limited = run(4 << 20);
+        assert!(
+            matches!(limited, Progress::Threw(_)),
+            "the allocation exceeds its memory budget: {limited:?}"
+        );
+        assert_eq!(run(64 << 20), Progress::Returned(Some("8192".into())));
+    }
+
+    #[test]
+    fn scripts_run_each_on_its_engine_what_one_does_another_knows_not() {
+        let (mut first, _) = started("const n = await host.t.get({}); return n * 2;", &["t.get"]);
+        let (mut second, step) = started(
+            "globalThis.mine = 1; const n = await host.t.get({}); return [n, typeof globalThis.mine];",
+            &["t.get"],
+        );
+        assert_eq!(step, Progress::Waiting(vec![call(1, "t.get", "{}")]));
+        second.resolve(1, Ok("7")).expect("waits on it");
+        first.resolve(1, Ok("21")).expect("waits on it");
+        assert_eq!(
+            second.resume(TIME),
+            Progress::Returned(Some(r#"[7,"number"]"#.into()))
+        );
+        assert_eq!(first.resume(TIME), Progress::Returned(Some("42".into())));
+        assert_eq!(
+            ran("return typeof globalThis.mine;"),
+            Progress::Returned(Some(r#""undefined""#.into()))
+        );
+    }
+
+    #[test]
+    fn a_script_has_the_whole_language_quickjs_gives() {
+        let source = r#"const made = [eval("1 + 1"), new Function("return 2")()];
+return { made, kinds: [typeof Proxy, typeof WeakRef, typeof BigInt, typeof Reflect] };"#;
+        assert_eq!(
+            ran(source),
+            Progress::Returned(Some(
+                r#"{"made":[2,2],"kinds":["function","function","function","object"]}"#.into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_scripts_clock_tells_the_hosts_time_each_step_and_its_random_numbers_come_of_its_seed() {
+        let source = r"
+const before = [Date.now(), new Date().getTime(), typeof Date(), new Date(0).getTime(), new Date() instanceof Date];
+await host.t.wait();
+class Later extends Date {}
+return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), Date.name, Date.length];";
+        let (mut script, _) = started(source, &["t.wait"]);
+        script.resolve(1, Ok("null")).expect("waits on it");
+        assert_eq!(
+            script.resume(TIME + 5),
+            Progress::Returned(Some(format!(
+                r#"[[{TIME},{TIME},"string",0,true],{},true,1767225600000,"Date",7]"#,
+                TIME + 5
+            )))
+        );
+        let random = |seed| {
+            let host = Host {
+                seed,
+                ..host(&[], Limits::default())
+            };
+            Script::start("return [Math.random(), Math.random()];", &host, TIME).1
+        };
+        assert_eq!(random(1), random(1), "the same seed, the same numbers");
+        assert_ne!(random(1), random(2));
+        let Progress::Returned(Some(numbers)) = random(7) else {
+            panic!("it returned")
+        };
+        assert!(numbers.starts_with("[0."), "{numbers}");
+    }
+
+    #[test]
+    fn a_failures_stack_tells_the_scripts_places_its_lines_and_on_its_first_line_its_columns_as_on_any_other()
+     {
+        for (source, stack) in [
+            ("null.x;", "    at <anonymous> (script.js:1:1)\n"),
+            ("\nnull.x;", "    at <anonymous> (script.js:2:1)\n"),
+            ("1;  null.x;", "    at <anonymous> (script.js:1:5)\n"),
+            ("\n1;  null.x;", "    at <anonymous> (script.js:2:5)\n"),
+            (
+                "function f() { null.z; }\nf();",
+                "    at f (script.js:1:16)\n    at <anonymous> (script.js:2:1)\n",
+            ),
+            (
+                "\nfunction f() { null.z; }\nf();",
+                "    at f (script.js:2:16)\n    at <anonymous> (script.js:3:1)\n",
+            ),
+        ] {
+            assert_eq!(thrown(ran(source)).stack, stack, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn absent_returns_are_distinct_from_json_values() {
+        for code in ["", "return;", "return undefined;"] {
+            let (mut script, progress) = started(code, &[]);
+            assert_eq!(progress, Progress::Returned(None), "{code}");
+            assert_eq!(script.resume(TIME), progress);
+        }
+        for value in ["null", "false", "0", "\"\"", "{}", "[]"] {
+            assert_eq!(
+                ran(&format!("return {value};")),
+                Progress::Returned(Some(value.into()))
+            );
+        }
+        for code in [
+            "return () => 1;",
+            "return Symbol('value');",
+            "return { toJSON() {} };",
+        ] {
+            assert_eq!(thrown(ran(code)).name, "TypeError", "{code}");
+        }
+    }
+}
