@@ -1,17 +1,18 @@
-use std::fs;
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{collections::BTreeMap, fs};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
 use octoii_core::catalog::{
-    DEVICES, DeviceCapability, DeviceProfile, ProviderConfig, SECRETS, SecretRecord, THREADS,
-    ThreadStatus, ThreadSummary, WORKSPACES, WorkspaceSpec, catalog_scope_id, device_key,
-    provider_key, secret_key, thread_key, workspace_key,
+    DEVICES, DeviceCapability, DeviceProfile, McpConfig, McpTransport, ProviderConfig, SECRETS,
+    SecretRecord, THREADS, ThreadStatus, ThreadSummary, WORKSPACES, WorkspaceSpec,
+    catalog_scope_id, device_key, mcp_key, provider_key, secret_key, thread_key,
+    valid_mcp_server_name, workspace_key,
 };
 use octoii_core::schema::{Audience, META, ThreadMeta, decode, encode};
 use octoii_core::view::DurableView;
@@ -409,16 +410,7 @@ impl LocalProfile {
 
     pub async fn delete_thread(&self, thread: &str) -> Result<()> {
         self.thread(thread).await?;
-        loop {
-            let mut tx = self.catalog.begin().await?;
-            tx.delete(thread_key(thread));
-            let at = self.commit_time(tx.snapshot())?;
-            match self.catalog.commit(tx, at, Durability::FullSync).await {
-                Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
+        self.remove_catalog(thread_key(thread)).await
     }
 
     pub async fn grants(&self, project: &str) -> Result<octoii_core::permissions::Grants> {
@@ -455,6 +447,30 @@ impl LocalProfile {
 
     pub async fn set_provider(&self, name: &str, config: &ProviderConfig) -> Result<()> {
         self.set_catalog(provider_key(name), config).await
+    }
+
+    pub async fn set_mcp(&self, name: &str, config: &McpConfig) -> Result<()> {
+        let key = checked_mcp_key(name)?;
+        match &config.transport {
+            McpTransport::Stdio { program, .. } if !Path::new(program).is_absolute() => {
+                return Err(Error::InvalidService(
+                    "MCP stdio program must be an absolute path",
+                ));
+            }
+            McpTransport::Http { endpoint, .. } => {
+                crate::services::mcp_http_endpoint(endpoint)?;
+            }
+            McpTransport::Stdio { .. } => {}
+        }
+        self.set_catalog(key, config).await
+    }
+
+    pub async fn remove_mcp(&self, name: &str) -> Result<()> {
+        self.remove_catalog(checked_mcp_key(name)?).await
+    }
+
+    pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
+        crate::services::read_mcp_servers(self.catalog.reader()).await
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
@@ -561,6 +577,26 @@ impl LocalProfile {
             }
         }
     }
+
+    async fn remove_catalog(&self, key: Bytes) -> Result<()> {
+        loop {
+            let mut tx = self.catalog.begin().await?;
+            tx.delete(key.clone());
+            let at = self.commit_time(tx.snapshot())?;
+            match self.catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn checked_mcp_key(name: &str) -> Result<Bytes> {
+    if !valid_mcp_server_name(name) {
+        return Err(Error::InvalidService("invalid MCP server name"));
+    }
+    Ok(mcp_key(name))
 }
 
 fn random_scope() -> ScopeId {
@@ -609,6 +645,46 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn mcp_configuration_rejects_invalid_names_and_transport_locations() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let invalid = McpConfig {
+            transport: McpTransport::Stdio {
+                program: "relative/server".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        };
+        assert!(profile.set_mcp("local", &invalid).await.is_err());
+        for endpoint in [
+            "file:///tmp/mcp",
+            "mcp.example.invalid",
+            "https://operator@mcp.example.invalid/",
+            "https://:password@mcp.example.invalid/",
+        ] {
+            let config = McpConfig {
+                transport: McpTransport::Http {
+                    endpoint: endpoint.into(),
+                    bearer_secret: None,
+                },
+            };
+            assert!(
+                profile.set_mcp("remote", &config).await.is_err(),
+                "{endpoint}"
+            );
+        }
+        let valid = McpConfig {
+            transport: McpTransport::Http {
+                endpoint: "https://mcp.example.invalid/api".into(),
+                bearer_secret: None,
+            },
+        };
+        assert!(profile.set_mcp("bad/name", &valid).await.is_err());
+        assert!(profile.remove_mcp("bad/name").await.is_err());
+        assert!(profile.mcp_servers().await.unwrap().is_empty());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

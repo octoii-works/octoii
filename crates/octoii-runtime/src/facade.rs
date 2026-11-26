@@ -491,12 +491,13 @@ async fn serve_thread(node: Rc<Node>, thread: String, mut commands: mpsc::Receiv
             ThreadCommand::Queue(item, done) => reply(done, session.queue(&item).await),
             ThreadCommand::Delete(done) => {
                 let result = session.delete().await;
-                drop(session);
+                session.close().await;
                 reply(done, result);
                 return;
             }
         }
         let Some(next) = commands.recv().await else {
+            session.close().await;
             return;
         };
         command = next;
@@ -566,6 +567,131 @@ mod tests {
         permissions::Sandbox,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn shutdown_closes_a_configured_mcp_session_with_no_tools() {
+        use octoii_core::catalog::{McpConfig, McpTransport};
+        use std::time::Duration;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for expected in [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "DELETE",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let method = line.split_whitespace().next().unwrap().to_owned();
+                let mut headers = BTreeMap::new();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                assert_eq!(headers["authorization"], "Bearer fixture-token");
+                if expected != "initialize" {
+                    assert_eq!(headers["mcp-session-id"], "runtime-session");
+                    assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+                }
+                let length = headers
+                    .get("content-length")
+                    .map_or(0, |len| len.parse().unwrap());
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let (status, extra, body) = if expected == "DELETE" {
+                    assert_eq!(method, "DELETE");
+                    ("204 No Content", "", String::new())
+                } else {
+                    assert_eq!(method, "POST");
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(request["method"], expected);
+                    match expected {
+                        "initialize" => (
+                            "200 OK",
+                            "Mcp-Session-Id: runtime-session\r\n",
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                                "serverInfo":{"name":"fixture","version":"1"}
+                            }})
+                            .to_string(),
+                        ),
+                        "tools/list" => (
+                            "200 OK",
+                            "",
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"tools":[]}})
+                                .to_string(),
+                        ),
+                        _ => ("202 Accepted", "", String::new()),
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = stream.into_inner();
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        profile
+            .set_secret("mcp-fixture", "fixture-token".into())
+            .await
+            .unwrap();
+        profile
+            .set_mcp(
+                "fixture",
+                &McpConfig {
+                    transport: McpTransport::Http {
+                        endpoint,
+                        bearer_secret: Some("mcp-fixture".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        drop(profile);
+        let runtime = RuntimeHandle::start(RuntimeConfig::new(directory.path().into()), || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let thread = runtime
+            .create_thread(NewThread {
+                title: "MCP shutdown".into(),
+                model: "fixture/not-configured".into(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(
+                runtime.cancel(&thread.id).await.unwrap(),
+                TurnOutcome::Complete(_)
+            ));
+            runtime.shutdown().await.unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_handle_submits_approves_streams_and_shuts_down_across_threads() {

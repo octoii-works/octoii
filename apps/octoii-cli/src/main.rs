@@ -10,7 +10,7 @@ use octoii_core::agent::{
     ApprovalDecision, ApprovalKind, ApprovalResolution, InboxItem, MessagePart, ThreadEvent,
     UserMessage,
 };
-use octoii_core::catalog::ThreadSummary;
+use octoii_core::catalog::{McpConfig, McpTransport, ThreadSummary};
 use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{Daemon, HostExecution, RemoteExecConfig};
 use octoii_runtime::{
@@ -81,6 +81,11 @@ enum Command {
     Secrets {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Manage MCP servers in this profile.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
     },
     /// List devices registered with the local profile.
     Devices {
@@ -217,6 +222,48 @@ enum SecretCommand {
     List,
 }
 
+#[derive(Subcommand)]
+enum McpCommand {
+    /// Save an MCP server configuration.
+    Add {
+        #[command(subcommand)]
+        transport: McpAdd,
+    },
+    /// List configured MCP servers.
+    List,
+    /// Remove an MCP server configuration.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum McpAdd {
+    /// Launch a local stdio server from an absolute program path.
+    Stdio {
+        name: String,
+        program: String,
+        #[arg(long, value_name = "KEY=VALUE", value_parser = parse_mcp_env)]
+        env: Vec<(String, String)>,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Connect to a Streamable HTTP server.
+    Http {
+        name: String,
+        endpoint: String,
+        /// Name of a stored secret used as the bearer credential.
+        #[arg(long)]
+        bearer_secret: Option<String>,
+    },
+}
+
+fn parse_mcp_env(value: &str) -> std::result::Result<(String, String), String> {
+    let (name, value) = value
+        .split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .ok_or("expected an environment assignment in KEY=VALUE form")?;
+    Ok((name.into(), value.into()))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     tracing_subscriber::fmt()
@@ -238,6 +285,9 @@ async fn run(cli: Cli) -> Result<()> {
     }
     if let Command::Devices { command } = cli.command {
         return devices(&directory, command).await;
+    }
+    if let Command::Mcp { command } = cli.command {
+        return mcp(&directory, command).await;
     }
     let command = match cli.command {
         Command::Threads => {
@@ -395,6 +445,59 @@ async fn run(cli: Cli) -> Result<()> {
             webhook_listen,
         } => Box::pin(daemon(profile, sync, remote.config(), webhook_listen)).await?,
         _ => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn mcp(directory: &Path, command: McpCommand) -> Result<()> {
+    match command {
+        McpCommand::Add { transport } => {
+            let (name, transport) = match transport {
+                McpAdd::Stdio {
+                    name,
+                    program,
+                    env,
+                    args,
+                } => (
+                    name,
+                    McpTransport::Stdio {
+                        program,
+                        args,
+                        env: env.into_iter().collect(),
+                    },
+                ),
+                McpAdd::Http {
+                    name,
+                    endpoint,
+                    bearer_secret,
+                } => (
+                    name,
+                    McpTransport::Http {
+                        endpoint,
+                        bearer_secret,
+                    },
+                ),
+            };
+            LocalProfile::open(directory)
+                .await?
+                .set_mcp(&name, &McpConfig { transport })
+                .await?;
+        }
+        McpCommand::List => {
+            for (name, config) in ReadProfile::open(directory).await?.mcp_servers().await? {
+                let transport = match config.transport {
+                    McpTransport::Stdio { .. } => "stdio",
+                    McpTransport::Http { .. } => "http",
+                };
+                println!("{name}\t{transport}");
+            }
+        }
+        McpCommand::Remove { name } => {
+            LocalProfile::open(directory)
+                .await?
+                .remove_mcp(&name)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -862,6 +965,114 @@ mod tests {
                 .chain(command.iter().copied()),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_commands_round_trip_stdio_and_http_and_list_during_daemon_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        run(args(path, &["init"])).await.unwrap();
+        let program = path.join("fixture-mcp");
+        let program = program.to_str().unwrap();
+        run(args(
+            path,
+            &[
+                "mcp",
+                "add",
+                "stdio",
+                "local",
+                program,
+                "--env",
+                "EMPTY=",
+                "--env",
+                "FORMAT=a=b",
+                "--",
+                "--mode",
+                "stdio",
+                "--env",
+            ],
+        ))
+        .await
+        .unwrap();
+        let endpoint = "https://service.example.invalid/mcp";
+        run(args(
+            path,
+            &[
+                "mcp",
+                "add",
+                "http",
+                "remote",
+                endpoint,
+                "--bearer-secret",
+                "mcp-token",
+            ],
+        ))
+        .await
+        .unwrap();
+        let configured = [
+            (
+                "local".into(),
+                McpConfig {
+                    transport: McpTransport::Stdio {
+                        program: program.into(),
+                        args: ["--mode", "stdio", "--env"].map(str::to_owned).into(),
+                        env: [
+                            ("EMPTY".into(), String::new()),
+                            ("FORMAT".into(), "a=b".into()),
+                        ]
+                        .into(),
+                    },
+                },
+            ),
+            (
+                "remote".into(),
+                McpConfig {
+                    transport: McpTransport::Http {
+                        endpoint: endpoint.into(),
+                        bearer_secret: Some("mcp-token".into()),
+                    },
+                },
+            ),
+        ]
+        .into();
+        let profile = LocalProfile::open(path).await.unwrap();
+        assert_eq!(profile.mcp_servers().await.unwrap(), configured);
+        let reader = ReadProfile::open(path).await.unwrap();
+        let daemon = Daemon::new(profile, None);
+        let list_while_running = async {
+            tokio::task::yield_now().await;
+            assert!(LocalProfile::open(path).await.is_err());
+            run(args(path, &["mcp", "list"])).await.unwrap();
+            assert_eq!(reader.mcp_servers().await.unwrap(), configured);
+            daemon.profile().remove_mcp("remote").await.unwrap();
+            assert_eq!(
+                reader
+                    .mcp_servers()
+                    .await
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["local"]
+            );
+        };
+        tokio::select! {
+            result = daemon.run() => panic!("daemon stopped: {result:?}"),
+            () = list_while_running => {}
+        }
+        drop(daemon);
+        run(args(path, &["mcp", "remove", "local"])).await.unwrap();
+        run(args(path, &["mcp", "list"])).await.unwrap();
+        assert!(reader.mcp_servers().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_env_parser_rejects_missing_assignment_or_empty_name() {
+        assert!(parse_mcp_env("MISSING").is_err());
+        assert!(parse_mcp_env("=value").is_err());
+        assert_eq!(
+            parse_mcp_env("A=one=two").unwrap(),
+            ("A".into(), "one=two".into())
+        );
     }
 
     #[tokio::test]

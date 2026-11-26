@@ -6,7 +6,9 @@ use crate::{
 use bytes::Bytes;
 use octoii_core::{
     agent::{ThreadEvent, read_timeline},
-    catalog::{DEVICES, DeviceProfile, THREADS, ThreadSummary, catalog_scope_id, thread_key},
+    catalog::{
+        DEVICES, DeviceProfile, McpConfig, THREADS, ThreadSummary, catalog_scope_id, thread_key,
+    },
     index::{SearchIndex, SearchScope},
     schema::decode,
     view::DurableView,
@@ -16,6 +18,7 @@ use siphon_db::{GcsParams, KeyRange, NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{EncryptedChunkAccess, PersonalMembership, ScopeId};
 use siphon_tokio::TokioPackReader;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -74,6 +77,10 @@ impl ReadProfile {
     }
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
         self.catalog_values(DEVICES).await
+    }
+    pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
+        self.refresh().await?;
+        crate::services::read_mcp_servers(&self.scope(self.catalog_id)?).await
     }
     pub async fn thread(&self, id: &str) -> Result<ThreadSummary> {
         self.refresh().await?;

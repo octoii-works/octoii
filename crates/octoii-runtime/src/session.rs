@@ -9,6 +9,7 @@ use octoii_core::{
     catalog::ThreadSummary,
     schema::{EVENTS, INBOX, STATE, decode, event_key},
 };
+use octoii_ext_std::mcp::McpCloseGroup;
 use siphon_db::{KeyRange, ScopeSnapshot};
 use siphon_durable::{Clock, DurableEngine, DurableError, DurableScope, SignalRouter};
 use siphon_store::{RefStore, StoreError};
@@ -36,10 +37,15 @@ type Engine<'a> = DurableEngine<'a, ExecutionScope, AgentMachine, TokioClock, Th
 pub struct ThreadSession<'a> {
     pub(crate) engine: Engine<'a>,
     pub(crate) runner: ThreadRunner,
+    pub(crate) mcp: McpCloseGroup,
     pub(crate) node: &'a Node,
     pub(crate) thread: &'a ThreadSummary,
 }
 impl ThreadSession<'_> {
+    pub(crate) async fn close(self) {
+        self.mcp.close().await;
+    }
+
     pub async fn submit(&mut self, item: InboxItem) -> Result<TurnOutcome> {
         match self.begin_turn(&item).await? {
             Some(before) => self.finish_turn(before).await,

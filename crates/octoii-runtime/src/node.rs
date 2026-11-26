@@ -192,10 +192,16 @@ impl Node {
         } else {
             tools
         };
+        let grants = match &metadata.workspace_id {
+            Some(project) => self.profile.grants(project).await?,
+            None => Grants::default(),
+        };
         let tools = crate::services::configure_tools(&self.profile, tools).await?;
-        tools
-            .register_standard(&mut registrar)
-            .map_err(Error::Extension)?;
+        let mcp = tools.mcp_close_group();
+        if let Err(error) = tools.register_standard(&mut registrar) {
+            mcp.close().await;
+            return Err(Error::Extension(error));
+        }
         let policies = registrar
             .tools
             .iter()
@@ -217,10 +223,6 @@ impl Node {
                 )
             })
             .collect();
-        let grants = match &metadata.workspace_id {
-            Some(project) => self.profile.grants(project).await?,
-            None => Grants::default(),
-        };
         let runner = ThreadRunner {
             profile: Rc::clone(&self.profile),
             scope: Rc::clone(&thread.scope),
@@ -245,6 +247,7 @@ impl Node {
         Ok(ThreadSession {
             engine,
             runner,
+            mcp,
             node: self,
             thread: &thread.summary,
         })
@@ -266,7 +269,10 @@ impl Node {
     #[cfg(test)]
     pub(crate) async fn submit(&self, thread: &str, item: InboxItem) -> Result<crate::TurnOutcome> {
         let thread = self.open_thread(thread).await?;
-        self.thread_session(&thread).await?.submit(item).await
+        let mut session = self.thread_session(&thread).await?;
+        let result = session.submit(item).await;
+        session.close().await;
+        result
     }
     pub(crate) async fn queue(&self, thread: &str, item: &InboxItem) -> Result<()> {
         let summary = self.profile.thread(thread).await?;
@@ -277,7 +283,7 @@ impl Node {
                 Err(error)
                     if expired_local_lease(&open.scope, self.profile.clock(), &error).await? =>
                 {
-                    return self.thread_session(&open).await?.queue(item).await;
+                    return self.queue_in_session(&open, item).await;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -287,10 +293,17 @@ impl Node {
             Ok(_) => Ok(()),
             Err(error) if expired_local_lease(&scope, self.profile.clock(), &error).await? => {
                 let open = self.open_thread(thread).await?;
-                self.thread_session(&open).await?.queue(item).await
+                self.queue_in_session(&open, item).await
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn queue_in_session(&self, thread: &OpenThread, item: &InboxItem) -> Result<()> {
+        let mut session = self.thread_session(thread).await?;
+        let result = session.queue(item).await;
+        session.close().await;
+        result
     }
     pub async fn deliver_signal(&self, signal: siphon_durable::RoutedSignal) -> Result<()> {
         match self
@@ -341,7 +354,10 @@ impl Node {
             scope: Rc::new(scope),
             live,
         };
-        self.thread_session(&thread).await?.drive().await?;
+        let mut session = self.thread_session(&thread).await?;
+        let result = session.drive().await;
+        session.close().await;
+        result?;
         self.pending_proposals
             .borrow_mut()
             .remove(&thread.scope.id());

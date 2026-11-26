@@ -13,7 +13,7 @@ use crate::{
     artifact::ArtifactTool,
     coding::{EditTool, GlobTool, GrepTool, ReadTool, WriteTool},
     delegate::DelegateTool,
-    mcp::{McpClient, McpRegistry},
+    mcp::{McpClient, McpCloseGroup, McpRegistry},
     process::Processes,
     question::QuestionTool,
     script::ExecuteExtension,
@@ -125,7 +125,15 @@ impl<E> ToolServices<E> {
     }
 
     pub async fn bind_mcp_catalog(&mut self) -> Result<()> {
-        self.mcp.bind_catalog().await
+        let result = self.mcp.bind_catalog().await;
+        if result.is_err() {
+            self.mcp_close_group().close().await;
+        }
+        result
+    }
+
+    pub fn mcp_close_group(&self) -> McpCloseGroup {
+        self.mcp.close_group()
     }
 
     pub fn blob_stager(&self) -> Rc<BlobStager> {

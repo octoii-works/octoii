@@ -593,6 +593,8 @@ mod tests {
                 assert_eq!(name, "display.name");
                 Ok(arguments)
             }
+
+            async fn close(&self) {}
         }
 
         let scope = test_scope();
@@ -735,6 +737,8 @@ mod tests {
             async fn call(&self, _: &str, _: Value) -> Result<Value> {
                 panic!("execute must yield before I/O")
             }
+
+            async fn close(&self) {}
         }
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();

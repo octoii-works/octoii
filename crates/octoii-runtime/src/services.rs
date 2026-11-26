@@ -1,7 +1,7 @@
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 use octoii_core::{
-    catalog::{MCP, McpConfig, McpTransport},
+    catalog::{MCP, McpConfig, McpTransport, valid_mcp_server_name},
     schema::decode,
 };
 use octoii_ext_std::{
@@ -12,8 +12,9 @@ use reqwest::{
     Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
-use siphon_db::KeyRange;
+use siphon_db::{KeyRange, ScopeReader};
 use siphon_sandbox::Executor;
+use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
 use crate::{Error, LocalProfile, Result};
 
@@ -21,42 +22,51 @@ pub(crate) async fn configure_tools<E: Executor>(
     profile: &LocalProfile,
     mut tools: ToolServices<E>,
 ) -> Result<ToolServices<E>> {
-    let catalog = profile.catalog();
-    let snapshot = catalog.reader().snapshot().await?;
-    for (key, bytes) in catalog
-        .reader()
-        .range(&snapshot, KeyRange::prefix(MCP))
-        .await?
-    {
-        let name = str::from_utf8(&key[MCP.len()..])
-            .map_err(|_| Error::InvalidService("MCP server name is not UTF-8"))?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(Error::InvalidService("invalid MCP server name"));
-        }
-        let config: McpConfig = decode(&bytes)?;
+    for (name, config) in profile.mcp_servers().await? {
         let client = mcp_client(profile, config.transport).await?;
-        tools = tools.with_mcp(name.into(), client);
+        tools = tools.with_mcp(name, client);
     }
     tools.bind_mcp_catalog().await?;
     Ok(tools)
 }
 
+pub(crate) async fn read_mcp_servers<C, R, A, K>(
+    catalog: &ScopeReader<C, R, A, K>,
+) -> Result<BTreeMap<String, McpConfig>>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+{
+    let snapshot = catalog.snapshot().await?;
+    catalog
+        .range(&snapshot, KeyRange::prefix(MCP))
+        .await?
+        .into_iter()
+        .map(|(key, bytes)| {
+            let name = str::from_utf8(&key[MCP.len()..])
+                .map_err(|_| Error::InvalidService("MCP server name is not UTF-8"))?;
+            if !valid_mcp_server_name(name) {
+                return Err(Error::InvalidService("invalid MCP server name"));
+            }
+            Ok((name.into(), decode(&bytes)?))
+        })
+        .collect()
+}
+
 async fn mcp_client(profile: &LocalProfile, transport: McpTransport) -> Result<Rc<dyn McpClient>> {
     match transport {
-        McpTransport::Stdio { program, args } => Ok(Rc::new(StdioMcpClient::new(
+        McpTransport::Stdio { program, args, env } => Ok(Rc::new(StdioMcpClient::new(
             PathBuf::from(program),
             args,
-            Default::default(),
+            env,
         )?)),
         McpTransport::Http {
             endpoint,
             bearer_secret,
         } => {
-            let endpoint = parse_url(&endpoint)?;
+            let endpoint = mcp_http_endpoint(&endpoint)?;
             let mut headers = HeaderMap::new();
             if let Some(name) = bearer_secret {
                 let secret = profile
@@ -73,6 +83,9 @@ async fn mcp_client(profile: &LocalProfile, transport: McpTransport) -> Result<R
     }
 }
 
-fn parse_url(value: &str) -> Result<Url> {
-    Url::parse(value).map_err(|_| Error::InvalidService("invalid service endpoint"))
+pub(crate) fn mcp_http_endpoint(value: &str) -> Result<Url> {
+    let endpoint = Url::parse(value)
+        .map_err(|_| Error::InvalidService("MCP HTTP endpoint must be a valid URL"))?;
+    HttpMcpClient::validate_endpoint(&endpoint)?;
+    Ok(endpoint)
 }

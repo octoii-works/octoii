@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,8 @@ pub enum McpTransport {
     Stdio {
         program: String,
         args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
     },
     Http {
         endpoint: String,
@@ -162,6 +164,14 @@ pub fn mcp_key(name: &str) -> Bytes {
     named_key("cfg/mcp/", name)
 }
 
+pub fn valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 pub fn secret_key(name: &str) -> Bytes {
     named_key("secret/", name)
 }
@@ -184,6 +194,32 @@ mod tests {
         assert_eq!(
             decode::<DeviceProfile>(&encode(&profile).unwrap()).unwrap(),
             profile
+        );
+    }
+
+    #[test]
+    fn mcp_server_names_fit_one_tool_namespace_segment() {
+        assert!(valid_mcp_server_name("My_server-42"));
+        assert!(valid_mcp_server_name(&"m".repeat(128)));
+        for name in ["", "server.name", "a/b", "a b", "工具"] {
+            assert!(!valid_mcp_server_name(name));
+        }
+        assert!(!valid_mcp_server_name(&"m".repeat(129)));
+    }
+
+    #[test]
+    fn mcp_stdio_environment_defaults_to_empty() {
+        let config = decode::<McpConfig>(
+            br#"{"transport":{"type":"stdio","program":"/mcp","args":["--stdio"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.transport,
+            McpTransport::Stdio {
+                program: "/mcp".into(),
+                args: vec!["--stdio".into()],
+                env: BTreeMap::new(),
+            },
         );
     }
 }
