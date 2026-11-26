@@ -1,32 +1,23 @@
 # Octoii (v2 Architecture)
 
-A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon `0.0.1`** (storage, E2EE sync, durable state machine, OS sandbox) and **Octara `0.0.1`** (120Hz pure-Rust GPU UI for macOS & iOS).
+A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon `v0.0.3`**, **`octoii-ai 0.0.2`**, **QuickJS-NG `v0.18.0`**, and **Octara `0.0.1`** (120Hz pure-Rust GPU UI for macOS & iOS).
 
 ## Baseline Targets
 
 - **Rust Toolchain**: Edition `2024`, MSRV `1.100`
-- **Substrate**: `siphon` **`0.0.1`** (standard Cargo git tag `v0.0.1` from private `devxiyang/siphon`, **not** vendored; local `[patch]` for co-development)
-- **Native UI**: `octara` **`0.0.1`** (standard public `crates.io` dependency `"0.0.1"`)
+- **State, Sync, Durable & Sandbox**: `siphon` **`v0.0.3`** (standard Cargo git tag `v0.0.3` from private `devxiyang/siphon`, **not** vendored; local `[patch]` for co-development)
+- **Models & Multimodal AI**: `octoii-ai` **`0.0.2`** (public `crates.io` — unified vocabulary, multimodal `InputContent`, model catalogue, credentials, provider drivers)
+- **Deterministic Script Sandbox**: `quickjs-ng` **`v0.18.0`** (isolated inside `octoii-script` for bounded, seeded, replayable `execute` JavaScript)
+- **Native UI (O3–O4)**: `octara` **`0.0.1`** (public `crates.io` — macOS & iOS 120Hz GPU UI)
 
 ## Core Principles
 
-- **Raycast-Feel Native UX**: Single native Rust binary on macOS and iOS embedding `octoii-core` + Siphon + Octara directly in-process—zero Electron, zero local HTTP serialization overhead, `< 100 ms` cold start, `< 3 ms` `⌘K` search, 120Hz reactive UI bound directly to `siphon-db` diffs.
-- **Local-First & Offline-Capable**: Every device (Mac, iPhone, Linux VPS, optional Cloudflare Durable Object) is a peer over encrypted per-Thread Siphon `Scope`s. Read, search, review Views, queue messages, and approve actions offline; sync in 1 RTT on reconnect.
-- **Seamless Multi-Device Continuity**: Single-writer Lease/Epoch fencing guarantees zero split-brain execution across Mac ↔ VPS ↔ Cloudflare DO, while `EffectOutcome::Interrupted` prevents blind replay of side effects on crashes or handoffs.
-- **Device-Aware Capability Routing**: Run LLM reasoning anywhere while routing `read`/`edit`/`shell`/`terminal` transparently via `siphon-sandbox` (`LocalExec` / `RemoteExec`) to the device hosting the workspace.
-- **Zero-Trust E2EE by Default**: Conversations, Views, Artifacts, Memory, and Secrets sync end-to-end encrypted through untrusted relays / Cloudflare R2 + DO or direct iroh P2P.
-
-## Headless development
-
-`cargo run -p octoii-cli -- --help` lists the local commands. Initialize a profile with `octoii init`, create a thread with `octoii new`, and queue a message with `octoii chat <thread-id> <message> --queue`. Configure a provider credential using `octoii secrets set openai` or `octoii secrets set anthropic` before running live chat or the daemon.
-
-Siphon opens a PackStore exclusively. Use one Octoii process per profile and keep each identity directory on its original device. Use the same hub for lease decisions across enrolled devices. Configure the daemon with `octoii daemon --sync URL` or an interactive session with `octoii chat THREAD --hub URL`.
-
-Run `cargo run -p octoii-edge --bin octoii-hub -- --help` for the standalone relay. Configure the public authority from `octoii devices authority`, then send the current signed rosters with `octoii devices publish URL`. A new device runs `octoii devices request --name NAME` and sends its signed request to the authority profile. The authority returns a sealed grant from `octoii devices add REQUEST --hub URL`. The new device imports the grant with `octoii devices join GRANT --authority PUBLIC_KEY` and syncs. Use `octoii devices revoke DEVICE --hub URL` to update the hub immediately.
-
-The optional `octoii daemon --webhook-listen 127.0.0.1:PORT` endpoint accepts JSON at `POST /webhook` with the bearer token stored as the `webhook` secret. Use a TLS reverse proxy to accept requests from outside the host.
+- **Raycast-Feel Native UX**: Single native Rust binary on macOS and iOS embedding `octoii-runtime` + `octoii-core` + Siphon + Octara directly in-process—zero Electron, zero local HTTP serialization overhead, `< 100 ms` cold start, `< 3 ms` `⌘K` search, 120Hz reactive UI via `ReactiveStore` (`siphon-db::KeyDiff` + `LiveEventBus`).
+- **Local-First & Offline-Capable**: Every device (Mac, iPhone, Linux VPS, optional Cloudflare Durable Object) is a peer over encrypted per-Thread Siphon `Scope`s. Concurrent local readers (`TokioPackReader`) and offline non-fenced `inbox/` proposals (`commit_non_fenced`) let CLI, UI, and offline mobile devices read and queue messages even while another node holds the execution Lease.
+- **Battle-Tested Product Depth**: Full `octoii-ai` multimodal & catalogue integration, deterministic QuickJS-NG `execute` scripts with replayable settlements, Effect + Shell-AST permission engine (`default` / `auto` second-model review / `full-access` + persistent project `Grants`), zero-copy `Window`/`Compaction`, and clean `Extension`/`Registrar` composition.
+- **Zero-Trust E2EE by Default**: Conversations, Views, Artifacts, Memory, and Secrets sync end-to-end encrypted through untrusted relays / Cloudflare R2 + DO (`octoii-edge::SyncHubHandler`, `wasm32`-verified) or P2P transports.
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete 0→1 architecture: Siphon Scope schemas, `AgentMachine`, dual-channel streaming vs durability, multi-device capability routing, refined tool surface, unified `View`/`ViewRef`, Octara UI binding, workspace layout, and O1–O4 roadmap.
-- [docs/IMPLEMENTATION_SPEC.md](docs/IMPLEMENTATION_SPEC.md) — Scope schemas, O1 and O2 contracts, and milestone acceptance checks.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete 0→1 architecture: 4-foundation stack, Siphon Scope schemas, `AgentMachine`, `octoii-ai`, deterministic QuickJS `execute`, Effect permissions, `Window`/`Compaction`, `Extension`/`Registrar`, `octoii-runtime` + `ReactiveStore`, unified `View`/`ViewRef`, and O1–O4 roadmap.
+- [docs/IMPLEMENTATION_SPEC.md](docs/IMPLEMENTATION_SPEC.md) — Detailed crate-by-crate engineering specification aligned to Siphon `v0.0.3`, `octoii-ai 0.0.2`, and `quickjs-ng v0.18.0`.
