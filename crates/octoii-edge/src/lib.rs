@@ -23,18 +23,24 @@ pub use roster::HubRosterVerifier;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
 #[cfg(not(target_arch = "wasm32"))]
-pub use transport::{EdgeSyncClient, PeerSyncConnection, receive_sync_frame, send_sync_frame};
+pub use transport::EdgeSyncClient;
+#[cfg(all(not(target_arch = "wasm32"), feature = "host"))]
+pub use transport::{serve_sync_http, serve_sync_tcp};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod tunnel;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tunnel::{
+    EXEC_ALPN, PeerSyncHandler, PeerSyncInbox, RosterAuthorizer, SYNC_ALPN, device_id, keypair,
+    peer_id,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
-#[cfg(all(not(target_arch = "wasm32"), feature = "host"))]
-pub use remote::RemoteExecServer;
 #[cfg(not(target_arch = "wasm32"))]
 pub use remote::RemoteExecutor;
-#[cfg(not(target_arch = "wasm32"))]
-pub use rustls;
-#[cfg(all(not(target_arch = "wasm32"), feature = "host"))]
-pub use transport::{serve_sync_http, serve_sync_tcp};
+#[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
+pub use remote::{RemoteExecHandler, WorkspaceResolver};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeError {
@@ -60,6 +66,18 @@ pub enum EdgeError {
     #[cfg(not(target_arch = "wasm32"))]
     #[error(transparent)]
     WebSocket(#[from] Box<tokio_tungstenite::tungstenite::Error>),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    Tunnel(#[from] octoii_tunnel::TunnelError),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    Session(#[from] octoii_tunnel::SessionError),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    Frame(#[from] octoii_tunnel::FrameError),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    PeerKey(#[from] octoii_tunnel::KeyError),
 }
 
 pub type Result<T> = std::result::Result<T, EdgeError>;

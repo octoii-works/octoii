@@ -31,7 +31,7 @@ use siphon_store::{
 };
 use siphon_tokio::{TokioClock, TokioPackStore, TokioWorkPool};
 
-use crate::{Error, Result};
+use crate::{Error, Result, remote::TunnelState};
 
 use crate::membership::{CODEC, Identity, Membership, PADDING, SUITE};
 pub use crate::membership::{DeviceGrant, DeviceRequest, ScopeAuthority, ScopeVerifier};
@@ -54,6 +54,7 @@ pub struct LocalProfile {
     membership: Membership,
     catalog: LocalScope,
     clock: TokioClock,
+    pub(crate) tunnel: TunnelState,
 }
 
 impl LocalProfile {
@@ -92,6 +93,7 @@ impl LocalProfile {
             membership,
             catalog,
             clock: TokioClock::new(),
+            tunnel: TunnelState::default(),
         })
     }
 
@@ -115,6 +117,7 @@ impl LocalProfile {
 
     pub async fn add_device(&mut self, request: &DeviceRequest) -> Result<DeviceGrant> {
         self.membership.add(request, self.catalog.id())?;
+        self.refresh_tunnel_roster()?;
         self.refresh_catalog()?;
         let device = DeviceProfile {
             id: request.device,
@@ -122,6 +125,8 @@ impl LocalProfile {
             os: request.os.clone(),
             capabilities: Default::default(),
             last_seen_hlc: self.timestamp(),
+            relays: Vec::new(),
+            direct_addrs: Vec::new(),
         };
         self.set_catalog(device_key(device.id), &device).await?;
         self.publish_roster_heads().await?;
@@ -131,6 +136,7 @@ impl LocalProfile {
     pub async fn revoke_device(&mut self, device: DeviceId) -> Result<()> {
         self.membership
             .revoke(device, self.catalog.id(), self.device_id())?;
+        self.refresh_tunnel_roster()?;
         self.refresh_catalog()?;
         self.publish_roster_heads().await
     }
@@ -141,6 +147,10 @@ impl LocalProfile {
 
     pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
         self.membership.current_rosters()
+    }
+
+    pub(crate) fn signed_catalog_roster(&self) -> Result<DeviceRoster> {
+        self.membership.signed_roster_on_disk(self.catalog.id())
     }
 
     fn refresh_catalog(&mut self) -> Result<()> {
@@ -238,6 +248,8 @@ impl LocalProfile {
             os: std::env::consts::OS.into(),
             capabilities: [DeviceCapability::AlwaysOn, DeviceCapability::Sandbox].into(),
             last_seen_hlc: self.timestamp(),
+            relays: Vec::new(),
+            direct_addrs: Vec::new(),
         };
         self.set_catalog(device_key(id), &device).await
     }
@@ -369,8 +381,13 @@ impl LocalProfile {
                 workspace.host_device_id.0,
             )));
         }
-        let path = PathBuf::from(workspace.root_path);
-        if path.starts_with(&self.directory) || self.directory.starts_with(&path) {
+        let registered = PathBuf::from(workspace.root_path);
+        let path = registered.canonicalize()?;
+        if path != registered
+            || !path.is_dir()
+            || path.starts_with(&self.directory)
+            || self.directory.starts_with(&path)
+        {
             return Err(Error::InvalidWorkspace);
         }
         Ok(path)

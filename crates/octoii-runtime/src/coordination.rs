@@ -19,6 +19,9 @@ impl LocalProfile {
         id: ScopeId,
         hub: Option<&EdgeSyncClient>,
     ) -> Result<ExecutionScope> {
+        if hub.is_some_and(EdgeSyncClient::is_tunnel) {
+            return Err(Error::HubRequired);
+        }
         let authority = self.scope_authority(id)?;
         let mut config = ScopeConfig::new(id);
         config.key_epoch = authority.roster.key_epoch;

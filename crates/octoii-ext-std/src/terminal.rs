@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use octoii_core::{
     agent::ViewMutation,
-    extension::{Registrar, ThreadCleanup},
+    extension::{Registrar, SessionCleanup, ThreadCleanup},
     stream::LiveEventBus,
     view::{ViewPayload, ViewTarget},
 };
@@ -24,7 +24,7 @@ use crate::{
     workspace::Workspace,
 };
 
-pub(crate) struct TerminalTool<E: Executor> {
+pub(crate) struct TerminalTool<E: Executor<Process: Send>> {
     pub(crate) workspace: Rc<Workspace<E>>,
     pub(crate) processes: Rc<Processes<E::Process, E::PtyControl>>,
     pub(crate) live: LiveEventBus,
@@ -92,6 +92,7 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
     pub(crate) fn register(self, registrar: &mut Registrar) -> std::result::Result<(), String> {
         let terminal = Rc::new(self);
         registrar.tool(terminal.clone())?;
+        registrar.on_session_closed(terminal.clone());
         registrar.on_thread_deleted(terminal);
         Ok(())
     }
@@ -157,6 +158,12 @@ impl<E: Executor<Process: Send, PtyControl: Send>> TerminalTool<E> {
 }
 impl<E: Executor<Process: Send, PtyControl: Send>> ThreadCleanup for TerminalTool<E> {
     fn deleted<'a>(&'a self, _: &'a str) -> LocalFuture<'a, ()> {
+        self.closed()
+    }
+}
+
+impl<E: Executor<Process: Send, PtyControl: Send>> SessionCleanup for TerminalTool<E> {
+    fn closed(&self) -> LocalFuture<'_, ()> {
         Box::pin(async move {
             self.processes
                 .close_all()

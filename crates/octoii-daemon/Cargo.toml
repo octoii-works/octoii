@@ -13,15 +13,16 @@ async-trait = "0.1"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex = "0.4"
 octoii-core.workspace = true
 octoii-runtime.workspace = true
 octoii-ext-host.workspace = true
 octoii-edge = { workspace = true, features = ["host"] }
 octoii-ext-std.workspace = true
+octoii-tunnel.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 siphon-db.workspace = true
@@ -34,9 +35,6 @@ tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-
-[dev-dependencies]
-rcgen = "0.14"
 
 [lints]
 workspace = true

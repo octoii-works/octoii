@@ -197,9 +197,8 @@ impl Node {
             None => Grants::default(),
         };
         let tools = crate::services::configure_tools(&self.profile, tools).await?;
-        let mcp = tools.mcp_close_group();
         if let Err(error) = tools.register_standard(&mut registrar) {
-            mcp.close().await;
+            tools.mcp_close_group().close().await;
             return Err(Error::Extension(error));
         }
         let policies = registrar
@@ -247,7 +246,6 @@ impl Node {
         Ok(ThreadSession {
             engine,
             runner,
-            mcp,
             node: self,
             thread: &thread.summary,
         })

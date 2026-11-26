@@ -1,14 +1,16 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use octoii_tunnel::{PeerAddr, Session, Tunnel};
 use rand::RngCore;
 use reqwest::Url;
 use siphon_db::sync::{
-    MAX_SYNC_FRAME_LEN, SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession, TransferId,
+    SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession, TransferId,
 };
 use siphon_db::{BlobCap, DbError, MergePolicies, Scope, ScopeSnapshot, WorkPool};
 use siphon_store::{
@@ -19,6 +21,7 @@ use siphon_store::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
 use crate::coordinated::replay_lease_history;
@@ -26,9 +29,10 @@ use crate::hub::{
     CAS_BRANCH, CAS_HEAD, FRAME, GET_BRANCH, GET_CHUNK, GET_HEAD, GET_REF_HISTORY, HAS_CHUNKS,
     MAX_MESSAGE, PUT_CHUNK, check_encrypted_chunk, decode_response,
 };
-use crate::{EdgeError, HubCredential, Result};
+use crate::tunnel::exchange_sync;
+use crate::{EdgeError, HubCredential, Result, SYNC_ALPN};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
@@ -41,12 +45,34 @@ enum Endpoint {
     Http { client: reqwest::Client, url: Url },
     WebSocket(Url),
     Tcp(SocketAddr),
+    Tunnel(Arc<TunnelEndpoint>),
+}
+
+struct TunnelEndpoint {
+    tunnel: Arc<Tunnel>,
+    peer: PeerAddr,
+    session: Mutex<Option<Session>>,
+}
+
+impl TunnelEndpoint {
+    async fn session(&self) -> Result<Session> {
+        let mut cached = self.session.lock().await;
+        if let Some(session) = &*cached
+            && session.closed().now_or_never().is_none()
+        {
+            return Ok(session.clone());
+        }
+        let session = Box::pin(self.tunnel.connect(self.peer.clone(), SYNC_ALPN)).await?;
+        *cached = Some(session.clone());
+        Ok(session)
+    }
 }
 
 enum Connection {
     Http { client: reqwest::Client, url: Url },
     WebSocket(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     Tcp(TcpStream),
+    Tunnel(Session),
 }
 
 impl EdgeSyncClient {
@@ -77,6 +103,31 @@ impl EdgeSyncClient {
         Self {
             endpoint: Endpoint::Tcp(address),
         }
+    }
+
+    /// Use the signed sync protocol over a keyed peer tunnel.
+    pub fn tunnel(tunnel: Arc<Tunnel>, peer: PeerAddr) -> Self {
+        Self {
+            endpoint: Endpoint::Tunnel(Arc::new(TunnelEndpoint {
+                tunnel,
+                peer,
+                session: Mutex::new(None),
+            })),
+        }
+    }
+
+    pub fn is_tunnel(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Tunnel(_))
+    }
+
+    /// Obtain the shared peer session for path observation.
+    pub async fn tunnel_session(&self) -> Result<Option<Session>> {
+        let Endpoint::Tunnel(endpoint) = &self.endpoint else {
+            return Ok(None);
+        };
+        with_timeout(CONNECT_TIMEOUT, endpoint.session())
+            .await
+            .map(Some)
     }
 
     /// Install the scope authority's signed roster on a provisioned hub.
@@ -139,15 +190,10 @@ impl EdgeSyncClient {
                     socket.set_nodelay(true)?;
                     Ok(Connection::Tcp(socket))
                 }
+                Endpoint::Tunnel(endpoint) => Ok(Connection::Tunnel(endpoint.session().await?)),
             }
         })
         .await
-    }
-
-    /// Connect to a keyed peer that implements the canonical request/reply
-    /// boundary. Use an encrypted channel for snapshot ranges.
-    pub async fn connect_peer(&self) -> Result<PeerSyncConnection> {
-        Ok(PeerSyncConnection(self.connect().await?))
     }
 
     /// Fetch the hub's signed head, verify its graph locally, reconcile it via
@@ -500,16 +546,6 @@ fn encode_cas(expected: Option<RefHash>, head: &SignedRefHead) -> Result<Bytes> 
     Ok(payload.freeze())
 }
 
-/// The transport side of a keyed Siphon peer session.
-pub struct PeerSyncConnection(Connection);
-
-impl PeerSyncConnection {
-    pub async fn exchange_frame(&mut self, frame: &SyncFrame) -> Result<SyncFrame> {
-        let response = self.0.exchange(frame.encode()?).await?;
-        Ok(SyncFrame::decode(response)?)
-    }
-}
-
 pub(crate) struct ConnectedHub<'a> {
     connection: Connection,
     scope: ScopeId,
@@ -748,28 +784,11 @@ impl Connection {
                         .await?
                         .ok_or(EdgeError::Protocol("peer disconnected before response"))
                 }
+                Self::Tunnel(session) => exchange_sync(session, message).await,
             }
         })
         .await
     }
-}
-
-/// Send a canonical Siphon frame on an already connected peer stream.
-pub async fn send_sync_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    frame: &SyncFrame,
-) -> Result<()> {
-    write_message(stream, frame.encode()?, MAX_SYNC_FRAME_LEN).await
-}
-
-/// Read a canonical Siphon frame, or return `None` on clean disconnect.
-pub async fn receive_sync_frame(
-    stream: &mut (impl AsyncRead + Unpin),
-) -> Result<Option<SyncFrame>> {
-    Ok(read_message(stream, MAX_SYNC_FRAME_LEN)
-        .await?
-        .map(SyncFrame::decode)
-        .transpose()?)
 }
 
 async fn write_message(
@@ -923,7 +942,10 @@ mod host {
 #[cfg(feature = "host")]
 pub use host::{serve_sync_http, serve_sync_tcp};
 
-async fn with_timeout<T>(timeout: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn with_timeout<T>(
+    timeout: Duration,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::time::timeout(timeout, future)
         .await
         .map_err(|error| EdgeError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error)))?

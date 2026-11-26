@@ -35,7 +35,7 @@ Octoii v2 fuses two proven strengths into one clean architecture:
 │  · facade/actor: RuntimeHandle           │   │  · On-Demand Lease Scheduler             │
 │    (Clone+Send+Sync) ⇄ LocalSet Worker   │   │    (activates ThreadSession ONLY on      │
 │  · reactive: Arc structural-sharing      │   │     inbox/effects/alarm; releases idle)  │
-│    Projection (Catalog + full Thread     │   │  · RemoteExecServer (mTLS)               │
+│    Projection (Catalog + full Thread     │   │  · RemoteExec and peer sync tunnel       │
 │    meta/state/events/views/live)         │   │  · WebhookService & GitHub PR pollers    │
 │  · session: ThreadSession & LiveEventBus │   │  · HostExecution (sandbox + browser/git) │
 │  · runner/: llm|compact|review|tool|files│   └────────────────────┬─────────────────────┘
@@ -61,7 +61,7 @@ Octoii v2 fuses two proven strengths into one clean architecture:
 │  · octoii-script (QuickJS-NG v0.18.0)    │   │  · Zero-trust SyncHubHandler (wasm32!)   │
 │  · octoii-shell  (Shell AST parser)      │   │  · HubCoordinatedRefStore (Lease CAS)    │
 │  · octoii-ext-std (self-contained exts;  │   │  · HTTP / WebSocket / TCP (+ iroh P2P)   │
-│    zero ToolRuntime god-object; execute  │   │  · mTLS RemoteExec client & server       │
+│    zero ToolRuntime god-object; execute  │   │  · Key-addressed RemoteExec and peer sync│
 │    derives tools directly from Registrar)│   │  · HubRosterVerifier (authority-pinned)  │
 │  · octoii-ext-host (optional heavy exts: │   └──────────────────────────────────────────┘
 │    browser and native host drivers)      │

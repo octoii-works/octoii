@@ -29,6 +29,9 @@ siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"
 
+# Key-addressed peer transport
+octoii-tunnel = "0.0.1"
+
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
 octoii-shell = { path = "crates/octoii-shell" }

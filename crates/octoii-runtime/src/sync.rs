@@ -27,6 +27,7 @@ pub fn sync_client(endpoint: &str) -> Result<EdgeSyncClient> {
 
 impl LocalProfile {
     pub async fn sync(&self, client: &EdgeSyncClient) -> Result<()> {
+        self.refresh_tunnel_roster()?;
         self.sync_scope(client, self.catalog(), &catalog_policies())
             .await?;
         let memory = self.scope(memory_scope_id(self.authority_id()))?;
@@ -109,9 +110,11 @@ impl LocalProfile {
             )
             .await?;
         let snapshot = scope.reader().snapshot().await?;
-        if snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
-            lease.owner == self.device_id() && self.timestamp() < lease.expires_at
-        }) {
+        if !client.is_tunnel()
+            && snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
+                lease.owner == self.device_id() && self.timestamp() < lease.expires_at
+            })
+        {
             let coordinated = self.execution_scope(scope.id(), Some(client))?;
             self.merge_thread_proposals(&coordinated, client).await?;
         }

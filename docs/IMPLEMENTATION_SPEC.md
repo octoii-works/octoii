@@ -26,7 +26,7 @@ octoii/
 │   │                      # View/ViewRef, Extension/Registrar, Routing, DST
 │   ├── octoii-ext-std/    # True self-contained cross-platform extensions (iOS-safe, zero ToolRuntime monolith)
 │   ├── octoii-ext-host/   # Optional desktop/host extensions (browser and native host drivers)
-│   ├── octoii-edge/       # Zero-trust SyncHubHandler (wasm32), HubCoordinatedRefStore, transports, mTLS RemoteExec
+│   ├── octoii-edge/       # Zero-trust SyncHubHandler (wasm32), HubCoordinatedRefStore, peer sync and RemoteExec
 │   ├── octoii-runtime/    # All-platform embeddable local node:
 │   │                      # facade.rs (Send+Sync RuntimeHandle ⇄ LocalSet worker),
 │   │                      # node.rs, session.rs (OpenThread/ThreadSession/TurnOutcome),
@@ -215,7 +215,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
    - **Pillar 5**:
      - `octoii-daemon` scheduler does NOT acquire leases or activate sessions for idle historical threads, activates on-demand when an `inbox/` item or due `Alarm` arrives, and releases resources upon returning to `Idle`/`Dormant`;
      - Exited background `shell` handles are reclaimed on `Status` (more than 64 sequential timed-out shells succeed), and dropping `Processes` reaps live terminals/pumps cleanly.
-   - All existing Siphon `v0.0.3` tests: concurrent `TokioPackReader` + live daemon writer, foreign-leased offline `commit_non_fenced` `inbox/` + 3-device convergence, hub detached proposal & lazy `BlobCap`, split PTY high-output streaming, `octoii-ai 0.0.2` multimodal/streaming, mTLS `RemoteExec`, signed `DeviceRoster` revocation.
+   - All existing Siphon `v0.0.3` tests: concurrent `TokioPackReader` + live daemon writer, foreign-leased offline `commit_non_fenced` `inbox/` + 3-device convergence, hub detached proposal & lazy `BlobCap`, split PTY high-output streaming, `octoii-ai 0.0.2` multimodal/streaming, key-addressed `RemoteExec`, signed `DeviceRoster` revocation.
 2. `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
 3. `cargo check -p octoii-edge --target wasm32-unknown-unknown` — passes cleanly.
 4. `cargo check -p octoii-runtime --target aarch64-apple-ios --lib` — passes cleanly.

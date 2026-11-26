@@ -77,6 +77,10 @@ pub struct DeviceProfile {
     pub name: String,
     pub os: String,
     pub capabilities: BTreeSet<DeviceCapability>,
+    #[serde(default)]
+    pub relays: Vec<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
     #[serde(with = "hlc")]
     pub last_seen_hlc: HlcTimestamp,
 }
@@ -188,6 +192,8 @@ mod tests {
             name: "Mac".into(),
             os: "macos".into(),
             capabilities: BTreeSet::from([DeviceCapability::Sandbox]),
+            relays: vec!["https://relay.example.invalid".into()],
+            direct_addrs: vec!["127.0.0.1:4201".into()],
             last_seen_hlc: HlcTimestamp::default(),
         };
         assert_eq!(&device_key(profile.id)[2..], b"7b".repeat(32));

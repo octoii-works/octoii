@@ -17,7 +17,8 @@ use tokio::{
 };
 
 use crate::{
-    Error, ExecutionHost, LocalProfile, NewThread, Node, NodeConfig, Result, TurnOutcome,
+    Error, ExecutionHost, LocalProfile, NewThread, Node, NodeConfig, PeerTunnelConfig, Result,
+    TurnOutcome,
     reactive::ReactiveStore,
     session::{OpenThread, ThreadSession},
 };
@@ -183,6 +184,11 @@ impl RuntimeHandle {
         self.request(Command::Sync).await
     }
 
+    pub async fn sync_peer(&self, device: DeviceId, config: PeerTunnelConfig) -> Result<()> {
+        self.request(|done| Command::SyncPeer(device, config, done))
+            .await
+    }
+
     /// Drain accepted commands, stop bindings and close the profile.
     pub async fn shutdown(&self) -> Result<()> {
         let _ = self.commands.send(Command::Shutdown).await;
@@ -220,6 +226,7 @@ enum Command {
     Search(String, Reply<Vec<ThreadSummary>>),
     Live(String, Reply<LiveReceiver>),
     Sync(Reply<()>),
+    SyncPeer(DeviceId, PeerTunnelConfig, Reply<()>),
     Shutdown,
 }
 
@@ -240,10 +247,11 @@ async fn start_worker(
     store: ReactiveStore,
     ready: Reply<DeviceId>,
 ) {
-    let profile = match LocalProfile::open(&config.directory).await {
+    let mut profile = match LocalProfile::open(&config.directory).await {
         Ok(profile) => profile,
         Err(error) => return reply(ready, Err(error)),
     };
+    profile.observe_peer_paths(store.clone());
     let device = profile.device_id();
     let mut node = Node::new(profile, config.node, Rc::from(host()));
     if let Some(hub) = config.hub {
@@ -362,6 +370,12 @@ impl Worker {
                     let node = Rc::clone(&self.node);
                     self.tasks
                         .spawn_local(async move { reply(done, node.sync_now().await) });
+                }
+                Command::SyncPeer(device, config, done) => {
+                    let node = Rc::clone(&self.node);
+                    self.tasks.spawn_local(async move {
+                        reply(done, node.profile().sync_peer(device, config).await);
+                    });
                 }
                 Command::Shutdown => commands.close(),
             }

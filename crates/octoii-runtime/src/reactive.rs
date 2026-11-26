@@ -8,6 +8,7 @@ use octoii_core::{
     stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
     view::DurableView,
 };
+use octoii_tunnel::{Path, PeerId, Via};
 use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader, ScopeSnapshot};
 use siphon_store::{
     AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
@@ -27,6 +28,97 @@ pub struct CatalogProjection {
     pub threads: BTreeMap<String, ThreadSummary>,
     pub devices: BTreeMap<String, DeviceProfile>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
+    pub peer_paths: BTreeMap<String, PeerPath>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerPath {
+    pub via: Via,
+    pub rtt_ms: u64,
+}
+
+impl From<Path> for PeerPath {
+    fn from(path: Path) -> Self {
+        Self {
+            via: path.via,
+            rtt_ms: u64::try_from(path.rtt.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+pub(crate) struct PeerPathBindings {
+    store: ReactiveStore,
+    watches: Mutex<PathWatches>,
+    alive: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct PathWatches {
+    next: u64,
+    peers: BTreeMap<String, BTreeMap<u64, Option<PeerPath>>>,
+}
+
+impl PeerPathBindings {
+    pub(crate) fn new(store: ReactiveStore) -> Self {
+        Self {
+            store,
+            watches: Mutex::default(),
+            alive: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn watch(self: &Arc<Self>, peer: PeerId, mut paths: watch::Receiver<Option<Path>>) {
+        let peer = hex::encode(peer.as_bytes());
+        let id = {
+            let mut watches = self.watches.lock().expect("peer path watch lock");
+            let id = watches.next;
+            watches.next += 1;
+            let current = (*paths.borrow_and_update()).map(PeerPath::from);
+            let sessions = watches.peers.entry(peer.clone()).or_default();
+            sessions.insert(id, current);
+            self.store.set_peer_path(&peer, latest_path(sessions));
+            id
+        };
+        let binding = Arc::downgrade(self);
+        let mut alive = self.alive.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let update = tokio::select! {
+                    _ = alive.changed() => return,
+                    update = paths.changed() => update,
+                };
+                let Some(binding) = binding.upgrade() else {
+                    return;
+                };
+                let mut watches = binding.watches.lock().expect("peer path watch lock");
+                let sessions = watches.peers.get_mut(&peer).expect("registered peer watch");
+                if update.is_ok() {
+                    sessions.insert(id, (*paths.borrow_and_update()).map(PeerPath::from));
+                    binding.store.set_peer_path(&peer, latest_path(sessions));
+                } else {
+                    sessions.remove(&id);
+                    binding.store.set_peer_path(&peer, latest_path(sessions));
+                    if sessions.is_empty() {
+                        watches.peers.remove(&peer);
+                    }
+                    return;
+                }
+            }
+        });
+    }
+}
+
+impl Drop for PeerPathBindings {
+    fn drop(&mut self) {
+        let watches = self.watches.get_mut().expect("peer path watch lock");
+        for peer in watches.peers.keys() {
+            self.store.set_peer_path(peer, None);
+        }
+    }
+}
+
+fn latest_path(sessions: &BTreeMap<u64, Option<PeerPath>>) -> Option<PeerPath> {
+    sessions.values().rev().find_map(|path| *path)
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +187,20 @@ impl ReactiveStore {
 
     pub fn snapshot(&self) -> Arc<Projection> {
         Arc::clone(&self.updates.borrow())
+    }
+
+    fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
+        self.updates.send_if_modified(|projection| {
+            if projection.catalog.peer_paths.get(peer).copied() == path {
+                return false;
+            }
+            let catalog = Arc::make_mut(&mut Arc::make_mut(projection).catalog);
+            match path {
+                Some(path) => catalog.peer_paths.insert(peer.into(), path),
+                None => catalog.peer_paths.remove(peer),
+            };
+            true
+        });
     }
 
     fn change(&self, apply: impl FnOnce(&mut Arc<Projection>) -> Result<bool>) -> Result<()> {
@@ -267,6 +373,7 @@ impl ReactiveStore {
                 .catalog_index
                 .lock()
                 .map_err(|_| Error::Extension("catalog index lock poisoned".into()))? = index;
+            catalog.peer_paths = projection.catalog.peer_paths.clone();
             Arc::make_mut(projection).catalog = Arc::new(catalog);
             Ok(true)
         })?;
@@ -559,12 +666,83 @@ mod tests {
         schema::{Audience, encode, event_key, view_key},
         view::{ViewPayload, ViewTarget},
     };
+    use std::time::Duration;
 
     fn put(key: impl Into<Bytes>, record: &impl serde::Serialize) -> KeyDiff {
         KeyDiff::Put {
             key: key.into(),
             value: encode(record).unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn peer_path_changes_share_threads_and_prefer_the_latest_live_session() {
+        let store = ReactiveStore::default();
+        store
+            .live("thread", LiveEvent::TokenDelta("text".into()))
+            .unwrap();
+        let bindings = Arc::new(PeerPathBindings::new(store.clone()));
+        let peer = octoii_tunnel::Keypair::generate().peer_id();
+        let key = hex::encode(peer.as_bytes());
+        let path = |via, ms| Path {
+            via,
+            rtt: Duration::from_millis(ms),
+        };
+        let (original, paths) = watch::channel(Some(path(Via::Relay, 25)));
+        bindings.watch(peer, paths);
+        let mut updates = store.subscribe();
+        let initial = store.snapshot();
+        assert_eq!(
+            initial.catalog.peer_paths[&key],
+            PeerPath {
+                via: Via::Relay,
+                rtt_ms: 25
+            }
+        );
+
+        original.send_replace(Some(path(Via::Ice, 8)));
+        tokio::time::timeout(Duration::from_secs(2), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let updated = store.snapshot();
+        assert_eq!(
+            updated.catalog.peer_paths[&key],
+            PeerPath {
+                via: Via::Ice,
+                rtt_ms: 8
+            }
+        );
+        assert!(!Arc::ptr_eq(&initial.catalog, &updated.catalog));
+        assert!(Arc::ptr_eq(
+            &initial.threads["thread"],
+            &updated.threads["thread"]
+        ));
+
+        let (replacement, paths) = watch::channel(Some(path(Via::Direct, 3)));
+        bindings.watch(peer, paths);
+        let current = updates.borrow_and_update().clone();
+        original.send_replace(Some(path(Via::Relay, 50)));
+        drop(original);
+        tokio::task::yield_now().await;
+        assert!(Arc::ptr_eq(&current, &store.snapshot()));
+        assert_eq!(
+            current.catalog.peer_paths[&key],
+            PeerPath {
+                via: Via::Direct,
+                rtt_ms: 3
+            }
+        );
+
+        drop(replacement);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            updates.wait_for(|projection| projection.catalog.peer_paths.is_empty()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(store.snapshot().catalog.peer_paths.is_empty());
     }
 
     #[test]

@@ -24,16 +24,15 @@ clap = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
+octoii-tunnel.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 siphon-sandbox.workspace = true
 tempfile = "3"
 tokio.workspace = true
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rcgen = "0.14"
 siphon-durable.workspace = true
 
 [lints]

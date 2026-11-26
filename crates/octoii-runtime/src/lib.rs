@@ -7,14 +7,12 @@ pub use executor::ExecutorHandle;
 mod membership;
 mod memory;
 mod node;
+mod peer_sync;
 mod profile;
 mod reader;
 pub use reader::{LocalReader, ReadProfile};
-mod remote;
-pub mod remote_tls {
-    pub use crate::remote::{certificates, private_key, roots};
-}
 pub mod reactive;
+mod remote;
 mod runner;
 mod services;
 mod session;
@@ -31,7 +29,7 @@ pub mod hosting {
 pub use profile::{
     DeviceGrant, DeviceRequest, LocalProfile, LocalScope, NewThread, ScopeAuthority, ScopeVerifier,
 };
-pub use remote::{RemoteClientConfig, RemoteWorkspace, remote_workspace_root};
+pub use remote::{PeerTunnelConfig, RemoteWorkspace, remote_workspace_root};
 pub use session::TurnOutcome;
 pub use sync::sync_client;
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +82,12 @@ pub enum Error {
     WorkspaceBindingChanged(String),
     #[error("workspace host {0} is not an authorized member")]
     UnauthorizedWorkspaceHost(String),
+    #[error("device {0} does not exist in the catalog")]
+    UnknownDevice(String),
+    #[error("peer {0} has no tunnel addresses")]
+    MissingPeerAddress(String),
+    #[error(transparent)]
+    Tunnel(#[from] octoii_tunnel::TunnelError),
     #[error("no live execution service is configured for {0}")]
     MissingProvider(String),
     #[error("a workspace must be a directory outside the local profile")]

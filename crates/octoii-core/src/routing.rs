@@ -88,6 +88,8 @@ mod tests {
                         DeviceCapability::Sandbox,
                         DeviceCapability::Browser,
                     ]),
+                    relays: vec![],
+                    direct_addrs: vec![],
                     last_seen_hlc: Default::default(),
                 },
             )

@@ -10,7 +10,7 @@ use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     catalog::valid_mcp_server_name,
     declarations::{Exposure, ToolDeclaration, ToolSource},
-    extension::{LocalFuture, Registrar, ThreadCleanup, Tool},
+    extension::{LocalFuture, Registrar, SessionCleanup, ThreadCleanup, Tool},
     permissions::Effect,
 };
 use reqwest::{
@@ -605,7 +605,9 @@ impl McpRegistry {
             return Err("configured MCP clients require a bound catalog".into());
         }
         if !self.clients.is_empty() {
-            registrar.on_thread_deleted(Rc::new(self.close_group()));
+            let cleanup = Rc::new(self.close_group());
+            registrar.on_session_closed(cleanup.clone());
+            registrar.on_thread_deleted(cleanup);
         }
         Ok(())
     }
@@ -630,6 +632,12 @@ impl McpCloseGroup {
 
 impl ThreadCleanup for McpCloseGroup {
     fn deleted<'a>(&'a self, _: &'a str) -> LocalFuture<'a, ()> {
+        self.closed()
+    }
+}
+
+impl SessionCleanup for McpCloseGroup {
+    fn closed(&self) -> LocalFuture<'_, ()> {
         Box::pin(async {
             self.close().await;
             Ok(())

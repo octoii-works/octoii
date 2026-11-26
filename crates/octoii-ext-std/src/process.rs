@@ -33,12 +33,12 @@ struct Terminal<T> {
     pump: TerminalPump,
 }
 
-pub(crate) struct Processes<P: ChildProcess, T: PtyControl> {
+pub(crate) struct Processes<P: ChildProcess + Send + 'static, T: PtyControl + 'static> {
     shells: RefCell<BTreeMap<String, Rc<Shell<P>>>>,
     terminals: RefCell<BTreeMap<String, Terminal<T>>>,
 }
 
-impl<P: ChildProcess, T: PtyControl> Default for Processes<P, T> {
+impl<P: ChildProcess + Send + 'static, T: PtyControl + 'static> Default for Processes<P, T> {
     fn default() -> Self {
         Self {
             shells: RefCell::default(),
@@ -47,17 +47,37 @@ impl<P: ChildProcess, T: PtyControl> Default for Processes<P, T> {
     }
 }
 
-impl<P: ChildProcess, T: PtyControl> Drop for Processes<P, T> {
+impl<P: ChildProcess + Send + 'static, T: PtyControl + 'static> Drop for Processes<P, T> {
     fn drop(&mut self) {
-        let terminals = self.terminals.get_mut();
-        for terminal in terminals.values_mut() {
-            terminal.pump.stop();
+        let terminals = std::mem::take(self.terminals.get_mut());
+        let shells = self.shells.get_mut();
+        if terminals.is_empty() && shells.is_empty() {
+            return;
         }
-        for terminal in terminals.values() {
-            terminate_on_drop(&terminal.handle);
-        }
-        for shell in self.shells.get_mut().values() {
-            terminate_on_drop(&shell.handle);
+        let terminals: Vec<_> = terminals
+            .into_values()
+            .map(|mut terminal| {
+                terminal.pump.stop();
+                terminal.handle
+            })
+            .collect();
+        let shells: Vec<_> = shells
+            .values()
+            .map(|shell| Arc::clone(&shell.handle))
+            .collect();
+        let cleanup = move || {
+            for terminal in terminals {
+                terminate_on_drop(&terminal);
+            }
+            for shell in shells {
+                terminate_on_drop(&shell);
+            }
+        };
+        // Remote process controls do synchronous I/O backed by the runtime.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(cleanup);
+        } else {
+            cleanup();
         }
     }
 }
@@ -261,25 +281,30 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
     }
 
     pub(crate) async fn close_all(&self) -> Result<()> {
-        let terminals = self.terminals.borrow().keys().cloned().collect::<Vec<_>>();
-        for id in terminals {
-            self.terminal_close(&id).await?;
+        let mut terminals = self.terminals.take();
+        for terminal in terminals.values_mut() {
+            terminal.pump.stop();
         }
-        let shells = self.shells.borrow().clone();
-        for (id, shell) in shells {
-            control(&shell.handle, |child| {
+        let mut result = Ok(());
+        for terminal in terminals.into_values() {
+            let closed = control(&terminal.handle, terminate).await.map(|_| ());
+            let drained = terminal.pump.finish().await;
+            result = result.and(closed).and(drained);
+        }
+        for shell in self.shells.take().into_values() {
+            let closed = control(&shell.handle, |child| {
                 if child.try_wait()?.is_none() {
                     terminate(child)?;
                 }
                 Ok(())
             })
-            .await?;
-            self.remove_shell(&id, &shell);
+            .await;
+            result = result.and(closed);
             if let Some(capture) = &shell.capture {
-                capture.finish().await?;
+                result = result.and(capture.finish().await);
             }
         }
-        Ok(())
+        result
     }
 
     pub(crate) async fn terminal_status(&self, id: &str) -> Result<Value> {
@@ -686,10 +711,16 @@ mod tests {
             .abort_handle();
         drop(processes);
 
-        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
-        assert!(terminal.lock().unwrap().try_wait().unwrap().is_some());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !pump.is_finished() || capture.root().read_dir().unwrap().next().is_some() {
+            while !child
+                .try_lock()
+                .is_ok_and(|mut process| process.try_wait().unwrap().is_some())
+                || !terminal
+                    .try_lock()
+                    .is_ok_and(|mut process| process.try_wait().unwrap().is_some())
+                || !pump.is_finished()
+                || capture.root().read_dir().unwrap().next().is_some()
+            {
                 sleep(POLL_INTERVAL).await;
             }
         })

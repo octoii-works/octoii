@@ -1,0 +1,233 @@
+//! Serve registered local workspaces and the opaque sync protocol on one tunnel.
+
+use std::{io, sync::Arc, time::Duration};
+
+use futures_util::future::BoxFuture;
+use octoii_edge::{
+    EXEC_ALPN, PeerSyncHandler, PeerSyncInbox, RemoteExecHandler, SYNC_ALPN, WorkspaceResolver,
+};
+use octoii_tunnel::{Router, STUN_SERVER, Tunnel};
+use siphon_sandbox::{LocalExecutor, SandboxError};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{Error, LocalProfile, Result, sandbox};
+
+pub struct TunnelServeConfig {
+    pub relays: Vec<String>,
+    pub stun: Vec<String>,
+}
+
+impl Default for TunnelServeConfig {
+    fn default() -> Self {
+        Self {
+            relays: Vec::new(),
+            stun: vec![STUN_SERVER.into()],
+        }
+    }
+}
+
+pub(crate) struct TunnelService {
+    tunnel: Arc<Tunnel>,
+    sync: PeerSyncInbox,
+    workspaces: mpsc::Receiver<ResolveWorkspace>,
+}
+
+impl TunnelServeConfig {
+    pub(crate) async fn bind(self, profile: &LocalProfile) -> Result<TunnelService> {
+        let (sync, inbox) = PeerSyncHandler::new();
+        let (send, workspaces) = mpsc::channel(32);
+        let router = Router::builder()
+            .authorizer(profile.tunnel_authorizer()?)
+            .route(SYNC_ALPN, sync)
+            .route(EXEC_ALPN, RemoteExecHandler::new(LocalWorkspaces(send)))
+            .build();
+        let tunnel = profile
+            .bind_tunnel(&router, &self.relays, &self.stun)
+            .await?;
+        Ok(TunnelService {
+            tunnel,
+            sync: inbox,
+            workspaces,
+        })
+    }
+}
+
+impl TunnelService {
+    pub(crate) async fn serve(self, profile: &LocalProfile) -> Result<()> {
+        tokio::select! {
+            result = profile.serve_peer_sync(self.sync) => result,
+            () = serve_workspaces(profile, self.workspaces) => Ok(()),
+            () = maintain(profile, &self.tunnel) => Ok(()),
+        }
+    }
+}
+
+async fn maintain(profile: &LocalProfile, tunnel: &Tunnel) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if let Err(error) = profile.refresh_tunnel_roster() {
+            tracing::warn!(%error, "tunnel roster refresh failed");
+        }
+        if let Err(error) = profile.advertise_tunnel(tunnel).await {
+            tracing::warn!(%error, "tunnel address publication failed");
+        }
+    }
+}
+
+struct ResolveWorkspace {
+    id: String,
+    reply: oneshot::Sender<siphon_sandbox::Result<LocalExecutor>>,
+}
+
+struct LocalWorkspaces(mpsc::Sender<ResolveWorkspace>);
+
+impl WorkspaceResolver for LocalWorkspaces {
+    fn resolve<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> BoxFuture<'a, siphon_sandbox::Result<LocalExecutor>> {
+        Box::pin(async move {
+            let (reply, resolved) = oneshot::channel();
+            self.0
+                .send(ResolveWorkspace {
+                    id: workspace_id.into(),
+                    reply,
+                })
+                .await
+                .map_err(|_| SandboxError::Unsupported("workspace service has stopped"))?;
+            resolved
+                .await
+                .map_err(|_| SandboxError::Unsupported("workspace service has stopped"))?
+        })
+    }
+}
+
+async fn serve_workspaces(profile: &LocalProfile, mut requests: mpsc::Receiver<ResolveWorkspace>) {
+    while let Some(ResolveWorkspace { id, reply }) = requests.recv().await {
+        if !reply.is_closed() {
+            let _ = reply.send(workspace_executor(profile, &id).await);
+        }
+    }
+}
+
+async fn workspace_executor(
+    profile: &LocalProfile,
+    id: &str,
+) -> siphon_sandbox::Result<LocalExecutor> {
+    let root = profile
+        .workspace_root(id)
+        .await
+        .map_err(|error| match error {
+            Error::UnknownWorkspace(_) | Error::RemoteWorkspace(_) => {
+                SandboxError::Invalid("workspace is not registered on this device")
+            }
+            error => SandboxError::Io(io::Error::other(error)),
+        })?;
+    sandbox::executor(Some(&root)).map_err(|error| match error {
+        Error::Sandbox(error) => error,
+        error => SandboxError::Io(io::Error::other(error)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_core::catalog::{DeviceProfile, device_key};
+    use octoii_runtime::PeerTunnelConfig;
+    use siphon_sandbox::Executor;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn one_daemon_tunnel_syncs_and_confines_every_registered_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let one = root.path().join("one");
+        let two = root.path().join("two");
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        std::fs::write(two.join("protected.txt"), b"other workspace").unwrap();
+        let mut owner = LocalProfile::init(&root.path().join("owner"))
+            .await
+            .unwrap();
+        let first = owner.register_workspace(one).await.unwrap();
+        let second = owner.register_workspace(two).await.unwrap();
+        let peer_directory = root.path().join("peer");
+        let request = LocalProfile::device_request(&peer_directory, "Peer".into()).unwrap();
+        let grant = owner.add_device(&request).await.unwrap();
+        let peer = LocalProfile::join(&peer_directory, grant, owner.authority_id())
+            .await
+            .unwrap();
+        let service = TunnelServeConfig {
+            relays: vec![],
+            stun: vec![],
+        }
+        .bind(&owner)
+        .await
+        .unwrap();
+        let tunnel = service.tunnel.clone();
+        let exercise = async {
+            let addresses = loop {
+                let device = owner
+                    .catalog_value::<DeviceProfile>(device_key(owner.device_id()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if !device.direct_addrs.is_empty() {
+                    break device.direct_addrs;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            peer.sync_peer(
+                owner.device_id(),
+                PeerTunnelConfig {
+                    relays: vec![],
+                    direct_addrs: addresses
+                        .iter()
+                        .map(|address| address.parse().unwrap())
+                        .collect(),
+                },
+            )
+            .await
+            .unwrap();
+            let first = peer.workspace(&first.id).await.unwrap();
+            let second = peer.workspace(&second.id).await.unwrap();
+            let one = peer
+                .remote_workspace(&first)
+                .await
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let two = peer
+                .remote_workspace(&second)
+                .await
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let source = std::path::Path::new(&first.root_path).join("received.txt");
+            let other = std::path::Path::new(&second.root_path).join("protected.txt");
+            one.write_file(&source, b"first workspace").await.unwrap();
+            assert_eq!(
+                one.read_file(&source).await.unwrap(),
+                b"first workspace".as_slice()
+            );
+            assert!(matches!(
+                one.read_file(&other).await,
+                Err(SandboxError::Denied(_))
+            ));
+            assert_eq!(
+                two.read_file(&other).await.unwrap(),
+                b"other workspace".as_slice()
+            );
+            assert_eq!(one.session().peer(), tunnel.peer_id());
+            assert_eq!(two.session().peer(), tunnel.peer_id());
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(15), exercise) => result.unwrap(),
+            result = service.serve(&owner) => panic!("tunnel service stopped: {result:?}"),
+        }
+        tunnel.close().await;
+    }
+}

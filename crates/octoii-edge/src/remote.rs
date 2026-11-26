@@ -1,17 +1,12 @@
-#[cfg(feature = "host")]
-use std::collections::{HashMap, VecDeque};
-use std::fmt::Display;
+use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
-#[cfg(feature = "host")]
-use rustls::{ServerConfig, ServerConnection};
+use futures_util::FutureExt as _;
+use octoii_tunnel::{FrameError, FramedStream, PeerAddr, RecvStream, SendStream, Session, Tunnel};
 use siphon_sandbox::remote::{
     MAX_REMOTE_DATA_LEN, MAX_REMOTE_FRAME_LEN, RemoteError, RemoteFrame, RemoteOutput,
     RemoteRequest, RemoteResponse,
@@ -20,356 +15,71 @@ use siphon_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, ProcessExit, ProcessIdentity, PtyControl,
     PtyProcess, PtyReader, PtySize, Result, SandboxError,
 };
-#[cfg(feature = "host")]
-use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-#[cfg(feature = "host")]
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
+
+use crate::EXEC_ALPN;
+
+#[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
+mod host;
+#[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
+pub use host::{RemoteExecHandler, WorkspaceResolver};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(feature = "host")]
-const MAX_PROCESSES: usize = 64;
-#[cfg(feature = "host")]
-const MAX_SESSIONS: usize = 64;
-const READY: &[u8] = b"octoii-remote-exec/v1";
+const MAX_WORKSPACE_ID_LEN: usize = 128;
+const HANDSHAKE_ID: u64 = 0;
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// A workspace endpoint over mutual TLS. The supplied TLS configuration
-/// determines which client certificates may act on this workspace.
-#[cfg(feature = "host")]
-pub struct RemoteExecServer<E> {
-    executor: Arc<E>,
-    tls: Arc<ServerConfig>,
-}
-
-#[cfg(feature = "host")]
-impl<E: Executor + Send + Sync + 'static> RemoteExecServer<E> {
-    pub fn new(executor: E, tls: ServerConfig) -> Self {
-        Self {
-            executor: Arc::new(executor),
-            tls: Arc::new(tls),
-        }
-    }
-
-    pub async fn serve(&self, listener: TcpListener) -> io::Result<()> {
-        let capacity = Arc::new(Semaphore::new(MAX_SESSIONS));
-        let runtime = Handle::current();
-        loop {
-            let permit = Arc::clone(&capacity)
-                .acquire_owned()
-                .await
-                .map_err(io::Error::other)?;
-            let (socket, _) = listener.accept().await?;
-            let socket = socket.into_std()?;
-            let executor = Arc::clone(&self.executor);
-            let tls = Arc::clone(&self.tls);
-            let runtime = runtime.clone();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let _ = serve_connection(socket, tls, executor.as_ref(), &runtime);
-            });
-        }
-    }
-}
-
-fn configure(socket: &TcpStream) -> io::Result<()> {
-    socket.set_nonblocking(false)?;
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(IO_TIMEOUT))?;
-    socket.set_write_timeout(Some(IO_TIMEOUT))?;
-    Ok(())
-}
-
-#[cfg(feature = "host")]
-fn serve_connection<E: Executor>(
-    socket: TcpStream,
-    tls: Arc<ServerConfig>,
-    executor: &E,
-    runtime: &Handle,
-) -> Result<()> {
-    configure(&socket)?;
-    let mut connection = ServerConnection::new(tls).map_err(io::Error::other)?;
-    let mut socket = socket;
-    while connection.is_handshaking() {
-        connection.complete_io(&mut socket)?;
-    }
-    if connection
-        .peer_certificates()
-        .is_none_or(|certificates| certificates.is_empty())
-    {
-        return Err(SandboxError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "RemoteExec requires a verified client certificate",
-        )));
-    }
-    let mut stream = StreamOwned::new(connection, socket);
-    stream.write_all(READY)?;
-    stream.flush()?;
-    let mut session = ProcessSession::default();
-    let mut last_id = 0;
-    while let Some(frame) = read_frame(&mut stream)? {
-        let RemoteFrame::Request { id, request } = frame else {
-            return Err(SandboxError::Invalid("expected RemoteExec request"));
-        };
-        if id <= last_id {
-            return Err(SandboxError::Invalid(
-                "RemoteExec request IDs must increase",
-            ));
-        }
-        last_id = id;
-        let response = match runtime.block_on(session.dispatch(executor, request)) {
-            Ok(response) => response,
-            Err(error) => RemoteResponse::Error(RemoteError::from(&error)),
-        };
-        let frame = RemoteFrame::Response { id, response };
-        let wire = match frame.encode() {
-            Ok(wire) => wire,
-            Err(error) => RemoteFrame::Response {
-                id,
-                response: RemoteResponse::Error(RemoteError::from(&error)),
-            }
-            .encode()?,
-        };
-        stream.write_all(&wire)?;
-        stream.flush()?;
-    }
-    Ok(())
-}
-
-fn read_frame(stream: &mut impl Read) -> Result<Option<RemoteFrame>> {
-    // The pinned Siphon frame has a fixed 8-byte header. Let its codec
-    // validate all fields before reading or allocating the advertised body.
-    let mut header = [0; 8];
-    match stream.read(&mut header[..1]) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    stream.read_exact(&mut header[1..])?;
-    RemoteFrame::decode_prefix(&mut Bytes::copy_from_slice(&header))?;
-    let size = u32::from_le_bytes(header[4..].try_into().expect("4-byte frame length")) as usize;
-    if size > MAX_REMOTE_FRAME_LEN - header.len() {
+fn validate_workspace_id(bytes: &[u8]) -> Result<&str> {
+    if bytes.len() > MAX_WORKSPACE_ID_LEN {
         return Err(SandboxError::Overflow);
     }
-    let mut frame = vec![0; size + header.len()];
-    frame[..header.len()].copy_from_slice(&header);
-    stream.read_exact(&mut frame[header.len()..])?;
-    Ok(Some(RemoteFrame::decode(frame.into())?))
-}
-
-#[cfg(feature = "host")]
-type ProcessKey = (u32, u64);
-
-#[cfg(feature = "host")]
-fn process_key(process: ProcessIdentity) -> ProcessKey {
-    (process.pid, process.start_time)
-}
-
-#[cfg(feature = "host")]
-enum Process<P, R, T> {
-    Command(P),
-    Pty(R, T),
-}
-
-#[cfg(feature = "host")]
-impl<P: ChildProcess, R: PtyReader, T: PtyControl> Process<P, R, T> {
-    fn child(&mut self) -> &mut dyn ChildProcess {
-        match self {
-            Self::Command(child) => child,
-            Self::Pty(_, child) => child,
-        }
+    if bytes.is_empty() {
+        return Err(SandboxError::Invalid("empty RemoteExec workspace ID"));
     }
+    std::str::from_utf8(bytes)
+        .map_err(|_| SandboxError::Invalid("RemoteExec workspace ID must be UTF-8"))
+}
 
-    fn pty(&mut self) -> Result<&mut T> {
-        match self {
-            Self::Pty(_, pty) => Ok(pty),
-            Self::Command(_) => Err(SandboxError::Unsupported(
-                "piped command I/O is unavailable in Siphon v0.0.3",
-            )),
-        }
+fn framed(send: SendStream, recv: RecvStream) -> Result<FramedStream> {
+    FramedStream::with_max_frame_len(send, recv, MAX_REMOTE_FRAME_LEN).map_err(frame_error)
+}
+
+fn frame_error(error: FrameError) -> SandboxError {
+    match error {
+        FrameError::Limit(_) | FrameError::TooLarge { .. } => SandboxError::Overflow,
+        _ => io::Error::other(error).into(),
     }
 }
 
-#[cfg(feature = "host")]
-struct ProcessSession<P: ChildProcess, R: PtyReader, T: PtyControl> {
-    children: HashMap<ProcessKey, Process<P, R, T>>,
-    terminated: VecDeque<(ProcessKey, ProcessExit)>,
+async fn read_frame(stream: &mut FramedStream) -> Result<Option<RemoteFrame>> {
+    stream
+        .recv()
+        .await
+        .map_err(frame_error)?
+        .map(RemoteFrame::decode)
+        .transpose()
 }
 
-#[cfg(feature = "host")]
-impl<P: ChildProcess, R: PtyReader, T: PtyControl> Default for ProcessSession<P, R, T> {
-    fn default() -> Self {
-        Self {
-            children: HashMap::new(),
-            terminated: VecDeque::new(),
-        }
-    }
+async fn io_timeout<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(IO_TIMEOUT, operation)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RemoteExec I/O timed out"))?
 }
 
-#[cfg(feature = "host")]
-impl<P: ChildProcess, R: PtyReader, T: PtyControl> Drop for ProcessSession<P, R, T> {
-    fn drop(&mut self) {
-        for child in self.children.values_mut() {
-            let _ = child.child().terminate();
-        }
-    }
-}
-
-#[cfg(feature = "host")]
-impl<P: ChildProcess, R: PtyReader, T: PtyControl> ProcessSession<P, R, T> {
-    async fn dispatch(
-        &mut self,
-        executor: &impl Executor<Process = P, PtyReader = R, PtyControl = T>,
-        request: RemoteRequest,
-    ) -> Result<RemoteResponse> {
-        match request {
-            RemoteRequest::SpawnCmd(command) => {
-                self.reserve_process()?;
-                let child = executor.spawn_cmd(command).await?;
-                let id = child.identity();
-                self.children
-                    .insert(process_key(id), Process::Command(child));
-                Ok(RemoteResponse::Started(id))
-            }
-            RemoteRequest::OpenPty { command, size } => {
-                self.reserve_process()?;
-                let (reader, control) = executor.open_pty(command, size).await?.into_parts();
-                let id = control.identity();
-                self.children
-                    .insert(process_key(id), Process::Pty(reader, control));
-                Ok(RemoteResponse::Started(id))
-            }
-            RemoteRequest::ReadFile(path) => {
-                executor.read_file(&path).await.map(RemoteResponse::File)
-            }
-            RemoteRequest::WriteFile { path, bytes } => {
-                executor.write_file(&path, &bytes).await?;
-                Ok(RemoteResponse::Ack)
-            }
-            RemoteRequest::Glob { root, pattern } => executor
-                .glob(&root, &pattern)
-                .await
-                .map(RemoteResponse::Paths),
-            RemoteRequest::Grep { root, needle } => executor
-                .grep(&root, &needle)
-                .await
-                .map(RemoteResponse::Matches),
-            RemoteRequest::ReadOutput {
-                process,
-                stream: RemoteOutput::Pty,
-                max_bytes,
-            } => {
-                let Process::Pty(reader, _) = self.process(process)? else {
-                    return Err(SandboxError::Invalid("process is not a terminal"));
-                };
-                let mut output = vec![0; max_bytes as usize];
-                let count = match reader.read_timeout(&mut output, Duration::from_millis(25)) {
-                    Ok(count) => count,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        return Ok(RemoteResponse::Running);
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                output.truncate(count);
-                Ok(RemoteResponse::Output(output.into()))
-            }
-            RemoteRequest::ReadOutput { .. } | RemoteRequest::CloseInput(_) => Err(
-                SandboxError::Unsupported("piped command I/O is unavailable in Siphon v0.0.3"),
-            ),
-            RemoteRequest::WriteInput { process, bytes } => {
-                let count = self.process(process)?.pty()?.write(&bytes)?;
-                Ok(RemoteResponse::InputWritten(
-                    count.try_into().map_err(|_| SandboxError::Overflow)?,
-                ))
-            }
-            RemoteRequest::FlushInput(process) => {
-                self.process(process)?.pty()?.flush()?;
-                Ok(RemoteResponse::Ack)
-            }
-            RemoteRequest::Wait(id) => {
-                if let Some(exit) = self.terminated(id) {
-                    return Ok(RemoteResponse::Exit(exit));
-                }
-                self.process(id)?.child().wait().map(RemoteResponse::Exit)
-            }
-            RemoteRequest::TryWait(id) => {
-                if let Some(exit) = self.terminated(id) {
-                    return Ok(RemoteResponse::Exit(exit));
-                }
-                let exit = self.process(id)?.child().try_wait()?;
-                Ok(exit.map_or(RemoteResponse::Running, RemoteResponse::Exit))
-            }
-            RemoteRequest::Terminate(id) => {
-                if self.terminated(id).is_none() {
-                    let key = process_key(id);
-                    let child = self.process(id)?.child();
-                    child.terminate()?;
-                    let exit = child.wait()?;
-                    self.children.remove(&key);
-                    if self.terminated.len() == MAX_PROCESSES {
-                        self.terminated.pop_front();
-                    }
-                    self.terminated.push_back((key, exit));
-                }
-                Ok(RemoteResponse::Ack)
-            }
-            RemoteRequest::Resize { process, size } => {
-                self.process(process)?.pty()?.resize(size)?;
-                Ok(RemoteResponse::Ack)
-            }
-        }
-    }
-
-    fn reserve_process(&self) -> Result<()> {
-        if self.children.len() >= MAX_PROCESSES {
-            return Err(SandboxError::Overflow);
-        }
-        Ok(())
-    }
-
-    fn process(&mut self, id: ProcessIdentity) -> Result<&mut Process<P, R, T>> {
-        self.children
-            .get_mut(&process_key(id))
-            .ok_or(SandboxError::ProcessChanged)
-    }
-
-    fn terminated(&self, id: ProcessIdentity) -> Option<ProcessExit> {
-        self.terminated
-            .iter()
-            .find(|(key, _)| *key == process_key(id))
-            .map(|(_, exit)| *exit)
+async fn read_response(stream: &mut FramedStream, expected_id: u64) -> Result<RemoteResponse> {
+    match read_frame(stream).await? {
+        Some(RemoteFrame::Response { id, response }) if id == expected_id => Ok(response),
+        _ => Err(SandboxError::Invalid(
+            "missing or mismatched RemoteExec response",
+        )),
     }
 }
 
-struct Client {
-    stream: StreamOwned<ClientConnection, TcpStream>,
-    id: u64,
-}
-
-impl Client {
-    fn next_request(&mut self, request: RemoteRequest) -> Result<Bytes> {
-        self.id = self.id.checked_add(1).ok_or(SandboxError::Overflow)?;
-        RemoteFrame::Request {
-            id: self.id,
-            request,
-        }
-        .encode()
-    }
-
-    fn exchange(&mut self, wire: Bytes) -> Result<RemoteResponse> {
-        self.stream.write_all(&wire)?;
-        self.stream.flush()?;
-        match read_frame(&mut self.stream)? {
-            Some(RemoteFrame::Response { id, response }) if id == self.id => Ok(response),
-            _ => Err(SandboxError::Invalid(
-                "missing or mismatched RemoteExec response",
-            )),
-        }
+fn into_response(response: RemoteResponse) -> Result<RemoteResponse> {
+    match response {
+        RemoteResponse::Error(error) => Err(sandbox_error(error)),
+        response => Ok(response),
     }
 }
 
@@ -377,98 +87,110 @@ fn sandbox_error(error: RemoteError) -> SandboxError {
     match error {
         RemoteError::Io { message, .. } => SandboxError::Io(io::Error::other(message)),
         RemoteError::Denied(path) => SandboxError::Denied(path),
-        RemoteError::Invalid(message) => node_error(io::ErrorKind::InvalidInput, message),
-        RemoteError::Unsupported(message) => node_error(io::ErrorKind::Unsupported, message),
+        RemoteError::Invalid(message) => {
+            io::Error::new(io::ErrorKind::InvalidInput, message).into()
+        }
+        RemoteError::Unsupported(message) => {
+            io::Error::new(io::ErrorKind::Unsupported, message).into()
+        }
         RemoteError::ProcessChanged => SandboxError::ProcessChanged,
         RemoteError::Overflow => SandboxError::Overflow,
     }
 }
 
-fn node_error(kind: io::ErrorKind, error: impl Display) -> SandboxError {
-    SandboxError::Io(io::Error::new(kind, error.to_string()))
+struct Client {
+    stream: FramedStream,
+    id: u64,
 }
 
 /// An authenticated remote workspace that implements Siphon's Executor API.
+///
+/// The synchronous child and PTY handles use the connection's Tokio runtime.
+/// Call their I/O and process control methods on blocking threads.
 #[derive(Clone)]
 pub struct RemoteExecutor {
+    session: Session,
+    runtime: Handle,
     client: Arc<Mutex<Option<Client>>>,
 }
 
 impl RemoteExecutor {
-    /// Whether the transport still has a live stream to attempt a request on.
+    /// Whether the session and workspace stream can still attempt a request.
     pub fn is_connected(&self) -> bool {
-        match self.client.try_lock() {
-            Ok(client) => client.is_some(),
-            Err(std::sync::TryLockError::WouldBlock) => true,
-            Err(std::sync::TryLockError::Poisoned(_)) => false,
-        }
+        self.session.closed().now_or_never().is_none()
+            && self
+                .client
+                .try_lock()
+                .map_or(true, |client| client.is_some())
     }
 
-    pub async fn connect(
-        address: SocketAddr,
-        server_name: ServerName<'static>,
-        tls: Arc<ClientConfig>,
+    /// The authenticated tunnel session, including live path telemetry.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub async fn connect_tunnel(
+        tunnel: &Tunnel,
+        target: PeerAddr,
+        workspace_id: &str,
     ) -> Result<Self> {
-        tokio::task::spawn_blocking(move || {
-            let mut socket = TcpStream::connect_timeout(&address, IO_TIMEOUT)?;
-            configure(&socket)?;
-            let mut tls = ClientConnection::new(tls, server_name).map_err(io::Error::other)?;
-            while tls.is_handshaking() {
-                tls.complete_io(&mut socket)?;
-            }
-            let mut stream = StreamOwned::new(tls, socket);
-            let mut ready = [0; READY.len()];
-            stream.read_exact(&mut ready)?;
-            if ready != READY {
-                return Err(SandboxError::Invalid(
-                    "invalid RemoteExec protocol greeting",
-                ));
-            }
+        validate_workspace_id(workspace_id.as_bytes())?;
+        io_timeout(async {
+            let session = Box::pin(tunnel.connect(target, EXEC_ALPN))
+                .await
+                .map_err(io::Error::other)?;
+            let (send, recv) = session.open_bi().await.map_err(io::Error::other)?;
+            let mut stream = framed(send, recv)?;
+            stream
+                .send(workspace_id.as_bytes())
+                .await
+                .map_err(frame_error)?;
+            let response = into_response(read_response(&mut stream, HANDSHAKE_ID).await?)?;
+            expected(matches!(response, RemoteResponse::Ack).then_some(()))?;
             Ok(Self {
-                client: Arc::new(Mutex::new(Some(Client { stream, id: 0 }))),
+                session,
+                runtime: Handle::current(),
+                client: Arc::new(Mutex::new(Some(Client {
+                    stream,
+                    id: HANDSHAKE_ID,
+                }))),
             })
         })
         .await
-        .map_err(io::Error::other)?
     }
 
     async fn request(&self, request: RemoteRequest) -> Result<RemoteResponse> {
-        let executor = self.clone();
-        tokio::task::spawn_blocking(move || executor.request_blocking(request))
-            .await
-            .map_err(io::Error::other)?
+        let mut slot = self.client.lock().await;
+        let id = slot
+            .as_ref()
+            .ok_or(SandboxError::Invalid("RemoteExec connection closed"))?
+            .id
+            .checked_add(1)
+            .ok_or(SandboxError::Overflow)?;
+        let wire = RemoteFrame::Request { id, request }.encode()?;
+
+        // An interrupted exchange may already have caused a side effect.
+        // Drop its stream on error or cancellation to prevent replay.
+        let mut client = slot.take().expect("client checked before encoding");
+        let response = io_timeout(async {
+            client.stream.send(&wire).await.map_err(frame_error)?;
+            read_response(&mut client.stream, id).await
+        })
+        .await?;
+        client.id = id;
+        *slot = Some(client);
+        into_response(response)
     }
 
     async fn start_process(&self, request: RemoteRequest) -> Result<RemoteChild> {
-        let executor = self.clone();
-        tokio::task::spawn_blocking(move || match executor.request_blocking(request)? {
-            // An abandoned caller drops the task's owned process handle.
-            RemoteResponse::Started(process) => Ok(RemoteChild::new(executor, process)),
+        match self.request(request).await? {
+            RemoteResponse::Started(process) => Ok(RemoteChild::new(self.clone(), process)),
             _ => expected(None),
-        })
-        .await
-        .map_err(io::Error::other)?
+        }
     }
 
     fn request_blocking(&self, request: RemoteRequest) -> Result<RemoteResponse> {
-        let mut client = self
-            .client
-            .lock()
-            .map_err(|_| io::Error::other("RemoteExec connection lock poisoned"))?;
-        let connection = client
-            .as_mut()
-            .ok_or(SandboxError::Invalid("RemoteExec connection closed"))?;
-        let wire = connection.next_request(request)?;
-        match connection.exchange(wire) {
-            // A failed frame exchange leaves the stream unsynchronized. The
-            // server may have executed the request, so never replay it.
-            Err(error) => {
-                *client = None;
-                Err(error)
-            }
-            Ok(RemoteResponse::Error(error)) => Err(sandbox_error(error)),
-            Ok(response) => Ok(response),
-        }
+        self.runtime.block_on(self.request(request))
     }
 }
 
@@ -565,16 +287,14 @@ impl RemoteChild {
 
 impl Drop for RemoteChild {
     fn drop(&mut self) {
+        if self.exit.is_some() {
+            return;
+        }
         let executor = self.executor.clone();
         let id = self.id;
-        let terminate = move || {
-            let _ = executor.request_blocking(RemoteRequest::Terminate(id));
-        };
-        if let Ok(runtime) = Handle::try_current() {
-            runtime.spawn_blocking(terminate);
-        } else {
-            terminate();
-        }
+        self.executor.runtime.spawn(async move {
+            let _ = executor.request(RemoteRequest::Terminate(id)).await;
+        });
     }
 }
 
@@ -602,7 +322,7 @@ impl ChildProcess for RemoteChild {
             if let Some(exit) = self.try_wait()? {
                 return Ok(exit);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(PROCESS_POLL_INTERVAL);
         }
     }
 
@@ -726,138 +446,5 @@ impl PtyControl for RemotePty {
             size,
         })?;
         expected(matches!(response, RemoteResponse::Ack).then_some(()))
-    }
-}
-
-#[cfg(all(test, feature = "host", any(target_os = "macos", target_os = "linux")))]
-mod tests {
-    use rcgen::{
-        BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer,
-        KeyPair,
-    };
-    use rustls::RootCertStore;
-    use rustls::pki_types::PrivatePkcs8KeyDer;
-    use rustls::server::WebPkiClientVerifier;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
-
-    use super::*;
-
-    fn issue(
-        issuer: &Issuer<'_, KeyPair>,
-        usage: ExtendedKeyUsagePurpose,
-    ) -> (Certificate, KeyPair) {
-        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
-        params.extended_key_usages = vec![usage];
-        let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, issuer).unwrap();
-        (cert, key)
-    }
-
-    fn configurations() -> (ServerConfig, ClientConfig, ClientConfig) {
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = KeyPair::generate().unwrap();
-        let cert = params.self_signed(&ca).unwrap();
-        let issuer = Issuer::new(params, ca);
-        let (server, server_key) = issue(&issuer, ExtendedKeyUsagePurpose::ServerAuth);
-        let (client, client_key) = issue(&issuer, ExtendedKeyUsagePurpose::ClientAuth);
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.der().clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots.clone()),
-            Arc::clone(&provider),
-        )
-        .build()
-        .unwrap();
-        let versions = &[&rustls::version::TLS13];
-        let server = ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(versions)
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![server.der().clone()],
-                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
-            )
-            .unwrap();
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)
-            .unwrap()
-            .with_root_certificates(roots);
-        let anonymous = builder.clone().with_no_client_auth();
-        let client = builder
-            .with_client_auth_cert(
-                vec![client.der().clone()],
-                PrivatePkcs8KeyDer::from(client_key.serialize_der()).into(),
-            )
-            .unwrap();
-        (server, client, anonymous)
-    }
-
-    #[tokio::test]
-    async fn authenticated_workspace_loopback() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let paths = PathPolicy::new([root.clone()]).unwrap();
-        let executor = LocalExecutor::new(paths, PlatformSandbox::None);
-        let (tls, client, anonymous) = configurations();
-        let server = RemoteExecServer::new(executor, tls);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let exercise = async {
-            let name = ServerName::try_from("localhost").unwrap();
-            assert!(
-                RemoteExecutor::connect(address, name.clone(), Arc::new(anonymous))
-                    .await
-                    .is_err()
-            );
-            let client = RemoteExecutor::connect(address, name, Arc::new(client))
-                .await
-                .unwrap();
-            let path = root.join("status.txt");
-            client.write_file(&path, b"ready\n").await.unwrap();
-            assert_eq!(
-                client.read_file(&path).await.unwrap(),
-                b"ready\n".as_slice()
-            );
-            assert_eq!(client.glob(&root, "*.txt").await.unwrap(), [path]);
-            assert_eq!(client.grep(&root, b"ready").await.unwrap()[0].line, 1);
-            assert!(matches!(
-                client.read_file(Path::new("/etc/passwd")).await,
-                Err(SandboxError::Denied(_))
-            ));
-            let command = CommandSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), "test -f status.txt".into()],
-                env: Default::default(),
-                cwd: Some(root.clone()),
-            };
-            let mut child = client.spawn_cmd(command).await.unwrap();
-            assert_eq!(child.wait().unwrap().code, Some(0));
-            let command = CommandSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), "printf hello".into()],
-                env: Default::default(),
-                cwd: Some(root),
-            };
-            let pty = client
-                .open_pty(command, PtySize { rows: 20, cols: 80 })
-                .await
-                .unwrap();
-            let mut output = [0; 5];
-            let (mut reader, mut control) = pty.into_parts();
-            let mut offset = 0;
-            while offset < output.len() {
-                offset += reader
-                    .read_timeout(&mut output[offset..], Duration::from_secs(2))
-                    .unwrap();
-            }
-            assert_eq!(&output, b"hello");
-            assert_eq!(control.wait().unwrap().code, Some(0));
-        };
-        tokio::select! {
-            result = server.serve(listener) => panic!("RemoteExec server stopped: {result:?}"),
-            _ = exercise => {},
-        }
     }
 }

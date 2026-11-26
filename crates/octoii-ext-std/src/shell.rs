@@ -18,7 +18,7 @@ use crate::{
     workspace::Workspace,
 };
 
-pub(crate) struct ShellTool<E: Executor> {
+pub(crate) struct ShellTool<E: Executor<Process: Send>> {
     pub(crate) workspace: Rc<Workspace<E>>,
     pub(crate) processes: Rc<Processes<E::Process, E::PtyControl>>,
     pub(crate) capture: Option<Rc<ShellCapture>>,

@@ -14,7 +14,7 @@ use octoii_runtime::{RemoteWorkspace, remote_workspace_root};
 
 pub(crate) enum WorkspaceExecutor {
     Local(LocalExecutor),
-    Remote(RemoteWorkspace),
+    Remote(Box<RemoteWorkspace>),
 }
 
 pub(crate) struct HostWorkspace {
@@ -59,17 +59,17 @@ impl HostWorkspace {
                 shell_capture: Some(capture),
             })
         } else {
-            Self::remote(profile, workspace)
+            Self::remote(profile, workspace).await
         }
     }
 
-    fn remote(profile: &LocalProfile, workspace: WorkspaceSpec) -> Result<Self> {
+    async fn remote(profile: &LocalProfile, workspace: WorkspaceSpec) -> Result<Self> {
         let directory = remote_workspace_root(&workspace)?;
-        let transport = profile.remote_workspace(&workspace)?;
+        let transport = profile.remote_workspace(&workspace).await?;
         let host = workspace.host_device_id;
         let remote_host = transport.configured().then_some(host);
         Ok(Self {
-            executor: WorkspaceExecutor::Remote(transport),
+            executor: WorkspaceExecutor::Remote(Box::new(transport)),
             directory: Some(directory),
             host,
             remote_host,

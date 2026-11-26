@@ -1,5 +1,7 @@
 //! Multi-thread leases and always-on observers belong to the host.
-use crate::{HostExecution, LocalProfile, Result, WebhookInbox, observer::GitHubObserver};
+use crate::{
+    HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, observer::GitHubObserver,
+};
 use octoii_core::catalog::ThreadSummary;
 use octoii_edge::EdgeSyncClient;
 use octoii_runtime::{NodeConfig, hosting::Node};
@@ -25,15 +27,20 @@ impl Daemon {
     pub fn profile(&self) -> &LocalProfile {
         self.node.profile()
     }
-    pub async fn run(&self) -> Result<()> {
-        LocalSet::new().run_until(self.serve(None)).await
+    pub async fn run(
+        &self,
+        tunnel: TunnelServeConfig,
+        webhooks: Option<WebhookInbox>,
+    ) -> Result<()> {
+        LocalSet::new()
+            .run_until(Box::pin(self.serve(tunnel, webhooks)))
+            .await
     }
-    pub async fn run_with_webhooks(&self, inbox: WebhookInbox) -> Result<()> {
-        LocalSet::new().run_until(self.serve(Some(inbox))).await
-    }
-    async fn serve(&self, webhooks: Option<WebhookInbox>) -> Result<()> {
+    async fn serve(&self, tunnel: TunnelServeConfig, webhooks: Option<WebhookInbox>) -> Result<()> {
+        let tunnel = tunnel.bind(self.profile()).await?;
         tokio::select! {
             result = self.schedule(webhooks) => result,
+            result = tunnel.serve(self.profile()) => result,
             () = self.sync() => Ok(()),
         }
     }

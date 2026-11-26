@@ -68,6 +68,9 @@ pub trait WorkspacePreparer {
 pub trait ThreadCleanup {
     fn deleted<'a>(&'a self, thread: &'a str) -> LocalFuture<'a, ()>;
 }
+pub trait SessionCleanup {
+    fn closed(&self) -> LocalFuture<'_, ()>;
+}
 pub trait Extension {
     fn name(&self) -> &str;
     fn title(&self) -> &str;
@@ -82,6 +85,7 @@ pub struct Registrar {
     pub providers: Vec<Provider>,
     pub workspace_preparers: Vec<Rc<dyn WorkspacePreparer>>,
     pub on_thread_deleted: Vec<Rc<dyn ThreadCleanup>>,
+    on_session_closed: Vec<Rc<dyn SessionCleanup>>,
 }
 impl Registrar {
     pub fn tool(&mut self, tool: Rc<dyn Tool>) -> Result<(), String> {
@@ -157,6 +161,9 @@ impl Registrar {
     pub fn on_thread_deleted(&mut self, cleanup: Rc<dyn ThreadCleanup>) {
         self.on_thread_deleted.push(cleanup);
     }
+    pub fn on_session_closed(&mut self, cleanup: Rc<dyn SessionCleanup>) {
+        self.on_session_closed.push(cleanup);
+    }
     pub async fn context(&self, context: &Context<'_>) -> Result<String, String> {
         let mut sections = Vec::new();
         for teller in &self.tellers {
@@ -185,6 +192,12 @@ impl Registrar {
             cleanup.deleted(thread).await?;
         }
         Ok(())
+    }
+    pub async fn session_closed(&self) -> Result<(), String> {
+        futures_util::future::join_all(self.on_session_closed.iter().map(|hook| hook.closed()))
+            .await
+            .into_iter()
+            .collect()
     }
 }
 

@@ -12,9 +12,9 @@ use octoii_core::agent::{
 };
 use octoii_core::catalog::{McpConfig, McpTransport, ThreadSummary};
 use octoii_core::stream::{LiveEvent, LiveRecvError};
-use octoii_daemon::{Daemon, HostExecution, RemoteExecConfig};
+use octoii_daemon::{Daemon, HostExecution, TunnelServeConfig};
 use octoii_runtime::{
-    LocalProfile, NewThread, NodeConfig, ReadProfile, RemoteClientConfig, RuntimeConfig,
+    LocalProfile, NewThread, NodeConfig, PeerTunnelConfig, ReadProfile, RuntimeConfig,
     RuntimeHandle, TurnOutcome,
 };
 use siphon_store::DeviceId;
@@ -92,9 +92,16 @@ enum Command {
         #[command(subcommand)]
         command: Option<DeviceCommand>,
     },
-    /// Synchronize encrypted scopes with a trusted endpoint.
+    /// Synchronize encrypted scopes with a hub or a registered peer.
     Sync {
-        endpoint: String,
+        #[arg(required_unless_present = "peer", conflicts_with = "peer")]
+        endpoint: Option<String>,
+        #[arg(long, value_name = "DEVICE_ID", value_parser = parse_device_id)]
+        peer: Option<DeviceId>,
+        #[arg(long = "relay", value_name = "URL", requires = "peer")]
+        relays: Vec<String>,
+        #[arg(long = "direct", value_name = "ADDR", requires = "peer")]
+        direct_addrs: Vec<SocketAddr>,
         #[arg(long)]
         continuous: bool,
     },
@@ -102,8 +109,8 @@ enum Command {
     Daemon {
         #[arg(long, value_name = "URL")]
         sync: Option<String>,
-        #[command(flatten)]
-        remote: RemoteArgs,
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
         #[arg(long, value_name = "LOOPBACK:PORT")]
         webhook_listen: Option<SocketAddr>,
     },
@@ -113,46 +120,14 @@ enum Command {
 enum WorkspaceCommand {
     /// Register a directory owned by this device.
     Add { path: PathBuf },
-    /// Bind a registered workspace to a remote endpoint using mutual TLS.
+    /// Set local reachability for a registered remote workspace.
     Remote {
         workspace_id: String,
-        #[arg(long)]
-        address: SocketAddr,
-        #[arg(long)]
-        server_name: String,
-        #[arg(long)]
-        server_ca: PathBuf,
-        #[arg(long)]
-        certificate: PathBuf,
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
+        #[arg(long = "direct", value_name = "ADDR")]
+        direct_addrs: Vec<SocketAddr>,
     },
-}
-
-#[derive(Args)]
-struct RemoteArgs {
-    #[arg(long, requires_all = ["remote_workspace", "remote_cert", "remote_key", "remote_client_ca"])]
-    remote_listen: Option<SocketAddr>,
-    #[arg(long, requires = "remote_listen")]
-    remote_workspace: Option<String>,
-    #[arg(long, requires = "remote_listen")]
-    remote_cert: Option<PathBuf>,
-    #[arg(long, requires = "remote_listen")]
-    remote_key: Option<PathBuf>,
-    #[arg(long, requires = "remote_listen")]
-    remote_client_ca: Option<PathBuf>,
-}
-
-impl RemoteArgs {
-    fn config(self) -> Option<RemoteExecConfig> {
-        Some(RemoteExecConfig {
-            listen: self.remote_listen?,
-            workspace_id: self.remote_workspace?,
-            server_certificate: self.remote_cert?,
-            server_key: self.remote_key?,
-            client_ca: self.remote_client_ca?,
-        })
-    }
 }
 
 #[derive(Subcommand)]
@@ -371,18 +346,40 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Sync {
             endpoint,
+            peer,
+            relays,
+            direct_addrs,
             continuous,
         } => {
             let mut config = RuntimeConfig::new(directory);
-            config.hub = Some(octoii_runtime::sync_client(&endpoint)?);
+            let target = match (endpoint, peer) {
+                (Some(endpoint), None) => {
+                    config.hub = Some(octoii_runtime::sync_client(&endpoint)?);
+                    SyncTarget::Hub
+                }
+                (None, Some(device)) => SyncTarget::Peer {
+                    device,
+                    addresses: PeerTunnelConfig {
+                        relays,
+                        direct_addrs,
+                    },
+                },
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "select a hub endpoint or a peer",
+                    )
+                    .into());
+                }
+            };
             let runtime = start_runtime(config).await?;
             let result = if continuous {
                 tokio::select! {
-                    result = runtime_sync_loop(&runtime) => result,
+                    result = runtime_sync_loop(&runtime, &target) => result,
                     interrupted = tokio::signal::ctrl_c() => interrupted.map_err(Into::into),
                 }
             } else {
-                runtime.sync_now().await.map_err(Into::into)
+                target.sync(&runtime).await.map_err(Into::into)
             };
             runtime.shutdown().await?;
             return result;
@@ -397,21 +394,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Some(WorkspaceCommand::Remote {
                 workspace_id,
-                address,
-                server_name,
-                server_ca,
-                certificate,
-                key,
+                relays,
+                direct_addrs,
             }) => {
                 profile
                     .set_remote_workspace(
                         &workspace_id,
-                        RemoteClientConfig {
-                            address,
-                            server_name,
-                            server_ca,
-                            certificate,
-                            key,
+                        PeerTunnelConfig {
+                            relays,
+                            direct_addrs,
                         },
                     )
                     .await?;
@@ -441,9 +432,15 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Command::Daemon {
             sync,
-            remote,
+            relays,
             webhook_listen,
-        } => Box::pin(daemon(profile, sync, remote.config(), webhook_listen)).await?,
+        } => {
+            let tunnel = TunnelServeConfig {
+                relays,
+                ..TunnelServeConfig::default()
+            };
+            Box::pin(daemon(profile, sync, tunnel, webhook_listen)).await?;
+        }
         _ => unreachable!(),
     }
     Ok(())
@@ -897,9 +894,26 @@ fn show_event(event: &ThreadEvent) {
     }
 }
 
-async fn runtime_sync_loop(runtime: &RuntimeHandle) -> Result<()> {
+enum SyncTarget {
+    Hub,
+    Peer {
+        device: DeviceId,
+        addresses: PeerTunnelConfig,
+    },
+}
+
+impl SyncTarget {
+    async fn sync(&self, runtime: &RuntimeHandle) -> octoii_runtime::Result<()> {
+        match self {
+            Self::Hub => runtime.sync_now().await,
+            Self::Peer { device, addresses } => runtime.sync_peer(*device, addresses.clone()).await,
+        }
+    }
+}
+
+async fn runtime_sync_loop(runtime: &RuntimeHandle, target: &SyncTarget) -> Result<()> {
     loop {
-        if let Err(error) = runtime.sync_now().await {
+        if let Err(error) = target.sync(runtime).await {
             tracing::warn!(%error, "sync attempt failed");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -909,7 +923,7 @@ async fn runtime_sync_loop(runtime: &RuntimeHandle) -> Result<()> {
 async fn daemon(
     profile: LocalProfile,
     endpoint: Option<String>,
-    remote: Option<RemoteExecConfig>,
+    tunnel: TunnelServeConfig,
     webhook_listen: Option<SocketAddr>,
 ) -> Result<()> {
     let client = endpoint
@@ -924,29 +938,15 @@ async fn daemon(
         None => (None, None),
     };
     let daemon = Daemon::new(profile, client);
-    let remote = async {
-        if let Some(config) = remote {
-            config.serve(daemon.profile()).await
-        } else {
-            std::future::pending().await
-        }
-    };
     let ingest = async {
         match webhook {
             Some(service) => service.serve().await,
             None => std::future::pending().await,
         }
     };
-    let execution = async {
-        match inbox {
-            Some(inbox) => Box::pin(daemon.run_with_webhooks(inbox)).await,
-            None => Box::pin(daemon.run()).await,
-        }
-    };
     tokio::select! {
-        result = execution => result?,
+        result = Box::pin(daemon.run(tunnel, inbox)) => result?,
         result = ingest => result?,
-        result = remote => result?,
         interrupted = tokio::signal::ctrl_c() => interrupted?,
     }
     Ok(())
@@ -958,6 +958,13 @@ mod tests {
 
     use super::*;
 
+    fn test_tunnel() -> TunnelServeConfig {
+        TunnelServeConfig {
+            relays: vec![],
+            stun: vec![],
+        }
+    }
+
     fn args(directory: &Path, command: &[&str]) -> Cli {
         Cli::try_parse_from(
             ["octoii", "--data-dir", directory.to_str().unwrap()]
@@ -965,6 +972,54 @@ mod tests {
                 .chain(command.iter().copied()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sync_and_daemon_parse_key_addressed_tunnel_options() {
+        let device = "31".repeat(32);
+        let ip = "127.0.0.1:4200";
+        let relay = "https://relay.example.invalid";
+        let peer = args(
+            Path::new("/tmp"),
+            &["sync", "--peer", &device, "--relay", relay, "--direct", ip],
+        );
+        let Command::Sync {
+            endpoint,
+            peer,
+            relays,
+            direct_addrs,
+            ..
+        } = peer.command
+        else {
+            panic!("expected peer sync");
+        };
+        assert_eq!(endpoint, None);
+        assert_eq!(peer, Some(DeviceId([0x31; 32])));
+        assert_eq!(relays, [relay]);
+        assert_eq!(direct_addrs, [ip.parse::<SocketAddr>().unwrap()]);
+
+        let hub = args(Path::new("/tmp"), &["sync", "tcp://127.0.0.1:4000"]);
+        assert!(matches!(
+            hub.command,
+            Command::Sync {
+                endpoint: Some(_),
+                peer: None,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["octoii", "sync", "tcp://127.0.0.1:4000", "--peer", &device])
+                .is_err()
+        );
+        let daemon = args(Path::new("/tmp"), &["daemon", "--relay", relay]);
+        assert!(matches!(daemon.command, Command::Daemon { relays, .. } if relays == [relay]));
+        let workspace = args(
+            Path::new("/tmp"),
+            &["workspaces", "remote", "workspace", "--direct", ip],
+        );
+        assert!(matches!(workspace.command, Command::Workspaces {
+            command: Some(WorkspaceCommand::Remote { workspace_id, direct_addrs, .. })
+        } if workspace_id == "workspace" && direct_addrs == [ip.parse::<SocketAddr>().unwrap()]));
     }
 
     #[tokio::test]
@@ -1056,7 +1111,7 @@ mod tests {
             );
         };
         tokio::select! {
-            result = daemon.run() => panic!("daemon stopped: {result:?}"),
+            result = daemon.run(test_tunnel(), None) => panic!("daemon stopped: {result:?}"),
             () = list_while_running => {}
         }
         drop(daemon);
@@ -1184,6 +1239,6 @@ mod tests {
             run(args(path, &["search", "concurrent"])).await.unwrap();
             run(args(path, &["devices"])).await.unwrap();
         };
-        tokio::select! {result=daemon.run()=>panic!("daemon stopped: {result:?}"),_=exercise=>{}}
+        tokio::select! {result=daemon.run(test_tunnel(), None)=>panic!("daemon stopped: {result:?}"),_=exercise=>{}}
     }
 }

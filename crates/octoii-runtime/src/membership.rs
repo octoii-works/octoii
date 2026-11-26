@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id};
@@ -262,12 +263,7 @@ impl Membership {
     }
 
     pub(crate) fn load(directory: &Path) -> Result<Self> {
-        let bytes = match fs::read(directory.join(MEMBERSHIP_FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Err(Error::Uninitialized),
-            Err(error) => return Err(error.into()),
-        };
-        let grant = serde_json::from_slice::<DeviceGrant>(&bytes)?;
+        let grant = read_grant(directory)?;
         let authority = authority_key(grant.authority)?;
         let scopes = decode_grant_scopes(grant.scopes)?;
         let owner = match Owner::read(directory) {
@@ -389,6 +385,15 @@ impl Membership {
             .values()
             .map(|grant| grant.rosters()?.pop().ok_or(Error::MissingScopeRoster))
             .collect()
+    }
+
+    pub(crate) fn signed_roster_on_disk(&self, scope: ScopeId) -> Result<DeviceRoster> {
+        let scopes = public_grant_scopes(&self.directory, &self.authority)?;
+        let roster = current_roster(scopes.get(&scope).ok_or(Error::MissingScopeRoster)?)?;
+        let mut verifier = PersonalVerifier::new(self.authority);
+        verifier.install_roster(self.current(scope)?)?;
+        verifier.install_roster(roster.clone())?;
+        Ok(roster)
     }
 
     fn first_scope(
@@ -636,10 +641,36 @@ impl Membership {
     }
 }
 
+fn read_grant(directory: &Path) -> Result<DeviceGrant> {
+    let bytes = match fs::read(directory.join(MEMBERSHIP_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(Error::Uninitialized),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn public_grant_scopes(
+    directory: &Path,
+    authority: &VerifyingKey,
+) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
+    let grant = read_grant(directory)?;
+    if grant.authority.0 != authority.to_bytes() {
+        return Err(Error::InvalidEnrollment(
+            "membership belongs to another authority",
+        ));
+    }
+    decode_grant_scopes(grant.scopes)
+}
+
+fn current_roster(grant: &ScopeGrant) -> Result<DeviceRoster> {
+    grant.rosters()?.pop().ok_or(Error::MissingScopeRoster)
+}
+
 fn decode_grant_scopes(scopes: Vec<ScopeGrant>) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
     let mut map = BTreeMap::new();
     for grant in scopes {
-        let latest = grant.rosters()?.pop().ok_or(Error::MissingScopeRoster)?;
+        let latest = current_roster(&grant)?;
         if map.insert(latest.scope_id, grant).is_some() {
             return Err(Error::InvalidEnrollment(
                 "duplicate scope in membership grant",
@@ -647,6 +678,70 @@ fn decode_grant_scopes(scopes: Vec<ScopeGrant>) -> Result<BTreeMap<ScopeId, Scop
         }
     }
     Ok(map)
+}
+
+/// Uses the profile's signed rosters to authorize peer sync without opening its keys.
+pub(crate) struct PublicRosterVerifier<'a> {
+    directory: &'a Path,
+    authority: VerifyingKey,
+    cache: RefCell<PublicRosterCache>,
+}
+
+struct PublicRosterCache {
+    stamp: Option<(SystemTime, u64)>,
+    scopes: BTreeSet<ScopeId>,
+    verifier: PersonalVerifier,
+}
+
+impl<'a> PublicRosterVerifier<'a> {
+    pub(crate) fn new(directory: &'a Path, authority: DeviceId) -> Result<Self> {
+        let authority = authority_key(authority)?;
+        Ok(Self {
+            directory,
+            authority,
+            cache: RefCell::new(PublicRosterCache {
+                stamp: None,
+                scopes: BTreeSet::new(),
+                verifier: PersonalVerifier::new(authority),
+            }),
+        })
+    }
+
+    fn refresh(&self, cache: &mut PublicRosterCache) -> Result<()> {
+        let metadata = fs::metadata(self.directory.join(MEMBERSHIP_FILE))?;
+        let stamp = (metadata.modified()?, metadata.len());
+        if cache.stamp == Some(stamp) {
+            return Ok(());
+        }
+        let grants = public_grant_scopes(self.directory, &self.authority)?;
+        let mut verifier = cache.verifier.clone();
+        for grant in grants.values() {
+            verifier.install_roster(current_roster(grant)?)?;
+        }
+        cache.scopes = grants.into_keys().collect();
+        cache.verifier = verifier;
+        cache.stamp = Some(stamp);
+        Ok(())
+    }
+}
+
+impl AuthVerifier for PublicRosterVerifier<'_> {
+    fn verify_head(
+        &self,
+        scope: ScopeId,
+        head: &SignedRefHead,
+        required: Permission,
+    ) -> std::result::Result<VerifiedActor, AuthError> {
+        let mut cache = self.cache.borrow_mut();
+        self.refresh(&mut cache).map_err(|error| match error {
+            Error::Membership(error) => error,
+            _ => AuthError::MissingRoster,
+        })?;
+        if !cache.scopes.contains(&scope) {
+            return Err(AuthError::MissingRoster);
+        }
+        cache.verifier.verify_head(scope, head, required)
+    }
 }
 
 fn authority_key(id: DeviceId) -> Result<VerifyingKey> {
