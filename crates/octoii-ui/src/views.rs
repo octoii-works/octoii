@@ -33,7 +33,7 @@ use crate::{
     App,
     panel::{self, TabKey},
     syntax::{self, Language},
-    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED, ThemeVariant, WELL, mix},
+    theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, SELECTED, ThemeVariant, WELL, mix},
 };
 
 pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) -> El {
@@ -236,7 +236,12 @@ fn code(label: impl IntoText) -> El {
 }
 
 fn source_code(label: impl IntoText, app: App) -> El {
-    code(label).style_with(move |r, style| style.text_family(app.code_family(r)))
+    code(label).style_with(move |r, style| {
+        let size = r.with(app.theme, |theme| theme.code_font_size);
+        style
+            .text_family(app.code_family(r))
+            .text_size(f32::from(size))
+    })
 }
 
 fn code_variant(r: &mut ReadCx<'_>, app: App) -> ThemeVariant {
@@ -814,7 +819,7 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
             let visible = matches!(column, DiffColumn::Unified)
                 || matches!(column, DiffColumn::Old) == (index == 0);
             visible.then(|| {
-                code(number)
+                source_code(number, app)
                     .w(28)
                     .shrink(0.)
                     .text_align(TextAlign::End)
@@ -837,23 +842,32 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
                 .shrink(0.)
                 .align(AlignItems::Center)
                 .gap(5)
-                .style_with(move |r, style| match color {
-                    DIFF_ADDED | DIFF_REMOVED => style.bg(mix(
-                        app.color(r, ColorToken::Surface),
-                        app.color(r, color),
-                        0.20,
-                    )),
-                    _ => style,
-                })
+                .style_with(move |r, style| diff_tint(r, style, app, color, 0.20))
                 .children(numbers)
-                .child(code(sign).w(12).shrink(0.).text_color(color).a11y_hidden()),
+                .child(
+                    source_code(
+                        bind(move |r| {
+                            if r.with(app.theme, |theme| {
+                                theme.diff_markers == DiffMarkers::PlusMinus
+                            }) {
+                                sign
+                            } else {
+                                ""
+                            }
+                        }),
+                        app,
+                    )
+                    .w(12)
+                    .shrink(0.)
+                    .a11y_hidden(),
+                ),
         )
         .child(
             source_code(
                 bind(move |r| syntax::highlight(&source, language, code_variant(r, app))),
                 app,
             )
-            .text_color(color)
+            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
             .grow(1.)
             .min_w(0),
         );
@@ -881,14 +895,7 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
         .justify(JustifyContent::Start)
         .test_id(format!("panel-diff-line-{side}-{index}"))
         .label(format!("Comment on {part} line {number}"))
-        .style_with(move |r, style| match color {
-            DIFF_ADDED | DIFF_REMOVED => style.bg(mix(
-                app.color(r, ColorToken::Surface),
-                app.color(r, color),
-                0.16,
-            )),
-            _ => style,
-        })
+        .style_with(move |r, style| diff_tint(r, style, app, color, 0.16))
         .on_press(move |w| {
             let anchor = ViewAnchor::Lines {
                 start: number,
@@ -907,6 +914,26 @@ fn diff_cell(line: Option<DiffLine>, column: DiffColumn, index: usize, reader: &
             );
             w.request_command_after_commit("panel.diff.comment");
         })
+}
+
+fn diff_tint(
+    r: &mut ReadCx<'_>,
+    style: StylePatch,
+    app: App,
+    color: ColorToken,
+    amount: f32,
+) -> StylePatch {
+    if matches!(color, DIFF_ADDED | DIFF_REMOVED)
+        && r.with(app.theme, |theme| theme.diff_markers == DiffMarkers::Color)
+    {
+        style.bg(mix(
+            app.color(r, ColorToken::Surface),
+            app.color(r, color),
+            amount,
+        ))
+    } else {
+        style
+    }
 }
 
 fn comment_editor(reader: &DiffReader) -> El {

@@ -27,7 +27,7 @@ pub(crate) fn dock(app: App, thread: &str, projection: ReadSignal<SharedThread>)
     col()
         .test_id("thread-dock")
         .w(rel(1.0))
-        .max_w(812.0)
+        .style_with(move |r, style| style.max_w(app.reading_width(r, 812.0)))
         .align_self(AlignItems::Center)
         .shrink(0.0)
         .px(22.0)
@@ -118,7 +118,7 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         .child(
             col()
                 .w(rel(1.0))
-                .max_w(768.0)
+                .style_with(move |r, style| style.max_w(app.reading_width(r, 768.0)))
                 .child(
                     col()
                         .align(AlignItems::Center)
@@ -310,6 +310,9 @@ fn compose_box(
                                 .size(32.0)
                                 .shrink(0.0)
                                 .rounded(Radius::Full)
+                                .style_with(move |r, style| {
+                                    style.style(StyleProp::ColorMotion(app.control_motion(r)))
+                                })
                                 .on_press(move |w| app.stop(w, &id));
                         }
                         icon_button(icons::ARROW_UP, if *running { "Steer" } else { "Send" })
@@ -328,7 +331,9 @@ fn compose_box(
                                 } else {
                                     (ColorToken::SurfacePressed, ColorToken::TextMuted)
                                 };
-                                p.bg(app.color(r, bg)).text_color(app.color(r, fg))
+                                p.bg(app.color(r, bg))
+                                    .text_color(app.color(r, fg))
+                                    .style(StyleProp::ColorMotion(app.control_motion(r)))
                             })
                             .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))
                             .on_press(move |w| {

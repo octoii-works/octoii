@@ -40,6 +40,10 @@ pub trait PlatformBridge: Send + Sync + 'static {
         ThemeVariant::Light
     }
 
+    fn system_reduce_motion(&self) -> bool {
+        false
+    }
+
     fn load_theme(&self) -> Option<ThemeSettings> {
         None
     }
@@ -125,26 +129,28 @@ mod tests {
     #[test]
     fn window_material_follows_the_active_theme() {
         let mut settings = ThemeSettings::default();
-        let opaque = window_options(&settings, ThemeVariant::Dark);
-        assert_eq!(opaque.material, WindowMaterial::Opaque);
-        assert_eq!(opaque.min_size, Some(Size::new(800.0, 560.0)));
-        assert_eq!(opaque.persistence_key.as_deref(), Some("octoii.main"));
+        let vibrant = window_options(&settings, ThemeVariant::Dark);
         assert_eq!(
-            opaque.titlebar,
+            vibrant.material,
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
+        );
+        assert_eq!(vibrant.min_size, Some(Size::new(800.0, 560.0)));
+        assert_eq!(vibrant.persistence_key.as_deref(), Some("octoii.main"));
+        assert_eq!(
+            vibrant.titlebar,
             TitlebarStyle::HiddenInset {
                 traffic_light_offset: Some(point(16.0, 16.0)),
             }
         );
 
-        settings.dark.palette.opaque_windows = false;
-        let translucent = window_options(&settings, ThemeVariant::Dark);
+        settings.dark.palette.opaque_windows = true;
         assert_eq!(
-            translucent.material,
-            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
+            window_options(&settings, ThemeVariant::Dark).material,
+            WindowMaterial::Opaque
         );
         assert_eq!(
             window_options(&settings, ThemeVariant::Light).material,
-            WindowMaterial::Opaque
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
     }
 }

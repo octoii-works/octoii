@@ -37,19 +37,24 @@ mod tests {
         let profile = fixture.profile();
         let capture = fixture.0.path().join("first-frame.png");
         let mut desktop = fixture.launch(&cli, &capture);
-        let opaque = desktop.frame(&capture);
+        let vibrant = desktop.frame(&capture);
         let mut state = fixture.window_state();
         let first = state.window_geometry[MAIN];
         assert!(first.position.is_some());
         assert!(state.values.is_empty());
         assert_eq!(state.normal_window_geometry[MAIN], first);
-        assert_sidebar_chrome(&opaque, first.scale);
-        assert_eq!(opaque.get_pixel(4, 40)[3], 255);
+        assert_sidebar_chrome(&vibrant, first.scale);
+        let sidebar_alpha = vibrant.get_pixel(4, 40)[3];
+        assert!(
+            (200..240).contains(&sidebar_alpha),
+            "sidebar alpha was {sidebar_alpha}"
+        );
+        assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
         desktop.quit();
 
         let mut appearance = serde_json::to_value(ThemeSettings::default()).unwrap();
-        appearance["light"]["opaqueWindows"] = false.into();
-        appearance["dark"]["opaqueWindows"] = false.into();
+        appearance["light"]["opaqueWindows"] = true.into();
+        appearance["dark"]["opaqueWindows"] = true.into();
         fs::write(
             profile.join("appearance.json"),
             serde_json::to_vec(&appearance).unwrap(),
@@ -76,7 +81,7 @@ mod tests {
 
         let capture = fixture.0.path().join("restored-frame.png");
         let mut desktop = fixture.launch(&cli, &capture);
-        let vibrant = desktop.frame(&capture);
+        let opaque = desktop.frame(&capture);
         let state = fixture.window_state();
         let restored = state.window_geometry[MAIN];
         assert_eq!(restored.position, Some(position));
@@ -85,19 +90,14 @@ mod tests {
         assert_eq!(state.normal_window_geometry[MAIN], restored);
         assert!(state.values.is_empty());
         assert_eq!(
-            vibrant.dimensions(),
+            opaque.dimensions(),
             (
                 (size.width * restored.scale).round() as u32,
                 (size.height * restored.scale).round() as u32
             )
         );
-        assert_sidebar_chrome(&vibrant, restored.scale);
-        let sidebar_alpha = vibrant.get_pixel(4, 40)[3];
-        assert!(
-            (200..240).contains(&sidebar_alpha),
-            "sidebar alpha was {sidebar_alpha}"
-        );
-        assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
+        assert_sidebar_chrome(&opaque, restored.scale);
+        assert_eq!(opaque.get_pixel(4, 40)[3], 255);
         desktop.quit();
 
         let tokio = tokio::runtime::Builder::new_current_thread()

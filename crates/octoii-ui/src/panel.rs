@@ -714,6 +714,7 @@ fn panel_tab(
     .min_w(42)
     .max_w(132)
     .test_id(format!("panel-tab-{key}"))
+    .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
     .on_key(move |w, key| {
         if key.key == Key::Delete {
             close_tab(w, app, &close_owner, &close_key);

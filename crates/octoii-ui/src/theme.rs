@@ -19,6 +19,10 @@ pub const DIFF_REMOVED: ColorToken = ColorToken::custom("diff-removed");
 pub const SKILL: ColorToken = ColorToken::custom("skill");
 pub const POPOVER: ColorToken = ColorToken::custom("popover");
 
+pub(crate) const MIN_FONT_SIZE: u16 = 8;
+pub(crate) const MAX_FONT_SIZE: u16 = 32;
+const DEFAULT_UI_FONT_SIZE: u16 = 14;
+
 const CUSTOM: [ColorToken; 7] = [
     SIDEBAR,
     SELECTED,
@@ -54,6 +58,33 @@ impl AppearanceMode {
             Self::Dark => ThemeVariant::Dark,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReduceMotion {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl ReduceMotion {
+    pub(crate) fn enabled(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffMarkers {
+    #[default]
+    Color,
+    PlusMinus,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -104,18 +135,36 @@ pub(crate) struct ThemePalette {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeSettings {
     pub appearance: AppearanceMode,
     pub light: CodexThemeSpec,
     pub dark: CodexThemeSpec,
+    #[serde(deserialize_with = "deserialize_font_size")]
+    pub ui_font_size: u16,
+    #[serde(deserialize_with = "deserialize_font_size")]
+    pub content_font_size: u16,
+    #[serde(deserialize_with = "deserialize_font_size")]
+    pub code_font_size: u16,
+    pub reduce_motion: ReduceMotion,
+    pub separate_modes: bool,
+    pub full_width_pages: bool,
+    pub diff_markers: DiffMarkers,
 }
 
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
-            light: ThemePreset::Codex.spec(ThemeVariant::Light),
-            dark: ThemePreset::Codex.spec(ThemeVariant::Dark),
+            light: ThemePreset::ChatGPT.spec(ThemeVariant::Light),
+            dark: ThemePreset::ChatGPT.spec(ThemeVariant::Dark),
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            content_font_size: 15,
+            code_font_size: 12,
+            reduce_motion: ReduceMotion::System,
+            separate_modes: false,
+            full_width_pages: false,
+            diff_markers: DiffMarkers::Color,
         }
     }
 }
@@ -139,13 +188,33 @@ impl ThemeSettings {
         }
     }
 
+    pub(crate) fn edit_active(
+        &mut self,
+        system: ThemeVariant,
+        mut edit: impl FnMut(&mut CodexThemeSpec),
+    ) {
+        match (self.separate_modes, self.appearance.variant(system)) {
+            (true, ThemeVariant::Light) => edit(&mut self.light),
+            (true, ThemeVariant::Dark) => edit(&mut self.dark),
+            (false, _) => {
+                edit(&mut self.light);
+                edit(&mut self.dark);
+            }
+        }
+    }
+
+    pub(crate) fn select_preset(&mut self, preset: ThemePreset, system: ThemeVariant) {
+        self.edit_active(system, |spec| *spec = preset.spec(spec.variant));
+    }
+
     pub fn theme(&self, system: ThemeVariant) -> Theme {
-        self.active(system).theme()
+        self.active(system).theme_with_ui_size(self.ui_font_size)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThemePreset {
+    ChatGPT,
     Codex,
     GitHub,
     Linear,
@@ -158,7 +227,8 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::ChatGPT,
         Self::Codex,
         Self::GitHub,
         Self::Linear,
@@ -172,6 +242,7 @@ impl ThemePreset {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::ChatGPT => "ChatGPT",
             Self::Codex => "Codex",
             Self::GitHub => "GitHub",
             Self::Linear => "Linear",
@@ -187,6 +258,8 @@ impl ThemePreset {
     pub fn spec(self, variant: ThemeVariant) -> CodexThemeSpec {
         use ThemeVariant::{Dark, Light};
         let (code, surface, ink, accent) = match (self, variant) {
+            (Self::ChatGPT, Light) => ("codex", "#ffffff", "#1a1c1f", "#3a83f7"),
+            (Self::ChatGPT, Dark) => ("codex", "#181818", "#ffffff", "#3a83f7"),
             (Self::Codex, Light) => ("codex-light", "#ffffff", "#171717", "#0169cc"),
             (Self::Codex, Dark) => ("codex-dark", "#181818", "#f3f3f3", "#3898ff"),
             (Self::GitHub, Light) => ("github-light", "#ffffff", "#1f2328", "#0969da"),
@@ -206,9 +279,15 @@ impl ThemePreset {
             (Self::Solarized, Light) => ("solarized-light", "#fdf6e3", "#435a63", "#176ca1"),
             (Self::Solarized, Dark) => ("solarized-dark", "#002b36", "#b1c3c5", "#48a9e6"),
         };
-        let (added, removed, skill) = match variant {
-            Light => ("#1a7f37", "#cf222e", "#7c3aed"),
-            Dark => ("#40c977", "#fa423e", "#ad7bf9"),
+        let (added, removed, skill, contrast) = match (self, variant) {
+            (Self::ChatGPT, Light) => ("#00a240", "#ba2623", "#924ff7", 45),
+            (Self::ChatGPT, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 60),
+            (_, Light) => ("#1a7f37", "#cf222e", "#7c3aed", 50),
+            (_, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 50),
+        };
+        let (accent_source, opaque_windows) = match self {
+            Self::ChatGPT => (Some("chatgpt".into()), false),
+            _ => (None, true),
         };
         CodexThemeSpec {
             variant,
@@ -218,9 +297,9 @@ impl ThemePreset {
                 surface: surface.into(),
                 ink: ink.into(),
                 accent: accent.into(),
-                accent_source: None,
-                contrast: 50,
-                opaque_windows: true,
+                accent_source,
+                contrast,
+                opaque_windows,
                 semantic_colors: SemanticColors {
                     diff_added: added.into(),
                     diff_removed: removed.into(),
@@ -279,7 +358,8 @@ pub fn export_codex_theme(spec: &CodexThemeSpec) -> String {
         },
         variant: spec.variant,
     };
-    let json = serde_json::to_string(&clipboard).expect("theme fields are JSON values");
+    let mut json = serde_json::to_value(clipboard).expect("theme fields are JSON values");
+    json.sort_all_objects();
     format!("{CODEX_THEME_PREFIX}{json}")
 }
 
@@ -302,6 +382,16 @@ fn deserialize_contrast<'de, D: Deserializer<'de>>(input: D) -> Result<u8, D::Er
     let value = u8::deserialize(input)?;
     if value > 100 {
         return Err(de::Error::custom("contrast must be between 0 and 100"));
+    }
+    Ok(value)
+}
+
+fn deserialize_font_size<'de, D: Deserializer<'de>>(input: D) -> Result<u16, D::Error> {
+    let value = u16::deserialize(input)?;
+    if !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&value) {
+        return Err(de::Error::custom(format!(
+            "font size must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"
+        )));
     }
     Ok(value)
 }
@@ -378,6 +468,10 @@ impl CodexThemeSpec {
     }
 
     pub fn theme(&self) -> Theme {
+        self.theme_with_ui_size(DEFAULT_UI_FONT_SIZE)
+    }
+
+    fn theme_with_ui_size(&self, ui_font_size: u16) -> Theme {
         let mut theme = match self.variant {
             ThemeVariant::Light => Theme::light(),
             ThemeVariant::Dark => Theme::dark(),
@@ -407,14 +501,15 @@ impl CodexThemeSpec {
         )
         .blur_radius(28.0)
         .spread_radius(-9.0);
+        let scale = f32::from(ui_font_size) / f32::from(DEFAULT_UI_FONT_SIZE);
         theme
             .breakpoint(Breakpoint::Medium, 768.0)
             .radius(RadiusToken::Sm, 4.0)
             .radius(RadiusToken::Md, 8.0)
             .radius(RadiusToken::Lg, 12.0)
-            .text_size(FontSizeToken::Xs, 11.0)
-            .text_size(FontSizeToken::Sm, 13.0)
-            .text_size(FontSizeToken::Base, 14.0)
+            .text_size(FontSizeToken::Xs, 11.0 * scale)
+            .text_size(FontSizeToken::Sm, 13.0 * scale)
+            .text_size(FontSizeToken::Base, f32::from(ui_font_size))
             .line_height(1.4)
             .shadow(ShadowToken::Lg, vec![shadow])
     }
@@ -478,6 +573,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chatgpt_preset_matches_the_official_clipboard_bytes() {
+        let light = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":45,"fonts":{"code":null,"ui":null},"ink":"#1a1c1f","opaqueWindows":false,"semanticColors":{"diffAdded":"#00a240","diffRemoved":"#ba2623","skill":"#924ff7"},"surface":"#ffffff"},"variant":"light"}"##;
+        let dark = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":60,"fonts":{"code":null,"ui":null},"ink":"#ffffff","opaqueWindows":false,"semanticColors":{"diffAdded":"#40c977","diffRemoved":"#fa423e","skill":"#ad7bf9"},"surface":"#181818"},"variant":"dark"}"##;
+
+        let defaults = ThemeSettings::default();
+        for (variant, original) in [(ThemeVariant::Light, light), (ThemeVariant::Dark, dark)] {
+            let parsed = parse_codex_theme(original).unwrap();
+            assert_eq!(parsed, ThemePreset::ChatGPT.spec(variant));
+            assert_eq!(defaults.active(variant), &parsed);
+            assert_eq!(export_codex_theme(&parsed).as_bytes(), original.as_bytes());
+        }
+    }
+
+    #[test]
     fn presets_round_trip_using_codex_json_fields() {
         for preset in ThemePreset::ALL {
             for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
@@ -532,13 +641,45 @@ mod tests {
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["appearance"], "system");
         assert_eq!(json["dark"]["surface"], "#181818");
-        assert_eq!(json["dark"]["codeThemeId"], "codex-dark");
+        assert_eq!(json["dark"]["codeThemeId"], "codex");
         assert_eq!(json["dark"]["fonts"], serde_json::json!({}));
         assert!(json["dark"].get("theme").is_none());
         assert_eq!(
             serde_json::from_value::<ThemeSettings>(json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn appearance_preferences_have_safe_defaults_and_validate_sizes() {
+        let mut json = serde_json::json!({
+            "appearance": "dark",
+            "dark": ThemePreset::Nord.spec(ThemeVariant::Dark),
+        });
+        let saved: ThemeSettings = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            (
+                saved.ui_font_size,
+                saved.content_font_size,
+                saved.code_font_size
+            ),
+            (14, 15, 12)
+        );
+        assert_eq!(saved.reduce_motion, ReduceMotion::System);
+        assert_eq!(saved.diff_markers, DiffMarkers::Color);
+        assert!(!saved.separate_modes);
+        assert!(!saved.full_width_pages);
+        assert_eq!(saved.dark, ThemePreset::Nord.spec(ThemeVariant::Dark));
+        json["ui_font_size"] = serde_json::json!(18);
+        let saved: ThemeSettings = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            saved
+                .theme(ThemeVariant::Light)
+                .text_size_of(FontSizeToken::Base),
+            18.0
+        );
+        json["code_font_size"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ThemeSettings>(json).is_err());
     }
 
     #[test]
@@ -551,17 +692,48 @@ mod tests {
     }
 
     #[test]
-    fn mode_and_preset_choices_are_independent() {
+    fn paired_presets_and_independent_edits_keep_their_variants() {
         let mut settings = ThemeSettings::default();
         let light = ThemePreset::Nord.spec(ThemeVariant::Light);
         settings.apply(light.clone());
         assert_eq!(settings.active(ThemeVariant::Light), &light);
         assert_eq!(
             settings.active(ThemeVariant::Dark),
-            &ThemePreset::Codex.spec(ThemeVariant::Dark)
+            &ThemePreset::ChatGPT.spec(ThemeVariant::Dark)
         );
         settings.appearance = AppearanceMode::Light;
         assert_eq!(settings.active(ThemeVariant::Dark), &light);
+
+        settings.select_preset(ThemePreset::Nord, ThemeVariant::Dark);
+        assert_eq!(
+            (settings.light.variant, settings.dark.variant),
+            (ThemeVariant::Light, ThemeVariant::Dark)
+        );
+        assert_eq!(settings.dark, ThemePreset::Nord.spec(ThemeVariant::Dark));
+        settings.edit_active(ThemeVariant::Dark, |spec| spec.palette.contrast = 70);
+        assert_eq!(
+            (
+                settings.light.palette.contrast,
+                settings.dark.palette.contrast
+            ),
+            (70, 70)
+        );
+        settings.separate_modes = true;
+        settings.select_preset(ThemePreset::ChatGPT, ThemeVariant::Dark);
+        assert_eq!(
+            settings.light,
+            ThemePreset::ChatGPT.spec(ThemeVariant::Light)
+        );
+        assert_eq!(settings.dark.palette.contrast, 70);
+        assert_eq!(settings.dark.palette.surface, "#2e3440");
+    }
+
+    #[test]
+    fn motion_policies_follow_or_override_the_host_preference() {
+        assert!(ReduceMotion::System.enabled(true));
+        assert!(!ReduceMotion::System.enabled(false));
+        assert!(ReduceMotion::On.enabled(false));
+        assert!(!ReduceMotion::Off.enabled(true));
     }
 
     #[test]

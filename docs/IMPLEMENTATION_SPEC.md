@@ -221,7 +221,7 @@ Visual reference: `/Users/devxiyang/code/archive/reference/octoii-v1/apps/web/sr
 
 - **Strict Dependency Hygiene**: depends only on `octara = "0.0.3"`, `octara-kit = "0.0.3"`, `octara-icons = "0.0.3"`, `octoii-core`, and `octoii-runtime` — zero `octara-host-native`, zero `octoii-daemon`, zero `octoii-ext-host`, zero OS FFI; compiles cleanly for both macOS and `aarch64-apple-ios`.
 - **Theme & Restraint (`theme.rs`)**:
-  - System, Light, and Dark appearance with independent light/dark `codex-theme-v1` tokens and paired Codex, GitHub, Linear, Notion, Dracula, Catppuccin, Nord, Tokyo Night, and Solarized presets. Derive levels from surface, ink, accent, and contrast. Appearance settings edit opacity and fonts and import or copy the theme string.
+  - System, Light, and Dark appearance with paired `codex-theme-v1` presets led by ChatGPT and optional independent Light and Dark customization. Derive levels from surface, ink, accent, and contrast. Appearance settings cover opacity, UI, content, and code sizes, reduced motion, reading width, diff markers, and theme import and copy.
 - **120Hz Reactive Bridge (`bridge.rs`)**:
   - Runs an Octara `TaskCx` subscribed to `ReactiveStore::subscribe()`, using `Arc::ptr_eq` on `catalog` and each `threads[id]` to commit only changed rows into Octara `StateList` / `Signal` via `WriteCx` (never rebuilding full thread/message lists on `TokenDelta` or `TerminalChunk`).
 - **Command-Center Sidebar (`sidebar.rs`)**:

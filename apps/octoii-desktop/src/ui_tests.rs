@@ -204,11 +204,12 @@ async fn opaque_window_setting_applies_to_the_next_native_window() {
                 .unwrap()
                 .options()
                 .material,
-            WindowMaterial::Opaque
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
         ui.press("sidebar-settings");
+        ui.press("appearance-advanced");
         ui.press("settings-opaque-windows");
-        ui.wait_for("the non-opaque window preference is saved", |_| {
+        ui.wait_for("the opaque window preference is saved", |_| {
             platform.saved_theme.lock().unwrap().is_some()
         })
         .await;
@@ -223,9 +224,151 @@ async fn opaque_window_setting_applies_to_the_next_native_window() {
                 .unwrap()
                 .options()
                 .material,
-            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
+            WindowMaterial::Opaque
         );
         ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn appearance_preferences_apply_to_the_open_thread() {
+    use octoii_ui::theme::{DiffMarkers, ReduceMotion, ThemePreset, ThemeSettings, ThemeVariant};
+
+    let reply = "Review the `change`.\n\n```rust\nlet change = true;\n```";
+    let write = tool_call(
+        "execute",
+        "change-notes",
+        json!({"code": "return await tools.write({path:'notes.txt', content:'updated notes\\n'});"}),
+    );
+    let (models, model) = fixture_models(mock([response(write), assistant_reply(reply)]));
+    with_daemon(models, move |profile| async move {
+        let workspace = git_workspace(profile.parent().unwrap());
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Customize appearance", Some(workspace)).await;
+        let platform = Arc::new(FixturePlatform::default());
+        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform.clone());
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Customize appearance").await;
+        ui.press("thread-details");
+        ui.send("Review the changes").await;
+        ui.wait_for_code("let change = true;").await;
+        let dock_width = ui.width("thread-dock");
+        assert_eq!(ui.font_size("Review the change."), 15.0);
+        assert_eq!(ui.font_size("let change = true;"), 12.0);
+
+        ui.press("sidebar-settings");
+        assert!(has_text(&ui.snapshot(), "ChatGPT"));
+        assert!(!ui.has("appearance-content-font-size"));
+        ui.press("appearance-advanced");
+        ui.replace_text("appearance-ui-font-size", "16");
+        ui.replace_text("appearance-content-font-size", "19");
+        ui.replace_text("appearance-code-font-size", "14");
+        ui.press("appearance-reduce-motion-on");
+        ui.press("appearance-separate-modes");
+        ui.press("appearance-full-width");
+        ui.press("appearance-diff-markers-plus-minus");
+        ui.wait_for("appearance preferences are saved", |_| {
+            platform
+                .saved_theme
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|theme| {
+                    theme.ui_font_size == 16
+                        && theme.content_font_size == 19
+                        && theme.code_font_size == 14
+                        && theme.reduce_motion == ReduceMotion::On
+                        && theme.separate_modes
+                        && theme.full_width_pages
+                        && theme.diff_markers == DiffMarkers::PlusMinus
+                })
+        })
+        .await;
+        ui.press("settings-close");
+        assert!(ui.width("thread-dock") > dock_width);
+        assert_eq!(ui.font_size("Review the change."), 19.0);
+        assert_eq!(ui.font_size("let change = true;"), 14.0);
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.visual(tree.test_ids("octoii")[0]).font_size, 16.0);
+        assert_eq!(
+            tree.visual(tree.test_ids("composer-send")[0]).motion.color,
+            octara::prelude::Curve::Instant
+        );
+
+        ui.press("thread-changes");
+        ui.wait_for_node("panel-diff-file-notes.txt").await;
+        ui.press("panel-diff-file-notes.txt");
+        let line = "panel-diff-line-unified-2";
+        ui.wait_for_node(line).await;
+        let row = ui.node(line).target.node().unwrap();
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        let marker = tree
+            .subtree(row)
+            .find(|&id| tree.text(id).is_some_and(|text| text.text.as_ref() == "+"))
+            .expect("the added line has a plus marker");
+        assert_eq!(tree.visual(marker).font_size, 14.0);
+        assert!(
+            tree.visual(row)
+                .background
+                .is_none_or(|color| color.components[3] == 0.0)
+        );
+
+        ui.press("sidebar-settings");
+        ui.press("appearance-reset");
+        ui.wait_for("appearance defaults are restored", |_| {
+            platform.saved_theme.lock().unwrap().as_ref() == Some(&ThemeSettings::default())
+        })
+        .await;
+        assert!(has_text(&ui.snapshot(), "ChatGPT"));
+        ui.press("theme-copy");
+        let exported =
+            octoii_ui::theme::export_codex_theme(&ThemePreset::ChatGPT.spec(ThemeVariant::Light));
+        assert!(
+            ui.driver
+                .take_host_commands()
+                .iter()
+                .any(|command| matches!(command,
+                    HostCommand::Service {
+                        request: octara::prelude::ServiceRequest::WriteClipboardText { text }, ..
+                    } if text == &exported
+                ))
+        );
+
+        ui.press("theme-import-open");
+        ui.wait_for_node("theme-import-text").await;
+        let imported = ThemePreset::Nord.spec(ThemeVariant::Dark);
+        ui.replace_text(
+            "theme-import-text",
+            &octoii_ui::theme::export_codex_theme(&imported),
+        );
+        ui.press("theme-import");
+        ui.wait_for("the imported Dark theme is active", |tree| {
+            has_text(tree, "Theme imported")
+                && platform
+                    .saved_theme
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|theme| {
+                        theme.active(ThemeVariant::Light) == &imported
+                            && theme.light == ThemePreset::ChatGPT.spec(ThemeVariant::Light)
+                    })
+        })
+        .await;
+        ui.close();
+
+        let mut compact = Ui::launch_on(runtime.clone(), SCREEN_COMPACT, platform);
+        compact.press("show-sidebar");
+        compact.press("sidebar-settings");
+        assert!(compact.width("settings") <= SCREEN_COMPACT.width);
+        assert!(compact.has("theme-preset"));
+        compact.press("appearance-advanced");
+        assert!(compact.has("appearance-diff-markers-color"));
+        compact.press("settings-close");
+        assert!(!compact.has("settings"));
+        compact.close();
         runtime.shutdown().await.unwrap();
     })
     .await;
@@ -788,6 +931,23 @@ impl Ui {
         self.node(id).geometry.unwrap().rect.w
     }
 
+    fn font_size(&mut self, text: &str) -> f32 {
+        let node = self
+            .snapshot()
+            .nodes
+            .into_iter()
+            .find(|node| node.shown && node.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("missing text {text:?}"));
+        self.driver
+            .app()
+            .runtime()
+            .window(self.window)
+            .unwrap()
+            .tree()
+            .visual(node.target.node().unwrap())
+            .font_size
+    }
+
     fn press(&mut self, id: &str) {
         let target = self.node(id).target;
         self.act(
@@ -838,6 +998,30 @@ impl Ui {
                     edit: TextEdit::Insert {
                         text: value.into(),
                         replacement: None,
+                    },
+                },
+            },
+        );
+    }
+
+    fn replace_text(&mut self, id: &str, value: &str) {
+        let target = self.node(id).target;
+        self.act(
+            target,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
+        let editor = self.snapshot().editor.expect("focus must own an editor");
+        self.act(
+            target,
+            AgentAction::Editor {
+                event: EditorEvent::ProposeEdit {
+                    session: editor.session,
+                    expected_rev: editor.document_rev,
+                    edit: TextEdit::Insert {
+                        text: value.into(),
+                        replacement: Some(0..editor.value.unwrap().len()),
                     },
                 },
             },
@@ -964,16 +1148,17 @@ impl Ui {
         self.wait_for(id, |tree| node(tree, id).is_some()).await;
     }
 
-    async fn wait_for_code(&mut self) {
+    async fn wait_for_code(&mut self, source: &str) {
         self.wait_for("the settled Rust code block", |tree| {
             tree.nodes
                 .iter()
                 .any(|node| node.shown && node.role == Some(Role::Code))
                 && tree.nodes.iter().any(|node| {
                     node.shown
-                        && node.text.as_deref().is_some_and(|text| {
-                            text.contains("let handle = RuntimeHandle::connect_or_spawn_daemon")
-                        })
+                        && node
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains(source))
                 })
         })
         .await;
@@ -1392,7 +1577,8 @@ async fn capture_v2_screens() {
         ui.wait_for_model(&model).await;
         ui.send("Implement auto-spawn for the resident daemon.")
             .await;
-        ui.wait_for_code().await;
+        ui.wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
+            .await;
         ui.wait_for_node("thread-details-float").await;
         ui.wait_for_node("turn-change-summary").await;
         ui.wait_for("the linked Diff card", |tree| {
@@ -1447,7 +1633,9 @@ async fn capture_v2_screens() {
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
         light_ui.wait_for_node("thread-details-float").await;
-        light_ui.wait_for_code().await;
+        light_ui
+            .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
+            .await;
         light_ui.wait_for_node("turn-change-summary").await;
         light_ui
             .wait_for("the light workspace is projected", |tree| {
@@ -1464,7 +1652,9 @@ async fn capture_v2_screens() {
         mobile_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
-        mobile_ui.wait_for_code().await;
+        mobile_ui
+            .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
+            .await;
         mobile_ui.wait_for_node("turn-change-summary").await;
         mobile_ui
             .wait_for("the compact workspace is projected", |tree| {

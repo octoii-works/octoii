@@ -703,6 +703,7 @@ fn thread_row(
         ButtonVariant::Ghost,
     )
     .test_id(format!("sidebar-thread-{id}"))
+    .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
     .label(move |r: &mut ReadCx<'_>| {
         let phase = r.get(status);
         label.with(r, |thread| {

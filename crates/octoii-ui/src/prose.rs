@@ -37,21 +37,24 @@ fn themed(app: App, thread: &str, source: impl IntoMarkdown + Clone + 'static) -
                 let palette = theme.active(system);
                 let border = palette.color(ColorToken::Border).into();
                 let ink = palette.color(ColorToken::Text).into();
+                let code_size = f32::from(theme.code_font_size);
                 let style = MarkdownStyle {
                     text_color: ink,
+                    text_size: f32::from(theme.content_font_size).into(),
                     line_height: Some(LineHeight::Relative(1.55)),
                     inline_code: InlineCodeStyle {
                         background: Some(palette.color(ColorToken::SurfacePressed).into()),
                         border_color: Some(border),
                         radius: 4.0,
                         padding_x: 4.0,
+                        font_size: Some(code_size),
                         ..InlineCodeStyle::default()
                     },
                     code_block: CodeBlockStyle {
                         background: palette.color(WELL).into(),
                         header_background: palette.color(WELL).into(),
                         border_color: border,
-                        font_size: FontSizeToken::Xs.into(),
+                        font_size: code_size.into(),
                         ..CodeBlockStyle::default()
                     },
                     ..MarkdownStyle::default()

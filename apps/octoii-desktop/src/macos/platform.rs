@@ -56,6 +56,10 @@ impl PlatformBridge for Desktop {
         })
     }
 
+    fn system_reduce_motion(&self) -> bool {
+        autoreleasepool(|_| NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+    }
+
     fn load_theme(&self) -> Option<ThemeSettings> {
         let path = self.theme_path();
         let result = fs::read(&path)

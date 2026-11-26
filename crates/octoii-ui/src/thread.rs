@@ -624,12 +624,12 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
                 } else {
                     entry(app, &id, *seq, row)
                 };
-                transcript_width(body)
+                transcript_width(body, app)
             },
             |_, row| copy_text(row),
         ))
-        .child(transcript_width(summary))
-        .child(transcript_width(now))
+        .child(transcript_width(summary, app))
+        .child(transcript_width(now, app))
 }
 
 #[derive(Clone)]
@@ -722,9 +722,9 @@ fn turn_changes(
     ))
 }
 
-fn transcript_width(body: El) -> El {
+fn transcript_width(body: El, app: App) -> El {
     body.w(rel(1.0))
-        .max_w(760.0)
+        .style_with(move |r, style| style.max_w(app.reading_width(r, 760.0)))
         .align_self(AlignItems::Center)
         .px(22.0)
 }

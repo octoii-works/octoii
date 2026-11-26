@@ -136,6 +136,7 @@ pub(crate) struct App {
     pub workspace_info: Signal<BTreeMap<String, Arc<WorkspaceDiff>>>,
     pub theme: Signal<ThemeSettings>,
     pub system: Signal<ThemeVariant>,
+    system_reduce_motion: Signal<bool>,
     pub window_material: WindowMaterial,
     pub launch_agent: Signal<Option<bool>>,
     pub last_sync: Signal<Option<String>>,
@@ -196,6 +197,7 @@ impl App {
             workspace_info: b.signal(BTreeMap::new()),
             theme: b.signal(theme),
             system: b.signal(system),
+            system_reduce_motion: b.signal(platform.system_reduce_motion()),
             window_material,
             launch_agent: b.signal(launch_agent),
             last_sync: b.signal(None),
@@ -238,8 +240,12 @@ impl App {
             loop {
                 clock.tick().await;
                 let theme = platform.system_theme();
+                let reduce_motion = platform.system_reduce_motion();
                 if task
-                    .write(|w| w.set_if_changed(app.system, theme))
+                    .write(|w| {
+                        w.set_if_changed(app.system, theme);
+                        w.set_if_changed(app.system_reduce_motion, reduce_motion);
+                    })
                     .is_none()
                 {
                     break;
@@ -310,6 +316,23 @@ impl App {
     pub fn code_family(&self, r: &mut ReadCx<'_>) -> FontFamilyToken {
         let system = r.get(self.system);
         r.with(self.theme, |theme| theme.active(system).code_family())
+    }
+
+    pub fn control_motion(&self, r: &mut ReadCx<'_>) -> Curve {
+        let system = r.get(self.system_reduce_motion);
+        if r.with(self.theme, |theme| theme.reduce_motion.enabled(system)) {
+            Curve::Instant
+        } else {
+            Spring::SNAP.into()
+        }
+    }
+
+    pub fn reading_width(&self, r: &mut ReadCx<'_>, width: f32) -> Length {
+        if r.with(self.theme, |theme| theme.full_width_pages) {
+            FILL
+        } else {
+            px(width)
+        }
     }
 
     pub fn report(&self, w: &mut WriteCx<'_>, error: impl ToString) {
@@ -984,10 +1007,13 @@ pub(crate) fn root(
         .size(FILL)
         .style_with(move |r, style| {
             let system = r.get(app.system);
-            let family = r.with(app.theme, |theme| theme.active(system).ui_family());
+            let (family, size) = r.with(app.theme, |theme| {
+                (theme.active(system).ui_family(), theme.ui_font_size)
+            });
             let style = style
                 .text_color(app.color(r, ColorToken::Text))
-                .text_family(family);
+                .text_family(family)
+                .text_size(f32::from(size));
             if vibrant {
                 style
             } else {
