@@ -11,8 +11,8 @@ use octoii_core::schema::{EVENTS, event_key};
 use octoii_core::{
     agent::{ThreadEvent, read_timeline},
     catalog::{
-        DEVICES, DeviceProfile, McpConfig, SECRETS, THREADS, ThreadSummary, WORKSPACES,
-        WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
+        DEVICES, DeviceProfile, McpConfig, PREFS, Preferences, SECRETS, THREADS, ThreadSummary,
+        WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
     },
     index::{SearchIndex, SearchScope},
     schema::decode,
@@ -148,6 +148,10 @@ impl ReadProfile {
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
         self.refresh().await?;
         crate::services::read_mcp_servers(&self.scope(self.catalog_id)?).await
+    }
+
+    pub async fn preferences(&self) -> Result<Preferences> {
+        Ok(self.catalog_value(PREFS.into()).await?.unwrap_or_default())
     }
 
     pub(crate) async fn skills(&self) -> Result<Vec<octoii_core::memory::MemoryEntry>> {

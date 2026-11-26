@@ -9,11 +9,12 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
 use octoii_core::catalog::{
-    DEVICES, DeviceCapability, DeviceProfile, McpConfig, McpTransport, ProviderConfig, SECRETS,
-    SecretRecord, THREADS, ThreadStatus, ThreadSummary, WORKSPACES, WorkspaceSpec,
-    catalog_scope_id, device_key, mcp_key, provider_key, secret_key, thread_key,
+    DEVICES, DeviceCapability, DeviceProfile, McpConfig, McpTransport, PREFS, Preferences,
+    ProviderConfig, SECRETS, SecretRecord, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
+    WorkspaceSpec, catalog_scope_id, device_key, mcp_key, provider_key, secret_key, thread_key,
     valid_mcp_server_name, workspace_key,
 };
+use octoii_core::llm::ReasoningEffort;
 use octoii_core::schema::{Audience, META, ThreadMeta, decode, encode};
 use octoii_core::view::DurableView;
 use octoii_core::{
@@ -517,6 +518,39 @@ impl LocalProfile {
 
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
         crate::services::read_mcp_servers(self.catalog().reader()).await
+    }
+
+    pub async fn preferences(&self) -> Result<Preferences> {
+        Ok(self.catalog_value(PREFS.into()).await?.unwrap_or_default())
+    }
+
+    pub async fn set_model_defaults(
+        &self,
+        model: String,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<()> {
+        if octoii_ai::catalogue::split_reference(&model).is_none() {
+            return Err(Error::UnknownModel(model));
+        }
+        let catalog = self.catalog();
+        loop {
+            let mut tx = catalog.begin().await?;
+            let mut preferences: Preferences = catalog
+                .get_in(&tx, PREFS)
+                .await?
+                .map(|value| decode(value.as_ref()))
+                .transpose()?
+                .unwrap_or_default();
+            preferences.default_model = Some(model.clone());
+            preferences.default_reasoning = reasoning;
+            tx.put(PREFS, encode(&preferences)?);
+            let at = self.commit_time(tx.snapshot())?;
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {

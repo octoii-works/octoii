@@ -12,7 +12,7 @@ use octoii_core::{
         WatchRecord, WatchTrigger, submit_inbox,
     },
     catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
-    llm::InputContent,
+    llm::{InputContent, ReasoningEffort},
     memory::MemoryEntry,
     permissions::Mode,
     stream::LiveReceiver,
@@ -447,6 +447,15 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn set_model_defaults(
+        &self,
+        model: String,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<()> {
+        self.request(|done| Command::SetModelDefaults(model, reasoning, done))
+            .await
+    }
+
     pub async fn set_mcp(&self, name: &str, config: &McpConfig) -> Result<()> {
         self.request(|done| Command::SetMcp(name.into(), config.clone(), done))
             .await
@@ -539,6 +548,7 @@ pub(crate) enum Command {
     SyncPeer(DeviceId, PeerTunnelConfig, Reply<()>),
     DaemonStatus(Reply<DaemonStatus>),
     SetSecret(String, String, Reply<()>),
+    SetModelDefaults(String, Option<ReasoningEffort>, Reply<()>),
     SetMcp(String, McpConfig, Reply<()>),
     RemoveMcp(String, Reply<()>),
     McpTools(String, Reply<Vec<String>>),
@@ -724,6 +734,15 @@ impl Worker {
                 Command::DaemonStatus(done) => reply(done, Err(Error::NotDaemonRuntime)),
                 Command::SetSecret(name, value, done) => {
                     reply(done, self.node.profile().set_secret(&name, value).await);
+                }
+                Command::SetModelDefaults(model, reasoning, done) => {
+                    reply(
+                        done,
+                        self.node
+                            .profile()
+                            .set_model_defaults(model, reasoning)
+                            .await,
+                    );
                 }
                 Command::SetMcp(name, config, done) => {
                     reply(done, self.node.profile().set_mcp(&name, &config).await);

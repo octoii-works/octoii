@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use octoii_ai::vocabulary::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
@@ -22,6 +23,7 @@ pub const PROVIDERS: &[u8] = b"cfg/providers/";
 pub const MCP: &[u8] = b"cfg/mcp/";
 pub const PREFS: &[u8] = b"cfg/prefs";
 pub const SECRETS: &[u8] = b"secret/";
+pub const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +131,19 @@ pub enum McpTransport {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning: Option<ReasoningEffort>,
     pub browser_cdp_endpoint: Option<String>,
+}
+
+impl Preferences {
+    pub fn model(&self) -> &str {
+        self.default_model.as_deref().unwrap_or(DEFAULT_MODEL)
+    }
+
+    pub fn reasoning_for(&self, model: &str) -> Option<ReasoningEffort> {
+        self.default_reasoning.filter(|_| self.model() == model)
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]

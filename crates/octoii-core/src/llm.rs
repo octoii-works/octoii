@@ -10,7 +10,10 @@ use std::{
 use octoii_ai::{
     models::Models,
     stream::{Event, Part},
-    vocabulary::{FunctionCall, FunctionCallOutput, Item, Message, OutputContent, Request, Tool},
+    vocabulary::{
+        FunctionCall, FunctionCallOutput, Item, Message, OutputContent, ReasoningConfig, Request,
+        Tool,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +27,9 @@ pub use octoii_ai::{
     catalogue::{self, Features, InputLimits, Model},
     host::{Credential, Credentials, Files, Unavailable},
     transport::{Body, Transport, TransportError},
-    vocabulary::{Failure, FailureKind, FileRef, ImageDetail, InputContent, Usage},
+    vocabulary::{
+        Failure, FailureKind, FileRef, ImageDetail, InputContent, ReasoningEffort, Usage,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +57,7 @@ pub enum LlmMessage {
 #[derive(Clone, Debug)]
 pub struct LlmRequest {
     pub model: String,
+    pub reasoning: Option<ReasoningEffort>,
     pub system: String,
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolDeclaration>,
@@ -127,7 +133,7 @@ impl LlmRequest {
                 })
                 .collect(),
             tool_choice: None,
-            reasoning: None,
+            reasoning: self.reasoning.map(|effort| ReasoningConfig { effort }),
             format: None,
             max_output_tokens: Some(u64::from(self.max_output_tokens)),
             prompt_cache_key: None,
@@ -391,6 +397,7 @@ mod tests {
         };
         let request = LlmRequest {
             model: model.reference(),
+            reasoning: None,
             system: "System".into(),
             messages: vec![LlmMessage::Content(vec![
                 InputContent::text("Inspect"),

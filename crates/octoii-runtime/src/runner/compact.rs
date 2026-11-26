@@ -33,6 +33,7 @@ impl ThreadRunner {
         let response = provider.ai.complete_turn(
             LlmRequest {
                 model: provider.model.clone(),
+                reasoning: provider.reasoning,
                 system: "Summarize the completed work, decisions, evidence and remaining tasks for continuing this conversation. Preserve critical paths and tool outcomes.".into(),
                 messages: vec![LlmMessage::User(context)],
                 tools: vec![],

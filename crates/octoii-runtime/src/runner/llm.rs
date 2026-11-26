@@ -14,7 +14,7 @@ use octoii_core::{
     extension::Context,
     llm::{
         AiProvider, Credential, CredentialStore, Credentials, LlmError, LlmMessage, LlmProvider,
-        LlmRequest,
+        LlmRequest, ReasoningEffort,
     },
     schema::{decode, encode},
     stream::LiveEvent,
@@ -27,6 +27,7 @@ use super::{ThreadRunner, catalogue::openrouter_models};
 pub(crate) struct ModelSession {
     pub(super) ai: AiProvider,
     pub(super) model: String,
+    pub(super) reasoning: Option<ReasoningEffort>,
     credentials: Arc<CredentialStore>,
     secret: Option<String>,
     provider: String,
@@ -96,6 +97,7 @@ fn initial_credential(
 
 impl ThreadRunner {
     pub(crate) async fn provider(&self, reference: &str) -> Result<ModelSession> {
+        let reasoning = self.profile.preferences().await?.reasoning_for(reference);
         if let Some(models) = &self.models {
             if models.model(reference).is_none() {
                 return Err(Error::UnknownModel(reference.into()));
@@ -106,6 +108,7 @@ impl ThreadRunner {
                     files: None,
                 },
                 model: reference.into(),
+                reasoning,
                 credentials: Arc::new(CredentialStore::default()),
                 secret: None,
                 provider: String::new(),
@@ -204,6 +207,7 @@ impl ThreadRunner {
                 files: None,
             },
             model: reference.into(),
+            reasoning,
             credentials,
             secret: record.map(|_| secret),
             provider: name.into(),
@@ -277,6 +281,7 @@ impl ThreadRunner {
             .complete_turn(
                 LlmRequest {
                     model: provider.model.clone(),
+                    reasoning: provider.reasoning,
                     system: format!("You are Octoii, a local-first personal assistant.\n{context}"),
                     messages,
                     tools,

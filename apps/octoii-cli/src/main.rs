@@ -11,6 +11,7 @@ use octoii_core::agent::{
     UserMessage,
 };
 use octoii_core::catalog::{McpConfig, McpTransport, ThreadSummary};
+use octoii_core::llm::ReasoningEffort;
 use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{Daemon, HostExecution, TunnelServeConfig};
 use octoii_runtime::{
@@ -41,8 +42,9 @@ enum Command {
         /// Attach an existing workspace by ID.
         #[arg(long)]
         workspace_id: Option<String>,
-        #[arg(long, default_value = "openai/gpt-6.1-sol")]
-        model: String,
+        /// Model reference. Uses the profile default when omitted.
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long, default_value = "New thread")]
         title: String,
         #[arg(long, default_value = "default")]
@@ -81,6 +83,11 @@ enum Command {
     Secrets {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Show or update the profile's model defaults.
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
     },
     /// Manage MCP servers in this profile.
     Mcp {
@@ -122,10 +129,20 @@ enum Command {
 enum DaemonCommand {
     /// Show the local daemon and macOS LaunchAgent status.
     Status,
-    /// Install and start the macOS LaunchAgent.
+    /// Install and start the macOS LaunchAgent. OCTOII_DAEMON can select its launcher.
     Install,
     /// Stop and remove the macOS LaunchAgent.
     Uninstall,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Set the default model and its reasoning effort.
+    Model {
+        model: String,
+        #[arg(long, value_parser = parse_reasoning_effort)]
+        reasoning: Option<ReasoningEffort>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +293,7 @@ async fn run_with_secret_reader(cli: Cli, read_secret: fn() -> Result<String>) -
         }
         Command::Devices { command } => devices(&directory, command).await?,
         Command::Mcp { command } => mcp(&directory, command).await?,
+        Command::Config { command } => config(&directory, command).await?,
         Command::Threads => {
             print_threads(ReadProfile::open(&directory).await?.threads().await?);
         }
@@ -296,6 +314,15 @@ async fn run_with_secret_reader(cli: Cli, read_secret: fn() -> Result<String>) -
             mode,
         } => {
             let workspace = workspace.map(std::path::absolute).transpose()?;
+            let model = match model {
+                Some(model) => model,
+                None => ReadProfile::open(&directory)
+                    .await?
+                    .preferences()
+                    .await?
+                    .model()
+                    .to_owned(),
+            };
             let runtime = start_runtime(&directory).await?;
             let result = match workspace_id {
                 Some(workspace_id) => {
@@ -462,6 +489,34 @@ async fn run_with_secret_reader(cli: Cli, read_secret: fn() -> Result<String>) -
         }
     }
     Ok(())
+}
+
+async fn config(directory: &Path, command: Option<ConfigCommand>) -> Result<()> {
+    if let Some(ConfigCommand::Model { model, reasoning }) = command {
+        if let Some(runtime) = connect_daemon(directory).await? {
+            let result = runtime.set_model_defaults(model, reasoning).await;
+            runtime.shutdown().await?;
+            result?;
+        } else {
+            LocalProfile::open(directory)
+                .await?
+                .set_model_defaults(model, reasoning)
+                .await?;
+        }
+    }
+    let preferences = ReadProfile::open(directory).await?.preferences().await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "model": preferences.model(),
+            "reasoning": preferences.reasoning_for(preferences.model()),
+        })
+    );
+    Ok(())
+}
+
+fn parse_reasoning_effort(value: &str) -> std::result::Result<ReasoningEffort, serde_json::Error> {
+    serde_json::from_value(serde_json::Value::String(value.into()))
 }
 
 async fn mcp(directory: &Path, command: McpCommand) -> Result<()> {
@@ -1066,7 +1121,10 @@ async fn daemon_command(directory: &Path, command: DaemonCommand) -> Result<()> 
                 )
                 .into());
             }
-            octoii_daemon::launchd::install(directory, &std::env::current_exe()?)?;
+            let launcher = std::env::var_os("OCTOII_DAEMON")
+                .map(PathBuf::from)
+                .map_or_else(std::env::current_exe, Ok)?;
+            octoii_daemon::launchd::install(directory, &launcher)?;
             println!("LaunchAgent installed");
         }
         #[cfg(target_os = "macos")]
@@ -1449,6 +1507,7 @@ mod tests {
         use octoii_core::llm::{
             Credential, CredentialStore, Credentials, MockTransport, catalogue,
         };
+        let model = "openrouter/deepseek/deepseek-v4.1-flash-1017";
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -1457,7 +1516,7 @@ mod tests {
         let credentials = Arc::new(CredentialStore::default());
         credentials
             .keep(
-                "openai",
+                "openrouter",
                 &Credential::ApiKey {
                     api_key: "cli-test".into(),
                 },
@@ -1475,11 +1534,11 @@ mod tests {
         let models = Arc::new(Models::new(
             Host {
                 credentials,
-                transport,
+                transport: transport.clone(),
                 new_id: Arc::new(|| "cli-test".into()),
                 clock: Arc::new(|| 0),
             },
-            vec![Provider::of(Arc::new(drivers::OPENAI))],
+            vec![Provider::of(Arc::new(drivers::OPENROUTER))],
             catalogue::bundled(),
         ));
         let daemon = Daemon::new(profile, None).with_models(models);
@@ -1497,6 +1556,16 @@ mod tests {
             runtime.shutdown().await.unwrap();
             assert!(LocalProfile::open(path).await.is_err());
 
+            run(args(
+                path,
+                &["config", "model", model, "--reasoning", "low"],
+            ))
+            .await
+            .unwrap();
+            let preferences = reader.preferences().await.unwrap();
+            assert_eq!(preferences.model(), model);
+            assert_eq!(preferences.reasoning_for(model), Some(ReasoningEffort::Low));
+            assert_eq!(preferences.reasoning_for("openai/gpt-6.1-sol"), None);
             run(args(path, &["new", "--title", "Created in the daemon"]))
                 .await
                 .unwrap();
@@ -1507,6 +1576,10 @@ mod tests {
             assert!(reader.history(&thread.id).await.unwrap().iter().any(
                 |(_, event)| matches!(event, ThreadEvent::AssistantTurn(answer) if answer.text == "daemon answer")
             ));
+            let body: serde_json::Value =
+                serde_json::from_slice(transport.requests.lock().unwrap()[0].body()).unwrap();
+            assert_eq!(body["model"], "deepseek/deepseek-v4.1-flash-1017");
+            assert_eq!(body["reasoning"]["effort"], "low");
 
             run_with_secret_reader(args(path, &["secrets", "set", "mcp-test"]), || {
                 Ok("test credential".into())

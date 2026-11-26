@@ -4,8 +4,8 @@ use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
     agent::{AgentPhase, AgentState, ApprovalRequest, ThreadEvent, WatchRecord},
     catalog::{
-        DEVICES, DeviceProfile, MCP, McpConfig, McpTransport, SECRETS, THREADS, ThreadSummary,
-        WORKSPACES, WorkspaceSpec,
+        DEVICES, DeviceProfile, MCP, McpConfig, McpTransport, PREFS, Preferences, SECRETS, THREADS,
+        ThreadSummary, WORKSPACES, WorkspaceSpec,
     },
     schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
     stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
@@ -30,6 +30,7 @@ const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub struct CatalogProjection {
+    pub preferences: Preferences,
     pub threads: BTreeMap<String, ThreadSummary>,
     pub devices: BTreeMap<String, DeviceProfile>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
@@ -472,9 +473,10 @@ fn catalog_index() -> SearchIndex {
 }
 
 fn is_catalog_key(key: &[u8]) -> bool {
-    [THREADS, DEVICES, WORKSPACES, SECRETS, MCP]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    key == PREFS
+        || [THREADS, DEVICES, WORKSPACES, SECRETS, MCP]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 fn split_diff(diff: &KeyDiff) -> (&[u8], Option<&[u8]>) {
@@ -488,7 +490,9 @@ impl CatalogProjection {
     fn apply(&mut self, diffs: &[KeyDiff]) -> Result<()> {
         for diff in diffs {
             let (key, value) = split_diff(diff);
-            if let Some(id) = key.strip_prefix(THREADS) {
+            if key == PREFS {
+                self.preferences = value.map(decode).transpose()?.unwrap_or_default();
+            } else if let Some(id) = key.strip_prefix(THREADS) {
                 change_record(&mut self.threads, id, value)?;
             } else if let Some(id) = key.strip_prefix(DEVICES) {
                 change_record(&mut self.devices, id, value)?;

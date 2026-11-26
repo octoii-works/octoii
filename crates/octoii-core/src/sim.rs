@@ -457,6 +457,7 @@ mod tests {
                         .complete_turn(
                             LlmRequest {
                                 model: turn.model,
+                                reasoning: None,
                                 system: String::new(),
                                 messages: Vec::new(),
                                 tools: Vec::new(),

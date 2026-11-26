@@ -272,6 +272,13 @@ impl Client {
             Command::SetSecret(name, value, done) => {
                 reply(done, self.ack(Request::SetSecret { name, value }).await);
             }
+            Command::SetModelDefaults(model, reasoning, done) => {
+                reply(
+                    done,
+                    self.ack(Request::SetModelDefaults { model, reasoning })
+                        .await,
+                );
+            }
             Command::SetMcp(name, config, done) => {
                 reply(done, self.ack(Request::SetMcp { name, config }).await);
             }

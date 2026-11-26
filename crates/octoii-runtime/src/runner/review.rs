@@ -55,6 +55,7 @@ impl ThreadRunner {
             .complete_turn(
                 LlmRequest {
                     model: provider.model.clone(),
+                    reasoning: provider.reasoning,
                     system: SYSTEM.into(),
                     messages: vec![LlmMessage::User(format!(
                         "Conversation:\n{context}\nProposed calls:\n{proposed}"

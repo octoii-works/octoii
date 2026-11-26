@@ -390,6 +390,9 @@ async fn execute(node: &Node, request: Request) -> Result<Response> {
         Request::SyncNow { endpoint: None } => node.sync_now().await?,
         Request::SyncPeer { device, config } => profile.sync_peer(device, config).await?,
         Request::SetSecret { name, value } => profile.set_secret(&name, value).await?,
+        Request::SetModelDefaults { model, reasoning } => {
+            profile.set_model_defaults(model, reasoning).await?;
+        }
         Request::SetMcp { name, config } => profile.set_mcp(&name, &config).await?,
         Request::RemoveMcp(name) => profile.remove_mcp(&name).await?,
         Request::RegisterWorkspace(path) => {

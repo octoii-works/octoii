@@ -83,6 +83,7 @@ pub(crate) struct App {
     error: Signal<Option<String>>,
     creating: Signal<bool>,
     title: Signal<String>,
+    new_model: Signal<String>,
 }
 
 impl App {
@@ -97,6 +98,13 @@ impl App {
         let breakpoint = b.breakpoint();
         let compact = b.memo(move |r| r.get(breakpoint) == Breakpoint::Compact);
         let data = Bridge::bind(b, runtime.clone());
+        let model = runtime
+            .reactive()
+            .snapshot()
+            .catalog
+            .preferences
+            .model()
+            .to_owned();
         let app = Self {
             data,
             scope: b.scope(),
@@ -116,7 +124,7 @@ impl App {
             references: b.persisted("octoii.references", BTreeMap::new),
             attachments: b.signal(BTreeMap::new()),
             models: b.signal(RuntimeHandle::models()),
-            model: b.signal("openai/gpt-5.2".into()),
+            model: b.signal(model.clone()),
             mode: b.signal(Mode::Default),
             workspace: b.signal(None),
             workspace_info: b.signal(BTreeMap::new()),
@@ -127,6 +135,7 @@ impl App {
             error: b.signal(None),
             creating: b.signal(false),
             title: b.signal(String::new()),
+            new_model: b.signal(model),
         };
         b.watch(
             move |r| r.get(compact),
@@ -560,7 +569,7 @@ impl App {
 
     fn create(&self, w: &mut WriteCx<'_>) {
         let title = w.get(self.title);
-        let model = w.get(self.model);
+        let model = w.get(self.new_model);
         let mode = w.get(self.mode);
         let workspace = w.get(self.workspace);
         if title.trim().is_empty() || model.trim().is_empty() {
@@ -668,6 +677,8 @@ pub(crate) fn root(
         })
         .on_command("octoii.new", move |w| {
             w.set(app.title, String::new());
+            let model = w.get(app.data.catalog).preferences.model().to_owned();
+            w.set(app.new_model, model);
             w.set(app.creating, true);
         })
         .on_command("octoii.commands", move |w| {
@@ -861,8 +872,8 @@ fn new_thread(b: &mut BuildCx<'_>, app: App) -> View {
                 move |w, title| w.set(app.title, title),
             );
             let model = b.binding(
-                move |r| r.get(app.model),
-                move |w, model| w.set(app.model, model),
+                move |r| r.get(app.new_model),
+                move |w, model| w.set(app.new_model, model),
             );
             col()
                 .gap(10.0)

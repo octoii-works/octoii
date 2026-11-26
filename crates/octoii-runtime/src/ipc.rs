@@ -12,6 +12,7 @@ use std::{
 use octoii_core::{
     agent::InboxItem,
     catalog::McpConfig,
+    llm::ReasoningEffort,
     permissions::Mode,
     stream::{LiveEnvelope, LiveEvent},
 };
@@ -96,6 +97,10 @@ pub enum Request {
     SaveSkill {
         title: String,
         body: String,
+    },
+    SetModelDefaults {
+        model: String,
+        reasoning: Option<ReasoningEffort>,
     },
 }
 
