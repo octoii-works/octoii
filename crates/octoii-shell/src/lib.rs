@@ -11,9 +11,10 @@ pub struct ParsedLine {
     pub ast: Vec<Command>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Command {
     pub words: Vec<String>,
+    pub environment: Vec<(String, String)>,
     pub redirects: Vec<Redirect>,
 }
 
@@ -36,54 +37,10 @@ pub struct Line;
 impl Line {
     pub fn read(source: &str) -> Result<ParsedLine, ParseError> {
         let tokens = lex(source)?;
-        let mut ast = Vec::new();
-        let mut command = Command {
-            words: Vec::new(),
-            redirects: Vec::new(),
+        let mut parser = Parser {
+            tokens: tokens.into_iter().peekable(),
         };
-        let mut depth = 0usize;
-        let mut tokens = tokens.into_iter().peekable();
-        while let Some(token) = tokens.next() {
-            match token {
-                Token::Word(word) => command.words.push(word),
-                Token::Redirect(operator) => {
-                    // A numeric word immediately preceding the operator is an fd.
-                    if command
-                        .words
-                        .last()
-                        .is_some_and(|word| word.bytes().all(|b| b.is_ascii_digit()))
-                    {
-                        command.words.pop();
-                    }
-                    let Some(Token::Word(target)) = tokens.next() else {
-                        return Err(ParseError::Syntax);
-                    };
-                    command.redirects.push(if operator.contains('>') {
-                        Redirect::Output(target)
-                    } else {
-                        Redirect::Input(target)
-                    });
-                }
-                Token::Open => {
-                    if !command.words.is_empty() {
-                        return Err(ParseError::Dynamic);
-                    }
-                    depth += 1;
-                }
-                Token::Close => {
-                    if depth == 0 {
-                        return Err(ParseError::Syntax);
-                    }
-                    depth -= 1;
-                    finish(&mut command, &mut ast)?;
-                }
-                Token::Separator => finish(&mut command, &mut ast)?,
-            }
-        }
-        if depth != 0 {
-            return Err(ParseError::Syntax);
-        }
-        finish(&mut command, &mut ast)?;
+        let ast = parser.list(End::Top)?;
         let commands = ast.iter().map(|c| c.words.join(" ")).collect();
         let patterns = ast.iter().map(pattern).collect();
         let is_read_only = !ast.is_empty() && ast.iter().all(read_only);
@@ -96,27 +53,157 @@ impl Line {
     }
 }
 
-fn finish(command: &mut Command, ast: &mut Vec<Command>) -> Result<(), ParseError> {
-    while command.words.first().is_some_and(|word| assignment(word)) {
-        command.words.remove(0);
+enum End {
+    Top,
+    Group,
+}
+struct Parser {
+    tokens: std::iter::Peekable<std::vec::IntoIter<Token>>,
+}
+impl Parser {
+    fn list(&mut self, end: End) -> Result<Vec<Command>, ParseError> {
+        let mut commands = Vec::new();
+        while matches!(self.tokens.peek(), Some(Token::Newline)) {
+            self.tokens.next();
+        }
+        loop {
+            let Some(token) = self.tokens.peek() else {
+                return match end {
+                    End::Top => Ok(commands),
+                    End::Group => Err(ParseError::Syntax),
+                };
+            };
+            if matches!(token, Token::Close) {
+                return match end {
+                    End::Top => Err(ParseError::Syntax),
+                    End::Group if commands.is_empty() => Err(ParseError::Syntax),
+                    End::Group => {
+                        self.tokens.next();
+                        Ok(commands)
+                    }
+                };
+            }
+            let mut term = if matches!(token, Token::Open) {
+                self.tokens.next();
+                let mut grouped = self.list(End::Group)?;
+                let redirects = self.redirects()?;
+                for command in &mut grouped {
+                    command.redirects.extend(redirects.clone());
+                }
+                grouped
+            } else {
+                vec![self.command()?]
+            };
+            commands.append(&mut term);
+            match self.tokens.peek() {
+                None => {
+                    return match end {
+                        End::Top => Ok(commands),
+                        End::Group => Err(ParseError::Syntax),
+                    };
+                }
+                Some(Token::Close) => continue,
+                Some(Token::Binary) => {
+                    self.tokens.next();
+                    while matches!(self.tokens.peek(), Some(Token::Newline)) {
+                        self.tokens.next();
+                    }
+                    if matches!(
+                        self.tokens.peek(),
+                        None | Some(Token::Close | Token::Sequence | Token::Binary)
+                    ) {
+                        return Err(ParseError::Syntax);
+                    }
+                }
+                Some(Token::Sequence | Token::Newline) => {
+                    self.tokens.next();
+                    while matches!(self.tokens.peek(), Some(Token::Newline)) {
+                        self.tokens.next();
+                    }
+                    if matches!(self.tokens.peek(), Some(Token::Sequence | Token::Binary)) {
+                        return Err(ParseError::Syntax);
+                    }
+                }
+                _ => return Err(ParseError::Syntax),
+            }
+        }
     }
-    if command.words.is_empty() {
-        if !command.redirects.is_empty() {
+    fn redirects(&mut self) -> Result<Vec<Redirect>, ParseError> {
+        let mut redirects = Vec::new();
+        while let Some(Token::Redirect(_)) = self.tokens.peek() {
+            let Some(Token::Redirect(operator)) = self.tokens.next() else {
+                unreachable!()
+            };
+            let Some(Token::Word(target)) = self.tokens.next() else {
+                return Err(ParseError::Syntax);
+            };
+            redirects.push(if operator.contains('>') {
+                Redirect::Output(target)
+            } else {
+                Redirect::Input(target)
+            });
+        }
+        Ok(redirects)
+    }
+    fn command(&mut self) -> Result<Command, ParseError> {
+        let mut command = Command::default();
+        while matches!(
+            self.tokens.peek(),
+            Some(Token::Word(_) | Token::Redirect(_))
+        ) {
+            if matches!(self.tokens.peek(), Some(Token::Redirect(_))) {
+                command.redirects.extend(self.redirects()?);
+            } else if let Some(Token::Word(word)) = self.tokens.next() {
+                if command.words.is_empty() && assignment(&word) {
+                    let (name, value) = word.split_once('=').unwrap();
+                    command.environment.push((name.into(), value.into()));
+                } else {
+                    command.words.push(word);
+                }
+            }
+        }
+        let Some(program) = command.words.first() else {
+            return Err(ParseError::Dynamic);
+        };
+        if program.contains(['$', '*', '?', '[', '='])
+            || program.chars().any(char::is_whitespace)
+            || matches!(
+                program.as_str(),
+                "if" | "then"
+                    | "elif"
+                    | "else"
+                    | "fi"
+                    | "for"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "esac"
+                    | "while"
+                    | "until"
+                    | "function"
+                    | "select"
+                    | "time"
+                    | "coproc"
+                    | "!"
+                    | "[["
+                    | "]]"
+            )
+        {
             return Err(ParseError::Dynamic);
         }
-        return Ok(());
+        Ok(command)
     }
-    if command.words[0].contains(['$', '*', '?', '[', '=']) {
-        return Err(ParseError::Dynamic);
+}
+
+impl Command {
+    pub fn has_safe_environment(&self) -> bool {
+        self.environment.iter().all(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "LANG" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES" | "TZ"
+            ) && !value.contains('$')
+        })
     }
-    ast.push(std::mem::replace(
-        command,
-        Command {
-            words: Vec::new(),
-            redirects: Vec::new(),
-        },
-    ));
-    Ok(())
 }
 
 fn assignment(word: &str) -> bool {
@@ -139,14 +226,23 @@ fn pattern(command: &Command) -> String {
     } else {
         words[0].clone()
     };
+    if words.get(1).is_some_and(|word| word.starts_with('-'))
+        && matches!(
+            words[0].as_str(),
+            "git" | "cargo" | "npm" | "pnpm" | "rustup"
+        )
+    {
+        return words.join(" ");
+    }
     format!("{prefix} *")
 }
 
 fn read_only(command: &Command) -> bool {
-    if command
-        .redirects
-        .iter()
-        .any(|r| matches!(r, Redirect::Output(_)))
+    if !command.has_safe_environment()
+        || command
+            .redirects
+            .iter()
+            .any(|r| matches!(r, Redirect::Output(_)))
         || command.words.iter().any(|w| w.contains('$'))
     {
         return false;
@@ -155,7 +251,12 @@ fn read_only(command: &Command) -> bool {
     match command.words[0].as_str() {
         "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "true" | "false" | "echo" | "printf"
         | "which" | "whoami" | "uname" => true,
-        "rg" | "grep" => !args.iter().any(|a| a == "--pre" || a.starts_with("--pre=")),
+        "rg" | "grep" => !args.iter().any(|a| {
+            a == "--pre"
+                || a.starts_with("--pre=")
+                || a == "--hostname-bin"
+                || a.starts_with("--hostname-bin=")
+        }),
         "find" => !args.iter().any(|a| {
             matches!(
                 a.as_str(),
@@ -189,7 +290,9 @@ fn read_only(command: &Command) -> bool {
 enum Token {
     Word(String),
     Redirect(String),
-    Separator,
+    Sequence,
+    Binary,
+    Newline,
     Open,
     Close,
 }
@@ -201,7 +304,9 @@ fn lex(source: &str) -> Result<Vec<Token>, ParseError> {
     let mut started = false;
     let mut quote = None;
     while let Some(ch) = chars.next() {
-        if ch == '`' || ch == '$' && matches!(chars.peek(), Some('(' | '{')) {
+        if quote != Some('\'')
+            && (ch == '`' || ch == '$' && matches!(chars.peek(), Some('(' | '{')))
+        {
             return Err(ParseError::Dynamic);
         }
         if let Some(q) = quote {
@@ -225,21 +330,41 @@ fn lex(source: &str) -> Result<Vec<Token>, ParseError> {
             }
             ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '(' | ')' | '<' | '>' => {
                 if started {
-                    tokens.push(Token::Word(std::mem::take(&mut word)));
+                    if !matches!(ch, '<' | '>') || !word.bytes().all(|b| b.is_ascii_digit()) {
+                        tokens.push(Token::Word(std::mem::take(&mut word)));
+                    } else {
+                        word.clear();
+                    }
                     started = false;
                 }
                 match ch {
                     '(' => tokens.push(Token::Open),
                     ')' => tokens.push(Token::Close),
-                    '|' | '&' | ';' | '\n' => {
-                        if matches!(ch, '|' | '&') && chars.peek() == Some(&ch) {
+                    '\n' => tokens.push(Token::Newline),
+                    ';' => tokens.push(Token::Sequence),
+                    '|' => {
+                        if chars.peek() == Some(&'|') {
                             chars.next();
                         }
-                        tokens.push(Token::Separator);
+                        tokens.push(Token::Binary);
+                    }
+                    '&' => {
+                        if chars.peek() == Some(&'&') {
+                            chars.next();
+                            tokens.push(Token::Binary);
+                        } else {
+                            tokens.push(Token::Sequence);
+                        }
                     }
                     '<' | '>' => {
                         let mut operator = ch.to_string();
+                        if chars.peek() == Some(&'(') {
+                            return Err(ParseError::Dynamic);
+                        }
                         if chars.peek() == Some(&ch) {
+                            operator.push(chars.next().unwrap());
+                        }
+                        if chars.peek() == Some(&'&') {
                             operator.push(chars.next().unwrap());
                         }
                         if ch == '<' && operator.len() > 1 {
@@ -256,7 +381,7 @@ fn lex(source: &str) -> Result<Vec<Token>, ParseError> {
                         break;
                     }
                 }
-                tokens.push(Token::Separator);
+                tokens.push(Token::Newline);
             }
             '{' | '}' => return Err(ParseError::Dynamic),
             _ => {
@@ -319,5 +444,35 @@ mod tests {
             assert!(Line::read(line).is_err(), "{line}");
         }
         assert!(Line::read("cat < input").unwrap().is_read_only);
+    }
+
+    #[test]
+    fn group_redirects_incomplete_operators_and_environment_are_conservative() {
+        for source in [
+            "git status &&",
+            "cat | | head",
+            "(cat) echo hi",
+            "()",
+            "cat;;ls",
+            "cat <(touch file)",
+            "X=rm",
+        ] {
+            assert!(Line::read(source).is_err(), "{source}");
+        }
+        assert!(!Line::read("(cat a | head) > output").unwrap().is_read_only);
+        assert!(!Line::read("PATH=/tmp git status").unwrap().is_read_only);
+        assert!(!Line::read("BASH_ENV=evil cat a").unwrap().is_read_only);
+        assert!(!Line::read("rg --hostname-bin=evil a").unwrap().is_read_only);
+        assert!(
+            Line::read("LANG=C git status &&\n cat < input")
+                .unwrap()
+                .is_read_only
+        );
+        assert_eq!(
+            Line::read("echo '$(literal)' # $(ignored)")
+                .unwrap()
+                .commands,
+            ["echo $(literal)"]
+        );
     }
 }

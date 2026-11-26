@@ -207,17 +207,23 @@ impl Capture {
         self.pump.lock().await.finish().await
     }
 
-    pub(crate) fn report(&self, result: &mut Value, stdout_offset: u64, stderr_offset: u64) {
+    pub(crate) fn report(
+        &self,
+        result: &mut Value,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Result<()> {
         result["stdout"] = self
             .stdout
             .lock()
-            .expect("stdout buffer mutex")
+            .map_err(Error::external)?
             .at(stdout_offset);
         result["stderr"] = self
             .stderr
             .lock()
-            .expect("stderr buffer mutex")
+            .map_err(Error::external)?
             .at(stderr_offset);
+        Ok(())
     }
 }
 

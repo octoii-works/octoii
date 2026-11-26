@@ -106,7 +106,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
     }
 
     async fn publish(&self, expected: RefHash, next: SignedRefHead) -> Result<CasOutcome> {
-        if next.parents.as_slice() != [expected] {
+        if !next.parents.contains(&expected) {
             return Err(EdgeError::Protocol(
                 "coordinated writes extend the authoritative head",
             ));
@@ -114,12 +114,19 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
         let mut hub = self.client.hub(self.mirror.id(), &self.credential).await?;
         let hash = next.hash()?;
         let snapshot = self.mirror.reader().snapshot_at(Some(next.clone())).await?;
-        // The parent is already authoritative. Stage the complete current
-        // tree and delta chain, then let the hub decide the one winning CAS.
+        // Siphon sorts merge parents by hash. The authoritative head must be
+        // among them, and every additional history must be durable before CAS.
         let ids: Vec<_> = self
             .mirror
             .reader()
-            .reachable_ids(&snapshot, 0)
+            .reachable_ids(
+                &snapshot,
+                if next.parents.len() > 1 {
+                    usize::MAX
+                } else {
+                    0
+                },
+            )
             .await?
             .into_iter()
             .collect();
@@ -200,6 +207,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
         scope: ScopeId,
         writer: siphon_store::DeviceId,
     ) -> siphon_store::Result<Option<SignedRefHead>> {
+        self.check_scope(scope)?;
         self.mirror
             .reader()
             .refs()
@@ -214,6 +222,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, W: WorkPo
         head: SignedRefHead,
         durability: Durability,
     ) -> siphon_store::Result<CasOutcome> {
+        self.check_scope(scope)?;
         self.mirror
             .reader()
             .refs()

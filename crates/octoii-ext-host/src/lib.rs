@@ -1,6 +1,5 @@
 //! Optional capabilities supplied by desktop and daemon hosts.
 pub mod browser;
-pub mod claude_code;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

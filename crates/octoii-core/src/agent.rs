@@ -14,7 +14,7 @@ use siphon_durable::{
 use siphon_store::StoreError;
 use thiserror::Error;
 
-pub use io::{drain_inbox, inbox_signal, read_timeline, submit_inbox};
+pub use io::{drain_inbox, forward_inbox, inbox_signal, read_timeline, submit_inbox};
 pub use types::*;
 
 use crate::compaction::{COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction};
@@ -206,6 +206,9 @@ impl<'a> Transition<'a> {
             InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => self.message(message),
             InboxItem::Cancel => self.cancel(),
             InboxItem::ResolveApproval(resolution) => self.resolve_approval(resolution),
+            InboxItem::Signal(_) => Err(AgentError::Invalid(
+                "relay envelopes must be forwarded as native signals",
+            )),
         }
     }
 
@@ -264,10 +267,10 @@ impl<'a> Transition<'a> {
                 }
             }
         }
-        if let Some(script) = self.state.active_script_state.take() {
-            if !cancelled.contains(&script.outer.call.id) {
-                self.cancelled_tool(script.outer.call.id, script.outer.call.name)?;
-            }
+        if let Some(script) = self.state.active_script_state.take()
+            && !cancelled.contains(&script.outer.call.id)
+        {
+            self.cancelled_tool(script.outer.call.id, script.outer.call.name)?;
         }
         self.state.queued_inputs.clear();
         self.state.wake_pending = false;
@@ -432,7 +435,7 @@ impl<'a> Transition<'a> {
                 self.advance_tools()
             }
             PendingEffectMeta::Tool { call_id, tool_name } => {
-                self.finish_tool(id, call_id, tool_name, outcome, policies, bounds, grants)
+                self.finish_tool(id, (call_id, tool_name), outcome, policies, bounds, grants)
             }
         }
     }
@@ -479,14 +482,21 @@ impl<'a> Transition<'a> {
             }
         };
         let mut ids = BTreeSet::new();
-        if response
-            .tool_calls
-            .iter()
-            .any(|call| call.id.is_empty() || !ids.insert(&call.id))
+        if response.tool_calls.len() > 32
+            || response.tool_calls.iter().any(|call| {
+                call.id.is_empty()
+                    || call.id.len() > 128
+                    || call.name.len() > 128
+                    || !ids.insert(&call.id)
+            })
         {
             return self.llm_failed("LLM response included empty or repeated tool call IDs".into());
         }
 
+        self.state.live_watermark = self
+            .state
+            .live_watermark
+            .max(response.live_watermark.unwrap_or(0));
         let calls = response.tool_calls.clone();
         self.append(ThreadEvent::AssistantTurn(response))?;
         if calls.is_empty() {
@@ -704,19 +714,17 @@ impl<'a> Transition<'a> {
     fn finish_tool(
         &mut self,
         id: EffectId,
-        call_id: String,
-        tool_name: String,
+        (call_id, tool_name): (String, String),
         outcome: EffectOutcome,
         policies: &BTreeMap<String, AgentToolPolicy>,
         bounds: &Bounds,
         grants: &Grants,
     ) -> Result<(), AgentError> {
-        if let EffectOutcome::Completed(bytes) = &outcome {
-            if let Ok(output) = decode::<ToolEffectOutput>(bytes) {
-                if let Some(yielded) = output.script {
-                    return self.suspend_script(yielded, policies, bounds, grants);
-                }
-            }
+        if let EffectOutcome::Completed(bytes) = &outcome
+            && let Ok(output) = decode::<ToolEffectOutput>(bytes)
+            && let Some(yielded) = output.script
+        {
+            return self.suspend_script(yielded, policies, bounds, grants);
         }
         if self
             .state
@@ -796,28 +804,26 @@ impl<'a> Transition<'a> {
             is_error,
             ..
         } = &event
+            && let Some(script) = &mut self.state.active_script_state
+            && let Some(id) = script.pending.remove(call_id)
         {
-            if let Some(script) = &mut self.state.active_script_state {
-                if let Some(id) = script.pending.remove(call_id) {
-                    let outer_call_id = script.outer.call.id.clone();
-                    let time_ms = script.now_ms;
-                    script.settled.push(Settled {
-                        call_id: id,
-                        time_ms,
-                        outcome: if *is_error {
-                            Err(output.to_string())
-                        } else {
-                            Ok(output.clone())
-                        },
-                    });
-                    return self.append(ThreadEvent::ScriptToolResult {
-                        outer_call_id,
-                        call_id: call_id.clone(),
-                        output: output.clone(),
-                        is_error: *is_error,
-                    });
-                }
-            }
+            let outer_call_id = script.outer.call.id.clone();
+            let time_ms = script.now_ms;
+            script.settled.push(Settled {
+                call_id: id,
+                time_ms,
+                outcome: if *is_error {
+                    Err(output.to_string())
+                } else {
+                    Ok(output.clone())
+                },
+            });
+            return self.append(ThreadEvent::ScriptToolResult {
+                outer_call_id,
+                call_id: call_id.clone(),
+                output: output.clone(),
+                is_error: *is_error,
+            });
         }
         self.append(event)
     }

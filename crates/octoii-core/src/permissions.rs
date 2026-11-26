@@ -93,10 +93,9 @@ impl Grants {
             }
             Effect::Runs { line, .. } => octoii_shell::Line::read(line).is_ok_and(|parsed| {
                 !parsed.commands.is_empty()
-                    && parsed
-                        .ast
-                        .iter()
-                        .all(|command| command.redirects.is_empty())
+                    && parsed.ast.iter().all(|command| {
+                        command.redirects.is_empty() && command.has_safe_environment()
+                    })
                     && parsed.commands.iter().all(|command| {
                         self.commands.iter().any(|pattern| {
                             let prefix = pattern.strip_suffix(" *").unwrap_or(pattern);
@@ -149,39 +148,32 @@ impl Bounds {
         } else {
             return false;
         };
-        let Ok(path) = resolved(&path) else {
+        let Some(path) = normalize(&path) else {
             return false;
         };
         self.workspace
             .iter()
             .chain(&self.places)
-            .any(|root| resolved(root).is_ok_and(|root| path.starts_with(root)))
+            .any(|root| normalize(root).is_some_and(|root| path.starts_with(root)))
     }
 }
 
-fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+/// Permission classification is pure. The executor's FD-bound PathPolicy
+/// resolves actual filesystem objects and rejects symlink escapes at execution.
+fn normalize(path: &Path) -> Option<PathBuf> {
     let mut normalized = PathBuf::new();
     for part in path.components() {
         match part {
             Component::ParentDir => {
-                normalized.pop();
+                if !normalized.pop() {
+                    return None;
+                }
             }
             Component::CurDir => {}
             _ => normalized.push(part),
         }
     }
-    if normalized.exists() {
-        return normalized.canonicalize();
-    }
-    let name = normalized
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("invalid path"))?;
-    Ok(resolved(
-        normalized
-            .parent()
-            .ok_or_else(|| std::io::Error::other("invalid path"))?,
-    )?
-    .join(name))
+    Some(normalized)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -314,5 +306,33 @@ mod tests {
             .unwrap(),
             Verdict::Go(Writes::Anywhere)
         );
+    }
+
+    #[test]
+    fn command_grants_cannot_hide_program_replacement_or_extra_effects() {
+        let grants = Grants {
+            commands: vec!["git status *".into()],
+            ..Default::default()
+        };
+        for line in [
+            "PATH=/tmp git status",
+            "BASH_ENV=evil git status",
+            "git status > outside",
+            "git status; rm file",
+            "git status &&",
+            "git status $(touch x)",
+        ] {
+            assert!(
+                !grants.cover(&Effect::Runs {
+                    line: line.into(),
+                    cwd: None
+                }),
+                "{line}"
+            );
+        }
+        assert!(grants.cover(&Effect::Runs {
+            line: "LANG=C git status --short".into(),
+            cwd: None
+        }));
     }
 }

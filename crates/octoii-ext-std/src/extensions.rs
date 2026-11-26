@@ -3,7 +3,7 @@ use crate::{BaseExtension, MemoryExtension, SkillsExtension, ToolRuntime};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::ToolDeclaration,
-    extension::{Extension, LocalFuture, Registrar, Tool, ToolAudience},
+    extension::{Extension, LocalFuture, Registrar, ThreadCleanup, Tool, ToolAudience},
     permissions::Effect,
 };
 use serde_json::Value;
@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 pub struct Bindings {
     tools: BTreeMap<String, Rc<dyn Tool>>,
     pub(crate) memory: Option<Rc<dyn crate::MemoryHost>>,
+    cleanup: Rc<dyn ThreadCleanup>,
 }
 impl Bindings {
     pub fn new<E, C, R, A, K, W>(
@@ -47,6 +48,7 @@ impl Bindings {
         Self {
             tools,
             memory: runtime.memory_host.clone(),
+            cleanup: Rc::new(ProcessCleanup(Rc::clone(&runtime))),
         }
     }
     pub(crate) fn named(&self, names: &[&str]) -> Vec<Rc<dyn Tool>> {
@@ -98,21 +100,15 @@ where
             ToolAudience::Working
         }
     }
-    fn exec<'a>(&'a self, input: ToolEffectInput) -> LocalFuture<'a, ToolEffectOutput> {
+    fn exec<'a>(
+        &'a self,
+        id: siphon_durable::EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
             Ok(self
                 .runtime
-                .run(
-                    &self.scope,
-                    siphon_durable::EffectId(
-                        *blake3::hash(input.call.id.as_bytes())
-                            .as_bytes()
-                            .first_chunk()
-                            .unwrap(),
-                    ),
-                    input,
-                    (self.clock)(),
-                )
+                .run(&self.scope, id, input, (self.clock)())
                 .await)
         })
     }
@@ -205,12 +201,49 @@ extension!(
     ["delegate"]
 );
 extension!(QuestionExtension, "question", "Ask the user", ["question"]);
-extension!(
-    TerminalExtension,
-    "terminal",
-    "Streaming terminals",
-    ["terminal"]
-);
+
+struct ProcessCleanup<E: Executor>(Rc<ToolRuntime<E>>);
+impl<E: Executor<Process: Send> + 'static> ThreadCleanup for ProcessCleanup<E> {
+    fn deleted<'a>(&'a self, _: &'a str) -> LocalFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .processes
+                .close_all()
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+pub struct TerminalExtension {
+    tools: Vec<Rc<dyn Tool>>,
+    cleanup: Rc<dyn ThreadCleanup>,
+}
+impl TerminalExtension {
+    pub fn new(bindings: &Bindings) -> Self {
+        Self {
+            tools: bindings.named(&["terminal"]),
+            cleanup: Rc::clone(&bindings.cleanup),
+        }
+    }
+}
+impl Extension for TerminalExtension {
+    fn name(&self) -> &str {
+        "terminal"
+    }
+    fn title(&self) -> &str {
+        "Streaming terminals"
+    }
+    fn description(&self) -> &str {
+        "Concurrent PTY I/O and lifecycle cleanup"
+    }
+    fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String> {
+        for tool in self.tools {
+            registrar.tool(tool)?;
+        }
+        registrar.on_thread_deleted(self.cleanup);
+        Ok(())
+    }
+}
 
 pub struct McpExtension {
     tools: Vec<Rc<dyn Tool>>,

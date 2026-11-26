@@ -43,7 +43,7 @@ pub struct Host<'a> {
     pub limits: Limits,
     pub seed: u64,
     /// Installs synchronous `search(query, limit?)`. The query holds up to 1024 UTF-8 bytes and may be empty to
-    /// list matches. The limit defaults to 5 and accepts integers from 1 through 20.
+    /// list matches. The limit defaults to 5 and clamps finite integers to 1 through 20.
     pub search: Option<&'a dyn Search>,
 }
 
@@ -90,7 +90,7 @@ pub struct Settlement<'a> {
 /// A script on an engine of its own.
 #[derive(Debug)]
 pub struct Script<'a> {
-    engine: NonNull<engine::Engine>,
+    engine: Option<NonNull<engine::Engine>>,
     // The engine keeps a pointer to this allocation while it is live.
     _search: Option<Rc<SearchBinding<'a>>>,
 }
@@ -102,10 +102,18 @@ impl<'a> Script<'a> {
     /// Starts `source`, JavaScript, as `host` says, its clock telling `time_ms` — milliseconds since 1970 — and runs it
     /// to where its first step leaves it.
     ///
-    /// # Panics
-    /// Where there is no memory for an engine.
+    /// Initialization that exceeds the memory budget returns a thrown memory error.
     #[must_use]
     pub fn start(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
+        if host.limits.memory_max == 0 {
+            return (
+                Self {
+                    engine: None,
+                    _search: None,
+                },
+                out_of_memory(),
+            );
+        }
         let functions: Vec<engine::Name> = host
             .functions
             .iter()
@@ -129,13 +137,16 @@ impl<'a> Script<'a> {
             )
         };
         let mut script = Self {
-            engine: NonNull::new(made).expect("memory for a script's engine"),
+            engine: NonNull::new(made),
             _search: search,
+        };
+        let Some(engine) = script.engine else {
+            return (script, out_of_memory());
         };
         // SAFETY: the engine is the script's, and the source outlives the call.
         let status = unsafe {
             engine::engine_run(
-                script.engine.as_ptr(),
+                engine.as_ptr(),
                 source.as_ptr().cast::<c_char>(),
                 source.len(),
                 time_ms,
@@ -148,8 +159,11 @@ impl<'a> Script<'a> {
     /// Runs it on, its clock telling `time_ms`, until it waits on calls, returns, throws or spends its steps. A script
     /// that came to an end stays as it ended.
     pub fn resume(&mut self, time_ms: i64) -> Progress {
+        let Some(engine) = self.engine else {
+            return out_of_memory();
+        };
         // SAFETY: the engine is the script's.
-        let status = unsafe { engine::engine_step(self.engine.as_ptr(), time_ms) };
+        let status = unsafe { engine::engine_step(engine.as_ptr(), time_ms) };
         self.progress_of(status)
     }
 
@@ -158,17 +172,20 @@ impl<'a> Script<'a> {
     ///
     /// # Errors
     /// `NoSuchCall` where the script waits on no call of that id.
-    pub fn resolve(&mut self, id: u32, outcome: Result<&str, &str>) -> Result<(), NoSuchCall> {
-        let (ok, text) = match outcome {
-            Ok(json) => (1, json),
-            Err(message) => (0, message),
+    fn resolve(&mut self, id: u32, outcome: Result<&str, &str>) -> Result<(), NoSuchCall> {
+        let Some(engine) = self.engine else {
+            return Err(NoSuchCall);
+        };
+        let (status, text) = match outcome {
+            Ok(json) => (engine::SettlementStatus::Fulfilled, json),
+            Err(message) => (engine::SettlementStatus::Rejected, message),
         };
         // SAFETY: the engine is the script's, and the text outlives the call, which copies it.
         let settled = unsafe {
             engine::engine_settle(
-                self.engine.as_ptr(),
+                engine.as_ptr(),
                 id,
-                ok,
+                status,
                 text.as_ptr().cast::<c_char>(),
                 text.len(),
             )
@@ -186,6 +203,18 @@ impl<'a> Script<'a> {
         settlements: &[Settlement<'_>],
         time_ms: i64,
     ) -> Result<Progress, NoSuchCall> {
+        let mut seen = std::collections::BTreeSet::new();
+        for settlement in settlements {
+            let Some(engine) = self.engine else {
+                return Err(NoSuchCall);
+            };
+            // SAFETY: this only inspects the live engine's pending-call list.
+            if !seen.insert(settlement.id)
+                || unsafe { engine::engine_has_call(engine.as_ptr(), settlement.id) } == 0
+            {
+                return Err(NoSuchCall);
+            }
+        }
         for settlement in settlements {
             self.resolve(settlement.id, settlement.outcome)?;
         }
@@ -195,10 +224,13 @@ impl<'a> Script<'a> {
     /// The lines it wrote to its console since they were last taken.
     pub fn output(&mut self) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
+        let Some(engine) = self.engine else {
+            return lines;
+        };
         // SAFETY: the engine is the script's; `push_text` is handed `lines`, which outlives the call.
         unsafe {
             engine::engine_output(
-                self.engine.as_ptr(),
+                engine.as_ptr(),
                 push_text,
                 (&raw mut lines).cast::<c_void>(),
             )
@@ -209,10 +241,13 @@ impl<'a> Script<'a> {
     /// Image blocks explicitly emitted by the script, as JSON snapshots.
     pub fn images(&mut self) -> Vec<String> {
         let mut images = Vec::new();
+        let Some(engine) = self.engine else {
+            return images;
+        };
         // SAFETY: the engine is live and the callback receives the vector for this call only.
         unsafe {
             engine::engine_images(
-                self.engine.as_ptr(),
+                engine.as_ptr(),
                 push_text,
                 (&raw mut images).cast::<c_void>(),
             )
@@ -224,11 +259,15 @@ impl<'a> Script<'a> {
     #[must_use]
     pub fn steps(&self) -> u64 {
         // SAFETY: the engine is the script's.
-        unsafe { engine::engine_steps(self.engine.as_ptr()) }
+        self.engine
+            .map_or(0, |engine| unsafe { engine::engine_steps(engine.as_ptr()) })
     }
 
     fn progress_of(&mut self, status: i32) -> Progress {
-        let engine = self.engine.as_ptr();
+        let Some(engine) = self.engine else {
+            return out_of_memory();
+        };
+        let engine = engine.as_ptr();
         match status {
             engine::WAITING => {
                 let mut calls: Vec<Call> = Vec::new();
@@ -266,8 +305,18 @@ impl<'a> Script<'a> {
 impl Drop for Script<'_> {
     fn drop(&mut self) {
         // SAFETY: the engine is the script's, and freed once, here.
-        unsafe { engine::engine_free(self.engine.as_ptr()) };
+        if let Some(engine) = self.engine {
+            unsafe { engine::engine_free(engine.as_ptr()) };
+        }
     }
+}
+
+fn out_of_memory() -> Progress {
+    Progress::Threw(Thrown {
+        name: "OutOfMemory".into(),
+        message: "script runtime exceeds its memory budget".into(),
+        stack: String::new(),
+    })
 }
 
 unsafe extern "C" fn search_host(
@@ -359,7 +408,7 @@ mod tests {
     //! Scripts on their engines: calls made and settled, values returned, errors thrown, steps spent, and a clock and
     //! random numbers that are the host's, so a replay runs alike.
 
-    use super::{Call, Host, Limits, NoSuchCall, Progress, Script, Search, Thrown};
+    use super::{Call, Host, Limits, NoSuchCall, Progress, Script, Search, Settlement, Thrown};
 
     /// The time a test's scripts start at: 2026-11-05, 00:00 UTC.
     const TIME: i64 = 1_793_836_800_000;
@@ -473,14 +522,16 @@ return search('', limit);";
         ] {
             assert_eq!(thrown(run(source)).name, "TypeError", "{source}");
         }
+        assert_eq!(
+            run("return [search('',0)[0].limit,search('',200)[0].limit];"),
+            Progress::Returned(Some("[1,20]".into()))
+        );
         for source in [
             "search('é'.repeat(513))",
             "search('x'.repeat(1025))",
             "search('', NaN)",
             "search('', Infinity)",
-            "search('', 0)",
             "search('', 1.5)",
-            "search('', 21)",
         ] {
             let error = thrown(run(source));
             assert_eq!(error.name, "RangeError", "{source}");
@@ -789,5 +840,49 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
         ] {
             assert_eq!(thrown(ran(code)).name, "TypeError", "{code}");
         }
+    }
+    #[test]
+    fn tiny_memory_and_invalid_settlement_batches_return_errors_without_partial_progress() {
+        let limits = Limits {
+            memory_max: 0,
+            ..Default::default()
+        };
+        let (mut empty, progress) = Script::start("return 1;", &host(&[], limits), TIME);
+        assert!(matches!(progress, Progress::Threw(_)));
+        assert_eq!(empty.resume(TIME), progress);
+        let host = host(&["t.get"], Limits::default());
+        let (mut script, progress) = Script::start("return await host.t.get({});", &host, TIME);
+        let Progress::Waiting(calls) = progress else {
+            panic!("not waiting")
+        };
+        let id = calls[0].id;
+        assert_eq!(
+            script.settle(
+                &[
+                    Settlement {
+                        id,
+                        outcome: Ok("1")
+                    },
+                    Settlement {
+                        id: id + 999,
+                        outcome: Ok("2")
+                    }
+                ],
+                TIME
+            ),
+            Err(NoSuchCall)
+        );
+        assert_eq!(
+            script
+                .settle(
+                    &[Settlement {
+                        id,
+                        outcome: Ok("3")
+                    }],
+                    TIME
+                )
+                .unwrap(),
+            Progress::Returned(Some("3".into()))
+        );
     }
 }

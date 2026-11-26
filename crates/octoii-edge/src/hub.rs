@@ -4,18 +4,18 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
 use siphon_db::sync::{MAX_SYNC_FRAME_LEN, SyncFrame, TransferId, TransferPlan, WireChunk};
 use siphon_store::{
-    AuthVerifier, AuthorizedRefStore, CasOutcome, ChunkId, ChunkStore, CipherSuite, DeviceRoster,
-    Durability, Permission, RefHash, RefStore, ScopeId, SignedRefHead, StoreError,
+    AuthVerifier, AuthorizedRefStore, CasOutcome, ChunkId, ChunkStore, CipherSuite, DeviceId,
+    DeviceRoster, Durability, Permission, RefHash, RefStore, ScopeId, SignedRefHead, StoreError,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use siphon_store::{DeviceId, HlcTimestamp, Lease};
+use siphon_store::{HlcTimestamp, Lease};
 
 use crate::{EdgeError, Result};
 
 pub(crate) const MAX_MESSAGE: usize = MAX_SYNC_FRAME_LEN + 4096;
 const MAX_CLOCK_SKEW_MS: u64 = 60_000;
 const REQUEST_DOMAIN: &str = "octoii/v2/hub-request";
-// Siphon v0.0.1 seals a 64-byte ChunkCap with a 12-byte nonce and a 16-byte tag.
+// Siphon v0.0.3 seals a 64-byte ChunkCap with a 12-byte nonce and a 16-byte tag.
 const SEALED_COMMIT_CAP_LEN: usize = 92;
 
 #[derive(Clone)]
@@ -159,8 +159,10 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         let scope = proof.scope_id;
         let op = message.get_u8();
         let permission = match op {
-            GET_HEAD | FRAME | GET_CHUNK | HAS_CHUNKS | GET_REF_HISTORY => Permission::Read,
-            CAS_HEAD | PUT_CHUNK => Permission::Write,
+            GET_HEAD | GET_BRANCH | FRAME | GET_CHUNK | HAS_CHUNKS | GET_REF_HISTORY => {
+                Permission::Read
+            }
+            CAS_HEAD | CAS_BRANCH | PUT_CHUNK => Permission::Write,
             _ => return Err(EdgeError::Protocol("unknown hub operation")),
         };
         let _membership = self.membership.read().await;
@@ -179,6 +181,23 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
                     .into())
             }
             CAS_HEAD => self.cas_head(scope, message, clock).await,
+            GET_BRANCH => {
+                let writer = DeviceId(
+                    message
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| EdgeError::Protocol("branch writer must be 32 bytes"))?,
+                );
+                Ok(self
+                    .store
+                    .get_branch_ref(scope, writer)
+                    .await?
+                    .map(|head| head.encode())
+                    .transpose()?
+                    .unwrap_or_default()
+                    .into())
+            }
+            CAS_BRANCH => self.cas_branch(scope, proof.writer, message).await,
             GET_REF_HISTORY => self.history(scope, &message).await,
             FRAME => self.sync_frame(scope, SyncFrame::decode(message)?).await,
             PUT_CHUNK => {
@@ -232,26 +251,41 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         Ok(Bytes::new())
     }
 
+    async fn cas_branch(&self, scope: ScopeId, writer: DeviceId, body: Bytes) -> Result<Bytes> {
+        let (expected, head) = decode_cas(body)?;
+        if head.writer != writer
+            || head.scope_id != scope
+            || head.commit_cap_enc.len() != SEALED_COMMIT_CAP_LEN
+        {
+            return Err(EdgeError::Unauthorized);
+        }
+        head.validate_detached()?;
+        self.store
+            .auth
+            .verify_head(scope, &head, Permission::Write)
+            .map_err(|_| EdgeError::Unauthorized)?;
+        let encoded = Bytes::from(head.encode()?);
+        self.store
+            .store
+            .put_batch(&[(ChunkId::of(&encoded), encoded)], Durability::FullSync)
+            .await?;
+        match self
+            .store
+            .cas_branch_ref(scope, expected, head, Durability::FullSync)
+            .await?
+        {
+            CasOutcome::Committed(_) => Ok(Bytes::new()),
+            CasOutcome::Conflict { .. } => Err(EdgeError::Conflict),
+        }
+    }
+
     async fn cas_head(
         &self,
         scope: ScopeId,
-        mut body: Bytes,
+        body: Bytes,
         clock: &impl Fn() -> Result<u64>,
     ) -> Result<Bytes> {
-        let expected = match body.first() {
-            Some(0) => {
-                body.advance(1);
-                None
-            }
-            Some(1) if body.len() >= 33 => {
-                body.advance(1);
-                Some(RefHash(
-                    body.split_to(32)[..].try_into().expect("32-byte hash"),
-                ))
-            }
-            _ => return Err(EdgeError::Protocol("invalid head CAS expectation")),
-        };
-        let head = SignedRefHead::decode(&body)?;
+        let (expected, head) = decode_cas(body)?;
         if head.commit_cap_enc.len() != SEALED_COMMIT_CAP_LEN {
             return Err(EdgeError::Protocol("invalid encrypted commit capability"));
         }
@@ -369,11 +403,16 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
         if scope != transfer.scope {
             return Err(EdgeError::Unauthorized);
         }
-        let head = self
-            .store
-            .get_ref(scope)
-            .await?
-            .ok_or(EdgeError::Conflict)?;
+        if let Some(head) = self.store.get_ref(scope).await?
+            && head.hash()? == transfer.head
+        {
+            return Ok(head);
+        }
+        let encoded = self.history(scope, &transfer.head.0).await?;
+        if encoded.is_empty() {
+            return Err(EdgeError::Conflict);
+        }
+        let head = SignedRefHead::decode(&encoded)?;
         if head.hash()? != transfer.head {
             return Err(EdgeError::Conflict);
         }
@@ -381,7 +420,25 @@ impl<S: ChunkStore + RefStore, A: AuthVerifier> SyncHubHandler<S, A> {
     }
 }
 
-// Siphon v0.0.1 wire chunks advertise their version and cipher suite before ciphertext.
+fn decode_cas(mut body: Bytes) -> Result<(Option<RefHash>, SignedRefHead)> {
+    let expected = match body.first() {
+        Some(0) => {
+            body.advance(1);
+            None
+        }
+        Some(1) if body.len() >= 33 => {
+            body.advance(1);
+            Some(RefHash(
+                body.split_to(32)[..].try_into().expect("32-byte hash"),
+            ))
+        }
+        _ => return Err(EdgeError::Protocol("invalid head CAS expectation")),
+    };
+    let head = SignedRefHead::decode(&body)?;
+    Ok((expected, head))
+}
+
+// Siphon v0.0.3 wire chunks advertise their version and cipher suite before ciphertext.
 pub(crate) fn check_encrypted_chunk(wire: &[u8]) -> Result<()> {
     let Some(&[1, suite]) = wire.first_chunk() else {
         return Err(EdgeError::Protocol("invalid Siphon ciphertext header"));
@@ -392,6 +449,8 @@ pub(crate) fn check_encrypted_chunk(wire: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const GET_BRANCH: u8 = 7;
+pub(crate) const CAS_BRANCH: u8 = 8;
 pub(crate) const GET_HEAD: u8 = 0;
 pub(crate) const CAS_HEAD: u8 = 1;
 pub(crate) const FRAME: u8 = 2;

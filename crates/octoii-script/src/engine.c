@@ -8,6 +8,7 @@
  * kept as it comes to it, and handed to the host through the functions it gives, which copy what they are given.
  */
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,8 +163,10 @@ static JSValue search_catalog(JSContext *context, JSValueConst this_value, int a
   if (argc > 1 && !JS_IsUndefined(argv[1])) {
     if (!JS_IsNumber(argv[1])) return JS_ThrowTypeError(context, "search limit must be a number");
     if (JS_ToFloat64(context, &limit, argv[1])) return JS_EXCEPTION;
-    if (!(limit >= 1 && limit <= MAX_LIMIT) || limit != (size_t)limit)
-      return JS_ThrowRangeError(context, "search limit must be an integer from 1 through 20");
+    if (!isfinite(limit) || trunc(limit) != limit)
+      return JS_ThrowRangeError(context, "search limit must be a finite integer");
+    if (limit < 1) limit = 1;
+    if (limit > MAX_LIMIT) limit = MAX_LIMIT;
   }
   /* A string's UTF-8 cannot be shorter than its UTF-16 length. Reject long strings before converting them. */
   int64_t units = 0;
@@ -563,9 +566,17 @@ void engine_calls(Engine *engine, EngineCallFn *each, void *to) {
   }
 }
 
-/* Settles call `id`: with the JSON `text` where `ok`, else rejected with an Error whose message is `text`. 0, or -1
+typedef enum { SETTLEMENT_REJECTED = 0, SETTLEMENT_FULFILLED = 1 } SettlementStatus;
+
+/* Tests a pending call without consuming its notification. */
+int engine_has_call(const Engine *engine, uint32_t id) {
+  for (const Call *call = engine->calls; call; call = call->next) if (call->id == id) return 1;
+  return 0;
+}
+
+/* Settles call `id`: with JSON `text` when fulfilled, else rejected with an Error whose message is `text`. 0, or -1
    where the script waits on no such call. */
-int engine_settle(Engine *engine, uint32_t id, int ok, const char *text, size_t len) {
+int engine_settle(Engine *engine, uint32_t id, SettlementStatus status, const char *text, size_t len) {
   Call *previous = NULL;
   Call *call = engine->calls;
   while (call && call->id != id) previous = call, call = call->next;
@@ -576,17 +587,17 @@ int engine_settle(Engine *engine, uint32_t id, int ok, const char *text, size_t 
   JSContext *context = engine->context;
   JS_UpdateStackTop(engine->runtime);
   JSValue value;
-  if (ok) {
+  if (status == SETTLEMENT_FULFILLED) {
     value = parse_json(context, text, len, "settled");
     if (JS_IsException(value)) {
       value = JS_GetException(context);
-      ok = 0;
+      status = SETTLEMENT_REJECTED;
     }
   } else {
     value = JS_NewError(context);
     JS_SetPropertyStr(context, value, "message", JS_NewStringLen(context, text, len));
   }
-  JSValue settled = JS_Call(context, ok ? call->resolve : call->reject, JS_UNDEFINED, 1, (JSValueConst *)&value);
+  JSValue settled = JS_Call(context, status == SETTLEMENT_FULFILLED ? call->resolve : call->reject, JS_UNDEFINED, 1, (JSValueConst *)&value);
   JS_FreeValue(context, settled);
   JS_FreeValue(context, value);
   JS_FreeValue(context, call->resolve);

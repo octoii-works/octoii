@@ -66,9 +66,13 @@ impl Extension for GitExtension {
     }
 }
 impl Teller for GitExtension {
-    fn tell<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+    fn tell<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
-            let status = git(&self.root, &["status", "--short", "--branch"]).await?;
+            let status = git(
+                context.workspace.unwrap_or(&self.root),
+                &["status", "--short", "--branch"],
+            )
+            .await?;
             Ok(vec![Section {
                 order: 30,
                 name: "repository".into(),
@@ -143,4 +147,67 @@ async fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn worktrees_are_prepared_contextualized_and_cleaned_without_a_model_git_tool() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        tokio::fs::create_dir(&root).await.unwrap();
+        git(&root, &["init"]).await.unwrap();
+        tokio::fs::write(root.join("file.txt"), "before\n")
+            .await
+            .unwrap();
+        git(&root, &["add", "file.txt"]).await.unwrap();
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Octoii test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        )
+        .await
+        .unwrap();
+        let extension = GitExtension::new(root.clone());
+        let mut registrar = Registrar::default();
+        Box::new(extension.clone()).build(&mut registrar).unwrap();
+        let worktree = registrar.prepare_workspace("thread", &root).await.unwrap();
+        assert_ne!(worktree, root);
+        assert!(worktree.join(".git").is_file());
+        assert!(registrar.tools.is_empty());
+        tokio::fs::write(worktree.join("file.txt"), "after\n")
+            .await
+            .unwrap();
+        let context = registrar
+            .context(&Context {
+                thread_id: "thread",
+                workspace: Some(&worktree),
+            })
+            .await
+            .unwrap();
+        assert!(context.contains("file.txt"));
+        assert!(registrar.thread_deleted("thread").await.is_err());
+        let view = GitExtension::new(worktree.clone())
+            .diff_view("diff".into())
+            .await
+            .unwrap();
+        assert!(
+            matches!(view.content,ViewPayload::Target(ViewTarget::Diff {new:Some(patch),..}) if patch.contains("+after"))
+        );
+        tokio::fs::write(worktree.join("file.txt"), "before\n")
+            .await
+            .unwrap();
+        registrar.thread_deleted("thread").await.unwrap();
+        assert!(!worktree.exists());
+    }
 }

@@ -38,6 +38,12 @@ pub(crate) enum SearchStatus {
     Failed,
 }
 
+#[repr(C)]
+pub(crate) enum SettlementStatus {
+    Rejected,
+    Fulfilled,
+}
+
 pub(crate) type SearchFn = unsafe extern "C" fn(
     binding: *const c_void,
     query: *const c_char,
@@ -83,10 +89,11 @@ unsafe extern "C" {
     ) -> c_int;
     pub(crate) fn engine_step(engine: *mut Engine, time: i64) -> c_int;
     pub(crate) fn engine_calls(engine: *mut Engine, each: CallFn, to: *mut c_void);
+    pub(crate) fn engine_has_call(engine: *const Engine, id: u32) -> c_int;
     pub(crate) fn engine_settle(
         engine: *mut Engine,
         id: u32,
-        ok: c_int,
+        status: SettlementStatus,
         text: *const c_char,
         len: usize,
     ) -> c_int;

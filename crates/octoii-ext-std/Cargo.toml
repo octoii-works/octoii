@@ -30,7 +30,7 @@ siphon-store.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 time = { version = "0.3", features = ["parsing"] }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "fs"] }
 url = "2.5"
 
 [dev-dependencies]

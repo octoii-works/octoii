@@ -41,6 +41,44 @@ impl LocalProfile {
         Ok(())
     }
 
+    pub(crate) async fn route_signal(
+        &self,
+        signal: siphon_durable::RoutedSignal,
+        hub: Option<&EdgeSyncClient>,
+    ) -> Result<()> {
+        let target = signal.target;
+        self.thread(&hex::encode(target.0)).await?;
+        let item = octoii_core::agent::InboxItem::Signal(
+            octoii_core::agent::InboxSignal::from_routed(&signal)?,
+        );
+        let local = self.scope(target)?;
+        match hub {
+            Some(client) => {
+                self.sync_scope(client, &local, &thread_policies()).await?;
+                let scope = self.execution_scope(target, Some(client))?;
+                octoii_core::agent::submit_inbox(&scope, self.timestamp(), &item).await?;
+                let authority = self.scope_authority(target)?;
+                let credential = HubCredential::new(
+                    self.sync_signer(),
+                    Some(authority.roster.id()?),
+                    authority.roster.key_epoch,
+                );
+                client
+                    .publish_proposal(
+                        &local,
+                        &credential,
+                        &authority.membership,
+                        async |snapshot| blob_references(&local, snapshot).await,
+                    )
+                    .await?;
+            }
+            None => {
+                octoii_core::agent::submit_inbox(&local, self.timestamp(), &item).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn sync_scope(
         &self,
         client: &EdgeSyncClient,
@@ -62,6 +100,31 @@ impl LocalProfile {
                 async |snapshot| blob_references(scope, snapshot).await,
             )
             .await?;
+        client
+            .publish_proposal(
+                scope,
+                &credential,
+                &authority.membership,
+                async |snapshot| blob_references(scope, snapshot).await,
+            )
+            .await?;
+        let snapshot = scope.reader().snapshot().await?;
+        if snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
+            lease.owner == self.device_id() && self.timestamp() < lease.expires_at
+        }) {
+            let coordinated = self.execution_scope(scope.id(), Some(client))?;
+            let writers = roster.devices.keys().copied().collect::<Vec<_>>();
+            client
+                .merge_proposals(
+                    &coordinated,
+                    &credential,
+                    (&authority.verifier, &authority.membership),
+                    &writers,
+                    self.commit_time(&snapshot)?,
+                    policies,
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -85,6 +148,18 @@ impl LocalProfile {
             .files
             .get(path)
             .ok_or_else(|| Error::UnknownArtifactFile(path.into()))?;
+        self.read_blob_range(scope.id(), &file.blob, range, hub)
+            .await
+    }
+
+    pub async fn read_blob_range(
+        &self,
+        scope_id: siphon_store::ScopeId,
+        cap: &BlobCap,
+        range: (u64, usize),
+        hub: Option<&EdgeSyncClient>,
+    ) -> Result<Bytes> {
+        let scope = self.scope(scope_id)?;
         let (offset, limit) = range;
         let authority = self.scope_authority(scope.id())?;
         let roster = &authority.roster;
@@ -95,7 +170,7 @@ impl LocalProfile {
                 continue;
             };
             let store = BlobStore::new(scope.reader().chunks(), &crypto);
-            match store.read_range(&file.blob, offset, limit).await {
+            match store.read_range(cap, offset, limit).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(DbError::Store(StoreError::MissingChunk(id))) => {
                     let hub = hub.ok_or(StoreError::MissingChunk(id))?;
@@ -107,10 +182,7 @@ impl LocalProfile {
                     let access = hub
                         .blob_access(scope.id(), &credential, scope.reader().chunks())
                         .await?;
-                    match access
-                        .read_blob_range(&file.blob, &crypto, offset, limit)
-                        .await
-                    {
+                    match access.read_blob_range(cap, &crypto, offset, limit).await {
                         Ok(bytes) => return Ok(bytes),
                         Err(EdgeError::Database(error)) if wrong_epoch(&error) => {
                             previous_error = error
@@ -138,6 +210,17 @@ async fn blob_references(
     snapshot: &ScopeSnapshot,
 ) -> octoii_edge::Result<Vec<BlobCap>> {
     let mut blobs = Vec::new();
+    if let Some(value) = scope
+        .reader()
+        .get(snapshot, octoii_core::schema::STATE)
+        .await?
+    {
+        let state: octoii_core::agent::AgentState =
+            decode(value.as_ref()).map_err(|_| EdgeError::Protocol("invalid agent state"))?;
+        if let Some(script) = state.active_script_state {
+            blobs.push(script.catalog);
+        }
+    }
     for raw in scope
         .reader()
         .range(snapshot, KeyRange::prefix(b"a/"))
@@ -155,28 +238,55 @@ async fn blob_references(
                 octoii_core::agent::AgentError::Db(error) => EdgeError::Database(error),
                 _ => EdgeError::Protocol("invalid thread timeline"),
             })?;
+    let mut parts = Vec::new();
     for (_, event) in timeline {
-        if let ThreadEvent::UserMessage { parts, .. } = event {
-            blobs.extend(parts.into_iter().filter_map(|part| {
-                match part {
-                    MessagePart::ViewRef(reference) => match reference.evidence {
-                        ViewEvidence::Snapshot { blob, .. } => Some(blob),
-                        ViewEvidence::Text { .. } => None,
-                    },
-                    MessagePart::Content(
-                        octoii_core::llm::InputContent::InputImage { file, .. }
-                        | octoii_core::llm::InputContent::InputFile { file },
-                    ) => file
-                        .reference
-                        .strip_prefix("blob:")
-                        .and_then(|text| hex::decode(text).ok())
-                        .and_then(|bytes| BlobCap::decode(&bytes).ok()),
-                    MessagePart::Content(_) | MessagePart::Text(_) => None,
-                }
-            }));
+        if let ThreadEvent::UserMessage { parts: message, .. } = event {
+            parts.extend(message);
+        }
+    }
+    for bytes in scope
+        .reader()
+        .range(snapshot, KeyRange::prefix(octoii_core::schema::INBOX))
+        .await?
+        .into_values()
+    {
+        let item = decode(&bytes).map_err(|_| EdgeError::Protocol("invalid inbox item"))?;
+        if let octoii_core::agent::InboxItem::SubmitMessage(message)
+        | octoii_core::agent::InboxItem::Steer(message) = item
+        {
+            parts.extend(message.parts);
+        }
+    }
+    for part in parts {
+        if let Some(cap) = part_blob(part)? {
+            blobs.push(cap);
         }
     }
     Ok(blobs)
+}
+
+fn part_blob(part: MessagePart) -> octoii_edge::Result<Option<BlobCap>> {
+    match part {
+        MessagePart::ViewRef(reference) => Ok(match reference.evidence {
+            ViewEvidence::Snapshot { blob, .. } => Some(blob),
+            ViewEvidence::Text { .. } => None,
+        }),
+        MessagePart::Content(
+            octoii_core::llm::InputContent::InputImage { file, .. }
+            | octoii_core::llm::InputContent::InputFile { file },
+        ) => {
+            let reference = file
+                .reference
+                .strip_prefix("blob:")
+                .ok_or(EdgeError::Protocol(
+                    "file needs an encrypted blob capability",
+                ))?;
+            let encoded = hex::decode(reference)
+                .map_err(|_| EdgeError::Protocol("invalid blob capability"))?;
+            Ok(Some(BlobCap::decode(&encoded)?))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -358,5 +468,241 @@ mod tests {
             result = tokio::time::timeout(std::time::Duration::from_secs(20), Box::pin(exercise)) => result.unwrap(),
             failure = Box::pin(serve_sync_tcp(listener, &hub)) => panic!("hub stopped: {failure:?}"),
         }
+    }
+    #[tokio::test]
+    async fn hub_relays_foreign_leased_offline_inbox_and_three_profiles_converge() {
+        use octoii_core::agent::{AgentMachine, InboxItem, UserMessage, drain_inbox};
+        use octoii_core::llm::{FileRef, InputContent};
+        use octoii_core::schema::{INBOX, STATE, thread_policies};
+        use octoii_edge::HubRosterVerifier;
+        use siphon_durable::{DurableEngine, EffectId, EffectRunner, Step};
+        use siphon_store::ScopeId;
+        use std::num::NonZeroU64;
+        struct NoEffects;
+        impl EffectRunner for NoEffects {
+            async fn run(
+                &self,
+                _: ScopeId,
+                _: EffectId,
+                kind: Bytes,
+                _: Bytes,
+            ) -> std::result::Result<Bytes, Bytes> {
+                assert_eq!(kind.as_ref(), octoii_core::agent::LLM_EFFECT_KIND);
+                Ok(encode(&octoii_core::llm::LlmResponse {
+                    text: "drained".into(),
+                    ..Default::default()
+                })
+                .unwrap())
+            }
+        }
+        let mac_dir = tempfile::tempdir().unwrap();
+        let phone_dir = tempfile::tempdir().unwrap();
+        let vps_dir = tempfile::tempdir().unwrap();
+        let hub_dir = tempfile::tempdir().unwrap();
+        let mut mac = LocalProfile::init(mac_dir.path()).await.unwrap();
+        let thread = mac
+            .create_thread(NewThread {
+                title: "offline branch".into(),
+                model: "unconfigured/model".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        let phone_request =
+            LocalProfile::device_request(phone_dir.path(), "iPhone".into()).unwrap();
+        let vps_request = LocalProfile::device_request(vps_dir.path(), "VPS".into()).unwrap();
+        mac.add_device(&phone_request).await.unwrap();
+        let vps_grant = mac.add_device(&vps_request).await.unwrap();
+        let phone = LocalProfile::join(
+            phone_dir.path(),
+            mac.export_device(phone_request.device).unwrap(),
+            mac.authority_id(),
+        )
+        .await
+        .unwrap();
+        let vps = LocalProfile::join(vps_dir.path(), vps_grant, mac.authority_id())
+            .await
+            .unwrap();
+        let authority = ed25519_dalek::VerifyingKey::from_bytes(&mac.authority_id().0).unwrap();
+        let hub = SyncHubHandler::with_rosters(
+            MemStore::new(),
+            HubRosterVerifier::open(hub_dir.path(), authority, []).unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = EdgeSyncClient::tcp(listener.local_addr().unwrap());
+        let exercise = async {
+            for roster in mac.current_rosters().unwrap() {
+                client.publish_roster(&roster).await.unwrap();
+            }
+            mac.sync(&client).await.unwrap();
+            phone.sync(&client).await.unwrap();
+            vps.sync(&client).await.unwrap();
+            let scope = mac.execution_scope(thread.scope_id, Some(&client)).unwrap();
+            let mut engine = DurableEngine::new(
+                &scope,
+                AgentMachine::default(),
+                mac.clock(),
+                NoEffects,
+                NonZeroU64::new(60_000).unwrap(),
+            );
+            assert_eq!(engine.acquire().await.unwrap(), Some(1));
+            phone.sync(&client).await.unwrap();
+            vps.sync(&client).await.unwrap();
+            let phone_scope = phone.scope(thread.scope_id).unwrap();
+            let cached = phone_scope.reader().snapshot().await.unwrap();
+            assert_eq!(cached.head().unwrap().lease.unwrap().owner, mac.device_id());
+            for key in [STATE, b"e/forbidden"] {
+                let mut tx = phone_scope.begin_non_fenced().await.unwrap();
+                tx.put(key, b"forbidden" as &[u8]);
+                assert!(
+                    phone_scope
+                        .commit_non_fenced(
+                            tx,
+                            phone.commit_time(&cached).unwrap(),
+                            &thread_policies(),
+                            Durability::FullSync
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            let attached = BlobStore::new(phone_scope.reader().chunks(), cached.crypto())
+                .write(b"offline attachment".as_slice(), Durability::FullSync)
+                .await
+                .unwrap();
+            let cap = attached.cap().clone();
+            phone
+                .enqueue(
+                    &thread.id,
+                    &InboxItem::SubmitMessage(UserMessage {
+                        parts: vec![
+                            MessagePart::Content(octoii_core::llm::InputContent::text(
+                                "offline message",
+                            )),
+                            MessagePart::Content(InputContent::InputFile {
+                                file: FileRef {
+                                    reference: format!("blob:{}", hex::encode(cap.encode())),
+                                    media_type: "text/plain".into(),
+                                    filename: Some("offline.txt".into()),
+                                },
+                            }),
+                        ],
+                        active_view: None,
+                        sender_device: phone.device_id(),
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                phone_scope.reader().snapshot().await.unwrap().ref_hash(),
+                cached.ref_hash()
+            );
+            assert!(
+                phone_scope
+                    .reader()
+                    .snapshot_non_fenced(phone.device_id())
+                    .await
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .is_detached()
+            );
+            phone.sync(&client).await.unwrap();
+            mac.sync(&client).await.unwrap();
+            let merged = scope.reader().snapshot().await.unwrap();
+            assert_eq!(merged.head().unwrap().lease.unwrap().epoch, 1);
+            assert_eq!(merged.head().unwrap().lease.unwrap().owner, mac.device_id());
+            assert_eq!(
+                scope
+                    .reader()
+                    .range(&merged, KeyRange::prefix(INBOX))
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                drain_inbox(&scope, &mut engine, &mac.clock())
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(engine.step().await.unwrap(), Step::Signal);
+            phone.sync(&client).await.unwrap();
+            vps.sync(&client).await.unwrap();
+            let canonical = scope.reader().snapshot().await.unwrap();
+            let bytes = scope
+                .reader()
+                .range(&canonical, KeyRange::default())
+                .await
+                .unwrap();
+            for peer in [&phone, &vps] {
+                let replica = peer.scope(thread.scope_id).unwrap();
+                let snapshot = replica.reader().snapshot().await.unwrap();
+                assert_eq!(snapshot.ref_hash(), canonical.ref_hash());
+                assert_eq!(
+                    replica
+                        .reader()
+                        .range(&snapshot, KeyRange::default())
+                        .await
+                        .unwrap(),
+                    bytes
+                );
+            }
+            // A sender can lose its acknowledgement after the recipient has
+            // consumed the native signal. Re-delivery must reuse Siphon's receipt.
+            let signal = siphon_durable::RoutedSignal {
+                id: siphon_durable::SignalId([77; 16]),
+                target: thread.scope_id,
+                topic: Bytes::from_static(octoii_core::agent::THREAD_SIGNAL_TOPIC),
+                payload: encode(&serde_json::json!({"sender":"vps","text":"relayed exactly once"}))
+                    .unwrap(),
+            };
+            vps.route_signal(signal.clone(), Some(&client))
+                .await
+                .unwrap();
+            mac.sync(&client).await.unwrap();
+            assert_eq!(
+                octoii_core::agent::forward_inbox(&scope, &mac.clock())
+                    .await
+                    .unwrap(),
+                1
+            );
+            for _ in 0..8 {
+                if engine.step().await.unwrap() == Step::Idle {
+                    break;
+                }
+            }
+            vps.route_signal(signal, Some(&client)).await.unwrap();
+            mac.sync(&client).await.unwrap();
+            assert_eq!(
+                octoii_core::agent::forward_inbox(&scope, &mac.clock())
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(engine.step().await.unwrap(), Step::Idle);
+            let events = mac.history(&thread.id).await.unwrap();
+            assert_eq!(events.iter().filter(|(_,event)|matches!(event,ThreadEvent::ThreadSignal(payload) if payload["text"]=="relayed exactly once")).count(),1);
+            let roster = mac.roster(scope.id()).unwrap();
+            let credential = HubCredential::new(
+                mac.sync_signer(),
+                Some(roster.id().unwrap()),
+                roster.key_epoch,
+            );
+            let access = client
+                .blob_access(scope.id(), &credential, scope.reader().chunks())
+                .await
+                .unwrap();
+            assert_eq!(
+                access
+                    .read_blob_range(&cap, canonical.crypto(), 0, 18)
+                    .await
+                    .unwrap(),
+                b"offline attachment".as_slice()
+            );
+        };
+        tokio::select! {result=tokio::time::timeout(std::time::Duration::from_secs(20),exercise)=>result.unwrap(),result=serve_sync_tcp(listener,&hub)=>panic!("hub stopped: {result:?}")}
     }
 }

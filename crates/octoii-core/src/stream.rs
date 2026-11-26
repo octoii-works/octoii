@@ -3,7 +3,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
 };
@@ -31,15 +31,17 @@ type Subscribers = Vec<Weak<Mailbox>>;
 #[derive(Clone)]
 pub struct LiveEventBus {
     state: Arc<State>,
+    generation: Option<u64>,
 }
 
 struct State {
     capacity: NonZeroUsize,
+    sequence: AtomicU64,
     subscribers: ArcSwap<Subscribers>,
 }
 
 struct Mailbox {
-    queue: ArrayQueue<Arc<LiveEvent>>,
+    queue: ArrayQueue<Arc<LiveEnvelope>>,
     dropped: AtomicUsize,
     closed: AtomicBool,
     waker: AtomicWaker,
@@ -48,15 +50,22 @@ struct Mailbox {
 impl LiveEventBus {
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
+            generation: None,
             state: Arc::new(State {
                 capacity,
+                sequence: AtomicU64::new(0),
                 subscribers: ArcSwap::default(),
             }),
         }
     }
 
     pub fn publish(&self, event: LiveEvent) {
-        let event = Arc::new(event);
+        let sequence = self.state.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        let event = Arc::new(LiveEnvelope {
+            sequence,
+            event,
+            generation: self.generation,
+        });
         for subscriber in self
             .state
             .subscribers
@@ -69,6 +78,24 @@ impl LiveEventBus {
             }
             subscriber.waker.wake();
         }
+    }
+
+    pub fn for_generation(&self, generation: u64) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            generation: Some(generation),
+        }
+    }
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    pub fn watermark(&self) -> u64 {
+        self.state.sequence.load(Ordering::Acquire)
+    }
+
+    pub fn advance_watermark(&self, watermark: u64) {
+        self.state.sequence.fetch_max(watermark, Ordering::AcqRel);
     }
 
     pub fn subscribe(&self) -> LiveReceiver {
@@ -99,6 +126,13 @@ impl Drop for State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveEnvelope {
+    pub sequence: u64,
+    pub generation: Option<u64>,
+    pub event: LiveEvent,
+}
+
 pub struct LiveReceiver {
     mailbox: Arc<Mailbox>,
 }
@@ -115,6 +149,10 @@ pub enum LiveRecvError {
 
 impl LiveReceiver {
     pub fn try_recv(&mut self) -> Result<LiveEvent, LiveRecvError> {
+        self.try_recv_envelope().map(|envelope| envelope.event)
+    }
+
+    pub fn try_recv_envelope(&mut self) -> Result<LiveEnvelope, LiveRecvError> {
         let missed = self.mailbox.dropped.swap(0, Ordering::AcqRel);
         if missed != 0 {
             return Err(LiveRecvError::Lagged(missed));
@@ -130,13 +168,17 @@ impl LiveReceiver {
     }
 
     pub async fn recv(&mut self) -> Result<LiveEvent, LiveRecvError> {
+        self.recv_envelope().await.map(|envelope| envelope.event)
+    }
+
+    pub async fn recv_envelope(&mut self) -> Result<LiveEnvelope, LiveRecvError> {
         poll_fn(|context| {
-            match self.try_recv() {
+            match self.try_recv_envelope() {
                 Err(LiveRecvError::Empty) => {}
                 result => return Poll::Ready(result),
             }
             self.mailbox.waker.register(context.waker());
-            match self.try_recv() {
+            match self.try_recv_envelope() {
                 Err(LiveRecvError::Empty) => Poll::Pending,
                 result => Poll::Ready(result),
             }

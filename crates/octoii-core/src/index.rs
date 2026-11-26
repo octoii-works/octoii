@@ -154,7 +154,6 @@ fn thread_text(event: ThreadEvent) -> Option<String> {
             parts
                 .iter()
                 .filter_map(|part| match part {
-                    MessagePart::Text(text) => Some(text.as_str()),
                     MessagePart::Content(crate::llm::InputContent::InputText { text }) => {
                         Some(text.as_str())
                     }

@@ -42,7 +42,11 @@ pub trait Tool {
     fn exposure(&self) -> Exposure {
         self.declaration().exposure
     }
-    fn exec<'a>(&'a self, input: ToolEffectInput) -> LocalFuture<'a, ToolEffectOutput>;
+    fn exec<'a>(
+        &'a self,
+        id: siphon_durable::EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput>;
 }
 
 pub struct Context<'a> {
@@ -132,5 +136,133 @@ impl Registrar {
             cleanup.deleted(thread).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{declarations::ToolSource, permissions::Effect};
+    use serde_json::json;
+    use std::cell::Cell;
+    struct Probe {
+        deleted: Rc<Cell<usize>>,
+    }
+    impl Tool for Probe {
+        fn declaration(&self) -> ToolDeclaration {
+            ToolDeclaration {
+                name: "probe".into(),
+                description: "read-only probe".into(),
+                input_schema: json!({"type":"object"}),
+                exposure: Exposure::Both,
+                source: ToolSource::Native,
+            }
+        }
+        fn effect(&self, _: &Value) -> Result<Effect, String> {
+            Ok(Effect::Reads)
+        }
+        fn audience(&self) -> ToolAudience {
+            ToolAudience::All
+        }
+        fn exec<'a>(
+            &'a self,
+            _: siphon_durable::EffectId,
+            _: ToolEffectInput,
+        ) -> LocalFuture<'a, ToolEffectOutput> {
+            Box::pin(async { Ok(ToolEffectOutput::default()) })
+        }
+    }
+    impl Teller for Probe {
+        fn tell<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+            Box::pin(async {
+                Ok(vec![
+                    Section {
+                        order: 2,
+                        name: "last".into(),
+                        text: "last".into(),
+                    },
+                    Section {
+                        order: 1,
+                        name: "first".into(),
+                        text: "first".into(),
+                    },
+                ])
+            })
+        }
+    }
+    impl WorkspacePreparer for Probe {
+        fn prepare<'a>(&'a self, thread: &'a str, workspace: &'a Path) -> LocalFuture<'a, PathBuf> {
+            Box::pin(async move { Ok(workspace.join(thread)) })
+        }
+    }
+    impl ThreadCleanup for Probe {
+        fn deleted<'a>(&'a self, _: &'a str) -> LocalFuture<'a, ()> {
+            Box::pin(async move {
+                self.deleted.set(self.deleted.get() + 1);
+                Ok(())
+            })
+        }
+    }
+    impl Extension for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn title(&self) -> &str {
+            "Probe"
+        }
+        fn description(&self) -> &str {
+            "Extension contract probe"
+        }
+        fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String> {
+            let probe = Rc::new(*self);
+            registrar.tool(probe.clone())?;
+            registrar.teller(probe.clone());
+            registrar.workspace_preparer(probe.clone());
+            registrar.on_thread_deleted(probe);
+            let mut provider = Provider::of(std::sync::Arc::new(octoii_ai::drivers::OPENAI));
+            provider.id = "custom-account".into();
+            provider.settings.base_url = Some("https://provider.invalid/v1".into());
+            registrar.provider(provider)
+        }
+    }
+    #[tokio::test]
+    async fn extensions_compose_tools_tellers_custom_providers_preparation_and_cleanup() {
+        let deleted = Rc::new(Cell::new(0));
+        let mut registrar = Registrar::default();
+        Box::new(Probe {
+            deleted: Rc::clone(&deleted),
+        })
+        .build(&mut registrar)
+        .unwrap();
+        let context = registrar
+            .context(&Context {
+                thread_id: "thread",
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        assert!(context.find("<first>").unwrap() < context.find("<last>").unwrap());
+        assert_eq!(
+            registrar
+                .prepare_workspace("thread", Path::new("root"))
+                .await
+                .unwrap(),
+            Path::new("root/thread")
+        );
+        assert_eq!(registrar.providers[0].id, "custom-account");
+        assert_eq!(
+            registrar.providers[0].settings.base_url.as_deref(),
+            Some("https://provider.invalid/v1")
+        );
+        assert!(
+            registrar
+                .tool(Rc::new(Probe {
+                    deleted: Rc::clone(&deleted)
+                }))
+                .is_err()
+        );
+        registrar.thread_deleted("thread").await.unwrap();
+        assert_eq!(deleted.get(), 1);
+        assert_eq!(registrar.tools.len(), 1);
     }
 }

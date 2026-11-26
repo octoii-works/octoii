@@ -26,6 +26,7 @@ pub struct AgentState {
     pub phase: AgentPhase,
     pub next_seq: u64,
     pub active_window_start: u64,
+    pub live_watermark: u64,
     pub active_script_state: Option<ScriptState>,
     pub active_turn_id: Option<u64>,
     #[serde(with = "effect_map")]
@@ -52,7 +53,6 @@ pub enum PendingEffectMeta {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePart {
-    Text(String),
     Content(crate::llm::InputContent),
     ViewRef(ViewRef),
 }
@@ -72,6 +72,37 @@ pub enum InboxItem {
     Steer(UserMessage),
     Cancel,
     ResolveApproval(ApprovalResolution),
+    Signal(InboxSignal),
+}
+
+/// Product relay envelope; receipt IDs and deduplication remain Siphon's.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct InboxSignal {
+    pub id: [u8; 16],
+    pub topic: String,
+    pub payload: Value,
+}
+impl InboxSignal {
+    pub fn from_routed(signal: &siphon_durable::RoutedSignal) -> Result<Self, super::AgentError> {
+        Ok(Self {
+            id: signal.id.0,
+            topic: std::str::from_utf8(&signal.topic)
+                .map_err(|_| super::AgentError::Invalid("signal topic is not UTF-8"))?
+                .into(),
+            payload: serde_json::from_slice(&signal.payload)?,
+        })
+    }
+    pub fn routed(
+        &self,
+        target: ScopeId,
+    ) -> Result<siphon_durable::RoutedSignal, super::AgentError> {
+        Ok(siphon_durable::RoutedSignal {
+            id: siphon_durable::SignalId(self.id),
+            target,
+            topic: bytes::Bytes::copy_from_slice(self.topic.as_bytes()),
+            payload: crate::schema::encode(&self.payload)?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,8 +224,8 @@ pub struct ScriptState {
     pub began_ms: i64,
     pub now_ms: i64,
     pub settled: Vec<Settled>,
-    pub functions: Vec<String>,
-    pub catalog: Vec<crate::declarations::ToolDeclaration>,
+    #[serde(with = "crate::view::blob_cap")]
+    pub catalog: siphon_db::BlobCap,
     pub outer: ToolEffectInput,
     pub pending: BTreeMap<String, u32>,
 }

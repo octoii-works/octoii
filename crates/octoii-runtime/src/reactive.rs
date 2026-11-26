@@ -1,13 +1,14 @@
 //! One subscription surface for durable data, transient output and local focus.
 use crate::{Error, Result};
+use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
     agent::ThreadEvent,
     catalog::{DEVICES, DeviceProfile, THREADS, ThreadSummary, WORKSPACES, WorkspaceSpec},
     schema::{EVENTS, decode},
-    stream::{LiveEvent, LiveEventBus},
+    stream::{LiveEnvelope, LiveEvent, LiveEventBus},
     view::DurableView,
 };
-use siphon_db::{KeyDiff, KeyRange, ScopeReader};
+use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader};
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 use std::{
     collections::BTreeMap,
@@ -25,6 +26,9 @@ pub struct CatalogProjection {
 pub struct ThreadProjection {
     pub events: BTreeMap<u64, Arc<ThreadEvent>>,
     pub views: BTreeMap<String, Arc<DurableView>>,
+    pub committed_watermark: u64,
+    pub committed_generation: Option<u64>,
+    pub active_generation: Option<u64>,
     pub text: String,
     pub reasoning: String,
     pub tools: BTreeMap<String, String>,
@@ -45,6 +49,7 @@ pub enum Source {
 #[derive(Clone)]
 pub struct ReactiveStore {
     state: Arc<Mutex<Projection>>,
+    catalog_index: Arc<Mutex<SearchIndex>>,
     updates: watch::Sender<Arc<Projection>>,
 }
 impl Default for ReactiveStore {
@@ -52,6 +57,10 @@ impl Default for ReactiveStore {
         let (updates, _) = watch::channel(Arc::new(Projection::default()));
         Self {
             state: Arc::default(),
+            catalog_index: Arc::new(Mutex::new(SearchIndex::new(
+                SearchScope::Catalog,
+                GcsParams::basic([0; 16]),
+            ))),
             updates,
         }
     }
@@ -87,6 +96,10 @@ impl ReactiveStore {
         })
     }
     pub fn durable(&self, source: &Source, diffs: &[KeyDiff]) -> Result<()> {
+        let mut index = self
+            .catalog_index
+            .lock()
+            .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
         self.change(|projection| {
             for diff in diffs {
                 let (key, value) = match diff {
@@ -113,13 +126,21 @@ impl ReactiveStore {
                             .map(u64::from_be_bytes)
                         {
                             if let Some(value) = value {
+                                if thread.events.contains_key(&seq) {continue;}
                                 let event: ThreadEvent = decode(value)?;
+                                let generation=match &event {ThreadEvent::AssistantTurn(reply)=>reply.generation,ThreadEvent::TurnCancelled|ThreadEvent::TurnFailed {..}=>Some(seq),_=>None};
+                                if let Some(generation)=generation {thread.committed_generation=Some(thread.committed_generation.map_or(generation,|previous|previous.max(generation)));}
+                                if let ThreadEvent::AssistantTurn(reply) = &event {
+                                    thread.committed_watermark = thread
+                                        .committed_watermark
+                                        .max(reply.live_watermark.unwrap_or(0));
+                                }
                                 if matches!(
                                     event,
                                     ThreadEvent::AssistantTurn(_)
                                         | ThreadEvent::TurnCancelled
                                         | ThreadEvent::TurnFailed { .. }
-                                ) {
+                                ) && !matches!((generation,thread.active_generation),(Some(committed),Some(active)) if committed<active) {
                                     thread.text.clear();
                                     thread.reasoning.clear();
                                     thread.tools.clear();
@@ -141,32 +162,64 @@ impl ReactiveStore {
                     }
                 }
             }
+            if matches!(source, Source::Catalog) {
+                for diff in diffs {
+                    index.apply(diff);
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
+        let index = self
+            .catalog_index
+            .lock()
+            .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
+        index
+            .search(query)
+            .into_iter()
+            .filter_map(|key| index.get(key))
+            .map(|value| Ok(decode(value)?))
+            .collect()
+    }
+    pub fn envelope(&self, thread: &str, envelope: LiveEnvelope) -> Result<()> {
+        self.change(|projection| {
+            let thread = projection.threads.entry(thread.into()).or_default();
+            let progress=matches!(envelope.event,LiveEvent::TokenDelta(_)|LiveEvent::ReasoningDelta(_)|LiveEvent::TurnStateChanged {..});
+            let old_generation=matches!((envelope.generation,thread.committed_generation),(Some(generation),Some(committed)) if generation<=committed);
+            if !progress || !(old_generation||envelope.sequence<=thread.committed_watermark) {
+                if progress&& let Some(generation)=envelope.generation {thread.active_generation=Some(thread.active_generation.map_or(generation,|previous|previous.max(generation)));}
+                apply_live(thread,envelope.event);
+            }
             Ok(())
         })
     }
     pub fn live(&self, thread: &str, event: LiveEvent) -> Result<()> {
-        self.change(|p| {
-            let projection = p.threads.entry(thread.into()).or_default();
-            match event {
-                LiveEvent::TokenDelta(text) => projection.text.push_str(&text),
-                LiveEvent::ReasoningDelta(text) => projection.reasoning.push_str(&text),
-                LiveEvent::ToolProgress { call_id, message } => {
-                    projection.tools.insert(call_id, message);
-                }
-                LiveEvent::TerminalChunk { terminal, data } => {
-                    let bytes = projection.terminals.entry(terminal).or_default();
-                    bytes.extend(data);
-                    let discard = bytes.len().saturating_sub(256 * 1024);
-                    bytes.drain(..discard);
-                }
-                LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
-                    projection.text.clear();
-                    projection.reasoning.clear();
-                }
-                LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
-            }
+        self.change(|projection| {
+            apply_live(projection.threads.entry(thread.into()).or_default(), event);
             Ok(())
         })
+    }
+    pub async fn bind_catalog<C, R, A, K>(&self, reader: &ScopeReader<C, R, A, K>) -> Result<()>
+    where
+        C: ChunkStore,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+    {
+        let mut changes = reader.watch_range(KeyRange::default()).await?;
+        let snapshot = reader.snapshot().await?;
+        let diffs = reader
+            .range(&snapshot, KeyRange::default())
+            .await?
+            .into_iter()
+            .map(|(key, value)| KeyDiff::Put { key, value })
+            .collect::<Vec<_>>();
+        self.durable(&Source::Catalog, &diffs)?;
+        while let Some(diffs) = changes.recv().await? {
+            self.durable(&Source::Catalog, &diffs)?;
+        }
+        Ok(())
     }
     pub async fn bind_thread<C, R, A, K>(
         &self,
@@ -182,6 +235,7 @@ impl ReactiveStore {
     {
         let source = Source::Thread(thread.into());
         let mut changes = reader.watch_range(KeyRange::default()).await?;
+        let mut events = live.subscribe();
         let snapshot = reader.snapshot().await?;
         let initial = reader
             .range(&snapshot, KeyRange::default())
@@ -190,13 +244,32 @@ impl ReactiveStore {
             .map(|(key, value)| KeyDiff::Put { key, value })
             .collect::<Vec<_>>();
         self.durable(&source, &initial)?;
-        let mut events = live.subscribe();
         loop {
             tokio::select! {
                 diffs=changes.recv()=>{let Some(diffs)=diffs? else{return Ok(())};self.durable(&source,&diffs)?;},
-                event=events.recv()=>match event {Ok(event)=>self.live(thread,event)?,Err(octoii_core::stream::LiveRecvError::Closed)=>return Ok(()),Err(_)=>{}}
+                event=events.recv_envelope()=>match event {Ok(event)=>self.envelope(thread,event)?,Err(octoii_core::stream::LiveRecvError::Closed)=>return Ok(()),Err(_)=>{}}
             }
         }
+    }
+}
+fn apply_live(projection: &mut ThreadProjection, event: LiveEvent) {
+    match event {
+        LiveEvent::TokenDelta(text) => projection.text.push_str(&text),
+        LiveEvent::ReasoningDelta(text) => projection.reasoning.push_str(&text),
+        LiveEvent::ToolProgress { call_id, message } => {
+            projection.tools.insert(call_id, message);
+        }
+        LiveEvent::TerminalChunk { terminal, data } => {
+            let bytes = projection.terminals.entry(terminal).or_default();
+            bytes.extend(data);
+            let discard = bytes.len().saturating_sub(256 * 1024);
+            bytes.drain(..discard);
+        }
+        LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
+            projection.text.clear();
+            projection.reasoning.clear();
+        }
+        LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
     }
 }
 fn change_record<T: serde::de::DeserializeOwned>(
@@ -265,5 +338,170 @@ mod tests {
         assert_eq!(state.threads["b"].events.len(), 1);
         assert_eq!(state.threads["b"].terminals["pty"], b"output");
         assert_eq!(phone.snapshot().foreground.as_deref(), Some("b"));
+    }
+    #[test]
+    fn committed_watermarks_drop_late_tokens_and_catalog_search_tracks_diffs() {
+        use octoii_core::catalog::{ThreadStatus, ThreadSummary, thread_key};
+        use siphon_store::{HlcTimestamp, ScopeId};
+        let store = ReactiveStore::default();
+        let reply = ThreadEvent::AssistantTurn(LlmResponse {
+            text: "whole".into(),
+            live_watermark: Some(10),
+            ..Default::default()
+        });
+        store
+            .durable(
+                &Source::Thread("t".into()),
+                &[KeyDiff::Put {
+                    key: event_key(1),
+                    value: encode(&reply).unwrap(),
+                }],
+            )
+            .unwrap();
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    generation: None,
+                    sequence: 9,
+                    event: LiveEvent::TokenDelta("stale".into()),
+                },
+            )
+            .unwrap();
+        assert!(store.snapshot().threads["t"].text.is_empty());
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    generation: None,
+                    sequence: 11,
+                    event: LiveEvent::TokenDelta("next".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().threads["t"].text, "next");
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    generation: None,
+                    sequence: 8,
+                    event: LiveEvent::TerminalChunk {
+                        terminal: "terminal".into(),
+                        data: b"independent".to_vec(),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.snapshot().threads["t"].terminals["terminal"],
+            b"independent"
+        );
+        let summary = ThreadSummary {
+            id: "t".into(),
+            scope_id: ScopeId([1; 16]),
+            title: "Searchable result".into(),
+            pinned: false,
+            archived: false,
+            status: ThreadStatus::Idle,
+            workspace_id: None,
+            active_view_id: None,
+            updated_hlc: HlcTimestamp {
+                physical_ms: 1,
+                logical: 0,
+                node_id: 0,
+            },
+        };
+        store
+            .durable(
+                &Source::Catalog,
+                &[KeyDiff::Put {
+                    key: thread_key("t"),
+                    value: encode(&summary).unwrap(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.search("searchable").unwrap().len(), 1);
+        store
+            .durable(
+                &Source::Catalog,
+                &[KeyDiff::Delete {
+                    key: thread_key("t"),
+                }],
+            )
+            .unwrap();
+        assert!(store.search("searchable").unwrap().is_empty());
+    }
+    #[test]
+    fn cancelled_generations_cannot_revive_streaming_and_late_commits_preserve_new_turns() {
+        let store = ReactiveStore::default();
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    sequence: 1,
+                    generation: Some(0),
+                    event: LiveEvent::TokenDelta("old".into()),
+                },
+            )
+            .unwrap();
+        store
+            .durable(
+                &Source::Thread("t".into()),
+                &[KeyDiff::Put {
+                    key: event_key(2),
+                    value: encode(&ThreadEvent::TurnCancelled).unwrap(),
+                }],
+            )
+            .unwrap();
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    sequence: 2,
+                    generation: Some(0),
+                    event: LiveEvent::TokenDelta("late old".into()),
+                },
+            )
+            .unwrap();
+        assert!(store.snapshot().threads["t"].text.is_empty());
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    sequence: 3,
+                    generation: Some(3),
+                    event: LiveEvent::TurnStateChanged {
+                        phase: "running_llm".into(),
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .envelope(
+                "t",
+                LiveEnvelope {
+                    sequence: 4,
+                    generation: Some(3),
+                    event: LiveEvent::TokenDelta("new".into()),
+                },
+            )
+            .unwrap();
+        let old = ThreadEvent::AssistantTurn(LlmResponse {
+            text: "old committed".into(),
+            generation: Some(0),
+            live_watermark: Some(1),
+            ..Default::default()
+        });
+        store
+            .durable(
+                &Source::Thread("t".into()),
+                &[KeyDiff::Put {
+                    key: event_key(1),
+                    value: encode(&old).unwrap(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.snapshot().threads["t"].text, "new");
     }
 }

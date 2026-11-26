@@ -18,7 +18,7 @@ mod sync;
 mod threads;
 pub use coordination::ExecutionScope;
 pub use execute::{
-    ChatOutcome, ChatSession, ChatThread, ExecutionHost, Node, NodeConfig, WorkspaceTools,
+    ExecutionHost, Node, NodeConfig, OpenThread, ThreadSession, TurnOutcome, WorkspaceTools,
 };
 pub use profile::{
     DeviceGrant, DeviceRequest, LocalProfile, LocalScope, NewThread, ScopeAuthority, ScopeVerifier,

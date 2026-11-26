@@ -13,8 +13,8 @@ use siphon_db::sync::{
 use siphon_db::{BlobCap, DbError, MergePolicies, Scope, ScopeSnapshot, WorkPool};
 use siphon_store::{
     AuthError, AuthVerifier, ChunkCrypto, ChunkId, ChunkPin, ChunkStore, CipherSuite, Codec,
-    DeviceRoster, Durability, HlcTimestamp, KeyError, Padding, Permission, RefHash, RefStore,
-    ScopeId, ScopeKey, ScopeKeyResolver, SignedRefHead, StoreError, VerifiedActor,
+    DeviceId, DeviceRoster, Durability, HlcTimestamp, KeyError, Padding, Permission, RefHash,
+    RefStore, ScopeId, ScopeKey, ScopeKeyResolver, SignedRefHead, StoreError, VerifiedActor,
     WatermarkTracker,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,8 +23,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
 use crate::coordinated::replay_lease_history;
 use crate::hub::{
-    CAS_HEAD, FRAME, GET_CHUNK, GET_HEAD, GET_REF_HISTORY, HAS_CHUNKS, MAX_MESSAGE, PUT_CHUNK,
-    check_encrypted_chunk, decode_response,
+    CAS_BRANCH, CAS_HEAD, FRAME, GET_BRANCH, GET_CHUNK, GET_HEAD, GET_REF_HISTORY, HAS_CHUNKS,
+    MAX_MESSAGE, PUT_CHUNK, check_encrypted_chunk, decode_response,
 };
 use crate::{EdgeError, HubCredential, Result};
 
@@ -259,6 +259,99 @@ impl EdgeSyncClient {
         hub.upload(scope.reader().chunks(), &ids).await?;
         hub.cas(remote_hash, head).await
     }
+    /// Upload the local signer's detached proposal without modifying the hub lease.
+    pub async fn publish_proposal<C, R, A, K, W>(
+        &self,
+        scope: &Scope<C, R, A, K, W>,
+        credential: &HubCredential,
+        keys: &K,
+        blobs: impl AsyncFnOnce(&ScopeSnapshot) -> Result<Vec<BlobCap>>,
+    ) -> Result<()>
+    where
+        C: ChunkStore + Clone,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+        W: WorkPool,
+    {
+        let proposal = scope.reader().snapshot_non_fenced(scope.writer()).await?;
+        let Some(head) = proposal.head().filter(|h| h.is_detached()) else {
+            return Ok(());
+        };
+        let mut hub = self.hub(scope.id(), credential).await?;
+        let previous = hub.branch(scope.writer()).await?;
+        if previous.as_ref().map(SignedRefHead::hash).transpose()? == Some(head.hash()?) {
+            return Ok(());
+        }
+        let ids = scope
+            .reader()
+            .reachable_ids(&proposal, usize::MAX)
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let _pin = scope.reader().chunks().pin_batch(&ids).await?;
+        let access = self
+            .blob_access(scope.id(), credential, scope.reader().chunks())
+            .await?;
+        for cap in blobs(&proposal).await? {
+            upload_retained_blob(&access, &cap, &proposal, scope.id(), keys).await?;
+        }
+        hub.upload(scope.reader().chunks(), &ids).await?;
+        hub.publish_branch(
+            previous.as_ref().map(SignedRefHead::hash).transpose()?,
+            head,
+        )
+        .await
+    }
+
+    /// Only a current lease holder can incorporate authenticated branch proposals.
+    pub async fn merge_proposals<C, R, A, K, W>(
+        &self,
+        scope: &Scope<C, R, A, K, W>,
+        credential: &HubCredential,
+        membership: (&A, &K),
+        writers: &[DeviceId],
+        mut at: HlcTimestamp,
+        policies: &MergePolicies,
+    ) -> Result<usize>
+    where
+        C: ChunkStore + Clone,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+        W: WorkPool,
+    {
+        let mut hub = self.hub(scope.id(), credential).await?;
+        let mut merged = 0;
+        for writer in writers {
+            let Some(head) = hub.branch(*writer).await? else {
+                continue;
+            };
+            let current = scope.reader().snapshot().await?;
+            if !current
+                .head()
+                .and_then(|h| h.lease)
+                .is_some_and(|lease| lease.owner == scope.writer() && at < lease.expires_at)
+            {
+                break;
+            }
+            let (verified, _pin) = hub
+                .receive(scope.reader().chunks(), membership, head)
+                .await?;
+            if let Some(previous) = current.head() {
+                at.observe(previous.hlc, at.physical_ms)?;
+            }
+            at.observe(verified.hlc, at.physical_ms)?;
+            if scope
+                .merge_head(verified, at, policies, Durability::FullSync)
+                .await?
+                .is_some()
+            {
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    }
 }
 
 async fn upload_retained_blob<S: ChunkStore + Clone>(
@@ -307,13 +400,23 @@ impl ConnectedHub<'_> {
         expected: Option<RefHash>,
         head: &SignedRefHead,
     ) -> Result<()> {
-        let mut payload = BytesMut::new();
-        payload.extend_from_slice(&[u8::from(expected.is_some())]);
-        if let Some(hash) = expected {
-            payload.extend_from_slice(&hash.0);
-        }
-        payload.extend_from_slice(&head.encode()?);
-        self.request(CAS_HEAD, payload.freeze()).await?;
+        self.request(CAS_HEAD, encode_cas(expected, head)?).await?;
+        Ok(())
+    }
+
+    async fn branch(&mut self, writer: DeviceId) -> Result<Option<SignedRefHead>> {
+        let encoded = self
+            .request(GET_BRANCH, Bytes::copy_from_slice(&writer.0))
+            .await?;
+        self.decode_head(&encoded)
+    }
+    async fn publish_branch(
+        &mut self,
+        expected: Option<RefHash>,
+        head: &SignedRefHead,
+    ) -> Result<()> {
+        self.request(CAS_BRANCH, encode_cas(expected, head)?)
+            .await?;
         Ok(())
     }
 
@@ -342,6 +445,16 @@ impl ConnectedHub<'_> {
         }
         Ok(Some(head))
     }
+}
+
+fn encode_cas(expected: Option<RefHash>, head: &SignedRefHead) -> Result<Bytes> {
+    let mut payload = BytesMut::new();
+    payload.extend_from_slice(&[u8::from(expected.is_some())]);
+    if let Some(hash) = expected {
+        payload.extend_from_slice(&hash.0);
+    }
+    payload.extend_from_slice(&head.encode()?);
+    Ok(payload.freeze())
 }
 
 /// The transport side of a keyed Siphon peer session.

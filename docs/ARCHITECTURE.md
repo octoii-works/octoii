@@ -35,7 +35,7 @@ Octoii v2 fuses two proven strengths into one clean architecture:
 │    + shared Arc<NodeCache>)              │   │  · RemoteExecServer (mTLS)               │
 │  · DeviceRoster enroll / revoke          │   │  · WebhookService & GitHub PR pollers    │
 │  · Sync coordinator & lazy BlobCap read  │   │  · Local WorkspacePreparer host          │
-│  · ChatSession & LiveEventBus            │   └────────────────────┬─────────────────────┘
+│  · ThreadSession & LiveEventBus            │   └────────────────────┬─────────────────────┘
 │  · ReactiveStore (merges KeyDiff +       │                        │
 │    LiveEventBus + local focus for Octara)│                        │
 └────────────────────┬─────────────────────┘                        │
@@ -57,7 +57,7 @@ Octoii v2 fuses two proven strengths into one clean architecture:
 │  · octoii-shell  (Shell AST parser)      │   │  · HubCoordinatedRefStore (Lease CAS)    │
 │  · octoii-ext-std (core lightweight exts)│   │  · HTTP / WebSocket / TCP (+ iroh P2P)   │
 │  · octoii-ext-host (optional heavy exts: │   │  · mTLS RemoteExec client & server       │
-│    browser, claude-code, git worktree)   │   └──────────────────────────────────────────┘
+│    browser and native host drivers)   │   └──────────────────────────────────────────┘
 └──────────────────────────────────────────┘
 ═══════════════════════════════════════════════════════════════════════════════════════════
  External Cargo Foundations:  siphon v0.0.3 (git tag) | octoii-ai 0.0.2 | octara 0.0.1
@@ -110,13 +110,13 @@ Runs on Siphon `v0.0.3`'s concurrent `DurableEngine::run()`:
 - **Concurrent Tool Effects & Instant Cancellation**: `DurableEngine` drives multiple parallel tool effects concurrently, cancels in-flight futures immediately upon `Directive::CancelEffect`, and drops all in-flight futures before delivering `DurableEvent::LeaseLost` on takeover.
 - **Explicit `EffectOutcome::Interrupted { started_epoch }`**: After crash or Mac → VPS Lease handoff, interrupted effects are surfaced explicitly to the model/user and never blindly replayed.
 - **Dual-Channel Streaming vs Durability**: Ephemeral 120Hz token deltas, tool progress, and live split-PTY terminal chunks flow over `LiveEventBus` (never committing per-token to Prolly Tree); durable commits happen strictly at semantic transition boundaries.
-- **Subagents & Child Threads**: Cross-scope `Directive::SendSignal` coordinates parent/child Thread Scopes without custom IPC plumbing.
+- **Subagents & Child Threads**: Cross-scope `Directive::SendSignal` coordinates parent/child Thread Scopes. Inbox relay envelopes retain the native `SignalId`; lease holders enqueue them through Siphon before deleting the envelope, so native receipts cover crash retries across devices.
 
 ### 4.2 `octoii-ai 0.0.2` Integration
 Replaces all hand-rolled HTTP/SSE provider code:
 - Uses `octoii_ai::vocabulary` (`Request`, `InputContent`, `FileRef`, `ImageDetail`, `Usage`) so images, PDFs, and frozen `ViewRef` screenshots flow natively into turns.
 - Uses `octoii_ai::catalogue::Model` (`context_length`, `Features`, `InputLimits`) to drive automatic compaction thresholds and image resizing.
-- Uses `octoii_ai::models::{Models, Provider}`, `Credentials`, and `Transport` (supporting OpenAI, Anthropic, Ollama, OAuth sign-in, and extension-contributed providers like `claude-code`, plus mock `Transport` for deterministic DST).
+- Uses `octoii_ai::models::{Models, Provider}`, `Credentials`, and `Transport` (supporting OpenAI, Anthropic, Ollama, OAuth sign-in, and custom extension-contributed providers, plus mock `Transport` for deterministic DST).
 
 ### 4.3 Effect-Based Permission & Second-Model Review Engine
 Carried forward from battle-tested Octoii product semantics:
@@ -156,7 +156,7 @@ Replaces the temporary JSON step pipeline with a full, deterministic JavaScript 
 
 `octoii-core` knows **none** of the concrete extensions. Every capability plugs in via `Extension::build(self: Box<Self>, registrar: &mut Registrar)`:
 - **Tools** (`Exposure::Direct | Script | Both`, `Audience::All | Working | Root`)
-- **Providers** (e.g., `claude-code` account/CLI driver)
+- **Providers** (custom `octoii_ai::models::Provider` implementations supplied by extensions)
 - **Context Tellers** (`Teller` contributing prompt sections such as environment, instructions, repo status, memory, skills)
 - **Workspace Preparers** (`WorkspacePreparer`, e.g., `git` isolated worktree creation on Thread start)
 - **Cleanup Hooks** (`on_thread_deleted` releasing terminals, browser pages, scratchpads)
@@ -165,7 +165,7 @@ Replaces the temporary JSON step pipeline with a full, deterministic JavaScript 
 - **`octoii-ext-std`** (lightweight, compiles cleanly on macOS, iOS, Linux, Windows):
   - `base` (environment & instructions teller), `memory` (Memory Scope recall & write), `skills` (reusable skill discovery), `coding` (`read` incl. text/image/paginated PDF via `lopdf`, `write`, `edit`, `glob`, `grep`, `shell` with timeout→continuable background & separate stdout/stderr capture), `artifact` (inline + workspace binary `local_files` → FastCDC `BlobCap`), `view`, `web_fetch` (DNS-level SSRF + HTML→Markdown), `web_search`, `watch` (`github_pr` / `timer` on Siphon `Alarm` / `webhook` / `cancel`), `thread` (`read | send`), `delegate`, `question`, `terminals` (using Siphon `v0.0.3` split `PtyProcess::into_parts()` → `(PtyReader, PtyControl)` for true concurrent `LiveEvent::TerminalChunk` streaming!), `mcp` (budgeted search + JSON-RPC client), `git` (repo context teller, worktree `WorkspacePreparer`, `diff` View reader — no model-facing `tools.git`).
 - **`octoii-ext-host`** (optional heavy host/desktop-only extensions, excluded from iOS builds):
-  - `browser` (CDP / `WKWebView` driver, `open(url | artifact)` returning `view_id`), `claude-code` (external Claude Code session provider).
+  - `browser` (CDP / `WKWebView` driver, `open(url | artifact)` returning `view_id`).
 
 ---
 
@@ -180,6 +180,7 @@ Replaces the temporary JSON step pipeline with a full, deterministic JavaScript 
 Eliminates manual reconciliation of durable vs. streaming state in UI code:
 - **`CatalogProjection`**: Subscribes to `Catalog` Scope `KeyDiff` + local `TrigramIndex` / `FlatStateIndex` (`< 3 ms` `⌘K` search) and exposes sorted thread lists, workspace/device statuses, and unread/running indicators.
 - **`ThreadProjection`**: Atomically fuses committed `Thread` Scope `e/<seq>` + `v/<view_id>` `KeyDiff`s with ephemeral `LiveEventBus` deltas (`TokenDelta`, `ReasoningDelta`, `ToolProgress`, `TerminalChunk`) and device-local viewport focus etiquette (background threads never steal focus; Mac & iPhone keep independent view focus).
+- **Runtime API**: `Node::open_thread` returns `OpenThread`; `Node::thread_session` creates a persistent `ThreadSession`; `Node::submit` returns `TurnOutcome`. Each Thread owns an independent live bus, with stream generations and durable watermarks preventing late deltas from reviving completed or cancelled turns.
 - **Direct Octara Signal Binding**: `octoii-desktop` (macOS) and `octoii-mobile` (iOS) bind Octara Signals directly to `CatalogProjection` & `ThreadProjection` in-process (zero local HTTP/JSON, `< 100 ms` cold start, `< 24 MB` iOS cache budget + BIP-158 `GcsFilterIndex`).
 
 ---
@@ -207,10 +208,10 @@ octoii/
 │   ├── octoii-core           # Scope schemas, AgentMachine, octoii-ai 0.0.2, Permissions,
 │   │                         # Window/Compaction, View/ViewRef, Extension/Registrar, Routing
 │   ├── octoii-ext-std        # Standard lightweight extensions (all platforms incl. iOS)
-│   ├── octoii-ext-host       # Optional heavy host extensions (browser, claude-code)
+│   ├── octoii-ext-host       # Optional heavy host extensions (browser and native host drivers)
 │   ├── octoii-edge           # Zero-trust SyncHub (wasm32), HubCoordinatedRefStore, RemoteExec
 │   ├── octoii-runtime        # Embeddable local node (TokioPackStore/Reader, Profile, Sync,
-│   │                         # ChatSession, ReactiveStore for Octara Signals & CLI)
+│   │                         # ThreadSession, ReactiveStore for Octara Signals & CLI)
 │   └── octoii-daemon         # Thin always-on headless host (Lease loop, RemoteExecServer, Webhooks)
 └── apps/
     ├── octoii-cli            # Fast pure-Rust CLI over octoii-runtime (concurrent reader capable)

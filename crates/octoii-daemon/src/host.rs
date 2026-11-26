@@ -9,7 +9,7 @@ use octoii_core::{
 use octoii_ext_host::browser::{ArtifactLoader, BrowserExtension, CdpBrowserDriver};
 use octoii_runtime::ExecutorHandle;
 use octoii_runtime::{ExecutionHost, LocalProfile, WorkspaceTools};
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 pub struct HostExecution;
 impl ExecutionHost for HostExecution {
@@ -17,11 +17,13 @@ impl ExecutionHost for HostExecution {
         &'a self,
         profile: &'a LocalProfile,
         metadata: &'a ThreadMeta,
+        prepared: Option<&'a Path>,
     ) -> LocalFuture<'a, WorkspaceTools> {
         Box::pin(async move {
-            let workspace = HostWorkspace::resolve(profile, metadata.workspace_id.as_deref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let workspace =
+                HostWorkspace::resolve(profile, metadata.workspace_id.as_deref(), prepared)
+                    .await
+                    .map_err(|e| e.to_string())?;
             let unrestricted_executor = if workspace.host == profile.device_id() {
                 Some(ExecutorHandle::new(
                     crate::sandbox::unrestricted().map_err(|e| e.to_string())?,
@@ -59,16 +61,37 @@ impl ExecutionHost for HostExecution {
                         .map_err(|e: url::ParseError| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
-                Box::new(BrowserExtension {
-                    driver: Rc::new(driver),
-                    artifacts: Some(Rc::new(ProfileArtifacts {
-                        profile: Rc::clone(&profile),
-                        thread: metadata.thread_id.clone(),
-                    })),
-                })
+                let pages = profile
+                    .views(&metadata.thread_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .filter_map(|view| match view.content {
+                        octoii_core::view::ViewPayload::Target(
+                            octoii_core::view::ViewTarget::Browser { page },
+                        ) => Some(page),
+                        _ => None,
+                    });
+                Box::new(
+                    BrowserExtension::new(Rc::new(driver))
+                        .with_artifacts(Rc::new(ProfileArtifacts {
+                            profile: Rc::clone(&profile),
+                            thread: metadata.thread_id.clone(),
+                        }))
+                        .with_pages(pages),
+                )
                 .build(registrar)?;
             }
             if let Some(workspace) = &metadata.workspace_id {
+                if profile
+                    .workspace(workspace)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .host_device_id
+                    != profile.device_id()
+                {
+                    return Ok(());
+                }
                 let root = profile
                     .workspace_root(workspace)
                     .await

@@ -33,6 +33,8 @@ tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
+http = "1"
+futures-util.workspace = true
 octoii-edge = { workspace = true, features = ["host"] }
 
 [lints]

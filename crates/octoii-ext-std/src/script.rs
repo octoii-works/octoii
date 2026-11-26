@@ -26,48 +26,64 @@ struct Execute {
 
 impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S> {
     pub(super) async fn execute(&mut self, arguments: Value) -> Result<Value> {
-        let input: Execute = args(arguments)?;
-        if input.code.len() > 128 * 1024 {
-            return Err(Error::invalid("execute code exceeds 128 KiB"));
-        }
         let agent: AgentState = self.storage.record(STATE).await?.unwrap_or_default();
         let state = match agent.active_script_state {
             Some(state) if state.outer.call.id == self.input.call.id => state,
             Some(_) => return Err(Error::invalid("another script is active in this thread")),
             None => {
+                let input: Execute = args(arguments)?;
+                if input.code.len() > 24 * 1024 {
+                    return Err(Error::invalid(
+                        "execute code exceeds its 24 KiB checkpoint budget",
+                    ));
+                }
                 let mut catalog = crate::declarations();
                 catalog.extend(self.runtime.mcp_declarations().iter().cloned());
-                let functions = catalog
-                    .iter()
-                    .filter(|tool| tool.exposure != Exposure::Direct)
-                    .filter(|tool| {
-                        self.audience != Audience::Explorer
-                            || matches!(
-                                tool.name.as_str(),
-                                "read" | "glob" | "grep" | "web_fetch" | "view" | "thread"
-                            )
-                    })
-                    .map(|tool| tool.name.clone())
-                    .collect();
+                let bytes = serde_json::to_vec(&catalog)?;
+                if bytes.len() > 8 * 1024 * 1024 {
+                    return Err(Error::invalid("MCP catalogue exceeds its snapshot budget"));
+                }
+                let catalog = self.save_blob(&bytes).await?;
+                let mut outer = self.input.clone();
+                outer.call.arguments = Value::Null;
                 ScriptState {
                     source: input.code,
                     seed: u64::from_le_bytes(self.effect_id.0[..8].try_into().unwrap()),
                     began_ms: self.now_ms as i64,
                     now_ms: self.now_ms as i64,
                     settled: vec![],
-                    functions,
                     catalog,
-                    outer: self.input.clone(),
+                    outer,
                     pending: Default::default(),
                 }
             }
         };
-        let functions = state
-            .functions
+        let bytes = self
+            .storage
+            .load_blob(&state.catalog, 0, 8 * 1024 * 1024)
+            .await?;
+        let catalog = Catalog(serde_json::from_slice(&bytes)?);
+        let functions = catalog
+            .0
             .iter()
-            .map(String::as_str)
+            .filter(|tool| tool.exposure != Exposure::Direct)
+            .filter(|tool| {
+                self.audience != Audience::Explorer
+                    || matches!(
+                        tool.name.as_str(),
+                        "read"
+                            | "glob"
+                            | "grep"
+                            | "web_fetch"
+                            | "web_search"
+                            | "skills"
+                            | "memory"
+                            | "view"
+                            | "thread"
+                    )
+            })
+            .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
-        let catalog = Catalog(state.catalog.clone());
         let host = Host {
             namespace: "tools",
             functions: &functions,
@@ -91,6 +107,16 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
         }
         match progress {
             Progress::Waiting(calls) => {
+                if calls.len() > 32 {
+                    return Err(Error::invalid(
+                        "execute supports at most 32 concurrent tool calls",
+                    ));
+                }
+                if serde_json::to_vec(&state)?.len() > 24 * 1024 {
+                    return Err(Error::invalid(
+                        "execute exhausted its durable checkpoint budget",
+                    ));
+                }
                 let calls = calls
                     .into_iter()
                     .map(|call| {
@@ -102,7 +128,13 @@ impl<E: Executor<Process: Send, PtyControl: Send>, S: Storage> Session<'_, E, S>
                     })
                     .collect::<Result<Vec<_>>>()?;
                 drop(script);
-                self.output.script = Some(ScriptYield { state, calls });
+                let yielded = ScriptYield { state, calls };
+                if serde_json::to_vec(&yielded)?.len() > 48 * 1024 {
+                    return Err(Error::invalid(
+                        "execute call batch exceeds the durable payload budget",
+                    ));
+                }
+                self.output.script = Some(yielded);
                 Ok(Value::Null)
             }
             Progress::Returned(returned) => Ok(

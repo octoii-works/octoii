@@ -11,6 +11,7 @@ use siphon_durable::{RoutedSignal, SignalId};
 use crate::{LocalProfile, Result};
 use octoii_runtime::ExecutionScope;
 
+#[derive(Clone)]
 pub(crate) struct GitHubObserver {
     client: Client,
 }

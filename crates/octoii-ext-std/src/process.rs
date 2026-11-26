@@ -29,6 +29,7 @@ struct Shell<P> {
 pub(crate) struct Processes<P, T> {
     shells: RefCell<BTreeMap<String, Rc<Shell<P>>>>,
     terminals: RefCell<BTreeMap<String, Handle<T>>>,
+    pumps: RefCell<BTreeMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl<P, T> Default for Processes<P, T> {
@@ -36,6 +37,7 @@ impl<P, T> Default for Processes<P, T> {
         Self {
             shells: RefCell::default(),
             terminals: RefCell::default(),
+            pumps: RefCell::default(),
         }
     }
 }
@@ -214,7 +216,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
         let pid = terminal.identity().pid;
         let events = live.clone();
         let terminal_id = id.to_owned();
-        spawn_blocking(move || {
+        let pump = spawn_blocking(move || {
             let mut bytes = [0; 8192];
             loop {
                 match reader.read_timeout(&mut bytes, Duration::from_millis(50)) {
@@ -240,6 +242,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
                 }
             }
         });
+        self.pumps.borrow_mut().insert(id.into(), pump);
         self.terminals
             .borrow_mut()
             .insert(id.to_owned(), Arc::new(Mutex::new(terminal)));
@@ -252,6 +255,27 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
             .get(id)
             .cloned()
             .ok_or(Error::Missing("terminal"))
+    }
+
+    pub(crate) async fn close_all(&self) -> Result<()> {
+        let terminals = self.terminals.borrow().keys().cloned().collect::<Vec<_>>();
+        for id in terminals {
+            self.terminal_close(&id).await?;
+        }
+        let shells = std::mem::take(&mut *self.shells.borrow_mut());
+        for (_, shell) in shells {
+            control(&shell.handle, |child| {
+                if child.try_wait()?.is_none() {
+                    terminate(child)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if let Some(capture) = &shell.capture {
+                capture.finish().await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn terminal_status(&self, id: &str) -> Result<Value> {
@@ -267,7 +291,22 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
         let size = data.len();
         let terminal = self.find_terminal(id)?;
         control(&terminal, move |terminal| {
-            terminal.write_all(data.as_bytes()).map_err(Error::external)
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let mut remaining = data.as_bytes();
+            while !remaining.is_empty() {
+                match terminal.write(remaining) {
+                    Ok(0) => return Err(Error::external(std::io::ErrorKind::WriteZero)),
+                    Ok(count) => remaining = &remaining[count..],
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(error) => return Err(Error::external(error)),
+                }
+            }
+            Ok(())
         })
         .await?;
         Ok(json!({ "id": id, "bytes": size }))
@@ -284,6 +323,10 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
         let terminal = self.find_terminal(id)?;
         let exit = control(&terminal, terminate).await?;
         self.terminals.borrow_mut().remove(id);
+        let pump = self.pumps.borrow_mut().remove(id);
+        if let Some(pump) = pump {
+            pump.await.map_err(Error::external)?;
+        }
         let mut result = status(id, Some(exit));
         result["status"] = json!("closed");
         Ok(result)
@@ -303,7 +346,7 @@ impl<P> Shell<P> {
             if exit.is_some() {
                 capture.finish().await?;
             }
-            capture.report(&mut result, stdout, stderr);
+            capture.report(&mut result, stdout, stderr)?;
         } else {
             result["capture"] = json!("unavailable");
         }
@@ -367,7 +410,7 @@ fn status(id: &str, exit: Option<ProcessExit>) -> Value {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError, reap_orphan};
@@ -577,5 +620,71 @@ mod tests {
         ));
         sleep(Duration::from_secs(1)).await;
         assert!(!root.join("escaped").exists());
+    }
+
+    #[tokio::test]
+    async fn split_pty_streams_heavy_output_while_controls_and_cleanup_stay_live() {
+        let (_temp, root, executor) = fixture();
+        let processes = Processes::default();
+        let live = octoii_core::stream::LiveEventBus::new(std::num::NonZeroUsize::new(32).unwrap());
+        let mut events = live.subscribe();
+        let command = "/bin/stty -echo; (while :; do printf '0123456789012345678901234567890123456789012345678901234567890123456789'; done) & IFS= read -r line; printf '%s' \"$line\" > input; wait";
+        let work = async {
+            processes
+                .open_terminal(
+                    &executor,
+                    command_spec(&root, None, Some(command.into())),
+                    "busy",
+                    PtySize { rows: 24, cols: 80 },
+                    &live,
+                )
+                .await
+                .unwrap();
+            let identity = processes
+                .find_terminal("busy")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .identity();
+            processes
+                .terminal_resize(
+                    "busy",
+                    PtySize {
+                        rows: 41,
+                        cols: 120,
+                    },
+                )
+                .await
+                .unwrap();
+            processes
+                .terminal_write("busy", "input remains live\n".into())
+                .await
+                .unwrap();
+            let mut received = 0;
+            while received < 128 * 1024 {
+                match events.recv().await {
+                    Ok(octoii_core::stream::LiveEvent::TerminalChunk { terminal, data }) => {
+                        assert_eq!(terminal, "busy");
+                        received += data.len();
+                    }
+                    Err(octoii_core::stream::LiveRecvError::Lagged(_)) => {}
+                    event => panic!("unexpected terminal event: {event:?}"),
+                }
+            }
+            while !root.join("input").exists() {
+                sleep(POLL_INTERVAL).await;
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join("input")).unwrap(),
+                "input remains live"
+            );
+            processes.close_all().await.unwrap();
+            assert!(processes.terminals.borrow().is_empty());
+            assert!(processes.pumps.borrow().is_empty());
+            assert!(reap_orphan(identity).is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(5), work)
+            .await
+            .unwrap();
     }
 }

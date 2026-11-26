@@ -1,6 +1,8 @@
 use bytes::Bytes;
 use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, WorkPool};
-use siphon_durable::{Clock, DurableEngine, EffectRunner, RoutedSignal, SignalId, SignalReceipt};
+use siphon_durable::{
+    Clock, DurableEngine, EffectRunner, RoutedSignal, SignalId, SignalReceipt, enqueue_signal,
+};
 use siphon_store::{
     AuthVerifier, ChunkStore, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
 };
@@ -21,31 +23,37 @@ where
     K: ScopeKeyResolver,
     W: WorkPool,
 {
-    let tx = scope.begin_non_fenced().await?;
-    if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= at) {
-        at.observe(head.hlc, at.physical_ms)?;
+    loop {
+        let tx = scope.begin_non_fenced().await?;
+        if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= at) {
+            at.observe(head.hlc, at.physical_ms)?;
+        }
+        let key = inbox_key(at, scope.writer());
+        let mut tx = tx;
+        tx.put(key.clone(), encode(item)?);
+        let published = if tx
+            .snapshot()
+            .head()
+            .and_then(|head| head.lease)
+            .is_some_and(|lease| lease.owner != scope.writer())
+        {
+            scope
+                .commit_non_fenced(
+                    tx,
+                    at,
+                    &crate::schema::thread_policies(),
+                    Durability::FullSync,
+                )
+                .await
+        } else {
+            scope.commit(tx, at, Durability::FullSync).await
+        };
+        match published {
+            Ok(_) => return Ok(key),
+            Err(siphon_db::DbError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    let key = inbox_key(at, scope.writer());
-    let mut tx = tx;
-    tx.put(key.clone(), encode(item)?);
-    if tx
-        .snapshot()
-        .head()
-        .and_then(|head| head.lease)
-        .is_some_and(|lease| lease.owner != scope.writer())
-    {
-        scope
-            .commit_non_fenced(
-                tx,
-                at,
-                &crate::schema::thread_policies(),
-                Durability::FullSync,
-            )
-            .await?;
-    } else {
-        scope.commit(tx, at, Durability::FullSync).await?;
-    }
-    Ok(key)
 }
 
 /// Forward the inbox in HLC order using Siphon's durable signal receipts.
@@ -55,6 +63,7 @@ where
 pub async fn drain_inbox<C, R, A, K, W, T, E>(
     scope: &Scope<C, R, A, K, W>,
     engine: &mut DurableEngine<'_, Scope<C, R, A, K, W>, AgentMachine, T, E>,
+    clock: &T,
 ) -> Result<usize, AgentError>
 where
     C: ChunkStore,
@@ -67,17 +76,99 @@ where
 {
     let mut queued = 0;
     let snapshot = scope.reader().snapshot().await?;
-    for key in scope
+    for (key, bytes) in scope
         .reader()
         .range(&snapshot, KeyRange::prefix(INBOX))
         .await?
-        .into_keys()
     {
-        if engine.accept_signal(inbox_signal(scope.id(), key)).await? == SignalReceipt::Queued {
+        let item: InboxItem = decode(&bytes)?;
+        let signal = delivery(scope.id(), key.clone(), &item)?;
+        if engine.accept_signal(signal).await? == SignalReceipt::Queued {
             queued += 1;
+        }
+        if matches!(item, InboxItem::Signal(_)) {
+            remove_relay(scope, key, clock).await?;
         }
     }
     Ok(queued)
+}
+
+/// Pump inputs while DurableEngine::run owns its engine. Native receipts make
+/// a crash between enqueue and envelope deletion safe to retry.
+pub async fn forward_inbox<C, R, A, K, W, T>(
+    scope: &Scope<C, R, A, K, W>,
+    clock: &T,
+) -> Result<usize, AgentError>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+    W: WorkPool,
+    T: Clock,
+{
+    let snapshot = scope.reader().snapshot().await?;
+    let mut queued = 0;
+    for (key, bytes) in scope
+        .reader()
+        .range(&snapshot, KeyRange::prefix(INBOX))
+        .await?
+    {
+        let item: InboxItem = decode(&bytes)?;
+        if enqueue_signal(scope, clock, delivery(scope.id(), key.clone(), &item)?).await?
+            == SignalReceipt::Queued
+        {
+            queued += 1;
+        }
+        if matches!(item, InboxItem::Signal(_)) {
+            remove_relay(scope, key, clock).await?;
+        }
+    }
+    Ok(queued)
+}
+fn delivery(
+    scope: siphon_store::ScopeId,
+    key: Bytes,
+    item: &InboxItem,
+) -> Result<RoutedSignal, AgentError> {
+    match item {
+        InboxItem::Signal(signal) => signal.routed(scope),
+        _ => Ok(inbox_signal(scope, key)),
+    }
+}
+async fn remove_relay<C, R, A, K, W, T>(
+    scope: &Scope<C, R, A, K, W>,
+    key: Bytes,
+    clock: &T,
+) -> Result<(), AgentError>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+    W: WorkPool,
+    T: Clock,
+{
+    loop {
+        let mut tx = scope.begin().await?;
+        if scope.get_in(&tx, &key).await?.is_none() {
+            return Ok(());
+        }
+        tx.delete(key.clone());
+        let mut at = HlcTimestamp {
+            physical_ms: clock.now_ms(),
+            logical: 0,
+            node_id: u32::from_be_bytes(scope.writer().0[..4].try_into().expect("device ID width")),
+        };
+        if let Some(head) = tx.snapshot().head() {
+            at.observe(head.hlc, clock.now_ms())?;
+        }
+        match scope.commit(tx, at, Durability::FullSync).await {
+            Ok(_) => return Ok(()),
+            Err(siphon_db::DbError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Build a notification for a committed inbox key. Online callers may deliver

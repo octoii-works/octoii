@@ -4,19 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Optional desktop browser and external provider extensions."
+description = "Optional desktop browser extensions."
 
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
-octoii-ai.workspace = true
 octoii-core.workspace = true
+siphon-durable.workspace = true
+hex = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio.workspace = true
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 url = "2.5"
 

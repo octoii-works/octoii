@@ -26,7 +26,11 @@ pub(crate) struct HostWorkspace {
 }
 
 impl HostWorkspace {
-    pub(crate) async fn resolve(profile: &LocalProfile, workspace: Option<&str>) -> Result<Self> {
+    pub(crate) async fn resolve(
+        profile: &LocalProfile,
+        workspace: Option<&str>,
+        prepared: Option<&Path>,
+    ) -> Result<Self> {
         let local = profile.device_id();
         let Some(id) = workspace else {
             return Ok(Self {
@@ -39,7 +43,10 @@ impl HostWorkspace {
         };
         let workspace = profile.workspace(id).await?;
         if workspace.host_device_id == local {
-            let directory = profile.workspace_root(id).await?;
+            let directory = match prepared {
+                Some(path) => path.to_path_buf(),
+                None => profile.workspace_root(id).await?,
+            };
             let capture = ShellCapture::new()?;
             Ok(Self {
                 executor: WorkspaceExecutor::Local(sandbox::executor_with_capture(
@@ -168,7 +175,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let tools = HostWorkspace::resolve(&profile, thread.workspace_id.as_deref())
+        let tools = HostWorkspace::resolve(&profile, thread.workspace_id.as_deref(), None)
             .await
             .unwrap();
         assert!(matches!(tools.executor, WorkspaceExecutor::Local(_)));

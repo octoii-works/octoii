@@ -25,10 +25,10 @@ octoii/
 │   ├── octoii-ext-std/    # Standard cross-platform extensions (base, memory, skills, coding/PDF,
 │   │                      # artifact, view, web_fetch, web_search, watch, thread, delegate,
 │   │                      # question, terminals w/ split PTY streaming, mcp, git context/diff/worktree)
-│   ├── octoii-ext-host/   # Optional desktop/host extensions (browser, claude-code)
+│   ├── octoii-ext-host/   # Optional desktop/host extensions (browser and native host drivers)
 │   ├── octoii-edge/       # Zero-trust SyncHubHandler (wasm32), HubCoordinatedRefStore, transports, mTLS RemoteExec
 │   ├── octoii-runtime/    # All-platform embeddable local node (TokioPackStore/Reader, shared NodeCache,
-│   │                      # Profile, DeviceRoster, Sync, ChatSession, ReactiveStore)
+│   │                      # Profile, DeviceRoster, Sync, ThreadSession, ReactiveStore)
 │   └── octoii-daemon/     # Thin headless always-on host (Lease loop, RemoteExecServer, WebhookService, pollers)
 └── apps/
     └── octoii-cli/        # Fast CLI over octoii-runtime (read-only concurrent with running daemon!)
@@ -115,7 +115,7 @@ octoii/
 
 ## 4. `crates/octoii-ext-std` & `crates/octoii-ext-host`
 
-Replace monolithic `octoii-tools` cleanly with `Extension`-based packages:
+Compose standard and host capabilities through `Extension`-based packages:
 - **`octoii-ext-std`** (cross-platform, iOS-safe):
   - `BaseExtension` (environment & instructions teller)
   - `MemoryExtension` (`Memory` Scope read/write + `TrigramIndex` recall teller)
@@ -132,7 +132,6 @@ Replace monolithic `octoii-tools` cleanly with `Extension`-based packages:
   - `GitExtension` (repo context teller, worktree `WorkspacePreparer`, `diff` View reader — no model-facing `tools.git`)
 - **`octoii-ext-host`** (optional heavy desktop/VPS extensions, excluded from iOS):
   - `BrowserExtension` (`BrowserDriver` trait + `open(url | artifact)` returning `view_id` + sandboxed HTML/CDP driver)
-  - `ClaudeCodeExtension` (optional external Claude Code provider adapter)
 
 ---
 
@@ -140,7 +139,7 @@ Replace monolithic `octoii-tools` cleanly with `Extension`-based packages:
 
 - **`octoii-runtime`** (split cleanly out of `octoii-daemon`; all-platform embeddable for macOS/iOS Octara, CLI, and daemon):
   - `LocalProfile` backed by **`TokioPackStore`** (writer) and **`TokioPackReader`** (concurrent read-only handles!) + shared **`Arc<NodeCache>`** across `Catalog`, `Memory`, and all open `Thread` `ScopeReader`s.
-  - `DeviceRoster` enrollment/revocation (`PersonalMembership`), `Sync` coordinator + lazy `BlobCap` reads, `ChatSession` driving `DurableEngine::run()` with concurrent effects and instant stop/cancel.
+  - `DeviceRoster` enrollment/revocation (`PersonalMembership`), `Sync` coordinator + lazy `BlobCap` reads, `ThreadSession` driving `DurableEngine::run()` with concurrent effects and instant stop/cancel.
   - **`ReactiveStore`** (`CatalogProjection` + `ThreadProjection`): merges durable `siphon-db::KeyDiff` + ephemeral `LiveEventBus` (`TokenDelta`, `ReasoningDelta`, `ToolProgress`, `TerminalChunk`, `ViewTouched`) + local viewport focus etiquette into a single UI-ready subscription stream for Octara Signals and CLI.
 - **`octoii-daemon`** (thin always-on headless host depending on `octoii-runtime` + `octoii-ext-host`):
   - Multi-thread Lease scheduler loop using `HubCoordinatedRefStore`
@@ -150,6 +149,16 @@ Replace monolithic `octoii-tools` cleanly with `Extension`-based packages:
   - Upgrade to Siphon `v0.0.3` (`ScopeReader`, `ParentCommit`, `ChunkCap` refs) while keeping `SyncHubHandler` `wasm32`-clean!
 - **`apps/octoii-cli`**:
   - Built on `octoii-runtime`; read commands (`threads`, `views`, `search`, `devices`) open **`TokioPackReader`** so CLI works seamlessly **concurrently while `octoii-daemon` holds the writer lock on the same local profile**!
+
+---
+
+### Implemented runtime boundaries
+
+- Public runtime APIs use `OpenThread`, `ThreadSession`, and `TurnOutcome`: `Node::open_thread`, `Node::thread_session`, and `Node::submit`. `AgentMachine` remains the deterministic, zero-I/O Thread state machine. Permission classification is lexical; the executor's FD-bound `PathPolicy` enforces actual filesystem access.
+- Cross-Thread relay envelopes travel through the ordinary non-fenced inbox and retain the original Siphon `SignalId`. The lease holder calls Siphon's `enqueue_signal` before deleting the envelope. Siphon receipts cover retries after a sender or receiver crash; Octoii adds no duplicate receipt store.
+- Each Thread has its own live bus. Stream generations and commit watermarks reconcile tokens with committed replies and cancellation, while device-local focus stays outside replicated state.
+- Siphon's 64 KiB Prolly-node boundary also bounds durable control records. Tool results above 16 KiB become complete FastCDC artifact resources; control payloads stay below 48 KiB. Execute uses a frozen BlobCap catalogue snapshot, a 24 KiB source/checkpoint budget, and at most 32 calls per batch. Requests that exceed control budgets return explicit errors. QuickJS itself retains its separate 64 MiB / 1,000,000-step default limits.
+- Model image derivatives honor catalogue image dimensions and byte limits without modifying frozen source blobs. Model attachments and artifacts use the same lazy, retained-key BlobCap reader.
 
 ---
 
@@ -166,4 +175,4 @@ Replace monolithic `octoii-tools` cleanly with `Extension`-based packages:
    - Hub-coordinated dual-daemon Lease arbitration + signed `DeviceRoster` revocation + mTLS `RemoteExec` loopback + `octoii-edge` `wasm32` check!
 2. `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
 3. Zero `vendor/siphon/` — all 5 Siphon crates pinned to `tag = "v0.0.3"`; `octoii-ai` pinned to `"0.0.2"`.
-4. Clean milestone commits pushed to `origin/main`.
+4. Clean milestone commits prepared locally for controller review; push only after that review authorizes it.

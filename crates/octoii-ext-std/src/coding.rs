@@ -224,7 +224,7 @@ pub(crate) async fn grep(executor: &impl Executor, root: &Path, arguments: Value
     Ok(json!({ "matches": matches, "total": total }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError};

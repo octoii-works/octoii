@@ -15,8 +15,8 @@ use octoii_core::catalog::ThreadSummary;
 use octoii_core::stream::{LiveEvent, LiveRecvError};
 use octoii_daemon::{Daemon, HostExecution, RemoteExecConfig};
 use octoii_runtime::{
-    ChatOutcome, ChatSession, LocalProfile, NewThread, Node, NodeConfig, ReadProfile,
-    RemoteClientConfig,
+    LocalProfile, NewThread, Node, NodeConfig, ReadProfile, RemoteClientConfig, ThreadSession,
+    TurnOutcome,
 };
 use siphon_store::DeviceId;
 
@@ -42,7 +42,7 @@ enum Command {
         /// Attach an existing workspace by ID.
         #[arg(long)]
         workspace_id: Option<String>,
-        #[arg(long, default_value = "openai/gpt-5.4")]
+        #[arg(long, default_value = "openai/gpt-6.1-sol")]
         model: String,
         #[arg(long, default_value = "New thread")]
         title: String,
@@ -555,11 +555,11 @@ enum Input {
 async fn chat(node: &Node, thread: &str, message: Option<String>, mode: ChatMode) -> Result<()> {
     let device = node.profile().device_id();
     let open = match mode {
-        ChatMode::Live => Some(node.open_chat(thread).await?),
+        ChatMode::Live => Some(node.open_thread(thread).await?),
         ChatMode::Queued => None,
     };
     let mut session = match &open {
-        Some(open) => Some(Box::pin(node.chat_session(open)).await?),
+        Some(open) => Some(Box::pin(node.thread_session(open)).await?),
         None => None,
     };
     if let Some(input) = message {
@@ -594,7 +594,9 @@ fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
     }
     let (command, args) = text.split_once(' ').unwrap_or((text, ""));
     let message = |value: &str| UserMessage {
-        parts: vec![MessagePart::Text(value.into())],
+        parts: vec![MessagePart::Content(octoii_core::llm::InputContent::text(
+            value,
+        ))],
         active_view: None,
         sender_device: device,
     };
@@ -605,17 +607,17 @@ fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
         "/steer" => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage /steer TEXT").into());
         }
-        "/approve" | "/deny" => {
+        "/approve" | "/always" | "/deny" => {
             let (id, answer) = args.split_once(' ').unwrap_or((args, ""));
             if id.is_empty() {
                 return Err(
                     io::Error::new(io::ErrorKind::InvalidInput, "provide the approval ID").into(),
                 );
             }
-            let decision = if command == "/approve" {
-                ApprovalDecision::Approve
-            } else {
-                ApprovalDecision::Deny
+            let decision = match command {
+                "/approve" => ApprovalDecision::Approve,
+                "/always" => ApprovalDecision::Always,
+                _ => ApprovalDecision::Deny,
             };
             InboxItem::ResolveApproval(ApprovalResolution {
                 id: id.into(),
@@ -632,7 +634,7 @@ async fn handle_chat_input(
     node: &Node,
     thread: &str,
     input: Input,
-    session: Option<&mut ChatSession<'_>>,
+    session: Option<&mut ThreadSession<'_>>,
 ) -> Result<bool> {
     let item = match input {
         Input::Item(item) => item,
@@ -644,7 +646,7 @@ async fn handle_chat_input(
             node.queue(thread, item).await?;
             println!("Queued");
         }
-        Some(session) => stream_chat(node, session, item).await?,
+        Some(session) => stream_chat(session, item).await?,
     }
     Ok(true)
 }
@@ -664,8 +666,8 @@ impl StreamingOutput {
     }
 }
 
-async fn stream_chat(node: &Node, session: &mut ChatSession<'_>, item: InboxItem) -> Result<()> {
-    let mut live = node.live().subscribe();
+async fn stream_chat(session: &mut ThreadSession<'_>, item: InboxItem) -> Result<()> {
+    let mut live = session.live().subscribe();
     let mut work = Box::pin(session.submit(item));
     let mut output = StreamingOutput::default();
     let outcome = loop {
@@ -687,8 +689,8 @@ async fn stream_chat(node: &Node, session: &mut ChatSession<'_>, item: InboxItem
     }
     output.finish_line();
     match outcome {
-        ChatOutcome::Queued => println!("Queued"),
-        ChatOutcome::Complete(events) => {
+        TurnOutcome::Queued => println!("Queued"),
+        TurnOutcome::Complete(events) => {
             for (_, event) in events {
                 if let ThreadEvent::AssistantTurn(answer) = &event
                     && output
@@ -729,7 +731,9 @@ fn show_event(event: ThreadEvent) {
     match event {
         ThreadEvent::UserMessage { parts, .. } => {
             for part in parts {
-                if let MessagePart::Text(text) = part {
+                if let MessagePart::Content(octoii_core::llm::InputContent::InputText { text }) =
+                    part
+                {
                     println!("> {text}");
                 }
             }
@@ -893,5 +897,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_commands_observe_new_commits_while_a_live_daemon_holds_the_writer_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let profile = LocalProfile::init(path).await.unwrap();
+        let _first = profile
+            .create_thread(NewThread {
+                title: "first".into(),
+                model: "unconfigured/model".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        let reader = ReadProfile::open(path).await.unwrap();
+        let node = Rc::new(Node::new(
+            profile,
+            NodeConfig::default(),
+            Rc::new(HostExecution),
+        ));
+        let daemon = Daemon::new(Rc::clone(&node));
+        let exercise = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(LocalProfile::open(path).await.is_err());
+            let thread = node
+                .profile()
+                .create_thread(NewThread {
+                    title: "new concurrent result".into(),
+                    model: "unconfigured/model".into(),
+                    workspace: None,
+                    mode: octoii_core::permissions::Mode::Default,
+                })
+                .await
+                .unwrap();
+            let scope = node.profile().scope(thread.scope_id).unwrap();
+            assert!(std::sync::Arc::ptr_eq(
+                scope.reader().cache(),
+                node.profile().cache()
+            ));
+            let view = octoii_core::view::DurableView {
+                id: "live".into(),
+                title: "new view".into(),
+                revision: 1,
+                open: true,
+                content: octoii_core::view::ViewPayload::Surface(
+                    octoii_core::view::SurfaceContent::Detail {
+                        summary: None,
+                        markdown: "committed while daemon runs".into(),
+                        metadata: vec![],
+                    },
+                ),
+            };
+            let mut tx = scope.begin().await.unwrap();
+            tx.put(
+                octoii_core::schema::view_key(&view.id),
+                octoii_core::schema::encode(&view).unwrap(),
+            );
+            let at = node.profile().commit_time(tx.snapshot()).unwrap();
+            scope
+                .commit(tx, at, siphon_store::Durability::FullSync)
+                .await
+                .unwrap();
+            assert_eq!(reader.threads().await.unwrap().len(), 2);
+            assert_eq!(reader.search("concurrent").await.unwrap()[0].id, thread.id);
+            assert_eq!(reader.views(&thread.id).await.unwrap()[0], view);
+            let scope = reader.scope(thread.scope_id).unwrap();
+            assert!(std::sync::Arc::ptr_eq(scope.cache(), reader.cache()));
+            run(args(path, &["threads"])).await.unwrap();
+            run(args(path, &["views", &thread.id])).await.unwrap();
+            run(args(path, &["search", "concurrent"])).await.unwrap();
+            run(args(path, &["devices"])).await.unwrap();
+        };
+        tokio::select! {result=daemon.run()=>panic!("daemon stopped: {result:?}"),_=exercise=>{}}
     }
 }

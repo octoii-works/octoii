@@ -377,7 +377,7 @@ impl LocalProfile {
 
     pub async fn history(&self, thread: &str) -> Result<Vec<(u64, ThreadEvent)>> {
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
-        Ok(read_timeline((&scope).reader(), &scope.reader().snapshot().await?).await?)
+        Ok(read_timeline(scope.reader(), &scope.reader().snapshot().await?).await?)
     }
 
     pub async fn views(&self, thread: &str) -> Result<Vec<DurableView>> {
@@ -394,7 +394,7 @@ impl LocalProfile {
 
     pub async fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
         let index = SearchIndex::load(
-            (&self.catalog).reader(),
+            self.catalog.reader(),
             SearchScope::Catalog,
             GcsParams::basic(self.catalog.id().0),
         )
@@ -405,6 +405,20 @@ impl LocalProfile {
             .filter_map(|key| index.get(key))
             .map(|value| Ok(decode(value)?))
             .collect()
+    }
+
+    pub async fn delete_thread(&self, thread: &str) -> Result<()> {
+        self.thread(thread).await?;
+        loop {
+            let mut tx = self.catalog.begin().await?;
+            tx.delete(thread_key(thread));
+            let at = self.commit_time(tx.snapshot())?;
+            match self.catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     pub async fn grants(&self, project: &str) -> Result<octoii_core::permissions::Grants> {

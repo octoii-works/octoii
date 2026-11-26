@@ -494,7 +494,7 @@ mod tests {
 
     fn user_message(device: DeviceId, text: &str) -> UserMessage {
         UserMessage {
-            parts: vec![MessagePart::Text(text.into())],
+            parts: vec![MessagePart::Content(crate::llm::InputContent::text(text))],
             active_view: None,
             sender_device: device,
         }
@@ -554,7 +554,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(drain_inbox(mac_scope, &mut mac).await.unwrap(), 1);
+        assert_eq!(
+            drain_inbox(mac_scope, &mut mac, &cluster.clock)
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(mac.step().await.unwrap(), Step::Signal);
         assert_eq!(mac.step().await.unwrap(), Step::Effect);
         let state: AgentState = read_record(mac_scope, STATE).await;
@@ -707,8 +712,18 @@ mod tests {
         );
         cluster.at(1_062);
 
-        assert_eq!(drain_inbox(vps_scope, &mut vps).await.unwrap(), 2);
-        assert_eq!(drain_inbox(vps_scope, &mut vps).await.unwrap(), 0);
+        assert_eq!(
+            drain_inbox(vps_scope, &mut vps, &cluster.clock)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            drain_inbox(vps_scope, &mut vps, &cluster.clock)
+                .await
+                .unwrap(),
+            0
+        );
         for expected in [
             Step::Signal,
             Step::Signal,
@@ -861,7 +876,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(drain_inbox(mac_scope, &mut mac).await.unwrap(), 1);
+        assert_eq!(
+            drain_inbox(mac_scope, &mut mac, &cluster.clock)
+                .await
+                .unwrap(),
+            1
+        );
         for expected in [Step::Signal, Step::Effect, Step::Effect, Step::Idle] {
             assert_eq!(mac.step().await.unwrap(), expected);
         }

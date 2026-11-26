@@ -44,7 +44,8 @@ pub enum LlmMessage {
     },
     Tool {
         call_id: String,
-        output: String,
+        output: Vec<InputContent>,
+        is_error: bool,
     },
 }
 
@@ -100,13 +101,15 @@ impl LlmRequest {
                         })
                     }));
                 }
-                LlmMessage::Tool { call_id, output } => {
-                    input.push(Item::FunctionCallOutput(FunctionCallOutput {
-                        call_id,
-                        output: vec![InputContent::text(output)],
-                        is_error: false,
-                    }))
-                }
+                LlmMessage::Tool {
+                    call_id,
+                    output,
+                    is_error,
+                } => input.push(Item::FunctionCallOutput(FunctionCallOutput {
+                    call_id,
+                    output,
+                    is_error,
+                })),
             }
         }
         Request {
@@ -139,6 +142,8 @@ pub struct LlmResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub context_tokens: Option<u64>,
+    pub live_watermark: Option<u64>,
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -205,6 +210,8 @@ impl LlmProvider for AiProvider {
                             text: response.words(),
                             usage: response.usage.unwrap_or_default(),
                             context_tokens: response.context_tokens,
+                            live_watermark: Some(live.watermark()),
+                            generation: live.generation(),
                             ..Default::default()
                         };
                         for item in response.output {
@@ -279,7 +286,7 @@ impl MockLlmProvider {
 impl LlmProvider for MockLlmProvider {
     fn complete_turn<'a>(&'a self, _request: LlmRequest, live: &'a LiveEventBus) -> Completion<'a> {
         Box::pin(async move {
-            let reply = self
+            let mut reply = self
                 .replies
                 .lock()
                 .map_err(|_| LlmError::Protocol("mock queue poisoned"))?
@@ -291,6 +298,8 @@ impl LlmProvider for MockLlmProvider {
             if !reply.text.is_empty() {
                 live.publish(LiveEvent::TokenDelta(reply.text.clone()));
             }
+            reply.live_watermark = Some(live.watermark());
+            reply.generation = live.generation();
             Ok(reply)
         })
     }

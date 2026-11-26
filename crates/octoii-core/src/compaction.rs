@@ -25,12 +25,14 @@ pub struct Window<'a> {
     pub start: u64,
     pub carried_user: Option<u64>,
     pub recap: Option<&'a str>,
+    recap_seq: Option<u64>,
+    initiating_user: Option<u64>,
 }
 impl<'a> Window<'a> {
     pub fn new(events: &'a [(u64, ThreadEvent)], start: u64) -> Self {
-        let recap = events.iter().rev().find_map(|(_, event)| match event {
+        let recap = events.iter().rev().find_map(|(seq, event)| match event {
             ThreadEvent::CompactionRecap { cut, summary } if cut.from == start => {
-                Some((cut.kept_user, summary.as_str()))
+                Some((cut.kept_user, summary.as_str(), *seq))
             }
             _ => None,
         });
@@ -39,8 +41,15 @@ impl<'a> Window<'a> {
             start,
             carried_user: recap.and_then(|r| r.0),
             recap: recap.map(|r| r.1),
+            recap_seq: recap.map(|r| r.2),
+            initiating_user: None,
         }
     }
+    pub fn with_initiating_user(mut self, seq: u64) -> Self {
+        self.initiating_user = Some(seq);
+        self
+    }
+
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &'a (u64, ThreadEvent)> + '_ {
         self.events.iter().filter(|(seq, event)| {
             (*seq >= self.start || Some(*seq) == self.carried_user)
@@ -55,7 +64,7 @@ fn estimate(event: &ThreadEvent) -> u64 {
 
 pub fn tokens(window: &Window<'_>) -> u64 {
     let last = window.entries().rev().find_map(|(seq, event)| {
-        if *seq < window.start {
+        if *seq < window.start || window.recap_seq.is_some_and(|recap| *seq <= recap) {
             return None;
         }
         match event {
@@ -132,9 +141,15 @@ pub fn cut(window: &Window<'_>) -> Option<Cut> {
     let kept_user = if matches!(first.1, ThreadEvent::UserMessage { .. }) {
         None
     } else {
-        window.entries().rev().find_map(|(seq, event)| {
-            (*seq < chosen && matches!(event, ThreadEvent::UserMessage { .. })).then_some(*seq)
-        })
+        window
+            .initiating_user
+            .filter(|seq| *seq < chosen)
+            .or_else(|| {
+                window.entries().rev().find_map(|(seq, event)| {
+                    (*seq < chosen && matches!(event, ThreadEvent::UserMessage { .. }))
+                        .then_some(*seq)
+                })
+            })
     };
     let through = window
         .entries()
@@ -159,7 +174,7 @@ mod tests {
     use siphon_store::DeviceId;
     fn user() -> ThreadEvent {
         UserMessage {
-            parts: vec![MessagePart::Text("task".into())],
+            parts: vec![MessagePart::Content(crate::llm::InputContent::text("task"))],
             active_view: None,
             sender_device: DeviceId([0; 32]),
         }
@@ -229,6 +244,7 @@ mod tests {
         ));
         let next = Window::new(&events, cut.from);
         assert_eq!(next.entries().map(|(s, _)| *s).collect::<Vec<_>>(), [0, 4]);
+        assert!(tokens(&next) < 1000);
         assert!(std::ptr::eq(next.entries().next().unwrap(), &events[0]));
         assert_eq!(serde_json::to_vec(&events[..5]).unwrap(), bytes);
     }

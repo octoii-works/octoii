@@ -4,12 +4,18 @@ pub mod base;
 pub use base::BaseExtension;
 pub mod memory;
 pub use memory::{MemoryExtension, MemoryHost, SkillsExtension};
+pub mod image_input;
+pub use image_input::prepare_image;
 pub mod git;
 pub mod web_search;
 pub use git::GitExtension;
 pub mod extensions;
 pub use extensions::*;
 mod artifact;
+#[cfg(unix)]
+mod capture;
+#[cfg(not(unix))]
+#[path = "capture_portable.rs"]
 mod capture;
 mod coding;
 mod declarations;
@@ -222,7 +228,7 @@ impl<E: Executor> ToolRuntime<E> {
 
     /// Release retention only after a successful durable effect completion commit.
     ///
-    /// A runtime belongs to one thread and the node completes effects sequentially.
+    /// Called after every effect in the current batch has reached a durable boundary.
     pub fn release_published_blobs(&self) {
         self.blobs.take();
     }
@@ -281,7 +287,85 @@ impl<E: Executor> ToolRuntime<E> {
                 output.result = json!({ "error": error.to_string() });
             }
         }
+        if let Err(error) = self.bound_result(scope, effect_id, &mut output).await {
+            output.is_error = true;
+            output.script = None;
+            output.result = json!({"error":error.to_string()});
+        }
+        if serde_json::to_vec(&output).is_ok_and(|bytes| bytes.len() > 48 * 1024) {
+            return ToolEffectOutput {
+                is_error: true,
+                result: json!({"error":"tool metadata exceeds the durable payload budget; split this request"}),
+                ..Default::default()
+            };
+        }
         output
+    }
+
+    async fn bound_result<C, R, A, K, W>(
+        &self,
+        scope: &Scope<C, R, A, K, W>,
+        id: EffectId,
+        output: &mut ToolEffectOutput,
+    ) -> Result<()>
+    where
+        C: ChunkStore,
+        R: RefStore,
+        A: AuthVerifier,
+        K: ScopeKeyResolver,
+        W: WorkPool,
+    {
+        let bytes = serde_json::to_vec(&output.result)?;
+        if bytes.len() <= 16 * 1024 {
+            return Ok(());
+        }
+        let snapshot = scope.reader().snapshot().await?;
+        let blobs = BlobStore::new(scope.reader().chunks(), snapshot.crypto());
+        let (cap, pin) = blobs
+            .write(bytes.as_slice(), Durability::FullSync)
+            .await?
+            .into_parts();
+        self.blobs.borrow_mut().retain(cap.clone(), pin);
+        let artifact_id = format!("output-{}", hex::encode(id.0));
+        let view_id = format!("view-{artifact_id}");
+        let file = octoii_core::llm::FileRef {
+            reference: format!("artifact:{artifact_id}/output.json"),
+            media_type: "application/json".into(),
+            filename: Some("output.json".into()),
+        };
+        let resource = octoii_core::llm::InputContent::ResourceLink {
+            file,
+            size: bytes.len() as u64,
+        };
+        output
+            .artifacts
+            .push(octoii_core::agent::ArtifactMutation::Put(
+                octoii_core::view::ArtifactManifest {
+                    id: artifact_id.clone(),
+                    title: "Tool output".into(),
+                    files: [(
+                        "output.json".into(),
+                        octoii_core::view::ArtifactEntry {
+                            media_type: "application/json".into(),
+                            size: bytes.len() as u64,
+                            blob: cap,
+                        },
+                    )]
+                    .into(),
+                },
+            ));
+        output.views.push(ViewMutation::Put(DurableView {
+            id: view_id.clone(),
+            title: "Tool output".into(),
+            revision: 0,
+            open: true,
+            content: ViewPayload::Target(ViewTarget::Artifact {
+                artifact_id,
+                path: Some("output.json".into()),
+            }),
+        }));
+        output.result = json!({"resource":resource,"view_id":view_id,"notice":"The complete result is in this artifact. Read it with a bounded offset and limit."});
+        Ok(())
     }
 
     fn workspace(&self) -> Result<&Path> {
@@ -705,7 +789,7 @@ fn admit(audience: Audience, exposure: Exposure, name: &str, arguments: &Value) 
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -924,12 +1008,16 @@ mod tests {
         let yielded = output.script.unwrap();
         assert_eq!(yielded.calls[0].function, "mcp.format.display.name");
         assert_eq!(yielded.calls[0].arguments["name"], "Example");
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
+            .read_range(&yielded.state.catalog, 0, 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let catalog: Vec<ToolDeclaration> = serde_json::from_slice(&bytes).unwrap();
         assert!(
-            !yielded
-                .state
-                .functions
+            !catalog
                 .iter()
-                .any(|f| f == "mcp.format.unlisted")
+                .any(|tool| tool.name == "mcp.format.unlisted")
         );
     }
 
@@ -995,5 +1083,68 @@ mod tests {
             .is_err()
         );
         assert!(admit(Audience::Root, Exposure::Script, "execute", &json!({})).is_err());
+    }
+    #[tokio::test]
+    async fn large_tool_results_are_durable_resources_instead_of_oversized_inline_values() {
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = test_runtime(&temp);
+        std::fs::write(temp.path().join("large.txt"), "x".repeat(100_000)).unwrap();
+        let output = runtime
+            .run(
+                &scope,
+                EffectId([31; 16]),
+                test_input(Audience::Working, "read", json!({"path":"large.txt"})),
+                1000,
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.result);
+        assert!(serde_json::to_vec(&output).unwrap().len() < 48 * 1024);
+        assert_eq!(output.result["resource"]["type"], "resource_link");
+        let ArtifactMutation::Put(manifest) = &output.artifacts[0];
+        let file = &manifest.files["output.json"];
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
+            .read_range(&file.blob, 0, file.size as usize)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["text"].as_str().unwrap().len(), 100_000);
+        assert_eq!(runtime.staged_blobs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn large_mcp_catalogues_use_a_frozen_blob_snapshot_for_script_replay() {
+        struct CatalogServer;
+        #[async_trait::async_trait(?Send)]
+        impl McpClient for CatalogServer {
+            async fn list_tools(&self) -> Result<Vec<mcp::McpTool>> {
+                Ok((0..100)
+                    .map(|i| mcp::McpTool {
+                        name: format!("tool{i}"),
+                        description: "catalogue description ".repeat(100),
+                        input_schema: json!({"type":"object"}),
+                    })
+                    .collect())
+            }
+            async fn call(&self, _: &str, _: Value) -> Result<Value> {
+                panic!("execute must yield before I/O")
+            }
+        }
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = test_runtime(&temp).with_mcp("catalog".into(), Rc::new(CatalogServer));
+        runtime.bind_mcp_catalog().await.unwrap();
+        let output=runtime.run(&scope,EffectId([32;16]),test_input(Audience::Working,"execute",json!({"code":"text(search('tool9')); return await tools.mcp.catalog.tool9({});"})),1000).await;
+        assert!(!output.is_error, "{}", output.result);
+        let yielded = output.script.unwrap();
+        assert!(serde_json::to_vec(&yielded.state).unwrap().len() < 4 * 1024);
+        assert_eq!(yielded.calls[0].function, "mcp.catalog.tool9");
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
+            .read_range(&yielded.state.catalog, 0, 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(bytes.len() > 100 * 1024);
     }
 }

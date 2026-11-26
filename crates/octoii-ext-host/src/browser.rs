@@ -18,6 +18,7 @@ pub enum BrowserTarget {
 #[async_trait(?Send)]
 pub trait BrowserDriver {
     async fn open(&self, target: BrowserTarget) -> Result<String>;
+    async fn close(&self, page: &str) -> Result<()>;
 }
 
 /// Chrome DevTools Protocol browser endpoint configured by the node owner.
@@ -35,14 +36,14 @@ impl CdpBrowserDriver {
         Ok(Self { endpoint })
     }
 
-    async fn create_target(&self, url: &str) -> Result<String> {
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let (mut socket, _) = connect_async(self.endpoint.as_str())
             .await
             .map_err(Error::external)?;
         let request = json!({
             "id": 1,
-            "method": "Target.createTarget",
-            "params": {"url": url, "background": true}
+            "method": method,
+            "params": params
         });
         socket
             .send(Message::Text(request.to_string().into()))
@@ -57,12 +58,15 @@ impl CdpBrowserDriver {
             if response["id"] != 1 {
                 continue;
             }
-            return response["result"]["targetId"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| Error::external(response["error"].to_string()));
+            if let Some(error) = response.get("error") {
+                return Err(Error::external(error));
+            }
+            return response
+                .get("result")
+                .cloned()
+                .ok_or_else(|| Error::invalid("CDP returned no result"));
         }
-        Err(Error::invalid("CDP closed before returning a page ID"))
+        Err(Error::invalid("CDP closed before returning a response"))
     }
 }
 
@@ -73,7 +77,30 @@ impl BrowserDriver for CdpBrowserDriver {
             BrowserTarget::Url(url) => url.to_string(),
             BrowserTarget::Artifact { media_type, bytes } => artifact_url(&media_type, &bytes)?,
         };
-        tokio::time::timeout(Duration::from_secs(15), self.create_target(&url))
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.request("Target.createTarget", json!({"url":url,"background":true})),
+        )
+        .await
+        .map_err(Error::external)??;
+        result["targetId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::invalid("CDP returned no page ID"))
+    }
+    async fn close(&self, page: &str) -> Result<()> {
+        let work = async {
+            let result = self.request("Target.getTargets", json!({})).await?;
+            let targets = result["targetInfos"]
+                .as_array()
+                .ok_or_else(|| Error::invalid("CDP returned no target list"))?;
+            if targets.iter().any(|target| target["targetId"] == page) {
+                self.request("Target.closeTarget", json!({"targetId":page}))
+                    .await?;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(15), work)
             .await
             .map_err(Error::external)?
     }
@@ -108,21 +135,6 @@ fn artifact_url(media_type: &str, bytes: &[u8]) -> Result<String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn html_preview_uses_a_sandboxed_embedded_document() {
-        let url = artifact_url("text/html", b"<p>report</p>").unwrap();
-        let body = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
-        let body = str::from_utf8(&body).unwrap();
-        assert!(body.contains("<iframe sandbox"));
-        assert!(!body.contains("<p>report</p>"));
-        assert!(artifact_url("image/svg+xml", b"<svg/>").is_err());
-    }
-}
-
 pub trait ArtifactLoader {
     fn load<'a>(
         &'a self,
@@ -134,6 +146,24 @@ pub trait ArtifactLoader {
 pub struct BrowserExtension {
     pub driver: std::rc::Rc<dyn BrowserDriver>,
     pub artifacts: Option<std::rc::Rc<dyn ArtifactLoader>>,
+    pages: std::cell::RefCell<std::collections::BTreeSet<String>>,
+}
+impl BrowserExtension {
+    pub fn new(driver: std::rc::Rc<dyn BrowserDriver>) -> Self {
+        Self {
+            driver,
+            artifacts: None,
+            pages: Default::default(),
+        }
+    }
+    pub fn with_artifacts(mut self, loader: std::rc::Rc<dyn ArtifactLoader>) -> Self {
+        self.artifacts = Some(loader);
+        self
+    }
+    pub fn with_pages(self, pages: impl IntoIterator<Item = String>) -> Self {
+        self.pages.borrow_mut().extend(pages);
+        self
+    }
 }
 impl octoii_core::extension::Extension for BrowserExtension {
     fn name(&self) -> &str {
@@ -149,7 +179,10 @@ impl octoii_core::extension::Extension for BrowserExtension {
         self: Box<Self>,
         registrar: &mut octoii_core::extension::Registrar,
     ) -> std::result::Result<(), String> {
-        registrar.tool(std::rc::Rc::<Self>::from(self))
+        let extension = std::rc::Rc::<Self>::from(self);
+        registrar.tool(extension.clone())?;
+        registrar.on_thread_deleted(extension);
+        Ok(())
     }
 }
 impl octoii_core::extension::Tool for BrowserExtension {
@@ -167,6 +200,7 @@ impl octoii_core::extension::Tool for BrowserExtension {
     }
     fn exec<'a>(
         &'a self,
+        id: siphon_durable::EffectId,
         input: octoii_core::agent::ToolEffectInput,
     ) -> octoii_core::extension::LocalFuture<'a, octoii_core::agent::ToolEffectOutput> {
         Box::pin(async move {
@@ -210,8 +244,12 @@ impl octoii_core::extension::Tool for BrowserExtension {
                 }
                 _ => return Err("browser.open requires one URL or artifact".into()),
             };
+            if args.title.as_ref().is_some_and(|title| title.len() > 512) {
+                return Err("browser title exceeds 512 bytes".into());
+            }
             let page = self.driver.open(target).await.map_err(|e| e.to_string())?;
-            let id = format!("browser-{}", input.call.id);
+            self.pages.borrow_mut().insert(page.clone());
+            let id = format!("browser-{}", hex::encode(id.0));
             Ok(ToolEffectOutput {
                 result: json!({"page":page,"view_id":id}),
                 views: vec![ViewMutation::Put(DurableView {
@@ -224,5 +262,82 @@ impl octoii_core::extension::Tool for BrowserExtension {
                 ..Default::default()
             })
         })
+    }
+}
+
+impl octoii_core::extension::ThreadCleanup for BrowserExtension {
+    fn deleted<'a>(&'a self, _: &'a str) -> octoii_core::extension::LocalFuture<'a, ()> {
+        Box::pin(async move {
+            let pages = self.pages.borrow().iter().cloned().collect::<Vec<_>>();
+            for page in pages {
+                self.driver.close(&page).await.map_err(|e| e.to_string())?;
+                self.pages.borrow_mut().remove(&page);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_preview_uses_a_sandboxed_embedded_document() {
+        let url = artifact_url("text/html", b"<p>report</p>").unwrap();
+        let body = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+        let body = str::from_utf8(&body).unwrap();
+        assert!(body.contains("<iframe sandbox"));
+        assert!(!body.contains("<p>report</p>"));
+        assert!(artifact_url("image/svg+xml", b"<svg/>").is_err());
+    }
+    #[tokio::test]
+    async fn deleting_a_thread_closes_owned_browser_pages() {
+        use octoii_core::{
+            agent::{Invocation, ToolEffectInput},
+            extension::{Extension, Registrar},
+            llm::ToolCall,
+            permissions::Writes,
+            routing::DeviceSelector,
+            schema::Audience,
+        };
+        struct Driver(std::cell::RefCell<Vec<String>>);
+        #[async_trait(?Send)]
+        impl BrowserDriver for Driver {
+            async fn open(&self, _: BrowserTarget) -> Result<String> {
+                self.0.borrow_mut().push("page".into());
+                Ok("page".into())
+            }
+            async fn close(&self, page: &str) -> Result<()> {
+                self.0.borrow_mut().retain(|id| id != page);
+                Ok(())
+            }
+        }
+        let driver = std::rc::Rc::new(Driver(Default::default()));
+        let mut registrar = Registrar::default();
+        Box::new(BrowserExtension::new(driver.clone()))
+            .build(&mut registrar)
+            .unwrap();
+        registrar.tools["browser"]
+            .exec(
+                siphon_durable::EffectId([1; 16]),
+                ToolEffectInput {
+                    call: ToolCall {
+                        id: "call".into(),
+                        name: "browser".into(),
+                        arguments: json!({"action":"open","url":"https://example.invalid"}),
+                    },
+                    selector: DeviceSelector::Local,
+                    invocation: Invocation::Direct,
+                    writes: Writes::Workspace,
+                    audience: Audience::Root,
+                    workspace_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(driver.0.borrow().as_slice(), ["page"]);
+        registrar.thread_deleted("thread").await.unwrap();
+        assert!(driver.0.borrow().is_empty());
     }
 }
