@@ -1,11 +1,11 @@
-# Octoii v2.1 — Implementation Specification (Clean Non-Octara Stack)
+# Octoii v2.3 — Implementation Specification (Core Kernel + `octoii-tunnel` + Resident Desktop Daemon & Shared `Octara 0.0.2` UI)
 
 > **Foundations**:
 > - `siphon-*`: `git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3"`
 > - `octoii-ai`: `"0.0.2"` (`crates.io`)
 > - `octoii-tunnel`: `"0.0.1"` (`crates.io`, native & `aarch64-apple-ios`; excluded from `wasm32` `SyncHubHandler`)
 > - `quickjs-ng`: `v0.18.0` (embedded C11 inside `crates/octoii-script` only)
-> - `octara`: `"0.0.2"` (`crates.io`, O3–O4 desktop/mobile apps; `octoii-runtime` exposes a `Send + Sync` `RuntimeHandle` + O(1) `ReactiveStore` ready to bind into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
+> - `octara`: `"0.0.2"` (`crates.io`, O3–O4 desktop/mobile apps; shared `crates/octoii-ui` binds `RuntimeHandle` + O(1) `ReactiveStore` into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
 
 ---
 
@@ -28,14 +28,18 @@ octoii/
 │   ├── octoii-ext-host/   # Optional desktop/host extensions (browser and native host drivers)
 │   ├── octoii-edge/       # Zero-trust SyncHubHandler (wasm32), HubCoordinatedRefStore, peer sync and RemoteExec
 │   ├── octoii-runtime/    # All-platform embeddable local node:
-│   │                      # facade.rs (Send+Sync RuntimeHandle ⇄ LocalSet worker),
+│   │                      # facade.rs (Send+Sync RuntimeHandle: InProcess worker & LocalDaemon UDS client),
 │   │                      # node.rs, session.rs (OpenThread/ThreadSession/TurnOutcome),
 │   │                      # runner/{mod,llm,compact,review,tool,files}.rs, history.rs,
-│   │                      # reactive.rs (O(1) Arc structural sharing + full meta/state/live projection),
-│   │                      # profile.rs, reader.rs, sync.rs, membership.rs, remote.rs
-│   └── octoii-daemon/     # Thin headless always-on host (On-Demand Lease Scheduler, RemoteExecServer, Webhooks, pollers)
+│   │                      # reactive.rs (O(1) Arc structural sharing + full meta/state/live/PeerPath projection),
+│   │                      # profile.rs, reader.rs, sync.rs, membership.rs, remote.rs, ipc.rs
+│   ├── octoii-daemon/     # Always-on resident host (On-Demand Lease Scheduler, single Tunnel SYNC+EXEC,
+│   │                      # local UDS binary control plane, launchd service helpers, Webhooks, pollers)
+│   └── octoii-ui/         # (O3) Platform-agnostic Octara 0.0.2 responsive UI (desktop 3-pane + mobile compact)
 └── apps/
-    └── octoii-cli/        # Fast CLI over octoii-runtime (read-only concurrent with running daemon!)
+    ├── octoii-cli/        # Fast CLI (TokioPackReader direct-read + local daemon UDS / standalone fallback)
+    ├── octoii-desktop/    # (O3) macOS Octara 0.0.2 native GPU shell (connects to resident octoii-daemon)
+    └── octoii-mobile/     # (O4) iOS Octara 0.0.2 native GPU shell (in-process octoii-runtime light peer)
 ```
 
 ### Mandatory Engineering Rules
@@ -191,7 +195,46 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 
 ---
 
-## 7. Runtime Boundaries (Preserved)
+## 7. Pillar 7 — Resident Desktop Daemon (Local UDS + `TokioPackReader` Direct-Read) & Shared `Octara 0.0.2` UI (O3–O4)
+
+### 7.1 Local Daemon UDS Control Plane & Dual-Backend `RuntimeHandle`
+To guarantee that **desktop background services stay running even when `octoii-desktop` is closed (`⌘W` / `⌘Q`)**, zero GPU memory is held while closed, and `octoii-cli` never fights `octoii-desktop` for Siphon's single writer lock:
+
+- **Socket & Security (`crates/octoii-daemon/src/ipc.rs`)**:
+  - Listens on Unix Domain Socket `<data_dir>/daemon.sock` (permissions `0600`, peer UID verification on accept; probes stale socket on startup before unlinking and cleans up on graceful exit).
+  - Binary length-prefixed framing (`serde` / `postcard`, zero HTTP/JSON overhead) carrying strictly:
+    1. **Control RPCs**: `status`, `create_thread`, `create_thread_in_workspace`, `open_thread`, `delete_thread`, `submit`, `steer`, `cancel`, `resolve_approval`, `queue`, `sync_now`, `sync_peer`, plus profile management (`set_secret`, `set_mcp`, `remove_mcp`, `register_workspace`, `set_remote_workspace`, `add_device`, `revoke_device`).
+    2. **Ephemeral Event Push**: per-thread `LiveEnvelope` (`TokenDelta`, `ReasoningDelta`, `ToolProgress`, `TerminalChunk`, `TurnStateChanged`, `ViewTouched`), live `PeerPath` updates, and lightweight `ScopeChanged(ScopeId)` wakeups.
+- **Zero Bulk History Over IPC (`crates/octoii-runtime/src/ipc.rs` + `facade.rs`)**:
+  - `RuntimeHandle` remains the sole `Clone + Send + Sync` facade for `octoii-ui`, `octoii-desktop`, `octoii-mobile`, and `octoii-cli`, backed by two clean modes:
+    - `RuntimeHandle::start(config, host)` — **InProcess** `LocalSet` worker (used by iOS `octoii-mobile`, isolated standalone CLI, and tests).
+    - `RuntimeHandle::connect_daemon(data_dir)` — **LocalDaemon** client (used by macOS `octoii-desktop` and concurrent `octoii-cli`):
+      - Opens local Siphon `ReadProfile` (`TokioPackReader`) **directly in-process** to hydrate and incrementally diff `Catalog`, `ThreadMeta`, `AgentState`, `e/*` events, `v/*` views, `a/*` artifacts, and `SearchIndex` into the local O(1) `ReactiveStore` whenever `ScopeChanged` wakes the reader.
+      - Routes write commands and subscribes to ephemeral `LiveEnvelope` / `PeerPath` updates over `<data_dir>/daemon.sock`.
+      - If `daemon.sock` is absent or stale, `octoii-desktop` auto-spawns `octoii-daemon` detached (or starts the installed LaunchAgent) and waits for socket readiness.
+- **macOS Resident Lifecycle (`launchd`)**:
+  - `octoii daemon install | uninstall | status` manages `~/Library/LaunchAgents/com.octoii.daemon.plist` (`KeepAlive`, `RunAtLoad`, pointed at the active binary and `--data-dir`).
+  - Closing or quitting `octoii-desktop` cleanly disconnects its UDS session and exits the UI process (using stock `octara-host-native 0.0.2` with zero upstream patches), releasing 100% of Metal/GPU/AppKit memory while `octoii-daemon` stays alive in the background serving `octoii-tunnel` (`SYNC_ALPN` + `EXEC_ALPN`), Watches/Alarms, and active turns.
+
+### 7.2 Shared Platform-Agnostic UI (`crates/octoii-ui` on `Octara 0.0.2`)
+- **Strict Dependency Hygiene**: depends only on `octara = "0.0.2"`, `octara-kit = "0.0.2"`, `octara-icons = "0.0.2"`, `octoii-core`, and `octoii-runtime` — zero `octara-host-native`, zero `octoii-daemon`, zero `octoii-ext-host`, zero OS FFI; compiles cleanly for both macOS and `aarch64-apple-ios`.
+- **120Hz Reactive Bridge (`bridge.rs`)**:
+  - Runs an Octara `TaskCx` subscribed to `ReactiveStore::subscribe()`, using `Arc::ptr_eq` on `catalog` and each `threads[id]` to commit only changed rows into Octara `StateList` / `Signal` via `WriteCx` (never rebuilding full thread/message lists on `TokenDelta` or `TerminalChunk`).
+- **Responsive Shell (`shell.rs`)**:
+  - **Desktop (`!Breakpoint::Compact`)**: Raycast-inspired keyboard-first layout — collapsible Sidebar (grouped/pinned threads, instant search, live `Direct/ICE/Relay + RTT` peer path indicators), virtualized Conversation transcript (`virtual_each_with_copy`, streaming `octara-kit::markdown`, collapsible reasoning & tool/execute progress cards, inline `ApprovalRequest` cards with Approve / Always / Deny / Answer, multimodal Composer with file/image attachments & `ViewRef` pills), resizable right-hand **Unified View Stage** (`splitter`), and `⌘K` Command Palette.
+  - **Mobile (`Breakpoint::Compact`)**: single-stack `Navigator` (Threads ↔ Conversation ↔ full-screen View Sheet), thumb-zone composer & approval controls, native UIKit swipe-back (`navigation.back`).
+- **Unified View Stage (`views.rs`)**:
+  - Renders `surface` (`detail | table | metrics | checklist`), `file`, `diff`, `artifact` (lazy `BlobCap` reads), `terminal` (virtualized monospace lines from `LiveProjection.terminals`), and `browser` (mounts `octara` `NativeSlot` / `WKWebView` island when supported by the host, falling back to frozen `ViewRef` screenshot/preview on non-webview hosts).
+- **Management & Settings (`settings.rs`)**:
+  - Model selector & default preferences, encrypted Providers/Secrets, MCP servers (`stdio` / `http`), Workspaces (local + remote tunnel reachability), Devices (enrollment, grants, revocation, live tunnel path status), and macOS background daemon status/login-item toggle.
+
+### 7.3 Thin Platform Shells (`apps/octoii-desktop` & `apps/octoii-mobile`)
+- **`apps/octoii-desktop` (O3, macOS)**: thin `octara-host-native = "0.0.2"` binary connecting via `RuntimeHandle::connect_daemon` (auto-launching `octoii-daemon` if needed), wiring macOS `NSMenu` commands (`⌘N`, `⌘K`, `⌘L`, `⌘.`, `⌘\`), `WKWebView` native island + `NativeSnapshot` capture into `ViewRef`, and deterministic `octara-inspect` verification at both `1280×800` and `390×844`.
+- **`apps/octoii-mobile` (O4, iOS)**: thin `octara-host-native = "0.0.2"` (UIKit Scene) app embedding `octoii-runtime` in-process (`RuntimeHandle::start` with `MobileExecution`, `< 24 MB` `NodeCache`, offline `commit_non_fenced` `inbox/`, `octoii-tunnel` `RemoteExec` to Mac/VPS hosts, UIKit scene lifecycle suspend/resume) with minimal XcodeGen/Swift entry bundle.
+
+---
+
+## 8. Runtime Boundaries (Preserved)
 
 - Siphon's 64 KiB Prolly-node boundary bounds durable control records: tool results above 16 KiB spill cleanly to complete FastCDC artifact resources; control payloads stay below 48 KiB; large `execute` sources/catalogs use FastCDC `BlobCap` references; at most 32 concurrent calls per script batch; QuickJS itself retains its separate 64 MiB / 1,000,000-step default limits.
 - Cross-Thread relay envelopes travel through the ordinary non-fenced inbox and retain the original Siphon `SignalId`; lease holders call Siphon `enqueue_signal` before deleting the envelope so native receipts handle crash retries.
@@ -200,24 +243,13 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 
 ---
 
-## 8. Verification Checklist (Before Local Completion)
+## 9. Verification Checklist (Before Local Completion)
 
-1. `cargo test --workspace` — 100% green, covering all v2.0 scenarios PLUS explicit new regression tests for all 5 v2.1 pillars:
-   - **Pillar 1**: Self-contained extensions — `execute` calls a host-registered extension (`browser` or mock host tool) via `Registrar` with zero hardcoded tool lists; `Audience::Explorer` rejects mutations uniformly via `Tool::audience()` + `permissions::weigh`.
-   - **Pillar 2**:
-     - Repeated compaction (2nd compaction does NOT re-feed seq `0..active_window_start` or prior recaps);
-     - `Auto` mode `review()` on a compacted thread sends only the active `Window` (not seq `0..`);
-     - QuickJS `execute` interleaved `await` (`const p1 = a(); const p2 = b(); await p1; await c(); await p2;`) replays cleanly with zero dropped calls and zero infinite loops;
-     - Two concurrent `execute` calls in the same `AssistantTurn` both suspend, resume, and complete cleanly without clobbering each other's checkpoints;
-     - Queued concurrent approvals receive distinct monotonic `ApprovalRequest.id` values.
-   - **Pillar 3**: `RuntimeHandle` (`Clone + Send + Sync`) driven from a separate OS / multi-threaded Tokio task submits turns, resolves approvals, streams live updates via `ReactiveStore`, and shuts down cleanly.
-   - **Pillar 4**: `ReactiveStore` projects `meta`, `phase`, `pending_approval`, `active_watches`, `events`, `views`, and `live`, AND preserves pointer identity (`Arc::ptr_eq`) for untouched threads & `CatalogProjection` across `TokenDelta` / `TerminalChunk` updates (proving O(1) structural sharing!).
-   - **Pillar 5**:
-     - `octoii-daemon` scheduler does NOT acquire leases or activate sessions for idle historical threads, activates on-demand when an `inbox/` item or due `Alarm` arrives, and releases resources upon returning to `Idle`/`Dormant`;
-     - Exited background `shell` handles are reclaimed on `Status` (more than 64 sequential timed-out shells succeed), and dropping `Processes` reaps live terminals/pumps cleanly.
-   - All existing Siphon `v0.0.3` tests: concurrent `TokioPackReader` + live daemon writer, foreign-leased offline `commit_non_fenced` `inbox/` + 3-device convergence, hub detached proposal & lazy `BlobCap`, split PTY high-output streaming, `octoii-ai 0.0.2` multimodal/streaming, key-addressed `RemoteExec`, signed `DeviceRoster` revocation.
+1. `cargo test --workspace` — 100% green, covering Pillars 1–6 (completed in O1–O2) PLUS Pillar 7 (O3–O4):
+   - **Local UDS Daemon + `TokioPackReader` Direct-Read**: `RuntimeHandle::connect_daemon` streams live `TokenDelta`/`TerminalChunk`/`PeerPath`, submits/approves/cancels turns, reads durable history/views/artifacts directly via `TokioPackReader`, survives UI disconnect/reconnect with active background turn uninterrupted, and allows concurrent `octoii-cli` reads & writes while `octoii-desktop` is open;
+   - **Shared `crates/octoii-ui` & `apps/octoii-desktop` (`octara-inspect`)**: deterministic UI tests verifying thread creation/switching, 120Hz streaming transcript, inline approval resolution, Unified View Stage (`surface`/`file`/`diff`/`terminal`), `⌘K` palette, and responsive layouts at both `1280×800` and `390×844`.
 2. `cargo clippy --workspace --all-targets -- -D warnings` — zero warnings.
-3. `cargo check -p octoii-edge --target wasm32-unknown-unknown` — passes cleanly.
-4. `cargo check -p octoii-runtime --target aarch64-apple-ios --lib` — passes cleanly.
+3. `cargo check -p octoii-edge --target wasm32-unknown-unknown` — passes cleanly (zero `octoii-tunnel` dependency).
+4. `cargo check -p octoii-runtime -p octoii-ui --target aarch64-apple-ios --lib` — passes cleanly.
 5. `cargo fmt --all -- --check` & `git diff --check` — passes cleanly.
 6. Clean local milestone commits prepared on `main` (do NOT push; report back to controller for review before pushing).

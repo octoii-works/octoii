@@ -1,7 +1,7 @@
 # Octoii v2 Architecture (0→1 on Siphon `v0.0.3` + `octoii-ai 0.0.2` + Octara `0.0.2`)
 
-> **Status**: Finalized v2.2 Architecture Specification (5-Pillar Clean Redesign + `octoii-tunnel 0.0.1` P2P Transport)  
-> **Foundations**: **Siphon `v0.0.3`** (`devxiyang/siphon`) · **`octoii-ai 0.0.2`** (`crates.io`) · **`octoii-tunnel 0.0.1`** (`crates.io`) · **QuickJS-NG `v0.18.0`** (isolated in `octoii-script`) · **Octara `0.0.2`** (`crates.io`, O3–O4)  
+> **Status**: Finalized v2.3 Architecture Specification (5-Pillar Kernel + `octoii-tunnel 0.0.1` + Resident Desktop Daemon & Shared Octara `0.0.2` UI)
+> **Foundations**: **Siphon `v0.0.3`** (`devxiyang/siphon`) · **`octoii-ai 0.0.2`** (`crates.io`) · **`octoii-tunnel 0.0.1`** (`crates.io`) · **QuickJS-NG `v0.18.0`** (isolated in `octoii-script`) · **Octara `0.0.2`** (`crates.io`, O3–O4)
 > **Toolchain**: Rust Edition `2024`, MSRV `1.100`, zero backwards-compatibility constraints.
 
 ---
@@ -11,39 +11,39 @@
 Octoii is a **Raycast-feel, native, ultra-fast, persistent, multi-device personal AI Agent** for macOS, iOS, CLI, and always-on headless execution nodes (Linux VPS / optional Cloudflare Durable Objects).
 
 Octoii v2 fuses two proven strengths into one clean architecture:
-1. **Local-First Peer Substrate (Siphon `v0.0.3` + Octara `0.0.2`)**: single native Rust binary embedding storage, E2EE multi-machine sync, Lease/Epoch fencing, and 120Hz GPU UI directly in-process—eliminating the legacy HTTP/SSE node monolith, Electron/Web shell, and vendored storage kernels.
-2. **Battle-Tested Product Depth**: full `octoii-ai` multimodal & catalogue integration, deterministic batch-replayable QuickJS-NG `execute` sandbox, Effect + Shell-AST permission & second-model review engine, zero-copy `Window`/`Compaction`, self-contained `Extension`/`Registrar` composition, and a `Send + Sync` `RuntimeHandle` + structural-sharing `ReactiveStore` designed directly for Octara `0.0.2` (`TaskCx` / `Signal` / `StateList` / `TextBuffer`).
+1. **Local-First Peer Substrate (Siphon `v0.0.3` + `octoii-tunnel 0.0.1` + Octara `0.0.2`)**: zero Electron, zero local HTTP monolith, zero vendored storage kernels. On macOS desktop, a tiny resident `octoii-daemon` (`launchd` / `SMAppService`) stays running even when the UI app is closed—keeping `octoii-tunnel` P2P/RemoteExec, Watches, Alarms, and background turns alive at `< 20 MB` and 0 GPU—while `octoii-desktop` and `octoii-cli` read Siphon packs directly in-process via lock-free `TokioPackReader` and stream live turns/commands over a binary local Unix Domain Socket (`< 0.1 ms`). On iOS, `octoii-mobile` embeds `octoii-runtime` + Siphon directly in-process as an offline-capable light peer.
+2. **Battle-Tested Product Depth**: full `octoii-ai` multimodal & catalogue integration, deterministic batch-replayable QuickJS-NG `execute` sandbox, Effect + Shell-AST permission & second-model review engine, zero-copy `Window`/`Compaction`, self-contained `Extension`/`Registrar` composition, and a dual-backend `Send + Sync` `RuntimeHandle` + structural-sharing `ReactiveStore` designed directly for shared `crates/octoii-ui` on Octara `0.0.2` (`TaskCx` / `Signal` / `StateList` / `TextBuffer`).
 
 ---
 
 ## 2. Clean Ecosystem & Layered Architecture
 
 ```text
-                       ┌───────────────────────────────────────────────┐
-                       │                     apps/                     │
-                       │  octoii-desktop (Octara 0.0.2 macOS, O3)      │
-                       │  octoii-mobile  (Octara 0.0.2 iOS, O4)        │
-                       │  octoii-cli     (local PackStore/Reader)      │
-                       │  Only touches: RuntimeHandle + ReactiveStore  │
-                       └───────────────────────┬───────────────────────┘
-                                               │
-         ┌─────────────────────────────────────┴─────────────────────────────────────┐
-         ▼                                                                           ▼
-┌──────────────────────────────────────────┐   ┌──────────────────────────────────────────┐
-│             octoii-runtime               │   │              octoii-daemon               │
-│  (All-platform embeddable local node)    │   │  (Always-on headless host: VPS / macOS)  │
-│  · facade/actor: RuntimeHandle           │   │  · On-Demand Lease Scheduler             │
-│    (Clone+Send+Sync) ⇄ LocalSet Worker   │   │    (activates ThreadSession ONLY on      │
-│  · reactive: Arc structural-sharing      │   │     inbox/effects/alarm; releases idle)  │
-│    Projection (Catalog + full Thread     │   │  · RemoteExec and peer sync tunnel       │
-│    meta/state/events/views/live)         │   │  · WebhookService & GitHub PR pollers    │
-│  · session: ThreadSession & LiveEventBus │   │  · HostExecution (sandbox + browser/git) │
-│  · runner/: llm|compact|review|tool|files│   └────────────────────┬─────────────────────┘
-│  · LocalProfile (TokioPackStore/Reader   │                        │
-│    + shared Arc<NodeCache>) & Sync       │                        │
-└────────────────────┬─────────────────────┘                        │
-                     └─────────────────────────┬────────────────────┘
-                                               ▼
+                       ┌──────────────────────────────────────────────────────────┐
+                       │                 apps/ + crates/octoii-ui                 │
+                       │  crates/octoii-ui (shared Octara 0.0.2 responsive UI)    │
+                       │   ├─ apps/octoii-desktop (macOS shell: TokioPackReader   │
+                       │   │    direct-read + local UDS → resident octoii-daemon) │
+                       │   └─ apps/octoii-mobile  (iOS shell: in-process runtime) │
+                       │  apps/octoii-cli (TokioPackReader + local UDS / offline) │
+                       │  UI only touches: RuntimeHandle + ReactiveStore          │
+                       └────────────────────────────┬─────────────────────────────┘
+                                                    │
+         ┌──────────────────────────────────────────┴──────────────────────────────────────────┐
+         ▼                                                                                     ▼
+┌─────────────────────────────────────────────┐   ┌─────────────────────────────────────────────┐
+│               octoii-runtime                │   │                octoii-daemon                │
+│  (All-platform embeddable local node)       │   │  (Always-on resident host: macOS / VPS)     │
+│  · facade: RuntimeHandle (Clone+Send+Sync)  │   │  · Sole local writer lock + launchd service │
+│    ├─ InProcess (LocalSet worker: iOS/tests)│   │  · Local UDS binary IPC (daemon.sock,       │
+│    └─ LocalDaemon (TokioPackReader direct + │   │    commands + LiveEnvelope + PeerPath push) │
+│       local UDS client: macOS Desktop/CLI)  │   │  · On-Demand Lease Scheduler (activates     │
+│  · reactive: O(1) Arc structural-sharing    │   │    ThreadSession ONLY on inbox/effect/alarm)│
+│    Projection (Catalog + Thread + PeerPath) │   │  · Single Tunnel (SYNC_ALPN + EXEC_ALPN)    │
+│  · session, runner/, LocalProfile/ReadProfile│  │  · WebhookService & GitHub PR pollers       │
+└──────────────────────┬──────────────────────┘   └──────────────────────┬──────────────────────┘
+                       └────────────────────────┬────────────────────────┘
+                                                ▼
 ┌─────────────────────────────────────────────────────────────────────────────────────────┐
 │                                      octoii-core                                        │
 │  · Siphon Scope Schemas (Catalog / Thread / Memory + offline non-fenced inbox/ +        │
@@ -67,14 +67,15 @@ Octoii v2 fuses two proven strengths into one clean architecture:
 │    browser and native host drivers)      │
 └──────────────────────────────────────────┘
 ═══════════════════════════════════════════════════════════════════════════════════════════
- External Cargo Foundations:  siphon v0.0.3 (git tag) | octoii-ai 0.0.2 | octara 0.0.2
+ External Cargo Foundations: siphon v0.0.3 | octoii-ai 0.0.2 | octoii-tunnel 0.0.1 | octara 0.0.2
 ```
 
 ### Layer Boundary Invariants
 - **Siphon `v0.0.3`** owns zero product semantics (no Thread, Turn, Ask, Tool, LLM, View, or Git concepts). Consumed via Cargo `git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3"` (never vendored).
 - **`octoii-ai 0.0.2`** owns LLM wire protocols, model catalogue, multimodal `InputContent`, `Usage`, `Credentials`, and provider drivers. Consumed directly from public `crates.io`.
+- **`octoii-tunnel 0.0.1`** owns key-addressed QUIC multi-ALPN transport (Direct LAN / ICE / Relay) and connection-level `Authorizer` / `disconnect(peer)`. Consumed directly from public `crates.io`.
 - **`octara 0.0.2`** owns 120Hz GPU rendering, explicit capability contexts (`BuildCx`/`WriteCx`/`TaskCx`), Signals/`StateList`/`TextBuffer`, layout, IME, `octara-kit`, `octara-host-native`, `octara-inspect`, and native macOS/iOS shells. Consumed directly from public `crates.io`.
-- **`octoii-runtime` vs `octoii-daemon`**: `octoii-mobile` (iOS) and `octoii-desktop` (macOS) embed `octoii-runtime` + `octoii-ext-std` via `RuntimeHandle` + `ReactiveStore` (`Clone + Send + Sync`), never leaking `Rc`/`LocalSet` into UI code and never pulling in daemon HTTP/Webhook servers or desktop-only extensions.
+- **`crates/octoii-ui` vs. Platform Shells**: `crates/octoii-ui` is 100% platform-agnostic (depends only on `octara`, `octara-kit`, `octara-icons`, `octoii-core`, `octoii-runtime`; zero OS FFI, zero `octoii-daemon`, zero `octoii-ext-host`). `octoii-mobile` (iOS) embeds `octoii-runtime` + `octoii-ext-std` in-process; `octoii-desktop` (macOS) reads durable scopes in-process via `TokioPackReader` and talks to the resident local `octoii-daemon` over binary UDS so closing the UI keeps background services alive and eliminates CLI/Desktop write-lock contention.
 
 ---
 
@@ -187,10 +188,21 @@ Designed for direct binding to **Octara `0.0.2`** (`TaskCx` → `WriteCx` → `S
   - `live`: streaming `text`, `reasoning`, `tools`, bounded terminal ring buffers, `committed_watermark`, `committed_generation`, `active_generation`
 - **Device-Local Focus Etiquette**: `foreground` thread and `focused_views` stay strictly local (never replicated; background threads never steal focus).
 
-### 7.3 `RuntimeHandle` (`Clone + Send + Sync`) & `LocalSet` Worker Boundary
-Because Siphon `Scope`/`DurableEngine` futures stay `!Send` for `wasm32` compatibility, `octoii-runtime` encapsulates `LocalProfile`, `Node`, `ThreadSession`, and `Registrar` behind a **`Clone + Send + Sync` `RuntimeHandle`** backed by a single-threaded `LocalSet` worker:
-- Apps (`octoii-desktop`, `octoii-mobile`, `octoii-cli`) only ever hold `RuntimeHandle` + `ReactiveStore` (and `ReadProfile` for concurrent read-only CLI inspection while `octoii-daemon` holds the writer lock).
-- Clean modular layout inside `octoii-runtime`: `facade.rs` (`RuntimeHandle` + worker), `node.rs`, `session.rs` (`OpenThread`, `ThreadSession`, `TurnOutcome`), `runner/{mod,llm,compact,review,tool,files}.rs`, `history.rs`, `reactive.rs`, `profile.rs`, `reader.rs`, `sync.rs`, `membership.rs`, `remote.rs`.
+### 7.3 Dual-Backend `RuntimeHandle` (`Clone + Send + Sync`) & Resident Desktop Daemon
+Because Siphon `Scope`/`DurableEngine` futures stay `!Send` for `wasm32` compatibility—and macOS desktop must stay resident in the background even after the UI app is closed—`octoii-runtime` exposes a single **`Clone + Send + Sync` `RuntimeHandle`** backed by two clean implementations:
+- **`InProcess` (`RuntimeHandle::start`, used by iOS `octoii-mobile`, standalone CLI, and tests)**: runs a dedicated single-threaded `LocalSet` worker owning `LocalProfile`, `Node`, `ThreadSession`, and `Registrar`, feeding `ReactiveStore` directly in-process.
+- **`LocalDaemon` (`RuntimeHandle::connect_daemon`, used by macOS `octoii-desktop` and concurrent `octoii-cli`)**:
+  - **Zero Bulk History Over IPC**: reads all durable state (`Catalog`, `ThreadMeta`, `AgentState`, `e/*` timeline, `v/*` views, `a/*` artifacts, `SearchIndex`) **directly in-process via lock-free Siphon `TokioPackReader`** (`ReadProfile`) into the local O(1) `ReactiveStore`—zero HTTP server, zero JSON serialization of history.
+  - **Binary Local Unix Domain Socket (`<data_dir>/daemon.sock`)**: exchanges strictly control commands (`create_thread`, `open_thread`, `delete_thread`, `submit`, `steer`, `cancel`, `resolve_approval`, `queue`, `sync_now`, profile config mutations) and ephemeral live streams (`LiveEnvelope` per thread, `PeerPath` telemetry, lightweight head-changed wakeups) at `< 0.1 ms` local latency.
+  - **Resident Background Execution**: `octoii-daemon` runs as a resident macOS background service (`launchd` / `SMAppService`, auto-launched on demand if not already running) holding the sole local Siphon writer lock. Closing or quitting `octoii-desktop` (`⌘W` / `⌘Q`) frees 100% of GPU/Metal/AppKit memory while `octoii-daemon` stays alive (`< 20 MB` idle, 0 GPU) serving `octoii-tunnel` (`SYNC_ALPN` + `EXEC_ALPN` for iPhone/peer access), Watches/Alarms, and active turns—and eliminates CLI vs. Desktop write-lock contention.
+- Clean modular layout inside `octoii-runtime`: `facade.rs` (`RuntimeHandle`), `ipc.rs` (local UDS client + `TokioPackReader` `ReactiveStore` bridge), `node.rs`, `session.rs` (`OpenThread`, `ThreadSession`, `TurnOutcome`), `runner/{mod,llm,compact,review,tool,files}.rs`, `history.rs`, `reactive.rs`, `profile.rs`, `reader.rs`, `sync.rs`, `membership.rs`, `remote.rs`.
+
+### 7.4 Shared `crates/octoii-ui` & Desktop / Mobile UX Model (`Octara 0.0.2`)
+- **One Platform-Agnostic UI Crate (`crates/octoii-ui`)**: depends only on `octara 0.0.2`, `octara-kit`, `octara-icons`, `octoii-core`, and `octoii-runtime` (`RuntimeHandle` + `ReactiveStore`). Compiles cleanly on both macOS and `aarch64-apple-ios`.
+- **120Hz Bridge**: an Octara `TaskCx` watches `ReactiveStore::subscribe()`, compares `Arc::ptr_eq` on `catalog` and per-thread `Arc<ThreadProjection>`, and commits minimal incremental mutations into Octara `StateList` / `Signal` via `WriteCx`.
+- **Responsive Layout (`Breakpoint::Compact`)**:
+  - **Desktop (`apps/octoii-desktop`)**: Raycast-inspired keyboard-first workspace — collapsible Sidebar (grouped threads, search, workspace & live `Direct/ICE/Relay + RTT` peer badges), virtualized Conversation pane (streaming Markdown, collapsible reasoning/tool cards, inline approval/question cards, multimodal Composer with `ViewRef` pills), resizable right-hand Unified View Stage (`surface` / `file` / `diff` / `artifact` / `terminal` + macOS `WKWebView` native island for `browser`), and `⌘K` Command Palette.
+  - **Mobile (`apps/octoii-mobile`)**: `Breakpoint::Compact` single-stack `Navigator` (Threads ↔ Conversation ↔ full-screen View Sheet) with native UIKit swipe-back, thumb-zone approval bar, `< 24 MB` `NodeCache`, offline lock-free `inbox/` writes, and `octoii-tunnel` `RemoteExec` to Mac/VPS hosts.
 
 ---
 
@@ -223,19 +235,24 @@ octoii/
 │   │                         # Window/Compaction, View/ViewRef, Extension/Registrar, Routing
 │   ├── octoii-ext-std        # Self-contained standard extensions (all platforms incl. iOS)
 │   ├── octoii-ext-host       # Optional heavy host extensions (browser and native host drivers)
-│   ├── octoii-edge           # Zero-trust SyncHub (wasm32), HubCoordinatedRefStore, RemoteExec
-│   ├── octoii-runtime        # Embeddable local node (RuntimeHandle Send+Sync facade, Node/Session,
-│   │                         # runner/, TokioPackStore/Reader, Sync, O(1) ReactiveStore)
-│   └── octoii-daemon         # Thin headless host (On-Demand Lease Scheduler, RemoteExecServer, Webhooks)
+│   ├── octoii-edge           # Zero-trust SyncHub (wasm32), HubCoordinatedRefStore, RemoteExec & peer sync
+│   ├── octoii-runtime        # Embeddable local node (dual-backend RuntimeHandle: InProcess & LocalDaemon,
+│   │                         # Node/Session, runner/, TokioPackStore/Reader, Sync, O(1) ReactiveStore)
+│   ├── octoii-daemon         # Always-on resident host (On-Demand Lease Scheduler, Tunnel SYNC+EXEC,
+│   │                         # local UDS binary control plane, launchd service helpers, Webhooks)
+│   └── octoii-ui             # (O3) Platform-agnostic Octara 0.0.2 responsive UI (Desktop + Mobile)
 └── apps/
-    ├── octoii-cli            # Fast pure-Rust CLI over octoii-runtime (concurrent reader capable)
-    ├── octoii-desktop        # (O3) macOS native Octara 0.0.2 GPU app
-    └── octoii-mobile         # (O4) iOS native Octara 0.0.2 GPU app
+    ├── octoii-cli            # Fast pure-Rust CLI (TokioPackReader direct-read + local daemon UDS)
+    ├── octoii-desktop        # (O3) macOS Octara 0.0.2 thin GPU shell over resident octoii-daemon
+    └── octoii-mobile         # (O4) iOS Octara 0.0.2 thin GPU shell embedding octoii-runtime in-process
 ```
 
 ### Rollout Milestones
-- **O1–O2 (v2.1 Clean Non-UI Stack on Siphon `v0.0.3` + `octoii-ai 0.0.2` + QuickJS-NG `v0.18.0`)**:
-  - Siphon `v0.0.3` + `octoii-ai 0.0.2` + `octoii-script` + `octoii-shell` + permissions/compaction/extensions + `octoii-runtime` split (completed in v2.0).
-  - **v2.1 Clean Architecture Pass**: True self-contained extensions (remove `ToolRuntime` god-object; Registrar-driven `execute`), dedicated `script/<outer_call_id>` batch-exact checkpoints, modular `octoii-runtime` + `Send + Sync` `RuntimeHandle`, O(1) structural-sharing `ReactiveStore` with full `meta`/`state` projection, and on-demand `octoii-daemon` scheduler + process lifecycle cleanup.
-- **O3 (`octoii-desktop`, macOS Octara `0.0.2`)**: Bind `RuntimeHandle` + `ReactiveStore` into Octara `0.0.2` (`TaskCx` / `Signal` / `StateList` / `TextBuffer` / `octara-kit` / `octara-host-native`), ship Raycast-feel 3-pane desktop app, `⌘K` launcher, and unified View Stage.
-- **O4 (`octoii-mobile`, iOS Octara `0.0.2` + `iroh` P2P + `siphon-fs`)**: Ship offline-first iPhone app (`< 24 MB` cache, GCS search, lazy `BlobCap`, thumb `ViewRef` & approvals) and optional `< 100 ms` workspace sync.
+- **O1–O2 (Completed — v2.0–v2.2 Core Kernel + MCP + `octoii-tunnel 0.0.1`)**:
+  - Siphon `v0.0.3` + `octoii-ai 0.0.2` (all 10 built-in drivers + env fallback) + `octoii-script` + `octoii-shell` + permissions/compaction/extensions + `octoii-runtime` split + MCP persistent stdio/HTTP clients + `octoii-tunnel 0.0.1` zero-cert P2P sync & `RemoteExec`.
+  - 5-Pillar Clean Architecture Pass: true self-contained extensions, dedicated `script/<outer_call_id>` batch-exact checkpoints, `Send + Sync` `RuntimeHandle`, O(1) structural-sharing `ReactiveStore`, and on-demand `octoii-daemon` scheduler.
+- **O3 (Resident Desktop Daemon + Shared `octoii-ui` + `octoii-desktop`, macOS Octara `0.0.2`)**:
+  - Add local binary UDS control plane (`daemon.sock`) + `launchd` helpers in `octoii-daemon` and `RuntimeHandle::connect_daemon` (`TokioPackReader` direct-read + UDS live stream) in `octoii-runtime` / `octoii-cli`.
+  - Build shared `crates/octoii-ui` and thin macOS `apps/octoii-desktop` on `Octara 0.0.2` (Raycast-feel 3-pane desktop + `Breakpoint::Compact` mobile responsive layout, `⌘K` launcher, Unified View Stage with `WKWebView`, Settings/MCP/Devices), verified via deterministic `octara-inspect` at both `1280×800` and `390×844` plus `aarch64-apple-ios` compilation.
+- **O4 (`octoii-mobile`, iOS Octara `0.0.2` + `octoii-tunnel` + `siphon-fs`)**:
+  - Package `apps/octoii-mobile` (UIKit Scene + XcodeGen/Swift entry bundle) over shared `crates/octoii-ui` and in-process `octoii-runtime` (`< 24 MB` cache, GCS search, lazy `BlobCap`, thumb `ViewRef` & approvals, `octoii-tunnel` `RemoteExec` to Mac/VPS) plus optional `< 100 ms` `siphon-fs` workspace sync.
