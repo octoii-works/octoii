@@ -3,7 +3,7 @@ use std::path::Path;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button, button_part, markdown::markdown, popover, text_area, text_field,
+    ButtonVariant, Size, button_part, markdown::markdown, popover, text_area, text_field,
 };
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
@@ -15,10 +15,11 @@ use crate::{
     App,
     design::{
         code::code_block,
+        controls::label_button,
         surface::themed_color,
-        tokens::{RADIUS_LG, SPACE_2, SPACE_4},
+        tokens::{CONTROL_SM, RADIUS_COMPOSER, SPACE_2, SPACE_4},
     },
-    theme::WELL,
+    theme::{ThemeVariant, WELL},
 };
 
 pub(crate) fn ask_dock(
@@ -91,11 +92,11 @@ impl Approval {
         let approval = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
-        button(label, Size::Sm, variant)
+        label_button(label, Size::Sm, variant)
             .test_id(id)
-            .px(7.0)
-            .py(1.0)
-            .min_h(24.0)
+            .px(11.0)
+            .min_h(CONTROL_SM)
+            .shrink(0.0)
             .text_size(12.0)
             .disabled(move |r: &mut ReadCx<'_>| {
                 submitting.get(r)
@@ -203,9 +204,10 @@ fn permission(
                         .min_w(0.0)
                         .basis(0.0)
                         .grow(1.0)
+                        .min_h(CONTROL_SM)
                         .text_size(12.0)
                         .px(10.0)
-                        .py(6.0)
+                        .py(5.0)
                         .bg(WELL),
                 )
                 .child(
@@ -246,8 +248,8 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
         Size::Sm,
         ButtonVariant::Secondary,
     )
-    .size(24.0)
-    .min_h(24.0)
+    .size(CONTROL_SM)
+    .min_h(CONTROL_SM)
     .shrink(0.0)
     .p(0.0)
     .label("More ways to answer")
@@ -372,6 +374,7 @@ fn effect(
         .child(
             button_part(
                 row()
+                    .align(AlignItems::Center)
                     .gap(4.0)
                     .child(keyed(
                         move |r| r.get(expanded),
@@ -462,12 +465,26 @@ fn card(app: App, title: impl Into<String>, glyph: icons::LucideIcon) -> El {
         .min_w(0.0)
         .gap(SPACE_2)
         .p(SPACE_4)
-        .rounded(RADIUS_LG)
+        .rounded(RADIUS_COMPOSER)
         .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| {
-            app.color(r, ColorToken::Border).multiply_alpha(0.8)
+        .style_with(move |r, style| {
+            let system = r.get(app.appearance.system);
+            let dark = r.with(app.appearance.theme, |theme| {
+                theme.active(system).variant == ThemeVariant::Dark
+            });
+            let bg = app.color(r, if dark { WELL } else { ColorToken::Surface });
+            let border =
+                app.color(r, ColorToken::Border)
+                    .multiply_alpha(if dark { 0.55 } else { 0.72 });
+            let shadow = BoxShadow::new(
+                0.0,
+                if dark { 4.0 } else { 2.0 },
+                Color::new([0.0, 0.0, 0.0, if dark { 0.22 } else { 0.05 }]),
+            )
+            .blur_radius(if dark { 18.0 } else { 12.0 })
+            .spread_radius(if dark { -4.0 } else { -2.0 });
+            style.bg(bg).border_color(border).shadow(vec![shadow])
         })
-        .bg(themed_color(app, WELL))
         .child(
             row()
                 .align(AlignItems::Center)

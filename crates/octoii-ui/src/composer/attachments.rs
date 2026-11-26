@@ -1,12 +1,21 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, FileDrop, Size, button, file_dropzone, icon_button, popover, removable_chip,
+    ButtonVariant, FileDrop, Size, button_part, file_dropzone, icon_button, popover, removable_chip,
 };
 use octoii_core::view::CardRef;
 use octoii_runtime::workspace::ATTACHMENT_LIMIT;
 
-use crate::{App, bridge::SharedThread, design::keyed_by, shell::DraftFile, theme::WELL};
+use crate::{
+    App,
+    bridge::SharedThread,
+    design::{
+        keyed_by,
+        tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
+    },
+    shell::DraftFile,
+    theme::{WELL, mix},
+};
 
 use super::Target;
 
@@ -70,23 +79,33 @@ pub(super) fn queued_strip(
             };
             col()
                 .test_id("composer-queued")
-                .px(12.0)
-                .py(6.0)
+                .px(SPACE_3)
+                .py(7.0)
                 .gap(3.0)
-                .rounded(RadiusToken::Md)
-                .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+                .rounded(RADIUS_MD)
+                .border(1.0)
+                .border_color(move |r: &mut ReadCx<'_>| {
+                    app.color(r, ColorToken::Border).multiply_alpha(0.45)
+                })
+                .bg(move |r: &mut ReadCx<'_>| {
+                    mix(
+                        app.color(r, ColorToken::Background),
+                        app.color(r, WELL),
+                        0.72,
+                    )
+                })
                 .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
                 .text_size(12.0)
                 .child(
                     row()
                         .gap(6.0)
                         .align(AlignItems::Center)
-                        .child(icon(icons::CLOCK.into()).size(13.0).a11y_hidden())
-                        .child(text(format!("Queued · {count}"))),
+                        .child(icon(icons::CLOCK.into()).size(12.5).a11y_hidden())
+                        .child(text(format!("Queued · {count}")).text_weight(500)),
                 )
                 .children(preview.iter().map(|message| {
                     text(message)
-                        .pl(19.0)
+                        .pl(18.5)
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis)
                 }))
@@ -215,7 +234,8 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El
         open.into(),
         Placement::ABOVE.fit(true),
         icon_button(icons::PAPERCLIP, "Attach files")
-            .size(28.0)
+            .size(26.0)
+            .rounded(RADIUS_SM)
             .shrink(0.0)
             .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted)),
         move |_| {
@@ -344,27 +364,79 @@ pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -
             if threads.is_empty() && files.is_empty() {
                 return el();
             }
-            row()
-                .test_id("composer-mentions")
-                .label("Mentions")
-                .wrap(FlexWrap::Wrap)
-                .gap(3.0)
-                .children(threads.iter().chain(files).map(|choice| {
-                    let insertion = choice.insertion.clone();
-                    button(&choice.title, Size::Sm, ButtonVariant::Ghost)
-                        .test_id(format!("composer-mention-{}", choice.id))
-                        .max_w(rel(1.0))
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .on_press(move |w| {
-                            w.update(app.composer.text, |draft| {
-                                if let Some((start, _)) = mention(draft) {
-                                    draft.replace_range(start.., &format!("{insertion} "));
-                                }
-                            });
-                            w.focus("composer");
+            col()
+                .w(rel(1.0))
+                .min_w(0.0)
+                .gap(SPACE_1)
+                .child(
+                    el().h(1.0)
+                        .w(rel(1.0))
+                        .bg(move |r: &mut ReadCx<'_>| {
+                            app.color(r, ColorToken::Border).multiply_alpha(0.35)
                         })
-                }))
+                        .a11y_hidden(),
+                )
+                .child(
+                    row()
+                        .test_id("composer-mentions")
+                        .label("Mentions")
+                        .wrap(FlexWrap::Wrap)
+                        .pt(2.0)
+                        .gap(SPACE_1)
+                        .children(
+                            threads
+                                .iter()
+                                .map(|choice| (icons::MESSAGE_SQUARE, choice))
+                                .chain(files.iter().map(|choice| (icons::FILE_CODE, choice)))
+                                .map(|(glyph, choice)| {
+                                    let insertion = choice.insertion.clone();
+                                    button_part(
+                                        row()
+                                            .align(AlignItems::Center)
+                                            .gap(SPACE_1)
+                                            .min_w(0.0)
+                                            .child(
+                                                icon(glyph.into())
+                                                    .size(12.0)
+                                                    .shrink(0.0)
+                                                    .text_color(move |r: &mut ReadCx<'_>| {
+                                                        app.color(r, ColorToken::TextMuted)
+                                                            .multiply_alpha(0.75)
+                                                    })
+                                                    .a11y_hidden(),
+                                            )
+                                            .child(
+                                                text(&choice.title)
+                                                    .min_w(0.0)
+                                                    .max_lines(1)
+                                                    .text_overflow(TextOverflow::Ellipsis),
+                                            ),
+                                        Size::Sm,
+                                        ButtonVariant::Ghost,
+                                    )
+                                    .test_id(format!("composer-mention-{}", choice.id))
+                                    .h(24.0)
+                                    .px(SPACE_2)
+                                    .rounded(RADIUS_SM)
+                                    .text_size(12.0)
+                                    .text_color(move |r: &mut ReadCx<'_>| {
+                                        app.color(r, ColorToken::TextMuted)
+                                    })
+                                    .max_w(rel(1.0))
+                                    .on_press(move |w| {
+                                        w.update(app.composer.text, |draft| {
+                                            if let Some((start, _)) = mention(draft) {
+                                                draft.replace_range(
+                                                    start..,
+                                                    &format!("{insertion} "),
+                                                );
+                                            }
+                                        });
+                                        w.focus("composer");
+                                    })
+                                }),
+                        ),
+                )
         },
     ))
 }

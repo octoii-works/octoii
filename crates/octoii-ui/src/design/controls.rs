@@ -260,15 +260,30 @@ pub(crate) fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         .child(View::fragment(choices.map(|(_, label, id)| {
             state
                 .radio(
-                    button(label, ControlSize::Sm, ButtonVariant::Ghost)
+                    label_button(label, ControlSize::Sm, ButtonVariant::Ghost)
                         .test_id(id)
                         .rounded(Radius::Full)
                         .px(10.0)
+                        .min_h(26.0)
                         .when(State::CHECKED, |style| style.bg(SELECTED)),
                     id,
                 )
                 .into_view()
         })))
+}
+
+/// Text button whose label is a flex child so it centers optically on both axes
+/// at any height (Octara's leaf `button()` pins glyphs to `padding.top`).
+pub(crate) fn label_button(label: impl IntoText, size: ControlSize, variant: ButtonVariant) -> El {
+    button_part(
+        row()
+            .align(AlignItems::Center)
+            .justify(JustifyContent::Center)
+            .child(text(label).select_none().text_align(TextAlign::Center)),
+        size,
+        variant,
+    )
+    .py(0.0)
 }
 
 /// Clean continuous slider with subtle track and circular thumb.

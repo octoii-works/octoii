@@ -9,7 +9,6 @@ use octara_kit::icon_button;
 use octoii_core::{
     agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,
-    permissions::Mode,
 };
 
 use crate::{
@@ -19,11 +18,11 @@ use crate::{
     design::{
         keyed_by,
         tokens::{
-            COMPOSER_MAX_WIDTH, NEW_THREAD_MAX_WIDTH, RADIUS_COMPOSER, SPACE_2, SPACE_3, SPACE_5,
-            SPACE_6,
+            COMPOSER_MAX_WIDTH, CONTROL_SM, NEW_THREAD_MAX_WIDTH, RADIUS_COMPOSER, SPACE_1,
+            SPACE_2, SPACE_3, SPACE_4, SPACE_6,
         },
     },
-    theme::{ThemeVariant, WELL},
+    theme::{ThemeVariant, WELL, mix},
 };
 
 use self::{
@@ -43,8 +42,8 @@ pub(crate) fn dock(app: App, thread: &str, projection: ReadSignal<SharedThread>)
         .align_self(AlignItems::Center)
         .shrink(0.0)
         .px(SPACE_6)
-        .pt(SPACE_2)
-        .pb(SPACE_5)
+        .pt(SPACE_1)
+        .pb(SPACE_4)
         .child(keyed_by(
             "approval-dock",
             move |r| {
@@ -84,14 +83,10 @@ enum Target {
 }
 
 impl Target {
-    fn fields(&self, app: App) -> (Signal<String>, Signal<String>, Signal<Mode>) {
+    fn fields(&self, app: App) -> (Signal<String>, Signal<String>) {
         match self {
-            Self::New => (
-                app.composer.new_thread.text,
-                app.composer.new_thread.model,
-                app.composer.new_thread.mode,
-            ),
-            Self::Thread(_) => (app.composer.text, app.composer.model, app.composer.mode),
+            Self::New => (app.composer.new_thread.text, app.composer.new_thread.model),
+            Self::Thread(_) => (app.composer.text, app.composer.model),
         }
     }
 
@@ -105,6 +100,7 @@ impl Target {
 
 pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
     let projects = project_picker(b, app);
+    let mode = mode_picker(b, app, app.composer.new_thread.mode);
     col()
         .test_id("new-thread-page")
         .grow(1.0)
@@ -118,6 +114,7 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         .child(
             col()
                 .w(rel(1.0))
+                .pb(64.0)
                 .style_with(move |r, style| style.max_w(app.reading_width(r, NEW_THREAD_MAX_WIDTH)))
                 .child(
                     col()
@@ -126,13 +123,25 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
                         .pb(SPACE_6)
                         .child(
                             text("What should we work on?")
-                                .text_size(26.0)
-                                .text_weight(450)
+                                .text_size(24.0)
+                                .text_weight(500)
                                 .text_align(TextAlign::Center),
                         )
                         .child(projects),
                 )
-                .child(compose_box(b, app, Target::New, None)),
+                .child(
+                    col()
+                        .gap(SPACE_1 + 2.0)
+                        .child(compose_box(b, app, Target::New, None))
+                        .child(
+                            row()
+                                .align(AlignItems::Center)
+                                .px(SPACE_1)
+                                .min_h(22.0)
+                                .child(spacer().grow(1.0))
+                                .child(mode),
+                        ),
+                ),
         )
 }
 
@@ -142,8 +151,9 @@ fn composer(
     thread: &str,
     projection: ReadSignal<SharedThread>,
 ) -> El {
+    let mode = mode_picker(b, app, app.composer.mode);
     col()
-        .gap(4.0)
+        .gap(SPACE_1 + 2.0)
         .child(queued_strip(b, app, thread, projection))
         .child(compose_box(
             b,
@@ -151,7 +161,17 @@ fn composer(
             Target::Thread(thread.to_owned()),
             Some(projection),
         ))
-        .child(environment(b, app, thread))
+        .child(
+            row()
+                .align(AlignItems::Center)
+                .min_w(0.0)
+                .min_h(22.0)
+                .px(SPACE_1)
+                .gap(SPACE_2)
+                .child(environment(b, app, thread))
+                .child(spacer().grow(1.0).min_w(0.0))
+                .child(mode),
+        )
 }
 
 fn compose_box(
@@ -160,7 +180,7 @@ fn compose_box(
     target: Target,
     projection: Option<ReadSignal<SharedThread>>,
 ) -> El {
-    let (draft, model, mode) = target.fields(app);
+    let (draft, model) = target.fields(app);
     let recall = b.signal(None::<usize>);
     let running = b.memo(move |r| {
         projection.is_some_and(|projection| {
@@ -212,28 +232,34 @@ fn compose_box(
     let attach = attach_button(b, app, target);
     let model_picker = model_picker(b, app, model);
     let effort = effort_picker(b, app, model);
-    let mode = mode_picker(b, app, mode);
     col()
         .test_id("composer-card")
         .min_w(0.0)
-        .min_h(104.0)
-        .px(14.0)
-        .py(SPACE_3)
+        .min_h(88.0)
+        .pl(14.0)
+        .pr(SPACE_3)
+        .pt(11.0)
+        .pb(9.0)
         .gap(SPACE_2)
         .rounded(RADIUS_COMPOSER)
         .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| {
-            app.color(r, ColorToken::Border).multiply_alpha(0.8)
-        })
-        .bg(move |r: &mut ReadCx<'_>| {
+        .style_with(move |r, style| {
             let system = r.get(app.appearance.system);
-            let token = r.with(app.appearance.theme, |theme| {
-                match theme.active(system).variant {
-                    ThemeVariant::Light => ColorToken::Surface,
-                    ThemeVariant::Dark => WELL,
-                }
+            let dark = r.with(app.appearance.theme, |theme| {
+                theme.active(system).variant == ThemeVariant::Dark
             });
-            app.color(r, token)
+            let bg = app.color(r, if dark { WELL } else { ColorToken::Surface });
+            let border =
+                app.color(r, ColorToken::Border)
+                    .multiply_alpha(if dark { 0.55 } else { 0.72 });
+            let shadow = BoxShadow::new(
+                0.0,
+                if dark { 4.0 } else { 2.0 },
+                Color::new([0.0, 0.0, 0.0, if dark { 0.22 } else { 0.05 }]),
+            )
+            .blur_radius(if dark { 18.0 } else { 12.0 })
+            .spread_radius(if dark { -4.0 } else { -2.0 });
+            style.bg(bg).border_color(border).shadow(vec![shadow])
         })
         .on_file_drop(move |w, files| attach_dropped(w, app, &drop_target, files))
         .child(chips)
@@ -251,9 +277,10 @@ fn compose_box(
                 })
                 .w(rel(1.0))
                 .min_w(0.0)
-                .px(4.0)
-                .py(3.0)
+                .px(2.0)
+                .py(2.0)
                 .text_size(14.0)
+                .line_height(LineHeight::Relative(1.5))
                 .rows(1, 6)
                 .disabled(move |r: &mut ReadCx<'_>| {
                     projection.is_none() && r.get(app.composer.new_thread.sending)
@@ -294,12 +321,21 @@ fn compose_box(
             row()
                 .align(AlignItems::Center)
                 .min_w(0.0)
-                .gap(6.0)
+                .gap(SPACE_1)
                 .mt(Length::Auto)
                 .child(attach)
+                .child(
+                    el().w(1.0)
+                        .h(14.0)
+                        .mx(2.0)
+                        .shrink(0.0)
+                        .bg(move |r: &mut ReadCx<'_>| {
+                            app.color(r, ColorToken::Border).multiply_alpha(0.45)
+                        })
+                        .a11y_hidden(),
+                )
                 .child(model_picker)
                 .child(effort)
-                .child(mode)
                 .child(spacer().grow(1.0).min_w(0.0))
                 .child(keyed_by(
                     "send-action",
@@ -314,11 +350,14 @@ fn compose_box(
                             return icon_button(icons::SQUARE, "Stop")
                                 .test_id("composer-stop")
                                 .tooltip("Stop work (⌘.)")
-                                .size(crate::design::tokens::CONTROL_MD)
+                                .size(CONTROL_SM)
                                 .shrink(0.0)
                                 .rounded(Radius::Full)
                                 .style_with(move |r, style| {
-                                    style.style(StyleProp::ColorMotion(app.control_motion(r)))
+                                    style
+                                        .bg(app.color(r, ColorToken::Text))
+                                        .text_color(app.color(r, ColorToken::Surface))
+                                        .style(StyleProp::ColorMotion(app.control_motion(r)))
                                 })
                                 .on_press(move |w| app.stop(w, &id));
                         }
@@ -329,17 +368,25 @@ fn compose_box(
                             } else {
                                 "Send message"
                             })
-                            .size(crate::design::tokens::CONTROL_MD)
+                            .size(CONTROL_SM)
                             .shrink(0.0)
                             .rounded(Radius::Full)
                             .style_with(move |r, p| {
                                 let (bg, fg) = if r.get(can_send) {
-                                    (ColorToken::Accent, ColorToken::AccentText)
+                                    (
+                                        app.color(r, ColorToken::Accent),
+                                        app.color(r, ColorToken::AccentText),
+                                    )
                                 } else {
-                                    (ColorToken::SurfacePressed, ColorToken::TextMuted)
+                                    let surface = app.color(r, WELL);
+                                    let ink = app.color(r, ColorToken::Text);
+                                    (
+                                        mix(surface, ink, 0.055),
+                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.6),
+                                    )
                                 };
-                                p.bg(app.color(r, bg))
-                                    .text_color(app.color(r, fg))
+                                p.bg(bg)
+                                    .text_color(fg)
                                     .style(StyleProp::ColorMotion(app.control_motion(r)))
                             })
                             .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))

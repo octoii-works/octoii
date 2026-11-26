@@ -7,21 +7,14 @@ use octara_kit::{
 };
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
-use crate::{App, design::keyed_by, details};
-
-fn provider_label(id: &str) -> &str {
-    match id {
-        "openai" => "OpenAI",
-        "openrouter" => "OpenRouter",
-        "anthropic" => "Anthropic",
-        "google" => "Google",
-        "deepseek" => "DeepSeek",
-        "xai" => "xAI",
-        "ollama" => "Ollama",
-        "lmstudio" => "LM Studio",
-        other => other,
-    }
-}
+use crate::{
+    App,
+    design::{
+        keyed_by,
+        tokens::{RADIUS_SM, SPACE_1, SPACE_2},
+    },
+    details,
+};
 
 pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> View {
     let choices = b.derive_list(move |r| {
@@ -38,16 +31,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     );
     let label = b.memo(move |r| {
         let id = r.get(model);
-        let compact = r.get(app.layout.compact);
-        let Some((provider, _)) = id.split_once('/') else {
-            return id;
-        };
-        let short = id.rsplit('/').next().unwrap_or(&id);
-        if compact {
-            short.to_owned()
-        } else {
-            format!("{} / {short}", provider_label(provider))
-        }
+        id.rsplit('/').next().unwrap_or(&id).to_owned()
     });
     combobox(
         "composer-model",
@@ -58,16 +42,16 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
         move |_| {
             picker_button(
                 app,
-                icons::SPARKLES,
+                None,
                 "Model for the next turn",
                 label,
-                PickerLabels::Always,
+                ColorToken::TextMuted,
             )
             .style_with(move |r, p| {
                 p.max_w(if r.get(app.layout.compact) {
-                    121.0
+                    148.0
                 } else {
-                    173.0
+                    196.0
                 })
             })
         },
@@ -75,49 +59,50 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     )
 }
 
-#[derive(Clone, Copy)]
-enum PickerLabels {
-    Always,
-    Wide,
-}
-
 fn picker_button(
     app: App,
-    glyph: icons::LucideIcon,
+    glyph: Option<icons::LucideIcon>,
     hint: &'static str,
     label: ReadSignal<String>,
-    visibility: PickerLabels,
+    tone: ColorToken,
 ) -> El {
     button_part(
         row()
             .gap(4.0)
             .align(AlignItems::Center)
             .min_w(0.0)
-            .child(icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden())
-            .child(show(
-                move |r| matches!(visibility, PickerLabels::Always) || !r.get(app.layout.compact),
-                move |_| {
-                    text(bind(move |r| r.get(label)))
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                },
-            ))
+            .children(glyph.map(|glyph| {
+                icon(glyph.into())
+                    .size(12.0)
+                    .shrink(0.0)
+                    .text_color(move |r: &mut ReadCx<'_>| app.color(r, tone).multiply_alpha(0.8))
+                    .a11y_hidden()
+            }))
+            .child(
+                text(bind(move |r| r.get(label)))
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
             .child(
                 icon(icons::CHEVRON_DOWN.into())
-                    .size(11.0)
+                    .size(10.0)
                     .shrink(0.0)
+                    .text_color(move |r: &mut ReadCx<'_>| {
+                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
+                    })
                     .a11y_hidden(),
             ),
         Size::Sm,
         ButtonVariant::Ghost,
     )
     .min_w(0.0)
-    .h(28.0)
-    .px(4.0)
-    .text_weight(400)
-    .text_size(12.5)
-    .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+    .h(26.0)
+    .px(6.0)
+    .rounded(RADIUS_SM)
+    .text_weight(450)
+    .text_size(12.0)
+    .text_color(move |r: &mut ReadCx<'_>| app.color(r, tone))
     .label(hint)
     .tooltip(hint)
 }
@@ -137,10 +122,10 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
         Placement::ABOVE.fit(true),
         picker_button(
             app,
-            icons::BRAIN,
+            Some(icons::BRAIN),
             "Reasoning effort for the default model",
             label,
-            PickerLabels::Wide,
+            ColorToken::TextMuted,
         ),
         move |_| {
             col().children(
@@ -184,17 +169,52 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
 pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> El {
     let open = b.signal(false);
     let label = b.memo(move |r| mode_label(r.get(mode)).to_owned());
+    let trigger = button_part(
+        row()
+            .gap(4.0)
+            .align(AlignItems::Center)
+            .min_w(0.0)
+            .child(
+                icon(icons::SHIELD.into())
+                    .size(11.5)
+                    .shrink(0.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(bind(move |r| r.get(label)))
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .child(
+                icon(icons::CHEVRON_DOWN.into())
+                    .size(10.0)
+                    .shrink(0.0)
+                    .text_color(move |r: &mut ReadCx<'_>| {
+                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
+                    })
+                    .a11y_hidden(),
+            ),
+        Size::Sm,
+        ButtonVariant::Ghost,
+    )
+    .min_w(0.0)
+    .h(22.0)
+    .px(5.0)
+    .rounded(RADIUS_SM)
+    .text_weight(450)
+    .text_size(11.5)
+    .text_color(move |r: &mut ReadCx<'_>| {
+        let tone = mode_tone(r.get(mode));
+        app.color(r, tone)
+    })
+    .label("Permission mode")
+    .tooltip("Permission mode");
     popover(
         "composer-mode",
         open.into(),
         Placement::ABOVE.fit(true),
-        picker_button(
-            app,
-            icons::SHIELD,
-            "Permission mode",
-            label,
-            PickerLabels::Wide,
-        ),
+        trigger,
         move |_| {
             col().children(
                 [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
@@ -214,6 +234,15 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> 
             )
         },
     )
+}
+
+fn mode_tone(mode: Mode) -> ColorToken {
+    match mode {
+        Mode::Default => ColorToken::TextMuted,
+        Mode::Auto => ColorToken::Success,
+        Mode::FullAccess => ColorToken::Warning,
+        Mode::Plan => ColorToken::Accent,
+    }
 }
 
 fn mode_label(mode: Mode) -> &'static str {
@@ -258,16 +287,36 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         move |label| {
             button_part(
                 row()
-                    .gap(5.0)
+                    .gap(SPACE_1 + 2.0)
                     .align(AlignItems::Center)
+                    .child(
+                        icon(icons::FOLDER.into())
+                            .size(12.5)
+                            .shrink(0.0)
+                            .text_color(move |r: &mut ReadCx<'_>| {
+                                app.color(r, ColorToken::TextMuted).multiply_alpha(0.75)
+                            })
+                            .a11y_hidden(),
+                    )
                     .child(text(bind(move |r| r.get(label))))
-                    .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
+                    .child(
+                        icon(icons::CHEVRON_DOWN.into())
+                            .size(10.5)
+                            .shrink(0.0)
+                            .text_color(move |r: &mut ReadCx<'_>| {
+                                app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
+                            })
+                            .a11y_hidden(),
+                    ),
                 Size::Sm,
                 ButtonVariant::Ghost,
             )
             .max_w(320.0)
-            .text_size(13.0)
-            .text_weight(400)
+            .h(26.0)
+            .px(SPACE_2)
+            .rounded(RADIUS_SM)
+            .text_size(12.5)
+            .text_weight(450)
             .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
         },
         choice_row,
@@ -295,29 +344,31 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         let host = (!local).then(|| details::host_name(r, app, &workspace));
         Some((environment, branch, host))
     });
-    el().child(keyed_by(
+    el().min_w(0.0).child(keyed_by(
         "workspace-environment",
         move |r| r.get(info),
-        |_, info| {
+        move |_, info| {
             let Some((environment, branch, host)) = info else {
                 return el();
             };
             row()
                 .test_id("composer-environment")
                 .align(AlignItems::Center)
-                .gap(7.0)
-                .px(4.0)
+                .gap(6.0)
+                .px(2.0)
                 .min_w(0.0)
-                .text_size(FontSizeToken::Xs)
-                .text_color(ColorToken::TextMuted)
-                .child(icon(icons::MONITOR.into()).size(13.0).a11y_hidden())
+                .text_size(11.5)
+                .text_color(move |r: &mut ReadCx<'_>| {
+                    app.color(r, ColorToken::TextMuted).multiply_alpha(0.85)
+                })
+                .child(icon(icons::MONITOR.into()).size(12.0).a11y_hidden())
                 .child(text(*environment))
                 .children(branch.as_ref().map(|branch| {
                     row()
                         .min_w(0.0)
                         .align(AlignItems::Center)
                         .gap(4.0)
-                        .child(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden())
+                        .child(icon(icons::GIT_BRANCH.into()).size(11.5).a11y_hidden())
                         .child(
                             text(branch)
                                 .max_lines(1)

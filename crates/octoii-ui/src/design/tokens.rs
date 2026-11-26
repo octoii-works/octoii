@@ -16,7 +16,6 @@ pub(crate) const PANEL_TOOLBAR_HEIGHT: f32 = 44.0;
 pub(crate) const SUB_TOOLBAR_HEIGHT: f32 = 36.0;
 
 pub(crate) const CONTROL_SM: f32 = 28.0;
-pub(crate) const CONTROL_MD: f32 = 32.0;
 pub(crate) const NAV_ROW_HEIGHT: f32 = 32.0;
 pub(crate) const THREAD_ROW_HEIGHT: f32 = 52.0;
 
@@ -32,4 +31,4 @@ pub(crate) const TRIAGE_MAX_WIDTH: f32 = 680.0;
 pub(crate) const RADIUS_SM: f32 = 6.0;
 pub(crate) const RADIUS_MD: f32 = 10.0;
 pub(crate) const RADIUS_LG: f32 = 14.0;
-pub(crate) const RADIUS_COMPOSER: f32 = 18.0;
+pub(crate) const RADIUS_COMPOSER: f32 = 16.0;
