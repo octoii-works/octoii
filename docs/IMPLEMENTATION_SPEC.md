@@ -3,6 +3,7 @@
 > **Foundations**:
 > - `siphon-*`: `git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3"`
 > - `octoii-ai`: `"0.0.2"` (`crates.io`)
+> - `octoii-tunnel`: `"0.0.1"` (`crates.io`, native & `aarch64-apple-ios`; excluded from `wasm32` `SyncHubHandler`)
 > - `quickjs-ng`: `v0.18.0` (embedded C11 inside `crates/octoii-script` only)
 > - `octara`: `"0.0.2"` (`crates.io`, O3–O4 desktop/mobile apps; `octoii-runtime` exposes a `Send + Sync` `RuntimeHandle` + O(1) `ReactiveStore` ready to bind into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
 
@@ -144,7 +145,53 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 
 ---
 
-## 6. Runtime Boundaries (Preserved)
+## 6. Pillar 6 — `octoii-tunnel 0.0.1` P2P Transport Integration (Zero-Cert `RemoteExec` & Peer Sync)
+
+### 6.1 Dependencies & Identity Unification
+- Add `octoii-tunnel = "0.0.1"` to `[workspace.dependencies]` (and `octoii-edge` under `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`, keeping `octoii-edge` `wasm32-unknown-unknown` 100% clean!).
+- Delete legacy manual X.509 mTLS `RemoteExec` ceremony (`rcgen` dev-dep, `rustls-pemfile`, `remote_tls`, `--server-ca` / `--certificate` / `--key` / `--remote-cert` / `--remote-key` / `--remote-client-ca` CLI flags) — zero backwards-compatibility shims per `AGENTS.md`!
+- Convert directly between Siphon Ed25519 keys and `octoii-tunnel`:
+  - `Keypair::from_bytes(signing_key.to_bytes())`
+  - `DeviceId(*peer_id.as_bytes())` / `PeerId::from_bytes(device_id.0)`
+- Extend `octoii_core::catalog::DeviceProfile` with `#[serde(default)] pub relays: Vec<String>` and `#[serde(default)] pub direct_addrs: Vec<String>` so devices advertise tunnel reachability in the E2EE `Catalog` Scope.
+
+### 6.2 `octoii-edge` Tunnel Protocols (`crates/octoii-edge/src/tunnel.rs` & `remote.rs`)
+- **ALPNs**:
+  - `pub const SYNC_ALPN: &[u8] = b"octoii/sync/v1";`
+  - `pub const EXEC_ALPN: &[u8] = b"octoii/exec/v1";`
+- **`RosterAuthorizer` (`impl octoii_tunnel::Authorizer`)**:
+  - Dynamically checks whether `DeviceId(*peer.as_bytes())` is an authorized active member in the node's current signed `DeviceRoster` (for `SYNC_ALPN`, `EXEC_ALPN`, and `ICE_ALPN`); denies unknown or revoked devices at connection accept!
+- **`RemoteExec` over `octoii-tunnel` (`EXEC_ALPN`)**:
+  - Refactor `octoii-edge/src/remote.rs` so `RemoteExecHandler` implements `octoii_tunnel::ProtocolHandler` on `EXEC_ALPN`:
+    - Each `EXEC_ALPN` stream opens with a bounded handshake frame carrying `workspace_id: String` (UTF-8, max 128 bytes);
+    - Server resolves the workspace via an injected `WorkspaceResolver` (checking `workspace_id` is a registered local workspace on this host and returning its `PathPolicy`-confined `LocalExecutor`), replies with status, then runs the existing `ProcessSession` `RemoteFrame` loop over `FramedStream` (preserving full concurrent split-PTY / command / file / glob / grep semantics!).
+  - Client `RemoteExecutor::connect_tunnel(tunnel: &Tunnel, target: PeerAddr, workspace_id: &str)` dials `EXEC_ALPN`, opens a `FramedStream`, completes the workspace handshake, and exposes the exact `siphon_sandbox::Executor` trait + live `Session::watch_path()` telemetry!
+- **Direct Peer Sync over `octoii-tunnel` (`SYNC_ALPN`)**:
+  - `PeerSyncHandler` implements `octoii_tunnel::ProtocolHandler` on `SYNC_ALPN`, serving encrypted `SyncHubHandler` requests over `FramedStream` directly between online devices (same zero-trust signed `HubCredential` + `SyncHubHandler` protocol, zero extra protocol dialect!).
+  - `EdgeSyncClient::tunnel(tunnel: Arc<Tunnel>, peer: PeerAddr)` lets `LocalProfile::sync` sync scopes directly peer-to-peer over Direct LAN / ICE / Relay without requiring an external HTTP/TCP hub!
+
+### 6.3 `octoii-runtime`, `octoii-daemon`, & `apps/octoii-cli` Integration
+- **`octoii-runtime`**:
+  - Replace certificate-based `RemoteClientConfig` in `remote.rs` with key-addressed `PeerTunnelConfig { relays: Vec<String>, direct_addrs: Vec<SocketAddr> }` (defaulting to the workspace host's `DeviceProfile` in `Catalog`, with optional local overrides).
+  - Lazily bind one shared `Arc<Tunnel>` per `LocalProfile` / `Node` using `profile.sync_signer()` (`DeviceId` == `PeerId`), exposing `tunnel.disconnect(peer_id)` immediately on `LocalProfile::revoke_device`!
+  - Surface live peer path telemetry (`PeerPath { via: Via, rtt_ms: u64 }`) in `ReactiveStore::CatalogProjection` (`peer_paths: BTreeMap<String, PeerPath>`) via `Session::watch_path()` so Octara `0.0.2` UI can render live Direct / ICE / Relay badges.
+- **`octoii-daemon`**:
+  - Replace `RemoteExecConfig` (TCP + TLS certs) with `TunnelServeConfig { relays: Vec<String>, stun: Vec<String> }`: binds one `Tunnel` with `Router` serving both `EXEC_ALPN` (all registered local workspaces on this host, each sandboxed via `sandbox::executor`) and `SYNC_ALPN` (direct peer sync), guarded by live `RosterAuthorizer` (refreshed whenever `Catalog` rosters change, disconnecting newly revoked peers immediately!).
+  - Advertises the daemon's active `relays` and local `direct_addrs` in its `Catalog` `DeviceProfile`.
+- **`apps/octoii-cli`**:
+  - `octoii daemon [--sync <HUB_URL>] [--relay <RELAY_URL>...] [--webhook-listen <ADDR>]` (no more 5 TLS cert flags!)
+  - `octoii workspaces remote <workspace_id> [--relay <URL>...] [--direct <ADDR>...]` (binds/overrides tunnel reachability for a remote workspace; zero cert files!)
+  - `octoii sync <endpoint>` continues supporting HTTP/WS/TCP hubs AND adds `--peer <device_id> [--relay <URL>...] [--direct <ADDR>...]` for direct P2P sync via `octoii-tunnel`!
+
+### 6.4 Required Tests for Pillar 6
+- Key-addressed `RemoteExec` over `octoii-tunnel` (`EXEC_ALPN`): two devices with `DeviceRoster` run `read_file`, `write_file`, `spawn_cmd`, and split `open_pty` across a real `Tunnel`, observing live `Session::watch_path()`; unknown workspace ID rejected; unauthorized `PeerId` rejected by `RosterAuthorizer`; revoking the client device calls `tunnel.disconnect(peer_id)` and immediately terminates active remote sessions!
+- Direct peer-to-peer Siphon sync over `octoii-tunnel` (`SYNC_ALPN`): two `LocalProfile` nodes sync `Catalog` + `Thread` scopes directly peer-to-peer over `Tunnel` (with zero HTTP/TCP hub) and converge byte-for-byte!
+- `ReactiveStore` updates `peer_paths` cleanly via `Arc` structural sharing when `watch_path()` reports a path change.
+- Cross-target verification: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p octoii-edge --target wasm32-unknown-unknown`, `cargo check -p octoii-runtime --target aarch64-apple-ios --lib`, `cargo fmt --all -- --check`, `git diff --check`.
+
+---
+
+## 7. Runtime Boundaries (Preserved)
 
 - Siphon's 64 KiB Prolly-node boundary bounds durable control records: tool results above 16 KiB spill cleanly to complete FastCDC artifact resources; control payloads stay below 48 KiB; large `execute` sources/catalogs use FastCDC `BlobCap` references; at most 32 concurrent calls per script batch; QuickJS itself retains its separate 64 MiB / 1,000,000-step default limits.
 - Cross-Thread relay envelopes travel through the ordinary non-fenced inbox and retain the original Siphon `SignalId`; lease holders call Siphon `enqueue_signal` before deleting the envelope so native receipts handle crash retries.
@@ -153,7 +200,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 
 ---
 
-## 7. Verification Checklist (Before Local Completion)
+## 8. Verification Checklist (Before Local Completion)
 
 1. `cargo test --workspace` — 100% green, covering all v2.0 scenarios PLUS explicit new regression tests for all 5 v2.1 pillars:
    - **Pillar 1**: Self-contained extensions — `execute` calls a host-registered extension (`browser` or mock host tool) via `Registrar` with zero hardcoded tool lists; `Audience::Explorer` rejects mutations uniformly via `Tool::audience()` + `permissions::weigh`.

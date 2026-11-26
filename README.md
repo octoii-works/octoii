@@ -1,12 +1,13 @@
 # Octoii (v2 Architecture)
 
-A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon `v0.0.3`**, **`octoii-ai 0.0.2`**, **QuickJS-NG `v0.18.0`**, and **Octara `0.0.2`** (120Hz pure-Rust GPU UI for macOS & iOS).
+A local-first, end-to-end encrypted, multi-device native personal AI Agent built from scratch on **Siphon `v0.0.3`**, **`octoii-ai 0.0.2`**, **`octoii-tunnel 0.0.1`**, **QuickJS-NG `v0.18.0`**, and **Octara `0.0.2`** (120Hz pure-Rust GPU UI for macOS & iOS).
 
 ## Baseline Targets
 
 - **Rust Toolchain**: Edition `2024`, MSRV `1.100`
 - **State, Sync, Durable & Sandbox**: `siphon` **`v0.0.3`** (standard Cargo git tag `v0.0.3` from private `devxiyang/siphon`, **not** vendored; local `[patch]` for co-development)
 - **Models & Multimodal AI**: `octoii-ai` **`0.0.2`** (public `crates.io` — unified vocabulary, multimodal `InputContent`, model catalogue, credentials, provider drivers)
+- **P2P + Relay + ICE Transport**: `octoii-tunnel` **`0.0.1`** (public `crates.io` — key-addressed QUIC multi-ALPN transport over Direct / ICE / Relay, reusing Siphon Ed25519 `DeviceId`)
 - **Deterministic Script Sandbox**: `quickjs-ng` **`v0.18.0`** (isolated inside `octoii-script` for bounded, seeded, replayable `execute` JavaScript)
 - **Native UI (O3–O4)**: `octara` **`0.0.2`** (public `crates.io` — macOS & iOS 120Hz GPU UI)
 

@@ -1,7 +1,7 @@
 # Octoii v2 Architecture (0→1 on Siphon `v0.0.3` + `octoii-ai 0.0.2` + Octara `0.0.2`)
 
-> **Status**: Finalized v2.1 Architecture Specification (5-Pillar Clean Redesign)  
-> **Foundations**: **Siphon `v0.0.3`** (`devxiyang/siphon`) · **`octoii-ai 0.0.2`** (`crates.io`) · **QuickJS-NG `v0.18.0`** (isolated in `octoii-script`) · **Octara `0.0.2`** (`crates.io`, O3–O4)  
+> **Status**: Finalized v2.2 Architecture Specification (5-Pillar Clean Redesign + `octoii-tunnel 0.0.1` P2P Transport)  
+> **Foundations**: **Siphon `v0.0.3`** (`devxiyang/siphon`) · **`octoii-ai 0.0.2`** (`crates.io`) · **`octoii-tunnel 0.0.1`** (`crates.io`) · **QuickJS-NG `v0.18.0`** (isolated in `octoii-script`) · **Octara `0.0.2`** (`crates.io`, O3–O4)  
 > **Toolchain**: Rust Edition `2024`, MSRV `1.100`, zero backwards-compatibility constraints.
 
 ---
@@ -194,12 +194,16 @@ Because Siphon `Scope`/`DurableEngine` futures stay `!Send` for `wasm32` compati
 
 ---
 
-## 8. Multi-Device Sync, On-Demand Daemon & Deployment Topologies
+## 8. Multi-Device Sync, `octoii-tunnel 0.0.1` P2P Transport & Deployment Topologies
 
-- **Zero-Trust Edge Hub (`octoii-edge::SyncHubHandler`)**: `wasm32`-verified, runs **only** `AuthVerifier` (never `ScopeKeyResolver`), deployable either as standalone `octoii-hub` or Cloudflare Workers + Durable Objects + R2.
-- **Hub-Coordinated Multi-Device Leases (`HubCoordinatedRefStore`)**: Prevents split-brain effect execution across multiple online daemons while `Scope::commit_non_fenced` preserves true offline `inbox/` queuing on mobile devices.
-- **On-Demand `octoii-daemon` Scheduler**: Watches `Catalog` and thread scopes lightly; activates a `ThreadSession` (acquiring Lease, preparing workspace/extensions) **only** when a thread has pending `inbox/` items, unfinished `pending_effects`, a due Siphon `Alarm`, or a non-`Idle`/`Dormant` phase, and tears down the session + releases the Lease as soon as the thread settles back to `Idle`/`Dormant`.
-- **mTLS `RemoteExec` & Capability Routing**: `DeviceSelector` (`Local` | `WorkspaceHost` | `Capability` | `CloudEdge`) transparently routes `siphon-sandbox` workspace calls between Mac/iPhone/VPS over authenticated `RemoteExec` (and future `iroh` P2P direct streams).
+- **Identity Unification (Zero X.509 Certs)**: Each device's Siphon Ed25519 `SigningKey` / `DeviceId` maps 1:1 to `octoii_tunnel::Keypair` / `PeerId`. `DeviceProfile` in `Catalog` (`d/<device_id>`) advertises optional `relays` and `direct_addrs` (E2EE synced automatically across devices).
+- **Single-Tunnel Multi-ALPN Mesh (`octoii-edge::tunnel` over `octoii-tunnel 0.0.1`)**:
+  - **`SYNC_ALPN` (`b"octoii/sync/v1"`)**: Direct peer-to-peer Siphon sync (`SyncFrame` over `FramedStream`) over Direct LAN / ICE / Relay with zero cloud round-trip when both peers are online.
+  - **`EXEC_ALPN` (`b"octoii/exec/v1"`)**: Key-addressed `RemoteExec` (`siphon-sandbox::RemoteFrame` over `FramedStream`) replacing manual TCP + X.509 mTLS certificates. One daemon tunnel serves all local workspaces registered on that host, each strictly confined by `PathPolicy` + `PlatformSandbox`.
+  - **`RosterAuthorizer` & Instant Revocation**: Incoming QUIC handshakes are gated directly by Siphon's signed `DeviceRoster` (`AuthVerifier`) before reaching any protocol handler or ICE state; `LocalProfile::revoke_device` calls `tunnel.disconnect(peer_id)` to immediately sever all live `RemoteExec` and P2P sync streams.
+  - **Live Path Telemetry**: `Session::watch_path()` surfaces `Direct` / `ICE` / `Relay` + RTT into `octoii-runtime` (`ReactiveStore`) for Octara `0.0.2` UI indicators.
+- **Zero-Trust Offline Edge Hub (`octoii-edge::SyncHubHandler`)**: `wasm32`-verified (zero `octoii-tunnel` dependency on `wasm32`), runs **only** `AuthVerifier` (never `ScopeKeyResolver`), deployable either as standalone `octoii-hub` or Cloudflare Workers + Durable Objects + R2 for offline mailboxes and hub-coordinated Lease arbitration (`HubCoordinatedRefStore`).
+- **On-Demand `octoii-daemon` Scheduler**: Watches `Catalog` and thread scopes lightly; activates a `ThreadSession` (acquiring Lease, preparing workspace/extensions) **only** when a thread has pending `inbox/` items, unfinished `pending_effects`, a due Siphon `Alarm`, or a non-`Idle`/`Dormant` phase, and tears down the session + stops lease renewal as soon as the thread settles back to `Idle`/`Dormant`.
 
 ---
 
