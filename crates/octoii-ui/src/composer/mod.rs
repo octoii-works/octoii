@@ -6,6 +6,7 @@ mod controls;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::icon_button;
+use octara_markdown::{MarkdownComposer, TriggerConfig};
 use octoii_core::{
     agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,
@@ -17,9 +18,10 @@ use crate::{
     bridge::SharedThread,
     design::{
         keyed_by,
+        surface::floating_dock_card,
         tokens::{
-            COMPOSER_MAX_WIDTH, CONTROL_SM, NEW_THREAD_MAX_WIDTH, RADIUS_COMPOSER, SPACE_1,
-            SPACE_2, SPACE_3, SPACE_4, SPACE_6,
+            COMPOSER_MAX_WIDTH, CONTROL_SM, NEW_THREAD_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_3,
+            SPACE_4, SPACE_6,
         },
     },
     theme::WELL,
@@ -27,8 +29,7 @@ use crate::{
 
 use self::{
     attachments::{
-        attach_button, attach_dropped, draft_chips, mention_suggestions, new_file_chips,
-        queued_strip,
+        attach_button, attach_dropped, completion_editor, draft_chips, new_file_chips, queued_strip,
     },
     controls::{effort_picker, environment, mode_picker, model_picker, project_picker},
 };
@@ -218,18 +219,17 @@ fn compose_box(
                 }),
             }
     });
-    let (chips, mentions) = match &target {
-        Target::New => (new_file_chips(app), el()),
-        Target::Thread(thread) => (
-            draft_chips(b, app, thread),
-            mention_suggestions(b, app, thread),
-        ),
+    let chips = match &target {
+        Target::New => new_file_chips(app),
+        Target::Thread(thread) => draft_chips(b, app, thread),
     };
+    let composer =
+        MarkdownComposer::bind_with_triggers(b, draft, ['@', '/'].map(TriggerConfig::new));
     let editor_target = target.clone();
     let key_target = target.clone();
     let drop_target = target.clone();
     let button_target = target.clone();
-    let attach = attach_button(b, app, target);
+    let attach = attach_button(b, app, target.clone());
     let model_picker = model_picker(b, app, model);
     let effort = effort_picker(b, app, model);
     let reduce_motion = app.appearance.reduce_motion;
@@ -241,89 +241,69 @@ fn compose_box(
         };
         style.style(StyleProp::ColorMotion(curve))
     };
-    col()
-        .test_id("composer-card")
+    let editor = textarea()
+        .test_id("composer")
+        .label("Message")
+        .placeholder(move |r: &mut ReadCx<'_>| {
+            std::sync::Arc::<str>::from(match (r.get(running), projection.is_some()) {
+                (true, _) => "Steer this turn…",
+                (false, true) => "Ask anything. @ to mention",
+                _ => "Ask anything",
+            })
+        })
+        .w(rel(1.0))
         .min_w(0.0)
+        .px(2.0)
+        .py(2.0)
+        .text_size(14.0)
+        .line_height(LineHeight::Relative(1.5))
+        .rows(1, 6)
+        .disabled(move |r: &mut ReadCx<'_>| {
+            projection.is_none() && r.get(app.composer.new_thread.sending)
+        })
+        .submit_on_enter()
+        .on_input(move |w, _| {
+            w.set_if_changed(recall, None);
+        })
+        .on_submit(move |w| {
+            if w.get(can_send) {
+                w.set_if_changed(recall, None);
+                editor_target.send(w, app);
+            }
+        })
+        .on_key(move |w, key| {
+            if key.modifiers.is_empty() && matches!(key.key, Key::Up | Key::Down) {
+                return projection.is_some_and(|projection| {
+                    recall_message(w, projection, draft, recall, key.key)
+                });
+            }
+            if key.key != Key::Enter || !matches!(key.modifiers, Modifiers::META | Modifiers::CTRL)
+            {
+                return false;
+            }
+            if !key.repeat && w.get(can_send) {
+                w.set_if_changed(recall, None);
+                match &key_target {
+                    Target::Thread(thread) if w.get(running) => app.queue(w, thread),
+                    _ => key_target.send(w, app),
+                }
+            }
+            true
+        });
+
+    // The native completion handler runs before the editor's history and submit handlers.
+    let editor = completion_editor(b, app, target, composer, editor);
+    floating_dock_card()
+        .test_id("composer-card")
         .min_h(88.0)
         .pl(14.0)
         .pr(SPACE_3)
         .pt(11.0)
         .pb(9.0)
         .gap(SPACE_2)
-        .rounded(RADIUS_COMPOSER)
-        .border(1.0)
-        .bg(ColorToken::Surface)
-        .border_color(ColorToken::Border.alpha(0.72))
-        .shadow([BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
-            .blur_radius(12.0)
-            .spread_radius(-2.0)])
-        .dark(|style| {
-            style
-                .bg(WELL)
-                .border_color(ColorToken::Border.alpha(0.55))
-                .shadow([BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
-                    .blur_radius(18.0)
-                    .spread_radius(-4.0)])
-        })
-        .when(State::FOCUS_WITHIN, |style| {
-            style.border_color(ColorToken::BorderStrong)
-        })
         .on_file_drop(move |w, files| attach_dropped(w, app, &drop_target, files))
         .child(chips)
-        .child(
-            textarea()
-                .bind_value(draft)
-                .test_id("composer")
-                .label("Message")
-                .placeholder(move |r: &mut ReadCx<'_>| {
-                    std::sync::Arc::<str>::from(match (r.get(running), projection.is_some()) {
-                        (true, _) => "Steer this turn…",
-                        (false, true) => "Ask anything. @ to mention",
-                        _ => "Ask anything",
-                    })
-                })
-                .w(rel(1.0))
-                .min_w(0.0)
-                .px(2.0)
-                .py(2.0)
-                .text_size(14.0)
-                .line_height(LineHeight::Relative(1.5))
-                .rows(1, 6)
-                .disabled(move |r: &mut ReadCx<'_>| {
-                    projection.is_none() && r.get(app.composer.new_thread.sending)
-                })
-                .submit_on_enter()
-                .on_input(move |w, _| {
-                    w.set_if_changed(recall, None);
-                })
-                .on_submit(move |w| {
-                    if w.get(can_send) {
-                        w.set_if_changed(recall, None);
-                        editor_target.send(w, app);
-                    }
-                })
-                .on_key(move |w, key| {
-                    if key.modifiers.is_empty() && matches!(key.key, Key::Up | Key::Down) {
-                        return projection.is_some_and(|projection| {
-                            recall_message(w, projection, draft, recall, key.key)
-                        });
-                    }
-                    if key.key != Key::Enter
-                        || !matches!(key.modifiers, Modifiers::META | Modifiers::CTRL)
-                    {
-                        return false;
-                    }
-                    if !key.repeat && w.get(can_send) {
-                        w.set_if_changed(recall, None);
-                        match &key_target {
-                            Target::Thread(thread) if w.get(running) => app.queue(w, thread),
-                            _ => key_target.send(w, app),
-                        }
-                    }
-                    true
-                }),
-        )
-        .child(mentions)
+        .child(editor)
         .child(
             row()
                 .align(AlignItems::Center)

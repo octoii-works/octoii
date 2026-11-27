@@ -7,9 +7,10 @@ use octara_kit::{ButtonVariant, Size as ControlSize, parts::button_part, separat
 use crate::{
     App, Section,
     design::tokens::{
-        HEADER_HEIGHT, RADIUS_LG, RADIUS_MD, SPACE_2, SPACE_3, SPACE_6, SUB_TOOLBAR_HEIGHT,
+        HEADER_HEIGHT, RADIUS_COMPOSER, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3, SPACE_6,
+        SUB_TOOLBAR_HEIGHT,
     },
-    shell::chrome_padding,
+    theme::WELL,
 };
 
 pub(crate) fn hairline_divider() -> El {
@@ -47,6 +48,41 @@ pub(crate) fn popover_frame() -> El {
         .shadow(ShadowToken::Lg)
 }
 
+pub(crate) fn picker_trigger(
+    leading: Option<El>,
+    caption: impl IntoText,
+    variant: ButtonVariant,
+) -> El {
+    button_part(
+        row()
+            .align(AlignItems::Center)
+            .gap(4.0)
+            .children(leading)
+            .child(
+                text(caption)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .child(
+                icon(icons::CHEVRON_DOWN.into())
+                    .size(10.0)
+                    .shrink(0.0)
+                    .text_color(ColorToken::TextMuted.alpha(0.55))
+                    .a11y_hidden(),
+            ),
+        ControlSize::Sm,
+        variant,
+    )
+    .min_w(0.0)
+    .h(26.0)
+    .px(6.0)
+    .rounded(RADIUS_SM)
+    .text_weight(450)
+    .text_size(12.0)
+    .text_color(ColorToken::Text)
+}
+
 pub(crate) fn toolbar_bar() -> El {
     row()
         .align(AlignItems::Center)
@@ -70,13 +106,7 @@ pub(crate) fn section_heading(title: &'static str) -> El {
 
 /// Calm top-level feature page shell (Automations, Skills & MCP) with native
 /// titlebar clearance and generous whitespace.
-pub(crate) fn feature_page(
-    b: &mut BuildCx<'_>,
-    app: App,
-    title: &'static str,
-    id: &'static str,
-) -> El {
-    let chrome = chrome_padding(b);
+pub(crate) fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
     col()
         .test_id(id)
         .grow(1.0)
@@ -90,7 +120,7 @@ pub(crate) fn feature_page(
                 .align(AlignItems::Center)
                 .gap(SPACE_3)
                 .style_with(move |r, style| {
-                    let chrome = r.get(chrome);
+                    let chrome = r.get(app.layout.chrome_padding);
                     let left = if r.get(app.layout.compact) || !r.get(app.layout.sidebar_open) {
                         chrome.left
                     } else {
@@ -123,4 +153,30 @@ pub(crate) fn feature_page(
                 ),
         )
         .child(hairline_divider())
+}
+
+/// Shared frame for the message composer and approval dock.
+pub(crate) fn floating_dock_card() -> El {
+    let light_shadow = BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
+        .blur_radius(12.0)
+        .spread_radius(-2.0);
+    let dark_shadow = BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
+        .blur_radius(18.0)
+        .spread_radius(-4.0);
+    col()
+        .min_w(0.0)
+        .rounded(RADIUS_COMPOSER)
+        .border(1.0)
+        .bg(ColorToken::Surface)
+        .border_color(ColorToken::Border.alpha(0.72))
+        .shadow([light_shadow])
+        .when(When::Dark, |style| {
+            style
+                .bg(WELL)
+                .border_color(ColorToken::Border.alpha(0.55))
+                .shadow([dark_shadow])
+        })
+        .when(State::FOCUS_WITHIN, |style| {
+            style.border_color(ColorToken::BorderStrong)
+        })
 }

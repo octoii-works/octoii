@@ -15,7 +15,8 @@ use crate::{
     design::{
         code::code_block,
         popups::popover,
-        tokens::{CONTROL_SM, RADIUS_COMPOSER, SPACE_2, SPACE_4},
+        surface::floating_dock_card,
+        tokens::{CONTROL_SM, SPACE_2, SPACE_4},
     },
     theme::WELL,
 };
@@ -456,30 +457,12 @@ fn prompt(input: &ToolEffectInput) -> String {
 
 fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
-    let light_shadow = BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
-        .blur_radius(12.0)
-        .spread_radius(-2.0);
-    let dark_shadow = BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
-        .blur_radius(18.0)
-        .spread_radius(-4.0);
-    col()
+    floating_dock_card()
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())
-        .min_w(0.0)
         .gap(SPACE_2)
         .p(SPACE_4)
-        .rounded(RADIUS_COMPOSER)
-        .border(1.0)
-        .bg(ColorToken::Surface)
-        .border_color(ColorToken::Border.alpha(0.72))
-        .shadow(vec![light_shadow])
-        .when(When::Dark, |style| {
-            style
-                .bg(WELL)
-                .border_color(ColorToken::Border.alpha(0.55))
-                .shadow(vec![dark_shadow])
-        })
         .child(
             row()
                 .align(AlignItems::Center)

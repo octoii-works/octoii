@@ -222,16 +222,14 @@ impl PanelState {
     }
 }
 
-pub(super) fn builtin_tabs() -> [Tab; 6] {
-    [
-        Tab::new(TabKey::Changes, "Changes", ViewKind::Diff),
-        Tab::new(TabKey::Files, "Files", ViewKind::File),
-        Tab::new(TabKey::Terminals, "Terminal", ViewKind::Terminal),
-        Tab::new(TabKey::Browser, "Browser", ViewKind::Browser),
-        Tab::new(TabKey::Surfaces, "Surface", ViewKind::Surface),
-        Tab::new(TabKey::Artifacts, "Artifact", ViewKind::Artifact),
-    ]
-}
+pub(crate) const BUILTIN_TABS: [(TabKey, &str, ViewKind); 6] = [
+    (TabKey::Changes, "Changes", ViewKind::Diff),
+    (TabKey::Files, "Files", ViewKind::File),
+    (TabKey::Terminals, "Terminal", ViewKind::Terminal),
+    (TabKey::Browser, "Browser", ViewKind::Browser),
+    (TabKey::Surfaces, "Surface", ViewKind::Surface),
+    (TabKey::Artifacts, "Artifact", ViewKind::Artifact),
+];
 
 fn tabs(app: App, r: &mut ReadCx<'_>, thread: &str) -> Vec<Tab> {
     let projection = app.data.thread(r, thread);
@@ -273,11 +271,9 @@ fn tab(
     artifacts: Option<&DurableRows<ArtifactManifest>>,
 ) -> Option<Tab> {
     match key {
-        TabKey::Files => Some(Tab::new(
-            key.clone(),
-            state.file.as_deref().map_or("Files", views::basename),
-            ViewKind::File,
-        )),
+        TabKey::Files if let Some(path) = state.file.as_deref() => {
+            Some(Tab::new(key.clone(), views::basename(path), ViewKind::File))
+        }
         TabKey::Terminal(id) => Some(Tab::new(key.clone(), id, ViewKind::Terminal)),
         TabKey::Artifact(id) => {
             let manifest = artifacts?.get(id)?;
@@ -292,7 +288,10 @@ fn tab(
             ))
         }
         TabKey::View(_) => None,
-        _ => builtin_tabs().into_iter().find(|tab| &tab.key == key),
+        _ => BUILTIN_TABS
+            .into_iter()
+            .find(|(tab, _, _)| tab == key)
+            .map(|(tab, label, kind)| Tab::new(tab, label, kind)),
     }
 }
 

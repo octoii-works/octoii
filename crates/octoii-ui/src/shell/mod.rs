@@ -11,49 +11,10 @@ use octoii_runtime::RuntimeHandle;
 
 use crate::{PlatformBridge, panel, theme::ThemeSettings, thread::live::ThreadLiveHub};
 
-pub(crate) use state::{App, DraftFile, LaunchAgentAction, Section};
+pub(crate) use state::{App, ChromePadding, DraftFile, LaunchAgentAction, Section};
 use state::{Attachment, QueuedMessage};
 
 const FILL: Length = rel(1.0);
-
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(crate) struct ChromePadding {
-    pub left: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-pub(crate) fn chrome_padding(b: &mut BuildCx<'_>) -> Memo<ChromePadding> {
-    let chrome = b.window_chrome();
-    let viewport = b.viewport();
-    b.memo(move |r| {
-        let chrome = r.get(chrome);
-        let Some(rect) = chrome.traffic_light_rect else {
-            return ChromePadding {
-                left: chrome.leading_inset,
-                right: chrome.trailing_inset,
-                bottom: chrome.titlebar_height,
-            };
-        };
-        let width = r.get(viewport).width;
-        // Layout uses physical left/right. Native leading/trailing may follow RTL.
-        let inset = chrome.leading_inset.max(chrome.trailing_inset);
-        let bottom = rect.bottom();
-        if rect.x <= width - rect.right() {
-            ChromePadding {
-                left: inset.max(rect.right()),
-                bottom,
-                ..ChromePadding::default()
-            }
-        } else {
-            ChromePadding {
-                right: inset.max(width - rect.x),
-                bottom,
-                ..ChromePadding::default()
-            }
-        }
-    })
-}
 
 pub(crate) fn root(
     b: &mut BuildCx<'_>,

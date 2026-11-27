@@ -6,7 +6,7 @@ use std::{fmt, sync::Arc};
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, Size as ControlSize, button,
+    ButtonVariant as Variant, PopupOptions, Size as ControlSize, button,
     headless::{DialogState, DisclosureState},
     icon_button,
     parts::button_part,
@@ -21,7 +21,11 @@ use super::{
 };
 use crate::{
     App,
-    design::{modal::modal, popups::popover},
+    design::{
+        modal::modal,
+        popups::{picker_option, picker_popover},
+        surface::picker_trigger,
+    },
     panel::TabKey,
     syntax::{self, Language},
     theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, WELL},
@@ -260,38 +264,34 @@ fn scope_menu(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let open = b.signal(false);
     let thread = Arc::<str>::from(thread);
     let read_thread = thread.clone();
-    let trigger = selectable_row(
-        row()
-            .align(AlignItems::Center)
-            .gap(6)
-            .child(
-                text(bind(move |r| {
-                    scope_label(app.layout.panel.change_scope(r, &read_thread))
-                }))
-                .text_weight(500),
-            )
-            .child(icon(icons::CHEVRON_DOWN.into()).size(13).a11y_hidden()),
-    );
-    popover(
+    let scope = b.memo(move |r| app.layout.panel.change_scope(r, &read_thread));
+    let label = b.memo(move |r| scope_label(r.get(scope)).to_owned());
+    let trigger = picker_trigger(None, label, Variant::Ghost)
+        .label("Change scope")
+        .a11y_value(label);
+    picker_popover(
+        b,
         "panel-diff-scope",
         open.into(),
-        Placement::BELOW.fit(true),
+        PopupOptions::default()
+            .placement(Placement::BELOW.fit(true))
+            .min_width(160.0),
         trigger,
         move |_| {
-            col().min_w(144).children(
+            col().children(
                 [
                     (DiffScope::LastTurn, "last-turn"),
                     (DiffScope::Uncommitted, "uncommitted"),
                     (DiffScope::Branch, "branch"),
                 ]
                 .into_iter()
-                .map(|(scope, id)| {
+                .map(|(option, id)| {
                     let thread = thread.clone();
-                    button(scope_label(scope), ControlSize::Md, Variant::Ghost)
-                        .justify(JustifyContent::Start)
+                    picker_option(scope_label(option))
                         .test_id(format!("panel-diff-scope-{id}"))
+                        .selected(move |r: &mut ReadCx<'_>| r.get(scope) == option)
                         .on_press(move |w| {
-                            app.layout.panel.set_change_scope(w, &thread, scope);
+                            app.layout.panel.set_change_scope(w, &thread, option);
                             w.set(open, false);
                         })
                 }),

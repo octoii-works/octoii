@@ -26,9 +26,7 @@ use crate::{
         popups::popover,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
-    details, panel,
-    shell::chrome_padding,
-    views,
+    details, panel, views,
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
@@ -47,7 +45,7 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
             move |b, id| match id.as_str() {
                 "" => col()
                     .h(rel(1.0))
-                    .child(header_bar(b, app, wide).child(header_title(app, None)))
+                    .child(header_bar(app, wide).child(header_title(app, None)))
                     .child(composer::new_thread(b, app)),
                 id => thread(b, app, id, wide),
             },
@@ -76,7 +74,6 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
         .min_h(0.0)
         .min_w(0.0)
         .child(header(
-            b,
             app,
             id,
             wide,
@@ -112,15 +109,14 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
         )
 }
 
-fn header_bar(b: &mut BuildCx<'_>, app: App, wide: ReadSignal<bool>) -> El {
-    let chrome = chrome_padding(b);
+fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
     row()
         .test_id("thread-header")
         .window_drag_region(true)
         .min_w(0.0)
         .shrink(0.0)
         .style_with(move |r, style| {
-            let chrome = r.get(chrome);
+            let chrome = r.get(app.layout.chrome_padding);
             let padding = if r.get(wide) { SPACE_6 } else { SPACE_3 };
             let left = if r.get(app.layout.compact) || !r.get(app.layout.sidebar_open) {
                 chrome.left
@@ -176,7 +172,6 @@ fn header_title(app: App, id: Option<&str>) -> El {
 }
 
 fn header(
-    b: &mut BuildCx<'_>,
     app: App,
     id: &str,
     wide: ReadSignal<bool>,
@@ -188,7 +183,7 @@ fn header(
     let open_id = id.to_owned();
     let diff_id = id.to_owned();
     let detail_id = id.to_owned();
-    header_bar(b, app, wide)
+    header_bar(app, wide)
         .child(
             row()
                 .min_w(0.0)

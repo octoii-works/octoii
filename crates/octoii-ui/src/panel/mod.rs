@@ -2,7 +2,7 @@ mod state;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use octara::prelude::*;
+use octara::{prelude::*, tw};
 use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, Size,
@@ -15,17 +15,13 @@ use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    App,
-    design::popups::popover,
-    shell::{ChromePadding, chrome_padding},
-    views,
-};
+use crate::{App, design::popups::popover, shell::ChromePadding, views};
 
-use state::{DurableRows, Tab, TerminalPresentation, builtin_tabs, close_tab, focus, selected};
 pub(crate) use state::{
-    PanelState, TabKey, active_context, open_changes, open_tab, open_target, open_view,
+    BUILTIN_TABS, PanelState, TabKey, active_context, open_changes, open_tab, open_target,
+    open_view,
 };
+use state::{DurableRows, Tab, TerminalPresentation, close_tab, focus, selected};
 
 // Octara's persisted value tag includes this record's module path.
 #[derive(Default, Deserialize, Serialize)]
@@ -73,9 +69,8 @@ pub(super) fn durable_views(
 }
 
 pub(crate) fn panel(b: &mut BuildCx<'_>, app: App) -> El {
-    let chrome = chrome_padding(b);
     let toolbar_edges = b.memo(move |r| {
-        let mut chrome = r.get(chrome);
+        let mut chrome = r.get(app.layout.chrome_padding);
         if !r.get(app.layout.compact)
             && (!r.get(app.layout.panel_filled) || r.get(app.layout.sidebar_open))
         {
@@ -198,8 +193,8 @@ fn thread_panel(
                                 .overflow_x(Overflow::Scroll)
                                 .gap(4),
                         )
-                        .child(each(choices, move |b, key, tab| {
-                            panel_tab(b, app, &strip_thread, control, key, tab)
+                        .child(each(choices, move |_, key, tab| {
+                            panel_tab(app, &strip_thread, control, key, tab)
                         })),
                 )
                 .child(popover(
@@ -282,18 +277,16 @@ fn empty_panel(app: App, thread: &Arc<str>) -> El {
                 .justify(JustifyContent::Center)
                 .gap(4)
                 .p(8)
-                .children(builtin_tabs().into_iter().map(|tab| {
+                .children(BUILTIN_TABS.into_iter().map(|(key, label, kind)| {
                     let thread = thread.clone();
-                    let id = format!("panel-empty-{}", tab.key);
-                    tab_action(&tab, Size::Sm, ButtonVariant::Secondary)
-                        .test_id(id)
-                        .on_press(move |w| open_tab(w, app, &thread, tab.key.clone()))
+                    tab_action(label, kind, Size::Sm, ButtonVariant::Secondary)
+                        .test_id(format!("panel-empty-{key}"))
+                        .on_press(move |w| open_tab(w, app, &thread, key.clone()))
                 })),
         )
 }
 
 fn panel_tab(
-    b: &mut BuildCx<'_>,
     app: App,
     thread: &str,
     control: TabsState<TabKey>,
@@ -304,7 +297,6 @@ fn panel_tab(
     let caption = tab.clone();
     let current = key.clone();
     let close_visible = key.clone();
-    let hovered = b.signal(false);
     let close = key.clone();
     let close_key = key.clone();
     let owner = thread.to_owned();
@@ -350,9 +342,7 @@ fn panel_tab(
         .align(AlignItems::Center)
         .shrink(0.)
         .rounded(RadiusToken::Md)
-        .on_hover_change(move |w, hovering| {
-            w.set_if_changed(hovered, hovering);
-        })
+        .group("tab")
         .style_with(move |r, style| {
             if control.is_selected(r, &current) {
                 style.bg(ColorToken::SurfacePressed)
@@ -365,9 +355,13 @@ fn panel_tab(
             icon_button(icons::X, "Close tab")
                 .tab_index(-1)
                 .size(22)
+                .tw(tw!("opacity-0 group-hover/tab:opacity-100"))
                 .style_with(move |r, style| {
-                    let show = r.get(hovered) || control.is_selected(r, &close_visible);
-                    style.opacity(if show { 1.0 } else { 0.0 })
+                    if control.is_selected(r, &close_visible) {
+                        style.opacity(1.0)
+                    } else {
+                        style
+                    }
                 })
                 .when(When::Touch, |style| style.opacity(1.0))
                 .test_id(format!("panel-close-{key}"))
@@ -399,13 +393,12 @@ fn opening_menu(app: App, thread: &str, open: Signal<bool>) -> El {
                 return false;
             };
             w.set(open, false);
-            open_tab(w, app, &shortcut_thread, builtin_tabs()[index].key.clone());
+            open_tab(w, app, &shortcut_thread, BUILTIN_TABS[index].0.clone());
             true
         })
-        .children(builtin_tabs().into_iter().map(|tab| {
+        .children(BUILTIN_TABS.into_iter().map(|(key, label, kind)| {
             let thread = open_thread.clone();
-            let key = tab.key.clone();
-            tab_action(&tab, Size::Md, ButtonVariant::Ghost)
+            tab_action(label, kind, Size::Md, ButtonVariant::Ghost)
                 .justify(JustifyContent::Start)
                 .test_id(format!("panel-open-{key}"))
                 .on_press(move |w| {
@@ -415,12 +408,12 @@ fn opening_menu(app: App, thread: &str, open: Signal<bool>) -> El {
         }))
 }
 
-fn tab_action(tab: &Tab, size: Size, appearance: ButtonVariant) -> El {
+fn tab_action(label: &str, kind: ViewKind, size: Size, appearance: ButtonVariant) -> El {
     button_part(
         row()
             .gap(7)
-            .child(icon(kind_icon(kind_name(tab.kind))).size(14).a11y_hidden())
-            .child(text(tab.label.clone())),
+            .child(icon(kind_icon(kind_name(kind))).size(14).a11y_hidden())
+            .child(text(label)),
         size,
         appearance,
     )

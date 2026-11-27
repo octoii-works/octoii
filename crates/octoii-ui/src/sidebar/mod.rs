@@ -18,7 +18,6 @@ use crate::{
         popups::popover,
         tokens::{HEADER_HEIGHT, SPACE_2},
     },
-    shell::chrome_padding,
     theme::SIDEBAR,
 };
 
@@ -52,7 +51,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
             }
         })
         .text_color(ColorToken::Text)
-        .child(brand(b, app))
+        .child(brand(app))
         .child(toolbar(b, app, query, filter, projects))
         .child(active_filter(filter, projects))
         .child(navigation(app, pending))
@@ -272,14 +271,13 @@ fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectName
     )
 }
 
-fn brand(b: &mut BuildCx<'_>, app: App) -> El {
-    let chrome = chrome_padding(b);
+fn brand(app: App) -> El {
     row()
         .test_id("sidebar-header")
         .window_drag_region(true)
         .shrink(0.0)
         .style_with(move |r, style| {
-            let chrome = r.get(chrome);
+            let chrome = r.get(app.layout.chrome_padding);
             style
                 .h(HEADER_HEIGHT.max(chrome.bottom))
                 .pl(SPACE_2 + chrome.left)

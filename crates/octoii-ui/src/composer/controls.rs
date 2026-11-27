@@ -1,9 +1,8 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button,
+    ButtonVariant, PopupOptions,
     headless::{Choice, ComboboxState, Selection},
-    parts::button_part,
 };
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
@@ -11,9 +10,9 @@ use crate::{
     App,
     design::{
         keyed_by,
-        popups::{ComboboxOptions, combobox, popover},
-        surface::{hairline_divider, popover_frame},
-        tokens::{RADIUS_SM, SPACE_1, SPACE_2},
+        popups::{ComboboxOptions, combobox, picker_option, picker_popover},
+        surface::{hairline_divider, picker_trigger, popover_frame},
+        tokens::{RADIUS_SM, SPACE_2},
     },
     details,
 };
@@ -79,22 +78,19 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     });
     scope("Combobox[composer-model]", move |b| {
         let state = ComboboxState::new(b, choices, Selection::Single(selected));
-        let trigger = picker_button(
-            None,
-            "Model for the next turn",
-            label,
-            ColorToken::TextMuted,
-        )
-        .test_id("composer-model")
-        .label("Model")
-        .a11y_value(label)
-        .style_with(move |r, p| {
-            p.max_w(if r.get(app.layout.compact) {
-                148.0
-            } else {
-                196.0
-            })
-        });
+        let trigger = picker_trigger(None, label, ButtonVariant::Ghost)
+            .test_id("composer-model")
+            .label("Model")
+            .tooltip("Model for the next turn")
+            .a11y_value(label)
+            .text_color(ColorToken::TextMuted)
+            .style_with(move |r, p| {
+                p.max_w(if r.get(app.layout.compact) {
+                    148.0
+                } else {
+                    196.0
+                })
+            });
         state.anchored_overlay(
             trigger,
             Placement::ABOVE.align(Align::Start).fit(true),
@@ -250,51 +246,6 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     })
 }
 
-fn picker_button(
-    glyph: Option<icons::LucideIcon>,
-    hint: &'static str,
-    label: ReadSignal<String>,
-    tone: ColorToken,
-) -> El {
-    button_part(
-        row()
-            .gap(4.0)
-            .align(AlignItems::Center)
-            .min_w(0.0)
-            .children(glyph.map(|glyph| {
-                icon(glyph.into())
-                    .size(12.0)
-                    .shrink(0.0)
-                    .text_color(tone.alpha(0.8))
-                    .a11y_hidden()
-            }))
-            .child(
-                text(bind(move |r| r.get(label)))
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
-            )
-            .child(
-                icon(icons::CHEVRON_DOWN.into())
-                    .size(10.0)
-                    .shrink(0.0)
-                    .text_color(ColorToken::TextMuted.alpha(0.55))
-                    .a11y_hidden(),
-            ),
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .min_w(0.0)
-    .h(26.0)
-    .px(6.0)
-    .rounded(RADIUS_SM)
-    .text_weight(450)
-    .text_size(12.0)
-    .text_color(tone)
-    .label(hint)
-    .tooltip(hint)
-}
-
 pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> El {
     let open = b.signal(false);
     let effort = b.memo(move |r| {
@@ -304,16 +255,21 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
         })
     });
     let label = b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned());
-    popover(
+    let hint = "Reasoning effort for the default model";
+    let brain = icon(icons::BRAIN.into())
+        .size(12.0)
+        .shrink(0.0)
+        .text_color(ColorToken::TextMuted)
+        .a11y_hidden();
+    picker_popover(
+        b,
         "composer-effort",
         open.into(),
-        Placement::ABOVE.fit(true),
-        picker_button(
-            Some(icons::BRAIN),
-            "Reasoning effort for the default model",
-            label,
-            ColorToken::TextMuted,
-        ),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        picker_trigger(Some(brain), label, ButtonVariant::Ghost)
+            .label(hint)
+            .tooltip(hint)
+            .a11y_value(label),
         move |_| {
             col().children(
                 [
@@ -324,7 +280,7 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
                 ]
                 .into_iter()
                 .map(|option| {
-                    button(effort_label(option), Size::Sm, ButtonVariant::Ghost)
+                    picker_option(effort_label(option))
                         .test_id(format!(
                             "composer-effort-{}",
                             effort_label(option).to_lowercase()
@@ -356,53 +312,30 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
 pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
     let open = b.signal(false);
     let label = b.memo(move |r| mode_label(r.get(mode)).to_owned());
-    let trigger = button_part(
-        row()
-            .gap(4.0)
-            .align(AlignItems::Center)
-            .min_w(0.0)
-            .child(
-                icon(icons::SHIELD.into())
-                    .size(11.5)
-                    .shrink(0.0)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(bind(move |r| r.get(label)))
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
-            )
-            .child(
-                icon(icons::CHEVRON_DOWN.into())
-                    .size(10.0)
-                    .shrink(0.0)
-                    .text_color(ColorToken::TextMuted.alpha(0.55))
-                    .a11y_hidden(),
-            ),
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .min_w(0.0)
-    .h(22.0)
-    .px(5.0)
-    .rounded(RADIUS_SM)
-    .text_weight(450)
-    .text_size(11.5)
-    .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
-    .label("Permission mode")
-    .tooltip("Permission mode");
-    popover(
+    let shield = icon(icons::SHIELD.into())
+        .size(11.5)
+        .shrink(0.0)
+        .a11y_hidden();
+    let trigger = picker_trigger(Some(shield), label, ButtonVariant::Ghost)
+        .h(22.0)
+        .px(5.0)
+        .text_size(11.5)
+        .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
+        .label("Permission mode")
+        .tooltip("Permission mode")
+        .a11y_value(label);
+    picker_popover(
+        b,
         "composer-mode",
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         trigger,
         move |_| {
             col().children(
                 [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
                     .into_iter()
                     .map(|option| {
-                        button(mode_label(option), Size::Sm, ButtonVariant::Ghost)
+                        picker_option(mode_label(option))
                             .test_id(format!(
                                 "composer-mode-{}",
                                 mode_label(option).to_ascii_lowercase()
@@ -470,35 +403,15 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
             width: Some(320.0),
         },
         move |label| {
-            button_part(
-                row()
-                    .gap(SPACE_1 + 2.0)
-                    .align(AlignItems::Center)
-                    .child(
-                        icon(icons::FOLDER.into())
-                            .size(12.5)
-                            .shrink(0.0)
-                            .text_color(ColorToken::TextMuted.alpha(0.75))
-                            .a11y_hidden(),
-                    )
-                    .child(text(bind(move |r| r.get(label))))
-                    .child(
-                        icon(icons::CHEVRON_DOWN.into())
-                            .size(10.5)
-                            .shrink(0.0)
-                            .text_color(ColorToken::TextMuted.alpha(0.55))
-                            .a11y_hidden(),
-                    ),
-                Size::Sm,
-                ButtonVariant::Ghost,
-            )
-            .max_w(320.0)
-            .h(26.0)
-            .px(SPACE_2)
-            .rounded(RADIUS_SM)
-            .text_size(12.5)
-            .text_weight(450)
-            .text_color(ColorToken::TextMuted)
+            let folder = icon(icons::FOLDER.into())
+                .size(12.5)
+                .shrink(0.0)
+                .text_color(ColorToken::TextMuted)
+                .a11y_hidden();
+            picker_trigger(Some(folder), label, ButtonVariant::Ghost)
+                .max_w(320.0)
+                .px(SPACE_2)
+                .text_size(12.5)
         },
     )
 }

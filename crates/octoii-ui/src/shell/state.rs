@@ -81,11 +81,53 @@ impl QueuedMessage {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ChromePadding {
+    pub left: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl ChromePadding {
+    fn memo(b: &mut BuildCx<'_>) -> Memo<Self> {
+        let chrome = b.window_chrome();
+        let viewport = b.viewport();
+        b.memo(move |r| {
+            let chrome = r.get(chrome);
+            let Some(rect) = chrome.traffic_light_rect else {
+                return Self {
+                    left: chrome.leading_inset,
+                    right: chrome.trailing_inset,
+                    bottom: chrome.titlebar_height,
+                };
+            };
+            let width = r.get(viewport).width;
+            // Layout uses physical left/right. Native leading/trailing may follow RTL.
+            let inset = chrome.leading_inset.max(chrome.trailing_inset);
+            let bottom = rect.bottom();
+            if rect.x <= width - rect.right() {
+                Self {
+                    left: inset.max(rect.right()),
+                    bottom,
+                    ..Self::default()
+                }
+            } else {
+                Self {
+                    right: inset.max(width - rect.x),
+                    bottom,
+                    ..Self::default()
+                }
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct LayoutState {
     pub current: Signal<Option<String>>,
     pub section: Signal<Section>,
     pub compact: Memo<bool>,
+    pub chrome_padding: Memo<ChromePadding>,
     pub sidebar_open: Signal<bool>,
     pub panel_open: Signal<bool>,
     pub panel_filled: Signal<bool>,
@@ -101,6 +143,7 @@ impl LayoutState {
             current: b.persisted("octoii.selected-thread", || None),
             section: b.signal(Section::Thread),
             compact,
+            chrome_padding: ChromePadding::memo(b),
             sidebar_open: b.persisted("octoii.sidebar-open", || true),
             panel_open: b.persisted("octoii.panel-open", || false),
             panel_filled: b.persisted("octoii.panel-filled", || false),

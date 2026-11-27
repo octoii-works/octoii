@@ -166,7 +166,7 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
         .child(hairline_divider())
         .child(mcp_section);
 
-    feature_page(b, app, "Skills & MCP", "integrations").child(body)
+    feature_page(app, "Skills & MCP", "integrations").child(body)
 }
 
 fn skills(b: &mut BuildCx<'_>, app: App) -> El {

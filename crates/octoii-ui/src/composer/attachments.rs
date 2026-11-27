@@ -1,19 +1,24 @@
+use std::{cmp::Reverse, future::Future};
+
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, FileDrop, Size, file_dropzone, icon_button, parts::button_part, removable_chip,
+use octara_kit::{FileDrop, file_dropzone, icon_button, removable_chip};
+use octara_markdown::{Completion, MarkdownComposer};
+use octoii_core::{
+    memory::MemoryEntry,
+    view::{CardRef, FILE_SCHEME},
 };
-use octoii_core::view::CardRef;
-use octoii_runtime::workspace::ATTACHMENT_LIMIT;
+use octoii_runtime::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 
 use crate::{
-    App,
-    bridge::SharedThread,
+    App, Section,
+    bridge::{SharedThread, thread_title_text},
     design::{
         keyed_by,
         popups::popover,
-        tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
+        tokens::{RADIUS_MD, RADIUS_SM, SPACE_3},
     },
+    panel::{TabKey, open_tab},
     shell::DraftFile,
     theme::WELL,
 };
@@ -270,174 +275,260 @@ pub(super) fn attach_dropped(
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct MentionChoice {
-    id: String,
-    title: String,
-    insertion: String,
-}
+const MAX_PER_SOURCE: usize = 5;
 
-pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
-    let thread = thread.to_owned();
-    let files = b.signal(None::<Vec<String>>);
-    let scope = b.scope();
-    let fetch_thread = thread.clone();
-    let query = b.memo(move |r| {
-        r.with(app.composer.text, |draft| {
-            mention(draft).map(|(_, query)| query.to_lowercase())
+pub(super) fn completion_editor(
+    b: &mut BuildCx<'_>,
+    app: App,
+    target: Target,
+    composer: MarkdownComposer,
+    editor: TextInput,
+) -> TextInput {
+    let thread = match target {
+        Target::New => None,
+        Target::Thread(thread) => Some(thread),
+    };
+    let trigger = b.memo(move |r| {
+        r.with(composer.active_trigger(), |query| {
+            query.as_ref().map(|query| query.trigger)
         })
     });
-    b.watch(
-        move |r| r.with(query, Option::is_some) && app.data.workspace(r, &fetch_thread).is_some(),
-        {
-            let thread = thread.clone();
-            move |w, active: &bool, _| {
-                if !*active || w.read(|r| r.with(files, Option::is_some)) {
-                    return;
-                }
-                let runtime = app.runtime(w);
+
+    let files = thread.as_ref().map(|thread| {
+        let thread = thread.clone();
+        let workspace_thread = thread.clone();
+        completion_cache(
+            b,
+            app,
+            move |r| {
+                r.get(trigger) == Some('@') && app.data.workspace(r, &workspace_thread).is_some()
+            },
+            "Load file mentions",
+            move |runtime| {
                 let thread = thread.clone();
-                w.spawn_in(scope, "Load file mentions", move |task| async move {
-                    let Ok(paths) = runtime.workspace_files(&thread).await else {
-                        return;
-                    };
-                    task.write(move |w| w.set(files, Some(paths)));
-                });
-            }
-        },
+                async move {
+                    let mut paths = runtime.workspace_files(&thread).await?;
+                    paths.sort_unstable();
+                    Ok(paths)
+                }
+            },
+        )
+    });
+    let skills = completion_cache(
+        b,
+        app,
+        move |r| r.get(trigger) == Some('/'),
+        "Load skill completions",
+        |runtime| async move { runtime.skills().await },
     );
-    let thread_suggestions = b.memo(move |r| {
-        let Some(query) = r.get(query) else {
-            return Vec::new();
-        };
-        r.with(app.data.catalog, |catalog| {
-            catalog
-                .threads
-                .values()
-                .filter(|candidate| {
-                    candidate.id != thread
-                        && !candidate.archived
-                        && candidate.title.to_lowercase().contains(&query)
-                })
-                .take(3)
-                .map(|thread| MentionChoice {
-                    id: format!("thread-{}", thread.id),
-                    title: thread.title.clone(),
-                    insertion: CardRef::Thread(thread.id.clone())
-                        .markdown_link(&format!("@{}", thread.title)),
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    let file_suggestions = b.memo(move |r| {
-        let Some(query) = r.get(query) else {
-            return Vec::new();
-        };
-        r.with(files, |files| {
-            files
-                .iter()
-                .flatten()
-                .filter(|path| path.to_lowercase().contains(&query))
-                .take(3)
-                .map(|path| MentionChoice {
-                    id: format!("file-{path}"),
-                    title: path.clone(),
-                    insertion: if path.chars().any(char::is_whitespace) {
-                        format!("@{path:?}")
-                    } else {
-                        format!("@{path}")
-                    },
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    el().child(keyed_by(
-        "mentions",
-        move |r| (r.get(thread_suggestions), r.get(file_suggestions)),
-        move |_, (threads, files)| {
-            if threads.is_empty() && files.is_empty() {
-                return el();
+
+    let completion_thread = thread.clone();
+    composer.editor_with_completion(
+        b,
+        editor,
+        move |r, query| {
+            let filter = query.query.to_lowercase();
+            match query.trigger {
+                '@' => reference_suggestions(r, app, thread.as_deref(), files, &filter),
+                '/' => command_suggestions(r, thread.as_deref(), skills, &filter),
+                _ => Vec::new(),
             }
-            col()
-                .w(rel(1.0))
-                .min_w(0.0)
-                .gap(SPACE_1)
-                .child(
-                    el().h(1.0)
-                        .w(rel(1.0))
-                        .bg(ColorToken::Border.alpha(0.35))
-                        .a11y_hidden(),
-                )
-                .child(
-                    row()
-                        .test_id("composer-mentions")
-                        .label("Mentions")
-                        .wrap(FlexWrap::Wrap)
-                        .pt(2.0)
-                        .gap(SPACE_1)
-                        .children(
-                            threads
-                                .iter()
-                                .map(|choice| (icons::MESSAGE_SQUARE, choice))
-                                .chain(files.iter().map(|choice| (icons::FILE_CODE, choice)))
-                                .map(|(glyph, choice)| {
-                                    let insertion = choice.insertion.clone();
-                                    button_part(
-                                        row()
-                                            .align(AlignItems::Center)
-                                            .gap(SPACE_1)
-                                            .min_w(0.0)
-                                            .child(
-                                                icon(glyph.into())
-                                                    .size(12.0)
-                                                    .shrink(0.0)
-                                                    .text_color(ColorToken::TextMuted.alpha(0.75))
-                                                    .a11y_hidden(),
-                                            )
-                                            .child(
-                                                text(&choice.title)
-                                                    .min_w(0.0)
-                                                    .max_lines(1)
-                                                    .text_overflow(TextOverflow::Ellipsis),
-                                            ),
-                                        Size::Sm,
-                                        ButtonVariant::Ghost,
-                                    )
-                                    .test_id(format!("composer-mention-{}", choice.id))
-                                    .h(24.0)
-                                    .px(SPACE_2)
-                                    .rounded(RADIUS_SM)
-                                    .text_size(12.0)
-                                    .text_color(ColorToken::TextMuted)
-                                    .max_w(rel(1.0))
-                                    .on_press(move |w| {
-                                        w.update(app.composer.text, |draft| {
-                                            if let Some((start, _)) = mention(draft) {
-                                                draft.replace_range(
-                                                    start..,
-                                                    &format!("{insertion} "),
-                                                );
-                                            }
-                                        });
-                                        w.focus("composer");
-                                    })
-                                }),
-                        ),
-                )
         },
-    ))
+        move |w, completion| {
+            if let Some(key) = completion.action_key() {
+                apply_command(w, app, composer, completion_thread.as_deref(), skills, key);
+            }
+        },
+    )
 }
 
-fn mention(draft: &str) -> Option<(usize, &str)> {
-    let start = draft.rfind('@')?;
-    let token = &draft[start + 1..];
-    if draft[..start]
-        .chars()
-        .next_back()
-        .is_some_and(|previous| !previous.is_whitespace())
-        || token.chars().any(char::is_whitespace)
-    {
+enum CompletionCache<T> {
+    Unloaded,
+    Loading,
+    Ready(Vec<T>),
+}
+
+impl<T> CompletionCache<T> {
+    fn entries(&self) -> &[T] {
+        match self {
+            Self::Ready(entries) => entries,
+            _ => &[],
+        }
+    }
+}
+
+fn completion_cache<T, Fut>(
+    b: &mut BuildCx<'_>,
+    app: App,
+    requested: impl FnMut(&mut ReadCx<'_>) -> bool + 'static,
+    label: &'static str,
+    load: impl Fn(RuntimeHandle) -> Fut + 'static,
+) -> Signal<CompletionCache<T>>
+where
+    T: 'static,
+    Fut: Future<Output = octoii_runtime::Result<Vec<T>>> + 'static,
+{
+    let cache = b.signal(CompletionCache::Unloaded);
+    b.watch(requested, move |w, active, _| {
+        if !active || !w.with(cache, |cache| matches!(cache, CompletionCache::Unloaded)) {
+            return;
+        }
+        w.set(cache, CompletionCache::Loading);
+        let fetch = load(app.runtime(w));
+        w.spawn(label, move |task| async move {
+            let result = fetch.await;
+            task.write(move |w| match result {
+                Ok(entries) => w.set(cache, CompletionCache::Ready(entries)),
+                Err(error) => {
+                    w.set(cache, CompletionCache::Unloaded);
+                    app.report(w, error);
+                }
+            });
+        });
+    });
+    cache
+}
+
+fn reference_suggestions(
+    r: &mut ReadCx<'_>,
+    app: App,
+    thread: Option<&str>,
+    files: Option<Signal<CompletionCache<String>>>,
+    filter: &str,
+) -> Vec<Completion> {
+    let mut suggestions = r.with(app.data.catalog, |catalog| {
+        let mut threads = catalog
+            .threads
+            .values()
+            .filter(|entry| !entry.archived && Some(entry.id.as_str()) != thread)
+            .map(|entry| (entry, thread_title_text(Some(entry))))
+            .filter(|(_, title)| title.to_lowercase().contains(filter))
+            .collect::<Vec<_>>();
+        threads.sort_unstable_by_key(|(entry, _)| (Reverse(entry.updated_hlc), &entry.id));
+        threads
+            .into_iter()
+            .take(MAX_PER_SOURCE)
+            .map(|(entry, title)| {
+                mention_completion(title, CardRef::Thread(entry.id.clone()).url())
+            })
+            .collect::<Vec<_>>()
+    });
+    if let Some(projection) = thread.and_then(|thread| app.data.thread(r, thread)) {
+        suggestions.extend(
+            projection
+                .views
+                .values()
+                .filter(|view| view.title.to_lowercase().contains(filter))
+                .take(MAX_PER_SOURCE)
+                .map(|view| {
+                    mention_completion(&view.title, CardRef::InlineView(view.id.clone()).url())
+                }),
+        );
+    }
+    if let Some(files) = files {
+        r.with(files, |files| {
+            suggestions.extend(
+                files
+                    .entries()
+                    .iter()
+                    .filter(|path| path.to_lowercase().contains(filter))
+                    .filter_map(|path| file_completion(path))
+                    .take(MAX_PER_SOURCE),
+            );
+        });
+    }
+    suggestions
+}
+
+fn mention_completion(label: &str, destination: String) -> Completion {
+    Completion::new(
+        format!("@{}", label.replace(char::is_control, " ")),
+        destination,
+    )
+}
+
+fn file_completion(path: &str) -> Option<Completion> {
+    if path.contains([':', '\\']) || path.chars().any(char::is_control) {
         return None;
     }
-    Some((start, token))
+    let path_uri = path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    Some(mention_completion(path, format!("{FILE_SCHEME}{path_uri}")))
+}
+
+fn command_suggestions(
+    r: &mut ReadCx<'_>,
+    thread: Option<&str>,
+    skills: Signal<CompletionCache<MemoryEntry>>,
+    filter: &str,
+) -> Vec<Completion> {
+    let thread_commands = thread.into_iter().flat_map(|_| ["changes", "files"]);
+    let mut suggestions = thread_commands
+        .chain(["new", "settings", "clear"])
+        .filter(|name| name.contains(filter))
+        .map(|name| Completion::action(format!("/{name}"), name))
+        .collect::<Vec<_>>();
+    r.with(skills, |skills| {
+        suggestions.extend(
+            skills
+                .entries()
+                .iter()
+                .filter(|skill| skill.title.to_lowercase().contains(filter))
+                .take(MAX_PER_SOURCE)
+                .map(|skill| {
+                    let title = skill.title.trim().replace(char::is_control, " ");
+                    Completion::action(format!("/{title}"), format!("skill/{}", skill.id))
+                }),
+        );
+    });
+    suggestions
+}
+
+fn apply_command(
+    w: &mut WriteCx<'_>,
+    app: App,
+    composer: MarkdownComposer,
+    thread: Option<&str>,
+    skills: Signal<CompletionCache<MemoryEntry>>,
+    key: &str,
+) {
+    match key {
+        "changes" | "files" => {
+            if let Some(thread) = thread {
+                let tab = if key == "changes" {
+                    TabKey::Changes
+                } else {
+                    TabKey::Files
+                };
+                open_tab(w, app, thread, tab);
+            }
+        }
+        "new" => w.request_command_after_commit("octoii.new"),
+        "settings" => app.navigate(w, Section::Settings),
+        "clear" => composer.set_markdown(w, String::new()),
+        key => {
+            let Some(id) = key.strip_prefix("skill/") else {
+                return;
+            };
+            let instructions = w.with(skills, |skills| {
+                skills
+                    .entries()
+                    .iter()
+                    .find(|skill| skill.id == id)
+                    .map(|skill| skill.body.clone())
+            });
+            if let Some(instructions) = instructions {
+                let draft = w.get(composer.markdown());
+                let draft = draft.trim_end();
+                let draft = if draft.is_empty() {
+                    instructions
+                } else {
+                    format!("{draft}\n\n{instructions}")
+                };
+                composer.set_markdown(w, draft);
+            }
+        }
+    }
 }

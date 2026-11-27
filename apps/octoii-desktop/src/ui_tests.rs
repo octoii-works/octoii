@@ -57,6 +57,58 @@ const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMED: &str = "The daemon finished the resident turn.";
 
 #[tokio::test]
+async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Reference target", None).await;
+        let mut ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, octoii_ui::theme::ThemeVariant::Dark);
+        let draft = "First line\nSee  after";
+        ui.replace_text("composer", draft);
+        ui.select_editor("First line\nSee ".len());
+        ui.text("@Ref");
+        ui.wait_for("the thread completion beside the caret", |tree| {
+            tree.nodes.iter().any(|node| node.shown && node.role == Some(Role::ListBoxOption)
+                && node.label.as_deref().is_some_and(|label| label.contains("Reference target")))
+        }).await;
+        let input = ui.node("composer").target.node().unwrap();
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert!(tree.children(tree.overlay_root()).iter().any(|&id| {
+            tree.overlay(id).and_then(|overlay| overlay.target)
+                .is_some_and(|(anchor, _)| matches!(anchor, octara::prelude::AnchorTarget::EditorCaret(node) if node == input))
+        }));
+        ui.key(Key::Enter, Modifiers::empty());
+        let inserted = ui.snapshot().editor.unwrap().value.unwrap();
+        assert!(inserted.starts_with("First line\nSee [@Reference target]"));
+        assert!(inserted.ends_with(&format!("(octoii-thread://{thread}) after")));
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.editor(input).unwrap().atoms().len(), 1);
+        assert!(ui.has("new-thread-page"), "Enter accepted the suggestion without sending");
+
+        ui.dispatch(Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+            Key::Backspace,
+            Modifiers::empty(),
+        ))));
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(draft));
+        ui.dispatch(Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+            Key::Char('z'),
+            Modifiers::META,
+        ))));
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(inserted.as_str()));
+
+        ui.replace_text("composer", "/clear");
+        ui.wait_for("the clear action", |tree| {
+            tree.nodes.iter().any(|node| node.shown && node.role == Some(Role::ListBoxOption)
+                && node.label.as_deref().is_some_and(|label| label.to_ascii_lowercase().contains("clear")))
+        }).await;
+        ui.key(Key::Enter, Modifiers::empty());
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(""));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn system_preferences_retheme_the_window_and_its_modal_in_place() {
     let (models, _) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, |profile| async move {
@@ -1389,6 +1441,21 @@ impl Ui {
         }
     }
 
+    fn select_editor(&mut self, caret: usize) {
+        let snapshot = self.snapshot();
+        let editor = snapshot.editor.expect("focus must own an editor");
+        self.act(
+            snapshot.focus.unwrap(),
+            AgentAction::Editor {
+                event: EditorEvent::ProposeSelection {
+                    session: editor.session,
+                    expected_rev: editor.document_rev,
+                    selection: (caret, caret),
+                },
+            },
+        );
+    }
+
     async fn send(&mut self, message: &str) {
         self.command("octoii.focus");
         self.text(message);
@@ -2052,6 +2119,38 @@ async fn capture_v2_screens() {
         new_ui.wait_for_node("new-thread-page").await;
         new_ui.wait_for_model(&model).await;
         new_ui.capture_png(&out_dir.join("01-v2-new-thread-dark.png"));
+        new_ui.replace_text("composer", "Compare @Resident");
+        new_ui
+            .wait_for("recent thread completion", |tree| {
+                tree.nodes.iter().any(|node| {
+                    node.shown
+                        && node.role == Some(Role::ListBoxOption)
+                        && node
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| label.contains("Resident daemon"))
+                })
+            })
+            .await;
+        new_ui.key(Key::Enter, Modifiers::empty());
+        new_ui.text(" with @Wire");
+        new_ui
+            .wait_for("a reference pill and a second completion", |tree| {
+                tree.editor
+                    .as_ref()
+                    .and_then(|editor| editor.value.as_deref())
+                    .is_some_and(|value| value.contains("octoii-thread://"))
+                    && tree.nodes.iter().any(|node| {
+                        node.shown
+                            && node.role == Some(Role::ListBoxOption)
+                            && node
+                                .label
+                                .as_deref()
+                                .is_some_and(|label| label.contains("Wire octoii-tunnel"))
+                    })
+            })
+            .await;
+        new_ui.capture_png(&out_dir.join("11-v2-composer-completion-dark.png"));
         new_ui.close();
 
         let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Light);

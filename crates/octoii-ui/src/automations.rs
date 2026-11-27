@@ -178,5 +178,5 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
             },
         ));
 
-    feature_page(b, app, "Automations", "automations").child(body)
+    feature_page(app, "Automations", "automations").child(body)
 }

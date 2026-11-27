@@ -40,13 +40,6 @@ pub(crate) fn float(
         .mr(SPACE_4)
         .ml(SPACE_3)
         .overflow_y(Overflow::Scroll)
-        .style_with(move |r, style| {
-            style.opacity(if r.get(app.layout.settings_open) {
-                0.0
-            } else {
-                1.0
-            })
-        })
         .child(panel_content(b, app, thread, projection, open))
 }
 

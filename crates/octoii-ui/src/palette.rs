@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use crate::{
     App, Section,
     design::modal::modal,
-    panel::{TabKey, open_tab},
+    panel::{BUILTIN_TABS, open_tab},
     theme::{AppearanceMode, ThemePreset},
 };
 
@@ -24,17 +24,6 @@ const APPEARANCES: [(&str, &str, AppearanceMode); 3] = [
     ("light", "Light appearance", AppearanceMode::Light),
     ("dark", "Dark appearance", AppearanceMode::Dark),
 ];
-
-fn panels() -> [(TabKey, &'static str); 6] {
-    [
-        (TabKey::Changes, "Changes"),
-        (TabKey::Files, "Files"),
-        (TabKey::Terminals, "Terminal"),
-        (TabKey::Browser, "Browser"),
-        (TabKey::Surfaces, "Surface"),
-        (TabKey::Artifacts, "Artifact"),
-    ]
-}
 
 pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
     let open = b.binding(
@@ -96,7 +85,7 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
             )
         }));
         if r.get(app.layout.current).is_some() {
-            choices.extend(panels().into_iter().map(|(key, title)| {
+            choices.extend(BUILTIN_TABS.into_iter().map(|(key, title, _)| {
                 (
                     format!("panel/{key}"),
                     Choice::new(title).description("Open in right panel"),
@@ -204,7 +193,9 @@ fn dispatch(w: &mut WriteCx<'_>, app: App, command: &str) {
         }
     } else if let Some(key) = command.strip_prefix("panel/")
         && let Some(thread) = w.get(app.layout.current)
-        && let Some((tab, _)) = panels().into_iter().find(|(tab, _)| tab.to_string() == key)
+        && let Some((tab, _, _)) = BUILTIN_TABS
+            .into_iter()
+            .find(|(tab, _, _)| tab.to_string() == key)
     {
         open_tab(w, app, &thread, tab);
     }

@@ -18,7 +18,7 @@ use crate::{
             switch_control,
         },
         popups::{ComboboxOptions, combobox},
-        surface::hairline_divider,
+        surface::{hairline_divider, picker_trigger},
         tokens::{CONTROL_SM, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
     theme::{
@@ -453,52 +453,28 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
             placeholder: "Search presets…",
             width: None,
         },
-        move |label| {
-            surface_control(button_part(
-                row()
-                    .align(AlignItems::Center)
-                    .gap(SPACE_2)
-                    .child(
-                        el().size(20.0)
-                            .shrink(0.0)
-                            .align(AlignItems::Center)
-                            .justify(JustifyContent::Center)
-                            .rounded(Radius::Full)
-                            .border(1.0)
-                            .border_color(ColorToken::Border)
-                            .child(
-                                text("Aa")
-                                    .text_size(10.5)
-                                    .text_color(ColorToken::Accent)
-                                    .text_weight(600),
-                            )
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        text(bind(move |r| {
-                            let label = r.get(label);
-                            if label.is_empty() {
-                                "Custom".into()
-                            } else {
-                                label
-                            }
-                        }))
-                        .text_size(13.0)
-                        .grow(1.0),
-                    )
-                    .child(
-                        icon(icons::CHEVRON_DOWN.into())
-                            .size(12.0)
-                            .text_color(ColorToken::TextMuted)
-                            .a11y_hidden(),
-                    ),
-                ControlSize::Sm,
-                ButtonVariant::Secondary,
-            ))
-            .min_w(136.0)
-            .min_h(CONTROL_SM)
-            .rounded(Radius::Full)
-            .px(10.0)
+        |label| {
+            let badge = el()
+                .size(20.0)
+                .shrink(0.0)
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .rounded(Radius::Full)
+                .border(1.0)
+                .border_color(ColorToken::Border)
+                .child(
+                    text("Aa")
+                        .text_size(10.5)
+                        .text_color(ColorToken::Accent)
+                        .text_weight(600),
+                )
+                .a11y_hidden();
+            picker_trigger(Some(badge), label, ButtonVariant::Secondary)
+                .min_w(136.0)
+                .h(Length::Auto)
+                .min_h(CONTROL_SM)
+                .text_size(13.0)
+                .px(10.0)
         },
     )
 }
