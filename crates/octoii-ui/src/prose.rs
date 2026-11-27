@@ -28,8 +28,8 @@ pub(crate) struct ProseTheme {
     pub(crate) theme: MarkdownTheme,
 }
 
-pub(crate) fn theme_memo(b: &mut BuildCx<'_>, theme: Store<ThemeSettings>) -> Memo<ProseTheme> {
-    b.memo(move |r| {
+pub(crate) fn compute_theme(theme: Store<ThemeSettings>) -> impl Fn(&mut ReadCx<'_>) -> ProseTheme {
+    move |r| {
         let body_size = f32::from(r.get(theme.content_font_size()));
         let code_size = f32::from(r.get(theme.code_font_size()));
         let h1 = (body_size + 0.5).min(14.5);
@@ -80,7 +80,7 @@ pub(crate) fn theme_memo(b: &mut BuildCx<'_>, theme: Store<ThemeSettings>) -> Me
             code_size,
             theme: markdown,
         }
-    })
+    }
 }
 
 pub(crate) fn parse_options() -> ParseOptions {

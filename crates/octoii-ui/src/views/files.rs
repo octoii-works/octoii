@@ -101,11 +101,19 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
         .filter(|path| !path.contains('/'))
         .cloned()
         .collect::<Vec<_>>();
-    let branches = directories.iter().chain(paths).map(|path| {
-        let mut item = TreeItem::new(basename(path));
-        item.parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
-        (path.clone(), item)
-    });
+    let paths: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+    let files = paths
+        .into_iter()
+        .filter(|path| !directories.contains(*path));
+    let branches = directories
+        .iter()
+        .map(String::as_str)
+        .chain(files)
+        .map(|path| {
+            let mut item = TreeItem::new(basename(path));
+            item.parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned());
+            (path.to_owned(), item)
+        });
     let items = b.list_from(branches);
     let thread = Arc::<str>::from(thread);
     let read_thread = thread.clone();

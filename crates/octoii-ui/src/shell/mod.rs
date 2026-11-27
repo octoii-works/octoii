@@ -202,37 +202,34 @@ fn compact_sidebar(b: &mut BuildCx<'_>, app: App) -> View {
     );
     let drawer = DialogState::controlled(open);
     drawer
-        .root(
-            el().position(Position::Absolute).size(0.0).a11y_hidden(),
-            move |b| {
-                let viewport = b.viewport();
-                let sidebar = crate::sidebar::sidebar(b, app);
-                row()
-                    .position(Position::Absolute)
-                    .inset(0.0)
-                    .size(FILL)
-                    .child(
-                        drawer.backdrop(
-                            el().position(Position::Absolute)
-                                .inset(0.0)
-                                .size(FILL)
-                                .bg(Color::BLACK.multiply_alpha(0.24)),
-                        ),
-                    )
-                    .child(
-                        drawer.panel(
-                            col()
-                                .test_id("sidebar-drawer")
-                                .label("Threads")
-                                .h(FILL)
-                                .shrink(0.0)
-                                .style_with(move |r, style| {
-                                    style.w((r.get(viewport).size.width - 40.0).clamp(200.0, 310.0))
-                                })
-                                .child(sidebar),
-                        ),
-                    )
-            },
-        )
+        .root(el().position(Position::Absolute).size(0.0), move |b| {
+            let viewport = b.viewport();
+            let sidebar = crate::sidebar::sidebar(b, app);
+            row()
+                .position(Position::Absolute)
+                .inset(0.0)
+                .size(FILL)
+                .child(
+                    drawer.backdrop(
+                        el().position(Position::Absolute)
+                            .inset(0.0)
+                            .size(FILL)
+                            .bg(Color::BLACK.multiply_alpha(0.24)),
+                    ),
+                )
+                .child(
+                    drawer.panel(
+                        col()
+                            .test_id("sidebar-drawer")
+                            .label("Threads")
+                            .h(FILL)
+                            .shrink(0.0)
+                            .style_with(move |r, style| {
+                                style.w((r.get(viewport).size.width - 40.0).clamp(200.0, 310.0))
+                            })
+                            .child(sidebar),
+                    ),
+                )
+        })
         .into()
 }

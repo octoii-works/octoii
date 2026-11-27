@@ -5,7 +5,6 @@ use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, Size as KitSize,
     headless::{Choice, ContextMenuState, MenuState},
-    icon_button,
     parts::{button_part, popup_surface},
 };
 use octoii_core::{
@@ -417,14 +416,37 @@ fn thread_actions(
         .child(show(
             move |r| r.get(settlement) != Settlement::InProgress,
             move |_| {
-                icon_button(icons::ELLIPSIS, "Thread actions")
-                    .test_id(actions_id.clone())
+                // The row's context menu provides keyboard and assistive-technology access.
+                let label = "Thread actions";
+                el().test_id(actions_id.clone())
+                    .track_interaction()
+                    .role(Role::Button)
+                    .label(label)
+                    .tooltip(label)
                     .preserve_focus_on_press()
+                    .align(AlignItems::Center)
+                    .justify(JustifyContent::Center)
+                    .size(28.0)
+                    .shrink(0.0)
+                    .rounded(RadiusToken::Md)
+                    .border(1.0)
+                    .border_color(Color::TRANSPARENT)
+                    .style(StyleProp::ColorMotion(Spring::SNAP.into()))
+                    .text_color(ColorToken::TextMuted)
                     .display(Display::None)
-                    .when(When::GroupHover("sidebar-thread"), |p| {
-                        p.display(Display::Flex)
+                    .when(State::HOVER, |style| {
+                        style
+                            .bg(ColorToken::SurfaceHover)
+                            .text_color(ColorToken::Text)
                     })
-                    .when(When::Touch, |p| p.display(Display::Flex))
+                    .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
+                    .when(When::GroupHover("sidebar-thread"), |style| {
+                        style.display(Display::Flex)
+                    })
+                    .when(When::Touch, |style| {
+                        style.display(Display::Flex).min_w(44.0).min_h(44.0)
+                    })
+                    .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
                     .on_press(move |w| menu.set_open(w, true))
             },
         ))

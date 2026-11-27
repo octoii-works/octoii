@@ -12,8 +12,12 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use octara::{
-    BackPhase, EditorEvent, HostCommand, HostReply, Input, InteractionEvent, TextEdit,
-    model::native::{NativeEvent, NativeSlot},
+    Answer, Ask, BackPhase, ClipboardItem, EditorEvent, HostCommand, HostReply, Input,
+    InteractionEvent, MenuItem, PasteEvent, TextEdit, UserAttention,
+    model::{
+        diagnostics::codes,
+        native::{NativeEvent, NativeSlot},
+    },
     prelude::{
         A11yAction, ColorScheme, Key, KeyEvent, Modifiers, Role, Size, SystemPreferences, Vec2,
         VibrancyMaterial, WindowId, WindowMaterial, WindowViewport, point,
@@ -56,13 +60,27 @@ const SCREEN_COMPACT: Size = Size::new(390.0, 844.0);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMED: &str = "The daemon finished the resident turn.";
 
+fn menu_enabled(commands: &[HostCommand], command: &str) -> Option<bool> {
+    let menus = commands.iter().rev().find_map(|item| match item {
+        HostCommand::Menus(menus) => Some(menus),
+        _ => None,
+    })?;
+    menus
+        .iter()
+        .flat_map(|menu| &menu.items)
+        .find_map(|item| match item {
+            MenuItem::Action { id, enabled, .. } if id == command => Some(*enabled),
+            _ => None,
+        })
+}
+
 #[tokio::test]
 async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Reference target", None).await;
-        let mut ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, octoii_ui::theme::ThemeVariant::Dark);
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         let draft = "First line\nSee  after";
         ui.replace_text("composer", draft);
         ui.select_editor("First line\nSee ".len());
@@ -71,12 +89,23 @@ async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
             tree.nodes.iter().any(|node| node.shown && node.role == Some(Role::ListBoxOption)
                 && node.label.as_deref().is_some_and(|label| label.contains("Reference target")))
         }).await;
+        let popup = ui.snapshot().nodes.iter().find(|node| {
+            node.shown && node.role == Some(Role::ListBox) && node.label.as_deref() == Some("Suggestions")
+        }).and_then(|node| node.target.node()).unwrap();
         let input = ui.node("composer").target.node().unwrap();
-        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        let tree = ui.runtime_window().tree();
         assert!(tree.children(tree.overlay_root()).iter().any(|&id| {
             tree.overlay(id).and_then(|overlay| overlay.target)
                 .is_some_and(|(anchor, _)| matches!(anchor, octara::prelude::AnchorTarget::EditorCaret(node) if node == input))
         }));
+        let light_surface = tree.visual(popup).background;
+        assert_eq!(ui.runtime_window().presentation().theme.scheme, ColorScheme::Light);
+        ui.set_system_scheme(ColorScheme::Dark);
+        let tree = ui.runtime_window().tree();
+        assert!(tree.is_live(popup));
+        assert_eq!(ui.runtime_window().presentation().theme.scheme, ColorScheme::Dark);
+        assert_eq!(tree.theme_at(popup).scheme, ColorScheme::Dark);
+        assert_ne!(tree.visual(popup).background, light_surface);
         ui.key(Key::Enter, Modifiers::empty());
         let inserted = ui.snapshot().editor.unwrap().value.unwrap();
         assert!(inserted.starts_with("First line\nSee [@Reference target]"));
@@ -106,6 +135,132 @@ async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
         ui.close();
         runtime.shutdown().await.unwrap();
     }).await;
+}
+
+#[tokio::test]
+async fn composer_pastes_media_as_attachments_and_leaves_text_to_the_editor() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Paste into a thread", None).await;
+        let file = profile.parent().unwrap().join("clipboard-notes.txt");
+        fs::write(&file, "An attachment from the clipboard").unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let image = ClipboardItem::Image {
+            media_type: "image/png".into(),
+            bytes: png.into_inner(),
+        };
+        let files = ClipboardItem::Files(vec![file]);
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+
+        for selection in [None, Some(&thread)] {
+            if let Some(thread) = selection {
+                ui.press(&sidebar_id(thread));
+                ui.wait_for_title("Paste into a thread").await;
+            }
+            ui.replace_text("composer", "Draft");
+            ui.dispatch(Input::Host(HostReply::Paste(PasteEvent {
+                items: vec![ClipboardItem::Text(" fallback".into()), image.clone()],
+            })));
+            ui.wait_for("the clipboard image chip", |tree| {
+                has_text(tree, "pasted-image.png")
+            })
+            .await;
+            assert!(ui.has("composer-file-0"));
+            assert_eq!(
+                ui.snapshot().editor.unwrap().value.as_deref(),
+                Some("Draft")
+            );
+
+            ui.dispatch(Input::Host(HostReply::Paste(PasteEvent {
+                items: vec![files.clone()],
+            })));
+            ui.wait_for("the clipboard file chip", |tree| {
+                has_text(tree, "clipboard-notes.txt")
+            })
+            .await;
+            assert!(ui.has("composer-file-1"));
+            assert_eq!(
+                ui.snapshot().editor.unwrap().value.as_deref(),
+                Some("Draft")
+            );
+
+            ui.dispatch(Input::Host(HostReply::Paste(PasteEvent {
+                items: vec![ClipboardItem::Text(" text".into())],
+            })));
+            assert_eq!(
+                ui.snapshot().editor.unwrap().value.as_deref(),
+                Some("Draft text")
+            );
+            assert!(!ui.has("composer-file-2"));
+            ui.audit("clipboard attachments");
+        }
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_browse_requests_one_native_directory_and_registers_it() {
+    let (models, _) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let workspace = profile.parent().unwrap().join("picked-workspace");
+        fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.command("octoii.settings");
+        ui.press("settings-workspaces");
+        ui.press("settings-browse-workspace");
+        let (id, path_options) = ui
+            .driver
+            .take_host_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                HostCommand::Ask {
+                    window,
+                    id,
+                    ask: Ask::Paths(options),
+                } if window == ui.window => Some((id, options)),
+                _ => None,
+            })
+            .expect("Browse should issue a native path request");
+        assert!(path_options.directories);
+        assert!(!path_options.files);
+        assert!(!path_options.multiple);
+        assert_eq!(
+            path_options.prompt.as_deref(),
+            Some("Choose workspace folder")
+        );
+
+        ui.dispatch(Input::Host(HostReply::AskAnswer {
+            id,
+            answer: Answer::Paths(Some(vec![workspace.clone()])),
+        }));
+        let registered = format!("picked-workspace  ·  {}", workspace.display());
+        ui.wait_for("the chosen workspace is registered", |tree| {
+            has_text(tree, &registered)
+        })
+        .await;
+        assert!(
+            runtime
+                .reactive()
+                .snapshot()
+                .catalog
+                .workspaces
+                .values()
+                .any(|entry| Path::new(&entry.root_path) == workspace)
+        );
+        ui.audit("workspace settings");
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -444,7 +599,7 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
 
 #[tokio::test]
 async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() {
-    let reply = "[First line](notes.txt:2), [Next line](notes.txt#L4), and [Documentation](https://example.invalid/docs).";
+    let reply = "[First line](notes.txt:2), [Next line](notes.txt#L4), and [Documentation](https://example.invalid/docs).\n\nSee ./Cargo.toml#L10-L20 and src/lib.rs#L12-L30.";
     let (models, model) = fixture_models(mock([assistant_reply(reply)]));
     with_daemon(models, move |profile| async move {
         let workspace = changed_workspace(
@@ -453,6 +608,23 @@ async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() 
             "alpha\nbravo\ncharlie\ndelta\necho\n",
             "alpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\n",
         );
+        fs::write(
+            workspace.join("Cargo.toml"),
+            (1..=35)
+                .map(|n| format!("# config {n}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        fs::create_dir(workspace.join("src")).unwrap();
+        fs::write(
+            workspace.join("src/lib.rs"),
+            (1..=35)
+                .map(|n| format!("// source {n}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        fixture_git(&workspace, &["add", "Cargo.toml", "src/lib.rs"]);
+        fixture_commit(&workspace, "Add line link fixtures");
         let runtime = connect(&profile).await;
         let thread =
             create_thread(&runtime, &model, "Open a workspace link", Some(workspace)).await;
@@ -461,7 +633,7 @@ async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() 
         ui.wait_for_title("Open a workspace link").await;
         ui.send("Show the workspace links").await;
         ui.wait_for_link("notes.txt:2").await;
-        ui.follow_link("notes.txt:2");
+        ui.tap_link("notes.txt:2", Modifiers::empty());
         ui.wait_for_node("thread-inline-peek").await;
         assert!(!ui.has("right-panel"));
         ui.wait_for("the file excerpt", |tree| has_text(tree, "bravo"))
@@ -474,15 +646,33 @@ async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() 
         })
         .await;
         ui.press("panel-hide");
-        ui.follow_link("notes.txt#L4");
-        ui.wait_for_node("thread-inline-peek").await;
-        assert!(!ui.has("right-panel"));
-        ui.press("thread-inline-peek-open-panel");
-        ui.wait_for("Files repositions the already-open file", |tree| {
+        ui.tap_link("notes.txt#L4", Modifiers::META);
+        assert!(!ui.has("thread-inline-peek"));
+        ui.wait_for("Command-click repositions the already-open file", |tree| {
             text_of(tree, "panel-file-selection") == Some("Line 4")
                 && node(tree, "panel-file-line-4").is_some()
         })
         .await;
+        ui.press("panel-hide");
+        let config = "octoii-file://./Cargo.toml#L10-L20";
+        let source = "octoii-file://src/lib.rs#L12-L30";
+        ui.wait_for_link(config).await;
+        ui.tap_link(config, Modifiers::empty());
+        ui.wait_for_node("thread-inline-peek").await;
+        assert!(!ui.has("right-panel"));
+        ui.wait_for("the config range is available in Quick-Peek", |tree| {
+            has_text(tree, "# config 10")
+        })
+        .await;
+        ui.tap_link(source, Modifiers::CTRL);
+        assert!(!ui.has("thread-inline-peek"));
+        ui.wait_for("Control-click opens the source range", |tree| {
+            node(tree, "panel-files").is_some()
+                && text_of(tree, "panel-file-selection") == Some("Lines 12–30")
+                && node(tree, "panel-file-line-12").is_some()
+        })
+        .await;
+        ui.audit("highlighted file range");
         assert!(
             !ui.driver
                 .take_host_commands()
@@ -615,6 +805,10 @@ async fn opaque_window_setting_applies_in_place_and_persists() {
                 .material,
             WindowMaterial::Opaque
         );
+        assert!(ui.driver.take_host_commands().iter().any(|command| matches!(command,
+            HostCommand::UpdateWindowPresentation { window, material: WindowMaterial::Opaque, .. }
+                if *window == ui.window
+        )));
         ui.wait_for("the opaque window preference is saved", |_| {
             platform.saved_theme.lock().unwrap().is_some()
         })
@@ -790,10 +984,19 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
         assert!(ui.has("new-thread-page"));
+        assert_eq!(ui.runtime_window().presentation().title.as_ref(), "Octoii");
         ui.press(&sidebar_id(&planner));
         ui.wait_for_title("Release planner").await;
+        assert_eq!(
+            ui.runtime_window().presentation().title.as_ref(),
+            "Release planner — Octoii"
+        );
         ui.press(&sidebar_id(&notes));
         ui.wait_for_title("Architecture notes").await;
+        assert_eq!(
+            ui.runtime_window().presentation().title.as_ref(),
+            "Architecture notes — Octoii"
+        );
         ui.key(Key::Char('k'), Modifiers::META);
         ui.node("command-palette-search");
         ui.text("Release planner");
@@ -849,8 +1052,17 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(ui.has("panel-empty"));
         ui.press("panel-hide");
         assert!(!ui.has("right-panel"));
+        ui.dispatch(Input::Host(HostReply::MenuCommand {
+            name: "octoii.changes".into(),
+            chord: None,
+        }));
+        assert!(ui.has("panel-changes"));
+        ui.press("panel-hide");
 
-        ui.press("sidebar-settings");
+        ui.dispatch(Input::Host(HostReply::MenuCommand {
+            name: "octoii.settings".into(),
+            chord: None,
+        }));
         ui.wait_for_node("settings").await;
         assert!(ui.has("settings-search"));
         assert!(ui.has("appearance-system"));
@@ -1068,8 +1280,12 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         ui.wait_for_title("Resident turn").await;
         ui.wait_for_model(&model).await;
         assert!(!ui.has("sidebar-needs-you"));
+        assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(false));
         ui.send("Ask a question").await;
         ui.wait_for_node("ask-dock").await;
+        let commands = ui.driver.take_host_commands();
+        assert!(commands.iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: Some(badge) } if badge.as_ref() == "1")));
+        assert!(commands.iter().any(|command| matches!(command, HostCommand::RequestUserAttention { attention: UserAttention::Informational, .. })));
         assert!(!ui.has("composer"));
         assert!(has_text(&ui.snapshot(), "Continue this turn?"));
         ui.tap("ask-answer");
@@ -1084,6 +1300,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         )
         .await;
         assert!(!ui.has("ask-dock"));
+        assert!(ui.driver.take_host_commands().iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: None })));
 
         ui.send("Request permission").await;
         ui.wait_for_within(
@@ -1116,6 +1333,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
             node(tree, "live-text").is_some() && has_text(tree, STREAMED)
         })
         .await;
+        assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(true));
         let reader = ReadProfile::open(&profile).await.unwrap();
         let history = reader.history(&thread).await.unwrap();
         assert!(!history.iter().any(|(_, event)| is_finished_reply(event)));
@@ -1209,6 +1427,10 @@ struct Ui {
 }
 
 impl Ui {
+    fn runtime_window(&self) -> &octara::runtime::WindowRuntime {
+        self.driver.app().runtime().window(self.window).unwrap()
+    }
+
     fn launch(runtime: RuntimeHandle, size: Size) -> Self {
         Self::launch_on(runtime, size, Arc::new(FixturePlatform::default()))
     }
@@ -1265,6 +1487,7 @@ impl Ui {
 
     fn capture_png(&mut self, path: &Path) {
         self.driver.app_mut().runtime_mut().settle().unwrap();
+        self.audit(path.file_name().unwrap().to_str().unwrap());
         let receipt = self.execute(AgentCommand::Capture {
             source: octara::model::capture::CaptureSource::Painted,
             settle_ms: 0,
@@ -1277,6 +1500,48 @@ impl Ui {
             fs::create_dir_all(parent).unwrap();
         }
         image.save(path).unwrap();
+    }
+
+    fn audit(&mut self, scene: &str) {
+        let findings = self.execute(AgentCommand::Audit).findings.unwrap();
+        let tree = self.runtime_window().tree();
+        let mut failures = Vec::new();
+        let mut clipped = Vec::new();
+        let mut blocked_by_modal = 0;
+        for finding in findings {
+            let id = finding.node.node().unwrap();
+            let source = tree
+                .provenance(id)
+                .and_then(|source| source.test_id.as_deref());
+            if finding.code == codes::CLIPPED_TEXT.id {
+                clipped.push((
+                    source,
+                    tree.text(id).map(|text| text.text.as_ref()),
+                    finding,
+                ));
+                continue;
+            }
+            // Octara also reports authored tab stops behind a modal. Its focus trap
+            // deliberately makes these inactive until the dialog is dismissed.
+            if finding.code == codes::DEAD_FOCUS_TARGET.id
+                && tree
+                    .front_modal()
+                    .is_some_and(|modal| !tree.is_in_modal_scope(id, modal))
+                && tree.focus() != Some(id)
+            {
+                blocked_by_modal += 1;
+                continue;
+            }
+            failures.push((source, finding));
+        }
+        println!(
+            "Octara audit {scene}: {} clipped, {blocked_by_modal} outside modal",
+            clipped.len()
+        );
+        if !clipped.is_empty() {
+            println!("{clipped:?}");
+        }
+        assert!(failures.is_empty(), "Octara audit {scene}: {failures:#?}");
     }
 
     fn snapshot(&mut self) -> TreeSnapshot {
@@ -1362,6 +1627,10 @@ impl Ui {
     fn tap(&mut self, id: &str) {
         let snapshot = self.snapshot();
         let target = node(&snapshot, id).unwrap_or_else(|| panic!("missing tap target {id:?}"));
+        self.tap_node(&snapshot, target, Modifiers::empty());
+    }
+
+    fn tap_node(&mut self, snapshot: &TreeSnapshot, target: &NodeSnapshot, modifiers: Modifiers) {
         let rect = target.geometry.unwrap().rect;
         let mut pos = point(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         let mut parent = target.parent;
@@ -1378,13 +1647,20 @@ impl Ui {
             }
             parent = ancestor.parent;
         }
-        self.act(
-            target.target,
-            AgentAction::Tap {
-                pos,
-                modifiers: Modifiers::empty(),
-            },
-        );
+        self.act(target.target, AgentAction::Tap { pos, modifiers });
+    }
+
+    fn tap_link(&mut self, href: &str, modifiers: Modifiers) {
+        let snapshot = self.snapshot();
+        let target = self
+            .link_target(href)
+            .unwrap_or_else(|| panic!("missing link {href:?}"));
+        let node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.target.node() == target.node())
+            .unwrap();
+        self.tap_node(&snapshot, node, modifiers);
     }
 
     fn text(&mut self, value: &str) {
@@ -1732,38 +2008,46 @@ fn git_workspace(parent: &Path) -> PathBuf {
 fn changed_workspace(parent: &Path, file: &str, before: &str, after: &str) -> PathBuf {
     let workspace = parent.join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(&workspace)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    git(&["init", "--quiet", "--initial-branch=main"]);
+    fixture_git(&workspace, &["init", "--quiet", "--initial-branch=main"]);
     let path = workspace.join(file);
     fs::write(&path, before).unwrap();
-    git(&["add", file]);
-    git(&[
-        "-c",
-        "user.name=Octoii UI fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--quiet",
-        "--no-gpg-sign",
-        "-m",
-        "Fixture baseline",
-    ]);
+    fixture_git(&workspace, &["add", file]);
+    fixture_commit(&workspace, "Fixture baseline");
     fs::write(path, after).unwrap();
     workspace.canonicalize().unwrap()
+}
+
+fn fixture_commit(workspace: &Path, message: &str) {
+    fixture_git(
+        workspace,
+        &[
+            "-c",
+            "user.name=Octoii UI fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            message,
+        ],
+    );
+}
+
+fn fixture_git(workspace: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 struct GatedTransport {
@@ -2063,6 +2347,10 @@ async fn capture_v2_screens() {
         ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
         ui.press(&format!("thread-view-panel-{view}"));
         ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
+        ui.press("panel-hide");
+        ui.tap_link(&CardRef::InlineView(view.clone()).url(), Modifiers::META);
+        ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
+        assert!(!ui.has("thread-inline-peek"));
         ui.press("panel-hide");
         ui.press(&view_header);
 

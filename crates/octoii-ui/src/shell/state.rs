@@ -227,11 +227,7 @@ impl AppearanceState {
                 ColorScheme::Dark => ThemeVariant::Dark,
             },
         });
-        let active_theme = b.memo(move |r| {
-            let spec = r.get(variant).spec_store(theme);
-            let size = r.get(theme.ui_font_size());
-            r.with(spec, |spec| spec.theme_with_ui_size(size))
-        });
+        let active_theme = b.memo(Self::compute_active_theme(theme, variant));
         let material = b.memo(move |r| {
             let spec = r.get(variant).spec_store(theme);
             window_material(r.get(spec.palette().opaque_windows()))
@@ -246,7 +242,18 @@ impl AppearanceState {
             active_theme,
             material,
             reduce_motion,
-            prose_theme: crate::prose::theme_memo(b, theme),
+            prose_theme: b.memo(crate::prose::compute_theme(theme)),
+        }
+    }
+
+    fn compute_active_theme(
+        theme: Store<ThemeSettings>,
+        variant: Memo<ThemeVariant>,
+    ) -> impl Fn(&mut ReadCx<'_>) -> Theme {
+        move |r| {
+            let spec = r.get(variant).spec_store(theme);
+            let size = r.get(theme.ui_font_size());
+            r.with(spec, |spec| spec.theme_with_ui_size(size))
         }
     }
 
@@ -427,5 +434,71 @@ impl App {
         } else {
             px(width)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use octara_inspect::HeadlessDriver;
+
+    use super::*;
+
+    fn counted_memo<T: 'static + PartialEq>(
+        b: &mut BuildCx<'_>,
+        compute: impl Fn(&mut ReadCx<'_>) -> T + 'static,
+    ) -> (Memo<T>, Rc<Cell<usize>>) {
+        let evaluations = Rc::new(Cell::new(0));
+        let count = evaluations.clone();
+        let memo = b.memo(move |r| {
+            count.set(count.get() + 1);
+            compute(r)
+        });
+        (memo, evaluations)
+    }
+
+    #[test]
+    fn appearance_store_only_recomputes_memos_that_read_the_changed_field() {
+        let mut driver = HeadlessDriver::default();
+        let app = driver.app_mut();
+        let settings = ThemeSettings::default();
+        let (theme, (active_theme, active_evaluations), (prose_theme, prose_evaluations)) = app
+            .build(|b| {
+                let appearance = AppearanceState::new(b, settings.clone());
+                let active = counted_memo(
+                    b,
+                    AppearanceState::compute_active_theme(appearance.theme, appearance.variant),
+                );
+                let prose = counted_memo(b, crate::prose::compute_theme(appearance.theme));
+                (appearance.theme, active, prose)
+            })
+            .unwrap();
+        let evaluations = || (active_evaluations.get(), prose_evaluations.get());
+        let initial_theme = app.update(|w| w.get(active_theme)).unwrap();
+        assert_eq!(evaluations(), (1, 1));
+
+        app.update(|w| w.set(theme.full_width_pages(), !settings.full_width_pages))
+            .unwrap();
+        assert_eq!(evaluations(), (1, 1));
+
+        let code_size = settings.code_font_size + 1;
+        let new_code_size = app
+            .update(|w| {
+                w.set(theme.code_font_size(), code_size);
+                w.get(prose_theme).code_size
+            })
+            .unwrap();
+        assert_eq!(new_code_size, f32::from(code_size));
+        assert_eq!(evaluations(), (1, 2));
+
+        let updated_theme = app
+            .update(|w| {
+                w.set(theme.ui_font_size(), settings.ui_font_size + 1);
+                w.get(active_theme)
+            })
+            .unwrap();
+        assert_ne!(updated_theme, initial_theme);
+        assert_eq!(evaluations(), (2, 2));
     }
 }

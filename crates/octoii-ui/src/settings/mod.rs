@@ -105,109 +105,106 @@ impl fmt::Display for SettingsPage {
 pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
     let dialog = DialogState::new(b, app.layout.settings_open);
     dialog
-        .root(
-            el().position(Position::Absolute).size(0.0).a11y_hidden(),
-            move |b| {
-                let viewport = b.viewport();
-                let compact = b.memo(move |r| r.get(viewport).size.width < 640.0);
-                let selected = b.signal(SettingsPage::General);
-                let panel = col()
-                    .test_id("settings")
-                    .style_with(move |r, style| {
-                        let size = r.get(viewport).unobscured_size();
-                        style
-                            .w((size.width - 32.0).clamp(0.0, 860.0))
-                            .h((size.height - 32.0).clamp(0.0, 640.0))
-                    })
-                    .text_family(FontFamilyToken::Sans)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .rounded(RADIUS_LG)
-                    .border(1.0)
-                    .border_color(ColorToken::Border.alpha(0.75))
-                    .bg(ColorToken::Surface)
-                    .text_color(ColorToken::Text)
-                    .shadow(ShadowToken::Lg)
-                    .overflow_x(Overflow::Hidden)
-                    .overflow_y(Overflow::Hidden)
-                    .child(
-                        row()
-                            .h(HEADER_HEIGHT)
-                            .shrink(0.0)
-                            .px(SPACE_4 + 2.0)
-                            .gap(SPACE_2)
-                            .align(AlignItems::Center)
-                            .child(
-                                dialog.title(
-                                    text("Settings")
-                                        .text_size(13.5)
-                                        .text_weight(500)
-                                        .text_color(ColorToken::TextMuted),
-                                ),
-                            )
-                            .child(
-                                text("/")
-                                    .a11y_hidden()
-                                    .text_size(13.0)
-                                    .text_color(ColorToken::TextMuted),
-                            )
-                            .child(
-                                text(bind(move |r| r.get(selected).label()))
-                                    .grow(1.0)
+        .root(el().position(Position::Absolute).size(0.0), move |b| {
+            let viewport = b.viewport();
+            let compact = b.memo(move |r| r.get(viewport).size.width < 640.0);
+            let selected = b.signal(SettingsPage::General);
+            let panel = col()
+                .test_id("settings")
+                .style_with(move |r, style| {
+                    let size = r.get(viewport).unobscured_size();
+                    style
+                        .w((size.width - 32.0).clamp(0.0, 860.0))
+                        .h((size.height - 32.0).clamp(0.0, 640.0))
+                })
+                .text_family(FontFamilyToken::Sans)
+                .min_w(0.0)
+                .min_h(0.0)
+                .rounded(RADIUS_LG)
+                .border(1.0)
+                .border_color(ColorToken::Border.alpha(0.75))
+                .bg(ColorToken::Surface)
+                .text_color(ColorToken::Text)
+                .shadow(ShadowToken::Lg)
+                .overflow_x(Overflow::Hidden)
+                .overflow_y(Overflow::Hidden)
+                .child(
+                    row()
+                        .h(HEADER_HEIGHT)
+                        .shrink(0.0)
+                        .px(SPACE_4 + 2.0)
+                        .gap(SPACE_2)
+                        .align(AlignItems::Center)
+                        .child(
+                            dialog.title(
+                                text("Settings")
                                     .text_size(13.5)
-                                    .text_weight(600),
-                            )
-                            .child(
-                                icon_button(icons::X, "Close settings")
-                                    .style(StyleProp::ColorMotion(Curve::Instant))
-                                    .text_color(ColorToken::TextMuted)
-                                    .test_id("settings-close")
-                                    .on_press(move |w| dialog.set_open(w, false)),
+                                    .text_weight(500)
+                                    .text_color(ColorToken::TextMuted),
                             ),
-                    )
-                    .child(hairline_divider())
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .style_with(move |r, style| {
-                                if r.get(compact) {
-                                    style.direction(FlexDirection::Column)
-                                } else {
-                                    style.direction(FlexDirection::Row)
-                                }
-                            })
-                            .child(navigation(b, selected, compact))
-                            .child(vertical_divider().style_with(move |r, style| {
-                                if r.get(compact) {
-                                    style.w(rel(1.0)).h(1.0)
-                                } else {
-                                    style.w(1.0).h(rel(1.0))
-                                }
-                            }))
-                            .child(keyed(
-                                move |r| r.get(selected),
-                                move |b, page| page_body(b, app, *page, compact),
-                            )),
-                    );
-
-                col()
-                    .position(Position::Absolute)
-                    .inset(0.0)
-                    .size(rel(1.0))
-                    .align(AlignItems::Center)
-                    .justify(JustifyContent::Center)
-                    .child(
-                        dialog.backdrop(
-                            el().position(Position::Absolute)
-                                .inset(0.0)
-                                .size(rel(1.0))
-                                .bg(Color::BLACK.with_alpha(0.55)),
+                        )
+                        .child(
+                            text("/")
+                                .a11y_hidden()
+                                .text_size(13.0)
+                                .text_color(ColorToken::TextMuted),
+                        )
+                        .child(
+                            text(bind(move |r| r.get(selected).label()))
+                                .grow(1.0)
+                                .text_size(13.5)
+                                .text_weight(600),
+                        )
+                        .child(
+                            icon_button(icons::X, "Close settings")
+                                .style(StyleProp::ColorMotion(Curve::Instant))
+                                .text_color(ColorToken::TextMuted)
+                                .test_id("settings-close")
+                                .on_press(move |w| dialog.set_open(w, false)),
                         ),
-                    )
-                    .child(dialog.panel(panel))
-            },
-        )
+                )
+                .child(hairline_divider())
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .style_with(move |r, style| {
+                            if r.get(compact) {
+                                style.direction(FlexDirection::Column)
+                            } else {
+                                style.direction(FlexDirection::Row)
+                            }
+                        })
+                        .child(navigation(b, selected, compact))
+                        .child(vertical_divider().style_with(move |r, style| {
+                            if r.get(compact) {
+                                style.w(rel(1.0)).h(1.0)
+                            } else {
+                                style.w(1.0).h(rel(1.0))
+                            }
+                        }))
+                        .child(keyed(
+                            move |r| r.get(selected),
+                            move |b, page| page_body(b, app, *page, compact),
+                        )),
+                );
+
+            col()
+                .position(Position::Absolute)
+                .inset(0.0)
+                .size(rel(1.0))
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .child(
+                    dialog.backdrop(
+                        el().position(Position::Absolute)
+                            .inset(0.0)
+                            .size(rel(1.0))
+                            .bg(Color::BLACK.with_alpha(0.55)),
+                    ),
+                )
+                .child(dialog.panel(panel))
+        })
         .into()
 }
 
