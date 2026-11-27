@@ -2,7 +2,7 @@ use std::path::{Component, Path};
 
 use octara::prelude::*;
 use octara_kit::markdown::{
-    CodeBlockStyle, HeadingStyle, InlineCodeStyle, IntoMarkdown, MarkdownOptions, MarkdownStyle,
+    CodeBlockStyle, HeadingStyle, InlineCodeStyle, IntoMarkdown, MarkdownConfig, MarkdownTheme,
     markdown_with,
 };
 use octoii_core::view::{CardRef, ViewAnchor};
@@ -10,19 +10,17 @@ use octoii_core::view::{CardRef, ViewAnchor};
 use crate::{
     App,
     design::code::markdown_code_block,
-    design::keyed_by,
     panel::{self, TabKey},
-    syntax::{self, Language},
     theme::{ThemeSettings, ThemeVariant, WELL, mix},
 };
 
 /// Shared Markdown presentation computed once on `App` so mounted message rows
-/// read one `O(1)` memo instead of recomputing `MarkdownStyle` per message.
+/// read one `O(1)` memo and update in place without tearing down Markdown blocks.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ProseTheme {
     pub(crate) variant: ThemeVariant,
     pub(crate) code_size: f32,
-    pub(crate) style: MarkdownStyle,
+    pub(crate) theme: MarkdownTheme,
 }
 
 pub(crate) fn theme_memo(
@@ -47,50 +45,37 @@ pub(crate) fn theme_memo(
             let h2 = body_size;
             let h3 = body_size;
             let h_minor = (body_size - 0.5).max(12.0);
-            let style = MarkdownStyle {
+            let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
+                size: size.into(),
+                weight,
+                line_height: LineHeight::Relative(1.25),
+                color: None,
+                top_spacing: px(top),
+                bottom_spacing: px(0.0),
+                border_bottom: None,
+            };
+            let markdown = MarkdownTheme {
                 block_gap: px(10.0),
-                list_gap: px(4.0),
+                tight_list_gap: px(4.0),
+                loose_list_gap: px(6.0),
                 text_color: ink,
                 text_size: body_size.into(),
                 line_height: Some(LineHeight::Relative(1.55)),
                 headings: [
-                    HeadingStyle {
-                        size: h1.into(),
-                        weight: 650,
-                        top_spacing: px(10.0),
-                    },
-                    HeadingStyle {
-                        size: h2.into(),
-                        weight: 600,
-                        top_spacing: px(8.0),
-                    },
-                    HeadingStyle {
-                        size: h3.into(),
-                        weight: 600,
-                        top_spacing: px(6.0),
-                    },
-                    HeadingStyle {
-                        size: h_minor.into(),
-                        weight: 600,
-                        top_spacing: px(4.0),
-                    },
-                    HeadingStyle {
-                        size: h_minor.into(),
-                        weight: 550,
-                        top_spacing: px(4.0),
-                    },
-                    HeadingStyle {
-                        size: h_minor.into(),
-                        weight: 550,
-                        top_spacing: px(4.0),
-                    },
+                    heading(h1, 650, 10.0),
+                    heading(h2, 600, 8.0),
+                    heading(h3, 600, 6.0),
+                    heading(h_minor, 600, 4.0),
+                    heading(h_minor, 550, 4.0),
+                    heading(h_minor, 550, 4.0),
                 ],
                 inline_code: InlineCodeStyle {
                     background: Some(inline_bg.into()),
                     text_color: Some(inline_ink.into()),
                     border_color: None,
-                    radius: 3.0,
-                    padding_x: 2.5,
+                    radius: 3.5,
+                    padding_x: 3.0,
+                    padding_y: 1.0,
                     font_size: Some(code_size),
                 },
                 code_block: CodeBlockStyle {
@@ -100,56 +85,26 @@ pub(crate) fn theme_memo(
                     font_size: code_size.into(),
                     ..CodeBlockStyle::default()
                 },
-                ..MarkdownStyle::default()
+                ..MarkdownTheme::chat()
             };
             ProseTheme {
                 variant: palette.variant,
                 code_size,
-                style,
+                theme: markdown,
             }
         })
     })
 }
 
 pub(crate) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, source: impl IntoMarkdown) -> El {
-    use octara_kit::markdown::Source;
-
-    match source.into_markdown() {
-        Source::Text(text) => themed(app, thread, text),
-        Source::Buffer(buffer) => themed(app, thread, buffer),
-        Source::Dyn(read) => {
-            let text = b.memo(read);
-            themed(app, thread, move |r: &mut ReadCx<'_>| r.get(text))
-        }
-    }
-}
-
-fn themed(app: App, thread: &str, source: impl IntoMarkdown + Clone + 'static) -> El {
     let thread = thread.to_owned();
-    col().min_w(0.0).child(keyed_by(
-        "prose-theme",
-        move |r| r.get(app.appearance.prose_theme),
-        move |b, prose_theme| {
-            let ProseTheme {
-                variant,
-                code_size,
-                style,
-            } = *prose_theme;
-            let thread = thread.clone();
-            let options = MarkdownOptions::default()
-                .with_style(style)
-                .with_code_highlighter(move |info, code| {
-                    syntax::highlight_lines(code, Language::from_fence(info), variant)
-                })
-                .with_render_code_block(move |b, lang, content| {
-                    Some(markdown_code_block(
-                        b, app, lang, content, variant, code_size,
-                    ))
-                })
-                .with_on_link(move |w, url| activate_link(w, app, &thread, url));
-            markdown_with(b, source.clone(), options).min_w(0.0)
-        },
-    ))
+    let config = MarkdownConfig::chat()
+        .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
+        .render_code_block(move |b, info, content| {
+            Some(markdown_code_block(b, app, &info.lang, content))
+        })
+        .on_link(move |w, url| activate_link(w, app, &thread, url));
+    markdown_with(b, source, config).min_w(0.0)
 }
 
 fn activate_link(w: &mut WriteCx<'_>, app: App, thread: &str, url: &str) -> bool {

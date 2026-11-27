@@ -2,7 +2,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size as ControlSize, button_part, separator};
+use octara_kit::{ButtonVariant, Size as ControlSize, parts::button_part, separator};
 
 use crate::{
     App, Section,

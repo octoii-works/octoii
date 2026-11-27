@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use octara::prelude::*;
 use octara_kit::{
-    ButtonVariant, PickerOptions, Size as ControlSize, button, choice_row, combobox,
+    ButtonVariant, ComboboxOptions, Size as ControlSize, button, choice_row, combobox,
     headless::{Choice, Selection},
     text_area, text_field,
 };
@@ -114,7 +114,7 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         "Workspace",
         Selection::Single(choice),
         options,
-        PickerOptions::default(),
+        ComboboxOptions::default().placeholder("Search workspaces…"),
         |label| button("Workspace", ControlSize::Md, ButtonVariant::Secondary).label(label),
         choice_row,
     )

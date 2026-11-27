@@ -3,7 +3,8 @@ use std::path::Path;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button_part, markdown::markdown, popover, text_area, text_field,
+    ButtonVariant, PopupOptions, Size, button, markdown::markdown, parts::button_part, popover,
+    text_area, text_field,
 };
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
@@ -15,7 +16,6 @@ use crate::{
     App,
     design::{
         code::code_block,
-        controls::label_button,
         surface::themed_color,
         tokens::{CONTROL_SM, RADIUS_COMPOSER, SPACE_2, SPACE_4},
     },
@@ -92,9 +92,10 @@ impl Approval {
         let approval = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
-        label_button(label, Size::Sm, variant)
+        button(label, Size::Sm, variant)
             .test_id(id)
             .px(11.0)
+            .py(0.0)
             .min_h(CONTROL_SM)
             .shrink(0.0)
             .text_size(12.0)
@@ -257,9 +258,10 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     .disabled(move |r: &mut ReadCx<'_>| submitting.get(r))
     .on_key(shortcuts(&approval, calls));
     popover(
+        b,
         "ask-more",
         open.into(),
-        Placement::ABOVE.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
         trigger,
         move |_| {
             col()

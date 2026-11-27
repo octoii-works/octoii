@@ -261,6 +261,9 @@ fn compose_box(
             .spread_radius(if dark { -4.0 } else { -2.0 });
             style.bg(bg).border_color(border).shadow(vec![shadow])
         })
+        .when(State::FOCUS_WITHIN, |style| {
+            style.border_color(ColorToken::BorderStrong)
+        })
         .on_file_drop(move |w, files| attach_dropped(w, app, &drop_target, files))
         .child(chips)
         .child(

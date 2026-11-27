@@ -1802,6 +1802,10 @@ async fn capture_v2_screens() {
         ui.press(&sidebar_id(&main_thread));
         ui.wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
+        ui.press("composer-model");
+        ui.wait_for_node("composer-model-popover").await;
+        ui.capture_png(&out_dir.join("09-v2-model-picker-dark.png"));
+        ui.press("composer-model");
         ui.press("sidebar-settings");
         ui.wait_for_node("appearance-dark").await;
         ui.capture_png(&out_dir.join("04-v2-settings-dark.png"));

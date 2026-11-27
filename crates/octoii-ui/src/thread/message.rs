@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{chip, markdown::Doc};
+use octara_kit::{
+    chip,
+    markdown::{Doc, ParseOptions},
+};
 use octoii_core::{
     agent::{MessagePart, ThreadEvent},
     llm::InputContent,
@@ -218,7 +221,7 @@ pub(super) fn copy_text(row: &TimelineRow) -> String {
 }
 
 fn markdown_copy(source: &str) -> String {
-    let mut doc = Doc::new(false);
+    let mut doc = Doc::new(false, ParseOptions::default());
     doc.update(source);
     doc.row_text().text
 }

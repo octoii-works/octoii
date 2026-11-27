@@ -1,6 +1,6 @@
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{headless::PopoverState, icon_button, popover};
+use octara_kit::{PopupOptions, headless::PopoverState, icon_button, popover};
 use octoii_runtime::reactive::PeerPath;
 
 use crate::{
@@ -33,9 +33,10 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
 fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
     popover(
+        b,
         "sidebar-tools",
         open.into(),
-        Placement::ABOVE.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
         icon_button(icons::ELLIPSIS, "More sidebar tools")
             .size(24.0)
             .text_color(ColorToken::TextMuted),

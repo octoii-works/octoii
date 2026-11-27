@@ -5,7 +5,7 @@ use std::{ops::Range, sync::Arc, time::Duration};
 
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button_part};
+use octara_kit::{ButtonVariant, Size, parts::button_part};
 
 use crate::{
     App,
@@ -36,28 +36,36 @@ fn fence_lines(
     b: &mut BuildCx<'_>,
     content: ReadSignal<Option<String>>,
     language: Language,
-    variant: ThemeVariant,
+    variant: impl Fn(&mut ReadCx<'_>) -> ThemeVariant + 'static,
 ) -> StateList<usize, Rich> {
     let lines = b.list();
     b.watch(
-        move |r| r.get(content),
-        move |w, source, previous| {
+        move |r| (r.get(content), variant(r)),
+        move |w, (source, variant), previous| {
             let source = source.as_deref().unwrap_or_default();
-            let previous = previous.and_then(Option::as_deref).unwrap_or_default();
+            let (previous, previous_variant) = match previous {
+                Some((prev_source, prev_variant)) => (
+                    prev_source.as_deref().unwrap_or_default(),
+                    Some(*prev_variant),
+                ),
+                None => ("", None),
+            };
             if uses_syntax(source, language) {
                 // Multiline tokens and lookahead can recolor earlier lines as text arrives.
-                let painted = syntax::highlight_lines(source, language, variant);
+                let painted = syntax::highlight_lines(source, language, *variant);
                 write_line_suffix(w, lines, 0, painted);
             } else {
-                let (offset, first_row) =
-                    if !uses_syntax(previous, language) && source.starts_with(previous) {
-                        // An append can change only the previous unfinished line and new lines.
-                        let offset = previous.rfind('\n').map_or(0, |newline| newline + 1);
-                        let first_row = w.len(lines) - usize::from(offset < previous.len());
-                        (offset, first_row)
-                    } else {
-                        (0, 0)
-                    };
+                let (offset, first_row) = if previous_variant == Some(*variant)
+                    && !uses_syntax(previous, language)
+                    && source.starts_with(previous)
+                {
+                    // An append can change only the previous unfinished line and new lines.
+                    let offset = previous.rfind('\n').map_or(0, |newline| newline + 1);
+                    let first_row = w.len(lines) - usize::from(offset < previous.len());
+                    (offset, first_row)
+                } else {
+                    (0, 0)
+                };
                 write_line_suffix(
                     w,
                     lines,
@@ -91,14 +99,12 @@ fn write_line_suffix(
     }
 }
 
-/// Custom code block for Markdown fenced code via `MarkdownOptions::with_render_code_block`.
+/// Custom code block for Markdown fenced code via `MarkdownConfig::render_code_block`.
 pub(crate) fn markdown_code_block(
     b: &mut BuildCx<'_>,
     app: App,
     lang: &str,
     content: ReadSignal<Option<String>>,
-    variant: ThemeVariant,
-    code_size: f32,
 ) -> El {
     let language = Language::from_fence(lang);
     let label = if lang.trim().is_empty() {
@@ -106,7 +112,9 @@ pub(crate) fn markdown_code_block(
     } else {
         lang.trim().to_owned()
     };
-    let highlighted = fence_lines(b, content, language, variant);
+    let highlighted = fence_lines(b, content, language, move |r| {
+        r.with(app.appearance.prose_theme, |prose| prose.variant)
+    });
     let header = code_header(b, app, label, CodeTone::Neutral, 14.0, move |w| {
         w.get(content).unwrap_or_default()
     })
@@ -120,6 +128,7 @@ pub(crate) fn markdown_code_block(
         .pb(SPACE_3)
         .overflow_x(Overflow::Scroll)
         .style_with(move |r, style| {
+            let code_size = r.with(app.appearance.prose_theme, |prose| prose.code_size);
             style
                 .text_family(app.code_family(r))
                 .text_size(code_size)
@@ -223,6 +232,7 @@ fn payload_body(
             VirtualOptions {
                 estimated_row_height: 18.0,
                 overscan: 8,
+                ..VirtualOptions::default()
             },
             render_row,
         ))
@@ -337,7 +347,9 @@ mod tests {
         let (source, lines) = app
             .build(move |b| {
                 let source = b.signal(Some(initial));
-                let lines = fence_lines(b, source.read_only(), Language::Rust, ThemeVariant::Dark);
+                let lines = fence_lines(b, source.read_only(), Language::Rust, |_| {
+                    ThemeVariant::Dark
+                });
                 (source, lines)
             })
             .unwrap();
@@ -398,7 +410,7 @@ mod tests {
 
     #[test]
     fn markdown_stream_keeps_mounted_fence_rows() {
-        use octara_kit::markdown::{MarkdownOptions, markdown_with};
+        use octara_kit::markdown::{MarkdownConfig, markdown_with};
 
         let mut driver = HeadlessDriver::default();
         let app = driver.app_mut();
@@ -407,15 +419,15 @@ mod tests {
             .unwrap();
         let window = app
             .open_window(WindowOptions::default(), move |b| {
-                let options =
-                    MarkdownOptions::default().with_render_code_block(|b, lang, content| {
-                        let rows =
-                            fence_lines(b, content, Language::from_fence(lang), ThemeVariant::Dark);
-                        Some(col().test_id("fence").child(each(rows, |_, _, line| {
-                            text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
-                        })))
+                let config = MarkdownConfig::document().render_code_block(|b, info, content| {
+                    let rows = fence_lines(b, content, Language::from_fence(&info.lang), |_| {
+                        ThemeVariant::Dark
                     });
-                markdown_with(b, buffer, options)
+                    Some(col().test_id("fence").child(each(rows, |_, _, line| {
+                        text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
+                    })))
+                });
+                markdown_with(b, buffer, config)
             })
             .unwrap();
         let tree = app.runtime().window(window).unwrap().tree();

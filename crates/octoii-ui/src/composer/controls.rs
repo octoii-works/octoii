@@ -1,8 +1,9 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PickerOptions, Size, button, button_part, choice_row, combobox,
-    headless::{Choice, Selection},
+    ButtonVariant, ComboboxOptions, PopupOptions, Size, button, choice_row, combobox,
+    headless::{Choice, ComboboxState, Selection},
+    parts::button_part,
     popover,
 };
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
@@ -11,17 +12,61 @@ use crate::{
     App,
     design::{
         keyed_by,
+        surface::{hairline_divider, popover_frame, themed_color},
         tokens::{RADIUS_SM, SPACE_1, SPACE_2},
     },
     details,
+    theme::SELECTED,
 };
+
+fn provider_label(id: &str) -> &str {
+    match id {
+        "openai" => "OpenAI",
+        "openrouter" => "OpenRouter",
+        "anthropic" => "Anthropic",
+        "google" => "Google",
+        "deepseek" => "DeepSeek",
+        "xai" => "xAI",
+        "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
+        other => other,
+    }
+}
+
+fn split_model_id(id: &str) -> (Option<&str>, &str) {
+    match id.split_once('/') {
+        Some((provider, rest)) => (Some(provider), rest.rsplit('/').next().unwrap_or(rest)),
+        None => (None, id),
+    }
+}
+
+fn compact_context(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let millions = tokens as f64 / 1_000_000.0;
+        if (millions - millions.round()).abs() < 0.06 {
+            format!("{}M", millions.round() as u64)
+        } else {
+            format!("{millions:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        format!("{}K", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
 
 pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> View {
     let choices = b.derive_list(move |r| {
         r.with(app.composer.models, |models| {
             models
                 .iter()
-                .map(|model| (model.id.clone(), Choice::new(&model.id)))
+                .map(|entry| {
+                    let mut choice = Choice::new(&entry.id);
+                    if let Some(tokens) = entry.context_length {
+                        choice = choice.description(compact_context(tokens));
+                    }
+                    (entry.id.clone(), choice)
+                })
                 .collect()
         })
     });
@@ -31,32 +76,184 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     );
     let label = b.memo(move |r| {
         let id = r.get(model);
-        id.rsplit('/').next().unwrap_or(&id).to_owned()
+        split_model_id(&id).1.to_owned()
     });
-    combobox(
-        "composer-model",
-        "Model",
-        Selection::Single(selected),
-        choices,
-        PickerOptions::default(),
-        move |_| {
-            picker_button(
-                app,
-                None,
-                "Model for the next turn",
-                label,
-                ColorToken::TextMuted,
-            )
-            .style_with(move |r, p| {
-                p.max_w(if r.get(app.layout.compact) {
-                    148.0
-                } else {
-                    196.0
-                })
+    scope("Combobox[composer-model]", move |b| {
+        let state = ComboboxState::new(b, choices, Selection::Single(selected));
+        let trigger = picker_button(
+            app,
+            None,
+            "Model for the next turn",
+            label,
+            ColorToken::TextMuted,
+        )
+        .test_id("composer-model")
+        .label("Model")
+        .a11y_value(label)
+        .style_with(move |r, p| {
+            p.max_w(if r.get(app.layout.compact) {
+                148.0
+            } else {
+                196.0
             })
-        },
-        choice_row,
-    )
+        });
+        state.anchored_overlay(
+            trigger,
+            Placement::ABOVE.align(Align::Start).fit(true),
+            move |b, state| {
+                let collection = state.collection();
+                let list = col()
+                    .test_id("composer-model-list")
+                    .label("Model")
+                    .max_h(256.0)
+                    .shrink(1.0)
+                    .min_h(0.0)
+                    .overflow_y(Overflow::Scroll);
+                let list = state.virtual_options(
+                    b,
+                    list,
+                    VirtualOptions {
+                        estimated_row_height: 32.0,
+                        overscan: 6,
+                        ..VirtualOptions::default()
+                    },
+                    move |_, key, choice| {
+                        let row_key = key.clone();
+                        let active_key = key.clone();
+                        let selected_key = key.clone();
+                        let (provider, short_name) = split_model_id(&row_key);
+                        let provider_name = provider.map(provider_label).map(str::to_owned);
+                        let short_name = short_name.to_owned();
+                        row()
+                            .test_id(format!("composer-model-option-{row_key}"))
+                            .w(rel(1.0))
+                            .h(32.0)
+                            .min_w(0.0)
+                            .shrink(0.0)
+                            .px(SPACE_2)
+                            .gap(SPACE_2)
+                            .align(AlignItems::Center)
+                            .rounded(RADIUS_SM)
+                            .when(State::HOVER, |p| p.bg(ColorToken::SurfaceHover))
+                            .style_with(move |r, p| {
+                                if collection.active(r).as_ref() == Some(&active_key) {
+                                    p.bg(app.color(r, SELECTED))
+                                } else {
+                                    p
+                                }
+                            })
+                            .child(
+                                text(short_name)
+                                    .grow(1.0)
+                                    .basis(0.0)
+                                    .min_w(0.0)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .text_size(13.0)
+                                    .text_weight(450)
+                                    .text_color(themed_color(app, ColorToken::Text)),
+                            )
+                            .child(
+                                text(move |r: &mut ReadCx<'_>| {
+                                    let ctx = choice.with(r, |item| {
+                                        item.and_then(|item| {
+                                            (!item.description.is_empty())
+                                                .then(|| item.description.clone())
+                                        })
+                                    });
+                                    match (&provider_name, ctx) {
+                                        (Some(provider), Some(ctx)) => {
+                                            format!("{provider} · {ctx}")
+                                        }
+                                        (Some(provider), None) => provider.clone(),
+                                        (None, Some(ctx)) => ctx,
+                                        (None, None) => String::new(),
+                                    }
+                                })
+                                .shrink(0.0)
+                                .text_size(11.5)
+                                .text_color(
+                                    move |r: &mut ReadCx<'_>| {
+                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.75)
+                                    },
+                                ),
+                            )
+                            .child(
+                                row()
+                                    .w(14.0)
+                                    .shrink(0.0)
+                                    .justify(JustifyContent::Center)
+                                    .align(AlignItems::Center)
+                                    .child(show(
+                                        move |r| r.with(model, |current| *current == selected_key),
+                                        move |_| {
+                                            icon(icons::CHECK.into())
+                                                .size(13.0)
+                                                .text_color(themed_color(app, ColorToken::Accent))
+                                                .a11y_hidden()
+                                        },
+                                    )),
+                            )
+                    },
+                );
+                popover_frame(app)
+                    .test_id("composer-model-popover")
+                    .w(320.0)
+                    .p(0.0)
+                    .gap(0.0)
+                    .child(
+                        row()
+                            .h(38.0)
+                            .px(12.0)
+                            .gap(SPACE_2)
+                            .align(AlignItems::Center)
+                            .child(
+                                icon(icons::SEARCH.into())
+                                    .size(13.5)
+                                    .shrink(0.0)
+                                    .text_color(move |r: &mut ReadCx<'_>| {
+                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.7)
+                                    })
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                state.input(
+                                    input()
+                                        .test_id("composer-model-search")
+                                        .label("Search models")
+                                        .placeholder("Search models…")
+                                        .w(rel(1.0))
+                                        .min_w(0.0)
+                                        .grow(1.0)
+                                        .text_size(13.0)
+                                        .text_color(themed_color(app, ColorToken::Text))
+                                        .bg(Color::TRANSPARENT)
+                                        .border(0.0)
+                                        .px(0.0)
+                                        .py(4.0)
+                                        .autofocus(),
+                                ),
+                            ),
+                    )
+                    .child(hairline_divider(app))
+                    .child(col().p(6.0).shrink(1.0).min_h(0.0).child(list).child(show(
+                        move |r| r.len(collection.rows()) == 0,
+                        move |_| {
+                            row()
+                                .test_id("composer-model-empty")
+                                .w(rel(1.0))
+                                .justify(JustifyContent::Center)
+                                .py(16.0)
+                                .child(
+                                    text("No matching models")
+                                        .text_size(12.0)
+                                        .text_color(themed_color(app, ColorToken::TextMuted)),
+                                )
+                        },
+                    )))
+            },
+        )
+    })
 }
 
 fn picker_button(
@@ -117,9 +314,10 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
     });
     let label = b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned());
     popover(
+        b,
         "composer-effort",
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         picker_button(
             app,
             Some(icons::BRAIN),
@@ -211,9 +409,10 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> 
     .label("Permission mode")
     .tooltip("Permission mode");
     popover(
+        b,
         "composer-mode",
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         trigger,
         move |_| {
             col().children(
@@ -283,7 +482,13 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         "Project or workspace",
         Selection::Single(selected),
         choices,
-        PickerOptions::default(),
+        ComboboxOptions::default()
+            .popup(
+                PopupOptions::default()
+                    .placement(Placement::BELOW.fit(true))
+                    .width(320.0),
+            )
+            .placeholder("Search workspaces…"),
         move |label| {
             button_part(
                 row()

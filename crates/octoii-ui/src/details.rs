@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button_part, icon_button, progress};
+use octara_kit::{ButtonVariant, Size, icon_button, parts::button_part, progress};
 use octoii_core::{
     agent::ThreadEvent,
     catalog::{ThreadStatus, WorkspaceSpec},
@@ -625,6 +625,7 @@ fn usage_section(b: &mut BuildCx<'_>, app: App, spending: &Spending, limit: Opti
     let usage = spending.usage;
     let mut body = section(app, "Context and spending").test_id("thread-details-usage");
     if let (Some(used), Some(limit)) = (spending.context, limit.filter(|limit| *limit > 0)) {
+        let used_signal = b.signal(Some(used as f64));
         body = body
             .child(detail_row(
                 icons::GAUGE,
@@ -636,7 +637,7 @@ fn usage_section(b: &mut BuildCx<'_>, app: App, spending: &Spending, limit: Opti
                 ))),
             ))
             .child(
-                progress(b.signal(Some(used as f64)), limit as f64)
+                progress(b, used_signal, limit as f64)
                     .test_id("thread-details-context")
                     .label("Context window")
                     .w(rel(1.0))

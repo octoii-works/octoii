@@ -290,7 +290,7 @@ impl App {
                 }
             });
         });
-        let last_diff_key = std::cell::RefCell::new(None::<(String, String, Option<u64>)>);
+        let mut last_diff_key = None::<(String, String, Option<u64>)>;
         b.watch(
             move |r| {
                 let id = r.get(app.layout.current)?;
@@ -318,13 +318,10 @@ impl App {
             },
             move |w, state, _| {
                 let Some(key) = state else { return };
-                {
-                    let mut last = last_diff_key.borrow_mut();
-                    if last.as_ref() == Some(key) {
-                        return;
-                    }
-                    *last = Some(key.clone());
+                if last_diff_key.as_ref() == Some(key) {
+                    return;
                 }
+                last_diff_key = Some(key.clone());
                 let (thread, _, _) = key;
                 let runtime = app.runtime(w);
                 let id = thread.clone();

@@ -305,13 +305,13 @@ pub(super) fn work(
         icon_source.with(r, |row| match row {
             Some(TimelineRow::Work(calls)) => {
                 let failed = calls.0.iter().any(call_failed);
-                let icon = match calls.0.as_slice() {
-                    [single] => ToolIcon::for_tool(&single.call().name),
-                    _ if failed => ToolIcon::CircleX,
-                    _ => ToolIcon::Layers,
+                let glyph = match calls.0.as_slice() {
+                    [single] => tool_glyph(&single.call().name),
+                    _ if failed => icons::CIRCLE_X,
+                    _ => icons::LAYERS,
                 };
                 (
-                    icon,
+                    glyph,
                     if failed {
                         ColorToken::Danger
                     } else {
@@ -319,7 +319,7 @@ pub(super) fn work(
                     },
                 )
             }
-            _ => (ToolIcon::Layers, ColorToken::TextMuted),
+            _ => (icons::LAYERS, ColorToken::TextMuted),
         })
     });
     disclosure_row(
@@ -422,50 +422,17 @@ fn call_failed(call: &Call) -> bool {
     }) || call.children.0.iter().any(call_failed)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolIcon {
-    Code,
-    FileText,
-    Pencil,
-    Terminal,
-    SquareTerminal,
-    Search,
-    Globe,
-    PanelTop,
-    Wrench,
-    Layers,
-    CircleX,
-}
-
-impl ToolIcon {
-    fn for_tool(name: &str) -> Self {
-        match name {
-            "execute" => Self::Code,
-            "read" => Self::FileText,
-            "write" | "edit" => Self::Pencil,
-            "shell" => Self::Terminal,
-            "terminal" => Self::SquareTerminal,
-            "web_search" | "search" => Self::Search,
-            "web_fetch" | "browser" => Self::Globe,
-            "view" | "surface" => Self::PanelTop,
-            _ => Self::Wrench,
-        }
-    }
-
-    fn glyph(self) -> icons::LucideIcon {
-        match self {
-            Self::Code => icons::CODE,
-            Self::FileText => icons::FILE_TEXT,
-            Self::Pencil => icons::PENCIL,
-            Self::Terminal => icons::TERMINAL,
-            Self::SquareTerminal => icons::SQUARE_TERMINAL,
-            Self::Search => icons::SEARCH,
-            Self::Globe => icons::GLOBE,
-            Self::PanelTop => icons::PANEL_TOP,
-            Self::Wrench => icons::WRENCH,
-            Self::Layers => icons::LAYERS,
-            Self::CircleX => icons::CIRCLE_X,
-        }
+fn tool_glyph(name: &str) -> icons::LucideIcon {
+    match name {
+        "execute" => icons::CODE,
+        "read" => icons::FILE_TEXT,
+        "write" | "edit" => icons::PENCIL,
+        "shell" => icons::TERMINAL,
+        "terminal" => icons::SQUARE_TERMINAL,
+        "web_search" | "search" => icons::SEARCH,
+        "web_fetch" | "browser" => icons::GLOBE,
+        "view" | "surface" => icons::PANEL_TOP,
+        _ => icons::WRENCH,
     }
 }
 
@@ -506,14 +473,14 @@ fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64, C
     let indicator = b.memo(move |r| {
         indicator_source.with(r, |call| match call {
             Some(call) => (
-                ToolIcon::for_tool(&call.call().name),
+                tool_glyph(&call.call().name),
                 if call_failed(call) {
                     ColorToken::Danger
                 } else {
                     ColorToken::TextMuted
                 },
             ),
-            None => (ToolIcon::Wrench, ColorToken::TextMuted),
+            None => (icons::WRENCH, ColorToken::TextMuted),
         })
     });
     let title = call.clone();
@@ -660,7 +627,7 @@ fn result_text(value: &serde_json::Value) -> String {
 
 fn dynamic_work_label(
     app: App,
-    indicator: Memo<(ToolIcon, ColorToken)>,
+    indicator: Memo<(icons::LucideIcon, ColorToken)>,
     caption: impl IntoText,
 ) -> El {
     row()
@@ -672,14 +639,14 @@ fn dynamic_work_label(
         .child(keyed_by(
             "work-icon",
             move |r| r.get(indicator),
-            move |_, &(kind, tone)| {
+            move |_, &(glyph, tone)| {
                 row()
                     .size(14.0)
                     .shrink(0.0)
                     .justify(JustifyContent::Center)
                     .align(AlignItems::Center)
                     .text_color(themed_color(app, tone))
-                    .child(icon(kind.glyph().into()).size(13.0).a11y_hidden())
+                    .child(icon(glyph.into()).size(13.0).a11y_hidden())
             },
         ))
         .child(

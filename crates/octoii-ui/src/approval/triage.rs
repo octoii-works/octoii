@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size as KitSize, icon_button, text_field};
+use octara_kit::{ButtonVariant, Size as KitSize, button, icon_button, text_field};
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ToolEffectInput};
 
 use super::{RequestKey, answer_text, argument, can_always, shortcut_decision, tool_action};
@@ -480,8 +480,9 @@ fn resolve(
 }
 
 fn decision_button(app: App, label: &'static str, variant: ButtonVariant) -> El {
-    let element = crate::design::controls::label_button(label, KitSize::Md, variant)
+    let element = button(label, KitSize::Md, variant)
         .px(12.0)
+        .py(0.0)
         .min_h(32.0);
     if matches!(variant, ButtonVariant::Primary) {
         element

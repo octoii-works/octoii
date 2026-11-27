@@ -8,8 +8,9 @@ use std::{
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button, button_part,
-    markdown::{Doc, Inline, Kind, Style as InlineStyle},
+    ButtonVariant, PopupOptions, Size, button,
+    markdown::{Doc, Inline, Kind, ParseOptions, Style as InlineStyle},
+    parts::button_part,
     popover,
 };
 use octoii_core::view::{CardRef, ViewKind, ViewPayload, ViewRef, ViewTarget};
@@ -29,7 +30,7 @@ pub(super) fn message_prose(b: &mut BuildCx<'_>, app: App, thread: &str, source:
     if !source.contains("{id=") {
         return prose::render(b, app, thread, source);
     }
-    let mut doc = Doc::new(false);
+    let mut doc = Doc::new(false, ParseOptions::default());
     doc.update(source);
     let references = reference_context(&doc);
     let mut from = 0;
@@ -374,9 +375,10 @@ pub(super) fn reference_chip(
         .clone()
         .unwrap_or_else(|| format!("View {}", reference.view_id));
     popover(
+        b,
         &format!("message-view-ref-{seq}-{index}"),
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
             let preview = match &reference.evidence {
@@ -412,13 +414,13 @@ mod tests {
 
 [link]: https://example.com
 ";
-        let mut doc = Doc::new(false);
+        let mut doc = Doc::new(false, ParseOptions::default());
         doc.update(source);
         let references = reference_context(&doc);
         let before = &source[doc.blocks()[0].source.clone()];
         assert!(!references.contains("ignored"));
 
-        let mut fragment = Doc::new(false);
+        let mut fragment = Doc::new(false, ParseOptions::default());
         fragment.update(&format!("{references}{before}"));
         let Kind::Paragraph(inline) = &fragment.blocks()[0].kind else {
             panic!("expected paragraph");
@@ -433,7 +435,7 @@ mod tests {
     #[test]
     fn card_directives_in_code_remain_literal() {
         let source = "Use `:view{id=part}` or open :view{id=part}.\n\n::view{id=whole}";
-        let mut doc = Doc::new(false);
+        let mut doc = Doc::new(false, ParseOptions::default());
         doc.update(source);
         let cards = doc
             .blocks()

@@ -5,9 +5,11 @@ use std::{collections::BTreeMap, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button_part,
+    ButtonVariant, PopupOptions, Size,
     headless::{TabsState, tabs::Activation, tabs::Orientation},
-    icon_button, popover, separator,
+    icon_button,
+    parts::button_part,
+    popover, separator,
 };
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
@@ -200,9 +202,10 @@ fn thread_panel(
                         })),
                 )
                 .child(popover(
+                    b,
                     "panel-new-tab",
                     open.into(),
-                    Placement::BELOW.fit(true),
+                    PopupOptions::default().placement(Placement::BELOW.fit(true)),
                     icon_button(icons::PLUS, "New tab"),
                     move |_| opening_menu(app, &menu_thread, open),
                 ))

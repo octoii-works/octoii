@@ -1,7 +1,8 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, FileDrop, Size, button_part, file_dropzone, icon_button, popover, removable_chip,
+    ButtonVariant, FileDrop, PopupOptions, Size, file_dropzone, icon_button, parts::button_part,
+    popover, removable_chip,
 };
 use octoii_core::view::CardRef;
 use octoii_runtime::workspace::ATTACHMENT_LIMIT;
@@ -136,7 +137,7 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     el().child(keyed_by(
         "draft-attachments",
         move |r| (r.get(refs), r.get(files)),
-        move |_, (refs, files)| {
+        move |b, (refs, files)| {
             if refs.is_empty() && files.is_empty() {
                 return el();
             }
@@ -151,7 +152,7 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                         .unwrap_or_else(|| format!("View {}", reference.view_id));
                     let thread = refs_thread.clone();
                     let reference = reference.clone();
-                    removable_chip(&label, |remove| {
+                    removable_chip(b, &label, |remove| {
                         remove
                             .test_id(format!("composer-remove-view-ref-{index}"))
                             .on_press(move |w| {
@@ -172,7 +173,7 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                 .children(files.iter().enumerate().map(|(index, (name, content))| {
                     let thread = files_thread.clone();
                     let content = content.clone();
-                    removable_chip(name, |remove| {
+                    removable_chip(b, name, |remove| {
                         remove
                             .test_id(format!("composer-remove-file-{index}"))
                             .on_press(move |w| {
@@ -202,7 +203,7 @@ pub(super) fn new_file_chips(app: App) -> El {
                 files.iter().map(DraftFile::name).collect::<Vec<_>>()
             })
         },
-        move |_, files| {
+        move |b, files| {
             if files.is_empty() {
                 return el();
             }
@@ -210,7 +211,7 @@ pub(super) fn new_file_chips(app: App) -> El {
                 .gap(4.0)
                 .wrap(FlexWrap::Wrap)
                 .children(files.iter().enumerate().map(|(index, name)| {
-                    removable_chip(name, |remove| {
+                    removable_chip(b, name, |remove| {
                         remove.on_press(move |w| {
                             if !w.get(app.composer.new_thread.sending) {
                                 w.update(app.composer.new_thread.files, |files| {
@@ -230,9 +231,10 @@ pub(super) fn new_file_chips(app: App) -> El {
 pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El {
     let open = b.signal(false);
     popover(
+        b,
         "composer-attach",
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         icon_button(icons::PAPERCLIP, "Attach files")
             .size(26.0)
             .rounded(RADIUS_SM)

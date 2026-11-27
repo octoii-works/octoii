@@ -6,9 +6,11 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PickerOptions, Size as ControlSize, button, button_part, choice_row, combobox,
+    ButtonVariant, ComboboxOptions, Size as ControlSize, button, choice_row, combobox,
     headless::{Choice, Selection},
-    icon_button, number_field, text_area, text_field,
+    icon_button, number_field,
+    parts::button_part,
+    text_area, text_field,
 };
 
 use crate::{
@@ -480,7 +482,7 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
         "Theme preset",
         Selection::Single(preset),
         presets.read_only(),
-        PickerOptions::default(),
+        ComboboxOptions::default().placeholder("Search presets…"),
         move |label| {
             themed_control(
                 app,

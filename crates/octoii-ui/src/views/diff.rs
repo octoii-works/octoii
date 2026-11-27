@@ -6,8 +6,8 @@ use std::{fmt, sync::Arc};
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, DialogOptions, Size as ControlSize, button, button_part, dialog,
-    icon_button, popover, separator, text_area, text_field,
+    ButtonVariant as Variant, DialogOptions, PopupOptions, Size as ControlSize, button, dialog,
+    icon_button, parts::button_part, popover, separator, text_area, text_field,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_runtime::workspace::{DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
@@ -155,9 +155,10 @@ fn scope_menu(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
             .child(icon(icons::CHEVRON_DOWN.into()).size(13).a11y_hidden()),
     );
     popover(
+        b,
         "panel-diff-scope",
         open.into(),
-        Placement::BELOW.fit(true),
+        PopupOptions::default().placement(Placement::BELOW.fit(true)),
         trigger,
         move |_| {
             col().min_w(144).children(

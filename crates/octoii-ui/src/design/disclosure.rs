@@ -3,7 +3,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button_part, headless::DisclosureState};
+use octara_kit::{ButtonVariant, Size, headless::DisclosureState, parts::button_part};
 
 use crate::{
     App,

@@ -8,7 +8,9 @@ use std::{cell::RefCell, rc::Rc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button, button_part, icon_button, popover};
+use octara_kit::{
+    ButtonVariant, PopupOptions, Size, button, icon_button, parts::button_part, popover,
+};
 use octoii_core::agent::AgentPhase;
 use octoii_runtime::workspace::DiffScope;
 
@@ -261,7 +263,7 @@ fn header(
                 )
                 .child(keyed(
                     move |r| r.get(can_float),
-                    move |_, room| {
+                    move |b, room| {
                         let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
                         if *room {
                             trigger
@@ -282,9 +284,10 @@ fn header(
                         } else {
                             let id = detail_id.clone();
                             popover(
+                                b,
                                 "thread-details",
                                 compact_details.into(),
-                                Placement::BELOW.fit(true),
+                                PopupOptions::default().placement(Placement::BELOW.fit(true)),
                                 trigger,
                                 move |b| details::content(b, app, &id, projection, compact_details),
                             )
@@ -376,9 +379,10 @@ fn open_menu(b: &mut BuildCx<'_>, app: App, id: &str) -> El {
     let open = b.signal(false);
     let id = id.to_owned();
     popover(
+        b,
         "thread-open-workspace",
         open.into(),
-        Placement::BELOW.fit(true),
+        PopupOptions::default().placement(Placement::BELOW.fit(true)),
         button_part(
             row()
                 .align(AlignItems::Center)
@@ -464,6 +468,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .pb(SPACE_4)
         .overflow_y(Overflow::Scroll)
         .follow_tail()
+        .maintain_scroll_anchor(true)
         .selectable(true)
         .on_command(REVEAL_EARLIER, move |w| {
             if let Some(key) = w.get(anchor) {
@@ -496,8 +501,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
                     if let Some(key) = history.load_earlier(|edit| edit.apply(w, list)) {
                         w.set(hidden, history.hidden_turns());
                         w.set(anchor, Some(key));
-                        // Reveal against the virtual list's updated order. A scroll before
-                        // its new bottom releases Octara's active tail following.
+                        // Reveal the newly loaded preceding turn right above the reader's position.
                         w.request_command_after_commit(REVEAL_EARLIER);
                     }
                 })
@@ -508,6 +512,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
             VirtualOptions {
                 estimated_row_height: 88.0,
                 overscan: 6,
+                maintain_scroll_anchor: true,
             },
             move |_, seq, row| transcript_width(message::entry(app, &id, *seq, row), app),
             |_, row| message::copy_text(row),

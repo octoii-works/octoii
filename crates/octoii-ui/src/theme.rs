@@ -6,8 +6,8 @@ use std::{
 };
 
 use octara::prelude::{
-    BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, Theme,
-    contrast, rgb,
+    BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, TextScale,
+    Theme, contrast, rgb,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -430,7 +430,7 @@ impl CodexThemeSpec {
                 ])
             }
             ColorToken::Surface => surface,
-            POPOVER => {
+            ColorToken::SurfaceElevated | POPOVER => {
                 if dark {
                     mix(surface, ink, 0.065)
                 } else {
@@ -440,11 +440,17 @@ impl CodexThemeSpec {
             SIDEBAR => mix(surface, rgb(0x000000), if dark { 0.19 } else { 0.029 }),
             WELL => mix(surface, ink, 0.04 + strength * 0.02),
             ColorToken::SurfaceHover => mix(surface, ink, 0.055 + strength * 0.03),
-            ColorToken::SurfacePressed | SELECTED => mix(surface, ink, 0.085 + strength * 0.05),
+            ColorToken::SurfacePressed | ColorToken::SurfaceSelected | SELECTED => {
+                mix(surface, ink, 0.085 + strength * 0.05)
+            }
             ColorToken::Border => mix(surface, ink, 0.065 + strength * 0.09),
+            ColorToken::BorderSubtle => mix(surface, ink, 0.04 + strength * 0.06),
+            ColorToken::BorderStrong => mix(surface, ink, 0.13 + strength * 0.14),
             ColorToken::Text => ink,
             ColorToken::TextMuted => muted_ink(surface, ink, 0.49 + strength * 0.26),
-            ColorToken::Accent | ColorToken::Focus => accent,
+            ColorToken::TextSubtle => mix(surface, ink, 0.38 + strength * 0.16),
+            ColorToken::Accent | ColorToken::Focus | ColorToken::Info => accent,
+            ColorToken::Selection => mix(surface, accent, if dark { 0.34 } else { 0.22 }),
             ColorToken::AccentHover => {
                 let away_from_text = if accent_text(accent) == rgb(0xffffff) {
                     rgb(0x000000)
@@ -497,14 +503,15 @@ impl CodexThemeSpec {
         .blur_radius(28.0)
         .spread_radius(-9.0);
         let scale = f32::from(ui_font_size) / f32::from(DEFAULT_UI_FONT_SIZE);
+        let text_step = |size: f32| TextScale::new(size, (size * 1.4).round());
         theme
             .breakpoint(Breakpoint::Medium, 768.0)
             .radius(RadiusToken::Sm, 4.0)
             .radius(RadiusToken::Md, 8.0)
             .radius(RadiusToken::Lg, 12.0)
-            .text_size(FontSizeToken::Xs, 11.0 * scale)
-            .text_size(FontSizeToken::Sm, 13.0 * scale)
-            .text_size(FontSizeToken::Base, f32::from(ui_font_size))
+            .text_scale(FontSizeToken::Xs, text_step(11.0 * scale))
+            .text_scale(FontSizeToken::Sm, text_step(13.0 * scale))
+            .text_scale(FontSizeToken::Base, text_step(f32::from(ui_font_size)))
             .line_height(1.4)
             .shadow(ShadowToken::Lg, vec![shadow])
     }
@@ -670,7 +677,8 @@ mod tests {
         assert_eq!(
             saved
                 .theme(ThemeVariant::Light)
-                .text_size_of(FontSizeToken::Base),
+                .text_scale_of(FontSizeToken::Base)
+                .size,
             18.0
         );
         json["code_font_size"] = serde_json::json!(0);

@@ -247,6 +247,7 @@ fn navigation(
             }
         })
         .child(search_field(
+            b,
             "settings-search",
             "Search settings",
             query.into(),

@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{icon_button, popover, search_field};
+use octara_kit::{PopupOptions, icon_button, popover, search_field};
 use octoii_core::catalog::ThreadSummary;
 use octoii_runtime::reactive::CatalogProjection;
 
@@ -145,14 +145,20 @@ fn toolbar(
         .pl(8.0)
         .pb(3.0)
         .child(
-            search_field("sidebar-search", "Search threads", query.into(), |editor| {
-                editor
-                    .px(1.0)
-                    .py(4.0)
-                    .bg(Color::TRANSPARENT)
-                    .border_color(Color::TRANSPARENT)
-                    .text_size(13.0)
-            })
+            search_field(
+                b,
+                "sidebar-search",
+                "Search threads",
+                query.into(),
+                |editor| {
+                    editor
+                        .px(1.0)
+                        .py(4.0)
+                        .bg(Color::TRANSPARENT)
+                        .border_color(Color::TRANSPARENT)
+                        .text_size(13.0)
+                },
+            )
             .min_w(0.0)
             .grow(1.0)
             .gap(5.0),
@@ -208,9 +214,10 @@ fn project_filter(
             }
         });
     popover(
+        b,
         "sidebar-filter",
         open.into(),
-        Placement::BELOW.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::BELOW.align(Align::End).fit(true)),
         trigger,
         move |_| {
             col()

@@ -3,9 +3,10 @@ use std::fmt;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size as KitSize, button_part,
+    ButtonVariant, Size as KitSize,
     headless::{Choice, ContextMenuState, MenuState},
     icon_button,
+    parts::button_part,
 };
 use octoii_core::{
     agent::AgentPhase,

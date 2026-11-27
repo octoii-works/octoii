@@ -5,7 +5,8 @@ use std::{collections::BTreeSet, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, Size as ControlSize, button, button_part, icon_button, separator,
+    ButtonVariant as Variant, Size as ControlSize, button, icon_button, parts::button_part,
+    separator,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
 
