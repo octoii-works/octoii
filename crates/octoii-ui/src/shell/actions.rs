@@ -3,7 +3,7 @@ mod draft;
 use std::future::Future;
 
 use octara::prelude::*;
-use octoii_core::{llm::ReasoningEffort, permissions::Mode};
+use octoii_core::{agent::AgentPhase, llm::ReasoningEffort, permissions::Mode};
 
 use super::{App, LaunchAgentAction, Section};
 use crate::theme::AppearanceMode;
@@ -207,12 +207,24 @@ impl App {
 }
 
 pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, root: El) -> El {
-    b.menus(|_| {
+    b.menus(move |r| {
+        let thread = (r.get(app.layout.section) == Section::Thread)
+            .then(|| r.get(app.layout.current))
+            .flatten();
+        let running = thread.as_deref().is_some_and(|id| {
+            app.data.thread(r, id).is_some_and(|thread| {
+                matches!(
+                    thread.phase,
+                    AgentPhase::RunningLlm | AgentPhase::RunningTools
+                )
+            })
+        });
         vec![
             Menu {
                 name: "File".into(),
                 items: vec![
                     menu("New Thread", "octoii.new", "mod+n"),
+                    menu("Settings…", "octoii.settings", "mod+,"),
                     menu("Close Window", "octoii.close", "mod+w"),
                 ],
             },
@@ -221,23 +233,37 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, root: El) -> El {
                 items: vec![
                     menu("Command Palette", "octoii.commands", "mod+k"),
                     menu("Toggle Sidebar", "octoii.sidebar", "mod+b"),
-                    menu("Toggle Views", "octoii.panel", "mod+alt+b"),
+                    menu("Toggle Right Panel", "octoii.panel", "mod+\\"),
                 ],
             },
             Menu {
                 name: "Thread".into(),
                 items: vec![
+                    MenuItem::Action {
+                        id: "octoii.changes".into(),
+                        label: "Changes".into(),
+                        enabled: thread.is_some(),
+                        checked: None,
+                        shortcut: None,
+                    },
                     menu("Focus Composer", "octoii.focus", "mod+l"),
-                    menu("Stop", "octoii.stop", "mod+."),
+                    MenuItem::Action {
+                        id: "octoii.stop".into(),
+                        label: "Stop Work".into(),
+                        enabled: running,
+                        checked: None,
+                        shortcut: Some("mod+.".into()),
+                    },
                 ],
             },
         ]
     });
     for (shortcut, command) in [
         ("mod+n", "octoii.new"),
+        ("mod+,", "octoii.settings"),
         ("mod+k", "octoii.commands"),
         ("mod+b", "octoii.sidebar"),
-        ("mod+alt+b", "octoii.panel"),
+        ("mod+\\", "octoii.panel"),
         ("mod+l", "octoii.focus"),
         ("mod+.", "octoii.stop"),
         ("mod+w", "octoii.close"),
@@ -247,6 +273,9 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, root: El) -> El {
         });
     }
     root.on_command("octoii.new", move |w| app.begin_new(w))
+        .on_command("octoii.settings", move |w| {
+            app.navigate(w, Section::Settings)
+        })
         .on_command("octoii.commands", move |w| {
             w.update(app.layout.commands_open, |open| *open = !*open)
         })
@@ -257,6 +286,11 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, root: El) -> El {
             w.update(app.layout.panel_open, |open| *open = !*open)
         })
         .on_command("octoii.focus", move |w| w.focus("composer"))
+        .on_command("octoii.changes", move |w| {
+            if w.get(app.layout.section) == Section::Thread {
+                crate::panel::open_changes(w, &app, None);
+            }
+        })
         .on_command("octoii.stop", move |w| {
             if let Some(thread) = w.get(app.layout.current) {
                 app.stop(w, &thread);

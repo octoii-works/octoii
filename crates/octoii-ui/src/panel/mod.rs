@@ -225,7 +225,7 @@ fn thread_panel(
                     move |_| {
                         icon_button(icons::PANEL_RIGHT_CLOSE, "Hide panel")
                             .test_id("panel-hide")
-                            .tooltip("Hide panel (⌘⌥B)")
+                            .tooltip("Hide panel (⌘\\)")
                             .on_press(move |w| w.set(app.layout.panel_open, false))
                     },
                 )),

@@ -316,6 +316,15 @@ impl App {
                 }
             },
         );
+        b.watch(
+            move |r| app.data.pending_approval_count(r),
+            move |w, &count, previous| {
+                w.set_app_badge((count > 0).then(|| Arc::from(count.to_string())));
+                if previous == Some(&0) && count > 0 {
+                    w.request_user_attention(UserAttention::Informational);
+                }
+            },
+        );
         let (save, mut settings) = channel();
         b.watch(
             move |r| r.get(app.appearance.theme),

@@ -1,12 +1,13 @@
-use std::{cmp::Reverse, future::Future};
+use std::{cmp::Reverse, future::Future, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{FileDrop, PopupOptions, file_dropzone, icon_button, popover, removable_chip};
 use octara_markdown::{Completion, MarkdownComposer};
 use octoii_core::{
+    catalog::ThreadStatus,
     memory::MemoryEntry,
-    view::{CardRef, FILE_SCHEME},
+    view::{CardRef, FILE_SCHEME, ViewKind},
 };
 use octoii_runtime::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 
@@ -15,11 +16,12 @@ use crate::{
     bridge::{SharedThread, thread_title_text},
     design::{
         keyed_by,
-        tokens::{RADIUS_MD, RADIUS_SM, SPACE_3},
+        tokens::{RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3},
     },
     panel::{TabKey, open_tab},
     shell::DraftFile,
     theme::WELL,
+    thread::cards::view_kind_glyph,
 };
 
 use super::Target;
@@ -33,9 +35,7 @@ impl Target {
             Self::New => {}
             Self::Thread(thread) => match file {
                 DraftFile::Path(path) => app.attach(w, thread, path),
-                DraftFile::Picked(file) => {
-                    app.attach_picked(w, thread, std::sync::Arc::unwrap_or_clone(file))
-                }
+                DraftFile::Picked(file) => app.attach_picked(w, thread, Arc::unwrap_or_clone(file)),
             },
         }
     }
@@ -204,20 +204,26 @@ pub(super) fn new_file_chips(app: App) -> El {
                 return el();
             }
             row()
+                .test_id("composer-attachments")
                 .gap(4.0)
                 .wrap(FlexWrap::Wrap)
                 .children(files.iter().enumerate().map(|(index, name)| {
                     removable_chip(b, name, |remove| {
-                        remove.on_press(move |w| {
-                            if !w.get(app.composer.new_thread.sending) {
-                                w.update(app.composer.new_thread.files, |files| {
-                                    if index < files.len() {
+                        remove
+                            .test_id(format!("composer-remove-file-{index}"))
+                            .on_press(move |w| {
+                                if !w.get(app.composer.new_thread.sending) {
+                                    w.mutate(app.composer.new_thread.files, |files| {
+                                        if index >= files.len() {
+                                            return false;
+                                        }
                                         files.remove(index);
-                                    }
-                                });
-                            }
-                        })
+                                        true
+                                    });
+                                }
+                            })
                     })
+                    .test_id(format!("composer-file-{index}"))
                     .max_w(rel(1.0))
                 }))
         },
@@ -275,6 +281,74 @@ pub(super) fn attach_dropped(
     }
 }
 
+pub(super) fn attach_pasted(
+    w: &mut WriteCx<'_>,
+    app: App,
+    target: &Target,
+    event: &PasteEvent,
+) -> bool {
+    let mut consumed = false;
+    for item in &event.items {
+        match item {
+            ClipboardItem::Image { media_type, bytes } => {
+                if bytes.len() > ATTACHMENT_LIMIT {
+                    let limit_mib = ATTACHMENT_LIMIT / (1024 * 1024);
+                    app.report(
+                        w,
+                        format!("Pasted image exceeds the {limit_mib} MiB attachment limit"),
+                    );
+                } else if bytes.is_empty() {
+                    app.report(w, "The pasted image is empty");
+                } else {
+                    let file = pasted_image(media_type, bytes);
+                    target.attach(w, app, DraftFile::Picked(Arc::new(file)));
+                }
+                consumed = true;
+            }
+            ClipboardItem::Files(paths) => {
+                for path in paths {
+                    target.attach(w, app, DraftFile::Path(path.clone()));
+                }
+                consumed |= !paths.is_empty();
+            }
+            ClipboardItem::Text(_) => {}
+        }
+    }
+    consumed
+}
+
+fn pasted_image(media_type: &str, bytes: &[u8]) -> PickedFile {
+    let mut media_type = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "image/jpg" {
+        media_type = "image/jpeg".into();
+    }
+    let name = match media_type.as_str() {
+        "image/png" => "pasted-image.png",
+        "image/jpeg" => "pasted-image.jpg",
+        "image/webp" => "pasted-image.webp",
+        "image/gif" => "pasted-image.gif",
+        _ => "pasted-image",
+    };
+    if !media_type.strip_prefix("image/").is_some_and(|subtype| {
+        !subtype.is_empty()
+            && subtype
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+    }) {
+        media_type = "application/octet-stream".into();
+    }
+    PickedFile {
+        name: name.into(),
+        media_type,
+        bytes: bytes.to_vec(),
+    }
+}
+
 const MAX_PER_SOURCE: usize = 5;
 
 pub(super) fn completion_editor(
@@ -323,7 +397,7 @@ pub(super) fn completion_editor(
     );
 
     let completion_thread = thread.clone();
-    composer.editor_with_completion(
+    composer.editor_with_completion_row(
         b,
         editor,
         move |r, query| {
@@ -339,7 +413,65 @@ pub(super) fn completion_editor(
                 apply_command(w, app, composer, completion_thread.as_deref(), skills, key);
             }
         },
+        completion_row,
     )
+}
+
+fn completion_row(_: &mut BuildCx<'_>, item: RowSignal<Completion>, _: ReadSignal<bool>) -> El {
+    row()
+        .w(310.0)
+        .min_w(0.0)
+        .grow(1.0)
+        .align(AlignItems::Center)
+        .gap(SPACE_2)
+        .child(keyed_by(
+            "completion-icon",
+            move |r| r.try_with(item, |item| item.icon.clone()).flatten(),
+            |_, glyph| {
+                glyph.as_ref().map_or_else(el, |glyph| {
+                    icon(glyph.clone())
+                        .size(14.0)
+                        .shrink(0.0)
+                        .text_color(ColorToken::TextMuted)
+                })
+            },
+        ))
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                r.try_with(item, |item| item.label.clone())
+                    .unwrap_or_default()
+            })
+            .min_w(0.0)
+            .basis(0.0)
+            .grow(1.0)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .text_size(13.0),
+        )
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                r.try_with(item, |item| item.description.clone())
+                    .flatten()
+                    .unwrap_or_default()
+            })
+            .min_w(0.0)
+            .max_w(116.0)
+            .shrink(0.0)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .text_color(ColorToken::TextMuted)
+            .text_size(11.5),
+        )
+        .child(
+            text(move |r: &mut ReadCx<'_>| {
+                r.try_with(item, |item| item.category.clone())
+                    .flatten()
+                    .unwrap_or_default()
+            })
+            .shrink(0.0)
+            .text_color(ColorToken::TextMuted)
+            .text_size(10.5),
+        )
 }
 
 enum CompletionCache<T> {
@@ -409,7 +541,22 @@ fn reference_suggestions(
             .into_iter()
             .take(MAX_PER_SOURCE)
             .map(|(entry, title)| {
+                let description = entry
+                    .workspace_id
+                    .as_ref()
+                    .and_then(|id| catalog.workspaces.get(id))
+                    .map(|workspace| workspace.name.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or(match entry.status {
+                        ThreadStatus::Idle => "Idle",
+                        ThreadStatus::Running => "Working",
+                        ThreadStatus::WaitingApproval => "Needs you",
+                        ThreadStatus::Dormant => "Dormant",
+                    });
                 mention_completion(title, CardRef::Thread(entry.id.clone()).url())
+                    .icon(icons::MESSAGE_SQUARE)
+                    .description(description.replace(char::is_control, " "))
+                    .category("Threads")
             })
             .collect::<Vec<_>>()
     });
@@ -421,7 +568,19 @@ fn reference_suggestions(
                 .filter(|view| view.title.to_lowercase().contains(filter))
                 .take(MAX_PER_SOURCE)
                 .map(|view| {
+                    let kind = view.kind();
+                    let description = match kind {
+                        ViewKind::Surface => "Surface",
+                        ViewKind::File => "File",
+                        ViewKind::Diff => "Diff",
+                        ViewKind::Artifact => "Artifact",
+                        ViewKind::Browser => "Browser",
+                        ViewKind::Terminal => "Terminal",
+                    };
                     mention_completion(&view.title, CardRef::InlineView(view.id.clone()).url())
+                        .icon(view_kind_glyph(kind))
+                        .description(description)
+                        .category("Views")
                 }),
         );
     }
@@ -455,7 +614,15 @@ fn file_completion(path: &str) -> Option<Completion> {
         .replace('%', "%25")
         .replace('#', "%23")
         .replace('?', "%3F");
-    Some(mention_completion(path, format!("{FILE_SCHEME}{path_uri}")))
+    let directory = path
+        .rsplit_once('/')
+        .map_or("Workspace root", |(parent, _)| parent);
+    Some(
+        mention_completion(path, format!("{FILE_SCHEME}{path_uri}"))
+            .icon(icons::FILE_CODE)
+            .description(directory)
+            .category("Files"),
+    )
 }
 
 fn command_suggestions(
@@ -464,11 +631,25 @@ fn command_suggestions(
     skills: Signal<CompletionCache<MemoryEntry>>,
     filter: &str,
 ) -> Vec<Completion> {
-    let thread_commands = thread.into_iter().flat_map(|_| ["changes", "files"]);
+    let thread_commands = thread.into_iter().flat_map(|_| {
+        [
+            ("changes", icons::FILE_DIFF, "Review workspace changes"),
+            ("files", icons::FOLDER_OPEN, "Browse workspace files"),
+        ]
+    });
     let mut suggestions = thread_commands
-        .chain(["new", "settings", "clear"])
-        .filter(|name| name.contains(filter))
-        .map(|name| Completion::action(format!("/{name}"), name))
+        .chain([
+            ("new", icons::SQUARE_PEN, "Start a new thread"),
+            ("settings", icons::SETTINGS, "Open settings"),
+            ("clear", icons::ERASER, "Clear message text"),
+        ])
+        .filter(|(name, _, _)| name.contains(filter))
+        .map(|(name, glyph, description)| {
+            Completion::action(format!("/{name}"), name)
+                .icon(glyph)
+                .description(description)
+                .category("Commands")
+        })
         .collect::<Vec<_>>();
     r.with(skills, |skills| {
         suggestions.extend(
@@ -480,6 +661,9 @@ fn command_suggestions(
                 .map(|skill| {
                     let title = skill.title.trim().replace(char::is_control, " ");
                     Completion::action(format!("/{title}"), format!("skill/{}", skill.id))
+                        .icon(icons::SPARKLES)
+                        .description("Skill")
+                        .category("Skills")
                 }),
         );
     });
@@ -530,5 +714,56 @@ fn apply_command(
                 composer.set_markdown(w, draft);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_image_preserves_bytes_and_uses_a_filename_for_its_format() {
+        for (offered, media_type, name) in [
+            ("image/png", "image/png", "pasted-image.png"),
+            (
+                " IMAGE/JPG; charset=binary",
+                "image/jpeg",
+                "pasted-image.jpg",
+            ),
+            ("image/webp", "image/webp", "pasted-image.webp"),
+            ("image/gif", "image/gif", "pasted-image.gif"),
+            ("image/avif", "image/avif", "pasted-image"),
+            (
+                "image/../../file",
+                "application/octet-stream",
+                "pasted-image",
+            ),
+        ] {
+            let image = pasted_image(offered, &[1, 2, 3]);
+            assert_eq!(image.media_type, media_type);
+            assert_eq!(image.name, name);
+            assert_eq!(image.bytes, [1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn file_completion_keeps_parent_metadata_separate_from_the_link() {
+        let completion = file_completion("src/nested/a#b?.rs").unwrap();
+        assert_eq!(&*completion.label, "@src/nested/a#b?.rs");
+        assert_eq!(completion.description.as_deref(), Some("src/nested"));
+        assert_eq!(completion.category.as_deref(), Some("Files"));
+        assert_eq!(completion.icon.as_ref().unwrap().name(), "file-code");
+        assert_eq!(
+            completion.destination(),
+            Some("octoii-file://src/nested/a%23b%3F.rs"),
+        );
+        assert_eq!(
+            file_completion("Cargo.toml")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Workspace root"),
+        );
+        assert!(file_completion("src/line\nbreak.rs").is_none());
     }
 }

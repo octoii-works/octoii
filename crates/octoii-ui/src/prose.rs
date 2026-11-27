@@ -90,16 +90,6 @@ pub(crate) fn parse_options() -> ParseOptions {
     }
 }
 
-pub(crate) fn streaming_effects(b: &mut BuildCx<'_>, app: App) -> StreamingEffects {
-    if b.sample(app.appearance.reduce_motion) {
-        StreamingEffects::None
-    } else {
-        StreamingEffects::Fade {
-            duration_secs: 0.14,
-        }
-    }
-}
-
 pub(crate) fn provide(
     b: &mut BuildCx<'_>,
     app: App,
@@ -128,11 +118,16 @@ pub(crate) fn provide(
         .text_recognizer(TextRecognizer::new().file_paths(recognize_workspace_path))
         .link_variant_rules(pill_rules)
         .link_pill_content(move |r, url| link_pill_content(r, app, &pill_thread, url))
-        .on_link(move |w, event| {
-            event.kind == LinkEventKind::Press
-                && activate_link(w, app, &link_thread, peek, &event.href)
-        })
-        .streaming_effects(streaming_effects(b, app));
+        .on_link(move |w, event| activate_link(w, app, &link_thread, peek, event))
+        .streaming_effects_with(move |r| {
+            if r.get(app.appearance.reduce_motion) {
+                StreamingEffects::None
+            } else {
+                StreamingEffects::Fade {
+                    duration_secs: 0.14,
+                }
+            }
+        });
     // MarkdownConfig owns callbacks local to this UI scope.
     #[allow(clippy::arc_with_non_send_sync)]
     b.provide::<Arc<dyn MarkdownRenderer>>(Arc::new(renderer));
@@ -209,12 +204,15 @@ fn activate_link(
     app: App,
     thread: &str,
     peek: Signal<Option<PeekTarget>>,
-    url: &str,
+    event: &LinkEvent,
 ) -> bool {
-    if url.chars().any(char::is_control) {
+    if event.kind != LinkEventKind::Press {
+        return false;
+    }
+    if event.href.chars().any(char::is_control) {
         return true;
     }
-    let url = url.trim();
+    let url = event.href.trim();
     if url.split_once("://").is_some_and(|(scheme, host)| {
         !host.is_empty()
             && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -222,13 +220,14 @@ fn activate_link(
         return false;
     }
 
-    match CardRef::from_url(url) {
-        Some(CardRef::InlineView(id)) => {
-            w.set_if_changed(peek, Some(PeekTarget::View(id)));
+    let target = match CardRef::from_url(url) {
+        Some(CardRef::InlineView(id)) => Some(PeekTarget::View(id)),
+        Some(CardRef::Thread(id)) => {
+            app.select(w, &id);
+            return true;
         }
-        Some(CardRef::Thread(id)) => app.select(w, &id),
-        _ => {
-            let file = w.read(|r| {
+        _ => w
+            .read(|r| {
                 let workspace = app.data.workspace(r, thread)?;
                 r.with(app.workspace_info, |workspaces| {
                     let root = workspaces
@@ -237,11 +236,20 @@ fn activate_link(
                         .unwrap_or(&workspace.root_path);
                     workspace_file(url, Some(Path::new(root)))
                 })
-            });
-            if let Some((path, anchor)) = file {
-                w.set_if_changed(peek, Some(PeekTarget::File { path, anchor }));
-            }
-        }
+            })
+            .map(|(path, anchor)| PeekTarget::File { path, anchor }),
+    };
+    let Some(target) = target else {
+        return true;
+    };
+    let open_in_panel = event
+        .modifiers
+        .intersects(Modifiers::META | Modifiers::CTRL);
+    if open_in_panel {
+        target.open_in_panel(w, app, thread);
+        w.set_if_changed(peek, None);
+    } else {
+        w.set_if_changed(peek, Some(target));
     }
     true
 }
@@ -384,16 +392,41 @@ mod tests {
 
     #[test]
     fn recognizes_workspace_paths_as_private_links() {
-        let source = "See src/lib.rs:42, ./Cargo.toml, ../private.txt and /work/private.txt.";
+        let source = "See src/lib.rs, src/lib.rs:42, ./Cargo.toml, ./Cargo.toml#L10-L20, \
+                      src/lib.rs#L12-L30, src/lib.rs#L12-30, ../private.txt, /work/private.txt and \
+                      https://example.test/src/lib.rs#L12-L30.";
         let links = TextRecognizer::new()
             .file_paths(recognize_workspace_path)
             .recognize(source);
-        assert_eq!(
-            links
-                .iter()
-                .map(|link| link.url.as_ref())
-                .collect::<Vec<_>>(),
-            ["octoii-file://src/lib.rs:42", "octoii-file://./Cargo.toml"]
-        );
+        let expected = [
+            ("src/lib.rs", "src/lib.rs", ViewAnchor::Whole),
+            (
+                "src/lib.rs:42",
+                "src/lib.rs",
+                ViewAnchor::Lines { start: 42, end: 42 },
+            ),
+            ("./Cargo.toml", "Cargo.toml", ViewAnchor::Whole),
+            (
+                "./Cargo.toml#L10-L20",
+                "Cargo.toml",
+                ViewAnchor::Lines { start: 10, end: 20 },
+            ),
+            (
+                "src/lib.rs#L12-L30",
+                "src/lib.rs",
+                ViewAnchor::Lines { start: 12, end: 30 },
+            ),
+            (
+                "src/lib.rs#L12-30",
+                "src/lib.rs",
+                ViewAnchor::Lines { start: 12, end: 30 },
+            ),
+        ];
+        assert_eq!(links.len(), expected.len());
+        for (link, (candidate, path, anchor)) in links.iter().zip(expected) {
+            assert_eq!(&source[link.range.clone()], candidate);
+            assert_eq!(link.url.as_ref(), format!("{FILE_SCHEME}{candidate}"));
+            assert_eq!(workspace_file(&link.url, None), Some((path.into(), anchor)));
+        }
     }
 }

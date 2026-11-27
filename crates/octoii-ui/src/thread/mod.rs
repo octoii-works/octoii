@@ -514,7 +514,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         ))
         .child(show(
             move |r| r.get(live.has_live),
-            move |b| transcript_width(message::live(b, app, live), app),
+            move |b| transcript_width(message::live(b, live), app),
         ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))

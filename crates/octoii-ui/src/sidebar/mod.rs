@@ -25,7 +25,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     let filter = b.signal(ProjectFilter::All);
     let projects = project_names(b, app.data.catalog);
     let threads = list::threads(b, app, query, filter, projects);
-    let pending = b.memo(move |r| app.data.approvals(r).len());
+    let pending = b.memo(move |r| app.data.pending_approval_count(r));
 
     col()
         .test_id("sidebar")

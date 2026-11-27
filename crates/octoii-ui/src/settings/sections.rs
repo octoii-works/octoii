@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 use octara::prelude::*;
+use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
     headless::{Choice, Selection},
+    parts::button_part,
     text_area, text_field,
 };
 use octoii_runtime::PeerTunnelConfig;
@@ -138,27 +140,26 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
             .text_color(ColorToken::TextMuted)
         }))
         .child(
-            surface_control(text_field(path.into()))
-                .label("Workspace directory")
-                .placeholder("/path/to/project"),
+            row()
+                .gap(SPACE_2)
+                .align(AlignItems::Center)
+                .child(
+                    surface_control(text_field(path.into()))
+                        .test_id("settings-workspace-path")
+                        .label("Workspace directory")
+                        .placeholder("/path/to/project")
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(browse_workspace(app, path)),
         )
         .child(
             row()
                 .gap(SPACE_2)
                 .align(AlignItems::Center)
                 .child(secondary_action("Register workspace", move |w| {
-                    let path = PathBuf::from(w.get(path).trim());
-                    if !path.is_absolute() {
-                        app.report(w, "Enter an absolute workspace path");
-                        return;
-                    }
-                    let runtime = app.runtime(w);
-                    app.run(
-                        w,
-                        "Register workspace",
-                        async move { runtime.register_workspace(path).await },
-                        |_, _| {},
-                    );
+                    let directory = PathBuf::from(w.get(path).trim());
+                    register_workspace(w, app, directory);
                 }))
                 .child(workspace_picker(b, app)),
         )
@@ -234,6 +235,48 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                     )
             },
         ))
+}
+
+fn browse_workspace(app: App, path: Signal<String>) -> El {
+    surface_control(button_part(
+        row()
+            .gap(SPACE_2)
+            .align(AlignItems::Center)
+            .child(icon(icons::FOLDER_OPEN.into()).size(14.0).a11y_hidden())
+            .child(text("Browse…")),
+        ControlSize::Sm,
+        ButtonVariant::Secondary,
+    ))
+    .test_id("settings-browse-workspace")
+    .label("Browse for a workspace folder")
+    .shrink(0.0)
+    .on_press(move |w| {
+        w.ask(
+            Ask::pick_directory(Some("Choose workspace folder".into())),
+            move |w, answer| {
+                if let Answer::Paths(Some(paths)) = answer
+                    && let Some(directory) = paths.into_iter().next()
+                {
+                    w.set(path, directory.to_string_lossy().into_owned());
+                    register_workspace(w, app, directory);
+                }
+            },
+        );
+    })
+}
+
+fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: PathBuf) {
+    if !directory.is_absolute() {
+        app.report(w, "Enter an absolute workspace path");
+        return;
+    }
+    let runtime = app.runtime(w);
+    app.run(
+        w,
+        "Register workspace",
+        async move { runtime.register_workspace(directory).await },
+        |_, _| {},
+    );
 }
 
 pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
@@ -418,8 +461,9 @@ pub(super) fn keybindings() -> El {
         [
             ("Command palette", "⌘K"),
             ("New thread", "⌘N"),
+            ("Settings", "⌘,"),
             ("Toggle sidebar", "⌘B"),
-            ("Toggle views", "⌥⌘B"),
+            ("Toggle right panel", "⌘\\"),
             ("Focus composer", "⌘L"),
             ("Send message", "Return"),
             ("Stop turn", "⌘."),

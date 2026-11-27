@@ -294,6 +294,10 @@ impl Bridge {
     pub fn approvals(&self, r: &mut ReadCx<'_>) -> Vec<(String, ApprovalRequest)> {
         r.get(self.approvals)
     }
+
+    pub fn pending_approval_count(&self, r: &mut ReadCx<'_>) -> usize {
+        r.with(self.approvals, Vec::len)
+    }
 }
 
 pub(crate) fn thread_title_text(thread: Option<&ThreadSummary>) -> &str {

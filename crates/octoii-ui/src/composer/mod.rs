@@ -29,7 +29,8 @@ use crate::{
 
 use self::{
     attachments::{
-        attach_button, attach_dropped, completion_editor, draft_chips, new_file_chips, queued_strip,
+        attach_button, attach_dropped, attach_pasted, completion_editor, draft_chips,
+        new_file_chips, queued_strip,
     },
     controls::{effort_picker, environment, mode_picker, model_picker, project_picker},
 };
@@ -228,6 +229,7 @@ fn compose_box(
     let editor_target = target.clone();
     let key_target = target.clone();
     let drop_target = target.clone();
+    let paste_target = target.clone();
     let button_target = target.clone();
     let attach = attach_button(b, app, target.clone());
     let model_picker = model_picker(b, app, model);
@@ -262,6 +264,7 @@ fn compose_box(
             projection.is_none() && r.get(app.composer.new_thread.sending)
         })
         .submit_on_enter()
+        .on_paste(move |w, event| attach_pasted(w, app, &paste_target, event))
         .on_input(move |w, _| {
             w.set_if_changed(recall, None);
         })

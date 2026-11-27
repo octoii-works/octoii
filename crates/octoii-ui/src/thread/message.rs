@@ -21,7 +21,6 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
-    prose,
     theme::WELL,
 };
 
@@ -201,12 +200,8 @@ fn markdown_copy(source: &str) -> String {
     document.row_text().text
 }
 
-pub(super) fn live(b: &mut BuildCx<'_>, app: App, live: ThreadLiveHub) -> El {
-    let options = StreamingOptions {
-        effects: Some(prose::streaming_effects(b, app)),
-        pace: true,
-        ..StreamingOptions::default()
-    };
+pub(super) fn live(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
+    let options = StreamingOptions::default();
     col()
         .test_id("thread-live")
         .w(rel(1.0))
