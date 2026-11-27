@@ -1071,6 +1071,34 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(!ui.has("settings"));
         ui.wait_for_title("Release planner").await;
 
+        let notes_id = sidebar_id(&notes);
+        let menu = format!("sidebar-thread-menu-{notes}");
+        assert!(!ui.has(&menu));
+        let target = ui.node(&notes_id).target;
+        ui.act(
+            target,
+            AgentAction::Accessibility {
+                action: A11yAction::ShowContextMenu,
+            },
+        );
+        ui.wait_for_node(&menu).await;
+        ui.press(&format!("sidebar-settle-{notes}"));
+        ui.wait_for_node("sidebar-settled-toggle").await;
+        assert!(!ui.has(&notes_id));
+        ui.press("sidebar-settled-toggle");
+        let target = ui.node(&notes_id).target;
+        ui.act(
+            target,
+            AgentAction::Accessibility {
+                action: A11yAction::ShowContextMenu,
+            },
+        );
+        ui.press(&format!("sidebar-restore-{notes}"));
+        ui.wait_for("the restored thread returns to the active list", |tree| {
+            node(tree, &notes_id).is_some() && node(tree, "sidebar-settled-toggle").is_none()
+        })
+        .await;
+
         ui.tap("sidebar-search");
         ui.text("Architecture");
         ui.wait_for("sidebar search narrows the thread list", |tree| {
@@ -1079,6 +1107,85 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         .await;
         ui.press("sidebar-search-clear");
         assert!(ui.has(&sidebar_id(&planner)));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn composer_shows_pending_send_hands_off_once_and_restores_a_rejected_draft() {
+    let (models, model) = fixture_models(mock([assistant_reply("Received once.")]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let accepted = create_thread(&runtime, &model, "Accepted delivery", None).await;
+        let unavailable = "openai/model-not-in-the-fixture";
+        let rejected = create_thread(&runtime, unavailable, "Rejected delivery", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&accepted));
+        ui.wait_for_title("Accepted delivery").await;
+        ui.wait_for_model(&model).await;
+
+        let sent = "Keep one copy of this message";
+        ui.replace_text("composer", sent);
+        let feedback_started = std::time::Instant::now();
+        ui.key(Key::Enter, Modifiers::empty());
+        let immediate = ui.snapshot();
+        println!(
+            "Optimistic feedback in headless input and snapshot: {:?}",
+            feedback_started.elapsed()
+        );
+        assert!(node(&immediate, "optimistic-user-message-0").is_some());
+        assert!(node(&immediate, "message-sending-0").is_some());
+        assert!(has_text(&immediate, sent));
+        assert!(node(&immediate, "user-message-0").is_none());
+
+        ui.wait_for(
+            "the committed message replaces the optimistic row",
+            |tree| {
+                node(tree, "user-message-0").is_some()
+                    && node(tree, "optimistic-user-message-0").is_none()
+                    && has_text(tree, "Received once.")
+            },
+        )
+        .await;
+        assert_eq!(
+            ui.snapshot()
+                .nodes
+                .iter()
+                .filter(|node| node.shown && node.text.as_deref() == Some(sent))
+                .count(),
+            1
+        );
+
+        ui.press(&sidebar_id(&rejected));
+        ui.wait_for_title("Rejected delivery").await;
+        ui.wait_for_model(unavailable).await;
+        let draft = "Restore this rejected draft";
+        ui.replace_text("composer", draft);
+        ui.key(Key::Enter, Modifiers::empty());
+        assert!(ui.has("optimistic-user-message-1"));
+        timeout(UPDATE_TIMEOUT, async {
+            while !ui.has("runtime-error") {
+                ui.advance_frame();
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the daemon rejects the unavailable model");
+        assert!(!ui.has("optimistic-user-message-1"));
+        ui.command("octoii.focus");
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(draft));
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        assert!(
+            !reader
+                .history(&rejected)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, event)| matches!(event, ThreadEvent::UserMessage { .. }))
+        );
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -1110,6 +1217,7 @@ async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
         assert!(!ui.has("new-thread-title"));
         assert!(has_text(&ui.snapshot(), "What should we work on?"));
         ui.send("Plan the first task").await;
+        assert!(ui.has("new-thread-sending"));
         ui.wait_for_title("Plan the first task").await;
         ui.wait_for_node("live-text").await;
         assert!(!ui.has("new-thread-page"));
