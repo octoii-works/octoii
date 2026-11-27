@@ -225,6 +225,19 @@ pub enum ThreadEvent {
     },
 }
 
+impl ThreadEvent {
+    /// The live generation and sequence covered by a durable result.
+    pub fn live_commit(&self, seq: u64) -> Option<(Option<u64>, u64)> {
+        match self {
+            Self::AssistantTurn(reply) => {
+                Some((reply.generation, reply.live_watermark.unwrap_or(0)))
+            }
+            Self::TurnCancelled | Self::TurnFailed { .. } => Some((Some(seq), 0)),
+            _ => None,
+        }
+    }
+}
+
 impl From<UserMessage> for ThreadEvent {
     fn from(message: UserMessage) -> Self {
         Self::UserMessage {

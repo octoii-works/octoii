@@ -1,7 +1,6 @@
 //! Daemon commands and the client-owned read-side projection.
 
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     io::ErrorKind,
     num::NonZeroUsize,
@@ -14,13 +13,13 @@ use std::{
 
 use octoii_core::{
     catalog::{ThreadSummary, WorkspaceSpec},
-    stream::{LiveEventBus, LiveReceiver},
+    stream::{LiveEventBus, LiveSubscription},
 };
 use siphon_store::{DeviceId, ScopeId};
 use tokio::{
     net::UnixStream,
     sync::{Mutex, mpsc},
-    task::{JoinHandle, JoinSet},
+    task::JoinSet,
     time::{Instant, sleep, timeout},
 };
 
@@ -97,21 +96,6 @@ struct ReadState {
 struct BoundThread {
     thread: String,
     snapshot: ProjectedScope,
-    feed: ThreadFeed,
-}
-
-type FeedBus = Rc<RefCell<Option<LiveEventBus>>>;
-
-struct ThreadFeed {
-    bus: FeedBus,
-    task: JoinHandle<()>,
-}
-
-impl Drop for ThreadFeed {
-    fn drop(&mut self) {
-        self.task.abort();
-        self.bus.borrow_mut().take();
-    }
 }
 
 impl Client {
@@ -261,7 +245,13 @@ impl Client {
             Command::Search(query, done) => {
                 reply(done, self.store.search(&query));
             }
-            Command::Live(thread, done) => reply(done, self.subscribe_live(&thread).await),
+            Command::Live(thread, mut done) => {
+                let subscription = tokio::select! {
+                    _ = done.closed() => return,
+                    result = subscribe_live(&self.socket, &thread) => result,
+                };
+                reply(done, subscription);
+            }
             Command::Sync(endpoint, done) => {
                 reply(done, self.ack(Request::SyncNow { endpoint }).await)
             }
@@ -384,46 +374,17 @@ impl Client {
         let ReadState {
             profile, threads, ..
         } = &mut *state;
-        if let Some(bound) = threads.get_mut(&id) {
-            let stream = if bound.feed.task.is_finished() {
-                let stream = self.watch_thread(thread).await?;
-                profile.refresh().await?;
-                Some(stream)
-            } else {
-                None
-            };
-            profile
-                .project_scope(
-                    id,
-                    &Source::Thread(thread.into()),
-                    &mut bound.snapshot,
-                    &self.store,
-                )
-                .await?;
-            if let Some(stream) = stream {
-                bound.feed = ThreadFeed::start(stream, thread, &self.store);
-            }
-        } else {
-            let stream = self.watch_thread(thread).await?;
-            profile.refresh().await?;
-            let mut snapshot = ProjectedScope::default();
-            profile
-                .project_scope(
-                    id,
-                    &Source::Thread(thread.into()),
-                    &mut snapshot,
-                    &self.store,
-                )
-                .await?;
-            threads.insert(
-                id,
-                BoundThread {
-                    thread: thread.into(),
-                    snapshot,
-                    feed: ThreadFeed::start(stream, thread, &self.store),
-                },
-            );
-        }
+        let mut initial = ProjectedScope::default();
+        let snapshot = threads
+            .get_mut(&id)
+            .map_or(&mut initial, |bound| &mut bound.snapshot);
+        profile
+            .project_scope(id, &Source::Thread(thread.into()), snapshot, &self.store)
+            .await?;
+        threads.entry(id).or_insert_with(|| BoundThread {
+            thread: thread.into(),
+            snapshot: initial,
+        });
         Ok(summary)
     }
 
@@ -459,32 +420,6 @@ impl Client {
         }
     }
 
-    async fn subscribe_live(&self, thread: &str) -> Result<LiveReceiver> {
-        let summary = self.open_thread(thread).await?;
-        let state = self.state.lock().await;
-        state
-            .threads
-            .get(&summary.scope_id)
-            .and_then(|bound| {
-                bound
-                    .feed
-                    .bus
-                    .borrow()
-                    .as_ref()
-                    .map(LiveEventBus::subscribe)
-            })
-            .ok_or(Error::RuntimeStopped)
-    }
-
-    async fn watch_thread(&self, thread: &str) -> Result<UnixStream> {
-        timeout(
-            STARTUP_TIMEOUT,
-            watch(&self.socket, Request::WatchThread(thread.into())),
-        )
-        .await
-        .map_err(|_| startup_timeout())?
-    }
-
     async fn watch_changes(self: Rc<Self>, mut stream: UnixStream) -> Result<()> {
         loop {
             match read_frame::<Event>(&mut stream).await? {
@@ -500,26 +435,11 @@ impl Client {
                     }
                 }
                 Event::PeerPath { peer, path } => self.store.set_peer_path(&peer, path),
-                Event::Live(_) => return Err(Error::DaemonProtocol("live event on change stream")),
+                Event::Live(_) | Event::LiveSnapshot(_) => {
+                    return Err(Error::DaemonProtocol("live event on change stream"));
+                }
             }
         }
-    }
-}
-
-impl ThreadFeed {
-    fn start(stream: UnixStream, thread: &str, store: &ReactiveStore) -> Self {
-        let thread = thread.to_owned();
-        let store = store.clone();
-        let bus = Rc::new(RefCell::new(Some(LiveEventBus::new(LIVE_CAPACITY))));
-        let feed = Rc::clone(&bus);
-        let task = tokio::task::spawn_local(async move {
-            let result = relay_thread(stream, &thread, &store, &feed).await;
-            feed.borrow_mut().take();
-            if let Err(error) = result {
-                tracing::debug!(%thread, %error, "daemon thread subscription stopped");
-            }
-        });
-        Self { bus, task }
     }
 }
 
@@ -565,30 +485,45 @@ impl ReadState {
     }
 }
 
-async fn relay_thread(
-    mut stream: UnixStream,
-    thread: &str,
-    store: &ReactiveStore,
-    feed: &FeedBus,
-) -> Result<()> {
-    loop {
-        let Event::Live(envelope) = read_frame(&mut stream).await? else {
-            return Err(Error::DaemonProtocol("non-live event on thread stream"));
+async fn subscribe_live(path: &Path, thread: &str) -> Result<LiveSubscription> {
+    let (stream, snapshot) = timeout(STARTUP_TIMEOUT, async {
+        let mut stream = watch(path, Request::WatchThread(thread.into())).await?;
+        let Event::LiveSnapshot(snapshot) = read_frame(&mut stream).await? else {
+            return Err(Error::DaemonProtocol("expected a live snapshot"));
         };
-        let borrow = feed.borrow();
-        let Some(bus) = borrow.as_ref() else {
-            return Ok(());
-        };
-        if envelope.sequence <= bus.watermark() {
-            continue;
+        Ok((stream, snapshot))
+    })
+    .await
+    .map_err(|_| startup_timeout())??;
+
+    let bus = LiveEventBus::new(LIVE_CAPACITY);
+    let receiver = bus.subscribe();
+    let sequence = snapshot.sequence;
+    let thread = thread.to_owned();
+    let task = tokio::task::spawn_local(async move {
+        if let Err(error) = relay_thread(stream, bus, sequence).await {
+            tracing::debug!(%thread, %error, "daemon thread subscription stopped");
         }
-        store.envelope(thread, envelope.clone())?;
-        bus.advance_watermark(envelope.sequence - 1);
-        let bus = match envelope.generation {
-            Some(generation) => bus.for_generation(generation),
-            None => bus.clone(),
+    });
+    let receiver = receiver.on_drop(move || task.abort());
+    Ok(LiveSubscription { snapshot, receiver })
+}
+
+async fn relay_thread(mut stream: UnixStream, bus: LiveEventBus, mut sequence: u64) -> Result<()> {
+    loop {
+        let event = match read_frame(&mut stream).await {
+            Ok(event) => event,
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error.into()),
         };
-        bus.publish(envelope.event);
+        let Event::Live(envelope) = event else {
+            return Err(Error::DaemonProtocol("expected a live envelope"));
+        };
+        if envelope.sequence <= sequence {
+            return Err(Error::DaemonProtocol("live sequence did not advance"));
+        }
+        sequence = envelope.sequence;
+        bus.forward(envelope);
     }
 }
 
@@ -676,4 +611,65 @@ async fn wait_for_socket(path: &Path) -> Result<UnixStream> {
 
 fn startup_timeout() -> Error {
     std::io::Error::new(ErrorKind::TimedOut, "waiting for the daemon control socket").into()
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_core::stream::{LiveEnvelope, LiveEvent, LiveSnapshot};
+    use tokio::{io::AsyncReadExt, net::UnixListener, task::LocalSet};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_live_receiver_closes_an_idle_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let snapshot = LiveSnapshot {
+            sequence: 50,
+            generation: Some(7),
+            text: "prefix".into(),
+            ..LiveSnapshot::default()
+        };
+        let envelope = LiveEnvelope {
+            sequence: 51,
+            generation: Some(7),
+            event: LiveEvent::TokenDelta(" suffix".into()),
+        };
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame::<Request>(&mut stream).await.unwrap(),
+                Request::WatchThread(thread) if thread == "thread"
+            ));
+            write_frame(&mut stream, &Reply::Ok(Response::Ack))
+                .await
+                .unwrap();
+            write_frame(&mut stream, &Event::LiveSnapshot(snapshot.clone()))
+                .await
+                .unwrap();
+            write_frame(&mut stream, &Event::Live(envelope.clone()))
+                .await
+                .unwrap();
+            stream
+        };
+
+        timeout(
+            Duration::from_secs(2),
+            LocalSet::new().run_until(async {
+                let (subscription, mut server) =
+                    tokio::join!(subscribe_live(&socket, "thread"), accept);
+                let mut subscription = subscription.unwrap();
+                assert_eq!(subscription.snapshot, snapshot);
+                assert_eq!(
+                    subscription.receiver.recv_envelope().await.unwrap(),
+                    envelope
+                );
+                drop(subscription.receiver);
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            }),
+        )
+        .await
+        .unwrap();
+    }
 }

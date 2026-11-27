@@ -12,6 +12,7 @@ use octoii_runtime::RuntimeHandle;
 use crate::{
     PlatformBridge, panel,
     theme::{ThemeSettings, ThemeVariant},
+    thread::live::ThreadLiveHub,
 };
 
 pub(crate) use state::{App, DraftFile, LaunchAgentAction, Section};
@@ -66,7 +67,7 @@ pub(crate) fn root(
     system: ThemeVariant,
     window_material: WindowMaterial,
 ) -> View {
-    let app = App::new(b, runtime, platform, theme, system, window_material);
+    let app = App::new(b, runtime.clone(), platform, theme, system, window_material);
     let vibrant = matches!(window_material, WindowMaterial::Vibrancy(_));
     let panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
     let viewport = b.viewport();
@@ -115,64 +116,87 @@ pub(crate) fn root(
                         .h(FILL)
                 },
             ))
-            .child(show(
-                move |r| {
-                    !(r.get(app.layout.panel_open)
-                        && (r.get(app.layout.compact) || r.get(app.layout.panel_filled)))
-                },
-                move |_| {
-                    let body = col()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .child(keyed(
-                            move |r| format!("{:?}", r.get(app.layout.section)),
-                            move |b, section| match section.as_str() {
-                                "Triage" => crate::approval::triage(b, app),
-                                "Automations" => crate::automations::automations(b, app),
-                                "Integrations" => crate::integrations::integrations(b, app),
-                                _ => crate::thread::conversation(b, app),
+            .child(keyed(
+                move |r| r.get(app.layout.current).unwrap_or_default(),
+                move |b, thread| {
+                    if !thread.is_empty() {
+                        let hub = ThreadLiveHub::bind(b, app, runtime.clone(), thread.clone());
+                        b.provide(hub);
+                    }
+                    View::fragment([
+                        show(
+                            move |r| {
+                                !(r.get(app.layout.panel_open)
+                                    && (r.get(app.layout.compact)
+                                        || r.get(app.layout.panel_filled)))
                             },
-                        ));
-                    if vibrant {
-                        body.bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
-                    } else {
-                        body
-                    }
-                },
-            ))
-            .child(show(
-                move |r| {
-                    r.get(app.layout.panel_open)
-                        && !r.get(app.layout.compact)
-                        && !r.get(app.layout.panel_filled)
-                },
-                move |b| {
-                    let handle = splitter(b, "panel-splitter", width);
-                    if vibrant {
-                        handle.bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
-                    } else {
-                        handle
-                    }
-                },
-            ))
-            .child(show(
-                move |r| r.get(app.layout.panel_open),
-                move |b| {
-                    panel::panel(b, app)
-                        .h(FILL)
-                        .min_w(0.0)
-                        .style_with(move |r, style| {
-                            if r.get(app.layout.compact) || r.get(app.layout.panel_filled) {
-                                style.grow(1.0).basis(0.0)
-                            } else {
-                                style
-                                    .w(r.get(panel_width)
-                                        .min((r.get(viewport).width - 540.0).max(300.0)))
-                                    .shrink(0.0)
-                            }
-                        })
+                            move |_| {
+                                let body =
+                                    col()
+                                        .grow(1.0)
+                                        .basis(0.0)
+                                        .min_w(0.0)
+                                        .min_h(0.0)
+                                        .child(keyed(
+                                            move |r| format!("{:?}", r.get(app.layout.section)),
+                                            move |b, section| match section.as_str() {
+                                                "Triage" => crate::approval::triage(b, app),
+                                                "Automations" => {
+                                                    crate::automations::automations(b, app)
+                                                }
+                                                "Integrations" => {
+                                                    crate::integrations::integrations(b, app)
+                                                }
+                                                _ => crate::thread::conversation(b, app),
+                                            },
+                                        ));
+                                if vibrant {
+                                    body.bg(move |r: &mut ReadCx<'_>| {
+                                        app.color(r, ColorToken::Surface)
+                                    })
+                                } else {
+                                    body
+                                }
+                            },
+                        ),
+                        show(
+                            move |r| {
+                                r.get(app.layout.panel_open)
+                                    && !r.get(app.layout.compact)
+                                    && !r.get(app.layout.panel_filled)
+                            },
+                            move |b| {
+                                let handle = splitter(b, "panel-splitter", width);
+                                if vibrant {
+                                    handle.bg(move |r: &mut ReadCx<'_>| {
+                                        app.color(r, ColorToken::Surface)
+                                    })
+                                } else {
+                                    handle
+                                }
+                            },
+                        ),
+                        show(
+                            move |r| r.get(app.layout.panel_open),
+                            move |b| {
+                                panel::panel(b, app).h(FILL).min_w(0.0).style_with(
+                                    move |r, style| {
+                                        if r.get(app.layout.compact)
+                                            || r.get(app.layout.panel_filled)
+                                        {
+                                            style.grow(1.0).basis(0.0)
+                                        } else {
+                                            style
+                                                .w(r.get(panel_width).min(
+                                                    (r.get(viewport).width - 540.0).max(300.0),
+                                                ))
+                                                .shrink(0.0)
+                                        }
+                                    },
+                                )
+                            },
+                        ),
+                    ])
                 },
             )),
     )

@@ -332,7 +332,8 @@ pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -
                 .map(|thread| MentionChoice {
                     id: format!("thread-{}", thread.id),
                     title: thread.title.clone(),
-                    insertion: CardRef::Thread(thread.id.clone()).to_string(),
+                    insertion: CardRef::Thread(thread.id.clone())
+                        .markdown_link(&format!("@{}", thread.title)),
                 })
                 .collect::<Vec<_>>()
         })

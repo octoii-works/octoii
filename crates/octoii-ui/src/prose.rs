@@ -97,17 +97,21 @@ pub(crate) fn theme_memo(
 }
 
 pub(crate) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, source: impl IntoMarkdown) -> El {
+    markdown_with(b, source, config(app, thread)).min_w(0.0)
+}
+
+pub(crate) fn config(app: App, thread: &str) -> MarkdownConfig {
     let thread = thread.to_owned();
-    let config = MarkdownConfig::chat()
+    MarkdownConfig::chat()
         .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
         .render_code_block(move |b, info, content| {
             Some(markdown_code_block(b, app, &info.lang, content))
         })
-        .on_link(move |w, url| activate_link(w, app, &thread, url));
-    markdown_with(b, source, config).min_w(0.0)
+        .on_link(move |w, url| activate_link(w, app, &thread, url))
 }
 
 fn activate_link(w: &mut WriteCx<'_>, app: App, thread: &str, url: &str) -> bool {
+    let card = CardRef::from_url(url);
     let url = url.trim();
     if url.chars().any(char::is_control) {
         return true;
@@ -118,12 +122,12 @@ fn activate_link(w: &mut WriteCx<'_>, app: App, thread: &str, url: &str) -> bool
         return false;
     }
 
-    match url.parse::<CardRef>() {
-        Ok(CardRef::InlineView(id) | CardRef::BlockView(id)) => {
+    match card {
+        Some(CardRef::InlineView(id) | CardRef::BlockView(id)) => {
             panel::open_view(w, &app, thread, &id);
         }
-        Ok(CardRef::Thread(id)) => app.select(w, &id),
-        Err(_) => {
+        Some(CardRef::Thread(id)) => app.select(w, &id),
+        None => {
             let file = w.read(|r| {
                 let workspace = app.data.workspace(r, thread)?;
                 let root = r.with(app.workspace_info, |workspaces| {

@@ -4859,7 +4859,6 @@ dependencies = [
 name = "octoii-core"
 version = "0.0.1"
 dependencies = [
- "arc-swap",
  "blake3",
  "bytes",
  "crossbeam-queue",

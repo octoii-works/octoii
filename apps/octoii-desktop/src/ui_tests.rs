@@ -37,7 +37,7 @@ use octoii_core::{
     permissions::Mode,
     schema::{encode, event_key},
     stream::LiveEvent,
-    view::{ViewAnchor, ViewEvidence, ViewKind, ViewRef},
+    view::{CardRef, ViewAnchor, ViewEvidence, ViewKind, ViewRef},
 };
 use octoii_daemon::{Daemon, LocalProfile, TunnelServeConfig};
 use octoii_runtime::{
@@ -131,12 +131,32 @@ async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive(
 
 #[tokio::test]
 async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
+    use octoii_core::llm::LlmResponse;
+
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
-    with_daemon(models, move |profile| async move {
+    let directory = tempfile::Builder::new()
+        .prefix("octoii-ui-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let profile = directory.path().join("profile");
+    let daemon = Daemon::new(LocalProfile::init(&profile).await.unwrap(), None).with_models(models);
+    let (stop, stopping) = oneshot::channel();
+    let run = daemon.run_until(
+        TunnelServeConfig {
+            relays: vec![],
+            stun: vec![],
+        },
+        None,
+        async {
+            let _ = stopping.await;
+        },
+    );
+    let exercise = async {
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Streaming rows", None).await;
         runtime.open_thread(&thread).await.unwrap();
         let store = runtime.reactive();
+        let source = Source::Thread(thread.clone());
         let prelude = KeyDiff::Put {
             key: event_key(0),
             value: encode(&ThreadEvent::TurnFailed {
@@ -144,31 +164,33 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
             })
             .unwrap(),
         };
-        store
-            .durable(&Source::Thread(thread.clone()), &[prelude])
-            .unwrap();
+        store.durable(&source, &[prelude]).unwrap();
+        let live = daemon.live(&thread).for_generation(1);
+        live.publish(LiveEvent::TurnStateChanged {
+            phase: "running_llm".into(),
+        });
+        live.publish(LiveEvent::ToolProgress {
+            call_id: "task".into(),
+            message: "Working".into(),
+        });
+        live.publish(LiveEvent::TokenDelta("Late join".into()));
+        live.publish(LiveEvent::TerminalChunk {
+            terminal: "fixture".into(),
+            data: b"terminal \xf0\x9f".to_vec(),
+        });
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.press(&sidebar_id(&thread));
         ui.wait_for_node("thread-row-0").await;
         let history = ui.node("thread-row-0").target;
-        store
-            .live(
-                &thread,
-                LiveEvent::ToolProgress {
-                    call_id: "task".into(),
-                    message: "Working".into(),
-                },
-            )
-            .unwrap();
         ui.wait_for_node("live-call-task").await;
         let tool = ui.node("live-call-task").target;
+        ui.wait_for("the snapshot's text", |tree| has_text(tree, "Late join"))
+            .await;
         let report = Instant::now();
-        let mut expected = String::new();
+        let mut expected = String::from("Late join");
         for _ in 0..16 {
             for _ in 0..32 {
-                store
-                    .live(&thread, LiveEvent::TokenDelta("λ".into()))
-                    .unwrap();
+                live.publish(LiveEvent::TokenDelta("λ".into()));
                 expected.push('λ');
             }
             ui.wait_for("the complete streamed prefix", |tree| {
@@ -182,17 +204,10 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
             "512 text chunks across 16 Octara UI advances: {:?}",
             report.elapsed()
         );
-        store
-            .live(
-                &thread,
-                LiveEvent::TurnStateChanged {
-                    phase: "running_llm".into(),
-                },
-            )
-            .unwrap();
-        store
-            .live(&thread, LiveEvent::TokenDelta("New stream".into()))
-            .unwrap();
+        live.publish(LiveEvent::TurnStateChanged {
+            phase: "running_llm".into(),
+        });
+        live.publish(LiveEvent::TokenDelta("New stream".into()));
         ui.wait_for("replacement stream after a coalesced reset", |tree| {
             has_text(tree, "New stream")
         })
@@ -200,10 +215,81 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         assert!(!has_text(&ui.snapshot(), &expected));
         assert_eq!(ui.node("thread-row-0").target, history);
         assert_eq!(ui.node("live-call-task").target, tool);
+
+        // Publish past the daemon mailbox capacity without yielding to its IPC task.
+        for _ in 0..512 {
+            live.publish(LiveEvent::TokenDelta("μ".into()));
+        }
+        let recovered = format!("New stream{}", "μ".repeat(512));
+        timeout(UPDATE_TIMEOUT, async {
+            loop {
+                let now = ui.driver.app().runtime().now();
+                ui.driver
+                    .advance_to(now + Duration::from_millis(50))
+                    .unwrap();
+                if has_text(&ui.snapshot(), &recovered) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a new snapshot restores the complete stream after lag");
+        assert_eq!(ui.node("thread-row-0").target, history);
+        assert_eq!(ui.node("live-call-task").target, tool);
+
+        ui.press("thread-panel-toggle");
+        ui.press("panel-new-tab");
+        ui.press("panel-open-terminals");
+        ui.press("panel-terminals-fixture");
+        live.publish(LiveEvent::TerminalChunk {
+            terminal: "fixture".into(),
+            data: b"\x8c\x99\n".to_vec(),
+        });
+        ui.wait_for("the streamed terminal line", |tree| {
+            has_text(tree, "terminal 🌙")
+        })
+        .await;
+
+        let watermark = live.watermark();
+        store
+            .durable(
+                &source,
+                &[KeyDiff::Put {
+                    key: event_key(1),
+                    value: encode(&ThreadEvent::AssistantTurn(LlmResponse {
+                        text: "Committed answer".into(),
+                        generation: Some(1),
+                        live_watermark: Some(watermark),
+                        ..Default::default()
+                    }))
+                    .unwrap(),
+                }],
+            )
+            .unwrap();
+        live.publish(LiveEvent::TokenDelta("Stale token".into()));
+        live.publish(LiveEvent::TerminalChunk {
+            terminal: "fixture".into(),
+            data: b"still connected".to_vec(),
+        });
+        ui.wait_for("committed transcript and retained terminal", |tree| {
+            has_text(tree, "Committed answer")
+                && has_text(tree, "still connected")
+                && node(tree, "thread-live").is_none()
+        })
+        .await;
+        assert!(has_text(&ui.snapshot(), "terminal 🌙"));
+        assert_eq!(ui.node("thread-row-0").target, history);
         ui.close();
         runtime.shutdown().await.unwrap();
+        stop.send(()).unwrap();
+    };
+    timeout(Duration::from_secs(90), async {
+        let (result, ()) = tokio::join!(run, exercise);
+        result.unwrap();
     })
-    .await;
+    .await
+    .expect("test and daemon shutdown complete");
 }
 
 #[tokio::test]
@@ -1682,7 +1768,9 @@ async fn capture_v2_screens() {
         "content":{"kind":"diff","old":"HEAD","path":"ipc.rs"}}),
         )
     };
-    let linked_reply = format!("{reply_md}\n\n::view{{id=CAPTURE_VIEW_ID}}");
+    let inline_view = CardRef::InlineView("CAPTURE_VIEW_ID".into()).markdown_link("IPC review");
+    let view_card = CardRef::BlockView("CAPTURE_VIEW_ID".into());
+    let linked_reply = format!("{reply_md}\n\n{inline_view} and $E=mc^2$.\n\n{view_card}");
     let (models, model) = fixture_models(Arc::new(VisualTransport(mock([
         capture_response(vec![
             tool_call("execute", "write-1", json!({"code":write})),

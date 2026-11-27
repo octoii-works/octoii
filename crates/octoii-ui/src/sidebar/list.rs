@@ -407,16 +407,13 @@ mod tests {
         let catalog = Arc::make_mut(&mut catalog_only.catalog);
         catalog.secret_names.insert("secret".into());
         catalog.workspaces.get_mut("project").unwrap().root_path = "/moved".into();
-        let mut live_only = catalog_only.clone();
-        Arc::make_mut(&mut Arc::make_mut(live_only.threads.get_mut(&id).unwrap()).live)
-            .text
-            .push_str("token");
-        live_only.focused_views.insert(id, "terminal".into());
+        let mut focus_only = catalog_only.clone();
+        focus_only.focused_views.insert(id, "terminal".into());
 
         let start = Instant::now();
         bridge.apply(&mut world.write(scope, None), &moved, &catalog_only);
         world.flush_derivations();
-        bridge.apply(&mut world.write(scope, None), &catalog_only, &live_only);
+        bridge.apply(&mut world.write(scope, None), &catalog_only, &focus_only);
         world.flush_derivations();
         let elapsed = start.elapsed();
         assert_eq!((predicates.get(), subscribers.get()), (0, 0));

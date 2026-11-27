@@ -176,7 +176,7 @@ Built on **`quickjs-ng v0.18.0`** (strictly isolated C11 inside `crates/octoii-s
 ### 7.1 Unified `View` & `ViewRef`
 - **6 `ViewKind`s**: `surface | file | diff | artifact | browser | terminal` with flat `ViewTarget`.
 - **4 Raycast-Style `SurfaceContent` Primitives** (`detail | table | metrics | checklist`, `deny_unknown_fields`, read-only safe interactions, zero side-effecting buttons).
-- **Unified `ViewRef { view_id, kind, anchor, evidence, note? }`** (freezing text snippet or screenshot `BlobCap` at submission time) + lightweight `active_view` context + `:view{id=...}` / `::view{id=...}` / `:thread{id=...}` grammar.
+- **Unified `ViewRef { view_id, kind, anchor, evidence, note? }`** (freezing text snippet or screenshot `BlobCap` at submission time) + lightweight `active_view` context + Markdown view and thread links (`octoii-view://<id>` and `octoii-thread://<id>`) and two-line view cards (`:::view{id=<id>}\n:::`).
 
 ### 7.2 `octoii-runtime::ReactiveStore` (120Hz O(1) Structural Sharing)
 Designed for direct binding to **Octara `0.0.3`** (`TaskCx` → `WriteCx` → `Signal` / `StateList` / `TextBuffer`):

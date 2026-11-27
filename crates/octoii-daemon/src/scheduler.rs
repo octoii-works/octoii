@@ -4,7 +4,7 @@ use crate::{
     observer::GitHubObserver,
 };
 use octoii_ai::models::Models;
-use octoii_core::catalog::ThreadSummary;
+use octoii_core::{catalog::ThreadSummary, stream::LiveEventBus};
 use octoii_edge::EdgeSyncClient;
 use octoii_runtime::{NodeConfig, hosting::Node, reactive::ReactiveStore};
 use std::{collections::BTreeSet, future, rc::Rc, sync::Arc, time::Duration};
@@ -46,6 +46,11 @@ impl Daemon {
     pub fn profile(&self) -> &LocalProfile {
         self.node.profile()
     }
+
+    pub fn live(&self, thread: &str) -> LiveEventBus {
+        self.node.live(thread)
+    }
+
     pub async fn run(
         &self,
         tunnel: TunnelServeConfig,

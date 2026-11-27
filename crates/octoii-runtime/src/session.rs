@@ -8,6 +8,7 @@ use octoii_core::{
     },
     catalog::ThreadSummary,
     schema::{EVENTS, INBOX, STATE, decode, event_key},
+    stream::LiveEventBus,
 };
 use siphon_db::{KeyRange, ScopeSnapshot};
 use siphon_durable::{Clock, DurableEngine, DurableError, DurableScope, SignalRouter};
@@ -30,7 +31,7 @@ pub enum TurnOutcome {
 pub struct OpenThread {
     pub summary: ThreadSummary,
     pub scope: Rc<ExecutionScope>,
-    pub live: octoii_core::stream::LiveEventBus,
+    pub live: LiveEventBus,
 }
 type Engine<'a> = DurableEngine<'a, ExecutionScope, AgentMachine, TokioClock, ThreadRunner>;
 pub struct ThreadSession<'a> {
@@ -97,28 +98,7 @@ impl ThreadSession<'_> {
     pub(crate) async fn finish_turn(&mut self, before: u64) -> Result<TurnOutcome> {
         self.drive().await?;
         let snapshot = self.runner.scope.reader().snapshot().await?;
-        let events = self
-            .runner
-            .scope
-            .reader()
-            .range(
-                &snapshot,
-                KeyRange {
-                    lower: Bound::Included(event_key(before)),
-                    upper: KeyRange::prefix(EVENTS).upper,
-                },
-            )
-            .await?
-            .into_iter()
-            .map(|(key, value)| {
-                let seq = key
-                    .strip_prefix(EVENTS)
-                    .and_then(|suffix| suffix.try_into().ok())
-                    .map(u64::from_be_bytes)
-                    .ok_or(Error::InvalidService("invalid timeline key"))?;
-                Ok((seq, decode(&value)?))
-            })
-            .collect::<Result<_>>()?;
+        let events = events_from(&self.runner.scope, &snapshot, before).await?;
         Ok(TurnOutcome::Complete(events))
     }
     pub(crate) async fn queue(&mut self, item: &InboxItem) -> Result<()> {
@@ -162,6 +142,7 @@ impl ThreadSession<'_> {
                 .await?;
         }
         let clock = self.runner.profile.clock();
+        let next_seq = state(&scope).await?.next_seq;
         let forwarding = async {
             let mut watch = scope.reader().watch_range(KeyRange::prefix(INBOX)).await?;
             loop {
@@ -172,7 +153,7 @@ impl ThreadSession<'_> {
         tokio::select! {
             result = self.engine.run() => result?,
             result = forwarding => { let result: Result<()> = result; result?; },
-            result = await_quiescence(&scope, clock) => result?,
+            result = await_quiescence(&scope, clock, &self.runner.live, next_seq) => result?,
         }
         let router = ProfileRouter(self.node);
         match self.engine.flush_signals(&router).await {
@@ -201,6 +182,34 @@ impl ThreadSession<'_> {
         Ok(())
     }
 }
+
+async fn events_from(
+    scope: &ExecutionScope,
+    snapshot: &ScopeSnapshot,
+    from: u64,
+) -> Result<Vec<(u64, ThreadEvent)>> {
+    scope
+        .reader()
+        .range(
+            snapshot,
+            KeyRange {
+                lower: Bound::Included(event_key(from)),
+                upper: KeyRange::prefix(EVENTS).upper,
+            },
+        )
+        .await?
+        .into_iter()
+        .map(|(key, value)| {
+            let seq = key
+                .strip_prefix(EVENTS)
+                .and_then(|suffix| suffix.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(Error::InvalidService("invalid timeline key"))?;
+            Ok((seq, decode(&value)?))
+        })
+        .collect()
+}
+
 pub(crate) async fn state<R: RefStore>(scope: &ExecutionScope<R>) -> Result<AgentState> {
     let snapshot = scope.reader().snapshot().await?;
     state_at(scope, &snapshot).await
@@ -242,9 +251,9 @@ pub(crate) async fn expired_local_lease<R: RefStore>(
 async fn has_inbound_work<R: RefStore>(
     scope: &ExecutionScope<R>,
     snapshot: &ScopeSnapshot,
+    state: &AgentState,
     now_ms: u64,
 ) -> Result<bool> {
-    let state = state_at(scope, snapshot).await?;
     if !state.pending_effects.is_empty()
         || matches!(
             state.phase,
@@ -291,7 +300,8 @@ pub(crate) async fn inspect_work<R: RefStore>(
     {
         return Ok(WorkStatus::Leased);
     }
-    if has_inbound_work(scope, &snapshot, now_ms).await?
+    let state = state_at(scope, &snapshot).await?;
+    if has_inbound_work(scope, &snapshot, &state, now_ms).await?
         || has_rows(scope, &snapshot, KeyRange::prefix(OUTBOX)).await?
     {
         Ok(WorkStatus::Ready)
@@ -300,11 +310,25 @@ pub(crate) async fn inspect_work<R: RefStore>(
     }
 }
 
-async fn await_quiescence(scope: &ExecutionScope, clock: TokioClock) -> Result<()> {
+async fn await_quiescence(
+    scope: &ExecutionScope,
+    clock: TokioClock,
+    live: &LiveEventBus,
+    mut next_seq: u64,
+) -> Result<()> {
     let mut watch = scope.watch_refs();
     loop {
         let snapshot = scope.reader().snapshot().await?;
-        if !has_inbound_work(scope, &snapshot, clock.now_ms()).await? {
+        let state = state_at(scope, &snapshot).await?;
+        if state.next_seq > next_seq {
+            for (seq, event) in events_from(scope, &snapshot, next_seq).await? {
+                if let Some((generation, watermark)) = event.live_commit(seq) {
+                    live.commit_turn(generation, watermark);
+                }
+            }
+            next_seq = state.next_seq;
+        }
+        if !has_inbound_work(scope, &snapshot, &state, clock.now_ms()).await? {
             return Ok(());
         }
         watch.recv().await.ok_or(Error::UnsupportedTarget)?;

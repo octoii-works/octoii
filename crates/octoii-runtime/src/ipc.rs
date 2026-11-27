@@ -14,7 +14,7 @@ use octoii_core::{
     catalog::McpConfig,
     llm::ReasoningEffort,
     permissions::Mode,
-    stream::{LiveEnvelope, LiveEvent},
+    stream::{LiveEnvelope, LiveEvent, LiveSnapshot},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_store::{DeviceId, ScopeId};
@@ -147,6 +147,7 @@ pub enum Event {
         path: Option<PeerPath>,
     },
     Live(#[serde(with = "WireEnvelope")] LiveEnvelope),
+    LiveSnapshot(LiveSnapshot),
 }
 
 /// Read a bounded frame consisting of a big-endian length and a postcard payload.
@@ -223,6 +224,7 @@ mod tests {
         agent::{InboxSignal, MessagePart, UserMessage},
         catalog::McpTransport,
         llm::{FileRef, InputContent},
+        stream::TerminalTail,
         view::{ActiveViewContext, ViewAnchor, ViewKind},
     };
     use octoii_tunnel::Via;
@@ -353,6 +355,29 @@ mod tests {
             };
             assert_eq!(actual, expected);
         }
+        let expected = LiveSnapshot {
+            sequence: 24,
+            generation: Some(4),
+            committed_watermark: 19,
+            committed_generation: Some(3),
+            text: "hello".into(),
+            reasoning: "thinking".into(),
+            tools: [("call".into(), "working".into())].into(),
+            terminals: [(
+                "tty".into(),
+                TerminalTail {
+                    offset: 3,
+                    bytes: vec![0, 0xfe, 0xff],
+                },
+            )]
+            .into(),
+        };
+        let Event::LiveSnapshot(actual) = roundtrip(Event::LiveSnapshot(expected.clone())).await
+        else {
+            panic!("expected live snapshot");
+        };
+        assert_eq!(actual, expected);
+
         let expected = PeerPath {
             via: Via::Ice,
             rtt_ms: 5,

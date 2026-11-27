@@ -15,7 +15,7 @@ use octoii_core::{
     llm::{InputContent, ReasoningEffort},
     memory::MemoryEntry,
     permissions::Mode,
-    stream::LiveReceiver,
+    stream::LiveSubscription,
     view::ViewEvidence,
 };
 use octoii_edge::EdgeSyncClient;
@@ -418,8 +418,8 @@ impl RuntimeHandle {
             .await
     }
 
-    /// Subscribe to individual live events for clients that render a stream.
-    pub async fn subscribe_live(&self, thread: &str) -> Result<LiveReceiver> {
+    /// Subscribe to a thread's live snapshot and subsequent events.
+    pub async fn subscribe_live(&self, thread: &str) -> Result<LiveSubscription> {
         self.request(|done| Command::Live(thread.into(), done))
             .await
     }
@@ -543,7 +543,7 @@ pub(crate) enum Command {
     FocusThread(Option<String>, Reply<()>),
     FocusView(String, String, Reply<()>),
     Search(String, Reply<Vec<ThreadSummary>>),
-    Live(String, Reply<LiveReceiver>),
+    Live(String, Reply<LiveSubscription>),
     Sync(Option<String>, Reply<()>),
     SyncPeer(DeviceId, PeerTunnelConfig, Reply<()>),
     DaemonStatus(Reply<DaemonStatus>),
@@ -709,8 +709,11 @@ impl Worker {
                     reply(done, self.node.profile().search(&query).await)
                 }
                 Command::Live(thread, done) => {
-                    let opened = self.open(&thread).await;
-                    reply(done, opened.map(|_| self.node.live(&thread).subscribe()));
+                    let summary = self.node.profile().thread(&thread).await;
+                    reply(
+                        done,
+                        summary.map(|_| self.node.live(&thread).subscribe_with_snapshot()),
+                    );
                 }
                 Command::Sync(endpoint, done) => {
                     let node = Rc::clone(&self.node);
@@ -830,17 +833,13 @@ impl Worker {
             return Ok(summary);
         }
         let scope = self.node.profile().scope(summary.scope_id)?;
-        let live = self.node.live(thread);
         let store = self.store.clone();
         let thread = thread.to_owned();
         let (ready, initialized) = oneshot::channel();
         let binding = tokio::task::spawn_local({
             let thread = thread.clone();
             async move {
-                match store
-                    .prepare_thread_binding(&thread, scope.reader(), &live)
-                    .await
-                {
+                match store.prepare_thread_binding(&thread, scope.reader()).await {
                     Ok(binding) => {
                         reply(ready, Ok(()));
                         if let Err(error) = binding.await {
@@ -1138,7 +1137,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_handle_submits_approves_streams_and_shuts_down_across_threads() {
         use futures_util::StreamExt;
-        use octoii_core::llm::{Body, TransportError};
+        use octoii_core::{
+            llm::{Body, TransportError},
+            stream::LiveEvent,
+        };
         use std::{sync::Mutex, time::Duration};
         use tokio::sync::oneshot;
 
@@ -1217,6 +1219,18 @@ mod tests {
             })
             .await
             .unwrap();
+        let LiveSubscription {
+            snapshot,
+            mut receiver,
+        } = runtime.subscribe_live(&thread.id).await.unwrap();
+        assert!(snapshot.text.is_empty());
+        assert!(
+            !runtime
+                .reactive()
+                .snapshot()
+                .threads
+                .contains_key(&thread.id)
+        );
         runtime.open_thread(&thread.id).await.unwrap();
         runtime.focus_thread(Some(thread.id.clone())).await.unwrap();
         runtime.focus_view(&thread.id, "main".into()).await.unwrap();
@@ -1286,16 +1300,21 @@ mod tests {
                     .await
             }
         });
-        {
-            let live = tokio::time::timeout(
-                Duration::from_secs(5),
-                projection.wait_for(|p| p.threads[&thread.id].live.text == "streamed result"),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(live.threads[&thread.id].live.active_generation.is_some());
-        }
+        let prefix = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let envelope = receiver.recv_envelope().await.unwrap();
+                if matches!(&envelope.event, LiveEvent::TokenDelta(text) if text == "streamed result") {
+                    break envelope;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let late = runtime.subscribe_live(&thread.id).await.unwrap();
+        assert_eq!(late.snapshot.text, "streamed result");
+        assert!(prefix.generation.is_some());
+        assert_eq!(late.snapshot.generation, prefix.generation);
+        assert!(late.snapshot.sequence >= prefix.sequence);
         allow_completion.send(()).unwrap();
         let completed = tokio::time::timeout(Duration::from_secs(5), resolve)
             .await

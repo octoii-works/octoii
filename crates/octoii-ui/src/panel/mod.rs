@@ -507,7 +507,7 @@ mod tests {
                 .update(None, |w| {
                     w.update_row(threads, &thread, |thread| {
                         let mut next = thread.as_ref().clone();
-                        Arc::make_mut(&mut next.live).text.push('x');
+                        next.committed_watermark += 1;
                         *thread = Arc::new(next);
                     });
                     assert_eq!(w.get_row(choices, &key).unwrap().label, "Checks");

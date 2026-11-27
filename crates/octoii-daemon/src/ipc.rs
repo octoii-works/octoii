@@ -9,7 +9,7 @@ use std::{
 };
 
 use nix::unistd::geteuid;
-use octoii_core::stream::LiveRecvError;
+use octoii_core::stream::{LiveRecvError, LiveSubscription};
 use octoii_runtime::{
     TurnOutcome,
     hosting::Node,
@@ -248,13 +248,20 @@ impl Watch {
                     let reply: Reply = Err(error.to_string());
                     return send(&mut writer, &reply).await;
                 }
-                let mut live = node.live(&thread).subscribe();
+                let LiveSubscription {
+                    snapshot,
+                    mut receiver,
+                } = node.live(&thread).subscribe_with_snapshot();
+                let sequence = snapshot.sequence;
                 send(&mut writer, &Reply::Ok(Response::Ack)).await?;
+                send(&mut writer, &Event::LiveSnapshot(snapshot)).await?;
                 loop {
-                    match live.recv_envelope().await {
-                        Ok(envelope) => send(&mut writer, &Event::Live(envelope)).await?,
-                        Err(LiveRecvError::Lagged(_)) => continue,
-                        Err(LiveRecvError::Closed) => return Ok(()),
+                    match receiver.recv_envelope().await {
+                        Ok(envelope) if envelope.sequence > sequence => {
+                            send(&mut writer, &Event::Live(envelope)).await?;
+                        }
+                        Ok(_) => {}
+                        Err(LiveRecvError::Lagged(_) | LiveRecvError::Closed) => return Ok(()),
                         Err(LiveRecvError::Empty) => unreachable!("waiting receiver is empty"),
                     }
                 }
@@ -436,11 +443,11 @@ mod tests {
         permissions::Mode,
         stream::LiveEvent,
     };
-    use octoii_runtime::{NewThread, ReadProfile, RuntimeHandle};
+    use octoii_runtime::{NewThread, NodeConfig, ReadProfile, RuntimeHandle};
     use serde_json::json;
-    use tokio::sync::oneshot;
+    use tokio::{sync::oneshot, task::LocalSet};
 
-    use crate::{Daemon, LocalProfile, TunnelServeConfig};
+    use crate::{Daemon, HostExecution, LocalProfile, TunnelServeConfig};
 
     use super::*;
 
@@ -493,6 +500,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lagged_watch_closes_and_a_new_watch_snapshots_missed_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Lagged watch".into(),
+                model: "fixture/not-configured".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let node = Rc::new(Node::new(
+            profile,
+            NodeConfig::default(),
+            Rc::new(HostExecution),
+        ));
+        let bus = node.live(&thread.id);
+        let (_close, closing) = watch::channel(());
+        let attach = async || {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let task = tokio::task::spawn_local(connection(
+                server,
+                Rc::clone(&node),
+                ReactiveStore::default(),
+                closing.clone(),
+            ));
+            write_frame(&mut client, &Request::WatchThread(thread.id.clone()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_frame::<Reply>(&mut client).await.unwrap(),
+                Ok(Response::Ack)
+            ));
+            let Event::LiveSnapshot(snapshot) = read_frame(&mut client).await.unwrap() else {
+                panic!("expected live snapshot");
+            };
+            (client, task, snapshot)
+        };
+        timeout(
+            Duration::from_secs(3),
+            LocalSet::new().run_until(async {
+                let (mut client, task, snapshot) = attach().await;
+                assert!(snapshot.text.is_empty());
+                let count = 300;
+                for _ in 0..count {
+                    bus.publish(LiveEvent::TokenDelta("x".into()));
+                }
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                task.await.unwrap().unwrap();
+
+                let (client, task, snapshot) = attach().await;
+                assert_eq!(snapshot.sequence, bus.watermark());
+                assert_eq!(snapshot.text, "x".repeat(count));
+                drop(client);
+                task.await.unwrap().unwrap();
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn disconnected_turn_keeps_running_and_reconnected_runtime_reads_the_result() {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("profile");
@@ -500,8 +570,9 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         let profile = LocalProfile::init(&data).await.unwrap();
         let device = profile.device_id();
-        let (release, gate) = oneshot::channel();
-        let (models, model) = fixture_models(gate);
+        let (send_suffix, suffix) = oneshot::channel();
+        let (release, finish) = oneshot::channel();
+        let (models, model) = fixture_models(suffix, finish);
         let daemon = Daemon::new(profile, None).with_models(models);
         let (shutdown, stopped) = oneshot::channel();
         let run = daemon.run_until(test_tunnel(), None, async {
@@ -535,9 +606,8 @@ mod tests {
                 .await
                 .unwrap();
             runtime.open_thread(&thread.id).await.unwrap();
-            let mut live = runtime.subscribe_live(&thread.id).await.unwrap();
+            let mut live = runtime.subscribe_live(&thread.id).await.unwrap().receiver;
             let store = runtime.reactive();
-            let mut projection = store.subscribe();
             let idle = store.snapshot().threads[&other.id].clone();
             let command = open_request(
                 &socket,
@@ -555,34 +625,56 @@ mod tests {
 
             let expected_terminal = b"terminal-data";
             let mut terminal = Vec::new();
-            let mut saw_token = false;
-            while terminal.len() < expected_terminal.len() || !saw_token {
-                match live.recv().await.unwrap() {
+            let mut prefix = None;
+            while terminal.len() < expected_terminal.len() || prefix.is_none() {
+                let envelope = live.recv_envelope().await.unwrap();
+                match envelope.event {
                     LiveEvent::TerminalChunk { data, .. } => terminal.extend(data),
-                    LiveEvent::TokenDelta(text) if text == "still running" => saw_token = true,
+                    LiveEvent::TokenDelta(text) if text == "still " => {
+                        prefix = Some((envelope.sequence, envelope.generation));
+                    }
                     _ => {}
                 }
             }
             assert_eq!(terminal, expected_terminal);
-            let streamed = projection
-                .wait_for(|snapshot| {
-                    let live = &snapshot.threads[&thread.id].live;
-                    live.text == "still running"
-                        && live
-                            .terminals
-                            .values()
-                            .any(|bytes| bytes.iter().eq(expected_terminal))
-                })
-                .await
-                .unwrap();
-            assert!(Arc::ptr_eq(&idle, &streamed.threads[&other.id]));
-            drop(streamed);
+            let (prefix_sequence, generation) = prefix.unwrap();
+            assert!(generation.is_some());
+            assert!(Arc::ptr_eq(&idle, &store.snapshot().threads[&other.id]));
+            drop(live);
             drop(command);
             runtime.shutdown().await.unwrap();
 
             let resumed = RuntimeHandle::connect_daemon(&data).await.unwrap();
+            let store = resumed.reactive();
+            let unopened = store.snapshot();
+            let LiveSubscription {
+                snapshot,
+                mut receiver,
+            } = resumed.subscribe_live(&thread.id).await.unwrap();
+            assert!(Arc::ptr_eq(&unopened, &store.snapshot()));
+            assert!(!unopened.threads.contains_key(&thread.id));
+            assert_eq!(snapshot.text, "still ");
+            assert_eq!(snapshot.generation, generation);
+            assert!(snapshot.sequence >= prefix_sequence);
+            assert!(
+                snapshot
+                    .terminals
+                    .values()
+                    .any(|tail| tail.bytes == expected_terminal)
+            );
+
             resumed.open_thread(&thread.id).await.unwrap();
-            let mut resumed_projection = resumed.reactive().subscribe();
+            let mut resumed_projection = store.subscribe();
+            let before_suffix = resumed_projection.borrow_and_update().clone();
+            send_suffix.send(()).unwrap();
+            let suffix = receiver.recv_envelope().await.unwrap();
+            assert_eq!(suffix.sequence, snapshot.sequence + 1);
+            assert_eq!(suffix.generation, generation);
+            assert_eq!(suffix.event, LiveEvent::TokenDelta("running".into()));
+            assert!(Arc::ptr_eq(&before_suffix, &store.snapshot()));
+            assert!(!resumed_projection.has_changed().unwrap());
+            drop(receiver);
+
             release.send(()).unwrap();
             let artifact_id = {
                 let persisted = resumed_projection
@@ -594,7 +686,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                assert!(persisted.threads[&thread.id].live.text.is_empty());
+                assert_eq!(
+                    persisted.threads[&thread.id].committed_generation,
+                    generation
+                );
                 let artifacts = &persisted.threads[&thread.id].artifacts;
                 let report = artifacts
                     .values()
@@ -657,7 +752,12 @@ mod tests {
 
     struct GatedTransport {
         transport: MockTransport,
-        gate: Mutex<Option<oneshot::Receiver<()>>>,
+        gates: Mutex<Option<ReplyGates>>,
+    }
+
+    struct ReplyGates {
+        suffix: oneshot::Receiver<()>,
+        finish: oneshot::Receiver<()>,
     }
 
     impl Transport for GatedTransport {
@@ -666,31 +766,39 @@ mod tests {
             request: http::Request<Bytes>,
         ) -> BoxFuture<'static, std::result::Result<http::Response<Body>, TransportError>> {
             let response = self.transport.send(request);
-            let gate = if self.transport.requests.lock().unwrap().len() == 2 {
-                self.gate.lock().unwrap().take()
+            let gates = if self.transport.requests.lock().unwrap().len() == 2 {
+                self.gates.lock().unwrap().take()
             } else {
                 None
             };
             Box::pin(async move {
                 let response = response.await?;
-                let Some(gate) = gate else {
+                let Some(ReplyGates { suffix, finish }) = gates else {
                     return Ok(response);
                 };
                 let (parts, body) = response.into_parts();
-                let prefix = Bytes::from_static(b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"still running\"}\n\n");
-                let body = stream::iter([Ok(prefix)]).chain(
-                    stream::once(async move {
-                        gate.await.unwrap();
-                        body
-                    })
-                    .flatten(),
-                );
+                let prefix = Bytes::from_static(b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"still \"}\n\n");
+                let body = stream::iter([Ok(prefix)])
+                    .chain(stream::once(async move {
+                        suffix.await.unwrap();
+                        Ok(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"running\"}\n\n"))
+                    }))
+                    .chain(
+                        stream::once(async move {
+                            finish.await.unwrap();
+                            body
+                        })
+                        .flatten(),
+                    );
                 Ok(http::Response::from_parts(parts, Box::pin(body) as Body))
             })
         }
     }
 
-    fn fixture_models(gate: oneshot::Receiver<()>) -> (Arc<Models>, String) {
+    fn fixture_models(
+        suffix: oneshot::Receiver<()>,
+        finish: oneshot::Receiver<()>,
+    ) -> (Arc<Models>, String) {
         let terminal = json!({"type":"function_call","call_id":"terminal","name":"execute",
             "arguments":json!({"code": r#"
                 const terminal = await tools.terminal({action:'open',command:'printf terminal-data; exec /bin/sleep 1'});
@@ -728,7 +836,7 @@ mod tests {
                 credentials,
                 transport: Arc::new(GatedTransport {
                     transport,
-                    gate: Mutex::new(Some(gate)),
+                    gates: Mutex::new(Some(ReplyGates { suffix, finish })),
                 }),
                 new_id: Arc::new(|| "fixture".into()),
                 clock: Arc::new(|| 1000),

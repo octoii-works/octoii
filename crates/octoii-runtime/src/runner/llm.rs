@@ -282,7 +282,12 @@ impl ThreadRunner {
                 LlmRequest {
                     model: provider.model.clone(),
                     reasoning: provider.reasoning,
-                    system: format!("You are Octoii, a local-first personal assistant.\n{context}"),
+                    system: format!(
+                        "You are Octoii, a local-first personal assistant.\n\
+                         Reference a durable view with [title](octoii-view://VIEW_ID) and a thread with [title](octoii-thread://THREAD_ID). \
+                         To show a view card, write :::view{{id=VIEW_ID}} on its own line followed by ::: on the next line. \
+                         Leave a blank line between the directive and surrounding Markdown. Use the exact ID returned by the tool.\n\n{context}"
+                    ),
                     messages,
                     tools,
                     max_output_tokens: 4096,

@@ -12,7 +12,7 @@ use octoii_core::agent::{
 };
 use octoii_core::catalog::{McpConfig, McpTransport, ThreadSummary};
 use octoii_core::llm::ReasoningEffort;
-use octoii_core::stream::{LiveEvent, LiveRecvError};
+use octoii_core::stream::{LiveEvent, LiveRecvError, LiveSubscription};
 use octoii_daemon::{Daemon, HostExecution, TunnelServeConfig};
 use octoii_runtime::{
     LocalProfile, NewThread, NodeConfig, PeerTunnelConfig, ReadProfile, RuntimeConfig,
@@ -953,7 +953,9 @@ impl StreamingOutput {
 struct TurnFailed(String);
 
 async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> Result<()> {
-    let mut live = runtime.subscribe_live(thread).await?;
+    let LiveSubscription {
+        receiver: mut live, ..
+    } = runtime.subscribe_live(thread).await?;
     let mut work = Box::pin(async {
         match item {
             InboxItem::SubmitMessage(message) => runtime.submit(thread, message).await,

@@ -34,7 +34,7 @@ impl<E: Executor> Tool for ViewTool<E> {
         native(
             "view",
             Exposure::Both,
-            "Present, update, inspect, list, or close a durable view.",
+            "Present, update, inspect, list, or close a durable view. Use the returned view_id in the system's Markdown view reference syntax.",
             view_schema(),
         )
     }

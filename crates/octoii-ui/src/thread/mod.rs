@@ -1,6 +1,7 @@
 //! Thread conversation page: header, virtualized transcript, floating details card, and dock.
 
 mod cards;
+pub(crate) mod live;
 mod message;
 mod work;
 
@@ -16,7 +17,7 @@ use octoii_runtime::workspace::DiffScope;
 
 use crate::{
     App, WorkspaceDestination,
-    bridge::{SharedEvents, SharedLive, SharedThread},
+    bridge::{SharedEvents, SharedThread},
     composer,
     design::{
         controls::status_pill,
@@ -429,15 +430,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     let anchor = b.signal(None::<u64>);
     let history = Rc::new(RefCell::new(work::HistoryCache::default()));
     let cache = Rc::clone(&history);
-    let live_thread = id.to_owned();
-    let live_state = b.memo(move |r| SharedLive(app.data.live(r, &live_thread)));
-    let has_live = b.memo(move |r| {
-        r.with(live_state, |live| {
-            live.0.as_ref().is_some_and(|live| {
-                !live.text.is_empty() || !live.reasoning.is_empty() || !live.tools.is_empty()
-            })
-        })
-    });
+    let live = b.context::<live::ThreadLiveHub>().expect("thread live hub");
     b.watch(
         move |r| {
             r.with(projection, |state| {
@@ -518,8 +511,8 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
             |_, row| message::copy_text(row),
         ))
         .child(show(
-            move |r| r.get(has_live),
-            move |b| transcript_width(message::live(b, app, &live_id, live_state), app),
+            move |r| r.get(live.has_live),
+            move |b| transcript_width(message::live(b, app, &live_id, live), app),
         ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))

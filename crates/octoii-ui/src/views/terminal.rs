@@ -11,24 +11,19 @@ use super::{ViewOwner, code, index_view, status, toolbar, viewport};
 use crate::{
     App,
     panel::{self, TabKey},
+    thread::live::{TerminalStreamState, ThreadLiveHub},
 };
 
 pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let thread = Arc::<str>::from(thread);
-    let source = thread.clone();
-    let ids = terminal_ids(b, app, source);
-    let rows = b.list_from([]);
-    b.watch(
-        move |r| r.get(ids),
-        move |w, ids, _| {
-            w.reconcile_list(
-                rows,
-                ids.iter().map(|id| (id.clone(), id.clone())).collect(),
-            );
-        },
-    );
+    let live = b.context::<ThreadLiveHub>().expect("thread live hub");
+    let rows = b.derive_list(move |r| {
+        let mut ids = r.keys(live.terminals);
+        ids.sort_unstable();
+        ids.into_iter().map(|id| (id.clone(), id)).collect()
+    });
     index_view(
-        rows.read_only(),
+        rows,
         "panel-terminals",
         "No terminal output in this thread",
         thread,
@@ -38,50 +33,10 @@ pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El 
     )
 }
 
-fn terminal_ids(b: &mut BuildCx<'_>, app: App, thread: Arc<str>) -> Memo<Arc<Vec<String>>> {
-    let source = app.data.live.read_only().row(thread.to_string());
-    let mut previous = None;
-    let mut ids = Arc::new(Vec::new());
-    b.memo(move |r| {
-        source.with(r, |live| {
-            let Some(live) = live else {
-                previous = None;
-                ids = Arc::default();
-                return ids.clone();
-            };
-            let terminals = &live.terminals;
-            let map_ptr = Arc::downgrade(terminals);
-            if ids.len() != terminals.len()
-                || previous
-                    .as_ref()
-                    .is_none_or(|old| !std::sync::Weak::ptr_eq(old, &map_ptr))
-            {
-                if !terminals.keys().eq(ids.iter()) {
-                    ids = Arc::new(terminals.keys().cloned().collect());
-                }
-                previous = Some(map_ptr);
-            }
-            ids.clone()
-        })
-    })
-}
-
-#[derive(Clone)]
-struct TerminalBytes {
-    bytes: Arc<VecDeque<u8>>,
-    end: u64,
-}
-
-impl PartialEq for TerminalBytes {
-    fn eq(&self, other: &Self) -> bool {
-        self.end == other.end && Arc::ptr_eq(&self.bytes, &other.bytes)
-    }
-}
-
-impl TerminalBytes {
+impl TerminalStreamState {
     fn retained(&self, clear_at: u64) -> Range<u64> {
-        let first = self.end.saturating_sub(self.bytes.len() as u64);
-        clear_at.clamp(first, self.end)..self.end
+        let first = self.offset.saturating_sub(self.bytes.len() as u64);
+        clear_at.clamp(first, self.offset)..self.offset
     }
 
     fn decode(&self, range: Range<u64>, parser: &mut Decoder, output: &mut Decoded) {
@@ -108,11 +63,11 @@ impl TerminalBytes {
 
 #[derive(Clone, PartialEq)]
 enum TerminalInput {
-    Live(Option<TerminalBytes>, u64),
+    Live(Option<TerminalStreamState>, u64),
     Locked(Arc<String>),
 }
 
-fn snapshot_text(source: Option<&TerminalBytes>, clear_at: u64) -> String {
+fn snapshot_text(source: Option<&TerminalStreamState>, clear_at: u64) -> String {
     let Some(source) = source else {
         return String::new();
     };
@@ -127,17 +82,9 @@ fn snapshot_text(source: Option<&TerminalBytes>, clear_at: u64) -> String {
 
 pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     let app = owner.app;
-    let live_row = app.data.live.read_only().row(owner.thread.to_string());
-    let key = id.to_owned();
-    let source = b.memo(move |r| {
-        live_row.with(r, |live| {
-            let live = live?;
-            Some(TerminalBytes {
-                bytes: live.terminals.get(&key)?.clone(),
-                end: *live.terminal_offsets.get(&key)?,
-            })
-        })
-    });
+    let live = b.context::<ThreadLiveHub>().expect("thread live hub");
+    let live_row = live.terminals.read_only().row(id.to_owned());
+    let source = b.memo(move |r| live_row.read(r));
     let terminal = owner.clone();
     let state = b.memo(move |r| {
         let state = app
@@ -205,7 +152,7 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                         .disabled(bind(move |r| r.len(rows) == 0))
                         .on_press(move |w| {
                             let end = w.with(source, |source| {
-                                source.as_ref().map_or(0, |source| source.end)
+                                source.as_ref().map_or(0, |source| source.offset)
                             });
                             app.layout.panel.update_terminal(
                                 w,
@@ -469,7 +416,7 @@ impl LiveRows {
         }
     }
 
-    fn advance(&mut self, source: &TerminalBytes, clear_at: u64) -> Vec<RowEdit> {
+    fn advance(&mut self, source: &TerminalStreamState, clear_at: u64) -> Vec<RowEdit> {
         let range = source.retained(clear_at);
         let mut edits = Vec::new();
         if clear_at == self.clear_at && range == self.range {
@@ -500,7 +447,7 @@ impl LiveRows {
     /// both UTF-8 decoding and ANSI stripping restart in their default state.
     fn repair_head(
         &mut self,
-        source: &TerminalBytes,
+        source: &TerminalStreamState,
         range: Range<u64>,
         edits: &mut Vec<RowEdit>,
     ) -> bool {
@@ -606,9 +553,9 @@ mod tests {
         end: u64,
         clear_at: u64,
     ) {
-        let source = TerminalBytes {
+        let source = TerminalStreamState {
             bytes: Arc::new(bytes.clone()),
-            end,
+            offset: end,
         };
         let expected = snapshot_text(Some(&source), clear_at);
         app.update(|w| w.set(input, TerminalInput::Live(Some(source), clear_at)))
@@ -739,17 +686,17 @@ mod tests {
 
     #[test]
     fn terminal_clear_excludes_buffered_output_after_ring_wrap() {
-        let source = TerminalBytes {
+        let source = TerminalStreamState {
             bytes: Arc::new(VecDeque::from(b"0123456789".to_vec())),
-            end: 15,
+            offset: 15,
         };
         assert_eq!(source.retained(11), 11..15);
         assert_eq!(source.retained(4), 5..15);
         assert_eq!(source.retained(15), 15..15);
         let bytes = b"\x1b[32mok\x1b[0m\r\n\x1b]0;title\x07done";
-        let source = TerminalBytes {
+        let source = TerminalStreamState {
             bytes: Arc::new(VecDeque::from(bytes.to_vec())),
-            end: bytes.len() as u64,
+            offset: bytes.len() as u64,
         };
         assert_eq!(snapshot_text(Some(&source), 0), "ok\ndone");
     }

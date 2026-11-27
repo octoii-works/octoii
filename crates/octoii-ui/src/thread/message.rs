@@ -1,26 +1,20 @@
 //! Message timeline rows: user bubbles, assistant turns, notices, and live streaming.
 
-use std::{collections::BTreeMap, sync::Arc};
-
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    chip,
-    markdown::{Doc, ParseOptions},
-};
+use octara_kit::chip;
 use octoii_core::{
     agent::{MessagePart, ThreadEvent},
     llm::InputContent,
-    view::CardRef,
 };
 
 use super::{
-    cards,
+    cards::{self, markdown_copy},
+    live::ThreadLiveHub,
     work::{self, EventRow, TimelineRow, work_label},
 };
 use crate::{
     App,
-    bridge::SharedLive,
     design::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
@@ -192,19 +186,15 @@ pub(crate) fn attachment_name(content: &InputContent) -> String {
 pub(super) fn copy_text(row: &TimelineRow) -> String {
     match row {
         TimelineRow::Event(row) => match row.0.as_ref() {
-            ThreadEvent::UserMessage { parts, .. } => {
-                let source = parts
-                    .iter()
-                    .map(|part| match part {
-                        MessagePart::Content(content) => attachment_name(content),
-                        MessagePart::ViewRef(reference) => {
-                            CardRef::InlineView(reference.view_id.clone()).to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                markdown_copy(&source)
-            }
+            ThreadEvent::UserMessage { parts, .. } => parts
+                .iter()
+                .map(|part| match part {
+                    MessagePart::Content(InputContent::InputText { text }) => markdown_copy(text),
+                    MessagePart::Content(content) => attachment_name(content),
+                    MessagePart::ViewRef(reference) => reference.view_id.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
             ThreadEvent::AssistantTurn(reply) => markdown_copy(&reply.text),
             ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => {
                 summary.clone()
@@ -220,47 +210,8 @@ pub(super) fn copy_text(row: &TimelineRow) -> String {
     }
 }
 
-fn markdown_copy(source: &str) -> String {
-    let mut doc = Doc::new(false, ParseOptions::default());
-    doc.update(source);
-    doc.row_text().text
-}
-
-pub(super) fn live(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    live: ReadSignal<SharedLive>,
-) -> El {
-    let text_buffer = b.text_buffer(String::new());
-    let reasoning = b.text_buffer(String::new());
-    b.watch(
-        move |r| {
-            r.with(live, |live| {
-                let live = live.0.as_ref()?;
-                Some((live.text_revision, live.text.len(), live.reasoning.len()))
-            })
-        },
-        move |w, next, previous| {
-            let previous = previous.copied().flatten().filter(|(revision, _, _)| {
-                next.is_some_and(|(current, _, _)| *revision == current)
-            });
-            let live = w.get(live).0;
-            sync_stream_buffer(
-                w,
-                text_buffer,
-                live.as_ref().map(|live| &live.text),
-                previous.map(|(_, len, _)| len),
-            );
-            sync_stream_buffer(
-                w,
-                reasoning,
-                live.as_ref().map(|live| &live.reasoning),
-                previous.map(|(_, _, len)| len),
-            );
-        },
-    );
-    let live_tools = live_tools(b, live);
+pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLiveHub) -> El {
+    let reasoning = live.reasoning_buffer;
     let reasoning_thread = thread.to_owned();
     col()
         .test_id("thread-live")
@@ -269,7 +220,7 @@ pub(super) fn live(
         .gap(SPACE_2)
         .min_w(0.0)
         .child(show(
-            move |r| r.with_text(reasoning, |reasoning| !reasoning.is_empty()),
+            move |r| r.get(live.has_reasoning) && !r.get(live.reasoning_finished),
             move |b| {
                 let thread = reasoning_thread.clone();
                 let open = b.signal(false);
@@ -289,7 +240,7 @@ pub(super) fn live(
                 )
             },
         ))
-        .child(each(live_tools, move |_, id, status| {
+        .child(each(live.tools, move |_, id, status| {
             row()
                 .test_id(format!("live-call-{id}"))
                 .min_h(24.0)
@@ -314,69 +265,5 @@ pub(super) fn live(
                     .text_color(themed_color(app, ColorToken::TextMuted)),
                 )
         }))
-        .child(prose::render(b, app, thread, text_buffer).test_id("live-text"))
-}
-
-fn live_tools(b: &mut BuildCx<'_>, live: ReadSignal<SharedLive>) -> StateList<String, String> {
-    struct Tools(Arc<BTreeMap<String, String>>);
-    impl PartialEq for Tools {
-        fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.0, &other.0)
-        }
-    }
-    let rows = b.list();
-    b.watch(
-        move |r| {
-            r.with(live, |live| {
-                live.0.as_ref().map(|live| Tools(live.tools.clone()))
-            })
-        },
-        move |w, next, previous| {
-            let next = next.as_ref().map(|tools| &tools.0);
-            let previous = previous.and_then(Option::as_ref).map(|tools| &tools.0);
-            if let Some(previous) = previous {
-                for key in previous
-                    .keys()
-                    .filter(|key| next.is_none_or(|next| !next.contains_key(*key)))
-                {
-                    w.remove_row(rows, key);
-                }
-            }
-            if let Some(next) = next {
-                for (index, (key, status)) in next.iter().enumerate() {
-                    match previous.and_then(|previous| previous.get(key)) {
-                        None => w.insert_row(rows, index, key.clone(), status.clone()),
-                        Some(old) if old != status => {
-                            w.update_row(rows, key, |row| row.clone_from(status))
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-        },
-    );
-    rows
-}
-
-/// A live projection appends within a text revision. A new revision may already
-/// contain text from a coalesced update, so replace the whole buffer only then.
-fn sync_stream_buffer(
-    w: &mut WriteCx<'_>,
-    buffer: TextBuffer,
-    next: Option<&octoii_runtime::reactive::LiveText>,
-    previous_end: Option<usize>,
-) {
-    if let (Some(next), Some(end)) = (next, previous_end) {
-        next.for_each_since(end, |chunk| w.append_text(buffer, chunk));
-        return;
-    }
-    let old_len = w.with_text(buffer, str::len);
-    let insert = next.map_or_else(String::new, |text| text.to_owned_string());
-    let _ = w.splice_text(
-        buffer,
-        TextBufferEdit::Splice {
-            range: 0..old_len,
-            insert,
-        },
-    );
+        .child(prose::render(b, app, thread, live.text_buffer).test_id("live-text"))
 }

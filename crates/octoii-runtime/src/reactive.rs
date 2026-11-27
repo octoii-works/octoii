@@ -1,4 +1,4 @@
-//! One subscription surface for durable data, transient output and local focus.
+//! Persistent scope projections and device-local UI focus.
 use crate::{Error, Result};
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
@@ -8,7 +8,6 @@ use octoii_core::{
         ThreadSummary, WORKSPACES, WorkspaceSpec,
     },
     schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
-    stream::{LiveEnvelope, LiveEvent, LiveEventBus, LiveRecvError},
     view::{ArtifactManifest, DurableView},
 };
 use octoii_tunnel::{Path, PeerId, Via};
@@ -18,8 +17,7 @@ use siphon_store::{
     AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -27,7 +25,6 @@ use tokio::sync::watch;
 
 const VIEWS: &[u8] = b"v/";
 const ARTIFACTS: &[u8] = b"a/";
-const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub struct CatalogProjection {
@@ -144,148 +141,6 @@ fn latest_path(sessions: &BTreeMap<u64, Option<PeerPath>>) -> Option<PeerPath> {
 /// Each appended delta links onto the previous tail via a single `Arc`, so
 /// streaming thousands of tokens never re-copies accumulated text.
 #[derive(Clone, Default)]
-pub struct LiveText {
-    tail: Option<Arc<LiveChunk>>,
-    len: usize,
-}
-
-struct LiveChunk {
-    prev: Option<Arc<LiveChunk>>,
-    start: usize,
-    text: Arc<str>,
-}
-
-impl LiveText {
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn clear(&mut self) {
-        self.tail = None;
-        self.len = 0;
-    }
-
-    pub fn push_str(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let start = self.len;
-        let chunk = Arc::new(LiveChunk {
-            prev: self.tail.take(),
-            start,
-            text: Arc::from(text),
-        });
-        self.len = start + text.len();
-        self.tail = Some(chunk);
-    }
-
-    pub fn push(&mut self, ch: char) {
-        let mut buf = [0u8; 4];
-        self.push_str(ch.encode_utf8(&mut buf));
-    }
-
-    /// Visits every UTF-8 slice appended at or after `byte_offset` in order.
-    /// When `byte_offset == self.len()`, does O(1) work with zero allocations.
-    pub fn for_each_since(&self, byte_offset: usize, mut visit: impl FnMut(&str)) {
-        if byte_offset >= self.len {
-            return;
-        }
-        let mut slices = Vec::new();
-        let mut cursor = self.tail.as_deref();
-        while let Some(chunk) = cursor {
-            let chunk_end = chunk.start + chunk.text.len();
-            if chunk_end <= byte_offset {
-                break;
-            }
-            let local_start = byte_offset.saturating_sub(chunk.start);
-            slices.push(&chunk.text[local_start..]);
-            if chunk.start <= byte_offset {
-                break;
-            }
-            cursor = chunk.prev.as_deref();
-        }
-        for slice in slices.into_iter().rev() {
-            visit(slice);
-        }
-    }
-
-    pub fn to_owned_string(&self) -> String {
-        let mut out = String::with_capacity(self.len);
-        self.for_each_since(0, |chunk| out.push_str(chunk));
-        out
-    }
-}
-
-impl fmt::Display for LiveText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut result = Ok(());
-        self.for_each_since(0, |chunk| {
-            if result.is_ok() {
-                result = f.write_str(chunk);
-            }
-        });
-        result
-    }
-}
-
-impl fmt::Debug for LiveText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.to_owned_string(), f)
-    }
-}
-
-impl PartialEq for LiveText {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
-            return false;
-        }
-        match (&self.tail, &other.tail) {
-            (None, None) => true,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
-            _ => self.to_owned_string() == other.to_owned_string(),
-        }
-    }
-}
-
-impl Eq for LiveText {}
-
-impl PartialEq<str> for LiveText {
-    fn eq(&self, other: &str) -> bool {
-        if self.len != other.len() {
-            return false;
-        }
-        let mut remaining = other;
-        let mut matched = true;
-        self.for_each_since(0, |chunk| {
-            if matched {
-                if let Some(rest) = remaining.strip_prefix(chunk) {
-                    remaining = rest;
-                } else {
-                    matched = false;
-                }
-            }
-        });
-        matched && remaining.is_empty()
-    }
-}
-
-impl PartialEq<&str> for LiveText {
-    fn eq(&self, other: &&str) -> bool {
-        <Self as PartialEq<str>>::eq(self, other)
-    }
-}
-
-impl PartialEq<String> for LiveText {
-    fn eq(&self, other: &String) -> bool {
-        <Self as PartialEq<str>>::eq(self, other.as_str())
-    }
-}
-
-#[derive(Clone, Default)]
 pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
     pub phase: AgentPhase,
@@ -294,26 +149,12 @@ pub struct ThreadProjection {
     pub active_window_start: u64,
     pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
     /// Advances on every durable scope update (never on ephemeral live token deltas).
-    pub durable_revision: u64,
     /// Advances when the event log changes anywhere other than its append-only tail.
     pub history_revision: u64,
     pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
-    pub live: Arc<LiveProjection>,
-}
-
-#[derive(Clone, Default)]
-pub struct LiveProjection {
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
-    pub active_generation: Option<u64>,
-    /// Advances whenever the streamed text is cleared, even if the update is coalesced.
-    pub text_revision: u64,
-    pub text: LiveText,
-    pub reasoning: LiveText,
-    pub tools: Arc<BTreeMap<String, String>>,
-    pub terminals: Arc<BTreeMap<String, Arc<VecDeque<u8>>>>,
-    pub terminal_offsets: Arc<BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Default)]
@@ -322,12 +163,6 @@ pub struct Projection {
     pub threads: BTreeMap<String, Arc<ThreadProjection>>,
     pub foreground: Option<String>,
     pub focused_views: BTreeMap<String, String>,
-}
-
-impl Projection {
-    fn thread_mut(&mut self, thread: &str) -> &mut ThreadProjection {
-        Arc::make_mut(self.threads.entry(thread.into()).or_default())
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -474,40 +309,6 @@ impl ReactiveStore {
             .collect()
     }
 
-    pub fn envelope(&self, thread: &str, envelope: LiveEnvelope) -> Result<()> {
-        self.change(|projection| {
-            let progress = matches!(
-                envelope.event,
-                LiveEvent::TokenDelta(_)
-                    | LiveEvent::ReasoningDelta(_)
-                    | LiveEvent::TurnStateChanged { .. }
-            );
-            if progress && let Some(current) = projection.threads.get(thread) {
-                let old_generation = matches!(
-                    (envelope.generation, current.live.committed_generation),
-                    (Some(generation), Some(committed)) if generation <= committed
-                );
-                if old_generation || envelope.sequence <= current.live.committed_watermark {
-                    return Ok(false);
-                }
-            }
-
-            let live = Arc::make_mut(&mut Arc::make_mut(projection).thread_mut(thread).live);
-            if progress && let Some(generation) = envelope.generation {
-                live.active_generation = live.active_generation.max(Some(generation));
-            }
-            live.apply(envelope.event);
-            Ok(true)
-        })
-    }
-
-    pub fn live(&self, thread: &str, event: LiveEvent) -> Result<()> {
-        self.change(|projection| {
-            Arc::make_mut(&mut Arc::make_mut(projection).thread_mut(thread).live).apply(event);
-            Ok(true)
-        })
-    }
-
     pub async fn bind_catalog<C, R, A, K>(&self, reader: &ScopeReader<C, R, A, K>) -> Result<()>
     where
         C: ChunkStore,
@@ -559,7 +360,6 @@ impl ReactiveStore {
         &self,
         thread: &str,
         reader: &ScopeReader<C, R, A, K>,
-        live: &LiveEventBus,
     ) -> Result<()>
     where
         C: ChunkStore,
@@ -567,17 +367,14 @@ impl ReactiveStore {
         A: AuthVerifier,
         K: ScopeKeyResolver,
     {
-        self.prepare_thread_binding(thread, reader, live)
-            .await?
-            .await
+        self.prepare_thread_binding(thread, reader).await?.await
     }
 
-    /// Publish the initial thread and return the future that owns both subscriptions.
+    /// Publish the initial thread and return the future that watches scope commits.
     pub(crate) async fn prepare_thread_binding<'a, C, R, A, K>(
         &'a self,
         thread: &str,
         reader: &'a ScopeReader<C, R, A, K>,
-        live: &LiveEventBus,
     ) -> Result<impl Future<Output = Result<()>> + 'a + use<'a, C, R, A, K>>
     where
         C: ChunkStore,
@@ -585,7 +382,6 @@ impl ReactiveStore {
         A: AuthVerifier,
         K: ScopeKeyResolver,
     {
-        let mut events = live.subscribe();
         let mut binding = ScopeBinding::new(reader).await?;
         let diffs = binding.initial_diffs().await?;
         let mut initial = ThreadProjection::default();
@@ -597,23 +393,12 @@ impl ReactiveStore {
             Ok(true)
         })?;
 
-        let thread = thread.to_owned();
+        let source = Source::Thread(thread.to_owned());
         Ok(async move {
-            let source = Source::Thread(thread.clone());
-            loop {
-                tokio::select! {
-                    head = binding.heads.recv() => {
-                        let Some(head) = head else { return Ok(()) };
-                        // Finish reading a ref head once we have taken it from the watch.
-                        self.durable(&source, &binding.diffs_at(head).await?)?;
-                    }
-                    event = events.recv_envelope() => match event {
-                        Ok(event) => self.envelope(&thread, event)?,
-                        Err(LiveRecvError::Closed) => return Ok(()),
-                        Err(LiveRecvError::Lagged(_) | LiveRecvError::Empty) => {}
-                    }
-                }
+            while let Some(head) = binding.heads.recv().await {
+                self.durable(&source, &binding.diffs_at(head).await?)?;
             }
+            Ok(())
         })
     }
 }
@@ -727,20 +512,14 @@ impl ThreadProjection {
                     self.pending_approval = state.pending_approval;
                     self.active_watches = Arc::new(state.active_watches);
                     self.active_window_start = state.active_window_start;
-                    if state.live_watermark > self.live.committed_watermark {
-                        Arc::make_mut(&mut self.live).committed_watermark = state.live_watermark;
-                    }
+                    self.committed_watermark = self.committed_watermark.max(state.live_watermark);
                 }
                 ThreadKey::Event(seq) => {
                     if let Some(value) = value {
-                        let event = decode(value)?;
-                        if matches!(
-                            event,
-                            ThreadEvent::AssistantTurn(_)
-                                | ThreadEvent::TurnCancelled
-                                | ThreadEvent::TurnFailed { .. }
-                        ) {
-                            Arc::make_mut(&mut self.live).commit_event(seq, &event);
+                        let event: ThreadEvent = decode(value)?;
+                        if let Some((generation, watermark)) = event.live_commit(seq) {
+                            self.committed_generation = self.committed_generation.max(generation);
+                            self.committed_watermark = self.committed_watermark.max(watermark);
                         }
                         if self
                             .events
@@ -775,71 +554,10 @@ impl ThreadProjection {
                 }
             }
         }
-        self.durable_revision += 1;
         Ok(())
     }
 }
 
-impl LiveProjection {
-    fn commit_event(&mut self, seq: u64, event: &ThreadEvent) {
-        let generation = match event {
-            ThreadEvent::AssistantTurn(reply) => {
-                self.committed_watermark = self
-                    .committed_watermark
-                    .max(reply.live_watermark.unwrap_or(0));
-                reply.generation
-            }
-            ThreadEvent::TurnCancelled | ThreadEvent::TurnFailed { .. } => Some(seq),
-            _ => return,
-        };
-        self.committed_generation = self.committed_generation.max(generation);
-        if !matches!((generation, self.active_generation), (Some(committed), Some(active)) if committed < active)
-        {
-            self.clear_text();
-            if !self.tools.is_empty() {
-                self.tools = Arc::default();
-            }
-        }
-    }
-
-    fn apply(&mut self, event: LiveEvent) {
-        match event {
-            LiveEvent::TokenDelta(text) => self.text.push_str(&text),
-            LiveEvent::ReasoningDelta(text) => self.reasoning.push_str(&text),
-            LiveEvent::ToolProgress { call_id, message } => {
-                Arc::make_mut(&mut self.tools).insert(call_id, message);
-            }
-            LiveEvent::TerminalChunk { terminal, data } => {
-                let offset = Arc::make_mut(&mut self.terminal_offsets)
-                    .entry(terminal.clone())
-                    .or_default();
-                *offset = offset.saturating_add(data.len() as u64);
-                let buffer = Arc::make_mut(&mut self.terminals)
-                    .entry(terminal)
-                    .or_default();
-                if data.len() >= TERMINAL_BUFFER_LIMIT {
-                    let tail = data[data.len() - TERMINAL_BUFFER_LIMIT..].to_vec();
-                    *buffer = Arc::new(tail.into());
-                } else {
-                    let bytes = Arc::make_mut(buffer);
-                    let discard = (bytes.len() + data.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
-                    bytes.drain(..discard);
-                    bytes.extend(data);
-                }
-            }
-            LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => self.clear_text(),
-            LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
-        }
-    }
-
-    fn clear_text(&mut self) {
-        self.text_revision += 1;
-        self.text.clear();
-        self.reasoning.clear();
-    }
-}
-
-/// The initial rows and subsequent diffs share the same starting snapshot.
 struct ScopeBinding<'a, C, R, A, K> {
     reader: &'a ScopeReader<C, R, A, K>,
     snapshot: ScopeSnapshot,
@@ -921,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn revisions_distinguish_appends_from_coalesced_history_and_text_rewrites() {
+    fn history_revision_tracks_backfills_and_deletions() {
         let store = ReactiveStore::default();
         let source = Source::Thread("thread".into());
         let event = |seq| put(event_key(seq), &ThreadEvent::ThreadSignal(seq.into()));
@@ -932,36 +650,17 @@ mod tests {
         store
             .durable(&source, &[KeyDiff::Delete { key: event_key(2) }, event(5)])
             .unwrap();
-        let before = store.snapshot().threads["thread"].clone();
-        assert_eq!(before.history_revision, 2);
-
-        store
-            .live("thread", LiveEvent::TokenDelta("old".into()))
-            .unwrap();
-        store
-            .live(
-                "thread",
-                LiveEvent::TurnStateChanged {
-                    phase: "running_llm".into(),
-                },
-            )
-            .unwrap();
-        store
-            .live("thread", LiveEvent::TokenDelta("new".into()))
-            .unwrap();
-        let after = store.snapshot().threads["thread"].clone();
-        assert_eq!(after.live.text_revision, before.live.text_revision + 1);
-        assert_eq!(after.live.text, "new");
-        assert_eq!(after.history_revision, before.history_revision);
-        assert!(Arc::ptr_eq(&after.active_watches, &before.active_watches));
-        assert!(Arc::ptr_eq(&after.events, &before.events));
+        assert_eq!(store.snapshot().threads["thread"].history_revision, 2);
     }
 
     #[tokio::test]
     async fn peer_path_changes_share_threads_and_prefer_the_latest_live_session() {
         let store = ReactiveStore::default();
         store
-            .live("thread", LiveEvent::TokenDelta("text".into()))
+            .durable(
+                &Source::Thread("thread".into()),
+                &[put(STATE, &AgentState::default())],
+            )
             .unwrap();
         let bindings = Arc::new(PeerPathBindings::new(store.clone()));
         let peer = octoii_tunnel::Keypair::generate().peer_id();
@@ -1098,8 +797,8 @@ mod tests {
         assert_eq!(thread.pending_approval.as_ref().unwrap().id, "ask-1");
         assert_eq!(thread.active_watches["timer"].reason, "Check status");
         assert_eq!(thread.active_window_start, 7);
-        assert_eq!(thread.live.committed_generation, Some(8));
-        assert_eq!(thread.live.committed_watermark, 15);
+        assert_eq!(thread.committed_generation, Some(8));
+        assert_eq!(thread.committed_watermark, 15);
         assert!(
             matches!(thread.events[&9].as_ref(), ThreadEvent::AssistantTurn(reply) if reply.text == "Committed")
         );
@@ -1156,115 +855,10 @@ mod tests {
         assert!(thread.views.is_empty());
     }
 
-    #[test]
-    fn live_updates_share_untouched_threads_catalog_and_terminal_buffers() {
-        let store = ReactiveStore::default();
-        store
-            .live("other", LiveEvent::TokenDelta("other".into()))
-            .unwrap();
-        let terminal_event = |name: &str, data| LiveEvent::TerminalChunk {
-            terminal: name.into(),
-            data,
-        };
-        let mut oversized = vec![b'x'; TERMINAL_BUFFER_LIMIT + 1];
-        oversized[0] = b'y';
-        store
-            .live("thread", terminal_event("busy", oversized))
-            .unwrap();
-        store
-            .live("thread", terminal_event("idle", b"idle".to_vec()))
-            .unwrap();
-        let initial = store.snapshot();
-        let mut receiver = store.subscribe();
-
-        store
-            .envelope(
-                "thread",
-                LiveEnvelope {
-                    sequence: 1,
-                    generation: Some(4),
-                    event: LiveEvent::TokenDelta("token".into()),
-                },
-            )
-            .unwrap();
-
-        assert!(receiver.has_changed().unwrap());
-        let text = receiver.borrow_and_update().clone();
-        assert!(Arc::ptr_eq(&text, &store.snapshot()));
-        assert!(Arc::ptr_eq(&initial.catalog, &text.catalog));
-        assert!(Arc::ptr_eq(
-            &initial.threads["other"],
-            &text.threads["other"]
-        ));
-        let first_thread = &initial.threads["thread"];
-        let text_thread = &text.threads["thread"];
-        assert!(!Arc::ptr_eq(first_thread, text_thread));
-        assert!(first_thread.live.text.is_empty());
-        assert_eq!(text_thread.live.text, "token");
-        assert!(Arc::ptr_eq(&first_thread.events, &text_thread.events));
-        assert!(Arc::ptr_eq(&first_thread.views, &text_thread.views));
-        assert_eq!(text_thread.live.active_generation, Some(4));
-        for id in ["busy", "idle"] {
-            assert!(Arc::ptr_eq(
-                &first_thread.live.terminals[id],
-                &text_thread.live.terminals[id]
-            ));
-        }
-        assert_eq!(
-            text_thread.live.terminals["busy"].len(),
-            TERMINAL_BUFFER_LIMIT
-        );
-        assert!(
-            text_thread.live.terminals["busy"]
-                .iter()
-                .all(|byte| *byte == b'x')
-        );
-
-        store
-            .envelope(
-                "thread",
-                LiveEnvelope {
-                    sequence: 2,
-                    generation: None,
-                    event: terminal_event("busy", b"tail".to_vec()),
-                },
-            )
-            .unwrap();
-
-        assert!(receiver.has_changed().unwrap());
-        let terminal = receiver.borrow_and_update().clone();
-        assert!(Arc::ptr_eq(&terminal, &store.snapshot()));
-        assert!(Arc::ptr_eq(&text.catalog, &terminal.catalog));
-        assert!(Arc::ptr_eq(
-            &text.threads["other"],
-            &terminal.threads["other"]
-        ));
-        let terminal_thread = &terminal.threads["thread"];
-        assert!(!Arc::ptr_eq(text_thread, terminal_thread));
-        assert!(Arc::ptr_eq(
-            &text_thread.live.terminals["idle"],
-            &terminal_thread.live.terminals["idle"]
-        ));
-        let previous = &text_thread.live.terminals["busy"];
-        let updated = &terminal_thread.live.terminals["busy"];
-        assert!(!Arc::ptr_eq(previous, updated));
-        assert_eq!(updated.len(), TERMINAL_BUFFER_LIMIT);
-        assert_eq!(previous.back(), Some(&b'x'));
-        assert!(
-            updated
-                .iter()
-                .skip(TERMINAL_BUFFER_LIMIT - 4)
-                .copied()
-                .eq(*b"tail")
-        );
-        assert_eq!(terminal_thread.live.text, "token");
-    }
-
     #[tokio::test]
     async fn prepared_binding_projects_initial_data_and_consumes_queued_changes() {
         use crate::{LocalProfile, NewThread};
         use siphon_store::Durability;
-        use std::{num::NonZeroUsize, time::Duration};
 
         let directory = tempfile::tempdir().unwrap();
         let profile = LocalProfile::init(directory.path()).await.unwrap();
@@ -1279,11 +873,10 @@ mod tests {
             .unwrap();
         let scope = profile.scope(summary.scope_id).unwrap();
         let store = ReactiveStore::default();
-        let live = LiveEventBus::new(NonZeroUsize::MIN);
         let mut updates = store.subscribe();
         {
             let binding = store
-                .prepare_thread_binding(&summary.id, scope.reader(), &live)
+                .prepare_thread_binding(&summary.id, scope.reader())
                 .await
                 .unwrap();
             let mut metadata = store.snapshot().threads[&summary.id].meta.clone().unwrap();
@@ -1293,13 +886,12 @@ mod tests {
             let at = profile.commit_time(tx.snapshot()).unwrap();
             tx.put(META, encode(&metadata).unwrap());
             scope.commit(tx, at, Durability::FullSync).await.unwrap();
-            live.publish(LiveEvent::ReasoningDelta("Live".into()));
 
             let observe = async {
                 loop {
                     let snapshot = updates.borrow_and_update().clone();
                     let thread = &snapshot.threads[&summary.id];
-                    if thread.meta.as_ref() == Some(&metadata) && thread.live.reasoning == "Live" {
+                    if thread.meta.as_ref() == Some(&metadata) {
                         break;
                     }
                     updates.changed().await.unwrap();
@@ -1313,7 +905,6 @@ mod tests {
         store.focus_thread(Some(summary.id.clone())).unwrap();
         store.focus_view(summary.id.clone(), "view".into()).unwrap();
         store.remove_thread(&summary.id).unwrap();
-        live.publish(LiveEvent::TokenDelta("After cancellation".into()));
         let removed = store.snapshot();
         assert!(!removed.threads.contains_key(&summary.id));
         assert!(!removed.focused_views.contains_key(&summary.id));
@@ -1321,33 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn durable_and_live_updates_share_one_stream_without_stealing_focus() {
+    fn durable_diffs_preserve_device_local_focus() {
         let mac = ReactiveStore::default();
         let phone = ReactiveStore::default();
         mac.focus_thread(Some("a".into())).unwrap();
         mac.focus_view("a".into(), "local".into()).unwrap();
         phone.focus_thread(Some("b".into())).unwrap();
-        let mut receiver = mac.subscribe();
-        mac.live("b", LiveEvent::TokenDelta("streaming".into()))
-            .unwrap();
-        mac.live(
-            "b",
-            LiveEvent::TerminalChunk {
-                terminal: "pty".into(),
-                data: b"output".to_vec(),
-            },
-        )
-        .unwrap();
-        mac.live(
-            "b",
-            LiveEvent::ViewTouched {
-                id: "foreign".into(),
-                revision: 1,
-            },
-        )
-        .unwrap();
-        assert!(receiver.has_changed().unwrap());
-        receiver.borrow_and_update();
         let event = ThreadEvent::AssistantTurn(LlmResponse {
             text: "committed".into(),
             ..Default::default()
@@ -1361,69 +931,14 @@ mod tests {
         let state = mac.snapshot();
         assert_eq!(state.foreground.as_deref(), Some("a"));
         assert_eq!(state.focused_views["a"], "local");
-        assert!(state.threads["b"].live.text.is_empty());
         assert_eq!(state.threads["b"].events.len(), 1);
-        assert_eq!(state.threads["b"].live.terminals["pty"].as_ref(), b"output");
         assert_eq!(phone.snapshot().foreground.as_deref(), Some("b"));
     }
     #[test]
-    fn committed_watermarks_drop_late_tokens_and_catalog_search_tracks_diffs() {
+    fn catalog_search_tracks_diffs() {
         use octoii_core::catalog::{ThreadStatus, ThreadSummary, thread_key};
         use siphon_store::{HlcTimestamp, ScopeId};
         let store = ReactiveStore::default();
-        let reply = ThreadEvent::AssistantTurn(LlmResponse {
-            text: "whole".into(),
-            live_watermark: Some(10),
-            ..Default::default()
-        });
-        store
-            .durable(
-                &Source::Thread("t".into()),
-                &[KeyDiff::Put {
-                    key: event_key(1),
-                    value: encode(&reply).unwrap(),
-                }],
-            )
-            .unwrap();
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    generation: None,
-                    sequence: 9,
-                    event: LiveEvent::TokenDelta("stale".into()),
-                },
-            )
-            .unwrap();
-        assert!(store.snapshot().threads["t"].live.text.is_empty());
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    generation: None,
-                    sequence: 11,
-                    event: LiveEvent::TokenDelta("next".into()),
-                },
-            )
-            .unwrap();
-        assert_eq!(store.snapshot().threads["t"].live.text, "next");
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    generation: None,
-                    sequence: 8,
-                    event: LiveEvent::TerminalChunk {
-                        terminal: "terminal".into(),
-                        data: b"independent".to_vec(),
-                    },
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            store.snapshot().threads["t"].live.terminals["terminal"].as_ref(),
-            b"independent"
-        );
         let summary = ThreadSummary {
             id: "t".into(),
             scope_id: ScopeId([1; 16]),
@@ -1462,114 +977,38 @@ mod tests {
         assert!(store.search("searchable").unwrap().is_empty());
     }
     #[test]
-    fn cancelled_generations_cannot_revive_streaming_and_late_commits_preserve_new_turns() {
+    fn live_tokens_never_notify_durable_readers() {
+        use octoii_core::stream::{LiveEvent, LiveEventBus};
+        use std::num::NonZeroUsize;
+
         let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
         store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    sequence: 1,
-                    generation: Some(0),
-                    event: LiveEvent::TokenDelta("old".into()),
-                },
-            )
+            .durable(&source, &[put(STATE, &AgentState::default())])
             .unwrap();
-        store
-            .durable(
-                &Source::Thread("t".into()),
-                &[KeyDiff::Put {
-                    key: event_key(2),
-                    value: encode(&ThreadEvent::TurnCancelled).unwrap(),
-                }],
-            )
-            .unwrap();
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    sequence: 2,
-                    generation: Some(0),
-                    event: LiveEvent::TokenDelta("late old".into()),
-                },
-            )
-            .unwrap();
-        assert!(store.snapshot().threads["t"].live.text.is_empty());
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    sequence: 3,
-                    generation: Some(3),
-                    event: LiveEvent::TurnStateChanged {
-                        phase: "running_llm".into(),
-                    },
-                },
-            )
-            .unwrap();
-        store
-            .envelope(
-                "t",
-                LiveEnvelope {
-                    sequence: 4,
-                    generation: Some(3),
-                    event: LiveEvent::TokenDelta("new".into()),
-                },
-            )
-            .unwrap();
-        let old = ThreadEvent::AssistantTurn(LlmResponse {
-            text: "old committed".into(),
-            generation: Some(0),
-            live_watermark: Some(1),
-            ..Default::default()
+        let before = store.snapshot();
+        let updates = store.subscribe();
+        let live = LiveEventBus::new(NonZeroUsize::MIN).for_generation(2);
+        for _ in 0..1000 {
+            live.publish(LiveEvent::TokenDelta("λ".into()));
+        }
+        let subscription = live.subscribe_with_snapshot();
+        assert_eq!(subscription.snapshot.text, "λ".repeat(1000));
+        assert!(!updates.has_changed().unwrap());
+        assert!(Arc::ptr_eq(&before, &store.snapshot()));
+
+        let reply = ThreadEvent::AssistantTurn(LlmResponse {
+            text: subscription.snapshot.text,
+            generation: Some(2),
+            live_watermark: Some(subscription.snapshot.sequence),
+            ..LlmResponse::default()
         });
         store
-            .durable(
-                &Source::Thread("t".into()),
-                &[KeyDiff::Put {
-                    key: event_key(1),
-                    value: encode(&old).unwrap(),
-                }],
-            )
+            .durable(&source, &[put(event_key(3), &reply)])
             .unwrap();
-        assert_eq!(store.snapshot().threads["t"].live.text, "new");
-    }
-
-    #[test]
-    fn live_text_streams_in_o1_without_bumping_durable_revision() {
-        let store = ReactiveStore::default();
-        store
-            .durable(
-                &Source::Thread("t".into()),
-                &[KeyDiff::Put {
-                    key: event_key(1),
-                    value: encode(&ThreadEvent::TurnCancelled).unwrap(),
-                }],
-            )
-            .unwrap();
-        let initial = store.snapshot();
-        let initial_durable = initial.threads["t"].durable_revision;
-        assert_eq!(initial_durable, 1);
-
-        for index in 0..2_000 {
-            let chunk = if index % 2 == 0 { "αβ" } else { " " };
-            store
-                .live("t", LiveEvent::TokenDelta(chunk.into()))
-                .unwrap();
-        }
-        let after = store.snapshot();
-        assert_eq!(after.threads["t"].durable_revision, initial_durable);
-        assert!(!Arc::ptr_eq(
-            &initial.threads["t"].live,
-            &after.threads["t"].live
-        ));
-        assert_eq!(after.threads["t"].live.text.len(), 1_000 * ("αβ".len() + 1));
-
-        let mut tail = String::new();
-        let offset = after.threads["t"].live.text.len() - ("αβ".len() + 1);
-        after.threads["t"]
-            .live
-            .text
-            .for_each_since(offset, |chunk| tail.push_str(chunk));
-        assert_eq!(tail, "αβ ");
+        assert!(updates.has_changed().unwrap());
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.threads["thread"].committed_generation, Some(2));
+        assert_eq!(snapshot.threads["thread"].committed_watermark, 1000);
     }
 }

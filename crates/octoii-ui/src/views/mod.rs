@@ -245,7 +245,7 @@ pub(super) fn selectable_row(content: El) -> El {
 pub(super) fn committed_generation(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<u64> {
     app.data
         .thread(r, thread)
-        .and_then(|thread| thread.live.committed_generation)
+        .and_then(|thread| thread.committed_generation)
 }
 
 pub(super) fn query<K, T, E, F, Fut>(

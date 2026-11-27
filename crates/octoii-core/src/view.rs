@@ -334,6 +334,12 @@ pub mod blob_cap {
     }
 }
 
+pub const VIEW_SCHEME: &str = "octoii-view://";
+pub const THREAD_SCHEME: &str = "octoii-thread://";
+pub const FILE_SCHEME: &str = "octoii-file://";
+
+/// A reference to a durable view or thread. IDs use one or more ASCII letters,
+/// digits, hyphens, or underscores. Use the parsers to validate external input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CardRef {
     InlineView(ViewId),
@@ -345,36 +351,103 @@ pub enum CardRef {
 #[error("invalid Octoii card reference")]
 pub struct InvalidCard;
 
+impl CardRef {
+    pub fn from_url(url: &str) -> Option<Self> {
+        if let Some(id) = url.strip_prefix(VIEW_SCHEME).filter(|id| is_card_id(id)) {
+            return Some(Self::InlineView(id.into()));
+        }
+        let id = url
+            .strip_prefix(THREAD_SCHEME)
+            .filter(|id| is_card_id(id))?;
+        Some(Self::Thread(id.into()))
+    }
+
+    pub fn from_directive(
+        name: &str,
+        attrs: &[(impl AsRef<str>, impl AsRef<str>)],
+    ) -> Option<Self> {
+        if name != "view" {
+            return None;
+        }
+        let mut ids = attrs
+            .iter()
+            .filter(|(key, _)| key.as_ref() == "id")
+            .map(|(_, value)| value.as_ref());
+        let id = ids.next()?;
+        (is_card_id(id) && ids.next().is_none()).then(|| Self::BlockView(id.into()))
+    }
+
+    fn url_parts(&self) -> (&'static str, &str) {
+        match self {
+            Self::InlineView(id) | Self::BlockView(id) => (VIEW_SCHEME, id),
+            Self::Thread(id) => (THREAD_SCHEME, id),
+        }
+    }
+
+    /// The link destination for this card. A block view links to the same view as an inline view.
+    pub fn url(&self) -> String {
+        let (scheme, id) = self.url_parts();
+        format!("{scheme}{id}")
+    }
+
+    /// Formats a Markdown link with a literal, single-line label and a valid card ID.
+    pub fn markdown_link(&self, label: &str) -> String {
+        let (scheme, id) = self.url_parts();
+        let mut link = String::with_capacity(label.len() + scheme.len() + id.len() + 4);
+        link.push('[');
+        for character in label.chars() {
+            if matches!(
+                character,
+                '\\' | '[' | ']' | '`' | '*' | '_' | '~' | '&' | '<' | '>' | '$' | '|'
+            ) {
+                link.push('\\');
+            }
+            link.push(if character.is_control() {
+                ' '
+            } else {
+                character
+            });
+        }
+        link.push_str("](");
+        link.push_str(scheme);
+        link.push_str(id);
+        link.push(')');
+        link
+    }
+}
+
+fn is_card_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+const BLOCK_VIEW_OPEN: &str = ":::view{id=";
+const BLOCK_VIEW_CLOSE: &str = "}\n:::";
+
 impl FromStr for CardRef {
     type Err = InvalidCard;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (name, id) = text.split_once("{id=").ok_or(InvalidCard)?;
-        let id = id.strip_suffix('}').ok_or(InvalidCard)?;
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(InvalidCard);
+        if let Some(card) = Self::from_url(text) {
+            return Ok(card);
         }
-        match name {
-            ":view" => Ok(Self::InlineView(id.into())),
-            "::view" => Ok(Self::BlockView(id.into())),
-            ":thread" => Ok(Self::Thread(id.into())),
-            _ => Err(InvalidCard),
-        }
+        let id = text
+            .strip_prefix(BLOCK_VIEW_OPEN)
+            .and_then(|body| body.strip_suffix(BLOCK_VIEW_CLOSE))
+            .ok_or(InvalidCard)?;
+        Self::from_directive("view", &[("id", id)]).ok_or(InvalidCard)
     }
 }
 
 impl fmt::Display for CardRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (prefix, id) = match self {
-            Self::InlineView(id) => (":view", id),
-            Self::BlockView(id) => ("::view", id),
-            Self::Thread(id) => (":thread", id),
-        };
-        write!(formatter, "{prefix}{{id={id}}}")
+        if let Self::BlockView(id) = self {
+            return write!(formatter, "{BLOCK_VIEW_OPEN}{id}{BLOCK_VIEW_CLOSE}");
+        }
+        let (scheme, id) = self.url_parts();
+        write!(formatter, "{scheme}{id}")
     }
 }
 
@@ -385,14 +458,49 @@ mod tests {
 
     #[test]
     fn cards_round_trip_through_the_three_grammar_forms() {
-        for card in [":view{id=a}", "::view{id=b-2}", ":thread{id=c_3}"] {
-            assert_eq!(card.parse::<CardRef>().unwrap().to_string(), card);
+        for (card, source) in [
+            (CardRef::InlineView("A1".into()), "octoii-view://A1"),
+            (CardRef::BlockView("b-2".into()), ":::view{id=b-2}\n:::"),
+            (CardRef::Thread("c_3".into()), "octoii-thread://c_3"),
+        ] {
+            assert_eq!(card.to_string(), source);
+            assert_eq!(source.parse::<CardRef>(), Ok(card));
         }
+        assert_eq!(CardRef::BlockView("b-2".into()).url(), "octoii-view://b-2");
+    }
+
+    #[test]
+    fn card_urls_and_directives_validate_ids() {
+        for id in ["", "a b", "a\n", "a/b", "a?x", "a#x", "a%20", "é", "a:b"] {
+            assert_eq!(CardRef::from_url(&format!("{VIEW_SCHEME}{id}")), None);
+            assert_eq!(CardRef::from_url(&format!("{THREAD_SCHEME}{id}")), None);
+            assert_eq!(CardRef::from_directive("view", &[("id", id)]), None);
+        }
+        assert_eq!(
+            CardRef::from_directive("view", &[("id", "a-2_B"), ("title", "Title")]),
+            Some(CardRef::BlockView("a-2_B".into()))
+        );
+        assert_eq!(CardRef::from_directive("thread", &[("id", "a")]), None);
+        assert_eq!(CardRef::from_directive("view", &[("title", "a")]), None);
+        assert_eq!(
+            CardRef::from_directive("view", &[("id", "a"), ("id", "b")]),
+            None
+        );
+    }
+
+    #[test]
+    fn card_parser_rejects_noncanonical_forms() {
         for card in [
-            ":view{id=}",
-            ":view{id=a}suffix",
-            ":view{id=a b}",
-            "::thread{id=c}",
+            ":view{id=a}",
+            "::view{id=a}",
+            ":thread{id=a}",
+            ":::view{id=a}",
+            ":::view{id=a}\nbody\n:::",
+            ":::view{id=a}\n:::\n",
+            " octoii-view://a",
+            "OCTOII-view://a",
+            "octoii-file://a",
+            "[a](octoii-view://a)",
         ] {
             assert_eq!(card.parse::<CardRef>(), Err(InvalidCard));
         }
