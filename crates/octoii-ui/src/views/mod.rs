@@ -128,11 +128,11 @@ fn durable_content(
     id: &str,
     mut render: impl FnMut(&mut BuildCx<'_>, &DurableView) -> El + 'static,
 ) -> View {
-    let projection = app.data.threads.read_only().row(thread.to_owned());
+    let thread = thread.to_owned();
     let view_id = id.to_owned();
     keyed(
         move |r| {
-            DurableSelection(projection.with(r, |thread| {
+            DurableSelection(r.with_row(app.data.threads, &thread, |thread| {
                 thread.and_then(|thread| thread.views.get(&view_id).cloned())
             }))
         },
@@ -295,7 +295,7 @@ pub(super) fn code(label: impl IntoText) -> El {
 
 pub(super) fn source_code(label: impl IntoText, app: App) -> El {
     code(label).style_with(move |r, style| {
-        let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
+        let size = r.get(app.appearance.theme.code_font_size());
         style.text_size(f32::from(size))
     })
 }
@@ -472,7 +472,7 @@ pub(super) fn index_view(
             let thread = thread.clone();
             let select = select.clone();
             button(
-                bind(move |r| label.read(r).unwrap_or_default()),
+                bind(move |r| r.try_get(label).unwrap_or_default()),
                 ControlSize::Md,
                 Variant::Ghost,
             )

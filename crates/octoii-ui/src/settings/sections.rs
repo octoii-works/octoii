@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use octara::prelude::*;
 use octara_kit::{
-    ButtonVariant, Size as ControlSize, button, headless::Choice, text_area, text_field,
+    ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
+    headless::{Choice, Selection},
+    text_area, text_field,
 };
 use octoii_runtime::PeerTunnelConfig;
 
@@ -12,7 +14,7 @@ use crate::{
     App, LaunchAgentAction,
     design::{
         controls::{compact_setting_row, setting_list, surface_control},
-        popups::{ComboboxOptions, combobox},
+        popups::{choice_details, picker_popup},
         surface::section_heading,
         tokens::{RADIUS_SM, SPACE_2, SPACE_3},
     },
@@ -45,7 +47,7 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
                 .placeholder("provider/model"),
         )
         .child(each(names, move |_, _, row| {
-            text(bind(move |r| row.read(r).unwrap_or_default()))
+            text(bind(move |r| r.try_get(row).unwrap_or_default()))
                 .text_size(13.0)
                 .text_color(ColorToken::TextMuted)
         }))
@@ -103,13 +105,13 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
     combobox(
         "workspace-picker",
         "Workspace",
-        choice,
+        Selection::Single(choice),
         options,
-        ComboboxOptions {
-            placeholder: "Search workspaces…",
-            width: None,
-        },
+        ComboboxOptions::default()
+            .placeholder("Search workspaces…")
+            .popup(picker_popup().width(260.0)),
         |label| button("Workspace", ControlSize::Md, ButtonVariant::Secondary).label(label),
+        choice_details(choice),
     )
 }
 
@@ -129,11 +131,8 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
         .child(section_heading("Workspaces"))
         .child(each(list, move |_, _, entry| {
             text(bind(move |r| {
-                entry.with(r, |value| {
-                    value
-                        .map(|w| format!("{}  ·  {}", w.name, w.root_path))
-                        .unwrap_or_default()
-                })
+                r.try_with(entry, |w| format!("{}  ·  {}", w.name, w.root_path))
+                    .unwrap_or_default()
             }))
             .text_size(13.0)
             .text_color(ColorToken::TextMuted)
@@ -251,7 +250,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
         .gap(SPACE_3)
         .child(section_heading("Paired devices"))
         .child(each(devices, move |b, _, entry| {
-            let device = b.memo(move |r| entry.read(r));
+            let device = b.memo(move |r| r.try_get(entry));
             row()
                 .gap(SPACE_2)
                 .align(AlignItems::Center)

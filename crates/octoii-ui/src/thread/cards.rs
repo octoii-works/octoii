@@ -3,7 +3,8 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button, headless::DisclosureState, icon_button, parts::button_part,
+    ButtonVariant, PopupOptions, Size, button, headless::DisclosureState, icon_button,
+    parts::button_part, popover,
 };
 use octoii_core::view::{
     DurableView, SurfaceContent, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef,
@@ -15,7 +16,6 @@ use crate::{
     design::{
         disclosure::disclosure_branch,
         keyed_by,
-        popups::popover,
         surface::{hairline_divider, popover_frame},
         tokens::{SPACE_1, SPACE_2},
     },
@@ -107,13 +107,13 @@ impl CardHeader {
 }
 
 pub(crate) fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
-    let projection = app.data.threads.read_only().row(thread.to_owned());
+    let projection = b.row_signal(app.data.threads, thread.to_owned());
     let read_id = id.to_owned();
     let header = b.memo(move |r| {
-        projection.with(r, |thread| {
-            let view = thread.and_then(|thread| thread.views.get(&read_id));
-            CardHeader::new(view.map(AsRef::as_ref), &read_id)
+        r.try_with(projection, |thread| {
+            CardHeader::new(thread.views.get(&read_id).map(AsRef::as_ref), &read_id)
         })
+        .unwrap_or_else(|| CardHeader::new(None, &read_id))
     });
     let expanded = b.signal(None::<bool>);
     let open = b.binding(
@@ -279,16 +279,13 @@ pub(super) fn inline_peek(app: App, thread: &str, peek: Signal<Option<PeekTarget
             let (title, preview) = match target {
                 PeekTarget::View(id) => {
                     let read_id = id.clone();
-                    let projection = app.data.threads.read_only().row(thread.clone());
+                    let projection = b.row_signal(app.data.threads, thread.clone());
                     let title = text(move |r: &mut ReadCx<'_>| {
-                        projection.with(r, |thread| {
-                            thread
-                                .and_then(|thread| thread.views.get(&read_id))
-                                .map_or_else(
-                                    || format!("View {read_id}"),
-                                    |view| view.title.clone(),
-                                )
+                        r.try_with(projection, |thread| {
+                            thread.views.get(&read_id).map(|view| view.title.clone())
                         })
+                        .flatten()
+                        .unwrap_or_else(|| format!("View {read_id}"))
                     });
                     (title, views::inline_view(b, app, &thread, id))
                 }
@@ -379,9 +376,10 @@ pub(super) fn reference_chip(
         .clone()
         .unwrap_or_else(|| format!("View {}", reference.view_id));
     popover(
+        b,
         &format!("message-view-ref-{seq}-{index}"),
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
             let view_id = reference.view_id.clone();

@@ -35,12 +35,12 @@ octoii-ai = "0.0.2"
 octoii-tunnel = "0.0.1"
 
 # Platform-agnostic UI and native host
-octara = "0.0.5"
-octara-kit = "0.0.5"
-octara-icons = "0.0.5"
-octara-host-native = "0.0.5"
-octara-inspect = "0.0.5"
-octara-markdown = { version = "0.0.5", features = ["highlight", "math", "media", "composer"] }
+octara = "0.0.7"
+octara-kit = "0.0.7"
+octara-icons = "0.0.7"
+octara-host-native = "0.0.7"
+octara-inspect = "0.0.7"
+octara-markdown = { version = "0.0.7", features = ["highlight", "math", "media", "composer"] }
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
@@ -78,4 +78,7 @@ all = "warn"
 
 # Keep the macOS desktop test binary within the compact unwind section's 16 MiB limit.
 [profile.test.package.octoii-ui]
+opt-level = 1
+
+[profile.test.package.octoii-desktop]
 opt-level = 1

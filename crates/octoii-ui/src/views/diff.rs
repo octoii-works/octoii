@@ -6,11 +6,9 @@ use std::{fmt, sync::Arc};
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, PopupOptions, Size as ControlSize, button,
-    headless::{DialogState, DisclosureState},
-    icon_button,
-    parts::button_part,
-    separator, text_area, text_field,
+    ButtonVariant as Variant, DialogOptions, Size as ControlSize, button, dialog,
+    headless::DisclosureState, icon_button, parts::button_part, popover, separator, text_area,
+    text_field,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_runtime::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
@@ -22,8 +20,7 @@ use super::{
 use crate::{
     App,
     design::{
-        modal::modal,
-        popups::{picker_option, picker_popover},
+        popups::{picker_option, picker_popup},
         surface::picker_trigger,
     },
     panel::TabKey,
@@ -269,11 +266,11 @@ fn scope_menu(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let trigger = picker_trigger(None, label, Variant::Ghost)
         .label("Change scope")
         .a11y_value(label);
-    picker_popover(
+    popover(
         b,
         "panel-diff-scope",
         open.into(),
-        PopupOptions::default()
+        picker_popup()
             .placement(Placement::BELOW.fit(true))
             .min_width(160.0),
         trigger,
@@ -493,7 +490,7 @@ fn diff_file(
                         ..VirtualOptions::default()
                     },
                     move |b, index, value| {
-                        let Some(value) = b.read(|r| value.read(r)) else {
+                        let Some(value) = b.read(|r| r.try_get(value)) else {
                             return el();
                         };
                         diff_row(value, *index, &reader)
@@ -539,7 +536,7 @@ fn diff_file_inline(b: &mut BuildCx<'_>, app: App, diff: Arc<WorkspaceDiff>, ind
                 ..VirtualOptions::default()
             },
             move |b, line_index, row| {
-                let Some(painted) = b.read(|r| row.read(r)) else {
+                let Some(painted) = b.read(|r| r.try_get(row)) else {
                     return el();
                 };
                 let line = &diff.files[index].lines[*line_index];
@@ -738,9 +735,8 @@ fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El
                 .child(
                     source_code(
                         bind(move |r| {
-                            if r.with(app.appearance.theme, |theme| {
-                                theme.diff_markers == DiffMarkers::PlusMinus
-                            }) {
+                            if r.get(app.appearance.theme.diff_markers()) == DiffMarkers::PlusMinus
+                            {
                                 sign
                             } else {
                                 ""
@@ -769,9 +765,7 @@ fn diff_tint(
     amount: f32,
 ) -> StylePatch {
     if matches!(color, DIFF_ADDED | DIFF_REMOVED)
-        && r.with(app.appearance.theme, |theme| {
-            theme.diff_markers == DiffMarkers::Color
-        })
+        && r.get(app.appearance.theme.diff_markers()) == DiffMarkers::Color
     {
         style.bg(ColorToken::Surface.mix(color, amount))
     } else {
@@ -875,10 +869,11 @@ fn diff_actions(
                         }),
                 ),
         )
-        .child(modal(
+        .child(dialog(
             "panel-revert-dialog",
             "Revert changes?",
-            DialogState::controlled(revert_confirmation.into()),
+            revert_confirmation.into(),
+            DialogOptions::default(),
             move |b| {
                 let path = revert_path.files[b.sample(selected)].path.clone();
                 let thread = revert_thread.clone();
@@ -903,10 +898,11 @@ fn diff_actions(
                     )
             },
         ))
-        .child(modal(
+        .child(dialog(
             "panel-commit-dialog",
             "Commit uncommitted changes",
-            DialogState::controlled(commit_editor.into()),
+            commit_editor.into(),
+            DialogOptions::default(),
             move |_| {
                 let thread = commit_thread.clone();
                 let submit = move |w: &mut WriteCx<'_>| {

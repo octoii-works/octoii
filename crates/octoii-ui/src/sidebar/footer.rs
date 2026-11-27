@@ -1,14 +1,13 @@
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{headless::PopoverState, icon_button};
+use octara_kit::{PopupOptions, icon_button, popover};
 use octoii_runtime::reactive::PeerPath;
 
 use crate::{
     App, Section,
     design::{
         controls::{nav_row, quiet_text},
-        popups::popover,
-        surface::popover_frame,
+        surface::popover_style,
         tokens::{SPACE_2, SPACE_3},
     },
 };
@@ -34,9 +33,10 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
 fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
     popover(
+        b,
         "sidebar-tools",
         open.into(),
-        Placement::ABOVE.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
         icon_button(icons::ELLIPSIS, "More sidebar tools")
             .size(24.0)
             .text_color(ColorToken::TextMuted),
@@ -88,49 +88,47 @@ fn action(glyph: icons::LucideIcon, label: &'static str) -> El {
 
 fn peers(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
-    let state = PopoverState::controlled(open.into())
-        .focus_trap(FocusTrapFeatures::INITIAL_FOCUS | FocusTrapFeatures::RESTORE_FOCUS);
-    let trigger = state.button(
-        nav_row(
-            row()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(el().size(6.0).shrink(0.0).rounded(3.0).a11y_hidden().bg(
-                    move |r: &mut ReadCx<'_>| {
-                        if r.with(app.data.daemon, Option::is_some) {
-                            ColorToken::Success
-                        } else {
-                            ColorToken::TextMuted
-                        }
-                    },
-                ))
-                .child(
-                    quiet_text(move |r: &mut ReadCx<'_>| {
-                        let daemon = if r.with(app.data.daemon, Option::is_some) {
-                            "Daemon"
-                        } else {
-                            "Runtime"
-                        };
-                        let peers = r.with(app.data.catalog, |catalog| catalog.peer_paths.len());
-                        let noun = if peers == 1 { "peer" } else { "peers" };
-                        format!("{daemon} · {peers} {noun}")
-                    })
-                    .text_overflow(TextOverflow::Ellipsis),
-                ),
-        )
-        .min_w(0.0)
-        .grow(1.0)
-        .test_id("sidebar-peers")
-        .label("Daemon and peers"),
-    );
-    state.overlay(
+    let trigger = nav_row(
+        row()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(el().size(6.0).shrink(0.0).rounded(3.0).a11y_hidden().bg(
+                move |r: &mut ReadCx<'_>| {
+                    if r.with(app.data.daemon, Option::is_some) {
+                        ColorToken::Success
+                    } else {
+                        ColorToken::TextMuted
+                    }
+                },
+            ))
+            .child(
+                quiet_text(move |r: &mut ReadCx<'_>| {
+                    let daemon = if r.with(app.data.daemon, Option::is_some) {
+                        "Daemon"
+                    } else {
+                        "Runtime"
+                    };
+                    let peers = r.with(app.data.catalog, |catalog| catalog.peer_paths.len());
+                    let noun = if peers == 1 { "peer" } else { "peers" };
+                    format!("{daemon} · {peers} {noun}")
+                })
+                .text_overflow(TextOverflow::Ellipsis),
+            ),
+    )
+    .min_w(0.0)
+    .grow(1.0)
+    .label("Daemon and peers");
+    popover(
+        b,
+        "sidebar-peers",
+        open.into(),
+        PopupOptions::default()
+            .placement(Placement::ABOVE.align(Align::Start).fit(true))
+            .width(260.0)
+            .max_height(300.0)
+            .surface_style(popover_style().p(SPACE_3)),
         trigger,
-        Placement::ABOVE.align(Align::Start).fit(true),
-        None,
-        move |b| {
-            let panel = peer_panel(b, app);
-            state.panel(crate::design::theme_portal(b, panel))
-        },
+        move |b| peer_panel(b, app),
     )
 }
 
@@ -160,13 +158,9 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             entries.into_iter().collect()
         })
     });
-    popover_frame()
-        .test_id("sidebar-peers-popover")
-        .w(260.0)
-        .max_h(300.0)
-        .overflow_y(Overflow::Scroll)
+    col()
+        .shrink(0.0)
         .gap(SPACE_2)
-        .p(SPACE_3)
         .child(
             text("Daemon & peers")
                 .role(Role::Heading)
@@ -189,13 +183,13 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             |_| quiet_text("No other devices enrolled"),
         ))
         .child(each(peers, move |_, key, entry| {
-            let name = entry.clone();
             row()
                 .test_id(format!("sidebar-peer-{key}"))
                 .gap(8.0)
                 .child(
                     text(move |r: &mut ReadCx<'_>| {
-                        name.with(r, |peer| peer.map(|p| p.0.clone()).unwrap_or_default())
+                        r.try_with(entry, |(name, _)| name.clone())
+                            .unwrap_or_default()
                     })
                     .text_size(12.0)
                     .grow(1.0)
@@ -203,10 +197,9 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                     .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(quiet_text(move |r: &mut ReadCx<'_>| {
-                    entry.with(r, |peer| {
-                        peer.and_then(|peer| peer.1.as_ref())
-                            .map_or_else(|| "No active path".into(), path_label)
-                    })
+                    r.try_with(entry, |(_, path)| path.as_ref().map(path_label))
+                        .flatten()
+                        .unwrap_or_else(|| "No active path".into())
                 }))
         }))
         .child(show(

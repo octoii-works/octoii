@@ -48,8 +48,12 @@ impl App {
     fn stash_draft(&self, w: &mut WriteCx<'_>) {
         if let Some(thread) = w.get(self.layout.current) {
             let draft = w.get(self.composer.text);
-            w.update(self.composer.saved, |drafts| {
+            w.mutate(self.composer.saved, |drafts| {
+                if drafts.get(&thread) == Some(&draft) {
+                    return false;
+                }
                 drafts.insert(thread, draft);
+                true
             });
         }
     }
@@ -180,7 +184,7 @@ impl App {
     }
 
     pub fn set_appearance(&self, w: &mut WriteCx<'_>, appearance: AppearanceMode) {
-        w.update(self.appearance.theme, |theme| theme.appearance = appearance);
+        w.set(self.appearance.theme.appearance(), appearance);
     }
 
     pub(crate) fn set_effort(&self, w: &mut WriteCx<'_>, model: String, effort: ReasoningEffort) {

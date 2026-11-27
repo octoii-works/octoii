@@ -9,7 +9,10 @@ use octara::prelude::*;
 use octara_kit::{ButtonVariant, Size as ControlSize, button, headless::DialogState, splitter};
 use octoii_runtime::RuntimeHandle;
 
-use crate::{PlatformBridge, panel, theme::ThemeSettings, thread::live::ThreadLiveHub};
+use crate::{
+    PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings,
+    thread::live::ThreadLiveHub,
+};
 
 pub(crate) use state::{App, ChromePadding, DraftFile, LaunchAgentAction, Section};
 use state::{Attachment, QueuedMessage};
@@ -21,12 +24,21 @@ pub(crate) fn root(
     runtime: RuntimeHandle,
     platform: Arc<dyn PlatformBridge>,
     theme: ThemeSettings,
-    window_material: WindowMaterial,
 ) -> View {
     let app = App::new(b, runtime.clone(), platform, theme);
-    let patch = b.memo(move |r| ThemePatch::scope(r.get(app.appearance.active_theme)));
-    b.provide(patch);
-    let vibrant = matches!(window_material, WindowMaterial::Vibrancy(_));
+    b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
+    b.bind_window_material(move |r| r.get(app.appearance.material));
+    b.bind_window_title(move |r| {
+        if r.get(app.layout.section) == Section::Thread
+            && let Some(id) = r.get(app.layout.current)
+        {
+            r.with_row(app.data.summaries, &id, |thread| {
+                format!("{} — Octoii", thread_title_text(thread))
+            })
+        } else {
+            "Octoii".to_owned()
+        }
+    });
     let panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
     let viewport = b.viewport();
     let width = b.binding(
@@ -35,18 +47,18 @@ pub(crate) fn root(
             let size = w.get(viewport);
             w.set(
                 panel_width,
-                (-value).clamp(300.0, (size.width - 540.0).max(300.0)),
+                (-value).clamp(300.0, (size.size.width - 540.0).max(300.0)),
             );
         },
     );
     let root = col()
         .test_id("octoii")
         .size(FILL)
-        .theme_patch(patch)
-        .bg(if vibrant {
-            ColorToken::Surface
-        } else {
-            ColorToken::Background
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
+            match r.get(app.appearance.material) {
+                WindowMaterial::Opaque => ColorToken::Background.into(),
+                WindowMaterial::Vibrancy(_) => Color::TRANSPARENT.into(),
+            }
         });
     actions::register_commands(b, app, root)
         .child(
@@ -80,27 +92,25 @@ pub(crate) fn root(
                                             || r.get(app.layout.panel_filled)))
                                 },
                                 move |_| {
-                                    let body =
-                                        col().grow(1.0).basis(0.0).min_w(0.0).min_h(0.0).child(
-                                            keyed(
-                                                move |r| format!("{:?}", r.get(app.layout.section)),
-                                                move |b, section| match section.as_str() {
-                                                    "Triage" => crate::approval::triage(b, app),
-                                                    "Automations" => {
-                                                        crate::automations::automations(b, app)
-                                                    }
-                                                    "Integrations" => {
-                                                        crate::integrations::integrations(b, app)
-                                                    }
-                                                    _ => crate::thread::conversation(b, app),
-                                                },
-                                            ),
-                                        );
-                                    if vibrant {
-                                        body.bg(ColorToken::Surface)
-                                    } else {
-                                        body
-                                    }
+                                    col()
+                                        .grow(1.0)
+                                        .basis(0.0)
+                                        .min_w(0.0)
+                                        .min_h(0.0)
+                                        .bg(ColorToken::Surface)
+                                        .child(keyed(
+                                            move |r| format!("{:?}", r.get(app.layout.section)),
+                                            move |b, section| match section.as_str() {
+                                                "Triage" => crate::approval::triage(b, app),
+                                                "Automations" => {
+                                                    crate::automations::automations(b, app)
+                                                }
+                                                "Integrations" => {
+                                                    crate::integrations::integrations(b, app)
+                                                }
+                                                _ => crate::thread::conversation(b, app),
+                                            },
+                                        ))
                                 },
                             ),
                             show(
@@ -110,19 +120,17 @@ pub(crate) fn root(
                                         && !r.get(app.layout.panel_filled)
                                 },
                                 move |b| {
-                                    let handle = splitter(b, "panel-splitter", width);
-                                    if vibrant {
-                                        handle.bg(ColorToken::Surface)
-                                    } else {
-                                        handle
-                                    }
+                                    splitter(b, "panel-splitter", width).bg(ColorToken::Surface)
                                 },
                             ),
                             show(
                                 move |r| r.get(app.layout.panel_open),
                                 move |b| {
-                                    panel::panel(b, app).h(FILL).min_w(0.0).style_with(
-                                        move |r, style| {
+                                    panel::panel(b, app)
+                                        .h(FILL)
+                                        .min_w(0.0)
+                                        .bg(ColorToken::Surface)
+                                        .style_with(move |r, style| {
                                             if r.get(app.layout.compact)
                                                 || r.get(app.layout.panel_filled)
                                             {
@@ -130,12 +138,12 @@ pub(crate) fn root(
                                             } else {
                                                 style
                                                     .w(r.get(panel_width).min(
-                                                        (r.get(viewport).width - 540.0).max(300.0),
+                                                        (r.get(viewport).size.width - 540.0)
+                                                            .max(300.0),
                                                     ))
                                                     .shrink(0.0)
                                             }
-                                        },
-                                    )
+                                        })
                                 },
                             ),
                         ])
@@ -212,18 +220,17 @@ fn compact_sidebar(b: &mut BuildCx<'_>, app: App) -> View {
                         ),
                     )
                     .child(
-                        drawer.panel(crate::design::theme_portal(
-                            b,
+                        drawer.panel(
                             col()
                                 .test_id("sidebar-drawer")
                                 .label("Threads")
                                 .h(FILL)
                                 .shrink(0.0)
                                 .style_with(move |r, style| {
-                                    style.w((r.get(viewport).width - 40.0).clamp(200.0, 310.0))
+                                    style.w((r.get(viewport).size.width - 40.0).clamp(200.0, 310.0))
                                 })
                                 .child(sidebar),
-                        )),
+                        ),
                     )
             },
         )

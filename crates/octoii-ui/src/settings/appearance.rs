@@ -6,8 +6,11 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size as ControlSize, button, headless::Choice, icon_button, number_field,
-    parts::button_part, text_area, text_field,
+    ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
+    headless::{Choice, Selection},
+    icon_button, number_field,
+    parts::button_part,
+    text_area, text_field,
 };
 
 use crate::{
@@ -17,7 +20,7 @@ use crate::{
             nav_row, segmented_control, setting_list, setting_row, slider_control, surface_control,
             switch_control,
         },
-        popups::{ComboboxOptions, combobox},
+        popups::{choice_details, picker_popup},
         surface::{hairline_divider, picker_trigger},
         tokens::{CONTROL_SM, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
@@ -29,22 +32,20 @@ use crate::{
 };
 
 pub(super) fn active<T>(r: &mut ReadCx<'_>, app: App, get: impl FnOnce(&CodexThemeSpec) -> T) -> T {
-    let system = r.get(app.appearance.system);
-    r.with(app.appearance.theme, |theme| get(theme.active(system)))
+    let spec = app.appearance.active_spec(r);
+    r.with(spec, get)
 }
 
 fn edit_theme(w: &mut WriteCx<'_>, app: App, edit: impl FnMut(&mut CodexThemeSpec)) {
-    let system = w.get(app.appearance.system);
-    w.update(app.appearance.theme, |theme| {
-        theme.edit_active(system, edit)
-    });
+    let mut settings = w.get(app.appearance.theme);
+    settings.edit_active(w.get(app.appearance.variant), edit);
+    w.set(app.appearance.theme, settings);
 }
 
 pub(crate) fn apply_preset(w: &mut WriteCx<'_>, app: App, preset: ThemePreset) {
-    let system = w.get(app.appearance.system);
-    w.update(app.appearance.theme, |theme| {
-        theme.select_preset(preset, system)
-    });
+    let mut settings = w.get(app.appearance.theme);
+    settings.select_preset(preset, w.get(app.appearance.variant));
+    w.set(app.appearance.theme, settings);
 }
 
 pub(super) fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
@@ -183,32 +184,16 @@ fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
-    let motion = preference(
-        b,
-        app,
-        |theme| theme.reduce_motion,
-        |theme, value| theme.reduce_motion = value,
-    );
-    let separate = preference(
-        b,
-        app,
-        |theme| theme.separate_modes,
-        |theme, value| theme.separate_modes = value,
-    );
-    let full_width = preference(
-        b,
-        app,
-        |theme| theme.full_width_pages,
-        |theme, value| theme.full_width_pages = value,
-    );
-    let diff_markers = preference(
-        b,
-        app,
-        |theme| theme.diff_markers,
-        |theme, value| theme.diff_markers = value,
-    );
+    let preferences = app.appearance.theme;
+    let motion = field_binding(b, preferences.reduce_motion());
+    let separate = field_binding(b, preferences.separate_modes());
+    let full_width = field_binding(b, preferences.full_width_pages());
+    let diff_markers = field_binding(b, preferences.diff_markers());
     let opaque = b.binding(
-        move |r| active(r, app, |spec| spec.palette.opaque_windows),
+        move |r| {
+            let spec = app.appearance.active_spec(r);
+            r.get(spec.palette().opaque_windows())
+        },
         move |w, opaque| edit_theme(w, app, |spec| spec.palette.opaque_windows = opaque),
     );
     let contrast = b.binding(
@@ -226,11 +211,9 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
             "Adjust the base size for menus and controls",
             font_size(
                 b,
-                app,
                 "UI font size",
                 "appearance-ui-font-size",
-                |theme| theme.ui_font_size,
-                |theme, value| theme.ui_font_size = value,
+                preferences.ui_font_size(),
             ),
         ),
         setting_row(
@@ -238,11 +221,9 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
             "Adjust the base size for messages and pages",
             font_size(
                 b,
-                app,
                 "Content font size",
                 "appearance-content-font-size",
-                |theme| theme.content_font_size,
-                |theme, value| theme.content_font_size = value,
+                preferences.content_font_size(),
             ),
         ),
         setting_row(
@@ -250,11 +231,9 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
             "Adjust the base size for code across chats and diffs",
             font_size(
                 b,
-                app,
                 "Code font size",
                 "appearance-code-font-size",
-                |theme| theme.code_font_size,
-                |theme, value| theme.code_font_size = value,
+                preferences.code_font_size(),
             ),
         ),
         setting_row(
@@ -344,33 +323,15 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
     ])
 }
 
-fn preference<T: Copy + 'static>(
-    b: &mut BuildCx<'_>,
-    app: App,
-    get: fn(&ThemeSettings) -> T,
-    set: fn(&mut ThemeSettings, T),
-) -> Binding<T> {
-    b.binding(
-        move |r| r.with(app.appearance.theme, get),
-        move |w, value| {
-            w.update(app.appearance.theme, |theme| set(theme, value));
-        },
-    )
+fn field_binding<T: Copy + 'static>(b: &mut BuildCx<'_>, field: Field<T>) -> Binding<T> {
+    b.binding(move |r| r.get(field), move |w, value| w.set(field, value))
 }
 
-fn font_size(
-    b: &mut BuildCx<'_>,
-    app: App,
-    label: &'static str,
-    id: &'static str,
-    get: fn(&ThemeSettings) -> u16,
-    set: fn(&mut ThemeSettings, u16),
-) -> El {
-    let size = preference(b, app, get, set);
-    let initial = b.read(|r| size.get(r)).to_string();
+fn font_size(b: &mut BuildCx<'_>, label: &'static str, id: &'static str, size: Field<u16>) -> El {
+    let initial = b.sample(size).to_string();
     let draft = b.signal(initial);
     b.watch(
-        move |r| size.get(r),
+        move |r| r.get(size),
         move |w, value, _| {
             w.set_if_changed(draft, value.to_string());
         },
@@ -380,15 +341,14 @@ fn font_size(
         move |w, input: String| {
             if let Ok(value) = input.parse::<u16>()
                 && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&value)
-                && w.read(|r| size.get(r)) != value
             {
-                size.set(w, value);
+                w.set_if_changed(size, value);
             }
             w.set_if_changed(draft, input);
         },
     );
     let restore = move |w: &mut WriteCx<'_>| {
-        let size = w.read(|r| size.get(r)).to_string();
+        let size = w.get(size).to_string();
         w.set_if_changed(draft, size);
     };
     row()
@@ -447,12 +407,11 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
     combobox(
         "theme-preset",
         "Theme preset",
-        preset,
+        Selection::Single(preset),
         presets.read_only(),
-        ComboboxOptions {
-            placeholder: "Search presets…",
-            width: None,
-        },
+        ComboboxOptions::default()
+            .placeholder("Search presets…")
+            .popup(picker_popup()),
         |label| {
             let badge = el()
                 .size(20.0)
@@ -476,12 +435,12 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
                 .text_size(13.0)
                 .px(10.0)
         },
+        choice_details(preset),
     )
 }
 
 fn appearance_card(app: App, label: &'static str, id: &'static str, mode: AppearanceMode) -> El {
-    let chosen =
-        move |r: &mut ReadCx<'_>| r.with(app.appearance.theme, |theme| theme.appearance == mode);
+    let chosen = move |r: &mut ReadCx<'_>| r.get(app.appearance.theme.appearance()) == mode;
     surface_control(button_part(
         col()
             .gap(SPACE_2)
@@ -519,20 +478,19 @@ fn appearance_preview(app: App, mode: AppearanceMode) -> El {
     canvas(move |r, canvas| {
         let size = canvas.size();
         let bounds = Rect::new(0.0, 0.0, size.width, size.height);
-        r.with(app.appearance.theme, |theme| {
-            canvas.clip(bounds, 6.0, |canvas| match mode {
-                AppearanceMode::System => {
-                    let half = size.width / 2.0;
-                    canvas.clip(Rect::new(0.0, 0.0, half, size.height), 0.0, |canvas| {
-                        draw_preview(canvas, theme.spec(ThemeVariant::Light));
-                    });
-                    canvas.clip(Rect::new(half, 0.0, half, size.height), 0.0, |canvas| {
-                        draw_preview(canvas, theme.spec(ThemeVariant::Dark));
-                    });
-                }
-                AppearanceMode::Light => draw_preview(canvas, theme.spec(ThemeVariant::Light)),
-                AppearanceMode::Dark => draw_preview(canvas, theme.spec(ThemeVariant::Dark)),
-            });
+        let theme = app.appearance.theme;
+        canvas.clip(bounds, 6.0, |canvas| match mode {
+            AppearanceMode::System => {
+                let half = size.width / 2.0;
+                canvas.clip(Rect::new(0.0, 0.0, half, size.height), 0.0, |canvas| {
+                    r.with(theme.light(), |spec| draw_preview(canvas, spec));
+                });
+                canvas.clip(Rect::new(half, 0.0, half, size.height), 0.0, |canvas| {
+                    r.with(theme.dark(), |spec| draw_preview(canvas, spec));
+                });
+            }
+            AppearanceMode::Light => r.with(theme.light(), |spec| draw_preview(canvas, spec)),
+            AppearanceMode::Dark => r.with(theme.dark(), |spec| draw_preview(canvas, spec)),
         });
     })
     .w(rel(1.0))
@@ -718,8 +676,7 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                             let result = match outcome {
                                 ServiceOutcome::ClipboardWritten => Ok("Theme copied"),
                                 ServiceOutcome::Error(error) => Err(error.to_string()),
-                                ServiceOutcome::ClipboardText(_)
-                                | ServiceOutcome::FilePicked(_) => {
+                                ServiceOutcome::Clipboard(_) | ServiceOutcome::FilePicked(_) => {
                                     Err("The clipboard write did not complete".into())
                                 }
                             };
@@ -762,13 +719,14 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                         ))
                         .on_press(move |w| match parse_codex_theme(&w.get(import)) {
                             Ok(spec) => {
-                                w.update(app.appearance.theme, |theme| {
-                                    theme.appearance = match spec.variant {
+                                w.set(
+                                    app.appearance.theme.appearance(),
+                                    match spec.variant {
                                         ThemeVariant::Light => AppearanceMode::Light,
                                         ThemeVariant::Dark => AppearanceMode::Dark,
-                                    };
-                                    theme.apply(spec);
-                                });
+                                    },
+                                );
+                                w.set(spec.variant.spec_store(app.appearance.theme), spec);
                                 w.set(import, String::new());
                                 w.set(import_open, false);
                                 w.set(status, Some(Ok("Theme imported")));

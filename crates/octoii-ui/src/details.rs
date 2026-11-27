@@ -75,18 +75,18 @@ fn panel_content(
             spending.update(thread)
         })
     });
-    let mut cached_model = None::<Arc<str>>;
-    let model = b.memo(move |r| {
+    let model = b.memo_with(None::<Arc<str>>, move |r, cached_model| {
         r.with(projection, |projection| {
             let model = projection
                 .0
                 .as_ref()
                 .and_then(|thread| thread.meta.as_ref())
                 .map(|meta| meta.model.as_str());
-            if cached_model.as_deref() != model {
-                cached_model = model.map(Arc::from);
+            if cached_model.as_deref() == model {
+                return false;
             }
-            cached_model.clone()
+            *cached_model = model.map(Arc::from);
+            true
         })
     });
     let created = b.memo(move |r| {

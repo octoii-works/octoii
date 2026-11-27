@@ -6,8 +6,8 @@ use std::{
 };
 
 use octara::prelude::{
-    BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, TextScale,
-    Theme, contrast, rgb,
+    BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, Store,
+    TextScale, Theme, VibrancyMaterial, WindowMaterial, contrast, rgb,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -96,18 +96,19 @@ pub struct SemanticColors {
     pub skill: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Store)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexThemeSpec {
     pub variant: ThemeVariant,
     pub code_theme_id: String,
     #[serde(flatten)]
+    #[store(nested)]
     pub(crate) palette: ThemePalette,
     #[serde(default)]
     pub fonts: ThemeFonts,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Store)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThemePalette {
     #[serde(deserialize_with = "deserialize_hex")]
@@ -124,11 +125,13 @@ pub(crate) struct ThemePalette {
     pub semantic_colors: SemanticColors,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Store)]
 #[serde(default)]
 pub struct ThemeSettings {
     pub appearance: AppearanceMode,
+    #[store(nested)]
     pub light: CodexThemeSpec,
+    #[store(nested)]
     pub dark: CodexThemeSpec,
     #[serde(deserialize_with = "deserialize_font_size")]
     pub ui_font_size: u16,
@@ -180,10 +183,10 @@ impl ThemeSettings {
 
     pub(crate) fn edit_active(
         &mut self,
-        system: ThemeVariant,
+        active: ThemeVariant,
         mut edit: impl FnMut(&mut CodexThemeSpec),
     ) {
-        match (self.separate_modes, self.appearance.variant(system)) {
+        match (self.separate_modes, active) {
             (true, ThemeVariant::Light) => edit(&mut self.light),
             (true, ThemeVariant::Dark) => edit(&mut self.dark),
             (false, _) => {
@@ -193,12 +196,29 @@ impl ThemeSettings {
         }
     }
 
-    pub(crate) fn select_preset(&mut self, preset: ThemePreset, system: ThemeVariant) {
-        self.edit_active(system, |spec| *spec = preset.spec(spec.variant));
+    pub(crate) fn select_preset(&mut self, preset: ThemePreset, active: ThemeVariant) {
+        self.edit_active(active, |spec| *spec = preset.spec(spec.variant));
     }
 
     pub fn theme(&self, system: ThemeVariant) -> Theme {
         self.active(system).theme_with_ui_size(self.ui_font_size)
+    }
+}
+
+impl ThemeVariant {
+    pub(crate) fn spec_store(self, settings: Store<ThemeSettings>) -> Store<CodexThemeSpec> {
+        match self {
+            Self::Light => settings.light(),
+            Self::Dark => settings.dark(),
+        }
+    }
+}
+
+pub(crate) fn window_material(opaque_windows: bool) -> WindowMaterial {
+    if opaque_windows {
+        WindowMaterial::Opaque
+    } else {
+        WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
     }
 }
 
@@ -444,7 +464,7 @@ impl CodexThemeSpec {
         self.theme_with_ui_size(DEFAULT_UI_FONT_SIZE)
     }
 
-    fn theme_with_ui_size(&self, ui_font_size: u16) -> Theme {
+    pub(crate) fn theme_with_ui_size(&self, ui_font_size: u16) -> Theme {
         let mut theme = match self.variant {
             ThemeVariant::Light => Theme::light(),
             ThemeVariant::Dark => Theme::dark(),
@@ -679,13 +699,14 @@ mod tests {
         settings.appearance = AppearanceMode::Light;
         assert_eq!(settings.active(ThemeVariant::Dark), &light);
 
-        settings.select_preset(ThemePreset::Nord, ThemeVariant::Dark);
+        let active = settings.appearance.variant(ThemeVariant::Dark);
+        settings.select_preset(ThemePreset::Nord, active);
         assert_eq!(
             (settings.light.variant, settings.dark.variant),
             (ThemeVariant::Light, ThemeVariant::Dark)
         );
         assert_eq!(settings.dark, ThemePreset::Nord.spec(ThemeVariant::Dark));
-        settings.edit_active(ThemeVariant::Dark, |spec| spec.palette.contrast = 70);
+        settings.edit_active(active, |spec| spec.palette.contrast = 70);
         assert_eq!(
             (
                 settings.light.palette.contrast,
@@ -694,7 +715,7 @@ mod tests {
             (70, 70)
         );
         settings.separate_modes = true;
-        settings.select_preset(ThemePreset::Default, ThemeVariant::Dark);
+        settings.select_preset(ThemePreset::Default, active);
         assert_eq!(
             settings.light,
             ThemePreset::Default.spec(ThemeVariant::Light)

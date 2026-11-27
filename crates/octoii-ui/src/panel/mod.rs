@@ -5,17 +5,17 @@ use std::{collections::BTreeMap, sync::Arc};
 use octara::{prelude::*, tw};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size,
+    ButtonVariant, PopupOptions, Size,
     headless::{TabsState, tabs::Activation, tabs::Orientation},
     icon_button,
     parts::button_part,
-    separator,
+    popover, separator,
 };
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 use serde::{Deserialize, Serialize};
 
-use crate::{App, design::popups::popover, shell::ChromePadding, views};
+use crate::{App, shell::ChromePadding, views};
 
 pub(crate) use state::{
     BUILTIN_TABS, PanelState, TabKey, active_context, open_changes, open_tab, open_target,
@@ -60,12 +60,8 @@ pub(super) fn durable_views(
     threads: StateList<String, Arc<ThreadProjection>>,
     thread: &str,
 ) -> ReadSignal<Option<SharedRows<DurableView>>> {
-    let row = threads.read_only().row(thread.to_owned());
-    b.memo(move |r| {
-        row.with(r, |thread| {
-            thread.map(|thread| SharedRows(thread.views.clone()))
-        })
-    })
+    let row = b.row_signal(threads, thread.to_owned());
+    b.memo(move |r| r.try_with(row, |thread| SharedRows(thread.views.clone())))
 }
 
 pub(crate) fn panel(b: &mut BuildCx<'_>, app: App) -> El {
@@ -114,15 +110,13 @@ fn thread_panel(
     thread: String,
     toolbar_edges: Memo<ChromePadding>,
 ) -> El {
-    let thread_row = app.data.threads.read_only().row(thread.clone());
+    let thread_row = b.row_signal(app.data.threads, thread.clone());
     let durable = b.memo(move |r| {
-        thread_row.with(r, |thread| {
-            thread.map(|thread| {
-                (
-                    SharedRows(thread.views.clone()),
-                    SharedRows(thread.artifacts.clone()),
-                )
-            })
+        r.try_with(thread_row, |thread| {
+            (
+                SharedRows(thread.views.clone()),
+                SharedRows(thread.artifacts.clone()),
+            )
         })
     });
     let list_thread = thread.clone();
@@ -198,9 +192,10 @@ fn thread_panel(
                         })),
                 )
                 .child(popover(
+                    b,
                     "panel-new-tab",
                     open.into(),
-                    Placement::BELOW.fit(true),
+                    PopupOptions::default().placement(Placement::BELOW.fit(true)),
                     icon_button(icons::PLUS, "New tab"),
                     move |_| opening_menu(app, &menu_thread, open),
                 ))
@@ -291,10 +286,8 @@ fn panel_tab(
     thread: &str,
     control: TabsState<TabKey>,
     key: &TabKey,
-    tab: RowSignal<TabKey, Tab>,
+    tab: RowSignal<Tab>,
 ) -> El {
-    let kind = tab.clone();
-    let caption = tab.clone();
     let current = key.clone();
     let close_visible = key.clone();
     let close = key.clone();
@@ -305,14 +298,15 @@ fn panel_tab(
         row()
             .gap(5)
             .child(keyed(
-                move |r| kind.with(r, |tab| tab.map_or("surface", |tab| kind_name(tab.kind))),
+                move |r| {
+                    r.try_with(tab, |tab| kind_name(tab.kind))
+                        .unwrap_or("surface")
+                },
                 move |_, name| icon(kind_icon(name)).size(13).shrink(0.).a11y_hidden(),
             ))
             .child(
                 text(bind(move |r| {
-                    caption.with(r, |tab| {
-                        tab.map(|tab| tab.label.clone()).unwrap_or_default()
-                    })
+                    r.try_with(tab, |tab| tab.label.clone()).unwrap_or_default()
                 }))
                 .min_w(0)
                 .text_overflow(TextOverflow::Ellipsis),
@@ -366,10 +360,8 @@ fn panel_tab(
                 .when(When::Touch, |style| style.opacity(1.0))
                 .test_id(format!("panel-close-{key}"))
                 .label(bind(move |r| {
-                    tab.with(r, |tab| {
-                        tab.map(|tab| format!("Close {}", tab.label))
-                            .unwrap_or_default()
-                    })
+                    r.try_with(tab, |tab| format!("Close {}", tab.label))
+                        .unwrap_or_default()
                 }))
                 .on_press(move |w| close_tab(w, app, &owner, &close)),
         )

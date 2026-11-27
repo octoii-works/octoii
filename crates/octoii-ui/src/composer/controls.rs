@@ -1,8 +1,9 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PopupOptions,
+    ButtonVariant, ComboboxOptions, combobox,
     headless::{Choice, ComboboxState, Selection},
+    popover,
 };
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
@@ -10,7 +11,7 @@ use crate::{
     App,
     design::{
         keyed_by,
-        popups::{ComboboxOptions, combobox, picker_option, picker_popover},
+        popups::{choice_details, picker_option, picker_popup},
         surface::{hairline_divider, picker_trigger, popover_frame},
         tokens::{RADIUS_SM, SPACE_2},
     },
@@ -150,12 +151,12 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                             )
                             .child(
                                 text(move |r: &mut ReadCx<'_>| {
-                                    let ctx = choice.with(r, |item| {
-                                        item.and_then(|item| {
+                                    let ctx = r
+                                        .try_with(choice, |item| {
                                             (!item.description.is_empty())
                                                 .then(|| item.description.clone())
                                         })
-                                    });
+                                        .flatten();
                                     match (&provider_name, ctx) {
                                         (Some(provider), Some(ctx)) => {
                                             format!("{provider} · {ctx}")
@@ -187,11 +188,9 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                             )
                     },
                 );
-                let popup = popover_frame()
+                popover_frame()
                     .test_id("composer-model-popover")
                     .w(320.0)
-                    .p(0.0)
-                    .gap(0.0)
                     .child(
                         row()
                             .h(38.0)
@@ -239,8 +238,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                         .text_color(ColorToken::TextMuted),
                                 )
                         },
-                    )));
-                crate::design::theme_portal(b, popup)
+                    )))
             },
         )
     })
@@ -261,11 +259,11 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
         .shrink(0.0)
         .text_color(ColorToken::TextMuted)
         .a11y_hidden();
-    picker_popover(
+    popover(
         b,
         "composer-effort",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        picker_popup().placement(Placement::ABOVE.fit(true)),
         picker_trigger(Some(brain), label, ButtonVariant::Ghost)
             .label(hint)
             .tooltip(hint)
@@ -324,11 +322,11 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
         .label("Permission mode")
         .tooltip("Permission mode")
         .a11y_value(label);
-    picker_popover(
+    popover(
         b,
         "composer-mode",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        picker_popup().placement(Placement::ABOVE.fit(true)),
         trigger,
         move |_| {
             col().children(
@@ -396,12 +394,11 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
     combobox(
         "new-thread-workspace",
         "Project or workspace",
-        selected,
+        Selection::Single(selected),
         choices,
-        ComboboxOptions {
-            placeholder: "Search workspaces…",
-            width: Some(320.0),
-        },
+        ComboboxOptions::default()
+            .placeholder("Search workspaces…")
+            .popup(picker_popup().width(320.0)),
         move |label| {
             let folder = icon(icons::FOLDER.into())
                 .size(12.5)
@@ -413,6 +410,7 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
                 .px(SPACE_2)
                 .text_size(12.5)
         },
+        choice_details(selected),
     )
 }
 

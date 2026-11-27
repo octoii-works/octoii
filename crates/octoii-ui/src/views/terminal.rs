@@ -206,8 +206,8 @@ pub(super) fn terminal_inline(b: &mut BuildCx<'_>, id: &str) -> El {
 
 fn terminal_source(b: &mut BuildCx<'_>, id: &str) -> Memo<Option<TerminalStreamState>> {
     let live = b.context::<ThreadLiveHub>().expect("thread live hub");
-    let live_row = live.terminals.read_only().row(id.to_owned());
-    b.memo(move |r| live_row.read(r))
+    let live_row = b.row_signal(live.terminals, id.to_owned());
+    b.memo(move |r| r.try_get(live_row))
 }
 
 fn terminal_output(body: El, rows: ReadList<u64, String>, id: &'static str) -> El {
@@ -225,7 +225,7 @@ fn terminal_output(body: El, rows: ReadList<u64, String>, id: &'static str) -> E
                 ..VirtualOptions::default()
             },
             move |_, index, row| {
-                code(bind(move |r| row.read(r).unwrap_or_default()))
+                code(bind(move |r| r.try_get(row).unwrap_or_default()))
                     .px(12)
                     .min_h(17)
                     .test_id(format!("{id}-line-{index}"))

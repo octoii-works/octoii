@@ -16,7 +16,7 @@ pub(crate) struct PanelState {
     threads: Signal<BTreeMap<String, ThreadTabs>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct TerminalPresentation {
     pub offset: u64,
     pub locked: Option<Arc<String>>,
@@ -97,15 +97,23 @@ impl PanelState {
         r.with(self.threads, |threads| read(threads.get(thread)))
     }
 
-    fn update<T>(
+    fn mutate(
         self,
         w: &mut WriteCx<'_>,
         thread: &str,
-        update: impl FnOnce(&mut ThreadTabs) -> T,
-    ) -> T {
-        w.update(self.threads, |threads| {
-            update(threads.entry(thread.into()).or_default())
-        })
+        update: impl FnOnce(&mut ThreadTabs) -> bool,
+    ) {
+        w.mutate(self.threads, |threads| {
+            if let Some(tabs) = threads.get_mut(thread) {
+                return update(tabs);
+            }
+            let mut tabs = ThreadTabs::default();
+            let changed = update(&mut tabs);
+            if changed {
+                threads.insert(thread.into(), tabs);
+            }
+            changed
+        });
     }
 
     pub(super) fn visible_tabs(
@@ -124,10 +132,11 @@ impl PanelState {
     }
 
     pub(crate) fn set_change_scope(self, w: &mut WriteCx<'_>, thread: &str, scope: DiffScope) {
-        self.update(w, thread, |tabs| {
-            tabs.change_scope = Some(scope);
-            tabs.change_path = None;
-            tabs.anchors.remove(&TabKey::Changes);
+        self.mutate(w, thread, |tabs| {
+            let scope_changed = replace_if_changed(&mut tabs.change_scope, Some(scope));
+            let path_cleared = tabs.change_path.take().is_some();
+            let anchor_cleared = tabs.anchors.remove(&TabKey::Changes).is_some();
+            scope_changed || path_cleared || anchor_cleared
         });
     }
 
@@ -138,9 +147,10 @@ impl PanelState {
     }
 
     pub(crate) fn set_change_path(self, w: &mut WriteCx<'_>, thread: &str, path: String) {
-        self.update(w, thread, |tabs| {
-            tabs.change_path = Some(path);
-            tabs.anchors.remove(&TabKey::Changes);
+        self.mutate(w, thread, |tabs| {
+            let path_changed = replace_if_changed(&mut tabs.change_path, Some(path));
+            let anchor_cleared = tabs.anchors.remove(&TabKey::Changes).is_some();
+            path_changed || anchor_cleared
         });
     }
 
@@ -149,9 +159,10 @@ impl PanelState {
     }
 
     pub(crate) fn set_file(self, w: &mut WriteCx<'_>, thread: &str, path: String) {
-        self.update(w, thread, |tabs| {
-            tabs.file = Some(path);
-            tabs.anchors.remove(&TabKey::Files);
+        self.mutate(w, thread, |tabs| {
+            let path_changed = replace_if_changed(&mut tabs.file, Some(path));
+            let anchor_cleared = tabs.anchors.remove(&TabKey::Files).is_some();
+            path_changed || anchor_cleared
         });
     }
 
@@ -162,7 +173,9 @@ impl PanelState {
     }
 
     pub(crate) fn set_browser_url(self, w: &mut WriteCx<'_>, thread: &str, url: String) {
-        self.update(w, thread, |tabs| tabs.browser_url = Some(url));
+        self.mutate(w, thread, |tabs| {
+            replace_if_changed(&mut tabs.browser_url, Some(url))
+        });
     }
 
     pub(crate) fn set_anchor(
@@ -172,7 +185,13 @@ impl PanelState {
         key: TabKey,
         anchor: ViewAnchor,
     ) {
-        self.update(w, thread, |tabs| tabs.anchors.insert(key, anchor));
+        self.mutate(w, thread, |tabs| {
+            if let Some(current) = tabs.anchors.get_mut(&key) {
+                return replace_if_changed(current, anchor);
+            }
+            tabs.anchors.insert(key, anchor);
+            true
+        });
     }
 
     pub(crate) fn anchor(
@@ -205,8 +224,19 @@ impl PanelState {
         key: &TabKey,
         update: impl FnOnce(&mut TerminalPresentation),
     ) {
-        self.update(w, thread, |tabs| {
-            update(tabs.terminals.entry(key.clone()).or_default())
+        self.mutate(w, thread, |tabs| {
+            if let Some(terminal) = tabs.terminals.get_mut(key) {
+                let previous = terminal.clone();
+                update(terminal);
+                return *terminal != previous;
+            }
+            let mut terminal = TerminalPresentation::default();
+            update(&mut terminal);
+            if terminal == TerminalPresentation::default() {
+                return false;
+            }
+            tabs.terminals.insert(key.clone(), terminal);
+            true
         });
     }
 
@@ -220,6 +250,14 @@ impl PanelState {
             tabs.and_then(|tabs| tabs.targets.get(index).cloned())
         })
     }
+}
+
+fn replace_if_changed<T: PartialEq>(current: &mut T, next: T) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    true
 }
 
 pub(crate) const BUILTIN_TABS: [(TabKey, &str, ViewKind); 6] = [
@@ -315,9 +353,9 @@ pub(super) fn selected<'a>(
 }
 
 pub(super) fn focus(w: &mut WriteCx<'_>, app: App, thread: &str, key: Option<&TabKey>) {
-    app.layout
-        .panel
-        .update(w, thread, |state| state.focused = key.cloned());
+    app.layout.panel.mutate(w, thread, |state| {
+        replace_if_changed(&mut state.focused, key.cloned())
+    });
     let id = key.map(TabKey::focus_id).unwrap_or_default();
     if let Err(error) = app
         .runtime(w)
@@ -327,18 +365,25 @@ pub(super) fn focus(w: &mut WriteCx<'_>, app: App, thread: &str, key: Option<&Ta
         app.report(w, error);
         return;
     }
-    w.update(app.data.focused_views, |focus| {
-        focus.insert(thread.into(), id)
+    w.mutate(app.data.focused_views, |focus| {
+        if focus.get(thread) == Some(&id) {
+            return false;
+        }
+        focus.insert(thread.into(), id);
+        true
     });
 }
 
 pub(crate) fn open_tab(w: &mut WriteCx<'_>, app: App, thread: &str, key: TabKey) {
-    app.layout.panel.update(w, thread, |state| {
+    app.layout.panel.mutate(w, thread, |state| {
         if let TabKey::View(id) = &key {
-            state.dismissed.remove(id);
-        } else if !state.tabs.contains(&key) {
-            state.tabs.push(key.clone());
+            return state.dismissed.remove(id).is_some();
         }
+        if state.tabs.contains(&key) {
+            return false;
+        }
+        state.tabs.push(key.clone());
+        true
     });
     if let TabKey::View(id) = &key
         && w.read(|r| {
@@ -354,14 +399,24 @@ pub(crate) fn open_tab(w: &mut WriteCx<'_>, app: App, thread: &str, key: TabKey)
 }
 
 pub(crate) fn open_target(w: &mut WriteCx<'_>, app: App, thread: &str, target: ViewTarget) {
-    let index = app.layout.panel.update(w, thread, |state| {
-        if let Some(index) = state.targets.iter().position(|entry| *entry == target) {
-            return index;
-        }
-        state.targets.push(target);
-        state.targets.len() - 1
+    let panel = app.layout.panel;
+    let (existing, next) = w.read(|r| {
+        panel.read(r, thread, |state| {
+            state.map_or((None, 0), |state| {
+                (
+                    state.targets.iter().position(|entry| *entry == target),
+                    state.targets.len(),
+                )
+            })
+        })
     });
-    open_tab(w, app, thread, TabKey::Target(index));
+    if existing.is_none() {
+        panel.mutate(w, thread, |state| {
+            state.targets.push(target);
+            true
+        });
+    }
+    open_tab(w, app, thread, TabKey::Target(existing.unwrap_or(next)));
 }
 
 pub(crate) fn open_view(w: &mut WriteCx<'_>, app: &App, thread: &str, id: &str) {
@@ -391,13 +446,18 @@ pub(super) fn close_tab(w: &mut WriteCx<'_>, app: App, thread: &str, key: &TabKe
         };
         (all, active, revision)
     });
-    app.layout.panel.update(w, thread, |state| {
+    app.layout.panel.mutate(w, thread, |state| {
+        let previous_count = state.tabs.len();
         state.tabs.retain(|tab| tab != key);
-        state.anchors.remove(key);
-        state.terminals.remove(key);
-        if let (TabKey::View(id), Some(revision)) = (key, revision) {
-            state.dismissed.insert(id.clone(), revision);
-        }
+        let anchor_cleared = state.anchors.remove(key).is_some();
+        let terminal_cleared = state.terminals.remove(key).is_some();
+        let dismissed = match (key, revision) {
+            (TabKey::View(id), Some(revision)) => {
+                state.dismissed.insert(id.clone(), revision) != Some(revision)
+            }
+            _ => false,
+        };
+        state.tabs.len() != previous_count || anchor_cleared || terminal_cleared || dismissed
     });
     if let TabKey::View(id) = key {
         set_visibility(w, app, thread, id, ViewVisibility::Closed);
@@ -484,10 +544,50 @@ pub(crate) fn active_context(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use octara::AppRuntime;
     use octoii_core::view::{SurfaceContent, ViewPayload};
     use octoii_runtime::reactive::ThreadProjection;
 
     use super::*;
+
+    #[test]
+    fn reselecting_a_file_only_invalidates_readers_when_its_anchor_is_cleared() {
+        let mut runtime = AppRuntime::new(|_, _| unreachable!());
+        let reads = Rc::new(Cell::new(0));
+        let (panel, reader) = runtime
+            .build(|b| {
+                let panel = PanelState::new(b);
+                let reads = reads.clone();
+                let reader = b.memo(move |r| {
+                    reads.set(reads.get() + 1);
+                    (
+                        panel.file(r, "thread"),
+                        panel.anchor(r, "thread", &TabKey::Files),
+                    )
+                });
+                (panel, reader)
+            })
+            .unwrap();
+        runtime
+            .update(None, |w| {
+                panel.set_file(w, "thread", "src/lib.rs".into());
+                panel.set_anchor(w, "thread", TabKey::Files, ViewAnchor::Whole);
+                assert_eq!(
+                    w.get(reader),
+                    (Some("src/lib.rs".into()), Some(ViewAnchor::Whole))
+                );
+                panel.set_file(w, "thread", "src/lib.rs".into());
+                assert_eq!(w.get(reader), (Some("src/lib.rs".into()), None));
+
+                let previous = reads.get();
+                panel.set_file(w, "thread", "src/lib.rs".into());
+                assert_eq!(w.get(reader), (Some("src/lib.rs".into()), None));
+                assert_eq!(reads.get(), previous);
+            })
+            .unwrap();
+    }
 
     #[test]
     fn tabs_bind_durable_open_state_and_local_dismissal_by_revision() {

@@ -185,7 +185,7 @@ pub(crate) fn switch_control(
         .size(16.0)
         .rounded(Radius::Full)
         .style_with(move |r, style| {
-            style.bg(if value.get(r) {
+            style.bg(if r.get(value) {
                 ColorToken::AccentText
             } else {
                 ColorToken::Surface
@@ -204,7 +204,7 @@ pub(crate) fn switch_control(
                 Spring::SNAP.into()
             };
             let style = style.style(StyleProp::ColorMotion(motion));
-            if value.get(r) {
+            if r.get(value) {
                 style.bg(ColorToken::Accent).justify(JustifyContent::End)
             } else {
                 style.bg(ColorToken::Border).justify(JustifyContent::Start)
@@ -233,7 +233,7 @@ pub(crate) fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
 ) -> El {
     let selected = b.binding(
         move |r| {
-            let value = value.get(r);
+            let value = r.get(value);
             choices
                 .iter()
                 .find(|(choice, _, _)| *choice == value)
@@ -241,7 +241,7 @@ pub(crate) fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         },
         move |w, selected| {
             if let Some((choice, _, _)) = choices.iter().find(|(_, _, id)| Some(*id) == selected) {
-                value.set(w, *choice);
+                w.set(value, *choice);
             }
         },
     );

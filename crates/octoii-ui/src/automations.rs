@@ -67,7 +67,7 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
             },
         ))
         .child(each(watches, move |b, _, entry| {
-            let watch = b.memo(move |r| entry.read(r));
+            let watch = b.memo(move |r| r.try_get(entry));
             row()
                 .gap(SPACE_2)
                 .align(AlignItems::Center)

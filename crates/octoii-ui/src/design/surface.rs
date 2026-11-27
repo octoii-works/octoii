@@ -2,7 +2,11 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size as ControlSize, parts::button_part, separator};
+use octara_kit::{
+    ButtonVariant, Size as ControlSize,
+    parts::{button_part, popup_surface},
+    separator,
+};
 
 use crate::{
     App, Section,
@@ -39,13 +43,16 @@ pub(crate) fn floating_card(width: f32) -> El {
 }
 
 pub(crate) fn popover_frame() -> El {
-    col()
+    popup_surface(col())
+        .style_patch(&popover_style())
+        .p(0.0)
+        .gap(0.0)
+}
+
+pub(crate) fn popover_style() -> StylePatch {
+    StylePatch::default()
         .rounded(RADIUS_MD)
-        .border(1.0)
         .border_color(ColorToken::Border.alpha(0.8))
-        .bg(ColorToken::SurfaceElevated)
-        .text_color(ColorToken::Text)
-        .shadow(ShadowToken::Lg)
 }
 
 pub(crate) fn picker_trigger(

@@ -10,7 +10,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size, button, headless::DisclosureState, icon_button, parts::button_part,
+    ButtonVariant, PopupOptions, Size, button, headless::DisclosureState, icon_button,
+    parts::button_part, popover,
 };
 use octoii_core::agent::AgentPhase;
 use octoii_runtime::workspace::{DiffScope, WorkspaceDiff};
@@ -23,7 +24,6 @@ use crate::{
         controls::status_pill,
         disclosure::disclosure_branch,
         keyed_by,
-        popups::popover,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
     details, panel, views,
@@ -268,7 +268,7 @@ fn header(
                 )
                 .child(keyed(
                     move |r| r.get(can_float),
-                    move |_, room| {
+                    move |b, room| {
                         let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
                         if *room {
                             trigger
@@ -289,9 +289,10 @@ fn header(
                         } else {
                             let id = detail_id.clone();
                             popover(
+                                b,
                                 "thread-details",
                                 compact_details.into(),
-                                Placement::BELOW.fit(true),
+                                PopupOptions::default().placement(Placement::BELOW.fit(true)),
                                 trigger,
                                 move |b| details::content(b, app, &id, projection, compact_details),
                             )
@@ -382,9 +383,10 @@ fn open_menu(b: &mut BuildCx<'_>, app: App, id: &str) -> El {
     let open = b.signal(false);
     let id = id.to_owned();
     popover(
+        b,
         "thread-open-workspace",
         open.into(),
-        Placement::BELOW.fit(true),
+        PopupOptions::default().placement(Placement::BELOW.fit(true)),
         button_part(
             row()
                 .align(AlignItems::Center)

@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{icon_button, search_field};
+use octara_kit::{PopupOptions, icon_button, popover, search_field};
 use octoii_core::catalog::ThreadSummary;
 use octoii_runtime::reactive::CatalogProjection;
 
@@ -15,7 +15,6 @@ use crate::{
     bridge::thread_title_text,
     design::{
         controls::{nav_row, quiet_text},
-        popups::popover,
         tokens::{HEADER_HEIGHT, SPACE_2},
     },
     theme::SIDEBAR,
@@ -36,7 +35,15 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .px(SPACE_2)
-        .bg(SIDEBAR)
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
+            if matches!(r.get(app.appearance.material), WindowMaterial::Vibrancy(_))
+                && !r.get(app.layout.compact)
+            {
+                SIDEBAR.alpha(0.84)
+            } else {
+                SIDEBAR.into()
+            }
+        })
         .text_color(ColorToken::Text)
         .child(brand(app))
         .child(toolbar(b, app, query, filter, projects))
@@ -200,9 +207,10 @@ fn project_filter(
             }
         });
     popover(
+        b,
         "sidebar-filter",
         open.into(),
-        Placement::BELOW.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::BELOW.align(Align::End).fit(true)),
         trigger,
         move |_| {
             col()
@@ -214,11 +222,9 @@ fn project_filter(
                     let select = key.clone();
                     let current = key.clone();
                     nav_row(
-                        text(move |r: &mut ReadCx<'_>| {
-                            name.with(r, |name| name.cloned().unwrap_or_default())
-                        })
-                        .min_w(0.0)
-                        .text_overflow(TextOverflow::Ellipsis),
+                        text(move |r: &mut ReadCx<'_>| r.try_get(name).unwrap_or_default())
+                            .min_w(0.0)
+                            .text_overflow(TextOverflow::Ellipsis),
                     )
                     .test_id(format!("sidebar-filter-{key}"))
                     .selected(move |r: &mut ReadCx<'_>| r.with(filter, |filter| *filter == current))

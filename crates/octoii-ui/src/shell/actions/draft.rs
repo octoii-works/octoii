@@ -39,11 +39,13 @@ impl DraftFile {
 
 impl App {
     pub fn stage_ref(&self, w: &mut WriteCx<'_>, thread: &str, reference: ViewRef) {
-        w.update(self.composer.references, |refs| {
+        w.mutate(self.composer.references, |refs| {
             let refs = refs.entry(thread.to_owned()).or_default();
-            if !refs.contains(&reference) {
-                refs.push(reference);
+            if refs.contains(&reference) {
+                return false;
             }
+            refs.push(reference);
+            true
         });
     }
 
@@ -166,11 +168,11 @@ impl App {
             .and_then(|state| state.meta.clone())
             .is_some_and(|meta| (meta.model, meta.mode) != (model.clone(), mode));
         w.set(self.composer.text, String::new());
-        w.update(self.composer.references, |stored| {
-            stored.remove(&thread);
+        w.mutate(self.composer.references, |stored| {
+            stored.remove(&thread).is_some()
         });
-        w.update(self.composer.attachments, |stored| {
-            stored.remove(&thread);
+        w.mutate(self.composer.attachments, |stored| {
+            stored.remove(&thread).is_some()
         });
         let app = *self;
         w.spawn_in(self.scope, "Send message", move |task| async move {
@@ -193,10 +195,13 @@ impl App {
                 task.write(move |w| {
                     app.report(w, error);
                     if let Some(id) = queued {
-                        w.update(app.composer.queued, |queued| {
-                            if let Some(entries) = queued.get_mut(&thread) {
-                                entries.retain(|entry| entry.id != id);
-                            }
+                        w.mutate(app.composer.queued, |queued| {
+                            let Some(entries) = queued.get_mut(&thread) else {
+                                return false;
+                            };
+                            let count = entries.len();
+                            entries.retain(|entry| entry.id != id);
+                            entries.len() != count
                         });
                     }
                     app.restore_draft(w, thread, draft, references, files);
@@ -238,16 +243,12 @@ impl App {
         let Some(state) = w.read(|r| self.data.thread(r, thread)) else {
             return;
         };
-        if !w.with(self.composer.queued, |queued| {
-            queued
-                .get(thread)
-                .is_some_and(|entries| !entries.is_empty())
-        }) {
-            return;
-        }
         use std::ops::Bound::{Excluded, Unbounded};
-        w.update(self.composer.queued, |queued| {
-            let entries = queued.get_mut(thread).expect("queued thread");
+        w.mutate(self.composer.queued, |queued| {
+            let Some(entries) = queued.get_mut(thread).filter(|entries| !entries.is_empty()) else {
+                return false;
+            };
+            let count = entries.len();
             let start = entries.iter().map(|entry| entry.after).min().flatten();
             for (&seq, event) in state
                 .events
@@ -277,11 +278,18 @@ impl App {
             }
             if entries.is_empty() {
                 queued.remove(thread);
-            } else if let Some(last) = state.events.keys().next_back() {
+                return true;
+            }
+            let mut changed = entries.len() != count;
+            if let Some(&last) = state.events.keys().next_back() {
                 for entry in entries {
-                    entry.after = entry.after.max(Some(*last));
+                    if entry.after < Some(last) {
+                        entry.after = Some(last);
+                        changed = true;
+                    }
                 }
             }
+            changed
         });
     }
 

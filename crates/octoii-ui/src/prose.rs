@@ -28,60 +28,58 @@ pub(crate) struct ProseTheme {
     pub(crate) theme: MarkdownTheme,
 }
 
-pub(crate) fn theme_memo(b: &mut BuildCx<'_>, theme: Signal<ThemeSettings>) -> Memo<ProseTheme> {
+pub(crate) fn theme_memo(b: &mut BuildCx<'_>, theme: Store<ThemeSettings>) -> Memo<ProseTheme> {
     b.memo(move |r| {
-        r.with(theme, |theme| {
-            let body_size = f32::from(theme.content_font_size);
-            let code_size = f32::from(theme.code_font_size);
-            let h1 = (body_size + 0.5).min(14.5);
-            let h_minor = (body_size - 0.5).max(12.0);
-            let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
-                size: size.into(),
-                weight,
-                line_height: LineHeight::Relative(1.25),
-                color: None,
-                top_spacing: px(top),
-                bottom_spacing: px(0.0),
-                border_bottom: None,
-            };
-            let markdown = MarkdownTheme {
-                block_gap: px(10.0),
-                tight_list_gap: px(4.0),
-                loose_list_gap: px(6.0),
-                text_color: ColorToken::Text.into(),
-                text_size: body_size.into(),
-                line_height: Some(LineHeight::Relative(1.55)),
-                headings: [
-                    heading(h1, 650, 10.0),
-                    heading(body_size, 600, 8.0),
-                    heading(body_size, 600, 6.0),
-                    heading(h_minor, 600, 4.0),
-                    heading(h_minor, 550, 4.0),
-                    heading(h_minor, 550, 4.0),
-                ],
-                inline_code: InlineCodeStyle {
-                    background: Some(ColorToken::Background.mix(ColorToken::Text, 0.032)),
-                    text_color: Some(ColorToken::Text.mix(ColorToken::TextMuted, 0.15)),
-                    border_color: None,
-                    radius: 3.5,
-                    padding_x: 3.0,
-                    padding_y: 1.0,
-                    font_size: Some(code_size),
-                },
-                code_block: CodeBlockStyle {
-                    background: WELL.into(),
-                    header_background: WELL.into(),
-                    border_color: Color::TRANSPARENT.into(),
-                    font_size: code_size.into(),
-                    ..CodeBlockStyle::default()
-                },
-                ..MarkdownTheme::chat()
-            };
-            ProseTheme {
-                code_size,
-                theme: markdown,
-            }
-        })
+        let body_size = f32::from(r.get(theme.content_font_size()));
+        let code_size = f32::from(r.get(theme.code_font_size()));
+        let h1 = (body_size + 0.5).min(14.5);
+        let h_minor = (body_size - 0.5).max(12.0);
+        let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
+            size: size.into(),
+            weight,
+            line_height: LineHeight::Relative(1.25),
+            color: None,
+            top_spacing: px(top),
+            bottom_spacing: px(0.0),
+            border_bottom: None,
+        };
+        let markdown = MarkdownTheme {
+            block_gap: px(10.0),
+            tight_list_gap: px(4.0),
+            loose_list_gap: px(6.0),
+            text_color: ColorToken::Text.into(),
+            text_size: body_size.into(),
+            line_height: Some(LineHeight::Relative(1.55)),
+            headings: [
+                heading(h1, 650, 10.0),
+                heading(body_size, 600, 8.0),
+                heading(body_size, 600, 6.0),
+                heading(h_minor, 600, 4.0),
+                heading(h_minor, 550, 4.0),
+                heading(h_minor, 550, 4.0),
+            ],
+            inline_code: InlineCodeStyle {
+                background: Some(ColorToken::Background.mix(ColorToken::Text, 0.032)),
+                text_color: Some(ColorToken::Text.mix(ColorToken::TextMuted, 0.15)),
+                border_color: None,
+                radius: 3.5,
+                padding_x: 3.0,
+                padding_y: 1.0,
+                font_size: Some(code_size),
+            },
+            code_block: CodeBlockStyle {
+                background: WELL.into(),
+                header_background: WELL.into(),
+                border_color: Color::TRANSPARENT.into(),
+                font_size: code_size.into(),
+                ..CodeBlockStyle::default()
+            },
+            ..MarkdownTheme::chat()
+        };
+        ProseTheme {
+            code_size,
+            theme: markdown,
+        }
     })
 }
 

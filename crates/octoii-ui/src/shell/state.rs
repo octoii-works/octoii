@@ -17,7 +17,7 @@ use crate::{
     PlatformBridge,
     bridge::Bridge,
     panel::PanelState,
-    theme::{ThemeSettings, ThemeVariant},
+    theme::{AppearanceMode, CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +101,7 @@ impl ChromePadding {
                     bottom: chrome.titlebar_height,
                 };
             };
-            let width = r.get(viewport).width;
+            let width = r.get(viewport).size.width;
             // Layout uses physical left/right. Native leading/trailing may follow RTL.
             let inset = chrome.leading_inset.max(chrome.trailing_inset);
             let bottom = rect.bottom();
@@ -207,11 +207,52 @@ impl ComposerState {
 
 #[derive(Clone, Copy)]
 pub(crate) struct AppearanceState {
-    pub theme: Signal<ThemeSettings>,
-    pub system: Memo<ThemeVariant>,
+    pub theme: Store<ThemeSettings>,
+    pub variant: Memo<ThemeVariant>,
     pub active_theme: Memo<Theme>,
+    pub material: Memo<WindowMaterial>,
     pub reduce_motion: Memo<bool>,
     pub prose_theme: Memo<crate::prose::ProseTheme>,
+}
+
+impl AppearanceState {
+    fn new(b: &mut BuildCx<'_>, settings: ThemeSettings) -> Self {
+        let theme = b.store(settings);
+        let preferences = b.system_preferences();
+        let variant = b.memo(move |r| match r.get(theme.appearance()) {
+            AppearanceMode::Light => ThemeVariant::Light,
+            AppearanceMode::Dark => ThemeVariant::Dark,
+            AppearanceMode::System => match r.get(preferences).color_scheme {
+                ColorScheme::Light => ThemeVariant::Light,
+                ColorScheme::Dark => ThemeVariant::Dark,
+            },
+        });
+        let active_theme = b.memo(move |r| {
+            let spec = r.get(variant).spec_store(theme);
+            let size = r.get(theme.ui_font_size());
+            r.with(spec, |spec| spec.theme_with_ui_size(size))
+        });
+        let material = b.memo(move |r| {
+            let spec = r.get(variant).spec_store(theme);
+            window_material(r.get(spec.palette().opaque_windows()))
+        });
+        let reduce_motion = b.memo(move |r| {
+            r.get(theme.reduce_motion())
+                .enabled(r.get(preferences).reduced_motion)
+        });
+        Self {
+            theme,
+            variant,
+            active_theme,
+            material,
+            reduce_motion,
+            prose_theme: crate::prose::theme_memo(b, theme),
+        }
+    }
+
+    pub(crate) fn active_spec(self, r: &mut ReadCx<'_>) -> Store<CodexThemeSpec> {
+        r.get(self.variant).spec_store(self.theme)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -252,21 +293,6 @@ impl App {
             .preferences
             .model()
             .to_owned();
-        let theme = b.signal(theme);
-        let preferences = b.system_preferences();
-        let system = b.memo(move |r| match r.get(preferences).color_scheme {
-            ColorScheme::Light => ThemeVariant::Light,
-            ColorScheme::Dark => ThemeVariant::Dark,
-        });
-        let reduce_motion = b.memo(move |r| {
-            let reduced = r.get(preferences).reduced_motion;
-            r.with(theme, |settings| settings.reduce_motion.enabled(reduced))
-        });
-        let active_theme = b.memo(move |r| {
-            let system = r.get(system);
-            r.with(theme, |settings| settings.theme(system))
-        });
-        let prose_theme = crate::prose::theme_memo(b, theme);
         let app = Self {
             data,
             scope: b.scope(),
@@ -275,13 +301,7 @@ impl App {
             layout: LayoutState::new(b, compact),
             composer: ComposerState::new(b, model),
             workspace_info: b.signal(BTreeMap::new()),
-            appearance: AppearanceState {
-                theme,
-                system,
-                prose_theme,
-                reduce_motion,
-                active_theme,
-            },
+            appearance: AppearanceState::new(b, theme),
             status: StatusState {
                 launch_agent: b.signal(launch_agent),
                 last_sync: b.signal(None),
@@ -365,9 +385,13 @@ impl App {
                 w.spawn_in(app.scope, "Workspace status", move |task| async move {
                     if let Ok(diff) = runtime.workspace_diff(&id, DiffScope::Uncommitted).await {
                         task.write(|w| {
-                            w.update(app.workspace_info, |data| {
+                            w.mutate(app.workspace_info, |data| {
+                                if data.get(&thread).is_some_and(|current| **current == diff) {
+                                    return false;
+                                }
                                 data.insert(thread, Arc::new(diff));
-                            })
+                                true
+                            });
                         });
                     }
                 });
@@ -389,7 +413,7 @@ impl App {
     }
 
     pub fn reading_width(&self, r: &mut ReadCx<'_>, width: f32) -> Length {
-        if r.with(self.appearance.theme, |theme| theme.full_width_pages) {
+        if r.get(self.appearance.theme.full_width_pages()) {
             FILL
         } else {
             px(width)

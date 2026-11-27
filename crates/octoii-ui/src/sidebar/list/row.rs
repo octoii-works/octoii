@@ -6,7 +6,7 @@ use octara_kit::{
     ButtonVariant, Size as KitSize,
     headless::{Choice, ContextMenuState, MenuState},
     icon_button,
-    parts::button_part,
+    parts::{button_part, popup_surface},
 };
 use octoii_core::{
     agent::AgentPhase,
@@ -31,29 +31,25 @@ pub(super) fn thread_row(
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
 ) -> El {
-    let summary = app.data.summaries.read_only().row(id.to_owned());
-    let workspace = summary.clone();
+    let summary = b.row_signal(app.data.summaries, id.to_owned());
     let project = b.memo(move |r| {
-        let workspace = workspace.with(r, |thread| {
-            thread.and_then(|thread| thread.workspace_id.clone())
-        });
+        let workspace = r
+            .try_with(summary, |thread| thread.workspace_id.clone())
+            .flatten();
         workspace.map_or_else(
             || "No project".into(),
             |id| ProjectFilter::Workspace(id).label(r, projects),
         )
     });
-    let pin = summary.clone();
-    let lineage = summary.clone();
-    let title = summary.clone();
-    let label = summary.clone();
     let press = id.to_owned();
     let selected = id.to_owned();
     let count = id.to_owned();
     let model_id = id.to_owned();
     let status_id = id.to_owned();
-    let catalog_status = summary.clone();
     let status = b.memo(move |r| {
-        if catalog_status.with(r, |thread| thread.is_some_and(|thread| thread.archived)) {
+        if r.try_with(summary, |thread| thread.archived)
+            .unwrap_or_default()
+        {
             return ThreadStatus::Idle;
         }
         let live = r.with_row(app.data.threads, &status_id, |thread| {
@@ -70,9 +66,8 @@ pub(super) fn thread_row(
             })
         });
         live.unwrap_or_else(|| {
-            catalog_status.with(r, |thread| {
-                thread.map_or(ThreadStatus::Idle, |thread| thread.status)
-            })
+            r.try_with(summary, |thread| thread.status)
+                .unwrap_or(ThreadStatus::Idle)
         })
     });
     let model = b.memo(move |r| {
@@ -91,24 +86,26 @@ pub(super) fn thread_row(
         .gap(SPACE_2)
         .child(show(
             move |r| {
-                lineage.with(r, |thread| {
-                    thread.is_some_and(|thread| thread.parent_thread_id.is_some())
-                })
+                r.try_with(summary, |thread| thread.parent_thread_id.is_some())
+                    .unwrap_or_default()
             },
             move |_| metadata_icon(icons::CORNER_DOWN_RIGHT),
         ))
         .child(
-            text(move |r: &mut ReadCx<'_>| title.with(r, thread_title))
-                .grow(1.0)
-                .basis(0.0)
-                .min_w(0.0)
-                .max_lines(1)
-                .text_size(13.0)
-                .text_weight(450)
-                .text_color(ColorToken::Text)
-                .text_overflow(TextOverflow::Ellipsis),
+            text(move |r: &mut ReadCx<'_>| {
+                r.try_with(summary, |thread| thread_title(Some(thread)))
+                    .unwrap_or_else(|| thread_title(None))
+            })
+            .grow(1.0)
+            .basis(0.0)
+            .min_w(0.0)
+            .max_lines(1)
+            .text_size(13.0)
+            .text_weight(450)
+            .text_color(ColorToken::Text)
+            .text_overflow(TextOverflow::Ellipsis),
         )
-        .child(thread_status(b, summary.clone(), status, now));
+        .child(thread_status(b, summary, status, now));
 
     let meta_row = row()
         .min_w(0.0)
@@ -116,7 +113,10 @@ pub(super) fn thread_row(
         .gap(SPACE_1 + 2.0)
         .child(project_badge(project))
         .child(show(
-            move |r| pin.with(r, |thread| thread.is_some_and(|thread| thread.pinned)),
+            move |r| {
+                r.try_with(summary, |thread| thread.pinned)
+                    .unwrap_or_default()
+            },
             move |_| metadata_icon(icons::PIN),
         ))
         .child(
@@ -130,7 +130,7 @@ pub(super) fn thread_row(
         .child(child_count(b.memo(move |r| {
             r.get_row(app.data.child_counts, &count).unwrap_or_default()
         })))
-        .child(thread_changes(b, app, id, summary.clone(), status))
+        .child(thread_changes(b, app, id, summary, status))
         .child(show(
             move |r| r.with(model, Option::is_some),
             move |_| model_label(model),
@@ -156,20 +156,21 @@ pub(super) fn thread_row(
     })
     .label(move |r: &mut ReadCx<'_>| {
         let phase = r.get(status);
-        label.with(r, |thread| {
-            let title = thread_title(thread);
-            let state = match thread {
-                Some(thread) if thread.archived => "Settled",
-                Some(_) => match phase {
+        r.try_with(summary, |thread| {
+            let title = thread_title(Some(thread));
+            let state = if thread.archived {
+                "Settled"
+            } else {
+                match phase {
                     ThreadStatus::Idle => "Idle",
                     ThreadStatus::Running => "Working",
                     ThreadStatus::WaitingApproval => "Needs you",
                     ThreadStatus::Dormant => "Dormant",
-                },
-                None => return title,
+                }
             };
             format!("{title}, {state}")
         })
+        .unwrap_or_else(|| thread_title(None))
     })
     .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
     .on_press(move |w| app.select(w, &press))
@@ -205,13 +206,15 @@ fn thread_changes(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
-    summary: RowSignal<String, ThreadSummary>,
+    summary: RowSignal<ThreadSummary>,
     status: ReadSignal<ThreadStatus>,
 ) -> View {
     let id = id.to_owned();
     let counts = b.memo(move |r| {
         if !matches!(r.get(status), ThreadStatus::Idle | ThreadStatus::Dormant)
-            || !summary.with(r, |thread| thread.is_some_and(|thread| !thread.archived))
+            || !r
+                .try_with(summary, |thread| !thread.archived)
+                .unwrap_or_default()
         {
             return None;
         }
@@ -245,13 +248,13 @@ fn thread_changes(
 
 fn thread_status(
     b: &mut BuildCx<'_>,
-    summary: RowSignal<String, ThreadSummary>,
+    summary: RowSignal<ThreadSummary>,
     status: ReadSignal<ThreadStatus>,
     now: Signal<u64>,
 ) -> El {
     let elapsed = b.memo(move |r| {
-        let (archived, updated) = summary.with(r, |thread| {
-            thread.map(|thread| (thread.archived, thread.updated_hlc.physical_ms))
+        let (archived, updated) = r.try_with(summary, |thread| {
+            (thread.archived, thread.updated_hlc.physical_ms)
         })?;
         if updated == 0 {
             return None;
@@ -313,13 +316,13 @@ enum Settlement {
 }
 
 impl Settlement {
-    fn from_summary(summary: Option<&ThreadSummary>) -> Self {
-        match summary {
-            Some(thread) if thread.archived => Self::Restore,
-            Some(thread) if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) => {
-                Self::Settle
-            }
-            _ => Self::InProgress,
+    fn from_summary(thread: &ThreadSummary) -> Self {
+        if thread.archived {
+            Self::Restore
+        } else if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) {
+            Self::Settle
+        } else {
+            Self::InProgress
         }
     }
 
@@ -350,11 +353,14 @@ fn thread_actions(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
-    summary: RowSignal<String, ThreadSummary>,
+    summary: RowSignal<ThreadSummary>,
     trigger: El,
 ) -> El {
     const ITEM: &str = "settlement";
-    let settlement = b.memo(move |r| summary.with(r, Settlement::from_summary));
+    let settlement = b.memo(move |r| {
+        r.try_with(summary, Settlement::from_summary)
+            .unwrap_or(Settlement::InProgress)
+    });
     let open = b.signal(false);
     let choices = b.derive_list(move |r| {
         let action = r.get(settlement);
@@ -373,19 +379,13 @@ fn thread_actions(
         trigger,
         Placement::BELOW.align(Align::End).fit(true),
         None,
-        move |b| {
+        move |_| {
             let action_id = id.clone();
-            menu.items(crate::design::theme_portal(
-                b,
-                col()
+            menu.items(
+                popup_surface(col())
                     .test_id(panel_id.clone())
                     .min_w(144.0)
                     .p(4.0)
-                    .rounded(RadiusToken::Md)
-                    .border(1.0)
-                    .border_color(ColorToken::Border)
-                    .bg(ColorToken::SurfaceElevated)
-                    .shadow(ShadowToken::Lg)
                     .child(
                         menu.item(
                             nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
@@ -397,7 +397,7 @@ fn thread_actions(
                             &ITEM,
                         ),
                     ),
-            ))
+            )
         },
     );
     row()

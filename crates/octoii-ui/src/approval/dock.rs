@@ -2,7 +2,9 @@ use std::path::Path;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button, parts::button_part, text_area, text_field};
+use octara_kit::{
+    ButtonVariant, PopupOptions, Size, button, parts::button_part, popover, text_area, text_field,
+};
 use octara_markdown::markdown;
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
@@ -14,7 +16,6 @@ use crate::{
     App,
     design::{
         code::code_block,
-        popups::popover,
         surface::floating_dock_card,
         tokens::{CONTROL_SM, SPACE_2, SPACE_4},
     },
@@ -34,7 +35,7 @@ pub(crate) fn ask_dock(
             request: request.id,
         },
         text: b.signal(String::new()),
-        submitting: b.signal(false).into(),
+        submitting: b.signal(false),
     };
     match request.kind {
         ApprovalKind::Question { prompt, .. } => question(b, approval, &prompt),
@@ -47,7 +48,7 @@ struct Approval {
     app: App,
     key: RequestKey,
     text: Signal<String>,
-    submitting: Binding<bool>,
+    submitting: Signal<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +60,7 @@ enum Answer {
 
 impl Approval {
     fn submit(&self, w: &mut WriteCx<'_>, decision: ApprovalDecision, content: Answer) -> bool {
-        let current = w.read(|r| !self.submitting.get(r) && self.key.is_current(r, self.app));
+        let current = w.read(|r| !r.get(self.submitting) && self.key.is_current(r, self.app));
         if !current {
             return false;
         }
@@ -70,11 +71,11 @@ impl Approval {
         if matches!(content, Answer::Required) && answer.is_none() {
             return false;
         }
-        self.submitting.set(w, true);
+        w.set(self.submitting, true);
         let submitting = self.submitting;
         self.key.dispatch(w, self.app, decision, answer, move |w| {
-            if submitting.is_alive(w) {
-                submitting.set(w, false);
+            if w.try_get(submitting).is_some() {
+                w.set(submitting, false);
             }
         });
         true
@@ -99,7 +100,7 @@ impl Approval {
             .shrink(0.0)
             .text_size(12.0)
             .disabled(move |r: &mut ReadCx<'_>| {
-                submitting.get(r)
+                r.get(submitting)
                     || (matches!(content, Answer::Required)
                         && r.with(answer, |answer| answer.trim().is_empty()))
             })
@@ -125,7 +126,7 @@ fn question(b: &mut BuildCx<'_>, approval: Approval, prompt: &str) -> El {
                 .label("Answer")
                 .placeholder("Your answer")
                 .rows(1, 4)
-                .disabled(move |r: &mut ReadCx<'_>| submitting.get(r))
+                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
                 .submit_on_enter()
                 .on_submit(move |w| {
                     submit.submit(w, ApprovalDecision::Approve, Answer::Required);
@@ -200,7 +201,7 @@ fn permission(
                         .test_id("ask-deny-reason")
                         .label("What to do instead")
                         .placeholder("What to do instead (optional)")
-                        .disabled(move |r: &mut ReadCx<'_>| submitting.get(r))
+                        .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
                         .min_w(0.0)
                         .basis(0.0)
                         .grow(1.0)
@@ -254,12 +255,13 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     .p(0.0)
     .label("More ways to answer")
     .tooltip("More ways to answer")
-    .disabled(move |r: &mut ReadCx<'_>| submitting.get(r))
+    .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
     .on_key(shortcuts(&approval, calls));
     popover(
+        b,
         "ask-more",
         open.into(),
-        Placement::ABOVE.align(Align::End).fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
         trigger,
         move |_| {
             col()

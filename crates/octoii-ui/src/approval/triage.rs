@@ -193,7 +193,6 @@ fn queue(
         .child(each(entries, move |_, thread, entry| {
             let choose = thread.clone();
             let access = thread.clone();
-            let title = entry.clone();
             nav_row(
                 col()
                     .grow(1.0)
@@ -201,19 +200,15 @@ fn queue(
                     .gap(2.0)
                     .child(
                         text(move |r: &mut ReadCx<'_>| {
-                            title.with(r, |entry| {
-                                entry
-                                    .map(|entry| entry.thread_title.clone())
-                                    .unwrap_or_default()
-                            })
+                            r.try_with(entry, |entry| entry.thread_title.clone())
+                                .unwrap_or_default()
                         })
                         .text_overflow(TextOverflow::Ellipsis),
                     )
                     .child(
                         quiet_text(move |r: &mut ReadCx<'_>| {
-                            entry.with(r, |entry| {
-                                entry.map(|entry| entry.summary.clone()).unwrap_or_default()
-                            })
+                            r.try_with(entry, |entry| entry.summary.clone())
+                                .unwrap_or_default()
                         })
                         .text_overflow(TextOverflow::Ellipsis),
                     ),

@@ -25,7 +25,7 @@ use crate::{
     theme::WELL,
 };
 
-pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<u64, TimelineRow>) -> El {
+pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<TimelineRow>) -> El {
     #[derive(Clone, PartialEq)]
     enum Content {
         Event(EventRow),
@@ -33,7 +33,6 @@ pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<u64, Tim
     }
 
     let thread = thread.to_owned();
-    let selection = source.clone();
     col()
         .test_id(format!("thread-row-{seq}"))
         .w(rel(1.0))
@@ -42,15 +41,14 @@ pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<u64, Tim
         .child(keyed_by(
             "timeline-entry",
             move |r| {
-                selection.with(r, |row| match row {
-                    Some(TimelineRow::Event(event)) => Some(Content::Event(event.clone())),
-                    Some(TimelineRow::Work(_)) => Some(Content::Work),
-                    _ => None,
+                r.try_with(source, |row| match row {
+                    TimelineRow::Event(event) => Content::Event(event.clone()),
+                    TimelineRow::Work(_) => Content::Work,
                 })
             },
             move |b, content| match content {
                 Some(Content::Event(event)) => event_view(b, app, &thread, seq, event.0.as_ref()),
-                Some(Content::Work) => work::work(b, app, &thread, seq, source.clone()),
+                Some(Content::Work) => work::work(b, app, &thread, seq, source),
                 _ => el(),
             },
         ))
@@ -205,7 +203,7 @@ fn markdown_copy(source: &str) -> String {
 
 pub(super) fn live(b: &mut BuildCx<'_>, app: App, live: ThreadLiveHub) -> El {
     let options = StreamingOptions {
-        effects: prose::streaming_effects(b, app),
+        effects: Some(prose::streaming_effects(b, app)),
         pace: true,
         ..StreamingOptions::default()
     };
@@ -253,14 +251,12 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, live: ThreadLiveHub) -> El {
                         .a11y_hidden(),
                 )
                 .child(
-                    text(move |r: &mut ReadCx<'_>| {
-                        status.with(r, |status| status.cloned().unwrap_or_default())
-                    })
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis)
-                    .text_size(12.5)
-                    .text_color(ColorToken::TextMuted),
+                    text(move |r: &mut ReadCx<'_>| r.try_get(status).unwrap_or_default())
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .text_size(12.5)
+                        .text_color(ColorToken::TextMuted),
                 )
         }))
         .child(

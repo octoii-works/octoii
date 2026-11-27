@@ -2,7 +2,7 @@ use std::{cmp::Reverse, future::Future};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{FileDrop, file_dropzone, icon_button, removable_chip};
+use octara_kit::{FileDrop, PopupOptions, file_dropzone, icon_button, popover, removable_chip};
 use octara_markdown::{Completion, MarkdownComposer};
 use octoii_core::{
     memory::MemoryEntry,
@@ -15,7 +15,6 @@ use crate::{
     bridge::{SharedThread, thread_title_text},
     design::{
         keyed_by,
-        popups::popover,
         tokens::{RADIUS_MD, RADIUS_SM, SPACE_3},
     },
     panel::{TabKey, open_tab},
@@ -228,9 +227,10 @@ pub(super) fn new_file_chips(app: App) -> El {
 pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El {
     let open = b.signal(false);
     popover(
+        b,
         "composer-attach",
         open.into(),
-        Placement::ABOVE.fit(true),
+        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         icon_button(icons::PAPERCLIP, "Attach files")
             .size(26.0)
             .rounded(RADIUS_SM)

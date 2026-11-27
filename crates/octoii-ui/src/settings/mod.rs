@@ -109,12 +109,12 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
             el().position(Position::Absolute).size(0.0).a11y_hidden(),
             move |b| {
                 let viewport = b.viewport();
-                let compact = b.memo(move |r| r.get(viewport).width < 640.0);
+                let compact = b.memo(move |r| r.get(viewport).size.width < 640.0);
                 let selected = b.signal(SettingsPage::General);
                 let panel = col()
                     .test_id("settings")
                     .style_with(move |r, style| {
-                        let size = r.get(viewport);
+                        let size = r.get(viewport).unobscured_size();
                         style
                             .w((size.width - 32.0).clamp(0.0, 860.0))
                             .h((size.height - 32.0).clamp(0.0, 640.0))
@@ -205,7 +205,7 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                                 .bg(Color::BLACK.with_alpha(0.55)),
                         ),
                     )
-                    .child(dialog.panel(crate::design::theme_portal(b, panel)))
+                    .child(dialog.panel(panel))
             },
         )
         .into()

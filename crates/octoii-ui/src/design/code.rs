@@ -115,7 +115,7 @@ pub(crate) fn markdown_code_block(
         })
         .text_wrap(TextWrap::None)
         .child(each(highlighted, |_, _, line| {
-            text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
+            text(move |r: &mut ReadCx<'_>| r.try_get(line).unwrap_or_default())
         }));
 
     col()
@@ -157,7 +157,7 @@ pub(crate) fn tool_payload_card(
         .text_family(FontFamilyToken::Mono)
         .line_height(LineHeight::Relative(1.5))
         .style_with(move |r, style| {
-            let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
+            let size = r.get(app.appearance.theme.code_font_size());
             style.text_size(f32::from(size))
         })
         .text_wrap(TextWrap::Words);
@@ -177,15 +177,9 @@ fn payload_body(b: &mut BuildCx<'_>, body: El, source: Arc<String>, language: La
     let painted = syntax::can_highlight(&source, language)
         .then(|| syntax::highlight_lines(&source, language));
     let render_row =
-        move |b: &mut BuildCx<'_>, &index: &usize, line: RowSignal<usize, Range<usize>>| {
-            match &painted {
-                Some(painted) => text(painted[index].clone()),
-                None => b.read(|r| {
-                    line.with(r, |range| {
-                        text(&source[range.expect("payload row exists").clone()])
-                    })
-                }),
-            }
+        move |b: &mut BuildCx<'_>, &index: &usize, line: RowSignal<Range<usize>>| match &painted {
+            Some(painted) => text(painted[index].clone()),
+            None => b.read(|r| r.with(line, |range| text(&source[range.clone()]))),
         };
     if b.read(|r| r.len(lines)) > VIRTUAL_LINE_THRESHOLD {
         body.h(240.0).child(virtual_each(
@@ -223,7 +217,7 @@ pub(crate) fn code_block(app: App, source: String) -> El {
         .bg(WELL)
         .text_family(FontFamilyToken::Mono)
         .style_with(move |r, style| {
-            let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
+            let size = r.get(app.appearance.theme.code_font_size());
             style.text_size(f32::from(size))
         })
         .text_wrap(TextWrap::Words)
@@ -378,14 +372,12 @@ mod tests {
                     return None;
                 };
                 let rows = fence_lines(b, *code, Language::from_fence(&info.lang));
-                Some(
-                    col().test_id(format!("fence-{}", info.lang)).child(each(
-                        rows,
-                        |_, _, line| {
-                            text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
-                        },
-                    )),
-                )
+                Some(col().test_id(format!("fence-{}", info.lang)).child(each(
+                    rows,
+                    |_, _, line| {
+                        text(move |r: &mut ReadCx<'_>| r.try_get(line).unwrap_or_default())
+                    },
+                )))
             }
         }
 

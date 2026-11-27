@@ -49,11 +49,10 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
                         .min_w(0.0)
                         .child(
                             text(bind(move |r| {
-                                entry.with(r, |value| {
-                                    value
-                                        .map(|(name, endpoint)| format!("{name}  ·  {endpoint}"))
-                                        .unwrap_or_default()
+                                r.try_with(entry, |(name, endpoint)| {
+                                    format!("{name}  ·  {endpoint}")
                                 })
+                                .unwrap_or_default()
                             }))
                             .grow(1.0)
                             .min_w(0.0)
@@ -193,7 +192,7 @@ fn skills(b: &mut BuildCx<'_>, app: App) -> El {
         .gap(SPACE_3)
         .child(section_heading("Skills"))
         .child(each(list, move |_, _, entry| {
-            text(bind(move |r| entry.read(r).unwrap_or_default())).text_size(13.5)
+            text(bind(move |r| r.try_get(entry).unwrap_or_default())).text_size(13.5)
         }))
         .child(
             surface_control(text_field(title.into()))

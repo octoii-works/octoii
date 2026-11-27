@@ -26,10 +26,10 @@ use crate::{
 
 pub(super) fn surface_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let thread = Arc::<str>::from(thread);
-    let source = app.data.threads.read_only().row(thread.to_string());
+    let source = b.row_signal(app.data.threads, thread.to_string());
     let rows = durable_index(
         b,
-        move |r| IndexSource(source.with(r, |thread| thread.map(|thread| thread.views.clone()))),
+        move |r| IndexSource(r.try_with(source, |thread| thread.views.clone())),
         |view| (view.kind() == ViewKind::Surface && view.open).then_some((&view.id, &view.title)),
     );
     index_view(
@@ -191,7 +191,7 @@ fn surface_table(
         None,
         |column, first, second| first.cells.get(*column).cmp(&second.cells.get(*column)),
         move |b, column, index, row| {
-            let Some(entry) = b.read(|r| row.read(r)) else {
+            let Some(entry) = b.read(|r| r.try_get(row)) else {
                 return el();
             };
             link(

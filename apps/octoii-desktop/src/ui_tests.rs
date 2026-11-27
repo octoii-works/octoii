@@ -586,7 +586,7 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
 }
 
 #[tokio::test]
-async fn opaque_window_setting_applies_to_the_next_native_window() {
+async fn opaque_window_setting_applies_in_place_and_persists() {
     let (models, _) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
@@ -598,13 +598,23 @@ async fn opaque_window_setting_applies_to_the_next_native_window() {
                 .runtime()
                 .window(ui.window)
                 .unwrap()
-                .options()
+                .presentation()
                 .material,
             WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
         ui.press("sidebar-settings");
         ui.press("appearance-advanced");
         ui.press("settings-opaque-windows");
+        assert_eq!(
+            ui.driver
+                .app()
+                .runtime()
+                .window(ui.window)
+                .unwrap()
+                .presentation()
+                .material,
+            WindowMaterial::Opaque
+        );
         ui.wait_for("the opaque window preference is saved", |_| {
             platform.saved_theme.lock().unwrap().is_some()
         })
@@ -618,7 +628,7 @@ async fn opaque_window_setting_applies_to_the_next_native_window() {
                 .runtime()
                 .window(ui.window)
                 .unwrap()
-                .options()
+                .presentation()
                 .material,
             WindowMaterial::Opaque
         );
@@ -1246,7 +1256,7 @@ impl Ui {
             ui.dispatch(Input::Host(HostReply::ViewportChanged(WindowViewport {
                 size,
                 scale: 1.0,
-                safe_area: None,
+                ..WindowViewport::default()
             })));
         }
         assert_eq!(ui.snapshot().viewport.size, size);

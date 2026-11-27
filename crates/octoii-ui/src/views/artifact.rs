@@ -18,12 +18,10 @@ use crate::{
 
 pub(super) fn artifact_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let thread = Arc::<str>::from(thread);
-    let source = app.data.threads.read_only().row(thread.to_string());
+    let source = b.row_signal(app.data.threads, thread.to_string());
     let rows = durable_index(
         b,
-        move |r| {
-            IndexSource(source.with(r, |thread| thread.map(|thread| thread.artifacts.clone())))
-        },
+        move |r| IndexSource(r.try_with(source, |thread| thread.artifacts.clone())),
         |artifact| Some((&artifact.id, &artifact.title)),
     );
     index_view(
@@ -129,10 +127,10 @@ fn artifact_manifest(
     mut render: impl FnMut(&mut BuildCx<'_>, &Arc<ArtifactManifest>) -> El + 'static,
 ) -> View {
     let artifact = Arc::<str>::from(artifact);
-    let source = app.data.threads.read_only().row(thread.to_owned());
+    let thread = thread.to_owned();
     keyed(
         move |r| {
-            ManifestSelection(source.with(r, |thread| {
+            ManifestSelection(r.with_row(app.data.threads, &thread, |thread| {
                 thread.and_then(|thread| thread.artifacts.get(artifact.as_ref()).cloned())
             }))
         },

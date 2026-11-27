@@ -1,14 +1,13 @@
 use octara::prelude::*;
 use octara_kit::{
-    KitLocale, choice_row,
-    headless::{Choice, ComboboxState, DialogState, Selection},
+    DialogOptions, KitLocale, choice_row, dialog,
+    headless::{Choice, ComboboxState, Selection},
     parts::{editor_style, option_list, option_row},
 };
 use std::collections::BTreeMap;
 
 use crate::{
     App, Section,
-    design::modal::modal,
     panel::{BUILTIN_TABS, open_tab},
     theme::{AppearanceMode, ThemePreset},
 };
@@ -26,10 +25,6 @@ const APPEARANCES: [(&str, &str, AppearanceMode); 3] = [
 ];
 
 pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
-    let open = b.binding(
-        move |r| r.get(app.layout.commands_open),
-        move |w, open| w.set(app.layout.commands_open, open),
-    );
     let projects = b.memo(move |r| {
         r.with(app.data.catalog, |catalog| {
             catalog
@@ -98,47 +93,52 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
         }));
         choices
     });
-    let dialog = DialogState::controlled(open);
-    modal("command-palette", "Command palette", dialog, move |b| {
-        let locale = KitLocale::get(b);
-        let selected = b.binding(
-            |_| None,
-            move |w, command: Option<String>| {
-                if let Some(command) = command {
-                    dialog.set_open(w, false);
-                    match command.as_str() {
-                        "new" => w.request_command_after_commit("octoii.new"),
-                        "sync" => app.sync(w),
-                        _ => dispatch(w, app, &command),
+    dialog(
+        "command-palette",
+        "Command palette",
+        app.layout.commands_open.into(),
+        DialogOptions::default(),
+        move |b| {
+            let locale = KitLocale::get(b);
+            let selected = b.binding(
+                |_| None,
+                move |w, command: Option<String>| {
+                    if let Some(command) = command {
+                        w.set(app.layout.commands_open, false);
+                        match command.as_str() {
+                            "new" => w.request_command_after_commit("octoii.new"),
+                            "sync" => app.sync(w),
+                            _ => dispatch(w, app, &command),
+                        }
                     }
-                }
-            },
-        );
-        let picker = ComboboxState::new(b, choices, Selection::Single(selected)).within_layer();
-        b.watch(
-            move |r| !picker.collection().is_empty(r),
-            move |w, available, _| {
-                if *available {
-                    picker.open(w);
-                }
-            },
-        );
-        col()
-            .gap(sp(2.0))
-            .child(
-                picker.input(
-                    editor_style(input())
-                        .test_id("command-palette-search")
-                        .label(locale.search_commands)
-                        .placeholder(locale.search_commands)
-                        .autofocus(),
-                ),
-            )
-            .child(show(
-                move |r| picker.is_open(r),
-                move |b| palette_options(b, picker, locale),
-            ))
-    })
+                },
+            );
+            let picker = ComboboxState::new(b, choices, Selection::Single(selected)).within_layer();
+            b.watch(
+                move |r| !picker.collection().is_empty(r),
+                move |w, available, _| {
+                    if *available {
+                        picker.open(w);
+                    }
+                },
+            );
+            col()
+                .gap(sp(2.0))
+                .child(
+                    picker.input(
+                        editor_style(input())
+                            .test_id("command-palette-search")
+                            .label(locale.search_commands)
+                            .placeholder(locale.search_commands)
+                            .autofocus(),
+                    ),
+                )
+                .child(show(
+                    move |r| picker.is_open(r),
+                    move |b| palette_options(b, picker, locale),
+                ))
+        },
+    )
 }
 
 fn palette_options(b: &mut BuildCx<'_>, picker: ComboboxState<String>, locale: KitLocale) -> El {

@@ -4,7 +4,7 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
 use octara::{
     prelude::*,
-    runtime::{TextStreamError, TextStreamSink},
+    runtime::{TextStreamError, TextStreamOp, TextStreamSink},
 };
 use octoii_core::stream::{
     LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription, TERMINAL_BUFFER_LIMIT,
@@ -14,7 +14,6 @@ use octoii_runtime::{Error, RuntimeHandle};
 
 use crate::App;
 
-const TEXT_FRAME: Duration = Duration::from_millis(17);
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -62,8 +61,7 @@ pub(crate) struct ThreadLiveHub {
     pub(super) reasoning_buffer: TextBuffer,
     pub(super) text_finished: Signal<bool>,
     pub(super) reasoning_finished: Signal<bool>,
-    has_text: Signal<bool>,
-    pub(super) has_reasoning: Signal<bool>,
+    pub(super) has_reasoning: Memo<bool>,
     pub(super) tools: StateList<String, String>,
     pub(crate) terminals: StateList<String, TerminalStreamState>,
     pub(super) has_live: Memo<bool>,
@@ -72,50 +70,36 @@ pub(crate) struct ThreadLiveHub {
 struct TextIngress {
     buffer: TextBuffer,
     sink: TextStreamSink,
-    expected: Rc<Cell<usize>>,
 }
 
 impl TextIngress {
-    fn new(b: &mut BuildCx<'_>, buffer: TextBuffer, finished: Signal<bool>) -> Self {
-        let expected = Rc::new(Cell::new(0));
-        let pending = Rc::clone(&expected);
-        // Hide the old message at durable commit. Clear its backing buffer only
-        // once Octara has drained the last queued append for that message.
-        b.watch(
-            move |r| r.get(finished).then(|| r.with_text(buffer, str::len)),
-            move |w, length, _| {
-                if *length == Some(pending.get()) && pending.get() != 0 {
-                    replace_buffer(w, buffer, String::new());
-                    pending.set(0);
-                }
-            },
-        );
+    fn new(b: &mut BuildCx<'_>, buffer: TextBuffer, capacity: usize) -> Self {
         Self {
             buffer,
-            sink: b.text_stream(buffer, 256),
-            expected,
+            sink: b.text_stream(buffer, capacity),
         }
     }
 
-    fn is_drained(&self, w: &mut WriteCx<'_>) -> bool {
-        w.with_text(self.buffer, str::len) == self.expected.get()
-    }
-
-    fn replace(&self, w: &mut WriteCx<'_>, text: String) {
-        self.expected.set(text.len());
-        replace_buffer(w, self.buffer, text);
-    }
-
-    fn send(&mut self, text: String) -> Result<(), TextStreamError> {
-        let len = text.len();
-        self.sink.try_send(text)?;
-        self.expected.set(self.expected.get() + len);
-        Ok(())
-    }
-
-    fn append(&self, w: &mut WriteCx<'_>, text: &str) {
-        w.append_text(self.buffer, text);
-        self.expected.set(self.expected.get() + text.len());
+    fn edit(&mut self, w: &mut WriteCx<'_>, op: TextStreamOp) -> Result<(), TextStreamError> {
+        let resets = !matches!(op, TextStreamOp::Append(_));
+        let queued = match op {
+            TextStreamOp::Append(text) => self.sink.try_send(text),
+            TextStreamOp::Clear => self.sink.try_clear(),
+            TextStreamOp::Replace(text) => self.sink.try_replace(text),
+        };
+        match queued {
+            Err(TextStreamError::Full(op)) => {
+                w.drain_text_stream(self.buffer);
+                apply_text_op(w, self.buffer, op);
+                Ok(())
+            }
+            Ok(()) if resets => {
+                // Publish the reset and the new turn's visibility in one write.
+                w.drain_text_stream(self.buffer);
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
 
@@ -124,71 +108,49 @@ struct LiveIngress {
     reasoning: TextIngress,
 }
 
-#[derive(Clone, Copy)]
-enum TextChannel {
-    Text,
-    Reasoning,
-}
-
-impl LiveIngress {
-    fn stream(&mut self, channel: TextChannel) -> &mut TextIngress {
-        match channel {
-            TextChannel::Text => &mut self.text,
-            TextChannel::Reasoning => &mut self.reasoning,
-        }
-    }
-
-    async fn drain(&self, task: &TaskCx) -> bool {
-        loop {
-            match task.write(|w| self.text.is_drained(w) && self.reasoning.is_drained(w)) {
-                Some(true) => return true,
-                Some(false) => task.sleep(TEXT_FRAME).await,
-                None => return false,
-            }
-        }
-    }
-}
-
 impl ThreadLiveHub {
+    fn new(b: &mut BuildCx<'_>, capacity: usize) -> (Self, LiveIngress) {
+        let text_buffer = b.text_buffer(String::new());
+        let reasoning_buffer = b.text_buffer(String::new());
+        let text_finished = b.signal(true);
+        let reasoning_finished = b.signal(true);
+        let has_reasoning = b.memo(move |r| r.with_text(reasoning_buffer, |text| !text.is_empty()));
+        let tools = b.list();
+        let hub = Self {
+            text_buffer,
+            reasoning_buffer,
+            text_finished,
+            reasoning_finished,
+            has_reasoning,
+            tools,
+            terminals: b.list(),
+            has_live: b.memo(move |r| {
+                (!r.get(text_finished) && r.with_text(text_buffer, |text| !text.is_empty()))
+                    || (!r.get(reasoning_finished) && r.get(has_reasoning))
+                    || r.len(tools) != 0
+            }),
+        };
+        let ingress = LiveIngress {
+            text: TextIngress::new(b, text_buffer, capacity),
+            reasoning: TextIngress::new(b, reasoning_buffer, capacity),
+        };
+        (hub, ingress)
+    }
+
     pub(crate) fn bind(
         b: &mut BuildCx<'_>,
         app: App,
         runtime: RuntimeHandle,
         thread: String,
     ) -> Self {
-        let text_finished = b.signal(true);
-        let reasoning_finished = b.signal(true);
-        let has_text = b.signal(false);
-        let has_reasoning = b.signal(false);
-        let tools = b.list();
-        let hub = Self {
-            text_buffer: b.text_buffer(String::new()),
-            reasoning_buffer: b.text_buffer(String::new()),
-            text_finished,
-            reasoning_finished,
-            has_text,
-            has_reasoning,
-            tools,
-            terminals: b.list(),
-            has_live: b.memo(move |r| {
-                (r.get(has_text) && !r.get(text_finished))
-                    || (r.get(has_reasoning) && !r.get(reasoning_finished))
-                    || r.len(tools) != 0
-            }),
-        };
-
-        let mut ingress = LiveIngress {
-            text: TextIngress::new(b, hub.text_buffer, text_finished),
-            reasoning: TextIngress::new(b, hub.reasoning_buffer, reasoning_finished),
-        };
-        let projection = app.data.threads.read_only().row(thread.clone());
+        let (hub, mut ingress) = Self::new(b, 256);
+        let projection = b.row_signal(app.data.threads, thread.clone());
         let committed = b.memo(move |r| {
-            projection.with(r, |thread| {
-                thread.map_or(Position::default(), |thread| Position {
-                    generation: thread.committed_generation,
-                    sequence: thread.committed_watermark,
-                })
+            r.try_with(projection, |thread| Position {
+                generation: thread.committed_generation,
+                sequence: thread.committed_watermark,
             })
+            .unwrap_or_default()
         });
         let active = Rc::new(Cell::new(None));
         let visible = Rc::clone(&active);
@@ -218,14 +180,13 @@ impl ThreadLiveHub {
                     generation: snapshot.committed_generation,
                     sequence: snapshot.committed_watermark,
                 };
-                if !ingress.drain(&task).await { return; }
-                if task
-                    .write(|w| {
+                if !matches!(
+                    task.write(|w| {
                         let durable = w.get(committed);
-                        hub.seed(w, &active, snapshot, durable, bus_commit, &ingress);
-                    })
-                    .is_none()
-                {
+                        hub.seed(w, &active, snapshot, durable, bus_commit, &mut ingress)
+                    }),
+                    Some(Ok(()))
+                ) {
                     return;
                 }
                 let stopped = loop {
@@ -235,34 +196,14 @@ impl ThreadLiveHub {
                         Err(error) => break error,
                     };
                     sequence = envelope.sequence;
-                    // A splice at a generation boundary must follow all
-                    // preceding appends, including appends still in the sink.
-                    if matches!(&envelope.event, LiveEvent::TurnStateChanged { phase } if phase == "running_llm")
-                        && !ingress.drain(&task).await
-                    {
+                    if !matches!(
+                        task.write(|w| {
+                            let durable = w.get(committed);
+                            hub.apply(w, &active, envelope, durable, bus_commit, &mut ingress)
+                        }),
+                        Some(Ok(()))
+                    ) {
                         return;
-                    }
-                    let Some(delivery) = task.write(|w| {
-                        let durable = w.get(committed);
-                        hub.apply(w, &active, envelope, durable, bus_commit, &mut ingress)
-                    }) else { return };
-                    match delivery {
-                        Ok(()) => {}
-                        Err((_, TextStreamError::Closed(_))) => return,
-                        Err((channel, TextStreamError::Full(text))) => {
-                            if !ingress.drain(&task).await {
-                                return;
-                            }
-                            if task.write(|w| {
-                                // A durable commit may have settled this generation
-                                // while the full queue was draining.
-                                if active.get().is_some() {
-                                    ingress.stream(channel).append(w, &text);
-                                }
-                            }).is_none() {
-                                return;
-                            }
-                        }
                     }
                 };
                 drop(receiver);
@@ -281,8 +222,8 @@ impl ThreadLiveHub {
         snapshot: LiveSnapshot,
         durable: Position,
         bus_commit: Position,
-        ingress: &LiveIngress,
-    ) {
+        ingress: &mut LiveIngress,
+    ) -> Result<(), TextStreamError> {
         w.reconcile_list(
             self.terminals,
             snapshot
@@ -306,17 +247,21 @@ impl ThreadLiveHub {
                 .get()
                 .is_some_and(|prior| bus_commit.covers(prior) && !durable.covers(prior))
             {
-                return;
+                return Ok(());
             }
             active.set(None);
             self.finish_turn(w);
         } else {
             active.set(Some(position));
-            self.replace_text(w, ingress, snapshot.text, snapshot.reasoning);
+            ingress.text.edit(w, TextStreamOp::Replace(snapshot.text))?;
+            ingress
+                .reasoning
+                .edit(w, TextStreamOp::Replace(snapshot.reasoning))?;
             w.set_if_changed(self.text_finished, false);
             w.set_if_changed(self.reasoning_finished, false);
             w.reconcile_list(self.tools, snapshot.tools.into_iter().collect());
         }
+        Ok(())
     }
 
     fn apply(
@@ -327,7 +272,7 @@ impl ThreadLiveHub {
         durable: Position,
         bus_commit: Position,
         ingress: &mut LiveIngress,
-    ) -> Result<(), (TextChannel, TextStreamError)> {
+    ) -> Result<(), TextStreamError> {
         self.reconcile_turn(w, active, durable);
         let event = match envelope.event {
             LiveEvent::TerminalChunk { terminal, data } => {
@@ -365,22 +310,14 @@ impl ThreadLiveHub {
         match event {
             LiveEvent::TokenDelta(delta) => {
                 if !delta.is_empty() {
-                    w.set_if_changed(self.has_text, true);
+                    ingress.text.edit(w, TextStreamOp::Append(delta))?;
                     w.set_if_changed(self.text_finished, false);
-                    ingress
-                        .text
-                        .send(delta)
-                        .map_err(|error| (TextChannel::Text, error))?;
                 }
             }
             LiveEvent::ReasoningDelta(delta) => {
                 if !delta.is_empty() {
-                    w.set_if_changed(self.has_reasoning, true);
+                    ingress.reasoning.edit(w, TextStreamOp::Append(delta))?;
                     w.set_if_changed(self.reasoning_finished, false);
-                    ingress
-                        .reasoning
-                        .send(delta)
-                        .map_err(|error| (TextChannel::Reasoning, error))?;
                 }
             }
             LiveEvent::ToolProgress { call_id, message } => {
@@ -395,7 +332,8 @@ impl ThreadLiveHub {
                 }
             }
             LiveEvent::TurnStateChanged { .. } => {
-                self.replace_text(w, ingress, String::new(), String::new());
+                ingress.text.edit(w, TextStreamOp::Clear)?;
+                ingress.reasoning.edit(w, TextStreamOp::Clear)?;
                 w.set_if_changed(self.text_finished, false);
                 w.set_if_changed(self.reasoning_finished, false);
             }
@@ -417,28 +355,25 @@ impl ThreadLiveHub {
     }
 
     fn finish_turn(self, w: &mut WriteCx<'_>) {
-        w.set_if_changed(self.has_text, false);
-        w.set_if_changed(self.has_reasoning, false);
+        for buffer in [self.text_buffer, self.reasoning_buffer] {
+            w.drain_text_stream(buffer);
+            apply_text_op(w, buffer, TextStreamOp::Clear);
+        }
         w.set_if_changed(self.text_finished, true);
         w.set_if_changed(self.reasoning_finished, true);
         w.reconcile_list(self.tools, Vec::new());
     }
-
-    fn replace_text(
-        self,
-        w: &mut WriteCx<'_>,
-        ingress: &LiveIngress,
-        text: String,
-        reasoning: String,
-    ) {
-        w.set_if_changed(self.has_text, !text.is_empty());
-        w.set_if_changed(self.has_reasoning, !reasoning.is_empty());
-        ingress.text.replace(w, text);
-        ingress.reasoning.replace(w, reasoning);
-    }
 }
 
-fn replace_buffer(w: &mut WriteCx<'_>, buffer: TextBuffer, insert: String) {
+fn apply_text_op(w: &mut WriteCx<'_>, buffer: TextBuffer, op: TextStreamOp) {
+    let insert = match op {
+        TextStreamOp::Append(text) => {
+            w.splice_text(buffer, TextBufferEdit::Append(text));
+            return;
+        }
+        TextStreamOp::Clear => String::new(),
+        TextStreamOp::Replace(text) => text,
+    };
     let len = w.with_text(buffer, str::len);
     w.splice_text(
         buffer,
@@ -447,4 +382,121 @@ fn replace_buffer(w: &mut WriteCx<'_>, buffer: TextBuffer, insert: String) {
             insert,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octara::AppRuntime;
+
+    #[test]
+    fn a_full_text_stream_applies_each_operation_once_in_order() {
+        let mut app = AppRuntime::new(|_, _| unreachable!());
+        let mut ingress = app
+            .build(|b| {
+                let buffer = b.text_buffer("");
+                TextIngress::new(b, buffer, 1)
+            })
+            .unwrap();
+        let buffer = ingress.buffer;
+
+        app.update(None, |w| {
+            ingress.edit(w, TextStreamOp::Append("α".into())).unwrap();
+            assert_eq!(w.text(buffer), "");
+            ingress.edit(w, TextStreamOp::Append("β".into())).unwrap();
+            assert_eq!(w.text(buffer), "αβ");
+
+            ingress.edit(w, TextStreamOp::Append("γ".into())).unwrap();
+            ingress
+                .edit(w, TextStreamOp::Replace("snapshot αβγ".into()))
+                .unwrap();
+            assert_eq!(w.text(buffer), "snapshot αβγ");
+
+            ingress.edit(w, TextStreamOp::Append("δ".into())).unwrap();
+            ingress.edit(w, TextStreamOp::Clear).unwrap();
+            ingress.edit(w, TextStreamOp::Append("ε".into())).unwrap();
+            assert_eq!(w.text(buffer), "");
+        })
+        .unwrap();
+        assert_eq!(app.update(None, |w| w.text(buffer)).unwrap(), "ε");
+    }
+
+    #[test]
+    fn resync_keeps_live_text_until_durable_commit_retires_pending_edits() {
+        use octoii_core::stream::LiveEventBus;
+        use std::num::NonZeroUsize;
+
+        let mut app = AppRuntime::new(|_, _| unreachable!());
+        let (hub, mut ingress) = app.build(|b| ThreadLiveHub::new(b, 8)).unwrap();
+        let bus = LiveEventBus::new(NonZeroUsize::new(8).unwrap());
+        let current = bus.for_generation(7);
+        current.publish(LiveEvent::TokenDelta("live".into()));
+        current.publish(LiveEvent::ReasoningDelta("reasoning".into()));
+        let LiveSubscription {
+            snapshot,
+            mut receiver,
+        } = bus.subscribe_with_snapshot();
+        current.publish(LiveEvent::TokenDelta(" pending".into()));
+        current.publish(LiveEvent::ReasoningDelta(" pending".into()));
+        let covered = Position {
+            generation: current.generation(),
+            sequence: bus.watermark(),
+        };
+        bus.commit_turn(covered.generation, covered.sequence);
+        let committed_snapshot = bus.subscribe_with_snapshot().snapshot;
+        current.publish(LiveEvent::TokenDelta(" stale".into()));
+
+        let active = Cell::new(None);
+        let uncommitted = Position::default();
+        app.update(None, |w| {
+            hub.seed(w, &active, snapshot, uncommitted, uncommitted, &mut ingress)
+                .unwrap();
+            for _ in 0..2 {
+                hub.apply(
+                    w,
+                    &active,
+                    receiver.try_recv_envelope().unwrap(),
+                    uncommitted,
+                    uncommitted,
+                    &mut ingress,
+                )
+                .unwrap();
+            }
+            hub.seed(
+                w,
+                &active,
+                committed_snapshot,
+                uncommitted,
+                covered,
+                &mut ingress,
+            )
+            .unwrap();
+            assert!(active.get().is_some());
+            assert_eq!(w.text(hub.text_buffer), "live");
+            assert_eq!(w.text(hub.reasoning_buffer), "reasoning");
+
+            hub.reconcile_turn(w, &active, covered);
+            hub.apply(
+                w,
+                &active,
+                receiver.try_recv_envelope().unwrap(),
+                covered,
+                uncommitted,
+                &mut ingress,
+            )
+            .unwrap();
+            assert!(active.get().is_none());
+            assert!(w.get(hub.text_finished));
+            assert!(w.get(hub.reasoning_finished));
+            assert!(!w.drain_text_stream(hub.text_buffer));
+            assert!(!w.drain_text_stream(hub.reasoning_buffer));
+        })
+        .unwrap();
+        app.update(None, |w| {
+            assert_eq!(w.text(hub.text_buffer), "");
+            assert_eq!(w.text(hub.reasoning_buffer), "");
+            assert!(!w.get(hub.has_live));
+        })
+        .unwrap();
+    }
 }

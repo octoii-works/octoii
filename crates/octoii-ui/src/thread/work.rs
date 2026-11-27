@@ -294,15 +294,13 @@ pub(super) fn work(
     app: App,
     thread: &str,
     seq: u64,
-    source: RowSignal<u64, TimelineRow>,
+    source: RowSignal<TimelineRow>,
 ) -> El {
     let open = b.signal(false);
-    let title = source.clone();
-    let icon_source = source.clone();
     let thread = thread.to_owned();
     let indicator = b.memo(move |r| {
-        icon_source.with(r, |row| match row {
-            Some(TimelineRow::Work(calls)) => {
+        r.try_with(source, |row| match row {
+            TimelineRow::Work(calls) => {
                 let failed = calls.0.iter().any(call_failed);
                 let glyph = match calls.0.as_slice() {
                     [single] => tool_glyph(&single.call().name),
@@ -320,39 +318,42 @@ pub(super) fn work(
             }
             _ => (icons::LAYERS, ColorToken::TextMuted),
         })
+        .unwrap_or((icons::LAYERS, ColorToken::TextMuted))
     });
     disclosure_row(
         b,
         &format!("work-{seq}"),
         open.into(),
         dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
-            title.with(r, |row| match row {
-                Some(TimelineRow::Work(calls)) => stretch_title(&calls.0),
+            r.try_with(source, |row| match row {
+                TimelineRow::Work(calls) => stretch_title(&calls.0),
                 _ => String::new(),
             })
+            .unwrap_or_default()
         }),
         move |b| {
-            let source = source.clone();
             let calls = call_rows(b, move |r| {
-                source.with(r, |row| match row {
-                    Some(TimelineRow::Work(calls)) => Some(calls.clone()),
+                r.try_with(source, |row| match row {
+                    TimelineRow::Work(calls) => Some(calls.clone()),
                     _ => None,
                 })
+                .flatten()
             });
             let thread = thread.clone();
             disclosure_branch(keyed(
                 move |r| r.len(calls) == 1,
                 move |b, single| {
                     if *single {
-                        call_detail(b, app, &thread, calls.read_only().row(seq))
+                        let call = b.row_signal(calls, seq);
+                        call_detail(b, app, &thread, seq, call)
                     } else {
                         let thread = thread.clone();
                         col()
                             .w(rel(1.0))
                             .min_w(0.0)
                             .gap(SPACE_1)
-                            .child(each(calls, move |b, _, call| {
-                                call_line(b, app, &thread, call)
+                            .child(each(calls, move |b, &seq, call| {
+                                call_line(b, app, &thread, seq, call)
                             }))
                     }
                 },
@@ -463,44 +464,38 @@ fn call_title(call: &Call) -> String {
     title
 }
 
-fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64, Call>) -> El {
-    let indicator_source = call.clone();
+fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
     let indicator = b.memo(move |r| {
-        indicator_source.with(r, |call| match call {
-            Some(call) => (
+        r.try_with(call, |call| {
+            (
                 tool_glyph(&call.call().name),
                 if call_failed(call) {
                     ColorToken::Danger
                 } else {
                     ColorToken::TextMuted
                 },
-            ),
-            None => (icons::WRENCH, ColorToken::TextMuted),
+            )
         })
+        .unwrap_or((icons::WRENCH, ColorToken::TextMuted))
     });
-    let title = call.clone();
     let open = b.signal(false);
     let thread = thread.to_owned();
     disclosure_row(
         b,
-        &format!("call-{}", call.key()),
+        &format!("call-{seq}"),
         open.into(),
         dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
-            title.with(r, |call| call.map(call_title).unwrap_or_default())
+            r.try_with(call, call_title).unwrap_or_default()
         }),
-        move |b| disclosure_branch(call_detail(b, app, &thread, call.clone())),
+        move |b| disclosure_branch(call_detail(b, app, &thread, seq, call)),
     )
 }
 
-fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64, Call>) -> El {
-    let Some(tool) = b.read(|r| call.with(r, |call| call.map(|call| call.call().clone()))) else {
+fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
+    let Some(tool) = b.read(|r| r.try_with(call, |call| call.call().clone())) else {
         return el();
     };
-    let seq = *call.key();
-    let children = call.clone();
-    let children = call_rows(b, move |r| {
-        children.with(r, |call| call.map(|call| call.children.clone()))
-    });
+    let children = call_rows(b, move |r| r.try_with(call, |call| call.children.clone()));
     let result_thread = thread.to_owned();
     let child_thread = thread.to_owned();
     let (input_label, input_lang, input) = if tool.name == "execute" {
@@ -534,12 +529,12 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64,
             CodeTone::Neutral,
             format!("call-input-{seq}"),
         ))
-        .child(each(children, move |b, _, child| {
-            call_line(b, app, &child_thread, child)
+        .child(each(children, move |b, &seq, child| {
+            call_line(b, app, &child_thread, seq, child)
         }))
         .child(keyed_by(
             "tool-result",
-            move |r| call.with(r, |call| call.and_then(|call| call.result.clone())),
+            move |r| r.try_with(call, |call| call.result.clone()).flatten(),
             move |b, event| match event.as_ref().map(|event| event.0.as_ref()) {
                 Some(ThreadEvent::ToolResult {
                     output,

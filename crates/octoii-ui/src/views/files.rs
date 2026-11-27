@@ -142,7 +142,7 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
         },
         move |b, path, row_details| {
             let is_branch = directories.contains(path);
-            let Some(details) = b.read(|r| row_details.read(r)) else {
+            let Some(details) = b.read(|r| r.try_get(row_details)) else {
                 return el();
             };
             let label = details.item.label;
@@ -332,7 +332,7 @@ pub(super) fn file_inline(
                         let visual = numbered_line(
                             app,
                             line,
-                            bind(move |r| value.read(r).unwrap_or_default()),
+                            bind(move |r| r.try_get(value).unwrap_or_default()),
                         )
                         .min_h(23)
                         .px(8)
