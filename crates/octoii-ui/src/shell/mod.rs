@@ -23,7 +23,7 @@ pub(crate) fn root(
     theme: ThemeSettings,
     window_material: WindowMaterial,
 ) -> View {
-    let app = App::new(b, runtime.clone(), platform, theme, window_material);
+    let app = App::new(b, runtime.clone(), platform, theme);
     let patch = b.memo(move |r| ThemePatch::scope(r.get(app.appearance.active_theme)));
     b.provide(patch);
     let vibrant = matches!(window_material, WindowMaterial::Vibrancy(_));
@@ -39,12 +39,15 @@ pub(crate) fn root(
             );
         },
     );
-    let root = col().test_id("octoii").size(FILL).theme_patch(patch);
-    let root = if vibrant {
-        root
-    } else {
-        root.bg(ColorToken::Background)
-    };
+    let root = col()
+        .test_id("octoii")
+        .size(FILL)
+        .theme_patch(patch)
+        .bg(if vibrant {
+            ColorToken::Surface
+        } else {
+            ColorToken::Background
+        });
     actions::register_commands(b, app, root)
         .child(
             row()

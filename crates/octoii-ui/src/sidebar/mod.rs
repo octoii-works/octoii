@@ -36,20 +36,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .px(SPACE_2)
-        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
-            let system = r.get(app.appearance.system);
-            let opaque = r.with(app.appearance.theme, |theme| {
-                theme.active(system).palette.opaque_windows
-            });
-            if matches!(app.appearance.window_material, WindowMaterial::Vibrancy(_))
-                && !r.get(app.layout.compact)
-                && !opaque
-            {
-                SIDEBAR.alpha(0.84)
-            } else {
-                SIDEBAR.into()
-            }
-        })
+        .bg(SIDEBAR)
         .text_color(ColorToken::Text)
         .child(brand(app))
         .child(toolbar(b, app, query, filter, projects))

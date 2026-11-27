@@ -212,7 +212,6 @@ pub(crate) struct AppearanceState {
     pub active_theme: Memo<Theme>,
     pub reduce_motion: Memo<bool>,
     pub prose_theme: Memo<crate::prose::ProseTheme>,
-    pub window_material: WindowMaterial,
 }
 
 #[derive(Clone, Copy)]
@@ -241,7 +240,6 @@ impl App {
         runtime: RuntimeHandle,
         platform: Arc<dyn PlatformBridge>,
         theme: ThemeSettings,
-        window_material: WindowMaterial,
     ) -> Self {
         let launch_agent = platform.launch_agent_installed().ok().flatten();
         let breakpoint = b.breakpoint();
@@ -283,7 +281,6 @@ impl App {
                 prose_theme,
                 reduce_motion,
                 active_theme,
-                window_material,
             },
             status: StatusState {
                 launch_agent: b.signal(launch_agent),
