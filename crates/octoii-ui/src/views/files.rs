@@ -11,8 +11,8 @@ use octara_kit::{
 use octoii_core::view::{ViewAnchor, ViewKind};
 
 use super::{
-    ViewOwner, basename, code, code_variant, committed_generation, excerpt, file_id, loaded, query,
-    quiet, selectable_row, source_code, status, toolbar, viewport,
+    ViewOwner, basename, code, committed_generation, excerpt, file_id, loaded, query, quiet,
+    selectable_row, source_code, status, toolbar, viewport,
 };
 use crate::{
     App,
@@ -215,19 +215,7 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
 
 pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial: ViewAnchor) -> El {
     let app = owner.app;
-    let fetch_thread = owner.thread.clone();
-    let read_thread = owner.thread.clone();
-    let fetch_path = path.clone();
-    let bytes = query(
-        b,
-        app,
-        move |r| committed_generation(r, app, &read_thread),
-        move |runtime, _| {
-            let thread = fetch_thread.clone();
-            let path = fetch_path.clone();
-            async move { runtime.workspace_file(&thread, &path).await }
-        },
-    );
+    let bytes = file_query(b, app, &owner.thread, &path);
     col()
         .test_id("panel-file")
         .grow(1.)
@@ -250,15 +238,130 @@ pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial:
                 ),
         )
         .child(separator())
+        .child(loaded(
+            bytes,
+            "Loading file…",
+            move |b, value| match file_text(value) {
+                Ok(text) => file_lines(b, owner.clone(), path.clone(), text, &initial),
+                Err(message) => status(message),
+            },
+        ))
+}
+
+fn file_query(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    path: &str,
+) -> octara::runtime::task::AsyncMemo<Arc<Vec<u8>>> {
+    let thread = Arc::<str>::from(thread);
+    let read_thread = thread.clone();
+    let path = Arc::<str>::from(path);
+    query(
+        b,
+        app,
+        move |r| committed_generation(r, app, &read_thread),
+        move |runtime, _| {
+            let thread = thread.clone();
+            let path = path.clone();
+            async move { runtime.workspace_file(&thread, &path).await }
+        },
+    )
+}
+
+fn file_text(bytes: &[u8]) -> Result<&str, String> {
+    match std::str::from_utf8(bytes) {
+        Ok("") => Err("Empty file".into()),
+        Ok(text) if !text.contains('\0') => Ok(text),
+        _ => Err(format!("Binary file · {} bytes", bytes.len())),
+    }
+}
+
+pub(super) fn file_inline(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    path: &str,
+    anchor: ViewAnchor,
+) -> El {
+    let bytes = file_query(b, app, thread, path);
+    let language = Language::from_path(path);
+    let path = path.to_owned();
+    col()
+        .min_w(0)
+        .test_id("inline-file")
+        .child(quiet(path).px(8).text_overflow(TextOverflow::Ellipsis))
         .child(loaded(bytes, "Loading file…", move |b, value| {
-            let Ok(text) = std::str::from_utf8(value) else {
-                return status(format!("Binary file · {} bytes", value.len()));
+            let text = match file_text(value) {
+                Ok(text) => text,
+                Err(message) => return status(message),
             };
-            if text.contains('\0') {
-                return status(format!("Binary file · {} bytes", value.len()));
+            let (first, last) = match anchor {
+                ViewAnchor::Lines { start, end } => {
+                    (start.saturating_sub(3).max(1), end.saturating_add(3))
+                }
+                _ => (1, 80),
+            };
+            let count = text.lines().count() as u64;
+            if matches!(anchor, ViewAnchor::Lines { start, .. } if start > count) {
+                return status("The requested line is outside the file.");
             }
-            file_lines(b, owner.clone(), path.clone(), text, &initial)
+            let last = last.min(count);
+            let snippet: String = text
+                .split_inclusive('\n')
+                .skip((first - 1) as usize)
+                .take((last - first + 1) as usize)
+                .collect();
+            let painted = syntax::highlight_lines(&snippet, language);
+            let rows = b.list_from((first..=last).zip(painted));
+            let highlighted = anchor.clone();
+            col()
+                .test_id("inline-file-content")
+                .h(((last - first + 1) as f32 * 23.).min(336.))
+                .min_w(0)
+                .overflow_y(Overflow::Scroll)
+                .selectable(true)
+                .child(virtual_each(
+                    rows,
+                    VirtualOptions {
+                        estimated_row_height: 23.0,
+                        ..VirtualOptions::default()
+                    },
+                    move |_, line, value| {
+                        let line = *line;
+                        let visual = numbered_line(
+                            app,
+                            line,
+                            bind(move |r| value.read(r).unwrap_or_default()),
+                        )
+                        .min_h(23)
+                        .px(8)
+                        .test_id(format!("inline-file-line-{line}"));
+                        match highlighted {
+                            ViewAnchor::Lines { start, end } if (start..=end).contains(&line) => {
+                                visual.bg(ColorToken::SurfaceSelected)
+                            }
+                            _ => visual,
+                        }
+                    },
+                ))
         }))
+}
+
+fn numbered_line(app: App, line: u64, label: impl IntoText) -> El {
+    row()
+        .min_w(0)
+        .gap(8)
+        .align(AlignItems::Center)
+        .overflow_x(Overflow::Hidden)
+        .child(
+            code(line.to_string())
+                .w(36)
+                .text_color(ColorToken::TextMuted)
+                .text_align(TextAlign::End)
+                .a11y_hidden(),
+        )
+        .child(source_code(label, app).min_w(0).grow(1.))
 }
 
 fn file_lines(
@@ -268,16 +371,10 @@ fn file_lines(
     text: &str,
     initial: &ViewAnchor,
 ) -> El {
-    if text.is_empty() {
-        return status("Empty file");
-    }
     let max = text.lines().count() as u64;
     let app = owner.app;
     let language = Language::from_path(&path);
-    let source = Arc::<str>::from(text);
-    let variant = b.memo(move |r| code_variant(r, app));
-    let painted =
-        b.memo(move |r| Arc::new(syntax::highlight_lines(&source, language, r.get(variant))));
+    let painted = b.signal(syntax::highlight_lines(text, language));
     let initial = initial.clone();
     let selection_owner = owner.clone();
     let range = b.memo(move |r| {
@@ -351,26 +448,11 @@ fn file_lines(
                 let line = *line;
                 let owner = row_owner.clone();
                 button_part(
-                    row()
-                        .min_w(0)
-                        .gap(8)
-                        .child(
-                            code(line.to_string())
-                                .w(36)
-                                .text_color(ColorToken::TextMuted)
-                                .text_align(TextAlign::End)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            source_code(
-                                bind(move |r| {
-                                    r.with(painted, |lines| lines[(line - 1) as usize].clone())
-                                }),
-                                app,
-                            )
-                            .min_w(0)
-                            .grow(1.),
-                        ),
+                    numbered_line(
+                        app,
+                        line,
+                        bind(move |r| r.with(painted, |lines| lines[(line - 1) as usize].clone())),
+                    ),
                     ControlSize::Sm,
                     Variant::Ghost,
                 )

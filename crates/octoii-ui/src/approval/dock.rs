@@ -3,7 +3,7 @@ use std::path::Path;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, button, parts::button_part, text_area, text_field};
-use octara_markdown::{MarkdownConfig, markdown_with};
+use octara_markdown::markdown;
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
 use super::{
@@ -113,14 +113,10 @@ fn question(b: &mut BuildCx<'_>, approval: Approval, prompt: &str) -> El {
     let submit = approval.clone();
     card("Question", icons::MESSAGE_SQUARE)
         .child(
-            markdown_with(
-                b,
-                prompt,
-                MarkdownConfig::document().parse_options(crate::prose::parse_options()),
-            )
-            .test_id("ask-prompt")
-            .max_h(150.0)
-            .overflow_y(Overflow::Scroll),
+            markdown(b, prompt)
+                .test_id("ask-prompt")
+                .max_h(150.0)
+                .overflow_y(Overflow::Scroll),
         )
         .child(
             text_area(approval.text.into())
@@ -189,15 +185,7 @@ fn permission(
                         .max_h(92.0)
                         .overflow_y(Overflow::Scroll)
                         .child(text("Auto Reviewer").text_size(11.0).text_weight(500))
-                        .child(
-                            markdown_with(
-                                b,
-                                &reason,
-                                MarkdownConfig::document()
-                                    .parse_options(crate::prose::parse_options()),
-                            )
-                            .text_size(12.0),
-                        )
+                        .child(markdown(b, &reason).text_size(12.0))
                 }),
         )
         .child(

@@ -2,7 +2,10 @@
 
 use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
-use octara::prelude::*;
+use octara::{
+    prelude::*,
+    runtime::{TextStreamError, TextStreamSink},
+};
 use octoii_core::stream::{
     LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription, TERMINAL_BUFFER_LIMIT,
     TerminalTail,
@@ -11,6 +14,7 @@ use octoii_runtime::{Error, RuntimeHandle};
 
 use crate::App;
 
+const TEXT_FRAME: Duration = Duration::from_millis(17);
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -56,13 +60,93 @@ impl From<TerminalTail> for TerminalStreamState {
 pub(crate) struct ThreadLiveHub {
     pub(super) text_buffer: TextBuffer,
     pub(super) reasoning_buffer: TextBuffer,
-    text_finished: Signal<bool>,
+    pub(super) text_finished: Signal<bool>,
     pub(super) reasoning_finished: Signal<bool>,
     has_text: Signal<bool>,
     pub(super) has_reasoning: Signal<bool>,
     pub(super) tools: StateList<String, String>,
     pub(crate) terminals: StateList<String, TerminalStreamState>,
     pub(super) has_live: Memo<bool>,
+}
+
+struct TextIngress {
+    buffer: TextBuffer,
+    sink: TextStreamSink,
+    expected: Rc<Cell<usize>>,
+}
+
+impl TextIngress {
+    fn new(b: &mut BuildCx<'_>, buffer: TextBuffer, finished: Signal<bool>) -> Self {
+        let expected = Rc::new(Cell::new(0));
+        let pending = Rc::clone(&expected);
+        // Hide the old message at durable commit. Clear its backing buffer only
+        // once Octara has drained the last queued append for that message.
+        b.watch(
+            move |r| r.get(finished).then(|| r.with_text(buffer, str::len)),
+            move |w, length, _| {
+                if *length == Some(pending.get()) && pending.get() != 0 {
+                    replace_buffer(w, buffer, String::new());
+                    pending.set(0);
+                }
+            },
+        );
+        Self {
+            buffer,
+            sink: b.text_stream(buffer, 256),
+            expected,
+        }
+    }
+
+    fn is_drained(&self, w: &mut WriteCx<'_>) -> bool {
+        w.with_text(self.buffer, str::len) == self.expected.get()
+    }
+
+    fn replace(&self, w: &mut WriteCx<'_>, text: String) {
+        self.expected.set(text.len());
+        replace_buffer(w, self.buffer, text);
+    }
+
+    fn send(&mut self, text: String) -> Result<(), TextStreamError> {
+        let len = text.len();
+        self.sink.try_send(text)?;
+        self.expected.set(self.expected.get() + len);
+        Ok(())
+    }
+
+    fn append(&self, w: &mut WriteCx<'_>, text: &str) {
+        w.append_text(self.buffer, text);
+        self.expected.set(self.expected.get() + text.len());
+    }
+}
+
+struct LiveIngress {
+    text: TextIngress,
+    reasoning: TextIngress,
+}
+
+#[derive(Clone, Copy)]
+enum TextChannel {
+    Text,
+    Reasoning,
+}
+
+impl LiveIngress {
+    fn stream(&mut self, channel: TextChannel) -> &mut TextIngress {
+        match channel {
+            TextChannel::Text => &mut self.text,
+            TextChannel::Reasoning => &mut self.reasoning,
+        }
+    }
+
+    async fn drain(&self, task: &TaskCx) -> bool {
+        loop {
+            match task.write(|w| self.text.is_drained(w) && self.reasoning.is_drained(w)) {
+                Some(true) => return true,
+                Some(false) => task.sleep(TEXT_FRAME).await,
+                None => return false,
+            }
+        }
+    }
 }
 
 impl ThreadLiveHub {
@@ -93,6 +177,10 @@ impl ThreadLiveHub {
             }),
         };
 
+        let mut ingress = LiveIngress {
+            text: TextIngress::new(b, hub.text_buffer, text_finished),
+            reasoning: TextIngress::new(b, hub.reasoning_buffer, reasoning_finished),
+        };
         let projection = app.data.threads.read_only().row(thread.clone());
         let committed = b.memo(move |r| {
             projection.with(r, |thread| {
@@ -130,10 +218,11 @@ impl ThreadLiveHub {
                     generation: snapshot.committed_generation,
                     sequence: snapshot.committed_watermark,
                 };
+                if !ingress.drain(&task).await { return; }
                 if task
                     .write(|w| {
                         let durable = w.get(committed);
-                        hub.seed(w, &active, snapshot, durable, bus_commit);
+                        hub.seed(w, &active, snapshot, durable, bus_commit, &ingress);
                     })
                     .is_none()
                 {
@@ -146,14 +235,34 @@ impl ThreadLiveHub {
                         Err(error) => break error,
                     };
                     sequence = envelope.sequence;
-                    if task
-                        .write(|w| {
-                            let durable = w.get(committed);
-                            hub.apply(w, &active, envelope, durable, bus_commit);
-                        })
-                        .is_none()
+                    // A splice at a generation boundary must follow all
+                    // preceding appends, including appends still in the sink.
+                    if matches!(&envelope.event, LiveEvent::TurnStateChanged { phase } if phase == "running_llm")
+                        && !ingress.drain(&task).await
                     {
                         return;
+                    }
+                    let Some(delivery) = task.write(|w| {
+                        let durable = w.get(committed);
+                        hub.apply(w, &active, envelope, durable, bus_commit, &mut ingress)
+                    }) else { return };
+                    match delivery {
+                        Ok(()) => {}
+                        Err((_, TextStreamError::Closed(_))) => return,
+                        Err((channel, TextStreamError::Full(text))) => {
+                            if !ingress.drain(&task).await {
+                                return;
+                            }
+                            if task.write(|w| {
+                                // A durable commit may have settled this generation
+                                // while the full queue was draining.
+                                if active.get().is_some() {
+                                    ingress.stream(channel).append(w, &text);
+                                }
+                            }).is_none() {
+                                return;
+                            }
+                        }
                     }
                 };
                 drop(receiver);
@@ -172,6 +281,7 @@ impl ThreadLiveHub {
         snapshot: LiveSnapshot,
         durable: Position,
         bus_commit: Position,
+        ingress: &LiveIngress,
     ) {
         w.reconcile_list(
             self.terminals,
@@ -202,7 +312,7 @@ impl ThreadLiveHub {
             self.finish_turn(w);
         } else {
             active.set(Some(position));
-            self.replace_text(w, snapshot.text, snapshot.reasoning);
+            self.replace_text(w, ingress, snapshot.text, snapshot.reasoning);
             w.set_if_changed(self.text_finished, false);
             w.set_if_changed(self.reasoning_finished, false);
             w.reconcile_list(self.tools, snapshot.tools.into_iter().collect());
@@ -216,7 +326,8 @@ impl ThreadLiveHub {
         envelope: LiveEnvelope,
         durable: Position,
         bus_commit: Position,
-    ) {
+        ingress: &mut LiveIngress,
+    ) -> Result<(), (TextChannel, TextStreamError)> {
         self.reconcile_turn(w, active, durable);
         let event = match envelope.event {
             LiveEvent::TerminalChunk { terminal, data } => {
@@ -227,10 +338,10 @@ impl ThreadLiveHub {
                     row.append(&data);
                     w.push_row(self.terminals, terminal, row);
                 }
-                return;
+                return Ok(());
             }
-            LiveEvent::ViewTouched { .. } => return,
-            LiveEvent::TurnStateChanged { ref phase } if phase != "running_llm" => return,
+            LiveEvent::ViewTouched { .. } => return Ok(()),
+            LiveEvent::TurnStateChanged { ref phase } if phase != "running_llm" => return Ok(()),
             event => event,
         };
         let previous = active.get();
@@ -243,7 +354,7 @@ impl ThreadLiveHub {
             || matches!((position.generation, previous.and_then(|prior| prior.generation)),
                 (Some(incoming), Some(current)) if incoming < current)
         {
-            return;
+            return Ok(());
         }
         active.set(Some(Position {
             generation: position
@@ -254,16 +365,22 @@ impl ThreadLiveHub {
         match event {
             LiveEvent::TokenDelta(delta) => {
                 if !delta.is_empty() {
-                    w.splice_text(self.text_buffer, TextBufferEdit::Append(delta));
                     w.set_if_changed(self.has_text, true);
                     w.set_if_changed(self.text_finished, false);
+                    ingress
+                        .text
+                        .send(delta)
+                        .map_err(|error| (TextChannel::Text, error))?;
                 }
             }
             LiveEvent::ReasoningDelta(delta) => {
                 if !delta.is_empty() {
-                    w.splice_text(self.reasoning_buffer, TextBufferEdit::Append(delta));
                     w.set_if_changed(self.has_reasoning, true);
                     w.set_if_changed(self.reasoning_finished, false);
+                    ingress
+                        .reasoning
+                        .send(delta)
+                        .map_err(|error| (TextChannel::Reasoning, error))?;
                 }
             }
             LiveEvent::ToolProgress { call_id, message } => {
@@ -278,12 +395,13 @@ impl ThreadLiveHub {
                 }
             }
             LiveEvent::TurnStateChanged { .. } => {
-                self.replace_text(w, String::new(), String::new());
+                self.replace_text(w, ingress, String::new(), String::new());
                 w.set_if_changed(self.text_finished, false);
                 w.set_if_changed(self.reasoning_finished, false);
             }
             LiveEvent::TerminalChunk { .. } | LiveEvent::ViewTouched { .. } => unreachable!(),
         }
+        Ok(())
     }
 
     fn reconcile_turn(
@@ -299,17 +417,24 @@ impl ThreadLiveHub {
     }
 
     fn finish_turn(self, w: &mut WriteCx<'_>) {
-        self.replace_text(w, String::new(), String::new());
+        w.set_if_changed(self.has_text, false);
+        w.set_if_changed(self.has_reasoning, false);
         w.set_if_changed(self.text_finished, true);
         w.set_if_changed(self.reasoning_finished, true);
         w.reconcile_list(self.tools, Vec::new());
     }
 
-    fn replace_text(self, w: &mut WriteCx<'_>, text: String, reasoning: String) {
+    fn replace_text(
+        self,
+        w: &mut WriteCx<'_>,
+        ingress: &LiveIngress,
+        text: String,
+        reasoning: String,
+    ) {
         w.set_if_changed(self.has_text, !text.is_empty());
         w.set_if_changed(self.has_reasoning, !reasoning.is_empty());
-        replace_buffer(w, self.text_buffer, text);
-        replace_buffer(w, self.reasoning_buffer, reasoning);
+        ingress.text.replace(w, text);
+        ingress.reasoning.replace(w, reasoning);
     }
 }
 

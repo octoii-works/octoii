@@ -247,6 +247,36 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
     browser_content(b, owner, state, None)
 }
 
+pub(super) fn browser_inline(url: &str, title: Option<&str>) -> El {
+    col()
+        .test_id("inline-browser")
+        .min_w(0)
+        .gap(3)
+        .p(8)
+        .children(
+            page_title(title, url)
+                .filter(|title| *title != url)
+                .map(|title| {
+                    text(title)
+                        .test_id("inline-browser-title")
+                        .text_size(FontSizeToken::Sm)
+                        .text_weight(500)
+                }),
+        )
+        .child(
+            quiet(url)
+                .test_id("inline-browser-url")
+                .selectable(true)
+                .text_wrap(TextWrap::Words),
+        )
+}
+
+fn page_title<'a>(title: Option<&'a str>, url: &'a str) -> Option<&'a str> {
+    title
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| Some(url).filter(|url| !url.is_empty()))
+}
+
 fn browser_error(error: Signal<Option<String>>, id: &'static str) -> impl IntoView {
     show(
         move |r| r.with(error, Option::is_some),
@@ -294,10 +324,13 @@ fn browser_content(
         .child(
             quiet(bind(move |r| {
                 let page = r.get(state.page);
-                page.title
-                    .filter(|title| !title.trim().is_empty())
-                    .or(page.url)
-                    .unwrap_or_else(|| r.get(state.requested))
+                let requested = r.get(state.requested);
+                page_title(
+                    page.title.as_deref(),
+                    page.url.as_deref().unwrap_or(&requested),
+                )
+                .unwrap_or_default()
+                .to_owned()
             }))
             .test_id("panel-browser-title")
             .text_overflow(TextOverflow::Ellipsis)

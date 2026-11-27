@@ -351,7 +351,7 @@ fn question_sheet(
                 .overflow_y(Overflow::Scroll)
                 .grow(1.0)
                 .gap(14.0)
-                .child(text(prompt).text_size(16.0).text_wrap(TextWrap::Words))
+                .child(octara_markdown::markdown(b, prompt).min_w(0.0))
                 .child(
                     text_field(answer.into())
                         .test_id("triage-answer")

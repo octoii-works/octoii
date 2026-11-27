@@ -1,260 +1,50 @@
-//! Inline and block view cards, thread links, and Markdown directive splitting.
-
-use std::ops::Range;
+//! Inline view cards and quick previews in the conversation.
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button, parts::button_part};
-use octara_markdown::{
-    Block, DocumentStore, Inline, Kind, LinkHandler, MarkdownRenderer, MarkdownTheme, ParseOptions,
-    RenderBlock, Style as InlineStyle, default_paragraph, markdown_with,
+use octara_kit::{
+    ButtonVariant, Size, button, headless::DisclosureState, icon_button, parts::button_part,
 };
-use octoii_core::view::{CardRef, ViewKind, ViewPayload, ViewRef, ViewTarget};
+use octoii_core::view::{
+    DurableView, SurfaceContent, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef,
+    ViewTarget,
+};
 
-use crate::design::keyed_by;
 use crate::{
     App,
     design::{
-        controls::thread_link,
+        disclosure::disclosure_branch,
+        keyed_by,
         popups::popover,
-        tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
+        surface::{hairline_divider, popover_frame},
+        tokens::{SPACE_1, SPACE_2},
     },
-    panel, prose,
+    panel::{self, TabKey},
+    views,
 };
 
-pub(super) fn message_prose(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -> El {
-    if !source.contains(":::view{") {
-        return message_markdown(b, app, thread, source);
-    }
-    let mut doc = DocumentStore::new(false, prose::parse_options());
-    doc.update(source);
-    let references = reference_context(&doc);
-    let mut from = 0;
-    let mut body = col().gap(SPACE_3).min_w(0.0);
-    for block in doc.blocks() {
-        let Some(view) = block_view(source, block) else {
-            continue;
-        };
-        let before = &source[from..block.source.start];
-        if !before.trim().is_empty() {
-            body = body.child(markdown_fragment(b, app, thread, before, &references));
+#[derive(Clone, PartialEq)]
+pub(crate) enum PeekTarget {
+    View(String),
+    File { path: String, anchor: ViewAnchor },
+}
+
+impl PeekTarget {
+    pub(crate) fn open_in_panel(&self, w: &mut WriteCx<'_>, app: App, thread: &str) {
+        match self {
+            Self::View(id) => panel::open_view(w, &app, thread, id),
+            Self::File { path, anchor } => {
+                app.layout.panel.set_file(w, thread, path.clone());
+                app.layout
+                    .panel
+                    .set_anchor(w, thread, TabKey::Files, anchor.clone());
+                panel::open_tab(w, app, thread, TabKey::Files);
+            }
         }
-        body = body.child(view_card(app, thread, &view));
-        from = block.source.end;
-    }
-    if from == 0 {
-        return message_markdown(b, app, thread, source);
-    }
-    if !source[from..].trim().is_empty() {
-        body = body.child(markdown_fragment(
-            b,
-            app,
-            thread,
-            &source[from..],
-            &references,
-        ));
-    }
-    body
-}
-
-fn block_view(source: &str, block: &Block) -> Option<String> {
-    if !matches!(&block.kind, Kind::Directive { name, is_complete: true, .. } if name == "view") {
-        return None;
-    }
-    let raw = &source[block.source.clone()];
-    let raw = raw.strip_suffix('\n').unwrap_or(raw);
-    match raw.parse() {
-        Ok(CardRef::BlockView(id)) => Some(id),
-        _ => None,
     }
 }
 
-pub(super) fn markdown_copy(source: &str) -> String {
-    let mut doc = DocumentStore::new(false, prose::parse_options());
-    doc.update(source);
-    let cards = doc
-        .blocks()
-        .iter()
-        .filter(|block| block_view(source, block).is_some())
-        .collect::<Vec<_>>();
-    if cards.is_empty() {
-        return doc.row_text().text;
-    }
-
-    let references = reference_context(&doc);
-    let mut fragment = DocumentStore::new(false, prose::parse_options());
-    let mut parts = Vec::new();
-    let mut from = 0;
-    for range in cards
-        .into_iter()
-        .map(|block| block.source.clone())
-        .chain(std::iter::once(source.len()..source.len()))
-    {
-        fragment.update(&format!("{references}{}", &source[from..range.start]));
-        parts.push(fragment.row_text().text);
-        parts.push(source[range.clone()].trim_end_matches('\n').to_owned());
-        from = range.end;
-    }
-    parts.retain(|part| !part.is_empty());
-    parts.join("\n\n")
-}
-
-// Reference definitions are invisible to the block renderer. Keep the document's definitions
-// available when a card splits the surrounding Markdown into fragments.
-fn reference_context(doc: &DocumentStore) -> String {
-    let source = doc.source();
-    if !source.contains("]:") {
-        return String::new();
-    }
-    let mut context = String::new();
-    let mut from = 0;
-    let ranges = doc.blocks().iter().map(|block| block.source.clone());
-    for range in ranges.chain(std::iter::once(source.len()..source.len())) {
-        let gap = &source[from..range.start];
-        if gap.contains("]:") {
-            context.push_str(gap);
-            context.push_str("\n\n");
-        }
-        from = range.end;
-    }
-    context
-}
-
-fn markdown_fragment(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    source: &str,
-    references: &str,
-) -> El {
-    if references.is_empty() {
-        message_markdown(b, app, thread, source)
-    } else {
-        message_markdown(b, app, thread, &format!("{references}{source}"))
-    }
-}
-
-fn message_markdown(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -> El {
-    let renderer = CardMarkdown {
-        app,
-        thread: thread.to_owned(),
-        renderer: prose::renderer(app, thread),
-    };
-    markdown_with(b, source, renderer).min_w(0.0)
-}
-
-struct CardMarkdown {
-    app: App,
-    thread: String,
-    renderer: prose::ProseRenderer,
-}
-
-impl MarkdownRenderer for CardMarkdown {
-    fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
-        self.renderer.theme(r)
-    }
-
-    fn parse_options(&self) -> ParseOptions {
-        self.renderer.parse_options()
-    }
-
-    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        self.renderer.render_code_block(b, block)
-    }
-
-    fn on_link(&self) -> Option<&LinkHandler> {
-        self.renderer.on_link()
-    }
-
-    fn render_paragraph(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        let ast = b.read(|r| block.read(r));
-        let Some(Kind::Paragraph(inline)) = ast.as_deref().map(|block| &block.kind) else {
-            return default_paragraph(b, block);
-        };
-        let mut cards = inline_cards(inline).peekable();
-        if cards.peek().is_none() {
-            return default_paragraph(b, block);
-        }
-        let mut paragraph = row()
-            .role(Role::Paragraph)
-            .align(AlignItems::Center)
-            .wrap(FlexWrap::Wrap)
-            .gap(SPACE_1)
-            .min_w(0.0);
-        let mut from = 0;
-        for (range, card) in cards {
-            paragraph = paragraph
-                .children(inline_fragment(block, inline, from..range.start))
-                .child(match card {
-                    CardRef::InlineView(id) | CardRef::BlockView(id) => {
-                        view_chip(self.app, &self.thread, &id)
-                    }
-                    CardRef::Thread(id) => thread_link(self.app, &id),
-                });
-            from = range.end;
-        }
-        paragraph.children(inline_fragment(block, inline, from..inline.text.len()))
-    }
-}
-
-fn inline_cards(inline: &Inline) -> impl Iterator<Item = (&Range<usize>, CardRef)> {
-    inline.styles.iter().filter_map(|(range, style)| {
-        let InlineStyle::Link(url) = style else {
-            return None;
-        };
-        Some((range, CardRef::from_url(url)?))
-    })
-}
-
-fn inline_fragment(block: &RenderBlock, inline: &Inline, range: Range<usize>) -> Option<El> {
-    let raw = &inline.text[range.clone()];
-    let content = raw.trim();
-    if content.is_empty() {
-        return None;
-    }
-    let start = range.start + raw.len() - raw.trim_start().len();
-    let end = start + content.len();
-    let fragment = Inline {
-        text: content.to_owned(),
-        styles: inline
-            .styles
-            .iter()
-            .filter_map(|(range, style)| {
-                let first = range.start.max(start);
-                let last = range.end.min(end);
-                (first < last).then(|| (first - start..last - start, style.clone()))
-            })
-            .collect(),
-    };
-    let block = block.clone();
-    Some(
-        text(move |r: &mut ReadCx<'_>| block.rich(r, &fragment))
-            .min_w(0.0)
-            .max_w(rel(1.0)),
-    )
-}
-
-pub(super) fn view_chip(app: App, thread: &str, view: &str) -> El {
-    let thread = thread.to_owned();
-    let view = view.to_owned();
-    let read_view = view.clone();
-    let read_thread = thread.clone();
-    button(
-        move |r: &mut ReadCx<'_>| {
-            app.data
-                .thread(r, &read_thread)
-                .and_then(|thread| thread.views.get(&read_view).map(|view| view.title.clone()))
-                .unwrap_or_else(|| format!("View {read_view}"))
-        },
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .test_id(format!("thread-view-{view}"))
-    .align_self(AlignItems::Start)
-    .on_press(move |w| panel::open_view(w, &app, &thread, &view))
-}
-
-fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
+pub(crate) fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
     match kind {
         ViewKind::Diff => icons::FILE_DIFF,
         ViewKind::File => icons::FILE_CODE,
@@ -265,141 +55,312 @@ fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
     }
 }
 
-fn view_card(app: App, thread: &str, view: &str) -> El {
-    let id = view.to_owned();
-    let thread = thread.to_owned();
-    let read_id = id.clone();
-    let read_thread = thread.clone();
+#[derive(Clone, PartialEq)]
+struct CardHeader {
+    title: String,
+    subtitle: String,
+    kind: Option<ViewKind>,
+    default_open: bool,
+}
+
+impl CardHeader {
+    fn new(view: Option<&DurableView>, id: &str) -> Self {
+        let Some(view) = view else {
+            return Self {
+                title: format!("View {id}"),
+                subtitle: String::new(),
+                kind: None,
+                default_open: false,
+            };
+        };
+        let kind = view.kind();
+        let kind_label = match kind {
+            ViewKind::Surface => "Surface",
+            ViewKind::File => "File",
+            ViewKind::Diff => "Diff",
+            ViewKind::Artifact => "Artifact",
+            ViewKind::Browser => "Browser",
+            ViewKind::Terminal => "Terminal",
+        };
+        let subtitle = match &view.content {
+            ViewPayload::Target(ViewTarget::Diff { old, new, path }) => format!(
+                "{} · {} → {}",
+                path.as_deref().unwrap_or(kind_label),
+                old.as_deref().unwrap_or("HEAD"),
+                new.as_deref().unwrap_or("Working tree"),
+            ),
+            ViewPayload::Target(ViewTarget::File { path, .. }) => path.clone(),
+            _ => format!("{kind_label} · Revision {}", view.revision),
+        };
+        Self {
+            title: view.title.clone(),
+            subtitle,
+            kind: Some(kind),
+            default_open: matches!(
+                view.content,
+                ViewPayload::Surface(
+                    SurfaceContent::Checklist { .. } | SurfaceContent::Metrics { .. }
+                )
+            ),
+        }
+    }
+}
+
+pub(crate) fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
+    let projection = app.data.threads.read_only().row(thread.to_owned());
+    let read_id = id.to_owned();
+    let header = b.memo(move |r| {
+        projection.with(r, |thread| {
+            let view = thread.and_then(|thread| thread.views.get(&read_id));
+            CardHeader::new(view.map(AsRef::as_ref), &read_id)
+        })
+    });
+    let expanded = b.signal(None::<bool>);
+    let open = b.binding(
+        move |r| {
+            r.get(expanded)
+                .unwrap_or_else(|| r.with(header, |header| header.default_open))
+        },
+        move |w, open| w.set(expanded, Some(open)),
+    );
+    let disclosure = DisclosureState::new(b, open);
+
+    let trigger_id = format!("thread-view-{id}");
+    let open_id = id.to_owned();
+    let open_thread = thread.to_owned();
+    let body_id = id.to_owned();
+    let body_thread = thread.to_owned();
+
     col()
-        .test_id(format!("thread-view-card-{view}"))
+        .test_id(format!("thread-view-card-{id}"))
         .w(rel(1.0))
         .min_w(0.0)
-        .child(keyed_by(
-            "inline-view-card",
-            move |r| {
-                app.data
-                    .thread(r, &read_thread)?
-                    .views
-                    .get(&read_id)
-                    .cloned()
-            },
-            move |_, view| {
-                let Some(view) = view else {
-                    return view_chip(app, &thread, &id);
-                };
-                let kind_label = match view.kind() {
-                    ViewKind::Surface => "Surface",
-                    ViewKind::File => "File",
-                    ViewKind::Diff => "Diff",
-                    ViewKind::Artifact => "Artifact",
-                    ViewKind::Browser => "Browser",
-                    ViewKind::Terminal => "Terminal",
-                };
-                let subtitle = match &view.content {
-                    ViewPayload::Target(ViewTarget::Diff { old, new, path }) => {
-                        let range = format!(
-                            "{} → {}",
-                            old.as_deref().unwrap_or("HEAD"),
-                            new.as_deref().unwrap_or("Working tree"),
-                        );
-                        match path {
-                            Some(path) => format!("{path} · {range}"),
-                            None => format!("{kind_label} · {range}"),
-                        }
-                    }
-                    ViewPayload::Target(ViewTarget::File { path, .. }) => path.clone(),
-                    _ => format!("{kind_label} · Revision {}", view.revision),
-                };
-                let action_label = if view.kind() == ViewKind::Diff {
-                    "Open diff"
-                } else {
-                    "Open"
-                };
-                let glyph = view_kind_glyph(view.kind());
-                let owner = thread.clone();
-                let open_view = id.clone();
-                row()
-                    .w(rel(1.0))
-                    .min_w(0.0)
-                    .align(AlignItems::Stretch)
-                    .gap(SPACE_1)
-                    .child(
-                        el().w(1.5)
-                            .my(5.0)
-                            .shrink(0.0)
-                            .rounded(1.0)
-                            .bg(ColorToken::Border.alpha(0.65))
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        button_part(
-                            row()
-                                .w(rel(1.0))
+        .child(
+            row()
+                .min_w(0.0)
+                .gap(SPACE_1)
+                .align(AlignItems::Center)
+                .child(
+                    el().w(1.5)
+                        .align_self(AlignItems::Stretch)
+                        .my(5.0)
+                        .shrink(0.0)
+                        .rounded(1.0)
+                        .bg(ColorToken::Border.alpha(0.65))
+                        .a11y_hidden(),
+                )
+                .child(keyed_by(
+                    "view-card-header",
+                    move |r| r.get(header),
+                    move |_, header| {
+                        let glyph = header.kind.map_or(icons::PANEL_TOP, view_kind_glyph);
+                        let title = text(&header.title)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .text_size(13.0)
+                            .text_weight(500);
+                        let subtitle = (!header.subtitle.is_empty()).then(|| {
+                            text(&header.subtitle)
+                                .shrink(1.0)
                                 .min_w(0.0)
-                                .gap(SPACE_2)
-                                .align(AlignItems::Center)
-                                .child(
-                                    icon(glyph.into())
-                                        .size(14.0)
-                                        .shrink(0.0)
-                                        .text_color(ColorToken::TextMuted)
-                                        .a11y_hidden(),
-                                )
-                                .child(
-                                    text(&view.title)
-                                        .shrink(0.0)
-                                        .text_size(13.0)
-                                        .text_weight(500)
-                                        .text_color(ColorToken::Text)
-                                        .max_lines(1),
-                                )
-                                .child(
-                                    text("·")
-                                        .shrink(0.0)
-                                        .text_size(12.0)
-                                        .text_color(ColorToken::TextMuted.alpha(0.6))
-                                        .a11y_hidden(),
-                                )
-                                .child(
-                                    text(subtitle)
-                                        .grow(1.0)
-                                        .basis(0.0)
-                                        .min_w(0.0)
-                                        .text_size(12.0)
-                                        .text_weight(400)
-                                        .text_color(ColorToken::TextMuted)
-                                        .max_lines(1)
-                                        .text_overflow(TextOverflow::Ellipsis),
-                                )
-                                .child(
-                                    row()
-                                        .shrink(0.0)
-                                        .gap(SPACE_1)
-                                        .align(AlignItems::Center)
-                                        .text_color(ColorToken::TextMuted)
-                                        .child(text(action_label).text_size(12.0).text_weight(450))
-                                        .child(
-                                            icon(icons::ARROW_UP_RIGHT.into())
-                                                .size(12.0)
-                                                .a11y_hidden(),
-                                        ),
-                                ),
-                            Size::Sm,
-                            ButtonVariant::Ghost,
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .text_size(12.0)
+                                .text_color(ColorToken::TextMuted)
+                        });
+                        disclosure.button(
+                            button_part(
+                                row()
+                                    .w(rel(1.0))
+                                    .min_w(0.0)
+                                    .align(AlignItems::Center)
+                                    .gap(SPACE_2)
+                                    .child(icon(glyph.into()).size(14.0).shrink(0.0).a11y_hidden())
+                                    .child(title)
+                                    .children(subtitle)
+                                    .child(spacer())
+                                    .child(disclosure_chevron(disclosure)),
+                                Size::Sm,
+                                ButtonVariant::Ghost,
+                            )
+                            .test_id(trigger_id.clone())
+                            .label(header.title.clone())
+                            .grow(1.0)
+                            .basis(0.0)
+                            .min_w(0.0)
+                            .min_h(32.0),
                         )
-                        .test_id(format!("thread-view-{id}"))
-                        .label(format!("Open {}", view.title))
-                        .grow(1.0)
-                        .basis(0.0)
+                    },
+                ))
+                .child(
+                    icon_button(icons::PANEL_RIGHT, "Open in panel")
+                        .test_id(format!("thread-view-panel-{id}"))
+                        .shrink(0.0)
+                        .on_press(move |w| panel::open_view(w, &app, &open_thread, &open_id)),
+                ),
+        )
+        .child(disclosure.panel(move |b| {
+            disclosure_branch(preview_body(views::inline_view(
+                b,
+                app,
+                &body_thread,
+                &body_id,
+            )))
+            .w(Length::Auto)
+            .test_id(format!("thread-view-content-{body_id}"))
+        }))
+}
+
+pub(super) fn disclosure_chevron(disclosure: DisclosureState) -> View {
+    keyed(
+        move |r| disclosure.is_open(r),
+        move |_, open| {
+            let glyph = if *open {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+            icon(glyph.into())
+                .size(11.0)
+                .shrink(0.0)
+                .text_color(ColorToken::TextMuted)
+                .a11y_hidden()
+        },
+    )
+}
+
+pub(super) fn panel_action(
+    caption: &'static str,
+    id: impl Into<String>,
+    open: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    button_part(
+        row()
+            .align(AlignItems::Center)
+            .gap(SPACE_1)
+            .child(
+                text(caption)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .child(
+                icon(icons::ARROW_UP_RIGHT.into())
+                    .size(12.0)
+                    .shrink(0.0)
+                    .a11y_hidden(),
+            ),
+        Size::Sm,
+        ButtonVariant::Ghost,
+    )
+    .test_id(id.into())
+    .label(caption)
+    .on_press(open)
+}
+
+fn preview_body(content: El) -> El {
+    col()
+        .min_h(0.0)
+        .min_w(0.0)
+        .max_h(360.0)
+        .overflow_y(Overflow::Scroll)
+        .child(content)
+}
+
+pub(super) fn inline_peek(app: App, thread: &str, peek: Signal<Option<PeekTarget>>) -> View {
+    let thread = thread.to_owned();
+    keyed_by(
+        "thread-inline-peek",
+        move |r| r.get(peek),
+        move |b, target| {
+            let Some(target) = target else {
+                return el();
+            };
+            let (title, preview) = match target {
+                PeekTarget::View(id) => {
+                    let read_id = id.clone();
+                    let projection = app.data.threads.read_only().row(thread.clone());
+                    let title = text(move |r: &mut ReadCx<'_>| {
+                        projection.with(r, |thread| {
+                            thread
+                                .and_then(|thread| thread.views.get(&read_id))
+                                .map_or_else(
+                                    || format!("View {read_id}"),
+                                    |view| view.title.clone(),
+                                )
+                        })
+                    });
+                    (title, views::inline_view(b, app, &thread, id))
+                }
+                PeekTarget::File { path, anchor } => {
+                    let (start_line, end_line) = match anchor {
+                        ViewAnchor::Lines { start, end } => (Some(*start), Some(*end)),
+                        _ => (None, None),
+                    };
+                    let file = ViewTarget::File {
+                        path: path.clone(),
+                        start_line,
+                        end_line,
+                    };
+                    (text(path), views::inline_target(b, app, &thread, &file))
+                }
+            };
+            let open = target.clone();
+            let open_thread = thread.clone();
+            peek_frame(peek)
+                .child(
+                    row()
+                        .align(AlignItems::Center)
+                        .shrink(0.0)
                         .min_w(0.0)
-                        .min_h(32.0)
                         .px(SPACE_2)
-                        .py(6.0)
-                        .rounded(RADIUS_SM)
-                        .on_press(move |w| panel::open_view(w, &app, &owner, &open_view)),
-                    )
+                        .gap(SPACE_1)
+                        .child(
+                            title
+                                .min_w(0.0)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .grow(1.0)
+                                .text_size(12.5)
+                                .text_weight(500),
+                        )
+                        .child(panel_action(
+                            "Open in panel",
+                            "thread-inline-peek-open-panel",
+                            move |w| {
+                                open.open_in_panel(w, app, &open_thread);
+                                w.set(peek, None);
+                            },
+                        ))
+                        .child(
+                            icon_button(icons::X, "Close preview (Esc)")
+                                .test_id("thread-inline-peek-close")
+                                .shrink(0.0)
+                                .on_press(move |w| w.set(peek, None)),
+                        ),
+                )
+                .child(hairline_divider())
+                .child(preview_body(preview).p(SPACE_2))
+        },
+    )
+}
+
+fn peek_frame(peek: Signal<Option<PeekTarget>>) -> El {
+    popover_frame()
+        .test_id("thread-inline-peek")
+        .role(Role::Group)
+        .label("Quick preview")
+        .min_w(0.0)
+        .min_h(0.0)
+        .max_h(300.0)
+        .layer(
+            LayerPolicy {
+                dismiss_on_outside_press: false,
+                dismiss_on_focus_leave: false,
+                ..LayerPolicy::non_modal()
             },
-        ))
+            move |w| w.set(peek, None),
+        )
 }
 
 pub(super) fn reference_chip(
@@ -423,112 +384,95 @@ pub(super) fn reference_chip(
         Placement::ABOVE.fit(true),
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
-            let preview = match &reference.evidence {
-                octoii_core::view::ViewEvidence::Text { snippet } => {
-                    prose::render(b, app, &thread, snippet)
-                }
-                octoii_core::view::ViewEvidence::Snapshot { media_type, .. } => {
-                    text(format!("Snapshot · {media_type}"))
-                }
-            };
+            let view_id = reference.view_id.clone();
+            let anchor = reference.anchor.clone();
+            let file = reference
+                .view_id
+                .strip_prefix("file:")
+                .filter(|_| reference.kind == ViewKind::File)
+                .map(|path| PeekTarget::File {
+                    path: path.to_owned(),
+                    anchor: anchor.clone(),
+                });
+            let owner = thread.clone();
+            let panel_id = format!("message-view-ref-{seq}-{index}-open-panel");
             col()
-                .max_w(320.0)
-                .max_h(240.0)
-                .overflow_y(Overflow::Scroll)
+                .w(320.0)
+                .max_w(rel(1.0))
                 .gap(SPACE_2)
-                .child(preview)
-                .child(view_chip(app, &thread, &reference.view_id))
+                .child(preview_body(reference_preview(b, app, &thread, &reference)).max_h(200.0))
+                .child(
+                    panel_action("Open in panel", panel_id, move |w| {
+                        if let Some(file) = &file {
+                            file.open_in_panel(w, app, &owner);
+                        } else {
+                            app.layout.panel.set_anchor(
+                                w,
+                                &owner,
+                                TabKey::View(view_id.clone()),
+                                anchor.clone(),
+                            );
+                            panel::open_view(w, &app, &owner, &view_id);
+                        }
+                        w.set(open, false);
+                    })
+                    .align_self(AlignItems::Start),
+                )
         },
     )
+}
+
+fn reference_preview(b: &mut BuildCx<'_>, app: App, thread: &str, reference: &ViewRef) -> El {
+    if reference.anchor == ViewAnchor::Whole
+        && b.read(|r| {
+            app.data
+                .thread(r, thread)
+                .is_some_and(|thread| thread.views.contains_key(&reference.view_id))
+        })
+    {
+        return views::inline_view(b, app, thread, &reference.view_id);
+    }
+    match &reference.evidence {
+        ViewEvidence::Text { snippet } => octara_markdown::markdown(b, snippet),
+        ViewEvidence::Snapshot { media_type, .. } => text(format!("Snapshot · {media_type}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octara::{model::input::InteractionEvent, runtime::Input};
+    use octara_inspect::HeadlessDriver;
 
     #[test]
-    fn reference_links_in_prose_keep_definitions_across_fences() {
-        let source = "See [example][link].
+    fn escape_dismisses_peek_without_moving_focus_to_it() {
+        let mut driver = HeadlessDriver::default();
+        let app = driver.app_mut();
+        let peek = app
+            .build(|b| b.signal(Some(PeekTarget::View("example".into()))))
+            .unwrap();
+        let window = app
+            .open_window(WindowOptions::default(), move |_| {
+                col().child(show(
+                    move |r| r.with(peek, Option::is_some),
+                    move |_| peek_frame(peek).child(text("Preview")),
+                ))
+            })
+            .unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        assert_eq!(tree.test_ids("thread-inline-peek").len(), 1);
+        assert!(tree.focus().is_none());
 
-~~~text
-[ignored]: literal
-~~~
+        app.dispatch(
+            window,
+            Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                Key::Escape,
+                Modifiers::empty(),
+            ))),
+        )
+        .unwrap();
 
-[link]: https://example.com
-";
-        let mut doc = DocumentStore::new(false, prose::parse_options());
-        doc.update(source);
-        let references = reference_context(&doc);
-        let before = &source[doc.blocks()[0].source.clone()];
-        assert!(!references.contains("ignored"));
-
-        let mut fragment = DocumentStore::new(false, prose::parse_options());
-        fragment.update(&format!("{references}{before}"));
-        let Kind::Paragraph(inline) = &fragment.blocks()[0].kind else {
-            panic!("expected paragraph");
-        };
-        assert_eq!(inline.text, "See example.");
-        assert_eq!(
-            inline.styles,
-            vec![(4..11, InlineStyle::Link("https://example.com".into()))],
-        );
-    }
-
-    #[test]
-    fn card_directives_in_code_remain_literal() {
-        let source = concat!(
-            "Use `[View](octoii-view://sample)` or open [View](octoii-view://part).\n\n",
-            "`\n:::view{id=inline-code}\n:::\n`\n\n",
-            "```md\n:::view{id=fenced}\n:::\n```\n\n",
-            "    :::view{id=indented}\n    :::\n\n",
-            "\\:::view{id=escaped}\n:::\n\n",
-            ":::view{id=whole}\n:::\n\n",
-            ":::view{id=unclosed}\n",
-        );
-        let mut doc = DocumentStore::new(false, prose::parse_options());
-        doc.update(source);
-        let blocks = doc
-            .blocks()
-            .iter()
-            .filter_map(|block| block_view(source, block))
-            .collect::<Vec<_>>();
-        assert_eq!(blocks, ["whole"]);
-        let Kind::Paragraph(inline) = &doc.blocks()[0].kind else {
-            panic!("expected paragraph");
-        };
-        assert_eq!(
-            inline_cards(inline)
-                .map(|(_, card)| card)
-                .collect::<Vec<_>>(),
-            [CardRef::InlineView("part".into())]
-        );
-    }
-
-    #[test]
-    fn markdown_link_round_trips_a_literal_label_and_destination() {
-        let card = CardRef::Thread("thread-1".into());
-        let label = "@[Rust] \\ `code` *_a_* ~~old~~ &amp; <https://example.com>\nNext";
-        let mut doc = DocumentStore::new(false, prose::parse_options());
-        doc.update(&card.markdown_link(label));
-        let [block] = doc.blocks() else {
-            panic!("expected one block");
-        };
-        let Kind::Paragraph(inline) = &block.kind else {
-            panic!("expected paragraph");
-        };
-        assert_eq!(inline.text, label.replace('\n', " "));
-        let [(_, InlineStyle::Link(url))] = inline.styles.as_slice() else {
-            panic!("expected one link style");
-        };
-        assert_eq!(CardRef::from_url(url), Some(card));
-    }
-
-    #[test]
-    fn message_copy_keeps_block_directives_and_link_labels() {
-        let source = "See [example][link].\n\n:::view{id=whole}\n:::\n\n**Done.**\n\n[link]: https://example.com";
-        assert_eq!(
-            markdown_copy(source),
-            "See example.\n\n:::view{id=whole}\n:::\n\nDone."
-        );
+        let tree = app.runtime().window(window).unwrap().tree();
+        assert!(tree.test_ids("thread-inline-peek").is_empty());
     }
 }

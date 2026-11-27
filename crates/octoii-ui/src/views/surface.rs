@@ -15,7 +15,10 @@ use octoii_core::view::{
     ChecklistStatus, SurfaceContent, TableColumn, TableRow, ViewKind, ViewTarget,
 };
 
-use super::{IndexSource, ViewOwner, durable_index, index_view, quiet, selectable_row, viewport};
+use super::{
+    IndexSource, ViewOwner, durable_index, index_view, preview_markdown, preview_viewport, quiet,
+    selectable_row, viewport,
+};
 use crate::{
     App, panel,
     theme::{DIFF_ADDED, DIFF_REMOVED},
@@ -41,24 +44,53 @@ pub(super) fn surface_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
 }
 
 pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceContent) -> El {
-    let body = viewport().test_id("panel-surface").p(12).gap(8);
+    let app = owner.app;
+    let link_thread = owner.thread;
+    surface_content(
+        b,
+        viewport().p(12).gap(8),
+        "panel-surface",
+        content,
+        |b, content| octara_markdown::markdown(b, content),
+        move |id, visual, target| surface_link(app, &link_thread, id, visual, target),
+    )
+}
+
+pub(super) fn surface_inline(b: &mut BuildCx<'_>, app: App, content: &SurfaceContent) -> El {
+    surface_content(
+        b,
+        preview_viewport().p(8).gap(6),
+        "inline-surface",
+        content,
+        |b, content| preview_markdown(b, app, content),
+        |id, visual, _| visual.test_id(id),
+    )
+}
+
+fn surface_content(
+    b: &mut BuildCx<'_>,
+    body: El,
+    id: &'static str,
+    content: &SurfaceContent,
+    markdown: impl FnOnce(&mut BuildCx<'_>, &str) -> El,
+    link: impl Fn(String, El, Option<&ViewTarget>) -> El + Clone + 'static,
+) -> El {
     match content {
         SurfaceContent::Detail {
             summary,
             markdown: content,
             metadata,
         } => body
-            .test_id("panel-surface-detail")
+            .test_id(format!("{id}-detail"))
             .children(
                 summary
                     .as_ref()
                     .map(|summary| text(summary.clone()).text_weight(600)),
             )
-            .child(crate::prose::render(b, owner.app, &owner.thread, content))
+            .child(markdown(b, content))
             .children(metadata.iter().map(|item| {
-                surface_link(
-                    &owner,
-                    format!("panel-surface-item-{}", item.id),
+                link(
+                    format!("{id}-item-{}", item.id),
                     pair(&item.label, &item.value),
                     item.target.as_ref(),
                 )
@@ -68,12 +100,12 @@ pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceCo
             rows,
             caption,
         } => body
-            .test_id("panel-surface-table")
+            .test_id(format!("{id}-table"))
             .overflow_x(Overflow::Scroll)
             .children(caption.as_ref().map(|caption| quiet(caption.clone())))
-            .child(surface_table(b, owner.clone(), columns, rows)),
+            .child(surface_table(b, id, columns, rows, link)),
         SurfaceContent::Metrics { items } => {
-            body.test_id("panel-surface-metrics")
+            body.test_id(format!("{id}-metrics"))
                 .children(items.iter().map(|item| {
                     let value = format!(
                         "{}{}",
@@ -88,16 +120,15 @@ pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceCo
                         .gap(4)
                         .child(pair(&item.label, &value))
                         .children(item.detail.as_ref().map(|detail| quiet(detail.clone())));
-                    surface_link(
-                        &owner,
-                        format!("panel-surface-item-{}", item.id),
+                    link(
+                        format!("{id}-item-{}", item.id),
                         visual,
                         item.target.as_ref(),
                     )
                 }))
         }
         SurfaceContent::Checklist { items } => body
-            .test_id("panel-surface-checklist")
+            .test_id(format!("{id}-checklist"))
             .role(Role::List)
             .children(items.iter().map(|item| {
                 let (glyph, state, color) = match item.status {
@@ -123,9 +154,8 @@ pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceCo
                             .children(item.detail.as_ref().map(|detail| quiet(detail.clone()))),
                     )
                     .child(quiet(state));
-                surface_link(
-                    &owner,
-                    format!("panel-surface-item-{}", item.id),
+                link(
+                    format!("{id}-item-{}", item.id),
                     visual,
                     item.target.as_ref(),
                 )
@@ -135,9 +165,10 @@ pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceCo
 
 fn surface_table(
     b: &mut BuildCx<'_>,
-    owner: ViewOwner,
+    id: &'static str,
     columns: &[TableColumn],
     rows: &[TableRow],
+    link: impl Fn(String, El, Option<&ViewTarget>) -> El + Clone + 'static,
 ) -> El {
     let sort = b.signal(Vec::new());
     let state = DataTableState::<usize, usize>::new(
@@ -163,9 +194,8 @@ fn surface_table(
             let Some(entry) = b.read(|r| row.read(r)) else {
                 return el();
             };
-            surface_link(
-                &owner,
-                format!("panel-surface-cell-{index}-{column}"),
+            link(
+                format!("{id}-cell-{index}-{column}"),
                 text(entry.cells.get(*column).cloned().unwrap_or_default())
                     .text_size(FontSizeToken::Sm),
                 entry.target.as_ref().or(targets[*column].target.as_ref()),
@@ -194,14 +224,20 @@ fn pair(label: &str, value: &str) -> El {
         )
 }
 
-fn surface_link(owner: &ViewOwner, id: String, visual: El, target: Option<&ViewTarget>) -> El {
+fn surface_link(
+    app: App,
+    thread: &Arc<str>,
+    id: String,
+    visual: El,
+    target: Option<&ViewTarget>,
+) -> El {
     match target {
         Some(target) => {
             let target = target.clone();
-            let owner = owner.clone();
+            let thread = thread.clone();
             selectable_row(visual)
                 .test_id(id)
-                .on_press(move |w| panel::open_target(w, owner.app, &owner.thread, target.clone()))
+                .on_press(move |w| panel::open_target(w, app, &thread, target.clone()))
         }
         None => visual.test_id(id),
     }

@@ -104,6 +104,9 @@ pub(crate) fn root(
                         if !thread.is_empty() {
                             let hub = ThreadLiveHub::bind(b, app, runtime.clone(), thread.clone());
                             b.provide(hub);
+                            let peek = b.signal(None::<crate::thread::cards::PeekTarget>);
+                            b.provide(peek);
+                            crate::prose::provide(b, app, thread, peek);
                         }
                         View::fragment([
                             show(

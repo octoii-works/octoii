@@ -1,42 +1,39 @@
-use std::path::{Component, Path};
-
-use octara::{model::input::LinkEventKind, prelude::*};
-use octara_markdown::{
-    CodeBlockStyle, HeadingStyle, InlineCodeStyle, IntoMarkdown, LinkHandler, MarkdownRenderer,
-    MarkdownTheme, ParseOptions, RenderBlock, markdown_with,
+use std::{
+    path::{Component, Path},
+    sync::Arc,
 };
-use octoii_core::view::{CardRef, ViewAnchor};
+
+use octara::prelude::*;
+use octara_icons as icons;
+use octara_markdown::{
+    BlockSlot, BlockSlotRenderer, CodeBlockStyle, CodeHighlighter, HeadingStyle, InlineCodeStyle,
+    LinkPillContent, LinkVariantRule, LinkVariantRules, MarkdownConfig, MarkdownRenderer,
+    MarkdownTheme, ParseOptions, StreamingEffects, TextRecognizer,
+};
+use octoii_core::view::{CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor};
 
 use crate::{
     App,
     design::code::markdown_code_block,
-    panel::{self, TabKey},
-    theme::{ThemeSettings, ThemeVariant, WELL},
+    syntax::OctoiiCodeHighlighter,
+    theme::{ThemeSettings, WELL},
+    thread::cards::{PeekTarget, inline_view_card, view_kind_glyph},
 };
 
 /// Shared Markdown presentation computed once on `App` so mounted message rows
 /// read one `O(1)` memo and update in place without tearing down Markdown blocks.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ProseTheme {
-    pub(crate) variant: ThemeVariant,
     pub(crate) code_size: f32,
     pub(crate) theme: MarkdownTheme,
 }
 
-pub(crate) fn theme_memo(
-    b: &mut BuildCx<'_>,
-    theme: Signal<ThemeSettings>,
-    system: Memo<ThemeVariant>,
-) -> Memo<ProseTheme> {
+pub(crate) fn theme_memo(b: &mut BuildCx<'_>, theme: Signal<ThemeSettings>) -> Memo<ProseTheme> {
     b.memo(move |r| {
-        let system = r.get(system);
         r.with(theme, |theme| {
             let body_size = f32::from(theme.content_font_size);
             let code_size = f32::from(theme.code_font_size);
-            // Keep headings calm and proportional to chat prose: H1 caps at 14.5px at default 14px.
-            let h1 = (body_size + 0.5).min(14.5_f32.max(body_size));
-            let h2 = body_size;
-            let h3 = body_size;
+            let h1 = (body_size + 0.5).min(14.5);
             let h_minor = (body_size - 0.5).max(12.0);
             let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
                 size: size.into(),
@@ -56,8 +53,8 @@ pub(crate) fn theme_memo(
                 line_height: Some(LineHeight::Relative(1.55)),
                 headings: [
                     heading(h1, 650, 10.0),
-                    heading(h2, 600, 8.0),
-                    heading(h3, 600, 6.0),
+                    heading(body_size, 600, 8.0),
+                    heading(body_size, 600, 6.0),
                     heading(h_minor, 600, 4.0),
                     heading(h_minor, 550, 4.0),
                     heading(h_minor, 550, 4.0),
@@ -81,7 +78,6 @@ pub(crate) fn theme_memo(
                 ..MarkdownTheme::chat()
             };
             ProseTheme {
-                variant: theme.active(system).variant,
                 code_size,
                 theme: markdown,
             }
@@ -89,124 +85,198 @@ pub(crate) fn theme_memo(
     })
 }
 
-pub(crate) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, source: impl IntoMarkdown) -> El {
-    markdown_with(b, source, renderer(app, thread)).min_w(0.0)
-}
-
 pub(crate) fn parse_options() -> ParseOptions {
     ParseOptions {
-        math: false,
+        math: true,
         ..ParseOptions::default()
     }
 }
 
-pub(crate) struct ProseRenderer {
+pub(crate) fn streaming_effects(b: &mut BuildCx<'_>, app: App) -> StreamingEffects {
+    if b.sample(app.appearance.reduce_motion) {
+        StreamingEffects::None
+    } else {
+        StreamingEffects::Fade {
+            duration_secs: 0.14,
+        }
+    }
+}
+
+pub(crate) fn provide(
+    b: &mut BuildCx<'_>,
     app: App,
-    link: Box<LinkHandler>,
+    thread: &str,
+    peek: Signal<Option<PeekTarget>>,
+) {
+    let thread: Arc<str> = thread.into();
+    let link_thread = thread.clone();
+    let pill_thread = thread.clone();
+    let pill_style = Span {
+        color: Some(ColorToken::Accent.into()),
+        background: Some(ColorToken::Background.mix(ColorToken::Accent, 0.09)),
+        radius: Some(10.0),
+        padding_x: Some(5.0),
+        padding_y: Some(1.0),
+        ..Span::default()
+    };
+    let pill_rules = LinkVariantRules::new(
+        [VIEW_SCHEME, THREAD_SCHEME, FILE_SCHEME]
+            .map(|scheme| LinkVariantRule::new(scheme, pill_style)),
+    )
+    .expect("the Octoii link schemes fit a DFA");
+    let renderer = MarkdownConfig::chat()
+        .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
+        .parse_options(parse_options())
+        .text_recognizer(TextRecognizer::new().file_paths(recognize_workspace_path))
+        .link_variant_rules(pill_rules)
+        .link_pill_content(move |r, url| link_pill_content(r, app, &pill_thread, url))
+        .on_link(move |w, event| {
+            event.kind == LinkEventKind::Press
+                && activate_link(w, app, &link_thread, peek, &event.href)
+        })
+        .streaming_effects(streaming_effects(b, app));
+    // MarkdownConfig owns callbacks local to this UI scope.
+    #[allow(clippy::arc_with_non_send_sync)]
+    b.provide::<Arc<dyn MarkdownRenderer>>(Arc::new(renderer));
+    b.provide::<Arc<dyn BlockSlotRenderer>>(Arc::new(OctoiiSlotRenderer { app, thread }));
+    b.provide::<Arc<dyn CodeHighlighter>>(Arc::new(OctoiiCodeHighlighter));
 }
 
-pub(crate) fn renderer(app: App, thread: &str) -> ProseRenderer {
-    let thread = thread.to_owned();
-    ProseRenderer {
-        app,
-        link: Box::new(move |w, event| {
-            matches!(event.kind, LinkEventKind::Press)
-                && activate_link(w, app, &thread, &event.href)
-        }),
+struct OctoiiSlotRenderer {
+    app: App,
+    thread: Arc<str>,
+}
+
+impl BlockSlotRenderer for OctoiiSlotRenderer {
+    fn render_slot(&self, b: &mut BuildCx<'_>, slot: &BlockSlot) -> Option<El> {
+        match slot {
+            BlockSlot::Directive { name, attrs, .. } => {
+                let CardRef::BlockView(id) = CardRef::from_directive(name, attrs)? else {
+                    return None;
+                };
+                Some(inline_view_card(b, self.app, &self.thread, &id))
+            }
+            BlockSlot::Code { info, code, .. } => {
+                Some(markdown_code_block(b, self.app, &info.lang, *code))
+            }
+            _ => None,
+        }
     }
 }
 
-impl MarkdownRenderer for ProseRenderer {
-    fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
-        r.with(self.app.appearance.prose_theme, |prose| prose.theme)
-    }
-
-    fn parse_options(&self) -> ParseOptions {
-        parse_options()
-    }
-
-    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        markdown_code_block(b, self.app, block)
-    }
-
-    fn on_link(&self) -> Option<&LinkHandler> {
-        Some(self.link.as_ref())
-    }
+fn link_pill_content(
+    r: &mut ReadCx<'_>,
+    app: App,
+    thread: &str,
+    url: &str,
+) -> Option<LinkPillContent> {
+    let (label, glyph) = match CardRef::from_url(url) {
+        Some(CardRef::InlineView(id)) => {
+            let thread = app.data.thread(r, thread)?;
+            let view = thread.views.get(&id)?;
+            (view.title.as_str().into(), view_kind_glyph(view.kind()))
+        }
+        Some(CardRef::Thread(id)) => (
+            r.with_row(app.data.summaries, &id, |row| {
+                row.map(|summary| Arc::<str>::from(summary.title.as_str()))
+            })?,
+            icons::MESSAGE_SQUARE,
+        ),
+        _ if url.starts_with(FILE_SCHEME) => {
+            let (path, anchor) = workspace_file(url, None)?;
+            let name = path.rsplit('/').next()?;
+            let label = match anchor {
+                ViewAnchor::Lines { start, end } if start == end => format!("{name}:{start}"),
+                ViewAnchor::Lines { start, end } => format!("{name}:{start}–{end}"),
+                _ => name.to_owned(),
+            };
+            (label.into(), icons::FILE_CODE)
+        }
+        _ => return None,
+    };
+    Some(LinkPillContent {
+        label: Some(label),
+        icon: Some(glyph.into()),
+        tint: Some(ColorToken::Accent.into()),
+    })
 }
 
-fn activate_link(w: &mut WriteCx<'_>, app: App, thread: &str, url: &str) -> bool {
-    let card = CardRef::from_url(url);
-    let url = url.trim();
+fn recognize_workspace_path(path: &str) -> Option<String> {
+    workspace_file(path, None)?;
+    Some(format!("{FILE_SCHEME}{path}"))
+}
+
+fn activate_link(
+    w: &mut WriteCx<'_>,
+    app: App,
+    thread: &str,
+    peek: Signal<Option<PeekTarget>>,
+    url: &str,
+) -> bool {
     if url.chars().any(char::is_control) {
         return true;
     }
-    if url.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    let url = url.trim();
+    if url.split_once("://").is_some_and(|(scheme, host)| {
+        !host.is_empty()
+            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
     }) {
         return false;
     }
 
-    match card {
-        Some(CardRef::InlineView(id) | CardRef::BlockView(id)) => {
-            panel::open_view(w, &app, thread, &id);
+    match CardRef::from_url(url) {
+        Some(CardRef::InlineView(id)) => {
+            w.set_if_changed(peek, Some(PeekTarget::View(id)));
         }
         Some(CardRef::Thread(id)) => app.select(w, &id),
-        None => {
+        _ => {
             let file = w.read(|r| {
                 let workspace = app.data.workspace(r, thread)?;
-                let root = r.with(app.workspace_info, |workspaces| {
-                    workspaces.get(thread)?.root.clone()
-                });
-                workspace_file(
-                    url,
-                    Path::new(root.as_deref().unwrap_or(&workspace.root_path)),
-                )
+                r.with(app.workspace_info, |workspaces| {
+                    let root = workspaces
+                        .get(thread)
+                        .and_then(|info| info.root.as_deref())
+                        .unwrap_or(&workspace.root_path);
+                    workspace_file(url, Some(Path::new(root)))
+                })
             });
             if let Some((path, anchor)) = file {
-                app.layout.panel.set_file(w, thread, path);
-                app.layout
-                    .panel
-                    .set_anchor(w, thread, TabKey::Files, anchor);
-                panel::open_tab(w, app, thread, TabKey::Files);
+                w.set_if_changed(peek, Some(PeekTarget::File { path, anchor }));
             }
         }
     }
     true
 }
 
-fn workspace_file(url: &str, root: &Path) -> Option<(String, ViewAnchor)> {
-    let (path, anchor) = match url.split_once('#') {
-        Some((path, fragment)) => (path, line_range(fragment)?),
-        None => match url.rsplit_once(':') {
-            Some((path, line)) if line.bytes().all(|byte| byte.is_ascii_digit()) => {
-                (path, line_range(line)?)
+fn workspace_file(url: &str, root: Option<&Path>) -> Option<(String, ViewAnchor)> {
+    let (url, relative_to) = match url.strip_prefix(FILE_SCHEME) {
+        Some(path) => (path, None),
+        None => match url.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => {
+                let (authority, path) = rest.split_at(rest.find('/')?);
+                if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                    return None;
+                }
+                (path, Some(root?))
             }
-            _ => (url, ViewAnchor::Whole),
+            Some(_) => return None,
+            None => (url, None),
         },
     };
+    let (path, anchor) = file_anchor(url)?;
     if path.contains('?') {
         return None;
     }
 
-    let relative = match path.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => {
-            let slash = rest.find('/')?;
-            let (authority, path) = rest.split_at(slash);
-            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-                return None;
-            }
-            let path = decode_path(path)?;
-            Path::new(&path).strip_prefix(root).ok()?.to_path_buf()
-        }
-        Some(_) => return None,
-        None => {
-            let path = decode_path(path)?;
-            let path = Path::new(&path);
-            path.strip_prefix(".").unwrap_or(path).to_path_buf()
-        }
+    let decoded = decode_path(path)?;
+    let path = Path::new(&decoded);
+    let relative = match relative_to {
+        Some(root) => path.strip_prefix(root).ok()?,
+        None => path.strip_prefix(".").unwrap_or(path),
     };
     let path = relative.to_str()?;
     if path.is_empty()
+        || path.starts_with("~/")
         || path.contains([':', '\\'])
         || path.chars().any(char::is_control)
         || !relative
@@ -218,18 +288,36 @@ fn workspace_file(url: &str, root: &Path) -> Option<(String, ViewAnchor)> {
     Some((path.to_owned(), anchor))
 }
 
-fn line_range(fragment: &str) -> Option<ViewAnchor> {
-    fn line(text: &str) -> Option<u64> {
-        let text = text.strip_prefix('L').unwrap_or(text);
-        if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        text.parse().ok().filter(|line| *line > 0)
+fn file_anchor(url: &str) -> Option<(&str, ViewAnchor)> {
+    if let Some((path, fragment)) = url.split_once('#') {
+        let (start, end) = fragment.split_once('-').unwrap_or((fragment, fragment));
+        let start = positive_number(start.strip_prefix('L').unwrap_or(start))?;
+        let end = positive_number(end.strip_prefix('L').unwrap_or(end))?;
+        return (start <= end).then_some((path, ViewAnchor::Lines { start, end }));
     }
+    let mut fields = url.splitn(3, ':');
+    let path = fields.next()?;
+    let Some(line) = fields.next() else {
+        return Some((path, ViewAnchor::Whole));
+    };
+    let line = positive_number(line)?;
+    if let Some(column) = fields.next() {
+        positive_number(column)?;
+    }
+    Some((
+        path,
+        ViewAnchor::Lines {
+            start: line,
+            end: line,
+        },
+    ))
+}
 
-    let (start, end) = fragment.split_once('-').unwrap_or((fragment, fragment));
-    let (start, end) = (line(start)?, line(end)?);
-    (start <= end).then_some(ViewAnchor::Lines { start, end })
+fn positive_number(text: &str) -> Option<u64> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|number| *number > 0)
 }
 
 fn decode_path(path: &str) -> Option<String> {
@@ -256,17 +344,19 @@ mod tests {
         let root = Path::new("/work/project");
         for (url, path, start, end) in [
             ("src/lib.rs:42", "src/lib.rs", 42, 42),
+            ("octoii-file://src/lib.rs:42:8", "src/lib.rs", 42, 42),
+            ("octoii-file://./Cargo.toml#L10-L20", "Cargo.toml", 10, 20),
             ("./src/lib.rs#L2-L4", "src/lib.rs", 2, 4),
             ("file:///work/project/a%20b.rs#L8", "a b.rs", 8, 8),
         ] {
             assert_eq!(
-                workspace_file(url, root),
+                workspace_file(url, Some(root)),
                 Some((path.into(), ViewAnchor::Lines { start, end })),
                 "{url}"
             );
         }
         assert_eq!(
-            workspace_file("README.md", root),
+            workspace_file("README.md", Some(root)),
             Some(("README.md".into(), ViewAnchor::Whole))
         );
     }
@@ -279,6 +369,8 @@ mod tests {
             "file://example.com/work/project/file.rs",
             "file:///work/project/%2e%2e/file.rs",
             "src/%2e%2E/%2e%2e/file.rs",
+            "octoii-file://src/%2e%2e/file.rs",
+            "octoii-file:///work/project/file.rs",
             "/work/project/file.rs",
             "//example.com/file.rs",
             ".git/config",
@@ -288,7 +380,22 @@ mod tests {
             "src/lib.rs#L4-L2",
             "custom:command",
         ] {
-            assert_eq!(workspace_file(url, root), None, "{url}");
+            assert_eq!(workspace_file(url, Some(root)), None, "{url}");
         }
+    }
+
+    #[test]
+    fn recognizes_workspace_paths_as_private_links() {
+        let source = "See src/lib.rs:42, ./Cargo.toml, ../private.txt and /work/private.txt.";
+        let links = TextRecognizer::new()
+            .file_paths(recognize_workspace_path)
+            .recognize(source);
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| link.url.as_ref())
+                .collect::<Vec<_>>(),
+            ["octoii-file://src/lib.rs:42", "octoii-file://./Cargo.toml"]
+        );
     }
 }

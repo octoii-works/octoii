@@ -172,7 +172,11 @@ async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive(
 
 #[tokio::test]
 async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
-    use octoii_core::llm::LlmResponse;
+    use octoii_core::{
+        llm::LlmResponse,
+        schema::view_key,
+        view::{DurableView, SurfaceContent, ViewPayload},
+    };
 
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     let directory = tempfile::Builder::new()
@@ -279,6 +283,59 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         assert_eq!(ui.node("thread-row-0").target, history);
         assert_eq!(ui.node("live-call-task").target, tool);
 
+        let view = DurableView {
+            id: "live-surface".into(),
+            title: "Streamed status".into(),
+            revision: 1,
+            open: true,
+            content: ViewPayload::Surface(SurfaceContent::Detail {
+                summary: None,
+                markdown: "Streamed evidence".into(),
+                metadata: vec![],
+            }),
+        };
+        store
+            .durable(
+                &source,
+                &[KeyDiff::Put {
+                    key: view_key(&view.id),
+                    value: encode(&view).unwrap(),
+                }],
+            )
+            .unwrap();
+        live.publish(LiveEvent::TurnStateChanged {
+            phase: "running_llm".into(),
+        });
+        for text in [
+            "Use notes.txt:42 and $E=mc^2$ with [status](octoii-view://live-surface).\n\n",
+            ":::view{id=live-surface}\n",
+            ":::\n",
+        ] {
+            live.publish(LiveEvent::TokenDelta(text.into()));
+        }
+        ui.wait_for_node("thread-view-live-surface").await;
+        ui.wait_for_link("octoii-view://live-surface").await;
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert!(
+            tree.subtree(tree.root())
+                .any(|id| tree.text(id).is_some_and(|text| {
+                    text.text.contains("E=mc^2") && !text.attachments.is_empty()
+                })),
+            "streamed LaTeX should contain a vector attachment"
+        );
+        assert!(
+            tree.subtree(tree.root()).any(|id| tree
+                .link(id)
+                .is_some_and(|link| { link.href.starts_with("octoii-file://notes.txt") })),
+            "streamed file path should expose an internal link"
+        );
+        ui.press("thread-view-live-surface");
+        assert!(!ui.has("right-panel"));
+        ui.wait_for("the inline view content", |tree| {
+            has_text(tree, "Streamed evidence")
+        })
+        .await;
+
         ui.press("thread-panel-toggle");
         ui.press("panel-new-tab");
         ui.press("panel-open-terminals");
@@ -334,7 +391,7 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
 }
 
 #[tokio::test]
-async fn markdown_links_reposition_files_and_leave_https_to_the_host() {
+async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() {
     let reply = "[First line](notes.txt:2), [Next line](notes.txt#L4), and [Documentation](https://example.invalid/docs).";
     let (models, model) = fixture_models(mock([assistant_reply(reply)]));
     with_daemon(models, move |profile| async move {
@@ -351,18 +408,24 @@ async fn markdown_links_reposition_files_and_leave_https_to_the_host() {
         ui.press(&sidebar_id(&thread));
         ui.wait_for_title("Open a workspace link").await;
         ui.send("Show the workspace links").await;
-        ui.wait_for("the Markdown links", |tree| {
-            has_text(tree, "First line, Next line, and Documentation.")
-        })
-        .await;
-        ui.follow_link("First line");
+        ui.wait_for_link("notes.txt:2").await;
+        ui.follow_link("notes.txt:2");
+        ui.wait_for_node("thread-inline-peek").await;
+        assert!(!ui.has("right-panel"));
+        ui.wait_for("the file excerpt", |tree| has_text(tree, "bravo"))
+            .await;
+        ui.press("thread-inline-peek-open-panel");
         ui.wait_for("Files selects the first link's line", |tree| {
             node(tree, "panel-files").is_some()
                 && text_of(tree, "panel-file-selection") == Some("Line 2")
                 && node(tree, "panel-file-line-2").is_some()
         })
         .await;
-        ui.follow_link("Next line");
+        ui.press("panel-hide");
+        ui.follow_link("notes.txt#L4");
+        ui.wait_for_node("thread-inline-peek").await;
+        assert!(!ui.has("right-panel"));
+        ui.press("thread-inline-peek-open-panel");
         ui.wait_for("Files repositions the already-open file", |tree| {
             text_of(tree, "panel-file-selection") == Some("Line 4")
                 && node(tree, "panel-file-line-4").is_some()
@@ -375,7 +438,7 @@ async fn markdown_links_reposition_files_and_leave_https_to_the_host() {
                 .any(|command| matches!(command, HostCommand::OpenUrl { .. }))
         );
 
-        ui.follow_link("Documentation");
+        ui.follow_link("https://example.invalid/docs");
         assert!(
             ui.driver
                 .take_host_commands()
@@ -1341,18 +1404,36 @@ impl Ui {
         self.act(target, AgentAction::MenuCommand { name: name.into() });
     }
 
-    fn follow_link(&mut self, label: &str) {
-        self.snapshot();
+    fn link_target(&self, href: &str) -> Option<TargetRef> {
         let window = self.driver.app().runtime().window(self.window).unwrap();
         let tree = window.tree();
-        let target = tree
-            .subtree(tree.root())
-            .find_map(|id| {
-                let link = tree.link(id)?;
-                let text = tree.text(tree.parent(id)?)?;
-                (text.text.get(link.range.clone()) == Some(label)).then(|| tree.guard(id))
-            })
-            .unwrap_or_else(|| panic!("missing link {label:?}"));
+        tree.subtree(tree.root()).find_map(|id| {
+            tree.link(id)
+                .filter(|link| link.href.as_ref() == href)
+                .map(|_| tree.guard(id))
+        })
+    }
+
+    async fn wait_for_link(&mut self, href: &str) {
+        timeout(UPDATE_TIMEOUT, async {
+            loop {
+                self.advance_frame();
+                self.snapshot();
+                if self.link_target(href).is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing link {href:?}"));
+    }
+
+    fn follow_link(&mut self, href: &str) {
+        self.snapshot();
+        let target = self
+            .link_target(href)
+            .unwrap_or_else(|| panic!("missing link {href:?}"));
         self.act(
             target,
             AgentAction::Accessibility {
@@ -1382,6 +1463,13 @@ impl Ui {
         }
     }
 
+    fn advance_frame(&mut self) {
+        let now = self.driver.app().runtime().now();
+        self.driver
+            .advance_to(now + Duration::from_millis(100))
+            .unwrap();
+    }
+
     async fn wait_for(&mut self, description: &str, ready: impl FnMut(&TreeSnapshot) -> bool) {
         self.wait_for_within(UPDATE_TIMEOUT, description, ready)
             .await;
@@ -1395,6 +1483,7 @@ impl Ui {
     ) {
         let deadline = Instant::now() + duration;
         loop {
+            self.advance_frame();
             let snapshot = self.snapshot();
             if let Some(error) = node(&snapshot, "runtime-error") {
                 let message = snapshot
@@ -1869,7 +1958,36 @@ async fn capture_v2_screens() {
             })
         })
         .await;
+        let view = ui
+            .snapshot()
+            .nodes
+            .iter()
+            .find_map(|node| {
+                node.test_id
+                    .as_deref()?
+                    .strip_prefix("thread-view-card-")
+                    .map(str::to_owned)
+            })
+            .expect("the inline diff view has a stable ID");
+        let view_header = format!("thread-view-{view}");
+        ui.press(&view_header);
+        ui.wait_for_node(&format!("thread-view-content-{view}"))
+            .await;
+        ui.wait_for("inline diff rows", |tree| {
+            tree.nodes.iter().any(|node| {
+                node.text
+                    .as_deref()
+                    .is_some_and(|line| line.contains("verify_peer_uid(&socket)?;"))
+                    && node.role != Some(Role::Code)
+            })
+        })
+        .await;
+        assert!(!ui.has("right-panel"));
         ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
+        ui.press(&format!("thread-view-panel-{view}"));
+        ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
+        ui.press("panel-hide");
+        ui.press(&view_header);
 
         if let Some(work_trigger) = ui
             .snapshot()
@@ -1894,7 +2012,11 @@ async fn capture_v2_screens() {
             ui.press(&work_trigger);
         }
 
-        ui.press("thread-changes");
+        ui.press("turn-change-summary");
+        ui.wait_for_node("turn-change-content").await;
+        assert!(!ui.has("right-panel"));
+        ui.capture_png(&out_dir.join("10-v2-turn-changes-inline-dark.png"));
+        ui.press("turn-change-open-panel");
         ui.wait_for_node("panel-diff-file-ipc.rs").await;
         ui.press("panel-diff-file-ipc.rs");
         ui.wait_for_node("panel-diff-line-unified-2").await;

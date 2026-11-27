@@ -1,4 +1,4 @@
-//! Modular right-panel views: Diff, Files, Surface, Artifact, Terminal, and Browser.
+//! Shared right-panel and inline views.
 
 mod artifact;
 mod browser;
@@ -14,16 +14,16 @@ use octara::{
     runtime::task::{AsyncMemo, AsyncState},
 };
 use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button};
+use octara_markdown::{BlockSlot, BlockSlotRenderer, MarkdownConfig, markdown_with};
 use octoii_core::view::{
     DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,
 };
-use octoii_runtime::RuntimeHandle;
+use octoii_runtime::{RuntimeHandle, workspace::WorkspaceDiff};
 
 use crate::{
     App,
     design::{controls::list_row, surface::toolbar_bar},
     panel::TabKey,
-    theme::ThemeVariant,
 };
 
 pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) -> El {
@@ -56,9 +56,81 @@ pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) 
 
 fn durable(app: App, thread: &str, id: &str) -> El {
     let owner = ViewOwner::new(app, thread, TabKey::View(id.into()), id.into());
+    col()
+        .size(rel(1.0))
+        .min_w(0)
+        .min_h(0)
+        .child(durable_content(
+            app,
+            thread,
+            id,
+            move |b, view| match &view.content {
+                ViewPayload::Surface(content) => surface::surface(b, owner.clone(), content),
+                ViewPayload::Target(target) => target_view(b, owner.clone(), target.clone()),
+            },
+        ))
+}
+
+pub(crate) fn inline_view(_b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
+    let content_thread = Arc::<str>::from(thread);
+    col()
+        .min_w(0)
+        .test_id("inline-view")
+        .child(durable_content(
+            app,
+            thread,
+            id,
+            move |b, view| match &view.content {
+                ViewPayload::Surface(content) => surface::surface_inline(b, app, content),
+                ViewPayload::Target(ViewTarget::Browser { page }) => {
+                    browser::browser_inline(page, Some(&view.title))
+                }
+                ViewPayload::Target(target) => inline_target(b, app, &content_thread, target),
+            },
+        ))
+}
+
+pub(crate) fn inline_target(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    target: &ViewTarget,
+) -> El {
+    match target {
+        ViewTarget::File {
+            path,
+            start_line,
+            end_line,
+        } => files::file_inline(b, app, thread, path, line_anchor(*start_line, *end_line)),
+        ViewTarget::Diff { old, new, path } => {
+            diff::target_inline(b, app, thread, old.clone(), new.clone(), path.clone())
+        }
+        ViewTarget::Terminal { terminal } => terminal::terminal_inline(b, terminal),
+        ViewTarget::Artifact { artifact_id, path } => {
+            artifact::artifact_inline(app, thread, artifact_id, path.clone())
+        }
+        ViewTarget::Browser { page } => browser::browser_inline(page, None),
+    }
+}
+
+pub(crate) fn inline_changes(
+    b: &mut BuildCx<'_>,
+    app: App,
+    _thread: &str,
+    diff: Arc<WorkspaceDiff>,
+) -> El {
+    diff::changes_inline(b, app, diff, None)
+}
+
+fn durable_content(
+    app: App,
+    thread: &str,
+    id: &str,
+    mut render: impl FnMut(&mut BuildCx<'_>, &DurableView) -> El + 'static,
+) -> View {
     let projection = app.data.threads.read_only().row(thread.to_owned());
     let view_id = id.to_owned();
-    col().size(rel(1.0)).min_w(0).min_h(0).child(keyed(
+    keyed(
         move |r| {
             DurableSelection(projection.with(r, |thread| {
                 thread.and_then(|thread| thread.views.get(&view_id).cloned())
@@ -68,12 +140,9 @@ fn durable(app: App, thread: &str, id: &str) -> El {
             let Some(view) = &selection.0 else {
                 return status("View unavailable");
             };
-            match &view.content {
-                ViewPayload::Surface(content) => surface::surface(b, owner.clone(), content),
-                ViewPayload::Target(target) => target_view(b, owner.clone(), target.clone()),
-            }
+            render(b, view)
         },
-    ))
+    )
 }
 
 struct DurableSelection(Option<Arc<DurableView>>);
@@ -231,11 +300,32 @@ pub(super) fn source_code(label: impl IntoText, app: App) -> El {
     })
 }
 
-pub(super) fn code_variant(r: &mut ReadCx<'_>, app: App) -> ThemeVariant {
-    r.with(app.appearance.active_theme, |theme| match theme.scheme {
-        ColorScheme::Light => ThemeVariant::Light,
-        ColorScheme::Dark => ThemeVariant::Dark,
-    })
+fn preview_viewport() -> El {
+    col()
+        .min_w(0)
+        .min_h(0)
+        .max_h(360)
+        .overflow_y(Overflow::Scroll)
+}
+
+fn preview_markdown(b: &mut BuildCx<'_>, app: App, content: &str) -> El {
+    b.provide::<Arc<dyn BlockSlotRenderer>>(Arc::new(PreviewSlots));
+    markdown_with(
+        b,
+        content,
+        MarkdownConfig::chat()
+            .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
+            .on_link(|_, _| true),
+    )
+    .min_w(0)
+}
+
+struct PreviewSlots;
+
+impl BlockSlotRenderer for PreviewSlots {
+    fn render_slot(&self, _b: &mut BuildCx<'_>, _slot: &BlockSlot) -> Option<El> {
+        None
+    }
 }
 
 pub(super) fn selectable_row(content: El) -> El {

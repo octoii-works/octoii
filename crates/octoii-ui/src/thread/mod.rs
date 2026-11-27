@@ -1,17 +1,19 @@
 //! Thread conversation page: header, virtualized transcript, floating details card, and dock.
 
-mod cards;
+pub(crate) mod cards;
 pub(crate) mod live;
 mod message;
 mod work;
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, button, icon_button, parts::button_part};
+use octara_kit::{
+    ButtonVariant, Size, button, headless::DisclosureState, icon_button, parts::button_part,
+};
 use octoii_core::agent::AgentPhase;
-use octoii_runtime::workspace::DiffScope;
+use octoii_runtime::workspace::{DiffScope, WorkspaceDiff};
 
 use crate::{
     App, WorkspaceDestination,
@@ -19,12 +21,14 @@ use crate::{
     composer,
     design::{
         controls::status_pill,
+        disclosure::disclosure_branch,
         keyed_by,
         popups::popover,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
     details, panel,
     shell::chrome_padding,
+    views,
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
@@ -56,6 +60,9 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
     let details_id = id.to_owned();
     let can_float = b.memo(move |r| r.get(wide) && !r.get(app.layout.panel_open));
     let compact_details = b.signal(false);
+    let peek = b
+        .context::<Signal<Option<cards::PeekTarget>>>()
+        .expect("thread peek state");
     b.watch(
         move |r| (r.get(can_float), r.get(app.layout.panel_open)),
         move |w, (room, panel_open), _| {
@@ -90,6 +97,10 @@ fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El
                         .min_h(0.0)
                         .min_w(0.0)
                         .child(transcript(b, app, id, projection))
+                        .child(transcript_width(
+                            col().min_h(0.0).child(cards::inline_peek(app, id, peek)),
+                            app,
+                        ))
                         .child(composer::dock(app, id, projection)),
                 )
                 .child(show(
@@ -441,7 +452,6 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         },
     );
     let id = id.to_owned();
-    let live_id = id.clone();
     let now = details::now(b, app, &id);
     let summary = turn_changes(b, app, &id, projection);
     col()
@@ -507,7 +517,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         ))
         .child(show(
             move |r| r.get(live.has_live),
-            move |b| transcript_width(message::live(b, app, &live_id, live), app),
+            move |b| transcript_width(message::live(b, app, live), app),
         ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))
@@ -519,7 +529,7 @@ fn turn_changes(
     thread: &str,
     projection: ReadSignal<SharedThread>,
 ) -> El {
-    let counts = b.signal(None);
+    let changes = b.signal(None::<Arc<WorkspaceDiff>>);
     let scope = b.scope();
     let id = thread.to_owned();
     let settled = b.memo(move |r| {
@@ -535,7 +545,7 @@ fn turn_changes(
     b.watch(
         move |r| r.get(settled),
         move |w, next, _| {
-            w.set(counts, None);
+            w.set_if_changed(changes, None);
             let Some(seq) = *next else { return };
             let id = id.clone();
             let runtime = app.runtime(w);
@@ -543,52 +553,75 @@ fn turn_changes(
                 let Ok(diff) = runtime.workspace_diff(&id, DiffScope::LastTurn).await else {
                     return;
                 };
-                let (files, added, removed) = details::change_counts(&diff);
-                if files > 0 {
-                    task.write(move |w| {
-                        if w.get(settled) == Some(seq) {
-                            w.set(counts, Some((files, added, removed)));
-                        }
-                    });
+                if diff.files.is_empty() {
+                    return;
                 }
+                task.write(move |w| {
+                    if w.get(settled) == Some(seq) {
+                        w.set(changes, Some(Arc::new(diff)));
+                    }
+                });
             });
         },
     );
-    el().child(keyed_by(
+    let thread = thread.to_owned();
+    col().min_w(0.0).child(keyed_by(
         "last-turn-changes",
-        move |r| r.get(counts),
-        move |_, counts| {
-            let Some((files, added, removed)) = counts else {
+        move |r| r.get(changes),
+        move |b, diff| {
+            let Some(diff) = diff else {
                 return el();
             };
-            let title = details::changed_files(*files);
-            button_part(
-                row()
-                    .gap(SPACE_2)
-                    .align(AlignItems::Center)
-                    .text_color(ColorToken::TextMuted)
-                    .child(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
-                    .child(text(&title).text_size(12.5))
-                    .child(details::diff_counts(*added, *removed))
-                    .child(icon(icons::CHEVRON_RIGHT.into()).size(11.0).a11y_hidden()),
-                Size::Sm,
-                ButtonVariant::Ghost,
-            )
-            .test_id("turn-change-summary")
-            .pl(0.0)
-            .pr(SPACE_2)
-            .label(format!(
-                "Review {title} from the last turn, +{added} −{removed}"
-            ))
-            .align_self(AlignItems::Start)
-            .on_press(move |w| {
-                if let Some(thread) = w.get(app.layout.current) {
-                    app.layout
-                        .panel
-                        .set_change_scope(w, &thread, DiffScope::LastTurn);
-                    panel::open_changes(w, &app, None);
-                }
-            })
+            let (files, added, removed) = details::change_counts(diff);
+            let title = details::changed_files(files);
+            let expanded = b.signal(false);
+            let disclosure = DisclosureState::new(b, expanded);
+            let trigger = disclosure.button(
+                button_part(
+                    row()
+                        .gap(SPACE_2)
+                        .align(AlignItems::Center)
+                        .text_color(ColorToken::TextMuted)
+                        .child(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
+                        .child(text(&title).text_size(12.5))
+                        .child(details::diff_counts(added, removed))
+                        .child(cards::disclosure_chevron(disclosure)),
+                    Size::Sm,
+                    ButtonVariant::Ghost,
+                )
+                .test_id("turn-change-summary")
+                .pl(0.0)
+                .pr(SPACE_2)
+                .label(format!(
+                    "Review {title} from the last turn, +{added} −{removed}"
+                ))
+                .align_self(AlignItems::Start),
+            );
+            let diff = diff.clone();
+            let inline_thread = thread.clone();
+            col()
+                .min_w(0.0)
+                .child(trigger)
+                .child(disclosure.panel(move |b| {
+                    let panel_thread = inline_thread.clone();
+                    let open = cards::panel_action(
+                        "Review in panel",
+                        "turn-change-open-panel",
+                        move |w| {
+                            app.layout.panel.set_change_scope(
+                                w,
+                                &panel_thread,
+                                DiffScope::LastTurn,
+                            );
+                            panel::open_tab(w, app, &panel_thread, panel::TabKey::Changes);
+                        },
+                    )
+                    .align_self(AlignItems::Start);
+                    let preview = views::inline_changes(b, app, &inline_thread, diff.clone());
+                    disclosure_branch(col().min_w(0.0).child(open).child(preview))
+                        .w(Length::Auto)
+                        .test_id("turn-change-content")
+                }))
         },
     ))
 }

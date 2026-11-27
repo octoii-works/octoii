@@ -6,17 +6,14 @@ use std::{ops::Range, sync::Arc, time::Duration};
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, parts::button_part};
-use octara_markdown::{Kind, RenderBlock};
 
 use crate::{
     App,
     design::tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
     syntax::{self, Language},
-    theme::{ThemeVariant, WELL},
+    theme::WELL,
 };
 
-/// Cap syntax lexing at 64 KiB for large outputs and pasted logs.
-const HIGHLIGHT_BYTE_LIMIT: usize = 64 * 1024;
 /// Tool payloads up to 40 lines shrink-wrap cleanly; larger outputs virtualize.
 const VIRTUAL_LINE_THRESHOLD: usize = 40;
 
@@ -26,51 +23,38 @@ pub(crate) enum CodeTone {
     Error,
 }
 
-fn uses_syntax(source: &str, language: Language) -> bool {
-    language != Language::Plain && source.len() <= HIGHLIGHT_BYTE_LIMIT
-}
-
 fn fence_lines(
     b: &mut BuildCx<'_>,
-    content: ReadSignal<Option<String>>,
+    content: ReadSignal<Arc<str>>,
     language: Language,
-    variant: impl Fn(&mut ReadCx<'_>) -> ThemeVariant + 'static,
 ) -> StateList<usize, Rich> {
     let lines = b.list();
     b.watch(
-        move |r| (r.get(content), variant(r)),
-        move |w, (source, variant), previous| {
-            let source = source.as_deref().unwrap_or_default();
-            let (previous, previous_variant) = match previous {
-                Some((prev_source, prev_variant)) => (
-                    prev_source.as_deref().unwrap_or_default(),
-                    Some(*prev_variant),
-                ),
-                None => ("", None),
-            };
-            if uses_syntax(source, language) {
+        move |r| r.get(content),
+        move |w, source, previous| {
+            if syntax::can_highlight(source, language) {
                 // Multiline tokens and lookahead can recolor earlier lines as text arrives.
-                let painted = syntax::highlight_lines(source, language, *variant);
+                let painted = syntax::highlight_lines(source, language);
                 write_line_suffix(w, lines, 0, painted);
-            } else {
-                let (offset, first_row) = if previous_variant == Some(*variant)
-                    && !uses_syntax(previous, language)
-                    && source.starts_with(previous)
-                {
-                    // An append can change only the previous unfinished line and new lines.
-                    let offset = previous.rfind('\n').map_or(0, |newline| newline + 1);
-                    let first_row = w.len(lines) - usize::from(offset < previous.len());
-                    (offset, first_row)
-                } else {
-                    (0, 0)
-                };
-                write_line_suffix(
-                    w,
-                    lines,
-                    first_row,
-                    source[offset..].lines().map(Rich::from),
-                );
+                return;
             }
+            let (offset, first_row) = if let Some(previous) = previous
+                && !syntax::can_highlight(previous, language)
+                && source.starts_with(previous.as_ref())
+            {
+                // An append can change only the previous unfinished line and new lines.
+                let offset = previous.rfind('\n').map_or(0, |newline| newline + 1);
+                let first_row = w.len(lines) - usize::from(offset < previous.len());
+                (offset, first_row)
+            } else {
+                (0, 0)
+            };
+            write_line_suffix(
+                w,
+                lines,
+                first_row,
+                source[offset..].lines().map(Rich::from),
+            );
         },
     );
     lines
@@ -97,41 +81,12 @@ fn write_line_suffix(
     }
 }
 
-fn fence_view(
-    b: &mut BuildCx<'_>,
-    block: &RenderBlock,
-    mut render: impl FnMut(&mut BuildCx<'_>, &str, ReadSignal<Option<String>>) -> El + 'static,
-) -> El {
-    let metadata = block.clone();
-    let language = b.memo(
-        move |r| match metadata.read(r).as_deref().map(|block| &block.kind) {
-            Some(Kind::Code { lang, .. }) => lang.clone(),
-            _ => String::new(),
-        },
-    );
-    let body = block.clone();
-    let content = b.memo(move |r| match &body.read(r)?.kind {
-        Kind::Code { text, .. } => Some(text.clone()),
-        _ => None,
-    });
-    col().min_w(0.0).child(keyed(
-        move |r| r.get(language),
-        move |b, lang| render(b, lang, content),
-    ))
-}
-
-/// Custom code block for Markdown fenced code.
-pub(crate) fn markdown_code_block(b: &mut BuildCx<'_>, app: App, block: &RenderBlock) -> El {
-    fence_view(b, block, move |b, lang, content| {
-        mounted_fence(b, app, lang, content)
-    })
-}
-
-fn mounted_fence(
+/// Editorial rendering for a native Markdown code slot.
+pub(crate) fn markdown_code_block(
     b: &mut BuildCx<'_>,
     app: App,
     lang: &str,
-    content: ReadSignal<Option<String>>,
+    content: ReadSignal<Arc<str>>,
 ) -> El {
     let language = Language::from_fence(lang);
     let label = if lang.trim().is_empty() {
@@ -139,11 +94,9 @@ fn mounted_fence(
     } else {
         lang.trim().to_owned()
     };
-    let highlighted = fence_lines(b, content, language, move |r| {
-        r.with(app.appearance.prose_theme, |prose| prose.variant)
-    });
+    let highlighted = fence_lines(b, content, language);
     let header = code_header(b, label, CodeTone::Neutral, 14.0, move |w| {
-        w.get(content).unwrap_or_default()
+        w.with(content, |source| source.to_string())
     })
     .h(30.0)
     .pt(2.0);
@@ -208,10 +161,7 @@ pub(crate) fn tool_payload_card(
             style.text_size(f32::from(size))
         })
         .text_wrap(TextWrap::Words);
-    let body = payload_body(b, body, source, language, move |r| {
-        let system = r.get(app.appearance.system);
-        r.with(app.appearance.theme, |theme| theme.active(system).variant)
-    });
+    let body = payload_body(b, body, source, language);
 
     col()
         .test_id(test_id)
@@ -222,25 +172,14 @@ pub(crate) fn tool_payload_card(
         .child(body)
 }
 
-fn payload_body(
-    b: &mut BuildCx<'_>,
-    body: El,
-    source: Arc<String>,
-    language: Language,
-    variant: impl Fn(&mut ReadCx<'_>) -> ThemeVariant + 'static,
-) -> El {
+fn payload_body(b: &mut BuildCx<'_>, body: El, source: Arc<String>, language: Language) -> El {
     let lines = b.list_from(line_ranges(&source).enumerate());
-    let painted = uses_syntax(&source, language).then(|| {
-        let source = source.clone();
-        let variant = b.memo(variant);
-        b.memo(move |r| syntax::highlight_lines(&source, language, r.get(variant)))
-    });
+    let painted = syntax::can_highlight(&source, language)
+        .then(|| syntax::highlight_lines(&source, language));
     let render_row =
         move |b: &mut BuildCx<'_>, &index: &usize, line: RowSignal<usize, Range<usize>>| {
-            match painted {
-                Some(painted) => {
-                    text(move |r: &mut ReadCx<'_>| r.with(painted, |lines| lines[index].clone()))
-                }
+            match &painted {
+                Some(painted) => text(painted[index].clone()),
                 None => b.read(|r| {
                     line.with(r, |range| {
                         text(&source[range.expect("payload row exists").clone()])
@@ -359,20 +298,20 @@ fn code_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, rc::Rc, time::Instant};
+    use std::time::Instant;
 
     use octara_inspect::driver::HeadlessDriver;
+
+    use crate::syntax::HIGHLIGHT_BYTE_LIMIT;
 
     fn fence_fixture(
         app: &mut octara::App,
         initial: String,
-    ) -> (Signal<Option<String>>, StateList<usize, Rich>, Cursor) {
+    ) -> (Signal<Arc<str>>, StateList<usize, Rich>, Cursor) {
         let (source, lines) = app
             .build(move |b| {
-                let source = b.signal(Some(initial));
-                let lines = fence_lines(b, source.read_only(), Language::Rust, |_| {
-                    ThemeVariant::Dark
-                });
+                let source = b.signal(Arc::from(initial));
+                let lines = fence_lines(b, source.read_only(), Language::Rust);
                 (source, lines)
             })
             .unwrap();
@@ -381,11 +320,7 @@ mod tests {
     }
 
     fn assert_fence_lines(app: &mut octara::App, lines: StateList<usize, Rich>, source: &str) {
-        let expected = if uses_syntax(source, Language::Rust) {
-            syntax::highlight_lines(source, Language::Rust, ThemeVariant::Dark)
-        } else {
-            source.lines().map(Rich::from).collect()
-        };
+        let expected = syntax::highlight_lines(source, Language::Rust);
         assert!(expected.iter().map(Rich::as_str).eq(source.lines()));
         app.update(|w| {
             assert_eq!(w.len(lines), expected.len());
@@ -405,7 +340,7 @@ mod tests {
         assert_fence_lines(app, lines, initial);
 
         let appended = format!("{initial}(\r\n終🌙\r");
-        app.update(|w| w.set(source, Some(appended.clone())))
+        app.update(|w| w.set(source, Arc::from(appended.as_str())))
             .unwrap();
         assert_fence_lines(app, lines, &appended);
         let changes = app
@@ -421,34 +356,36 @@ mod tests {
         );
 
         let appended = format!("{appended}\n\n最後");
-        app.update(|w| w.set(source, Some(appended.clone())))
+        app.update(|w| w.set(source, Arc::from(appended.as_str())))
             .unwrap();
         assert_fence_lines(app, lines, &appended);
-        app.update(|w| w.set(source, Some("替換\r\n".into())))
+        app.update(|w| w.set(source, Arc::from("替換\r\n")))
             .unwrap();
         assert_fence_lines(app, lines, "替換\r\n");
-        app.update(|w| w.set(source, None)).unwrap();
+        app.update(|w| w.set(source, Arc::from(""))).unwrap();
         assert_fence_lines(app, lines, "");
     }
 
     #[test]
     fn markdown_stream_keeps_mounted_fence_rows() {
-        use octara_markdown::{MarkdownRenderer, markdown_with};
+        use octara_markdown::{BlockSlot, BlockSlotRenderer, markdown};
 
         struct FenceRenderer;
 
-        impl MarkdownRenderer for FenceRenderer {
-            fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-                fence_view(b, block, |b, lang, content| {
-                    let rows = fence_lines(b, content, Language::from_fence(lang), |_| {
-                        ThemeVariant::Dark
-                    });
-                    col()
-                        .test_id(format!("fence-{lang}"))
-                        .child(each(rows, |_, _, line| {
+        impl BlockSlotRenderer for FenceRenderer {
+            fn render_slot(&self, b: &mut BuildCx<'_>, slot: &BlockSlot) -> Option<El> {
+                let BlockSlot::Code { info, code, .. } = slot else {
+                    return None;
+                };
+                let rows = fence_lines(b, *code, Language::from_fence(&info.lang));
+                Some(
+                    col().test_id(format!("fence-{}", info.lang)).child(each(
+                        rows,
+                        |_, _, line| {
                             text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
-                        }))
-                })
+                        },
+                    )),
+                )
             }
         }
 
@@ -459,7 +396,8 @@ mod tests {
             .unwrap();
         let window = app
             .open_window(WindowOptions::default(), move |b| {
-                markdown_with(b, buffer, FenceRenderer)
+                b.provide::<Arc<dyn BlockSlotRenderer>>(Arc::new(FenceRenderer));
+                markdown(b, buffer)
             })
             .unwrap();
         let tree = app.runtime().window(window).unwrap().tree();
@@ -504,9 +442,11 @@ mod tests {
         let (source, lines, _) = fence_fixture(app, exact.clone());
         assert_fence_lines(app, lines, &exact);
         let over = format!("{exact}🌙");
-        app.update(|w| w.set(source, Some(over.clone()))).unwrap();
+        app.update(|w| w.set(source, Arc::from(over.as_str())))
+            .unwrap();
         assert_fence_lines(app, lines, &over);
-        app.update(|w| w.set(source, Some(exact.clone()))).unwrap();
+        app.update(|w| w.set(source, Arc::from(exact.as_str())))
+            .unwrap();
         assert_fence_lines(app, lines, &exact);
     }
 
@@ -517,9 +457,9 @@ mod tests {
         let initial = "let 項目 = 42; 🌙\r\n".repeat(5_100) + "未";
         let appended = initial.clone() + "完\r\n終 🌙";
         let (source, lines, mut cursor) = fence_fixture(app, initial);
-        let update = appended.clone();
         let started = Instant::now();
-        app.update(|w| w.set(source, Some(update))).unwrap();
+        app.update(|w| w.set(source, Arc::from(appended.as_str())))
+            .unwrap();
         let elapsed = started.elapsed();
         let changes = app
             .update(|w| w.read(|r| r.list_changes(lines, &mut cursor)))
@@ -547,8 +487,6 @@ mod tests {
     fn giant_payload_mounts_only_a_window_of_rows() {
         let mut driver = HeadlessDriver::default();
         let source = Arc::new("let 項目 = 42; 🌙\r\n".repeat(5_100) + "最後 🌙\r");
-        let palette_reads = Rc::new(Cell::new(0));
-        let reads = palette_reads.clone();
         let started = Instant::now();
         let window = driver
             .app_mut()
@@ -561,10 +499,6 @@ mod tests {
                         .overflow_y(Overflow::Scroll),
                     source,
                     Language::Rust,
-                    move |_| {
-                        reads.set(reads.get() + 1);
-                        ThemeVariant::Dark
-                    },
                 )
             })
             .unwrap();
@@ -584,7 +518,6 @@ mod tests {
         let final_rows = payload_text(&driver, window);
         assert_eq!(final_rows.last().copied(), Some("最後 🌙\r"));
         assert!(final_rows.len() <= 32, "mounted {} rows", final_rows.len());
-        assert_eq!(palette_reads.get(), 0);
         eprintln!(
             "5,101-line tool output: {initial_count} mounted in {open_elapsed:?}, {} mounted after scrolling in {scroll_elapsed:?}",
             final_rows.len()

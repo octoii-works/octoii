@@ -3,13 +3,14 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::chip;
+use octara_markdown::{DocumentStore, ParseOptions, StreamingOptions, markdown, markdown_stream};
 use octoii_core::{
     agent::{MessagePart, ThreadEvent},
     llm::InputContent,
 };
 
 use super::{
-    cards::{self, markdown_copy},
+    cards,
     live::ThreadLiveHub,
     work::{self, EventRow, TimelineRow, work_label},
 };
@@ -67,7 +68,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
             .children(parts.iter().enumerate().map(|(index, part)| {
                 match part {
                     MessagePart::Content(InputContent::InputText { text: source }) => {
-                        cards::message_prose(b, app, thread, source)
+                        markdown(b, source)
                             .bg(WELL)
                             .rounded(RADIUS_LG)
                             .px(14.0)
@@ -89,7 +90,6 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                 .test_id(format!("assistant-message-{seq}"));
             if let Some(reasoning) = reply.reasoning.as_ref().filter(|text| !text.is_empty()) {
                 let reasoning = reasoning.clone();
-                let thread = thread.to_owned();
                 let open = b.signal(false);
                 body = body.child(disclosure_row(
                     b,
@@ -97,15 +97,12 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                     open.into(),
                     work_label(icons::BRAIN, ColorToken::TextMuted, "Thought"),
                     move |b| {
-                        disclosure_branch(
-                            cards::message_prose(b, app, &thread, &reasoning)
-                                .text_color(ColorToken::TextMuted),
-                        )
+                        disclosure_branch(markdown(b, &reasoning).text_color(ColorToken::TextMuted))
                     },
                 ));
             }
             if !reply.text.is_empty() {
-                body = body.child(cards::message_prose(b, app, thread, &reply.text));
+                body = body.child(markdown(b, &reply.text));
             }
             body
         }
@@ -142,13 +139,12 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
         ThreadEvent::CompactionRecap { summary, .. } => {
             let open = b.signal(false);
             let summary = summary.clone();
-            let thread = thread.to_owned();
             disclosure_row(
                 b,
                 &format!("context-recap-{seq}"),
                 open.into(),
                 work_label(icons::LAYERS, ColorToken::TextMuted, "Context compacted"),
-                move |b| disclosure_branch(prose::render(b, app, &thread, &summary)),
+                move |b| disclosure_branch(markdown(b, &summary)),
             )
         }
         ThreadEvent::ApprovalResolved(resolution) => {
@@ -201,9 +197,18 @@ pub(super) fn copy_text(row: &TimelineRow) -> String {
     }
 }
 
-pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLiveHub) -> El {
-    let reasoning = live.reasoning_buffer;
-    let reasoning_thread = thread.to_owned();
+fn markdown_copy(source: &str) -> String {
+    let mut document = DocumentStore::new(false, ParseOptions::default());
+    document.update(source);
+    document.row_text().text
+}
+
+pub(super) fn live(b: &mut BuildCx<'_>, app: App, live: ThreadLiveHub) -> El {
+    let options = StreamingOptions {
+        effects: prose::streaming_effects(b, app),
+        pace: true,
+        ..StreamingOptions::default()
+    };
     col()
         .test_id("thread-live")
         .w(rel(1.0))
@@ -213,7 +218,6 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
         .child(show(
             move |r| r.get(live.has_reasoning) && !r.get(live.reasoning_finished),
             move |b| {
-                let thread = reasoning_thread.clone();
                 let open = b.signal(false);
                 disclosure_row(
                     b,
@@ -222,8 +226,13 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
                     work_label(icons::BRAIN, ColorToken::Accent, "Thinking"),
                     move |b| {
                         disclosure_branch(
-                            prose::render(b, app, &thread, reasoning)
-                                .text_color(ColorToken::TextMuted),
+                            markdown_stream(
+                                b,
+                                live.reasoning_buffer,
+                                live.reasoning_finished.read_only(),
+                                options,
+                            )
+                            .text_color(ColorToken::TextMuted),
                         )
                     },
                 )
@@ -254,5 +263,8 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
                     .text_color(ColorToken::TextMuted),
                 )
         }))
-        .child(prose::render(b, app, thread, live.text_buffer).test_id("live-text"))
+        .child(
+            markdown_stream(b, live.text_buffer, live.text_finished.read_only(), options)
+                .test_id("live-text"),
+        )
 }

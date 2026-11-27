@@ -1,11 +1,14 @@
 //! Presentation lexer for source text. Tokens borrow unchanged slices of the input.
 
 use octara::{
-    prelude::rgb,
+    prelude::ColorToken,
     view::{Rich, Span, rich},
 };
+use octara_markdown::CodeHighlighter;
 
-use crate::theme::{DIFF_ADDED, DIFF_REMOVED, ThemeVariant};
+use crate::theme::{DIFF_ADDED, DIFF_REMOVED, SKILL};
+
+pub(crate) const HIGHLIGHT_BYTE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Language {
@@ -69,61 +72,86 @@ enum Kind {
 }
 
 impl Kind {
-    fn paint(self, rich: Rich, source: &str, variant: ThemeVariant) -> Rich {
-        let themed = |light, dark| {
-            rgb(match variant {
-                ThemeVariant::Dark => dark,
-                ThemeVariant::Light => light,
-            })
-            .into()
-        };
+    fn paint(self, rich: Rich, source: &str) -> Rich {
         let color = match self {
             Self::Plain => return rich.text(source),
-            Self::Keyword => themed(0x9e239f, 0xd67cdc),
-            Self::Control => themed(0xb52252, 0xff779b),
-            Self::Type => themed(0x9636a6, 0xdc84df),
-            Self::Function => themed(0x6033cb, 0xb08aff),
-            Self::Name => themed(0x9e4a05, 0xffab64),
-            Self::String => themed(0x466923, 0xb6d983),
-            Self::Number => themed(0x115b9e, 0x91c8f8),
-            Self::Operator => themed(0x066c87, 0x65c9ec),
-            Self::Added => DIFF_ADDED.into(),
-            Self::Removed => DIFF_REMOVED.into(),
-            Self::Comment => themed(0x606a76, 0xa3aab6),
+            Self::Keyword | Self::Control => SKILL,
+            Self::Type => ColorToken::Info,
+            Self::Function => ColorToken::Accent,
+            Self::Name => ColorToken::Text,
+            Self::String | Self::Added => DIFF_ADDED,
+            Self::Number => ColorToken::Warning,
+            Self::Operator => ColorToken::TextSubtle,
+            Self::Removed => DIFF_REMOVED,
+            Self::Comment => ColorToken::TextMuted,
         };
         rich.span(
             source,
             Span {
-                color: Some(color),
+                color: Some(color.into()),
                 ..Span::default()
             },
         )
     }
 }
 
-pub(super) fn highlight(source: &str, language: Language, variant: ThemeVariant) -> Rich {
-    Lexer::new(source, language).fold(rich(), |out, (part, kind)| kind.paint(out, part, variant))
+pub(super) fn can_highlight(source: &str, language: Language) -> bool {
+    language != Language::Plain && source.len() <= HIGHLIGHT_BYTE_LIMIT
+}
+
+pub(super) fn highlight(source: &str, language: Language) -> Rich {
+    if !can_highlight(source, language) {
+        return Rich::from(source);
+    }
+    Lexer::new(source, language).fold(rich(), |out, (part, kind)| kind.paint(out, part))
 }
 
 /// Retains lexical context across lines while projecting the same line contents as `str::lines`.
-pub(super) fn highlight_lines(
-    source: &str,
-    language: Language,
-    variant: ThemeVariant,
-) -> Vec<Rich> {
+pub(super) fn highlight_lines(source: &str, language: Language) -> Vec<Rich> {
+    if !can_highlight(source, language) {
+        return source.lines().map(Rich::from).collect();
+    }
+    paint_lines(source, language, |line| {
+        line.lines().next().unwrap_or_default()
+    })
+}
+
+pub(super) struct OctoiiCodeHighlighter;
+
+impl CodeHighlighter for OctoiiCodeHighlighter {
+    fn highlight(&self, language: &str, code: &str) -> Option<Vec<Rich>> {
+        let language = Language::from_fence(language);
+        if !can_highlight(code, language) {
+            // Returning None would select Octara's built-in highlighter.
+            return Some(code.split('\n').map(Rich::from).collect());
+        }
+        let mut lines = paint_lines(code, language, |line| {
+            line.strip_suffix('\n').unwrap_or(line)
+        });
+        // Octara validates against split('\n'), including CR and the trailing empty line.
+        if code.is_empty() || code.ends_with('\n') {
+            lines.push(Rich::from(""));
+        }
+        Some(lines)
+    }
+}
+
+fn paint_lines(source: &str, language: Language, visible_line: impl Fn(&str) -> &str) -> Vec<Rich> {
     let mut tokens = Lexer::new(source, language).peekable();
     let mut consumed = 0;
     source
         .split_inclusive('\n')
         .map(|raw_line| {
-            let line = raw_line.lines().next().unwrap_or_default();
+            let line = visible_line(raw_line);
             let mut out = rich();
             let mut start = 0;
             while start < raw_line.len() {
                 let (part, kind) = *tokens.peek().expect("lexer covers the whole source");
                 let size = (part.len() - consumed).min(raw_line.len() - start);
                 let visible = size.min(line.len().saturating_sub(start));
-                out = kind.paint(out, &part[consumed..consumed + visible], variant);
+                if visible != 0 {
+                    out = kind.paint(out, &part[consumed..consumed + visible]);
+                }
                 start += size;
                 consumed += size;
                 if consumed == part.len() {
@@ -533,13 +561,11 @@ mod tests {
                 .map(|(text, _)| text)
                 .collect::<String>();
             assert_eq!(parts, source);
-            for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
-                assert_eq!(highlight(source, language, variant).as_str(), source);
-                let lines = highlight_lines(source, language, variant);
-                assert!(lines.iter().map(Rich::as_str).eq(source.lines()));
-            }
+            assert_eq!(highlight(source, language).as_str(), source);
+            let lines = highlight_lines(source, language);
+            assert!(lines.iter().map(Rich::as_str).eq(source.lines()));
         }
-        assert!(highlight_lines("", Language::Rust, ThemeVariant::Dark).is_empty());
+        assert!(highlight_lines("", Language::Rust).is_empty());
     }
 
     #[test]
@@ -599,11 +625,22 @@ mod tests {
     }
 
     #[test]
-    fn highlights_multiline_tokens_in_both_palettes() {
+    fn highlights_multiline_tokens() {
         let source = "let α = 1;\n/* one\n二 */";
-        let light = highlight_lines(source, Language::Rust, ThemeVariant::Light);
-        let dark = highlight_lines(source, Language::Rust, ThemeVariant::Dark);
-        assert_ne!(light[0], dark[0]);
-        assert_ne!(dark[2], Rich::from("二 */"));
+        let lines = highlight_lines(source, Language::Rust);
+        assert_ne!(lines[0], Rich::from("let α = 1;"));
+        assert_ne!(lines[2], Rich::from("二 */"));
+    }
+
+    #[test]
+    fn scoped_highlighter_preserves_exact_lines_and_limits_lexing() {
+        let source = "/* one\r\n二 */\n";
+        let lines = OctoiiCodeHighlighter.highlight("rust", source).unwrap();
+        assert!(lines.iter().map(Rich::as_str).eq(source.split('\n')));
+        assert_ne!(lines[1], Rich::from("二 */"));
+
+        let oversized = format!("let α = 1;\n{}", "x".repeat(HIGHLIGHT_BYTE_LIMIT));
+        let lines = OctoiiCodeHighlighter.highlight("rust", &oversized).unwrap();
+        assert!(lines.into_iter().eq(oversized.split('\n').map(Rich::from)));
     }
 }

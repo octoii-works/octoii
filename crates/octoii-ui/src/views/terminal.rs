@@ -82,9 +82,7 @@ fn snapshot_text(source: Option<&TerminalStreamState>, clear_at: u64) -> String 
 
 pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     let app = owner.app;
-    let live = b.context::<ThreadLiveHub>().expect("thread live hub");
-    let live_row = live.terminals.read_only().row(id.to_owned());
-    let source = b.memo(move |r| live_row.read(r));
+    let source = terminal_source(b, id);
     let terminal = owner.clone();
     let state = b.memo(move |r| {
         let state = app
@@ -193,31 +191,48 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                 ),
         )
         .child(separator())
-        .child(
-            viewport()
-                .test_id("panel-terminal-output")
-                .follow_tail()
-                .selectable(true)
-                .child(show(
-                    move |r| r.len(rows) == 0,
-                    move |_| status("No terminal output"),
-                ))
-                .child(virtual_each_with_copy(
-                    rows,
-                    VirtualOptions {
-                        estimated_row_height: 17.0,
-                        ..VirtualOptions::default()
-                    },
-                    move |_, index, row| {
-                        code(bind(move |r| row.read(r).unwrap_or_default()))
-                            .px(12)
-                            .min_h(17)
-                            .test_id(format!("panel-terminal-line-{index}"))
-                            .text_wrap(TextWrap::Words)
-                    },
-                    |_, line| line.clone(),
-                )),
-        )
+        .child(terminal_output(viewport(), rows, "panel-terminal"))
+}
+
+pub(super) fn terminal_inline(b: &mut BuildCx<'_>, id: &str) -> El {
+    let source = terminal_source(b, id);
+    let rows = terminal_rows(b, move |r| TerminalInput::Live(r.get(source), 0));
+    let body = col()
+        .min_w(0)
+        .style_with(move |r, style| style.h((r.len(rows) as f32 * 17.).clamp(42., 260.)))
+        .overflow_y(Overflow::Scroll);
+    terminal_output(body, rows, "inline-terminal")
+}
+
+fn terminal_source(b: &mut BuildCx<'_>, id: &str) -> Memo<Option<TerminalStreamState>> {
+    let live = b.context::<ThreadLiveHub>().expect("thread live hub");
+    let live_row = live.terminals.read_only().row(id.to_owned());
+    b.memo(move |r| live_row.read(r))
+}
+
+fn terminal_output(body: El, rows: ReadList<u64, String>, id: &'static str) -> El {
+    body.test_id(format!("{id}-output"))
+        .follow_tail()
+        .selectable(true)
+        .child(show(
+            move |r| r.len(rows) == 0,
+            move |_| status("No terminal output"),
+        ))
+        .child(virtual_each_with_copy(
+            rows,
+            VirtualOptions {
+                estimated_row_height: 17.0,
+                ..VirtualOptions::default()
+            },
+            move |_, index, row| {
+                code(bind(move |r| row.read(r).unwrap_or_default()))
+                    .px(12)
+                    .min_h(17)
+                    .test_id(format!("{id}-line-{index}"))
+                    .text_wrap(TextWrap::Words)
+            },
+            |_, line| line.clone(),
+        ))
 }
 
 fn terminal_rows(

@@ -6,15 +6,18 @@ use std::{fmt, sync::Arc};
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, Size as ControlSize, button, headless::DialogState, icon_button,
-    parts::button_part, separator, text_area, text_field,
+    ButtonVariant as Variant, Size as ControlSize, button,
+    headless::{DialogState, DisclosureState},
+    icon_button,
+    parts::button_part,
+    separator, text_area, text_field,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
-use octoii_runtime::workspace::{DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
+use octoii_runtime::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
 
 use super::{
-    ViewOwner, code_variant, committed_generation, diff_id, loaded, prefix, query, selectable_row,
-    source_code, status, toolbar, viewport,
+    ViewOwner, committed_generation, diff_id, loaded, prefix, preview_viewport, query,
+    selectable_row, source_code, status, toolbar, viewport,
 };
 use crate::{
     App,
@@ -56,39 +59,19 @@ impl fmt::Display for DiffLayout {
 pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffSource) -> El {
     let thread = Arc::<str>::from(thread);
     let read_thread = thread.clone();
-    let fetch_thread = thread.clone();
     let layout = b.signal(DiffLayout::Unified);
     let workspace = matches!(source, DiffSource::Workspace);
     let revisions = match &source {
-        DiffSource::View(target) if target.old.is_some() || target.new.is_some() => {
-            Some((target.old.clone(), target.new.clone()))
-        }
+        DiffSource::View(target) => Some((target.old.clone(), target.new.clone())),
         _ => None,
     };
-    let queried = query(
-        b,
-        app,
-        move |r| {
-            let scope = if workspace {
-                app.layout.panel.change_scope(r, &read_thread)
-            } else {
-                DiffScope::Uncommitted
-            };
-            let watermark = committed_generation(r, app, &read_thread);
-            (scope, watermark)
-        },
-        move |runtime, (scope, _)| {
-            let thread = fetch_thread.clone();
-            let revisions = revisions.clone();
-            async move {
-                if let Some((old, new)) = revisions {
-                    runtime.workspace_diff_revisions(&thread, old, new).await
-                } else {
-                    runtime.workspace_diff(&thread, scope).await
-                }
-            }
-        },
-    );
+    let queried = diff_query(b, app, &thread, revisions, move |r| {
+        if workspace {
+            app.layout.panel.change_scope(r, &read_thread)
+        } else {
+            DiffScope::Uncommitted
+        }
+    });
     let scope = if workspace {
         scope_menu(b, app, &thread)
     } else {
@@ -129,6 +112,140 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
         .child(loaded(queried, "Loading changes…", move |b, diff| {
             diff_body(b, app, &thread, &source, layout, diff.clone(), queried)
         }))
+}
+
+fn diff_query(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    revisions: Option<(Option<String>, Option<String>)>,
+    scope: impl Fn(&mut ReadCx<'_>) -> DiffScope + 'static,
+) -> AsyncMemo<Arc<WorkspaceDiff>> {
+    let thread = Arc::<str>::from(thread);
+    let read_thread = thread.clone();
+    let revisions = revisions.filter(|(old, new)| old.is_some() || new.is_some());
+    query(
+        b,
+        app,
+        move |r| (scope(r), committed_generation(r, app, &read_thread)),
+        move |runtime, (scope, _)| {
+            let thread = thread.clone();
+            let revisions = revisions.clone();
+            async move {
+                match revisions {
+                    Some((old, new)) => runtime.workspace_diff_revisions(&thread, old, new).await,
+                    None => runtime.workspace_diff(&thread, scope).await,
+                }
+            }
+        },
+    )
+}
+
+pub(super) fn target_inline(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    old: Option<String>,
+    new: Option<String>,
+    path: Option<String>,
+) -> El {
+    let request = diff_query(b, app, thread, Some((old, new)), |_| DiffScope::Uncommitted);
+    col()
+        .min_w(0)
+        .child(loaded(request, "Loading changes…", move |b, diff| {
+            changes_inline(b, app, diff.clone(), path.as_deref())
+        }))
+}
+
+pub(super) fn changes_inline(
+    b: &mut BuildCx<'_>,
+    app: App,
+    diff: Arc<WorkspaceDiff>,
+    path: Option<&str>,
+) -> El {
+    let visible = visible_files(&diff, path);
+    let body = preview_viewport().test_id("inline-changes").p(4);
+    match visible.as_slice() {
+        [] => body.child(status(if diff.files.is_empty() {
+            "No changes in this scope"
+        } else {
+            "This file is outside the current comparison."
+        })),
+        &[index] => {
+            let file = &diff.files[index];
+            body.child(
+                diff_file_label(file)
+                    .px(6)
+                    .min_h(26)
+                    .test_id(format!("inline-change-file-{}", file.path)),
+            )
+            .child(diff_file_inline(b, app, diff, index))
+        }
+        _ => {
+            let opened = b.signal(None::<usize>);
+            body.children(visible.into_iter().map(|index| {
+                let open = b.binding(
+                    move |r| r.get(opened) == Some(index),
+                    move |w, open| w.set(opened, open.then_some(index)),
+                );
+                let disclosure = DisclosureState::new(b, open);
+                let file = &diff.files[index];
+                let label = diff_file_label(file).child(keyed(
+                    move |r| disclosure.is_open(r),
+                    |_, open| {
+                        icon(
+                            if *open {
+                                icons::CHEVRON_DOWN
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            }
+                            .into(),
+                        )
+                        .size(13)
+                        .text_color(ColorToken::TextMuted)
+                        .a11y_hidden()
+                    },
+                ));
+                let file_id = format!("inline-change-file-{}", file.path);
+                let diff = diff.clone();
+                col()
+                    .min_w(0)
+                    .child(disclosure.button(selectable_row(label).px(6).py(0).test_id(file_id)))
+                    .child(disclosure.panel(move |b| diff_file_inline(b, app, diff.clone(), index)))
+            }))
+        }
+    }
+}
+
+fn visible_files(diff: &WorkspaceDiff, path: Option<&str>) -> Vec<usize> {
+    diff.files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| path.is_none_or(|path| path == file.path))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn diff_file_label(file: &DiffFile) -> El {
+    row()
+        .w(rel(1.0))
+        .align(AlignItems::Center)
+        .gap(6)
+        .child(
+            icon(icons::FILE_DIFF.into())
+                .size(13)
+                .text_color(ColorToken::TextMuted)
+                .a11y_hidden(),
+        )
+        .child(
+            text(file.path.clone())
+                .text_size(FontSizeToken::Sm)
+                .min_w(0)
+                .grow(1.)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(text(format!("+{}", file.added)).text_color(DIFF_ADDED))
+        .child(text(format!("−{}", file.removed)).text_color(DIFF_REMOVED))
 }
 
 fn scope_label(scope: DiffScope) -> &'static str {
@@ -203,13 +320,7 @@ fn diff_body(
         DiffSource::Workspace => None,
         DiffSource::View(target) => target.path.clone(),
     };
-    let visible = diff
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| filtered.as_ref().is_none_or(|path| *path == file.path))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
+    let visible = visible_files(&diff, filtered.as_deref());
     let Some(first) = visible.first().copied() else {
         return status("This file is outside the current comparison.");
     };
@@ -267,43 +378,23 @@ fn diff_body(
                     let path = file.path.clone();
                     let thread = row_thread.clone();
                     let source = row_source.clone();
-                    selectable_row(
-                        row()
-                            .w(rel(1.0))
-                            .align(AlignItems::Center)
-                            .gap(6)
-                            .child(
-                                icon(icons::FILE_DIFF.into())
-                                    .size(13)
-                                    .text_color(ColorToken::TextMuted)
-                                    .a11y_hidden(),
-                            )
-                            .child(
-                                text(file.path.clone())
-                                    .text_size(FontSizeToken::Sm)
-                                    .min_w(0)
-                                    .grow(1.)
-                                    .text_overflow(TextOverflow::Ellipsis),
-                            )
-                            .child(text(format!("+{}", file.added)).text_color(DIFF_ADDED))
-                            .child(text(format!("−{}", file.removed)).text_color(DIFF_REMOVED)),
-                    )
-                    .px(6)
-                    .py(0)
-                    .test_id(format!("panel-diff-file-{}", file.path))
-                    .style_with(move |r, style| {
-                        if r.get(picked) == index {
-                            style.bg(ColorToken::SurfaceSelected)
-                        } else {
-                            style
-                        }
-                    })
-                    .on_press(move |w| match source {
-                        DiffSource::Workspace => {
-                            app.layout.panel.set_change_path(w, &thread, path.clone())
-                        }
-                        DiffSource::View(_) => w.set(selection, index),
-                    })
+                    selectable_row(diff_file_label(file))
+                        .px(6)
+                        .py(0)
+                        .test_id(format!("panel-diff-file-{}", file.path))
+                        .style_with(move |r, style| {
+                            if r.get(picked) == index {
+                                style.bg(ColorToken::SurfaceSelected)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_press(move |w| match source {
+                            DiffSource::Workspace => {
+                                app.layout.panel.set_change_path(w, &thread, path.clone())
+                            }
+                            DiffSource::View(_) => w.set(selection, index),
+                        })
                 })),
         )
         .child(separator())
@@ -339,7 +430,7 @@ struct DiffReader {
     comparison: String,
     comment: Signal<Option<LineComment>>,
     draft: Signal<String>,
-    painted: Memo<Arc<Vec<Rich>>>,
+    painted: Vec<Rich>,
     diff: Arc<WorkspaceDiff>,
     file_index: usize,
 }
@@ -361,8 +452,6 @@ fn diff_file(
     if file.lines.is_empty() {
         return status("No textual differences for this file.");
     }
-    let app = owner.app;
-    let language = Language::from_path(&file.path);
     let comment = b.signal(None::<LineComment>);
     let draft = b.signal(String::new());
     let comparison = match (diff.old.as_deref(), diff.new.as_deref()) {
@@ -371,25 +460,13 @@ fn diff_file(
         (None, Some(new)) => format!(" (to {new})"),
         (None, None) => String::new(),
     };
-    let variant = b.memo(move |r| code_variant(r, app));
-    let highlight_diff = diff.clone();
-    let painted = b.memo(move |r| {
-        let variant = r.get(variant);
-        Arc::new(
-            highlight_diff.files[file_index]
-                .lines
-                .iter()
-                .map(|line| syntax::highlight(&line.text, language, variant))
-                .collect::<Vec<_>>(),
-        )
-    });
     let reader = Arc::new(DiffReader {
         owner,
         path: file.path.clone(),
         comparison,
         comment,
         draft,
-        painted,
+        painted: paint_diff(file),
         diff,
         file_index,
     });
@@ -422,6 +499,52 @@ fn diff_file(
                         diff_row(value, *index, &reader)
                     },
                 )
+            },
+        ))
+}
+
+fn paint_diff(file: &DiffFile) -> Vec<Rich> {
+    let size = file
+        .lines
+        .iter()
+        .map(|line| line.text.len() + 1)
+        .sum::<usize>();
+    let language = if size <= syntax::HIGHLIGHT_BYTE_LIMIT {
+        Language::from_path(&file.path)
+    } else {
+        Language::Plain
+    };
+    file.lines
+        .iter()
+        .map(|line| syntax::highlight(&line.text, language))
+        .collect()
+}
+
+fn diff_file_inline(b: &mut BuildCx<'_>, app: App, diff: Arc<WorkspaceDiff>, index: usize) -> El {
+    let file = &diff.files[index];
+    if file.lines.is_empty() {
+        return status("No textual differences for this file.");
+    }
+    let rows = b.list_from(paint_diff(file).into_iter().enumerate());
+    col()
+        .test_id("inline-diff-lines")
+        .h((file.lines.len() as f32 * 23.).min(300.))
+        .min_w(0)
+        .overflow_y(Overflow::Scroll)
+        .selectable(true)
+        .child(virtual_each(
+            rows,
+            VirtualOptions {
+                estimated_row_height: 23.0,
+                ..VirtualOptions::default()
+            },
+            move |b, line_index, row| {
+                let Some(painted) = b.read(|r| row.read(r)) else {
+                    return el();
+                };
+                let line = &diff.files[index].lines[*line_index];
+                diff_line(app, line, DiffColumn::Unified, painted)
+                    .test_id(format!("inline-diff-line-{line_index}"))
             },
         ))
 }
@@ -507,91 +630,17 @@ fn diff_cell(
     };
     let app = reader.owner.app;
     let line = &reader.lines()[line_idx];
+    let visual = diff_line(app, line, column, reader.painted[line_idx].clone());
     if line.kind == DiffLineKind::Header {
-        return source_code(line.text.as_str(), app)
-            .test_id(format!("panel-diff-hunk-{index}"))
-            .min_w(0)
-            .min_h(23)
-            .py(3)
-            .px(10)
-            .text_color(ColorToken::TextMuted)
-            .bg(WELL);
+        return visual.test_id(format!("panel-diff-hunk-{index}"));
     }
-    let number = |line: Option<u64>| line.map(|value| value.to_string()).unwrap_or_default();
-    let (old, new, anchor, side) = match column {
-        DiffColumn::Unified => (
-            number(line.old),
-            number(line.new),
-            line.new.or(line.old),
-            "unified",
-        ),
-        DiffColumn::Old => (number(line.old), String::new(), line.old, "old"),
-        DiffColumn::New => (String::new(), number(line.new), line.new, "new"),
+    let (anchor, side) = match column {
+        DiffColumn::Unified => (line.new.or(line.old), "unified"),
+        DiffColumn::Old => (line.old, "old"),
+        DiffColumn::New => (line.new, "new"),
     };
-    let (sign, color) = match line.kind {
-        DiffLineKind::Added => ("+", DIFF_ADDED),
-        DiffLineKind::Removed => ("−", DIFF_REMOVED),
-        _ => (" ", ColorToken::Text),
-    };
-    let numbers = [old, new]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, number)| {
-            let visible = matches!(column, DiffColumn::Unified)
-                || matches!(column, DiffColumn::Old) == (index == 0);
-            visible.then(|| {
-                source_code(number, app)
-                    .w(28)
-                    .shrink(0.)
-                    .text_align(TextAlign::End)
-                    .text_color(ColorToken::TextMuted)
-                    .a11y_hidden()
-            })
-        });
-    let painted = reader.painted;
-    let visual = row()
-        .align(AlignItems::Center)
-        .gap(5)
-        .px(6)
-        .min_h(23)
-        .min_w(0)
-        .overflow_x(Overflow::Hidden)
-        .child(
-            row()
-                .min_h(23)
-                .shrink(0.)
-                .align(AlignItems::Center)
-                .gap(5)
-                .style_with(move |r, style| diff_tint(r, style, app, color, 0.20))
-                .children(numbers)
-                .child(
-                    source_code(
-                        bind(move |r| {
-                            if r.with(app.appearance.theme, |theme| {
-                                theme.diff_markers == DiffMarkers::PlusMinus
-                            }) {
-                                sign
-                            } else {
-                                ""
-                            }
-                        }),
-                        app,
-                    )
-                    .w(12)
-                    .shrink(0.)
-                    .a11y_hidden(),
-                ),
-        )
-        .child(
-            source_code(
-                bind(move |r| r.with(painted, |lines| lines[line_idx].clone())),
-                app,
-            )
-            .text_color(ColorToken::Text)
-            .grow(1.)
-            .min_w(0),
-        );
     let Some(number) = anchor else { return visual };
+    let (sign, color) = line_marker(line.kind);
     let part = if matches!(column, DiffColumn::Old) || line.kind == DiffLineKind::Removed {
         "old"
     } else {
@@ -632,6 +681,84 @@ fn diff_cell(
             );
             w.request_command_after_commit("panel.diff.comment");
         })
+}
+
+fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
+    match kind {
+        DiffLineKind::Added => ("+", DIFF_ADDED),
+        DiffLineKind::Removed => ("−", DIFF_REMOVED),
+        _ => (" ", ColorToken::Text),
+    }
+}
+
+fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El {
+    if line.kind == DiffLineKind::Header {
+        return source_code(line.text.as_str(), app)
+            .min_w(0)
+            .min_h(23)
+            .py(3)
+            .px(10)
+            .text_color(ColorToken::TextMuted)
+            .bg(WELL);
+    }
+    let number = |line: Option<u64>| line.map(|value| value.to_string()).unwrap_or_default();
+    let (sign, color) = line_marker(line.kind);
+    let old = number(line.old);
+    let new = number(line.new);
+    let numbers = [old, new]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, number)| {
+            let visible = matches!(column, DiffColumn::Unified)
+                || matches!(column, DiffColumn::Old) == (index == 0);
+            visible.then(|| {
+                source_code(number, app)
+                    .w(28)
+                    .shrink(0.)
+                    .text_align(TextAlign::End)
+                    .text_color(ColorToken::TextMuted)
+                    .a11y_hidden()
+            })
+        });
+    row()
+        .align(AlignItems::Center)
+        .gap(5)
+        .px(6)
+        .min_h(23)
+        .min_w(0)
+        .overflow_x(Overflow::Hidden)
+        .child(
+            row()
+                .min_h(23)
+                .shrink(0.)
+                .align(AlignItems::Center)
+                .gap(5)
+                .style_with(move |r, style| diff_tint(r, style, app, color, 0.20))
+                .children(numbers)
+                .child(
+                    source_code(
+                        bind(move |r| {
+                            if r.with(app.appearance.theme, |theme| {
+                                theme.diff_markers == DiffMarkers::PlusMinus
+                            }) {
+                                sign
+                            } else {
+                                ""
+                            }
+                        }),
+                        app,
+                    )
+                    .w(12)
+                    .shrink(0.)
+                    .a11y_hidden(),
+                ),
+        )
+        .child(
+            source_code(painted, app)
+                .text_color(ColorToken::Text)
+                .grow(1.)
+                .min_w(0),
+        )
 }
 
 fn diff_tint(

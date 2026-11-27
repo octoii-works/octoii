@@ -10,7 +10,7 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octoii_core::{agent::ThreadEvent, llm::ToolCall};
 
-use super::cards::view_chip;
+use super::cards::inline_view_card;
 use crate::{
     App,
     bridge::{EventChanges, Events, SharedEvents},
@@ -573,7 +573,7 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64,
                         .children(
                             view_id
                                 .as_ref()
-                                .map(|view| view_chip(app, &result_thread, view)),
+                                .map(|view| inline_view_card(b, app, &result_thread, view)),
                         )
                 }
                 Some(ThreadEvent::ScriptToolResult {

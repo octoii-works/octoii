@@ -225,7 +225,7 @@ impl App {
             let system = r.get(system);
             r.with(theme, |settings| settings.theme(system))
         });
-        let prose_theme = crate::prose::theme_memo(b, theme, system);
+        let prose_theme = crate::prose::theme_memo(b, theme);
         let app = Self {
             data,
             scope: b.scope(),
