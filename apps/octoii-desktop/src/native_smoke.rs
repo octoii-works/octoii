@@ -41,7 +41,6 @@ mod tests {
         let mut state = fixture.window_state();
         let first = state.window_geometry[MAIN];
         assert!(first.position.is_some());
-        assert!(state.values.is_empty());
         assert_eq!(state.normal_window_geometry[MAIN], first);
         assert_sidebar_chrome(&vibrant, first.scale);
         let sidebar_alpha = vibrant.get_pixel(4, 40)[3];
@@ -88,7 +87,10 @@ mod tests {
         assert_eq!(restored.size, size);
         assert_eq!(restored.scale, first.scale);
         assert_eq!(state.normal_window_geometry[MAIN], restored);
-        assert!(state.values.is_empty());
+        assert_eq!(
+            state.values.get("octoii.sidebar-open"),
+            Some(&serde_json::json!(false))
+        );
         assert_eq!(
             opaque.dimensions(),
             (

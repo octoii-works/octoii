@@ -16,7 +16,7 @@ use octoii_runtime::workspace::DiffScope;
 
 use crate::{
     App, WorkspaceDestination,
-    bridge::{SharedEvents, SharedThread},
+    bridge::{SharedEvents, SharedLive, SharedThread},
     composer,
     design::{
         controls::status_pill,
@@ -429,12 +429,12 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     let anchor = b.signal(None::<u64>);
     let history = Rc::new(RefCell::new(work::HistoryCache::default()));
     let cache = Rc::clone(&history);
+    let live_thread = id.to_owned();
+    let live_state = b.memo(move |r| SharedLive(app.data.live(r, &live_thread)));
     let has_live = b.memo(move |r| {
-        r.with(projection, |thread| {
-            thread.0.as_ref().is_some_and(|thread| {
-                !thread.live.text.is_empty()
-                    || !thread.live.reasoning.is_empty()
-                    || !thread.live.tools.is_empty()
+        r.with(live_state, |live| {
+            live.0.as_ref().is_some_and(|live| {
+                !live.text.is_empty() || !live.reasoning.is_empty() || !live.tools.is_empty()
             })
         })
     });
@@ -519,7 +519,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         ))
         .child(show(
             move |r| r.get(has_live),
-            move |b| transcript_width(message::live(b, app, &live_id, projection), app),
+            move |b| transcript_width(message::live(b, app, &live_id, live_state), app),
         ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))

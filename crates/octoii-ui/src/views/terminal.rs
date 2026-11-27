@@ -39,29 +39,27 @@ pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El 
 }
 
 fn terminal_ids(b: &mut BuildCx<'_>, app: App, thread: Arc<str>) -> Memo<Arc<Vec<String>>> {
-    let source = app.data.threads.read_only().row(thread.to_string());
+    let source = app.data.live.read_only().row(thread.to_string());
     let mut previous = None;
     let mut ids = Arc::new(Vec::new());
     b.memo(move |r| {
-        source.with(r, |projection| {
-            let Some(projection) = projection else {
+        source.with(r, |live| {
+            let Some(live) = live else {
                 previous = None;
                 ids = Arc::default();
                 return ids.clone();
             };
-            let terminals = &projection.live.terminals;
-            // Terminal IDs are only added during a thread's lifetime. A fresh projection
-            // starts with a fresh events allocation even if the same ID is reopened.
-            let events = Arc::downgrade(&projection.events);
+            let terminals = &live.terminals;
+            let map_ptr = Arc::downgrade(terminals);
             if ids.len() != terminals.len()
                 || previous
                     .as_ref()
-                    .is_none_or(|old| !std::sync::Weak::ptr_eq(old, &events))
+                    .is_none_or(|old| !std::sync::Weak::ptr_eq(old, &map_ptr))
             {
                 if !terminals.keys().eq(ids.iter()) {
                     ids = Arc::new(terminals.keys().cloned().collect());
                 }
-                previous = Some(events);
+                previous = Some(map_ptr);
             }
             ids.clone()
         })
@@ -129,11 +127,11 @@ fn snapshot_text(source: Option<&TerminalBytes>, clear_at: u64) -> String {
 
 pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     let app = owner.app;
-    let projection = app.data.threads.read_only().row(owner.thread.to_string());
+    let live_row = app.data.live.read_only().row(owner.thread.to_string());
     let key = id.to_owned();
     let source = b.memo(move |r| {
-        projection.with(r, |thread| {
-            let live = &thread?.live;
+        live_row.with(r, |live| {
+            let live = live?;
             Some(TerminalBytes {
                 bytes: live.terminals.get(&key)?.clone(),
                 end: *live.terminal_offsets.get(&key)?,

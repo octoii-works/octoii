@@ -22,7 +22,7 @@ impl PartialEq for SharedWatches {
 use octoii_runtime::{
     RuntimeHandle,
     ipc::DaemonStatus,
-    reactive::{CatalogProjection, Projection, ThreadProjection},
+    reactive::{CatalogProjection, LiveProjection, Projection, ThreadProjection},
 };
 
 pub(crate) type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
@@ -31,6 +31,19 @@ pub(crate) type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
 pub(crate) struct SharedThread(pub(crate) Option<Arc<ThreadProjection>>);
 
 impl PartialEq for SharedThread {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedLive(pub(crate) Option<Arc<LiveProjection>>);
+
+impl PartialEq for SharedLive {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -101,6 +114,7 @@ pub(crate) struct Bridge {
     pub summaries: StateList<String, ThreadSummary>,
     pub child_counts: StateList<String, usize>,
     pub threads: StateList<String, Arc<ThreadProjection>>,
+    pub live: StateList<String, Arc<LiveProjection>>,
     pub daemon: Signal<Option<DaemonStatus>>,
     pub focused_views: Signal<BTreeMap<String, String>>,
     approvals: Signal<Vec<(String, ApprovalRequest)>>,
@@ -172,6 +186,12 @@ impl Bridge {
                     .iter()
                     .map(|(id, thread)| (id.clone(), thread.clone())),
             ),
+            live: b.list_from(
+                initial
+                    .threads
+                    .iter()
+                    .map(|(id, thread)| (id.clone(), thread.live.clone())),
+            ),
             daemon: b.signal(None),
             focused_views: b.signal(initial.focused_views.clone()),
             approvals: b.signal(approvals(initial)),
@@ -189,14 +209,24 @@ impl Bridge {
             .filter(|id| !next.threads.contains_key(*id))
         {
             w.remove_row(self.threads, id);
+            w.remove_row(self.live, id);
         }
         for (id, thread) in &next.threads {
             match old.threads.get(id) {
-                Some(previous) if !Arc::ptr_eq(previous, thread) => {
-                    w.update_row(self.threads, id, |row| *row = thread.clone());
+                Some(previous) => {
+                    if !Arc::ptr_eq(previous, thread)
+                        && previous.durable_revision != thread.durable_revision
+                    {
+                        w.update_row(self.threads, id, |row| *row = thread.clone());
+                    }
+                    if !Arc::ptr_eq(&previous.live, &thread.live) {
+                        w.update_row(self.live, id, |row| *row = thread.live.clone());
+                    }
                 }
-                None => w.push_row(self.threads, id.clone(), thread.clone()),
-                _ => {}
+                None => {
+                    w.push_row(self.threads, id.clone(), thread.clone());
+                    w.push_row(self.live, id.clone(), thread.live.clone());
+                }
             }
         }
         if old.focused_views != next.focused_views {
@@ -210,7 +240,7 @@ impl Bridge {
         };
         if next.threads.iter().any(|(id, thread)| {
             let previous = old.threads.get(id);
-            previous.is_none_or(|p| !Arc::ptr_eq(p, thread))
+            previous.is_none_or(|p| p.durable_revision != thread.durable_revision)
                 && previous.and_then(approval_id) != approval_id(thread)
         }) || old
             .threads
@@ -277,6 +307,10 @@ impl Bridge {
 
     pub fn thread(&self, r: &mut ReadCx<'_>, id: &str) -> Option<Arc<ThreadProjection>> {
         r.get_row(self.threads, &id.to_owned())
+    }
+
+    pub fn live(&self, r: &mut ReadCx<'_>, id: &str) -> Option<Arc<LiveProjection>> {
+        r.get_row(self.live, &id.to_owned())
     }
 
     pub(crate) fn workspace(&self, r: &mut ReadCx<'_>, id: &str) -> Option<WorkspaceSpec> {

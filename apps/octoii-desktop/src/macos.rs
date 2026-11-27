@@ -131,7 +131,7 @@ impl WindowMemory {
         match fs::read(&path).and_then(|bytes| {
             serde_json::from_slice::<RestartState>(&bytes).map_err(io::Error::from)
         }) {
-            Ok(state) => memory.last_state = Some(Self::geometry_only(state)),
+            Ok(state) => memory.last_state = Some(state),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => eprintln!("octoii-desktop: cannot load {}: {error}", path.display()),
         }
@@ -140,13 +140,6 @@ impl WindowMemory {
 
     fn path(&self) -> PathBuf {
         self.directory.join("window-state.json")
-    }
-
-    fn geometry_only(state: RestartState) -> RestartState {
-        RestartState {
-            values: Default::default(),
-            ..state
-        }
     }
 
     fn write(&self, state: &RestartState) -> io::Result<()> {
@@ -186,25 +179,19 @@ impl ShellHook for WindowMemory {
         _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
     ) -> Result<Option<Duration>, ShellError> {
         let now = Instant::now();
-        let unchanged = app.runtime().windows().next().is_some_and(|(_, window)| {
-            let geometry = window.window_geometry();
+        let has_position = app
+            .runtime()
+            .windows()
+            .next()
+            .is_some_and(|(_, window)| window.window_geometry().position.is_some());
+        if has_position {
+            let state = app.export_persisted();
             let current = self
                 .pending
                 .as_ref()
                 .map(|(state, _)| state)
-                .or(self.last_state.as_ref())
-                .and_then(|state| {
-                    window
-                        .options()
-                        .persistence_key
-                        .as_ref()
-                        .and_then(|key| state.window_geometry.get(key))
-                });
-            geometry.position.is_none() || current == Some(&geometry)
-        });
-        if !unchanged {
-            let state = Self::geometry_only(app.export_persisted());
-            if !state.window_geometry.is_empty() && self.last_state.as_ref() != Some(&state) {
+                .or(self.last_state.as_ref());
+            if !state.window_geometry.is_empty() && current != Some(&state) {
                 self.pending = Some((state, now));
                 return Ok(Some(WINDOW_SAVE_DEBOUNCE));
             }

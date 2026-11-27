@@ -19,6 +19,7 @@ use siphon_store::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -138,6 +139,152 @@ fn latest_path(sessions: &BTreeMap<u64, Option<PeerPath>>) -> Option<PeerPath> {
     sessions.values().rev().find_map(|path| *path)
 }
 
+/// Persistent append-only text buffer with O(1) clone and O(1) token append.
+///
+/// Each appended delta links onto the previous tail via a single `Arc`, so
+/// streaming thousands of tokens never re-copies accumulated text.
+#[derive(Clone, Default)]
+pub struct LiveText {
+    tail: Option<Arc<LiveChunk>>,
+    len: usize,
+}
+
+struct LiveChunk {
+    prev: Option<Arc<LiveChunk>>,
+    start: usize,
+    text: Arc<str>,
+}
+
+impl LiveText {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.tail = None;
+        self.len = 0;
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.len;
+        let chunk = Arc::new(LiveChunk {
+            prev: self.tail.take(),
+            start,
+            text: Arc::from(text),
+        });
+        self.len = start + text.len();
+        self.tail = Some(chunk);
+    }
+
+    pub fn push(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf));
+    }
+
+    /// Visits every UTF-8 slice appended at or after `byte_offset` in order.
+    /// When `byte_offset == self.len()`, does O(1) work with zero allocations.
+    pub fn for_each_since(&self, byte_offset: usize, mut visit: impl FnMut(&str)) {
+        if byte_offset >= self.len {
+            return;
+        }
+        let mut slices = Vec::new();
+        let mut cursor = self.tail.as_deref();
+        while let Some(chunk) = cursor {
+            let chunk_end = chunk.start + chunk.text.len();
+            if chunk_end <= byte_offset {
+                break;
+            }
+            let local_start = byte_offset.saturating_sub(chunk.start);
+            slices.push(&chunk.text[local_start..]);
+            if chunk.start <= byte_offset {
+                break;
+            }
+            cursor = chunk.prev.as_deref();
+        }
+        for slice in slices.into_iter().rev() {
+            visit(slice);
+        }
+    }
+
+    pub fn to_owned_string(&self) -> String {
+        let mut out = String::with_capacity(self.len);
+        self.for_each_since(0, |chunk| out.push_str(chunk));
+        out
+    }
+}
+
+impl fmt::Display for LiveText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut result = Ok(());
+        self.for_each_since(0, |chunk| {
+            if result.is_ok() {
+                result = f.write_str(chunk);
+            }
+        });
+        result
+    }
+}
+
+impl fmt::Debug for LiveText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_owned_string(), f)
+    }
+}
+
+impl PartialEq for LiveText {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        match (&self.tail, &other.tail) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.to_owned_string() == other.to_owned_string(),
+        }
+    }
+}
+
+impl Eq for LiveText {}
+
+impl PartialEq<str> for LiveText {
+    fn eq(&self, other: &str) -> bool {
+        if self.len != other.len() {
+            return false;
+        }
+        let mut remaining = other;
+        let mut matched = true;
+        self.for_each_since(0, |chunk| {
+            if matched {
+                if let Some(rest) = remaining.strip_prefix(chunk) {
+                    remaining = rest;
+                } else {
+                    matched = false;
+                }
+            }
+        });
+        matched && remaining.is_empty()
+    }
+}
+
+impl PartialEq<&str> for LiveText {
+    fn eq(&self, other: &&str) -> bool {
+        <Self as PartialEq<str>>::eq(self, other)
+    }
+}
+
+impl PartialEq<String> for LiveText {
+    fn eq(&self, other: &String) -> bool {
+        <Self as PartialEq<str>>::eq(self, other.as_str())
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
@@ -146,11 +293,13 @@ pub struct ThreadProjection {
     pub active_watches: Arc<BTreeMap<WatchId, WatchRecord>>,
     pub active_window_start: u64,
     pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
+    /// Advances on every durable scope update (never on ephemeral live token deltas).
+    pub durable_revision: u64,
     /// Advances when the event log changes anywhere other than its append-only tail.
     pub history_revision: u64,
     pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
-    pub live: LiveProjection,
+    pub live: Arc<LiveProjection>,
 }
 
 #[derive(Clone, Default)]
@@ -160,11 +309,11 @@ pub struct LiveProjection {
     pub active_generation: Option<u64>,
     /// Advances whenever the streamed text is cleared, even if the update is coalesced.
     pub text_revision: u64,
-    pub text: String,
-    pub reasoning: String,
+    pub text: LiveText,
+    pub reasoning: LiveText,
     pub tools: Arc<BTreeMap<String, String>>,
-    pub terminals: BTreeMap<String, Arc<VecDeque<u8>>>,
-    pub terminal_offsets: BTreeMap<String, u64>,
+    pub terminals: Arc<BTreeMap<String, Arc<VecDeque<u8>>>>,
+    pub terminal_offsets: Arc<BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Default)]
@@ -343,7 +492,7 @@ impl ReactiveStore {
                 }
             }
 
-            let live = &mut Arc::make_mut(projection).thread_mut(thread).live;
+            let live = Arc::make_mut(&mut Arc::make_mut(projection).thread_mut(thread).live);
             if progress && let Some(generation) = envelope.generation {
                 live.active_generation = live.active_generation.max(Some(generation));
             }
@@ -354,10 +503,7 @@ impl ReactiveStore {
 
     pub fn live(&self, thread: &str, event: LiveEvent) -> Result<()> {
         self.change(|projection| {
-            Arc::make_mut(projection)
-                .thread_mut(thread)
-                .live
-                .apply(event);
+            Arc::make_mut(&mut Arc::make_mut(projection).thread_mut(thread).live).apply(event);
             Ok(true)
         })
     }
@@ -581,13 +727,21 @@ impl ThreadProjection {
                     self.pending_approval = state.pending_approval;
                     self.active_watches = Arc::new(state.active_watches);
                     self.active_window_start = state.active_window_start;
-                    self.live.committed_watermark =
-                        self.live.committed_watermark.max(state.live_watermark);
+                    if state.live_watermark > self.live.committed_watermark {
+                        Arc::make_mut(&mut self.live).committed_watermark = state.live_watermark;
+                    }
                 }
                 ThreadKey::Event(seq) => {
                     if let Some(value) = value {
                         let event = decode(value)?;
-                        self.live.commit_event(seq, &event);
+                        if matches!(
+                            event,
+                            ThreadEvent::AssistantTurn(_)
+                                | ThreadEvent::TurnCancelled
+                                | ThreadEvent::TurnFailed { .. }
+                        ) {
+                            Arc::make_mut(&mut self.live).commit_event(seq, &event);
+                        }
                         if self
                             .events
                             .last_key_value()
@@ -621,6 +775,7 @@ impl ThreadProjection {
                 }
             }
         }
+        self.durable_revision += 1;
         Ok(())
     }
 }
@@ -655,9 +810,13 @@ impl LiveProjection {
                 Arc::make_mut(&mut self.tools).insert(call_id, message);
             }
             LiveEvent::TerminalChunk { terminal, data } => {
-                let offset = self.terminal_offsets.entry(terminal.clone()).or_default();
+                let offset = Arc::make_mut(&mut self.terminal_offsets)
+                    .entry(terminal.clone())
+                    .or_default();
                 *offset = offset.saturating_add(data.len() as u64);
-                let buffer = self.terminals.entry(terminal).or_default();
+                let buffer = Arc::make_mut(&mut self.terminals)
+                    .entry(terminal)
+                    .or_default();
                 if data.len() >= TERMINAL_BUFFER_LIMIT {
                     let tail = data[data.len() - TERMINAL_BUFFER_LIMIT..].to_vec();
                     *buffer = Arc::new(tail.into());
@@ -1373,5 +1532,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.snapshot().threads["t"].live.text, "new");
+    }
+
+    #[test]
+    fn live_text_streams_in_o1_without_bumping_durable_revision() {
+        let store = ReactiveStore::default();
+        store
+            .durable(
+                &Source::Thread("t".into()),
+                &[KeyDiff::Put {
+                    key: event_key(1),
+                    value: encode(&ThreadEvent::TurnCancelled).unwrap(),
+                }],
+            )
+            .unwrap();
+        let initial = store.snapshot();
+        let initial_durable = initial.threads["t"].durable_revision;
+        assert_eq!(initial_durable, 1);
+
+        for index in 0..2_000 {
+            let chunk = if index % 2 == 0 { "αβ" } else { " " };
+            store
+                .live("t", LiveEvent::TokenDelta(chunk.into()))
+                .unwrap();
+        }
+        let after = store.snapshot();
+        assert_eq!(after.threads["t"].durable_revision, initial_durable);
+        assert!(!Arc::ptr_eq(
+            &initial.threads["t"].live,
+            &after.threads["t"].live
+        ));
+        assert_eq!(after.threads["t"].live.text.len(), 1_000 * ("αβ".len() + 1));
+
+        let mut tail = String::new();
+        let offset = after.threads["t"].live.text.len() - ("αβ".len() + 1);
+        after.threads["t"]
+            .live
+            .text
+            .for_each_since(offset, |chunk| tail.push_str(chunk));
+        assert_eq!(tail, "αβ ");
     }
 }

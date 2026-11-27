@@ -408,8 +408,7 @@ mod tests {
         catalog.secret_names.insert("secret".into());
         catalog.workspaces.get_mut("project").unwrap().root_path = "/moved".into();
         let mut live_only = catalog_only.clone();
-        Arc::make_mut(live_only.threads.get_mut(&id).unwrap())
-            .live
+        Arc::make_mut(&mut Arc::make_mut(live_only.threads.get_mut(&id).unwrap()).live)
             .text
             .push_str("token");
         live_only.focused_views.insert(id, "terminal".into());

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     App,
-    bridge::SharedThread,
+    bridge::SharedLive,
     design::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
@@ -230,14 +230,14 @@ pub(super) fn live(
     b: &mut BuildCx<'_>,
     app: App,
     thread: &str,
-    projection: ReadSignal<SharedThread>,
+    live: ReadSignal<SharedLive>,
 ) -> El {
     let text_buffer = b.text_buffer(String::new());
     let reasoning = b.text_buffer(String::new());
     b.watch(
         move |r| {
-            r.with(projection, |thread| {
-                let live = &thread.0.as_ref()?.live;
+            r.with(live, |live| {
+                let live = live.0.as_ref()?;
                 Some((live.text_revision, live.text.len(), live.reasoning.len()))
             })
         },
@@ -245,20 +245,22 @@ pub(super) fn live(
             let previous = previous.copied().flatten().filter(|(revision, _, _)| {
                 next.is_some_and(|(current, _, _)| *revision == current)
             });
-            let thread = w.get(projection).0;
-            let (next_text, next_reasoning) = thread.as_ref().map_or(("", ""), |thread| {
-                (thread.live.text.as_str(), thread.live.reasoning.as_str())
-            });
-            sync_stream_buffer(w, text_buffer, next_text, previous.map(|(_, len, _)| len));
+            let live = w.get(live).0;
+            sync_stream_buffer(
+                w,
+                text_buffer,
+                live.as_ref().map(|live| &live.text),
+                previous.map(|(_, len, _)| len),
+            );
             sync_stream_buffer(
                 w,
                 reasoning,
-                next_reasoning,
+                live.as_ref().map(|live| &live.reasoning),
                 previous.map(|(_, _, len)| len),
             );
         },
     );
-    let live_tools = live_tools(b, projection);
+    let live_tools = live_tools(b, live);
     let reasoning_thread = thread.to_owned();
     col()
         .test_id("thread-live")
@@ -315,10 +317,7 @@ pub(super) fn live(
         .child(prose::render(b, app, thread, text_buffer).test_id("live-text"))
 }
 
-fn live_tools(
-    b: &mut BuildCx<'_>,
-    projection: ReadSignal<SharedThread>,
-) -> StateList<String, String> {
+fn live_tools(b: &mut BuildCx<'_>, live: ReadSignal<SharedLive>) -> StateList<String, String> {
     struct Tools(Arc<BTreeMap<String, String>>);
     impl PartialEq for Tools {
         fn eq(&self, other: &Self) -> bool {
@@ -328,11 +327,8 @@ fn live_tools(
     let rows = b.list();
     b.watch(
         move |r| {
-            r.with(projection, |thread| {
-                thread
-                    .0
-                    .as_ref()
-                    .map(|thread| Tools(thread.live.tools.clone()))
+            r.with(live, |live| {
+                live.0.as_ref().map(|live| Tools(live.tools.clone()))
             })
         },
         move |w, next, previous| {
@@ -367,19 +363,20 @@ fn live_tools(
 fn sync_stream_buffer(
     w: &mut WriteCx<'_>,
     buffer: TextBuffer,
-    next: &str,
+    next: Option<&octoii_runtime::reactive::LiveText>,
     previous_end: Option<usize>,
 ) {
-    if let Some(end) = previous_end {
-        w.append_text(buffer, &next[end..]);
+    if let (Some(next), Some(end)) = (next, previous_end) {
+        next.for_each_since(end, |chunk| w.append_text(buffer, chunk));
         return;
     }
     let old_len = w.with_text(buffer, str::len);
+    let insert = next.map_or_else(String::new, |text| text.to_owned_string());
     let _ = w.splice_text(
         buffer,
         TextBufferEdit::Splice {
             range: 0..old_len,
-            insert: next.to_owned(),
+            insert,
         },
     );
 }
