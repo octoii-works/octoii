@@ -22,7 +22,7 @@ use crate::{
             SPACE_2, SPACE_3, SPACE_4, SPACE_6,
         },
     },
-    theme::{ThemeVariant, WELL, mix},
+    theme::WELL,
 };
 
 use self::{
@@ -100,7 +100,7 @@ impl Target {
 
 pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
     let projects = project_picker(b, app);
-    let mode = mode_picker(b, app, app.composer.new_thread.mode);
+    let mode = mode_picker(b, app.composer.new_thread.mode);
     col()
         .test_id("new-thread-page")
         .grow(1.0)
@@ -151,7 +151,7 @@ fn composer(
     thread: &str,
     projection: ReadSignal<SharedThread>,
 ) -> El {
-    let mode = mode_picker(b, app, app.composer.mode);
+    let mode = mode_picker(b, app.composer.mode);
     col()
         .gap(SPACE_1 + 2.0)
         .child(queued_strip(b, app, thread, projection))
@@ -232,6 +232,15 @@ fn compose_box(
     let attach = attach_button(b, app, target);
     let model_picker = model_picker(b, app, model);
     let effort = effort_picker(b, app, model);
+    let reduce_motion = app.appearance.reduce_motion;
+    let color_motion = move |r: &mut ReadCx<'_>, style: StylePatch| {
+        let curve = if r.get(reduce_motion) {
+            Curve::Instant
+        } else {
+            Spring::SNAP.into()
+        };
+        style.style(StyleProp::ColorMotion(curve))
+    };
     col()
         .test_id("composer-card")
         .min_w(0.0)
@@ -243,23 +252,18 @@ fn compose_box(
         .gap(SPACE_2)
         .rounded(RADIUS_COMPOSER)
         .border(1.0)
-        .style_with(move |r, style| {
-            let system = r.get(app.appearance.system);
-            let dark = r.with(app.appearance.theme, |theme| {
-                theme.active(system).variant == ThemeVariant::Dark
-            });
-            let bg = app.color(r, if dark { WELL } else { ColorToken::Surface });
-            let border =
-                app.color(r, ColorToken::Border)
-                    .multiply_alpha(if dark { 0.55 } else { 0.72 });
-            let shadow = BoxShadow::new(
-                0.0,
-                if dark { 4.0 } else { 2.0 },
-                Color::new([0.0, 0.0, 0.0, if dark { 0.22 } else { 0.05 }]),
-            )
-            .blur_radius(if dark { 18.0 } else { 12.0 })
-            .spread_radius(if dark { -4.0 } else { -2.0 });
-            style.bg(bg).border_color(border).shadow(vec![shadow])
+        .bg(ColorToken::Surface)
+        .border_color(ColorToken::Border.alpha(0.72))
+        .shadow([BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
+            .blur_radius(12.0)
+            .spread_radius(-2.0)])
+        .dark(|style| {
+            style
+                .bg(WELL)
+                .border_color(ColorToken::Border.alpha(0.55))
+                .shadow([BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
+                    .blur_radius(18.0)
+                    .spread_radius(-4.0)])
         })
         .when(State::FOCUS_WITHIN, |style| {
             style.border_color(ColorToken::BorderStrong)
@@ -332,9 +336,7 @@ fn compose_box(
                         .h(14.0)
                         .mx(2.0)
                         .shrink(0.0)
-                        .bg(move |r: &mut ReadCx<'_>| {
-                            app.color(r, ColorToken::Border).multiply_alpha(0.45)
-                        })
+                        .bg(ColorToken::Border.alpha(0.45))
                         .a11y_hidden(),
                 )
                 .child(model_picker)
@@ -356,12 +358,9 @@ fn compose_box(
                                 .size(CONTROL_SM)
                                 .shrink(0.0)
                                 .rounded(Radius::Full)
-                                .style_with(move |r, style| {
-                                    style
-                                        .bg(app.color(r, ColorToken::Text))
-                                        .text_color(app.color(r, ColorToken::Surface))
-                                        .style(StyleProp::ColorMotion(app.control_motion(r)))
-                                })
+                                .bg(ColorToken::Text)
+                                .text_color(ColorToken::Surface)
+                                .style_with(color_motion)
                                 .on_press(move |w| app.stop(w, &id));
                         }
                         icon_button(icons::ARROW_UP, if *running { "Steer" } else { "Send" })
@@ -374,24 +373,14 @@ fn compose_box(
                             .size(CONTROL_SM)
                             .shrink(0.0)
                             .rounded(Radius::Full)
-                            .style_with(move |r, p| {
-                                let (bg, fg) = if r.get(can_send) {
-                                    (
-                                        app.color(r, ColorToken::Accent),
-                                        app.color(r, ColorToken::AccentText),
-                                    )
-                                } else {
-                                    let surface = app.color(r, WELL);
-                                    let ink = app.color(r, ColorToken::Text);
-                                    (
-                                        mix(surface, ink, 0.055),
-                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.6),
-                                    )
-                                };
-                                p.bg(bg)
-                                    .text_color(fg)
-                                    .style(StyleProp::ColorMotion(app.control_motion(r)))
+                            .bg(ColorToken::Accent)
+                            .text_color(ColorToken::AccentText)
+                            .disabled_style(|style| {
+                                style
+                                    .bg(WELL.mix(ColorToken::Text, 0.055))
+                                    .text_color(ColorToken::TextMuted.alpha(0.6))
                             })
+                            .style_with(color_motion)
                             .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))
                             .on_press(move |w| {
                                 w.set_if_changed(recall, None);

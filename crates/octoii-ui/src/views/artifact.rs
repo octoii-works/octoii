@@ -13,7 +13,6 @@ use super::{
 use crate::{
     App,
     panel::{self, TabKey},
-    theme::SELECTED,
 };
 
 pub(super) fn artifact_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -127,7 +126,7 @@ fn artifact_files(
                     .test_id(format!("panel-artifact-file-{path}"))
                     .style_with(move |r, style| {
                         if r.with(selected, |current| current.as_ref() == Some(&read_path)) {
-                            style.bg(SELECTED)
+                            style.bg(ColorToken::SurfaceSelected)
                         } else {
                             style
                         }

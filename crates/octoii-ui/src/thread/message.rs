@@ -18,7 +18,6 @@ use crate::{
     design::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
-        surface::themed_color,
         tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
     prose,
@@ -69,7 +68,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                 match part {
                     MessagePart::Content(InputContent::InputText { text: source }) => {
                         cards::message_prose(b, app, thread, source)
-                            .bg(themed_color(app, WELL))
+                            .bg(WELL)
                             .rounded(RADIUS_LG)
                             .px(14.0)
                             .py(SPACE_2)
@@ -94,15 +93,13 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                 let open = b.signal(false);
                 body = body.child(disclosure_row(
                     b,
-                    app,
                     &format!("reasoning-{seq}"),
                     open.into(),
-                    work_label(app, icons::BRAIN, ColorToken::TextMuted, "Thought"),
+                    work_label(icons::BRAIN, ColorToken::TextMuted, "Thought"),
                     move |b| {
                         disclosure_branch(
-                            app,
                             cards::message_prose(b, app, &thread, &reasoning)
-                                .text_color(themed_color(app, ColorToken::TextMuted)),
+                                .text_color(ColorToken::TextMuted),
                         )
                     },
                 ));
@@ -125,7 +122,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                     .mt(2.0)
                     .shrink(0.0)
                     .rounded(1.0)
-                    .bg(themed_color(app, ColorToken::Danger))
+                    .bg(ColorToken::Danger)
                     .a11y_hidden(),
             )
             .child(
@@ -134,12 +131,12 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                     .min_w(0.0)
                     .text_size(13.0)
                     .text_wrap(TextWrap::Words)
-                    .text_color(themed_color(app, ColorToken::Danger)),
+                    .text_color(ColorToken::Danger),
             ),
         ThreadEvent::TurnCancelled => row()
             .align(AlignItems::Center)
             .gap(SPACE_2)
-            .text_color(themed_color(app, ColorToken::TextMuted))
+            .text_color(ColorToken::TextMuted)
             .child(icon(icons::CIRCLE_MINUS.into()).size(13.0).a11y_hidden())
             .child(text("Stopped").text_size(12.5)),
         ThreadEvent::CompactionRecap { summary, .. } => {
@@ -148,23 +145,17 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
             let thread = thread.to_owned();
             disclosure_row(
                 b,
-                app,
                 &format!("context-recap-{seq}"),
                 open.into(),
-                work_label(
-                    app,
-                    icons::LAYERS,
-                    ColorToken::TextMuted,
-                    "Context compacted",
-                ),
-                move |b| disclosure_branch(app, prose::render(b, app, &thread, &summary)),
+                work_label(icons::LAYERS, ColorToken::TextMuted, "Context compacted"),
+                move |b| disclosure_branch(prose::render(b, app, &thread, &summary)),
             )
         }
         ThreadEvent::ApprovalResolved(resolution) => {
             resolution.answer.as_ref().map_or_else(el, |answer| {
                 text(answer)
                     .text_size(13.0)
-                    .text_color(themed_color(app, ColorToken::TextMuted))
+                    .text_color(ColorToken::TextMuted)
             })
         }
         _ => el(),
@@ -226,15 +217,13 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
                 let open = b.signal(false);
                 disclosure_row(
                     b,
-                    app,
                     "live-reasoning",
                     open.into(),
-                    work_label(app, icons::BRAIN, ColorToken::Accent, "Thinking"),
+                    work_label(icons::BRAIN, ColorToken::Accent, "Thinking"),
                     move |b| {
                         disclosure_branch(
-                            app,
                             prose::render(b, app, &thread, reasoning)
-                                .text_color(themed_color(app, ColorToken::TextMuted)),
+                                .text_color(ColorToken::TextMuted),
                         )
                     },
                 )
@@ -251,7 +240,7 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
                     el().size(6.0)
                         .shrink(0.0)
                         .rounded(Radius::Full)
-                        .bg(themed_color(app, ColorToken::Accent))
+                        .bg(ColorToken::Accent)
                         .a11y_hidden(),
                 )
                 .child(
@@ -262,7 +251,7 @@ pub(super) fn live(b: &mut BuildCx<'_>, app: App, thread: &str, live: ThreadLive
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
                     .text_size(12.5)
-                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted),
                 )
         }))
         .child(prose::render(b, app, thread, live.text_buffer).test_id("live-text"))

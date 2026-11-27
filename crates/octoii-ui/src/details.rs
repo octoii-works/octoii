@@ -33,7 +33,7 @@ pub(crate) fn float(
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    floating_card(app, DETAILS_FLOAT_WIDTH)
+    floating_card(DETAILS_FLOAT_WIDTH)
         .test_id("thread-details-float")
         .max_h(rel(0.92))
         .mt(SPACE_4)
@@ -144,7 +144,7 @@ fn panel_content(
                 if parent.is_none() && children.is_empty() && span.is_none() {
                     return el();
                 }
-                section(app, "Lineage and timing")
+                section("Lineage and timing")
                     .children(
                         parent
                             .iter()
@@ -176,7 +176,7 @@ fn panel_content(
             move |b, usage| {
                 usage
                     .as_ref()
-                    .map_or_else(el, |(usage, limit)| usage_section(b, app, usage, *limit))
+                    .map_or_else(el, |(usage, limit)| usage_section(b, usage, *limit))
             },
         ))
 }
@@ -378,7 +378,7 @@ fn repository(app: App, thread: &str) -> View {
                 return el();
             }
             let owner = owner.clone();
-            section(app, "Repository")
+            section("Repository")
                 .children(
                     branch
                         .as_ref()
@@ -446,7 +446,7 @@ fn activities(
             if terminals.is_empty() && watches.is_empty() {
                 return el();
             }
-            section(app, "Terminals and watches")
+            section("Terminals and watches")
                 .children(terminals.iter().map(|(id, title)| {
                     let view = id.clone();
                     let owner = owner.clone();
@@ -621,9 +621,9 @@ impl SpendingCache {
     }
 }
 
-fn usage_section(b: &mut BuildCx<'_>, app: App, spending: &Spending, limit: Option<u64>) -> El {
+fn usage_section(b: &mut BuildCx<'_>, spending: &Spending, limit: Option<u64>) -> El {
     let usage = spending.usage;
-    let mut body = section(app, "Context and spending").test_id("thread-details-usage");
+    let mut body = section("Context and spending").test_id("thread-details-usage");
     if let (Some(used), Some(limit)) = (spending.context, limit.filter(|limit| *limit > 0)) {
         let used_signal = b.signal(Some(used as f64));
         body = body
@@ -686,7 +686,7 @@ fn token_count(tokens: u64) -> String {
     )
 }
 
-fn section(app: App, label: &str) -> El {
+fn section(label: &str) -> El {
     col()
         .role(Role::Group)
         .label(label)
@@ -694,7 +694,7 @@ fn section(app: App, label: &str) -> El {
         .px(SPACE_4)
         .pb(SPACE_3)
         .gap(SPACE_1)
-        .child(hairline_divider(app).mb(SPACE_2))
+        .child(hairline_divider().mb(SPACE_2))
 }
 
 fn detail_row(glyph: icons::LucideIcon, label: impl IntoText, end: Option<El>) -> El {

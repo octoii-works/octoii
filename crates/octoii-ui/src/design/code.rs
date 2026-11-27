@@ -6,15 +6,13 @@ use std::{ops::Range, sync::Arc, time::Duration};
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, parts::button_part};
+use octara_markdown::{Kind, RenderBlock};
 
 use crate::{
     App,
-    design::{
-        surface::themed_color,
-        tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
-    },
+    design::tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
     syntax::{self, Language},
-    theme::{ThemeVariant, WELL, mix},
+    theme::{ThemeVariant, WELL},
 };
 
 /// Cap syntax lexing at 64 KiB for large outputs and pasted logs.
@@ -99,8 +97,37 @@ fn write_line_suffix(
     }
 }
 
-/// Custom code block for Markdown fenced code via `MarkdownConfig::render_code_block`.
-pub(crate) fn markdown_code_block(
+fn fence_view(
+    b: &mut BuildCx<'_>,
+    block: &RenderBlock,
+    mut render: impl FnMut(&mut BuildCx<'_>, &str, ReadSignal<Option<String>>) -> El + 'static,
+) -> El {
+    let metadata = block.clone();
+    let language = b.memo(
+        move |r| match metadata.read(r).as_deref().map(|block| &block.kind) {
+            Some(Kind::Code { lang, .. }) => lang.clone(),
+            _ => String::new(),
+        },
+    );
+    let body = block.clone();
+    let content = b.memo(move |r| match &body.read(r)?.kind {
+        Kind::Code { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    col().min_w(0.0).child(keyed(
+        move |r| r.get(language),
+        move |b, lang| render(b, lang, content),
+    ))
+}
+
+/// Custom code block for Markdown fenced code.
+pub(crate) fn markdown_code_block(b: &mut BuildCx<'_>, app: App, block: &RenderBlock) -> El {
+    fence_view(b, block, move |b, lang, content| {
+        mounted_fence(b, app, lang, content)
+    })
+}
+
+fn mounted_fence(
     b: &mut BuildCx<'_>,
     app: App,
     lang: &str,
@@ -115,7 +142,7 @@ pub(crate) fn markdown_code_block(
     let highlighted = fence_lines(b, content, language, move |r| {
         r.with(app.appearance.prose_theme, |prose| prose.variant)
     });
-    let header = code_header(b, app, label, CodeTone::Neutral, 14.0, move |w| {
+    let header = code_header(b, label, CodeTone::Neutral, 14.0, move |w| {
         w.get(content).unwrap_or_default()
     })
     .h(30.0)
@@ -127,12 +154,11 @@ pub(crate) fn markdown_code_block(
         .pt(2.0)
         .pb(SPACE_3)
         .overflow_x(Overflow::Scroll)
+        .text_family(FontFamilyToken::Mono)
+        .line_height(LineHeight::Relative(1.55))
         .style_with(move |r, style| {
             let code_size = r.with(app.appearance.prose_theme, |prose| prose.code_size);
-            style
-                .text_family(app.code_family(r))
-                .text_size(code_size)
-                .line_height(LineHeight::Relative(1.55))
+            style.text_size(code_size)
         })
         .text_wrap(TextWrap::None)
         .child(each(highlighted, |_, _, line| {
@@ -143,7 +169,7 @@ pub(crate) fn markdown_code_block(
         .w(rel(1.0))
         .min_w(0.0)
         .rounded(RADIUS_MD)
-        .bg(themed_color(app, WELL))
+        .bg(WELL)
         .overflow_x(Overflow::Hidden)
         .child(header)
         .child(body)
@@ -162,28 +188,24 @@ pub(crate) fn tool_payload_card(
     let label = label.into();
     let source = Arc::new(source);
     let copy_source = source.clone();
-    let header = code_header(b, app, label, tone, 0.0, move |_| (*copy_source).clone()).h(24.0);
+    let header = code_header(b, label, tone, 0.0, move |_| (*copy_source).clone()).h(24.0);
     let body = col()
         .w(rel(1.0))
         .min_w(0.0)
         .rounded(RADIUS_SM)
-        .bg(move |r: &mut ReadCx<'_>| {
-            let canvas = app.color(r, ColorToken::Background);
-            match tone {
-                CodeTone::Neutral => mix(canvas, app.color(r, WELL), 0.72),
-                CodeTone::Error => mix(canvas, app.color(r, ColorToken::Danger), 0.10),
-            }
+        .bg(match tone {
+            CodeTone::Neutral => ColorToken::Background.mix(WELL, 0.72),
+            CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
         })
         .overflow_y(Overflow::Scroll)
         .px(10.0)
         .py(SPACE_2)
         .selectable(true)
+        .text_family(FontFamilyToken::Mono)
+        .line_height(LineHeight::Relative(1.5))
         .style_with(move |r, style| {
             let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
-            style
-                .text_family(app.code_family(r))
-                .text_size(f32::from(size))
-                .line_height(LineHeight::Relative(1.5))
+            style.text_size(f32::from(size))
         })
         .text_wrap(TextWrap::Words);
     let body = payload_body(b, body, source, language, move |r| {
@@ -259,19 +281,17 @@ pub(crate) fn code_block(app: App, source: String) -> El {
         .px(SPACE_3)
         .py(SPACE_2)
         .rounded(RADIUS_MD)
-        .bg(themed_color(app, WELL))
+        .bg(WELL)
+        .text_family(FontFamilyToken::Mono)
         .style_with(move |r, style| {
             let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
-            style
-                .text_family(app.code_family(r))
-                .text_size(f32::from(size))
+            style.text_size(f32::from(size))
         })
         .text_wrap(TextWrap::Words)
 }
 
 fn code_header(
     b: &mut BuildCx<'_>,
-    app: App,
     label: String,
     tone: CodeTone,
     padding_x: f32,
@@ -284,12 +304,15 @@ fn code_header(
         .align(AlignItems::Center)
         .px(padding_x)
         .gap(SPACE_2)
-        .child(text(label).text_size(11.0).text_weight(500).text_color(
-            move |r: &mut ReadCx<'_>| match tone {
-                CodeTone::Neutral => app.color(r, ColorToken::TextMuted).multiply_alpha(0.85),
-                CodeTone::Error => app.color(r, ColorToken::Danger),
-            },
-        ))
+        .child(
+            text(label)
+                .text_size(11.0)
+                .text_weight(500)
+                .text_color(match tone {
+                    CodeTone::Neutral => ColorToken::TextMuted.alpha(0.85),
+                    CodeTone::Error => ColorToken::Danger.into(),
+                }),
+        )
         .child(spacer())
         .child(
             button_part(
@@ -303,7 +326,7 @@ fn code_header(
                         };
                         icon(glyph.into())
                             .size(13.0)
-                            .text_color(themed_color(app, color))
+                            .text_color(color)
                             .a11y_hidden()
                     },
                 )),
@@ -410,7 +433,24 @@ mod tests {
 
     #[test]
     fn markdown_stream_keeps_mounted_fence_rows() {
-        use octara_kit::markdown::{MarkdownConfig, markdown_with};
+        use octara_markdown::{MarkdownRenderer, markdown_with};
+
+        struct FenceRenderer;
+
+        impl MarkdownRenderer for FenceRenderer {
+            fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+                fence_view(b, block, |b, lang, content| {
+                    let rows = fence_lines(b, content, Language::from_fence(lang), |_| {
+                        ThemeVariant::Dark
+                    });
+                    col()
+                        .test_id(format!("fence-{lang}"))
+                        .child(each(rows, |_, _, line| {
+                            text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
+                        }))
+                })
+            }
+        }
 
         let mut driver = HeadlessDriver::default();
         let app = driver.app_mut();
@@ -419,26 +459,18 @@ mod tests {
             .unwrap();
         let window = app
             .open_window(WindowOptions::default(), move |b| {
-                let config = MarkdownConfig::document().render_code_block(|b, info, content| {
-                    let rows = fence_lines(b, content, Language::from_fence(&info.lang), |_| {
-                        ThemeVariant::Dark
-                    });
-                    Some(col().test_id("fence").child(each(rows, |_, _, line| {
-                        text(move |r: &mut ReadCx<'_>| line.read(r).unwrap_or_default())
-                    })))
-                });
-                markdown_with(b, buffer, config)
+                markdown_with(b, buffer, FenceRenderer)
             })
             .unwrap();
         let tree = app.runtime().window(window).unwrap().tree();
-        let original = tree.children(tree.test_ids("fence")[0]).to_vec();
+        let original = tree.children(tree.test_ids("fence-rust")[0]).to_vec();
         assert_eq!(original.len(), 2);
         let first_revision = tree.text(original[0]).unwrap().text_rev;
 
         app.update(|w| w.append_text(buffer, "\"月 🌙\";\n終"))
             .unwrap();
         let tree = app.runtime().window(window).unwrap().tree();
-        let rows = tree.children(tree.test_ids("fence")[0]);
+        let rows = tree.children(tree.test_ids("fence-rust")[0]);
         assert_eq!(rows.len(), 3);
         assert_eq!(&rows[..2], original.as_slice());
         assert_eq!(tree.text(rows[0]).unwrap().text_rev, first_revision);
@@ -447,6 +479,20 @@ mod tests {
             "let β = \"月 🌙\";"
         );
         assert_eq!(tree.text(rows[2]).unwrap().text.as_ref(), "終");
+
+        app.update(|w| {
+            w.splice_text(
+                buffer,
+                TextBufferEdit::Splice {
+                    range: 3..7,
+                    insert: "python".into(),
+                },
+            )
+        })
+        .unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        assert!(tree.test_ids("fence-rust").is_empty());
+        assert_eq!(tree.test_ids("fence-python").len(), 1);
     }
 
     #[test]

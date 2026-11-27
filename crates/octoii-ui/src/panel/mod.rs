@@ -5,11 +5,11 @@ use std::{collections::BTreeMap, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PopupOptions, Size,
+    ButtonVariant, Size,
     headless::{TabsState, tabs::Activation, tabs::Orientation},
     icon_button,
     parts::button_part,
-    popover, separator,
+    separator,
 };
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
 use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     App,
+    design::popups::popover,
     shell::{ChromePadding, chrome_padding},
     views,
 };
@@ -88,7 +89,7 @@ pub(crate) fn panel(b: &mut BuildCx<'_>, app: App) -> El {
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
+        .bg(ColorToken::Surface)
         .on_command("navigation.back", move |w| {
             if w.get(app.layout.compact) {
                 w.set(app.layout.panel_open, false);
@@ -202,10 +203,9 @@ fn thread_panel(
                         })),
                 )
                 .child(popover(
-                    b,
                     "panel-new-tab",
                     open.into(),
-                    PopupOptions::default().placement(Placement::BELOW.fit(true)),
+                    Placement::BELOW.fit(true),
                     icon_button(icons::PLUS, "New tab"),
                     move |_| opening_menu(app, &menu_thread, open),
                 ))
@@ -331,7 +331,14 @@ fn panel_tab(
     .min_w(42)
     .max_w(132)
     .test_id(format!("panel-tab-{key}"))
-    .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
+    .style_with(move |r, style| {
+        let curve = if r.get(app.appearance.reduce_motion) {
+            Curve::Instant
+        } else {
+            Spring::SNAP.into()
+        };
+        style.style(StyleProp::ColorMotion(curve))
+    })
     .on_key(move |w, key| {
         if key.key == Key::Delete {
             close_tab(w, app, &close_owner, &close_key);
@@ -348,7 +355,7 @@ fn panel_tab(
         })
         .style_with(move |r, style| {
             if control.is_selected(r, &current) {
-                style.bg(app.color(r, ColorToken::SurfacePressed))
+                style.bg(ColorToken::SurfacePressed)
             } else {
                 style
             }

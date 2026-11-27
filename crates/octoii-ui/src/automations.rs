@@ -10,18 +10,14 @@ use crate::{
     App,
     bridge::SharedWatches,
     design::{
-        controls::themed_control,
-        surface::{feature_page, hairline_divider, section_heading, themed_color},
+        controls::surface_control,
+        surface::{feature_page, hairline_divider, section_heading},
         tokens::{SPACE_2, SPACE_3, SPACE_4},
     },
 };
 
-fn action_button(app: App, label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    themed_control(
-        app,
-        button(label, ControlSize::Sm, ButtonVariant::Secondary),
-    )
-    .on_press(click)
+fn action_button(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
+    surface_control(button(label, ControlSize::Sm, ButtonVariant::Secondary)).on_press(click)
 }
 
 pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
@@ -67,7 +63,7 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
             move |_| {
                 text("No watches or alarms are active")
                     .text_size(13.5)
-                    .text_color(themed_color(app, ColorToken::TextMuted))
+                    .text_color(ColorToken::TextMuted)
             },
         ))
         .child(each(watches, move |b, _, entry| {
@@ -86,14 +82,14 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .text_size(13.5)
-                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted),
                 )
-                .child(action_button(app, "Open thread", move |w| {
+                .child(action_button("Open thread", move |w| {
                     if let Some((id, _, _)) = w.get(watch) {
                         app.select(w, &id);
                     }
                 }))
-                .child(action_button(app, "Run now", move |w| {
+                .child(action_button("Run now", move |w| {
                     if let Some((thread, id, _)) = w.get(watch) {
                         let runtime = app.runtime(w);
                         app.run(
@@ -108,7 +104,7 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
                         );
                     }
                 }))
-                .child(action_button(app, "Cancel", move |w| {
+                .child(action_button("Cancel", move |w| {
                     if let Some((thread, id, _)) = w.get(watch) {
                         let runtime = app.runtime(w);
                         app.run(
@@ -132,20 +128,20 @@ pub(crate) fn automations(b: &mut BuildCx<'_>, app: App) -> El {
             move |_| {
                 col()
                     .gap(SPACE_3)
-                    .child(hairline_divider(app))
+                    .child(hairline_divider())
                     .child(section_heading("Schedule a timer for this thread"))
                     .child(
-                        themed_control(app, text_field(minutes.into()))
+                        surface_control(text_field(minutes.into()))
                             .label("Delay in minutes")
                             .placeholder("Minutes"),
                     )
                     .child(
-                        themed_control(app, text_field(reason.into()))
+                        surface_control(text_field(reason.into()))
                             .label("Timer instructions")
                             .placeholder("What should the thread do?"),
                     )
                     .child(
-                        action_button(app, "Schedule timer", move |w| {
+                        action_button("Schedule timer", move |w| {
                             let Some(thread) = w.get(app.layout.current) else {
                                 return;
                             };

@@ -1,8 +1,7 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, FileDrop, PopupOptions, Size, file_dropzone, icon_button, parts::button_part,
-    popover, removable_chip,
+    ButtonVariant, FileDrop, Size, file_dropzone, icon_button, parts::button_part, removable_chip,
 };
 use octoii_core::view::CardRef;
 use octoii_runtime::workspace::ATTACHMENT_LIMIT;
@@ -12,10 +11,11 @@ use crate::{
     bridge::SharedThread,
     design::{
         keyed_by,
+        popups::popover,
         tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
     },
     shell::DraftFile,
-    theme::{WELL, mix},
+    theme::WELL,
 };
 
 use super::Target;
@@ -85,17 +85,9 @@ pub(super) fn queued_strip(
                 .gap(3.0)
                 .rounded(RADIUS_MD)
                 .border(1.0)
-                .border_color(move |r: &mut ReadCx<'_>| {
-                    app.color(r, ColorToken::Border).multiply_alpha(0.45)
-                })
-                .bg(move |r: &mut ReadCx<'_>| {
-                    mix(
-                        app.color(r, ColorToken::Background),
-                        app.color(r, WELL),
-                        0.72,
-                    )
-                })
-                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                .border_color(ColorToken::Border.alpha(0.45))
+                .bg(ColorToken::Background.mix(WELL, 0.72).with_alpha(1.0))
+                .text_color(ColorToken::TextMuted)
                 .text_size(12.0)
                 .child(
                     row()
@@ -231,15 +223,14 @@ pub(super) fn new_file_chips(app: App) -> El {
 pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El {
     let open = b.signal(false);
     popover(
-        b,
         "composer-attach",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        Placement::ABOVE.fit(true),
         icon_button(icons::PAPERCLIP, "Attach files")
             .size(26.0)
             .rounded(RADIUS_SM)
             .shrink(0.0)
-            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted)),
+            .text_color(ColorToken::TextMuted),
         move |_| {
             let target = target.clone();
             file_dropzone(
@@ -374,9 +365,7 @@ pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -
                 .child(
                     el().h(1.0)
                         .w(rel(1.0))
-                        .bg(move |r: &mut ReadCx<'_>| {
-                            app.color(r, ColorToken::Border).multiply_alpha(0.35)
-                        })
+                        .bg(ColorToken::Border.alpha(0.35))
                         .a11y_hidden(),
                 )
                 .child(
@@ -402,10 +391,7 @@ pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -
                                                 icon(glyph.into())
                                                     .size(12.0)
                                                     .shrink(0.0)
-                                                    .text_color(move |r: &mut ReadCx<'_>| {
-                                                        app.color(r, ColorToken::TextMuted)
-                                                            .multiply_alpha(0.75)
-                                                    })
+                                                    .text_color(ColorToken::TextMuted.alpha(0.75))
                                                     .a11y_hidden(),
                                             )
                                             .child(
@@ -422,9 +408,7 @@ pub(super) fn mention_suggestions(b: &mut BuildCx<'_>, app: App, thread: &str) -
                                     .px(SPACE_2)
                                     .rounded(RADIUS_SM)
                                     .text_size(12.0)
-                                    .text_color(move |r: &mut ReadCx<'_>| {
-                                        app.color(r, ColorToken::TextMuted)
-                                    })
+                                    .text_color(ColorToken::TextMuted)
                                     .max_w(rel(1.0))
                                     .on_press(move |w| {
                                         w.update(app.composer.text, |draft| {

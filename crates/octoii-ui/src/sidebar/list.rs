@@ -53,7 +53,7 @@ pub(super) fn threads(
         .child(show(
             move |r| r.len(threads) == 0,
             move |_| {
-                quiet_text(app, move |r: &mut ReadCx<'_>| {
+                quiet_text(move |r: &mut ReadCx<'_>| {
                     if r.len(app.data.summaries) == 0 {
                         "No threads yet"
                     } else {
@@ -173,7 +173,6 @@ fn settled_shelf(
         .test_id("sidebar-settled")
         .child(
             nav_row(
-                app,
                 row()
                     .gap(5.0)
                     .child(keyed(
@@ -188,7 +187,7 @@ fn settled_shelf(
                         },
                     ))
                     .child(text("Settled").grow(1.0))
-                    .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
+                    .child(quiet_text(move |r: &mut ReadCx<'_>| {
                         r.len(threads).to_string()
                     })),
             )

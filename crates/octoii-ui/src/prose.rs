@@ -1,9 +1,9 @@
 use std::path::{Component, Path};
 
-use octara::prelude::*;
-use octara_kit::markdown::{
-    CodeBlockStyle, HeadingStyle, InlineCodeStyle, IntoMarkdown, MarkdownConfig, MarkdownTheme,
-    markdown_with,
+use octara::{model::input::LinkEventKind, prelude::*};
+use octara_markdown::{
+    CodeBlockStyle, HeadingStyle, InlineCodeStyle, IntoMarkdown, LinkHandler, MarkdownRenderer,
+    MarkdownTheme, ParseOptions, RenderBlock, markdown_with,
 };
 use octoii_core::view::{CardRef, ViewAnchor};
 
@@ -11,7 +11,7 @@ use crate::{
     App,
     design::code::markdown_code_block,
     panel::{self, TabKey},
-    theme::{ThemeSettings, ThemeVariant, WELL, mix},
+    theme::{ThemeSettings, ThemeVariant, WELL},
 };
 
 /// Shared Markdown presentation computed once on `App` so mounted message rows
@@ -26,18 +26,11 @@ pub(crate) struct ProseTheme {
 pub(crate) fn theme_memo(
     b: &mut BuildCx<'_>,
     theme: Signal<ThemeSettings>,
-    system: Signal<ThemeVariant>,
+    system: Memo<ThemeVariant>,
 ) -> Memo<ProseTheme> {
     b.memo(move |r| {
         let system = r.get(system);
         r.with(theme, |theme| {
-            let palette = theme.active(system);
-            let surface = palette.color(ColorToken::Background);
-            let ink_color = palette.color(ColorToken::Text);
-            let muted_color = palette.color(ColorToken::TextMuted);
-            let ink = ink_color.into();
-            let inline_bg = mix(surface, ink_color, 0.032);
-            let inline_ink = mix(ink_color, muted_color, 0.15);
             let body_size = f32::from(theme.content_font_size);
             let code_size = f32::from(theme.code_font_size);
             // Keep headings calm and proportional to chat prose: H1 caps at 14.5px at default 14px.
@@ -58,7 +51,7 @@ pub(crate) fn theme_memo(
                 block_gap: px(10.0),
                 tight_list_gap: px(4.0),
                 loose_list_gap: px(6.0),
-                text_color: ink,
+                text_color: ColorToken::Text.into(),
                 text_size: body_size.into(),
                 line_height: Some(LineHeight::Relative(1.55)),
                 headings: [
@@ -70,8 +63,8 @@ pub(crate) fn theme_memo(
                     heading(h_minor, 550, 4.0),
                 ],
                 inline_code: InlineCodeStyle {
-                    background: Some(inline_bg.into()),
-                    text_color: Some(inline_ink.into()),
+                    background: Some(ColorToken::Background.mix(ColorToken::Text, 0.032)),
+                    text_color: Some(ColorToken::Text.mix(ColorToken::TextMuted, 0.15)),
                     border_color: None,
                     radius: 3.5,
                     padding_x: 3.0,
@@ -79,8 +72,8 @@ pub(crate) fn theme_memo(
                     font_size: Some(code_size),
                 },
                 code_block: CodeBlockStyle {
-                    background: palette.color(WELL).into(),
-                    header_background: palette.color(WELL).into(),
+                    background: WELL.into(),
+                    header_background: WELL.into(),
                     border_color: Color::TRANSPARENT.into(),
                     font_size: code_size.into(),
                     ..CodeBlockStyle::default()
@@ -88,7 +81,7 @@ pub(crate) fn theme_memo(
                 ..MarkdownTheme::chat()
             };
             ProseTheme {
-                variant: palette.variant,
+                variant: theme.active(system).variant,
                 code_size,
                 theme: markdown,
             }
@@ -97,17 +90,48 @@ pub(crate) fn theme_memo(
 }
 
 pub(crate) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, source: impl IntoMarkdown) -> El {
-    markdown_with(b, source, config(app, thread)).min_w(0.0)
+    markdown_with(b, source, renderer(app, thread)).min_w(0.0)
 }
 
-pub(crate) fn config(app: App, thread: &str) -> MarkdownConfig {
+pub(crate) fn parse_options() -> ParseOptions {
+    ParseOptions {
+        math: false,
+        ..ParseOptions::default()
+    }
+}
+
+pub(crate) struct ProseRenderer {
+    app: App,
+    link: Box<LinkHandler>,
+}
+
+pub(crate) fn renderer(app: App, thread: &str) -> ProseRenderer {
     let thread = thread.to_owned();
-    MarkdownConfig::chat()
-        .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
-        .render_code_block(move |b, info, content| {
-            Some(markdown_code_block(b, app, &info.lang, content))
-        })
-        .on_link(move |w, url| activate_link(w, app, &thread, url))
+    ProseRenderer {
+        app,
+        link: Box::new(move |w, event| {
+            matches!(event.kind, LinkEventKind::Press)
+                && activate_link(w, app, &thread, &event.href)
+        }),
+    }
+}
+
+impl MarkdownRenderer for ProseRenderer {
+    fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
+        r.with(self.app.appearance.prose_theme, |prose| prose.theme)
+    }
+
+    fn parse_options(&self) -> ParseOptions {
+        parse_options()
+    }
+
+    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        markdown_code_block(b, self.app, block)
+    }
+
+    fn on_link(&self) -> Option<&LinkHandler> {
+        Some(self.link.as_ref())
+    }
 }
 
 fn activate_link(w: &mut WriteCx<'_>, app: App, thread: &str, url: &str) -> bool {

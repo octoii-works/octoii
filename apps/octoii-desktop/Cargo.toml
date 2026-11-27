@@ -13,7 +13,7 @@ entry = "octoii_desktop::startup"
 clap.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSKeyValueCoding", "NSObject", "NSString", "NSURL", "NSValue"] }
 octara.workspace = true
 octara-host-native.workspace = true

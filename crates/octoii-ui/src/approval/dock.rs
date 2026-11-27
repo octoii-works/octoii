@@ -2,10 +2,8 @@ use std::path::Path;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, markdown::markdown, parts::button_part, popover,
-    text_area, text_field,
-};
+use octara_kit::{ButtonVariant, Size, button, parts::button_part, text_area, text_field};
+use octara_markdown::{MarkdownConfig, markdown_with};
 use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
 
 use super::{
@@ -16,10 +14,10 @@ use crate::{
     App,
     design::{
         code::code_block,
-        surface::themed_color,
+        popups::popover,
         tokens::{CONTROL_SM, RADIUS_COMPOSER, SPACE_2, SPACE_4},
     },
-    theme::{ThemeVariant, WELL},
+    theme::WELL,
 };
 
 pub(crate) fn ask_dock(
@@ -113,12 +111,16 @@ impl Approval {
 fn question(b: &mut BuildCx<'_>, approval: Approval, prompt: &str) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
-    card(approval.app, "Question", icons::MESSAGE_SQUARE)
+    card("Question", icons::MESSAGE_SQUARE)
         .child(
-            markdown(b, prompt)
-                .test_id("ask-prompt")
-                .max_h(150.0)
-                .overflow_y(Overflow::Scroll),
+            markdown_with(
+                b,
+                prompt,
+                MarkdownConfig::document().parse_options(crate::prose::parse_options()),
+            )
+            .test_id("ask-prompt")
+            .max_h(150.0)
+            .overflow_y(Overflow::Scroll),
         )
         .child(
             text_area(approval.text.into())
@@ -174,7 +176,7 @@ fn permission(
         preview = preview.child(effect(b, &approval, index, call, title));
     }
     let submitting = approval.submitting;
-    card(approval.app, title, icons::SHIELD_QUESTION_MARK)
+    card(title, icons::SHIELD_QUESTION_MARK)
         .child(preview)
         .children(
             review
@@ -187,7 +189,15 @@ fn permission(
                         .max_h(92.0)
                         .overflow_y(Overflow::Scroll)
                         .child(text("Auto Reviewer").text_size(11.0).text_weight(500))
-                        .child(markdown(b, &reason).text_size(12.0))
+                        .child(
+                            markdown_with(
+                                b,
+                                &reason,
+                                MarkdownConfig::document()
+                                    .parse_options(crate::prose::parse_options()),
+                            )
+                            .text_size(12.0),
+                        )
                 }),
         )
         .child(
@@ -258,10 +268,9 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     .disabled(move |r: &mut ReadCx<'_>| submitting.get(r))
     .on_key(shortcuts(&approval, calls));
     popover(
-        b,
         "ask-more",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
+        Placement::ABOVE.align(Align::End).fit(true),
         trigger,
         move |_| {
             col()
@@ -342,11 +351,10 @@ fn effect(
         _ => None,
     };
     if let Some(command) = command.or(terminal_input) {
-        let app = approval.app;
         preview = preview.child(
             text(command)
                 .test_id(format!("ask-effect-{index}-command"))
-                .style_with(move |r, style| style.text_family(app.code_family(r)))
+                .text_family(FontFamilyToken::Mono)
                 .text_size(12.0)
                 .max_lines(2)
                 .text_wrap(TextWrap::Words),
@@ -458,8 +466,14 @@ fn prompt(input: &ToolEffectInput) -> String {
     }
 }
 
-fn card(app: App, title: impl Into<String>, glyph: icons::LucideIcon) -> El {
+fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
+    let light_shadow = BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
+        .blur_radius(12.0)
+        .spread_radius(-2.0);
+    let dark_shadow = BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
+        .blur_radius(18.0)
+        .spread_radius(-4.0);
     col()
         .test_id("ask-dock")
         .role(Role::Group)
@@ -469,23 +483,14 @@ fn card(app: App, title: impl Into<String>, glyph: icons::LucideIcon) -> El {
         .p(SPACE_4)
         .rounded(RADIUS_COMPOSER)
         .border(1.0)
-        .style_with(move |r, style| {
-            let system = r.get(app.appearance.system);
-            let dark = r.with(app.appearance.theme, |theme| {
-                theme.active(system).variant == ThemeVariant::Dark
-            });
-            let bg = app.color(r, if dark { WELL } else { ColorToken::Surface });
-            let border =
-                app.color(r, ColorToken::Border)
-                    .multiply_alpha(if dark { 0.55 } else { 0.72 });
-            let shadow = BoxShadow::new(
-                0.0,
-                if dark { 4.0 } else { 2.0 },
-                Color::new([0.0, 0.0, 0.0, if dark { 0.22 } else { 0.05 }]),
-            )
-            .blur_radius(if dark { 18.0 } else { 12.0 })
-            .spread_radius(if dark { -4.0 } else { -2.0 });
-            style.bg(bg).border_color(border).shadow(vec![shadow])
+        .bg(ColorToken::Surface)
+        .border_color(ColorToken::Border.alpha(0.72))
+        .shadow(vec![light_shadow])
+        .when(When::Dark, |style| {
+            style
+                .bg(WELL)
+                .border_color(ColorToken::Border.alpha(0.55))
+                .shadow(vec![dark_shadow])
         })
         .child(
             row()
@@ -495,7 +500,7 @@ fn card(app: App, title: impl Into<String>, glyph: icons::LucideIcon) -> El {
                     icon(glyph.into())
                         .size(15.0)
                         .shrink(0.0)
-                        .text_color(themed_color(app, ColorToken::Warning))
+                        .text_color(ColorToken::Warning)
                         .a11y_hidden(),
                 )
                 .child(

@@ -4,31 +4,22 @@ use std::path::PathBuf;
 
 use octara::prelude::*;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, Size as ControlSize, button, choice_row, combobox,
-    headless::{Choice, Selection},
-    text_area, text_field,
+    ButtonVariant, Size as ControlSize, button, headless::Choice, text_area, text_field,
 };
 use octoii_runtime::PeerTunnelConfig;
 
 use crate::{
     App, LaunchAgentAction,
     design::{
-        controls::{compact_setting_row, setting_list, themed_control},
-        surface::{section_heading, themed_color},
+        controls::{compact_setting_row, setting_list, surface_control},
+        popups::{ComboboxOptions, combobox},
+        surface::section_heading,
         tokens::{RADIUS_SM, SPACE_2, SPACE_3},
     },
 };
 
-fn secondary_action(
-    app: App,
-    label: &'static str,
-    click: impl Fn(&mut WriteCx<'_>) + 'static,
-) -> El {
-    themed_control(
-        app,
-        button(label, ControlSize::Sm, ButtonVariant::Secondary),
-    )
-    .on_press(click)
+fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
+    surface_control(button(label, ControlSize::Sm, ButtonVariant::Secondary)).on_press(click)
 }
 
 pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
@@ -49,28 +40,28 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
         .gap(SPACE_3)
         .child(section_heading("Models & credentials"))
         .child(
-            themed_control(app, text_field(model))
+            surface_control(text_field(model))
                 .label("Model identifier")
                 .placeholder("provider/model"),
         )
         .child(each(names, move |_, _, row| {
             text(bind(move |r| row.read(r).unwrap_or_default()))
                 .text_size(13.0)
-                .text_color(themed_color(app, ColorToken::TextMuted))
+                .text_color(ColorToken::TextMuted)
         }))
         .child(
-            themed_control(app, text_field(name.into()))
+            surface_control(text_field(name.into()))
                 .label("Vault key")
                 .placeholder("Secret name"),
         )
         .child(
-            themed_control(app, text_field(secret.into()))
+            surface_control(text_field(secret.into()))
                 .label("Secret value")
                 .placeholder("Secret value")
                 .secure(true),
         )
         .child(
-            secondary_action(app, "Save credential", move |w| {
+            secondary_action("Save credential", move |w| {
                 let name = w.get(name).trim().to_owned();
                 let value = w.get(secret);
                 if name.is_empty() || value.is_empty() {
@@ -112,11 +103,13 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
     combobox(
         "workspace-picker",
         "Workspace",
-        Selection::Single(choice),
+        choice,
         options,
-        ComboboxOptions::default().placeholder("Search workspaces…"),
+        ComboboxOptions {
+            placeholder: "Search workspaces…",
+            width: None,
+        },
         |label| button("Workspace", ControlSize::Md, ButtonVariant::Secondary).label(label),
-        choice_row,
     )
 }
 
@@ -143,10 +136,10 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 })
             }))
             .text_size(13.0)
-            .text_color(themed_color(app, ColorToken::TextMuted))
+            .text_color(ColorToken::TextMuted)
         }))
         .child(
-            themed_control(app, text_field(path.into()))
+            surface_control(text_field(path.into()))
                 .label("Workspace directory")
                 .placeholder("/path/to/project"),
         )
@@ -154,7 +147,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
             row()
                 .gap(SPACE_2)
                 .align(AlignItems::Center)
-                .child(secondary_action(app, "Register workspace", move |w| {
+                .child(secondary_action("Register workspace", move |w| {
                     let path = PathBuf::from(w.get(path).trim());
                     if !path.is_absolute() {
                         app.report(w, "Enter an absolute workspace path");
@@ -187,19 +180,19 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 col()
                     .gap(SPACE_2)
                     .child(
-                        themed_control(app, text_area(direct.into()))
+                        surface_control(text_area(direct.into()))
                             .rows(1, 3)
                             .label("Direct addresses")
                             .placeholder("Direct socket addresses, one per line"),
                     )
                     .child(
-                        themed_control(app, text_area(relays.into()))
+                        surface_control(text_area(relays.into()))
                             .rows(1, 3)
                             .label("Relay URLs")
                             .placeholder("Relay URLs, one per line"),
                     )
                     .child(
-                        secondary_action(app, "Save remote workspace", move |w| {
+                        secondary_action("Save remote workspace", move |w| {
                             let Some(workspace) = w.get(app.composer.workspace) else {
                                 return;
                             };
@@ -272,7 +265,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .text_size(13.0)
-                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted),
                 )
                 .child(show(
                     move |r| {
@@ -282,7 +275,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                     move |_| {
                         row()
                             .gap(SPACE_2)
-                            .child(secondary_action(app, "Sync", move |w| {
+                            .child(secondary_action("Sync", move |w| {
                                 if let Some(device) = w.get(device) {
                                     let runtime = app.runtime(w);
                                     app.run(
@@ -297,7 +290,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                                     );
                                 }
                             }))
-                            .child(secondary_action(app, "Revoke", move |w| {
+                            .child(secondary_action("Revoke", move |w| {
                                 let Some(device) = w.get(device) else {
                                     return;
                                 };
@@ -327,7 +320,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                 ))
         }))
         .child(
-            themed_control(app, text_area(request.into()))
+            surface_control(text_area(request.into()))
                 .rows(2, 3)
                 .label("Device enrollment request")
                 .placeholder("Paste a device enrollment request"),
@@ -335,7 +328,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
         .child(
             row()
                 .gap(SPACE_2)
-                .child(secondary_action(app, "Add device", move |w| {
+                .child(secondary_action("Add device", move |w| {
                     let request = match serde_json::from_str(&w.get(request)) {
                         Ok(request) => request,
                         Err(_) => {
@@ -354,7 +347,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                 .child(show(
                     move |r| r.get(grant).is_some(),
                     move |_| {
-                        secondary_action(app, "Copy device grant", move |w| {
+                        secondary_action("Copy device grant", move |w| {
                             if let Some(text) = w.get(grant) {
                                 w.request_service(
                                     ServiceRequest::WriteClipboardText { text },
@@ -391,14 +384,14 @@ pub(super) fn daemon(app: App) -> El {
                     }
                 }))
                 .text_size(13.0)
-                .text_color(themed_color(app, ColorToken::TextMuted))
+                .text_color(ColorToken::TextMuted)
             },
         ))
         .child(
             row()
                 .wrap(FlexWrap::Wrap)
                 .gap(SPACE_2)
-                .child(secondary_action(app, "Sync now", move |w| app.sync(w)))
+                .child(secondary_action("Sync now", move |w| app.sync(w)))
                 .child(show(
                     move |r| r.get(app.status.launch_agent).is_some(),
                     move |_| {
@@ -406,11 +399,11 @@ pub(super) fn daemon(app: App) -> El {
                             move |r| r.get(app.status.launch_agent).unwrap_or(false),
                             move |_, installed| {
                                 if *installed {
-                                    secondary_action(app, "Uninstall LaunchAgent", move |w| {
+                                    secondary_action("Uninstall LaunchAgent", move |w| {
                                         app.launch_agent(w, LaunchAgentAction::Uninstall)
                                     })
                                 } else {
-                                    secondary_action(app, "Enable at login", move |w| {
+                                    secondary_action("Enable at login", move |w| {
                                         app.launch_agent(w, LaunchAgentAction::Install)
                                     })
                                 }
@@ -421,9 +414,8 @@ pub(super) fn daemon(app: App) -> El {
         )
 }
 
-pub(super) fn keybindings(app: App) -> El {
+pub(super) fn keybindings() -> El {
     setting_list(
-        app,
         [
             ("Command palette", "⌘K"),
             ("New thread", "⌘N"),
@@ -443,9 +435,9 @@ pub(super) fn keybindings(app: App) -> El {
                     .py(2.0)
                     .rounded(RADIUS_SM)
                     .border(1.0)
-                    .border_color(themed_color(app, ColorToken::Border))
+                    .border_color(ColorToken::Border)
                     .text_size(12.0)
-                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted),
             )
         }),
     )

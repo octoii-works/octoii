@@ -12,14 +12,14 @@ use octara_kit::{headless::DialogState, icon_button, search_field};
 use crate::{
     App,
     design::{
-        controls::{nav_row, themed_control},
-        surface::{hairline_divider, themed_color, vertical_divider},
+        controls::{nav_row, surface_control},
+        surface::{hairline_divider, vertical_divider},
         tokens::{
             HEADER_HEIGHT, RADIUS_LG, SETTINGS_NAV_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
             SPACE_7,
         },
     },
-    theme::{CodexThemeSpec, SELECTED, SIDEBAR},
+    theme::SIDEBAR,
 };
 
 pub(crate) use appearance::apply_preset;
@@ -118,17 +118,15 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                         style
                             .w((size.width - 32.0).clamp(0.0, 860.0))
                             .h((size.height - 32.0).clamp(0.0, 640.0))
-                            .text_family(appearance::active(r, app, CodexThemeSpec::ui_family))
                     })
+                    .text_family(FontFamilyToken::Sans)
                     .min_w(0.0)
                     .min_h(0.0)
                     .rounded(RADIUS_LG)
                     .border(1.0)
-                    .border_color(move |r: &mut ReadCx<'_>| {
-                        app.color(r, ColorToken::Border).multiply_alpha(0.75)
-                    })
-                    .bg(themed_color(app, ColorToken::Surface))
-                    .text_color(themed_color(app, ColorToken::Text))
+                    .border_color(ColorToken::Border.alpha(0.75))
+                    .bg(ColorToken::Surface)
+                    .text_color(ColorToken::Text)
                     .shadow(ShadowToken::Lg)
                     .overflow_x(Overflow::Hidden)
                     .overflow_y(Overflow::Hidden)
@@ -144,14 +142,14 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                                     text("Settings")
                                         .text_size(13.5)
                                         .text_weight(500)
-                                        .text_color(themed_color(app, ColorToken::TextMuted)),
+                                        .text_color(ColorToken::TextMuted),
                                 ),
                             )
                             .child(
                                 text("/")
                                     .a11y_hidden()
                                     .text_size(13.0)
-                                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                                    .text_color(ColorToken::TextMuted),
                             )
                             .child(
                                 text(bind(move |r| r.get(selected).label()))
@@ -162,12 +160,12 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                             .child(
                                 icon_button(icons::X, "Close settings")
                                     .style(StyleProp::ColorMotion(Curve::Instant))
-                                    .text_color(themed_color(app, ColorToken::TextMuted))
+                                    .text_color(ColorToken::TextMuted)
                                     .test_id("settings-close")
                                     .on_press(move |w| dialog.set_open(w, false)),
                             ),
                     )
-                    .child(hairline_divider(app))
+                    .child(hairline_divider())
                     .child(
                         row()
                             .grow(1.0)
@@ -179,8 +177,8 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                                     style.direction(FlexDirection::Row)
                                 }
                             })
-                            .child(navigation(b, app, selected, compact))
-                            .child(vertical_divider(app).style_with(move |r, style| {
+                            .child(navigation(b, selected, compact))
+                            .child(vertical_divider().style_with(move |r, style| {
                                 if r.get(compact) {
                                     style.w(rel(1.0)).h(1.0)
                                 } else {
@@ -204,10 +202,10 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                             el().position(Position::Absolute)
                                 .inset(0.0)
                                 .size(rel(1.0))
-                                .bg(Color::BLACK.multiply_alpha(0.55)),
+                                .bg(Color::BLACK.with_alpha(0.55)),
                         ),
                     )
-                    .child(dialog.panel(panel))
+                    .child(dialog.panel(crate::design::theme_portal(b, panel)))
             },
         )
         .into()
@@ -215,7 +213,6 @@ pub(crate) fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
 
 fn navigation(
     b: &mut BuildCx<'_>,
-    app: App,
     selected: Signal<SettingsPage>,
     compact: ReadSignal<bool>,
 ) -> El {
@@ -238,7 +235,7 @@ fn navigation(
         .min_w(0.0)
         .p(SPACE_3)
         .gap(SPACE_3)
-        .bg(themed_color(app, SIDEBAR))
+        .bg(SIDEBAR)
         .style_with(move |r, style| {
             if r.get(compact) {
                 style.w(rel(1.0))
@@ -252,7 +249,7 @@ fn navigation(
             "Search settings",
             query.into(),
             |editor| {
-                themed_control(app, editor)
+                surface_control(editor)
                     .min_w(0.0)
                     .rounded(8.0)
                     .placeholder("Search settings")
@@ -279,14 +276,13 @@ fn navigation(
                         move |r| r.with(matches, |matches| matches.contains(&page)),
                         move |_| {
                             nav_row(
-                                app,
                                 row()
                                     .align(AlignItems::Center)
                                     .gap(SPACE_2)
                                     .child(
                                         icon(page.icon().into())
                                             .size(14.0)
-                                            .text_color(themed_color(app, ColorToken::TextMuted))
+                                            .text_color(ColorToken::TextMuted)
                                             .a11y_hidden(),
                                     )
                                     .child(text(page.label()).text_size(13.0).select_none()),
@@ -296,11 +292,11 @@ fn navigation(
                             .label(page.label())
                             .shrink(0.0)
                             .selected(move |r: &mut ReadCx<'_>| r.get(selected) == page)
-                            .bg(move |r: &mut ReadCx<'_>| {
+                            .bg(move |r: &mut ReadCx<'_>| -> Fill {
                                 if r.get(selected) == page {
-                                    app.color(r, SELECTED)
+                                    ColorToken::SurfaceSelected.into()
                                 } else {
-                                    Color::TRANSPARENT
+                                    Color::TRANSPARENT.into()
                                 }
                             })
                             .on_press(move |w| select(w, page))
@@ -313,7 +309,7 @@ fn navigation(
                         text("No settings found")
                             .p(SPACE_2)
                             .text_size(12.5)
-                            .text_color(themed_color(app, ColorToken::TextMuted))
+                            .text_color(ColorToken::TextMuted)
                     },
                 )),
         )
@@ -332,10 +328,10 @@ fn page_body(b: &mut BuildCx<'_>, app: App, page: SettingsPage, compact: ReadSig
         SettingsPage::Models => body.child(sections::models(b, app)),
         SettingsPage::Workspaces => body
             .child(sections::workspaces(b, app))
-            .child(hairline_divider(app))
+            .child(hairline_divider())
             .child(sections::devices(b, app)),
         SettingsPage::Daemon => body.child(sections::daemon(app)),
-        SettingsPage::Keybindings => body.child(sections::keybindings(app)),
+        SettingsPage::Keybindings => body.child(sections::keybindings()),
     };
     body.test_id("settings-body")
         .grow(1.0)

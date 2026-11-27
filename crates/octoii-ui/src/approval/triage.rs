@@ -12,7 +12,6 @@ use crate::{
     App, Section,
     bridge::thread_title_text,
     design::controls::{nav_row, quiet_text},
-    theme::SELECTED,
 };
 use evidence::{effect_preview, evidence_context, load_workspace_evidence};
 
@@ -79,8 +78,8 @@ pub(crate) fn triage(b: &mut BuildCx<'_>, app: App) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Surface))
-        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+        .bg(ColorToken::Surface)
+        .text_color(ColorToken::Text)
         .child(
             row()
                 .shrink(0.0)
@@ -98,7 +97,7 @@ pub(crate) fn triage(b: &mut BuildCx<'_>, app: App) -> El {
                 .child(
                     icon_button(icons::X, "Close Needs you")
                         .test_id("triage-close")
-                        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                        .text_color(ColorToken::TextMuted)
                         .on_key(move |w, event| {
                             let key = w.get(active);
                             approve_key(w, event, app, &key)
@@ -109,7 +108,7 @@ pub(crate) fn triage(b: &mut BuildCx<'_>, app: App) -> El {
         .child(show(
             move |r| r.len(entries) == 0,
             move |_| {
-                quiet_text(app, "You’re all caught up.")
+                quiet_text("You’re all caught up.")
                     .test_id("triage-empty")
                     .p(18.0)
             },
@@ -194,10 +193,8 @@ fn queue(
         .child(each(entries, move |_, thread, entry| {
             let choose = thread.clone();
             let access = thread.clone();
-            let tint = thread.clone();
             let title = entry.clone();
             nav_row(
-                app,
                 col()
                     .grow(1.0)
                     .min_w(0.0)
@@ -213,7 +210,7 @@ fn queue(
                         .text_overflow(TextOverflow::Ellipsis),
                     )
                     .child(
-                        quiet_text(app, move |r: &mut ReadCx<'_>| {
+                        quiet_text(move |r: &mut ReadCx<'_>| {
                             entry.with(r, |entry| {
                                 entry.map(|entry| entry.summary.clone()).unwrap_or_default()
                             })
@@ -224,12 +221,8 @@ fn queue(
             .test_id(format!("triage-request-{thread}"))
             .py(8.0)
             .selected(move |r: &mut ReadCx<'_>| r.with(active, |key| key.thread == access))
-            .bg(move |r: &mut ReadCx<'_>| {
-                if r.with(active, |key| key.thread == tint) {
-                    app.color(r, SELECTED)
-                } else {
-                    Color::TRANSPARENT
-                }
+            .when(State::SELECTED, |style| {
+                style.bg(ColorToken::SurfaceSelected)
             })
             .on_press(move |w| w.set(selected, Some(choose.clone())))
             .on_key(move |w, event| {
@@ -254,7 +247,6 @@ fn decision_sheet(b: &mut BuildCx<'_>, app: App, key: &RequestKey) -> El {
     .min_w(0.0)
     .text_overflow(TextOverflow::Ellipsis);
     let header = nav_row(
-        app,
         row()
             .gap(6.0)
             .child(icon(icons::ARROW_UP_RIGHT.into()).size(13.0).a11y_hidden())
@@ -305,7 +297,6 @@ fn approval_sheet(
     }
     sheet
         .child(card(
-            app,
             col()
                 .test_id("triage-evidence")
                 .min_w(0.0)
@@ -329,7 +320,7 @@ fn approval_sheet(
                                 .gap(4.0)
                                 .child(text("Auto Reviewer").text_size(13.0).text_weight(600))
                                 .child(
-                                    quiet_text(app, reason)
+                                    quiet_text(reason)
                                         .text_size(12.0)
                                         .text_wrap(TextWrap::Words),
                                 )
@@ -353,7 +344,6 @@ fn question_sheet(
     let dismiss = key.clone();
     sheet
         .child(card(
-            app,
             col()
                 .test_id("triage-question")
                 .min_w(0.0)
@@ -376,12 +366,12 @@ fn question_sheet(
                 .justify(JustifyContent::End)
                 .gap(6.0)
                 .child(
-                    decision_button(app, "Dismiss", ButtonVariant::Ghost)
+                    decision_button("Dismiss", ButtonVariant::Ghost)
                         .test_id("triage-dismiss")
                         .on_press(move |w| resolve(w, app, &dismiss, ApprovalDecision::Deny, None)),
                 )
                 .child(
-                    decision_button(app, "Send answer", ButtonVariant::Primary)
+                    decision_button("Send answer", ButtonVariant::Primary)
                         .test_id("triage-send-answer")
                         .disabled(move |r: &mut ReadCx<'_>| {
                             r.with(answer, |value| value.trim().is_empty())
@@ -401,7 +391,7 @@ fn actions(app: App, key: &RequestKey, calls: &[ToolEffectInput]) -> El {
     let pull = |label, id, variant, decision| {
         let press = key.clone();
         let keyboard = key.clone();
-        decision_button(app, label, variant)
+        decision_button(label, variant)
             .test_id(id)
             .on_press(move |w| resolve(w, app, &press, decision, None))
             .on_key(move |w, event| approve_key(w, event, app, &keyboard))
@@ -479,27 +469,27 @@ fn resolve(
     }
 }
 
-fn decision_button(app: App, label: &'static str, variant: ButtonVariant) -> El {
+fn decision_button(label: &'static str, variant: ButtonVariant) -> El {
     let element = button(label, KitSize::Md, variant)
         .px(12.0)
         .py(0.0)
         .min_h(32.0);
     if matches!(variant, ButtonVariant::Primary) {
         element
-            .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Accent))
-            .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Accent))
-            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::AccentText))
+            .bg(ColorToken::Accent)
+            .border_color(ColorToken::Accent)
+            .text_color(ColorToken::AccentText)
     } else {
-        element.text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+        element.text_color(ColorToken::Text)
     }
 }
 
-fn card(app: App, element: El) -> El {
+fn card(element: El) -> El {
     element
         .p(14.0)
         .rounded(12.0)
         .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border))
+        .border_color(ColorToken::Border)
 }
 
 fn approval_title(calls: &[ToolEffectInput]) -> String {

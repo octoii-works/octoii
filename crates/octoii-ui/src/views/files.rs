@@ -18,7 +18,6 @@ use crate::{
     App,
     panel::TabKey,
     syntax::{self, Language},
-    theme::SELECTED,
 };
 
 pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -196,7 +195,7 @@ fn file_tree(b: &mut BuildCx<'_>, app: App, thread: &str, paths: &[String]) -> E
             .test_id(format!("panel-file-tree-{path}"))
             .style_with(move |r, style| {
                 if app.layout.panel.file(r, &thread).as_ref() == Some(&active) {
-                    style.bg(SELECTED)
+                    style.bg(ColorToken::SurfaceSelected)
                 } else {
                     style
                 }
@@ -385,7 +384,7 @@ fn file_lines(
                     if r.get(range)
                         .is_some_and(|(start, end)| (start..=end).contains(&line))
                     {
-                        style.bg(SELECTED)
+                        style.bg(ColorToken::SurfaceSelected)
                     } else {
                         style
                     }

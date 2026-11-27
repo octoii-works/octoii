@@ -38,14 +38,6 @@ pub type BrowserSnapshotCallback = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 
 /// Services provided by a platform shell. The runtime still owns all product data.
 pub trait PlatformBridge: Send + Sync + 'static {
-    fn system_theme(&self) -> ThemeVariant {
-        ThemeVariant::Light
-    }
-
-    fn system_reduce_motion(&self) -> bool {
-        false
-    }
-
     fn load_theme(&self) -> Option<ThemeSettings> {
         None
     }
@@ -87,20 +79,15 @@ pub trait PlatformBridge: Send + Sync + 'static {
     fn uninstall_launch_agent(&self) -> Result<(), String> {
         Err("LaunchAgent management is unavailable on this host".into())
     }
-
-    fn close_window(&self) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// Builds one native Octara window backed by the supplied runtime connection.
 pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefinition {
-    let system = platform.system_theme();
     let settings = platform.load_theme().unwrap_or_default();
-    let window = window_options(&settings, system);
+    let window = window_options(&settings, ThemeVariant::Light);
     let material = window.material;
     AppDefinition::new().window(WindowDefinition::new(window, move |b| {
-        shell::root(b, runtime, platform, settings, system, material)
+        shell::root(b, runtime, platform, settings, material)
     }))
 }
 

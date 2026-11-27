@@ -6,8 +6,8 @@ use std::{fmt, sync::Arc};
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, DialogOptions, PopupOptions, Size as ControlSize, button, dialog,
-    icon_button, parts::button_part, popover, separator, text_area, text_field,
+    ButtonVariant as Variant, Size as ControlSize, button, headless::DialogState, icon_button,
+    parts::button_part, separator, text_area, text_field,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_runtime::workspace::{DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
@@ -18,9 +18,10 @@ use super::{
 };
 use crate::{
     App,
+    design::{modal::modal, popups::popover},
     panel::TabKey,
     syntax::{self, Language},
-    theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, SELECTED, WELL, mix},
+    theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, WELL},
 };
 
 #[derive(Clone)]
@@ -155,10 +156,9 @@ fn scope_menu(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
             .child(icon(icons::CHEVRON_DOWN.into()).size(13).a11y_hidden()),
     );
     popover(
-        b,
         "panel-diff-scope",
         open.into(),
-        PopupOptions::default().placement(Placement::BELOW.fit(true)),
+        Placement::BELOW.fit(true),
         trigger,
         move |_| {
             col().min_w(144).children(
@@ -293,7 +293,7 @@ fn diff_body(
                     .test_id(format!("panel-diff-file-{}", file.path))
                     .style_with(move |r, style| {
                         if r.get(picked) == index {
-                            style.bg(SELECTED)
+                            style.bg(ColorToken::SurfaceSelected)
                         } else {
                             style
                         }
@@ -515,7 +515,7 @@ fn diff_cell(
             .py(3)
             .px(10)
             .text_color(ColorToken::TextMuted)
-            .style_with(move |r, style| style.bg(app.color(r, WELL)));
+            .bg(WELL);
     }
     let number = |line: Option<u64>| line.map(|value| value.to_string()).unwrap_or_default();
     let (old, new, anchor, side) = match column {
@@ -587,7 +587,7 @@ fn diff_cell(
                 bind(move |r| r.with(painted, |lines| lines[line_idx].clone())),
                 app,
             )
-            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+            .text_color(ColorToken::Text)
             .grow(1.)
             .min_w(0),
         );
@@ -646,11 +646,7 @@ fn diff_tint(
             theme.diff_markers == DiffMarkers::Color
         })
     {
-        style.bg(mix(
-            app.color(r, ColorToken::Surface),
-            app.color(r, color),
-            amount,
-        ))
+        style.bg(ColorToken::Surface.mix(color, amount))
     } else {
         style
     }
@@ -752,11 +748,10 @@ fn diff_actions(
                         }),
                 ),
         )
-        .child(dialog(
+        .child(modal(
             "panel-revert-dialog",
             "Revert changes?",
-            revert_confirmation.into(),
-            DialogOptions::default(),
+            DialogState::controlled(revert_confirmation.into()),
             move |b| {
                 let path = revert_path.files[b.sample(selected)].path.clone();
                 let thread = revert_thread.clone();
@@ -781,11 +776,10 @@ fn diff_actions(
                     )
             },
         ))
-        .child(dialog(
+        .child(modal(
             "panel-commit-dialog",
             "Commit uncommitted changes",
-            commit_editor.into(),
-            DialogOptions::default(),
+            DialogState::controlled(commit_editor.into()),
             move |_| {
                 let thread = commit_thread.clone();
                 let submit = move |w: &mut WriteCx<'_>| {

@@ -12,26 +12,16 @@ use octara::prelude::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 pub const SIDEBAR: ColorToken = ColorToken::custom("sidebar");
-pub const SELECTED: ColorToken = ColorToken::custom("selected");
 pub const WELL: ColorToken = ColorToken::custom("well");
 pub const DIFF_ADDED: ColorToken = ColorToken::custom("diff-added");
 pub const DIFF_REMOVED: ColorToken = ColorToken::custom("diff-removed");
 pub const SKILL: ColorToken = ColorToken::custom("skill");
-pub const POPOVER: ColorToken = ColorToken::custom("popover");
 
 pub(crate) const MIN_FONT_SIZE: u16 = 8;
 pub(crate) const MAX_FONT_SIZE: u16 = 32;
 const DEFAULT_UI_FONT_SIZE: u16 = 13;
 
-const CUSTOM: [ColorToken; 7] = [
-    SIDEBAR,
-    SELECTED,
-    WELL,
-    DIFF_ADDED,
-    DIFF_REMOVED,
-    SKILL,
-    POPOVER,
-];
+const CUSTOM: [ColorToken; 5] = [SIDEBAR, WELL, DIFF_ADDED, DIFF_REMOVED, SKILL];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -392,24 +382,6 @@ fn deserialize_font_size<'de, D: Deserializer<'de>>(input: D) -> Result<u16, D::
 }
 
 impl CodexThemeSpec {
-    pub(crate) fn ui_family(&self) -> octara::model::theme::Family {
-        self.fonts
-            .ui
-            .as_deref()
-            .map_or(octara::model::theme::Family::Sans, |font| {
-                octara::model::theme::Family::Named(intern_font(font))
-            })
-    }
-
-    pub(crate) fn code_family(&self) -> octara::model::theme::Family {
-        self.fonts
-            .code
-            .as_deref()
-            .map_or(octara::model::theme::Family::Mono, |font| {
-                octara::model::theme::Family::Named(intern_font(font))
-            })
-    }
-
     /// Customized colors should be committed only after validating them with [hex_rgb].
     pub fn color(&self, token: ColorToken) -> Color {
         let color = |value: &str| hex_rgb(value).expect("valid theme color");
@@ -430,7 +402,7 @@ impl CodexThemeSpec {
                 ])
             }
             ColorToken::Surface => surface,
-            ColorToken::SurfaceElevated | POPOVER => {
+            ColorToken::SurfaceElevated => {
                 if dark {
                     mix(surface, ink, 0.065)
                 } else {
@@ -440,7 +412,7 @@ impl CodexThemeSpec {
             SIDEBAR => mix(surface, rgb(0x000000), if dark { 0.19 } else { 0.029 }),
             WELL => mix(surface, ink, 0.04 + strength * 0.02),
             ColorToken::SurfaceHover => mix(surface, ink, 0.055 + strength * 0.03),
-            ColorToken::SurfacePressed | ColorToken::SurfaceSelected | SELECTED => {
+            ColorToken::SurfacePressed | ColorToken::SurfaceSelected => {
                 mix(surface, ink, 0.085 + strength * 0.05)
             }
             ColorToken::Border => mix(surface, ink, 0.065 + strength * 0.09),
@@ -544,7 +516,7 @@ fn accent_text(accent: Color) -> Color {
     }
 }
 
-pub(crate) fn mix(base: Color, tint: Color, strength: f32) -> Color {
+fn mix(base: Color, tint: Color, strength: f32) -> Color {
     let [r, g, b, _] = base.components;
     let [tr, tg, tb, _] = tint.components;
     Color::new([

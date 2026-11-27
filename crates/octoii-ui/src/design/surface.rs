@@ -10,26 +10,21 @@ use crate::{
         HEADER_HEIGHT, RADIUS_LG, RADIUS_MD, SPACE_2, SPACE_3, SPACE_6, SUB_TOOLBAR_HEIGHT,
     },
     shell::chrome_padding,
-    theme::POPOVER,
 };
 
-pub(crate) fn themed_color(app: App, token: ColorToken) -> impl FnMut(&mut ReadCx<'_>) -> Color {
-    move |r| app.color(r, token)
+pub(crate) fn hairline_divider() -> El {
+    separator().bg(ColorToken::Border.alpha(0.65))
 }
 
-pub(crate) fn hairline_divider(app: App) -> El {
-    separator().bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border).multiply_alpha(0.65))
-}
-
-pub(crate) fn vertical_divider(app: App) -> El {
+pub(crate) fn vertical_divider() -> El {
     el().w(1.0)
         .shrink(0.0)
         .a11y_hidden()
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border).multiply_alpha(0.65))
+        .bg(ColorToken::Border.alpha(0.65))
 }
 
 /// Elevated floating card shell (used by `DetailsFloat` and transient overlays).
-pub(crate) fn floating_card(app: App, width: f32) -> El {
+pub(crate) fn floating_card(width: f32) -> El {
     col()
         .align_self(AlignItems::Start)
         .shrink(0.0)
@@ -38,21 +33,17 @@ pub(crate) fn floating_card(app: App, width: f32) -> El {
         .rounded(RADIUS_LG)
         .shadow(ShadowToken::Lg)
         .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| {
-            app.color(r, ColorToken::Border).multiply_alpha(0.75)
-        })
-        .bg(themed_color(app, POPOVER))
+        .border_color(ColorToken::Border.alpha(0.75))
+        .bg(ColorToken::SurfaceElevated)
 }
 
-pub(crate) fn popover_frame(app: App) -> El {
+pub(crate) fn popover_frame() -> El {
     col()
         .rounded(RADIUS_MD)
         .border(1.0)
-        .border_color(move |r: &mut ReadCx<'_>| {
-            app.color(r, ColorToken::Border).multiply_alpha(0.8)
-        })
-        .bg(themed_color(app, POPOVER))
-        .text_color(themed_color(app, ColorToken::Text))
+        .border_color(ColorToken::Border.alpha(0.8))
+        .bg(ColorToken::SurfaceElevated)
+        .text_color(ColorToken::Text)
         .shadow(ShadowToken::Lg)
 }
 
@@ -120,7 +111,7 @@ pub(crate) fn feature_page(
                         ControlSize::Sm,
                         ButtonVariant::Ghost,
                     )
-                    .text_color(themed_color(app, ColorToken::TextMuted))
+                    .text_color(ColorToken::TextMuted)
                     .on_press(move |w| app.navigate(w, Section::Thread)),
                 )
                 .child(
@@ -131,5 +122,5 @@ pub(crate) fn feature_page(
                         .text_weight(600),
                 ),
         )
-        .child(hairline_divider(app))
+        .child(hairline_divider())
 }

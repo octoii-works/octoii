@@ -9,18 +9,14 @@ use octoii_core::catalog::{McpConfig, McpTransport};
 use crate::{
     App,
     design::{
-        controls::themed_control,
-        surface::{feature_page, hairline_divider, section_heading, themed_color},
+        controls::surface_control,
+        surface::{feature_page, hairline_divider, section_heading},
         tokens::{SPACE_2, SPACE_3, SPACE_4},
     },
 };
 
-fn action_button(app: App, label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    themed_control(
-        app,
-        button(label, ControlSize::Sm, ButtonVariant::Secondary),
-    )
-    .on_press(click)
+fn action_button(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
+    surface_control(button(label, ControlSize::Sm, ButtonVariant::Secondary)).on_press(click)
 }
 
 pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
@@ -62,9 +58,9 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .text_size(13.0)
-                            .text_color(themed_color(app, ColorToken::TextMuted)),
+                            .text_color(ColorToken::TextMuted),
                         )
-                        .child(action_button(app, "List tools", move |w| {
+                        .child(action_button("List tools", move |w| {
                             let runtime = app.runtime(w);
                             let server = server.clone();
                             let id = server.clone();
@@ -79,7 +75,7 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
                                 },
                             );
                         }))
-                        .child(action_button(app, "Remove", move |w| {
+                        .child(action_button("Remove", move |w| {
                             let id = id.clone();
                             let runtime = app.runtime(w);
                             app.run(
@@ -106,32 +102,32 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
                         })
                     }))
                     .text_size(12.0)
-                    .text_color(themed_color(app, ColorToken::TextMuted)),
+                    .text_color(ColorToken::TextMuted),
                 )
         }))
         .child(
-            themed_control(app, text_field(name.into()))
+            surface_control(text_field(name.into()))
                 .label("Server name")
                 .placeholder("Server name"),
         )
         .child(
-            themed_control(app, text_field(endpoint.into()))
+            surface_control(text_field(endpoint.into()))
                 .label("Program or endpoint")
                 .placeholder("/path/to/program or https://endpoint"),
         )
         .child(
-            themed_control(app, text_area(args.into()))
+            surface_control(text_area(args.into()))
                 .rows(2, 3)
                 .label("Stdio arguments")
                 .placeholder("Stdio arguments, one per line"),
         )
         .child(
-            themed_control(app, text_field(bearer.into()))
+            surface_control(text_field(bearer.into()))
                 .label("Bearer secret name")
                 .placeholder("Vault key for optional HTTP credential"),
         )
         .child(
-            action_button(app, "Add MCP server", move |w| {
+            action_button("Add MCP server", move |w| {
                 let name = w.get(name).trim().to_owned();
                 let endpoint = w.get(endpoint).trim().to_owned();
                 let transport =
@@ -167,7 +163,7 @@ pub(crate) fn integrations(b: &mut BuildCx<'_>, app: App) -> El {
         .py(SPACE_4)
         .gap(SPACE_4)
         .child(skills(b, app))
-        .child(hairline_divider(app))
+        .child(hairline_divider())
         .child(mcp_section);
 
     feature_page(b, app, "Skills & MCP", "integrations").child(body)
@@ -200,18 +196,18 @@ fn skills(b: &mut BuildCx<'_>, app: App) -> El {
             text(bind(move |r| entry.read(r).unwrap_or_default())).text_size(13.5)
         }))
         .child(
-            themed_control(app, text_field(title.into()))
+            surface_control(text_field(title.into()))
                 .label("Skill name")
                 .placeholder("Skill name"),
         )
         .child(
-            themed_control(app, text_area(instructions.into()))
+            surface_control(text_area(instructions.into()))
                 .rows(2, 5)
                 .label("Skill instructions")
                 .placeholder("Reusable instructions"),
         )
         .child(
-            action_button(app, "Save skill", move |w| {
+            action_button("Save skill", move |w| {
                 let name = w.get(title);
                 let body = w.get(instructions);
                 let runtime = app.runtime(w);

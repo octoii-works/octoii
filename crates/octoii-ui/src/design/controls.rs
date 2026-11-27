@@ -11,18 +11,17 @@ use octara_kit::{
 use crate::{
     App,
     design::{
-        surface::{hairline_divider, themed_color},
+        surface::hairline_divider,
         tokens::{CONTROL_SM, NAV_ROW_HEIGHT, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
-    theme::{DIFF_ADDED, DIFF_REMOVED, SELECTED},
+    theme::{DIFF_ADDED, DIFF_REMOVED},
 };
 
-pub(crate) fn themed_control<C>(app: App, control: El<C>) -> El<C> {
+pub(crate) fn surface_control<C>(control: El<C>) -> El<C> {
     control
-        .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
-        .bg(themed_color(app, ColorToken::Surface))
-        .border_color(themed_color(app, ColorToken::Border))
-        .text_color(themed_color(app, ColorToken::Text))
+        .bg(ColorToken::Surface)
+        .border_color(ColorToken::Border)
+        .text_color(ColorToken::Text)
 }
 
 pub(crate) fn focus_ring(control: El) -> El {
@@ -36,7 +35,7 @@ pub(crate) fn focus_ring(control: El) -> El {
 }
 
 /// Quiet navigation / menu row used in sidebar, settings nav, and popovers.
-pub(crate) fn nav_row(app: App, content: El) -> El {
+pub(crate) fn nav_row(content: El) -> El {
     button_part(content, ControlSize::Sm, ButtonVariant::Ghost)
         .justify(JustifyContent::Start)
         .rounded(8.0)
@@ -44,7 +43,7 @@ pub(crate) fn nav_row(app: App, content: El) -> El {
         .min_h(NAV_ROW_HEIGHT)
         .text_size(13.0)
         .text_weight(400)
-        .text_color(themed_color(app, ColorToken::Text))
+        .text_color(ColorToken::Text)
 }
 
 /// Compact selectable list row used in panel file/diff lists and pickers.
@@ -56,14 +55,14 @@ pub(crate) fn list_row(content: El) -> El {
 }
 
 /// Quiet secondary metadata caption.
-pub(crate) fn muted_text(app: App, content: impl IntoText) -> El {
+pub(crate) fn muted_text(content: impl IntoText) -> El {
     text(content)
         .text_size(12.0)
-        .text_color(themed_color(app, ColorToken::TextMuted))
+        .text_color(ColorToken::TextMuted)
 }
 
-pub(crate) fn quiet_text(app: App, content: impl IntoText) -> El {
-    muted_text(app, content).text_size(11.5)
+pub(crate) fn quiet_text(content: impl IntoText) -> El {
+    muted_text(content).text_size(11.5)
 }
 
 pub(crate) fn thread_link(app: App, id: &str) -> El {
@@ -92,7 +91,6 @@ pub(crate) fn thread_link(app: App, id: &str) -> El {
 /// Frameless setting row with crisp proximity (title + muted subtitle tight on left,
 /// control right-aligned) designed to stack over hairline dividers.
 pub(crate) fn setting_row(
-    app: App,
     label: &'static str,
     description: &'static str,
     control: impl IntoView,
@@ -114,7 +112,7 @@ pub(crate) fn setting_row(
                 .child(
                     text(description)
                         .text_size(12.5)
-                        .text_color(themed_color(app, ColorToken::TextMuted)),
+                        .text_color(ColorToken::TextMuted),
                 ),
         )
         .child(
@@ -138,11 +136,11 @@ pub(crate) fn compact_setting_row(label: impl IntoText, control: impl IntoView) 
 }
 
 /// Clean frameless vertical list separated solely by subtle 1px hairlines.
-pub(crate) fn setting_list(app: App, rows: impl IntoIterator<Item = El>) -> El {
+pub(crate) fn setting_list(rows: impl IntoIterator<Item = El>) -> El {
     let mut list = col().min_w(0.0);
     for (index, entry) in rows.into_iter().enumerate() {
         if index > 0 {
-            list = list.child(hairline_divider(app));
+            list = list.child(hairline_divider());
         }
         list = list.child(entry);
     }
@@ -162,12 +160,7 @@ pub(crate) fn diff_badge(added: u64, removed: u64) -> El {
 }
 
 /// Quiet tinted status pill (e.g., "Waiting for you").
-pub(crate) fn status_pill(
-    app: App,
-    tone: ColorToken,
-    glyph: icons::LucideIcon,
-    label: &'static str,
-) -> El {
+pub(crate) fn status_pill(tone: ColorToken, glyph: icons::LucideIcon, label: &'static str) -> El {
     row()
         .shrink(0.0)
         .h(22.0)
@@ -175,8 +168,8 @@ pub(crate) fn status_pill(
         .gap(SPACE_1)
         .align(AlignItems::Center)
         .rounded(Radius::Full)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, tone).multiply_alpha(0.14))
-        .text_color(themed_color(app, tone))
+        .bg(tone.alpha(0.14))
+        .text_color(tone)
         .child(icon(glyph.into()).size(12.0).a11y_hidden())
         .child(text(label).text_size(11.5).text_weight(500).a11y_hidden())
 }
@@ -191,13 +184,12 @@ pub(crate) fn switch_control(
     let thumb = el()
         .size(16.0)
         .rounded(Radius::Full)
-        .bg(move |r: &mut ReadCx<'_>| {
-            let token = if value.get(r) {
+        .style_with(move |r, style| {
+            style.bg(if value.get(r) {
                 ColorToken::AccentText
             } else {
                 ColorToken::Surface
-            };
-            app.color(r, token)
+            })
         });
     let track = row()
         .w(34.0)
@@ -206,17 +198,16 @@ pub(crate) fn switch_control(
         .align(AlignItems::Center)
         .rounded(Radius::Full)
         .style_with(move |r, style| {
-            let motion = app.control_motion(r);
-            if value.get(r) {
-                style
-                    .bg(app.color(r, ColorToken::Accent))
-                    .justify(JustifyContent::End)
-                    .style(StyleProp::ColorMotion(motion))
+            let motion = if r.get(app.appearance.reduce_motion) {
+                Curve::Instant
             } else {
-                style
-                    .bg(app.color(r, ColorToken::Border))
-                    .justify(JustifyContent::Start)
-                    .style(StyleProp::ColorMotion(motion))
+                Spring::SNAP.into()
+            };
+            let style = style.style(StyleProp::ColorMotion(motion));
+            if value.get(r) {
+                style.bg(ColorToken::Accent).justify(JustifyContent::End)
+            } else {
+                style.bg(ColorToken::Border).justify(JustifyContent::Start)
             }
         })
         .child(thumb)
@@ -267,7 +258,9 @@ pub(crate) fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
                         .px(10.0)
                         .py(0.0)
                         .min_h(26.0)
-                        .when(State::CHECKED, |style| style.bg(SELECTED)),
+                        .when(State::CHECKED, |style| {
+                            style.bg(ColorToken::SurfaceSelected)
+                        }),
                     id,
                 )
                 .into_view()
@@ -277,7 +270,6 @@ pub(crate) fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
 /// Clean continuous slider with subtle track and circular thumb.
 pub(crate) fn slider_control(
     b: &mut BuildCx<'_>,
-    app: App,
     id: &'static str,
     label: &'static str,
     value: Binding<f64>,
@@ -289,18 +281,17 @@ pub(crate) fn slider_control(
         let filled = travel * (state.value(r) / 100.0) as f32;
         let x = THUMB / 2.0;
         let y = canvas.height() / 2.0;
-        let accent = app.color(r, ColorToken::Accent);
         canvas.fill(
             &Path::rounded_rect(Rect::new(x, y - 1.5, travel, 3.0), 1.5),
-            app.color(r, ColorToken::Border),
+            ColorToken::Border,
         );
         canvas.fill(
             &Path::rounded_rect(Rect::new(x, y - 1.5, filled, 3.0), 1.5),
-            accent,
+            ColorToken::Accent,
         );
         canvas.fill(
             &Path::circle(point(x + filled, y), THUMB / 2.0),
-            app.color(r, ColorToken::Text),
+            ColorToken::Text,
         );
     })
     .test_id(id)

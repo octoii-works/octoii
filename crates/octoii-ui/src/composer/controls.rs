@@ -1,10 +1,9 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, PopupOptions, Size, button, choice_row, combobox,
+    ButtonVariant, Size, button,
     headless::{Choice, ComboboxState, Selection},
     parts::button_part,
-    popover,
 };
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
@@ -12,11 +11,11 @@ use crate::{
     App,
     design::{
         keyed_by,
-        surface::{hairline_divider, popover_frame, themed_color},
+        popups::{ComboboxOptions, combobox, popover},
+        surface::{hairline_divider, popover_frame},
         tokens::{RADIUS_SM, SPACE_1, SPACE_2},
     },
     details,
-    theme::SELECTED,
 };
 
 fn provider_label(id: &str) -> &str {
@@ -81,7 +80,6 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     scope("Combobox[composer-model]", move |b| {
         let state = ComboboxState::new(b, choices, Selection::Single(selected));
         let trigger = picker_button(
-            app,
             None,
             "Model for the next turn",
             label,
@@ -100,6 +98,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
         state.anchored_overlay(
             trigger,
             Placement::ABOVE.align(Align::Start).fit(true),
+            None,
             move |b, state| {
                 let collection = state.collection();
                 let list = col()
@@ -137,7 +136,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                             .when(State::HOVER, |p| p.bg(ColorToken::SurfaceHover))
                             .style_with(move |r, p| {
                                 if collection.active(r).as_ref() == Some(&active_key) {
-                                    p.bg(app.color(r, SELECTED))
+                                    p.bg(ColorToken::SurfaceSelected)
                                 } else {
                                     p
                                 }
@@ -151,7 +150,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .text_size(13.0)
                                     .text_weight(450)
-                                    .text_color(themed_color(app, ColorToken::Text)),
+                                    .text_color(ColorToken::Text),
                             )
                             .child(
                                 text(move |r: &mut ReadCx<'_>| {
@@ -172,11 +171,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                 })
                                 .shrink(0.0)
                                 .text_size(11.5)
-                                .text_color(
-                                    move |r: &mut ReadCx<'_>| {
-                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.75)
-                                    },
-                                ),
+                                .text_color(ColorToken::TextMuted.alpha(0.75)),
                             )
                             .child(
                                 row()
@@ -189,14 +184,14 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                         move |_| {
                                             icon(icons::CHECK.into())
                                                 .size(13.0)
-                                                .text_color(themed_color(app, ColorToken::Accent))
+                                                .text_color(ColorToken::Accent)
                                                 .a11y_hidden()
                                         },
                                     )),
                             )
                     },
                 );
-                popover_frame(app)
+                let popup = popover_frame()
                     .test_id("composer-model-popover")
                     .w(320.0)
                     .p(0.0)
@@ -211,9 +206,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                 icon(icons::SEARCH.into())
                                     .size(13.5)
                                     .shrink(0.0)
-                                    .text_color(move |r: &mut ReadCx<'_>| {
-                                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.7)
-                                    })
+                                    .text_color(ColorToken::TextMuted.alpha(0.7))
                                     .a11y_hidden(),
                             )
                             .child(
@@ -226,7 +219,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                         .min_w(0.0)
                                         .grow(1.0)
                                         .text_size(13.0)
-                                        .text_color(themed_color(app, ColorToken::Text))
+                                        .text_color(ColorToken::Text)
                                         .bg(Color::TRANSPARENT)
                                         .border(0.0)
                                         .px(0.0)
@@ -235,7 +228,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                 ),
                             ),
                     )
-                    .child(hairline_divider(app))
+                    .child(hairline_divider())
                     .child(col().p(6.0).shrink(1.0).min_h(0.0).child(list).child(show(
                         move |r| r.len(collection.rows()) == 0,
                         move |_| {
@@ -247,17 +240,17 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                                 .child(
                                     text("No matching models")
                                         .text_size(12.0)
-                                        .text_color(themed_color(app, ColorToken::TextMuted)),
+                                        .text_color(ColorToken::TextMuted),
                                 )
                         },
-                    )))
+                    )));
+                crate::design::theme_portal(b, popup)
             },
         )
     })
 }
 
 fn picker_button(
-    app: App,
     glyph: Option<icons::LucideIcon>,
     hint: &'static str,
     label: ReadSignal<String>,
@@ -272,7 +265,7 @@ fn picker_button(
                 icon(glyph.into())
                     .size(12.0)
                     .shrink(0.0)
-                    .text_color(move |r: &mut ReadCx<'_>| app.color(r, tone).multiply_alpha(0.8))
+                    .text_color(tone.alpha(0.8))
                     .a11y_hidden()
             }))
             .child(
@@ -285,9 +278,7 @@ fn picker_button(
                 icon(icons::CHEVRON_DOWN.into())
                     .size(10.0)
                     .shrink(0.0)
-                    .text_color(move |r: &mut ReadCx<'_>| {
-                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
-                    })
+                    .text_color(ColorToken::TextMuted.alpha(0.55))
                     .a11y_hidden(),
             ),
         Size::Sm,
@@ -299,7 +290,7 @@ fn picker_button(
     .rounded(RADIUS_SM)
     .text_weight(450)
     .text_size(12.0)
-    .text_color(move |r: &mut ReadCx<'_>| app.color(r, tone))
+    .text_color(tone)
     .label(hint)
     .tooltip(hint)
 }
@@ -314,12 +305,10 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
     });
     let label = b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned());
     popover(
-        b,
         "composer-effort",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        Placement::ABOVE.fit(true),
         picker_button(
-            app,
             Some(icons::BRAIN),
             "Reasoning effort for the default model",
             label,
@@ -364,7 +353,7 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
     }
 }
 
-pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> El {
+pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
     let open = b.signal(false);
     let label = b.memo(move |r| mode_label(r.get(mode)).to_owned());
     let trigger = button_part(
@@ -388,9 +377,7 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> 
                 icon(icons::CHEVRON_DOWN.into())
                     .size(10.0)
                     .shrink(0.0)
-                    .text_color(move |r: &mut ReadCx<'_>| {
-                        app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
-                    })
+                    .text_color(ColorToken::TextMuted.alpha(0.55))
                     .a11y_hidden(),
             ),
         Size::Sm,
@@ -402,17 +389,13 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, app: App, mode: Signal<Mode>) -> 
     .rounded(RADIUS_SM)
     .text_weight(450)
     .text_size(11.5)
-    .text_color(move |r: &mut ReadCx<'_>| {
-        let tone = mode_tone(r.get(mode));
-        app.color(r, tone)
-    })
+    .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
     .label("Permission mode")
     .tooltip("Permission mode");
     popover(
-        b,
         "composer-mode",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        Placement::ABOVE.fit(true),
         trigger,
         move |_| {
             col().children(
@@ -480,15 +463,12 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
     combobox(
         "new-thread-workspace",
         "Project or workspace",
-        Selection::Single(selected),
+        selected,
         choices,
-        ComboboxOptions::default()
-            .popup(
-                PopupOptions::default()
-                    .placement(Placement::BELOW.fit(true))
-                    .width(320.0),
-            )
-            .placeholder("Search workspaces…"),
+        ComboboxOptions {
+            placeholder: "Search workspaces…",
+            width: Some(320.0),
+        },
         move |label| {
             button_part(
                 row()
@@ -498,9 +478,7 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
                         icon(icons::FOLDER.into())
                             .size(12.5)
                             .shrink(0.0)
-                            .text_color(move |r: &mut ReadCx<'_>| {
-                                app.color(r, ColorToken::TextMuted).multiply_alpha(0.75)
-                            })
+                            .text_color(ColorToken::TextMuted.alpha(0.75))
                             .a11y_hidden(),
                     )
                     .child(text(bind(move |r| r.get(label))))
@@ -508,9 +486,7 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
                         icon(icons::CHEVRON_DOWN.into())
                             .size(10.5)
                             .shrink(0.0)
-                            .text_color(move |r: &mut ReadCx<'_>| {
-                                app.color(r, ColorToken::TextMuted).multiply_alpha(0.55)
-                            })
+                            .text_color(ColorToken::TextMuted.alpha(0.55))
                             .a11y_hidden(),
                     ),
                 Size::Sm,
@@ -522,9 +498,8 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
             .rounded(RADIUS_SM)
             .text_size(12.5)
             .text_weight(450)
-            .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+            .text_color(ColorToken::TextMuted)
         },
-        choice_row,
     )
 }
 
@@ -563,9 +538,7 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                 .px(2.0)
                 .min_w(0.0)
                 .text_size(11.5)
-                .text_color(move |r: &mut ReadCx<'_>| {
-                    app.color(r, ColorToken::TextMuted).multiply_alpha(0.85)
-                })
+                .text_color(ColorToken::TextMuted.alpha(0.85))
                 .child(icon(icons::MONITOR.into()).size(12.0).a11y_hidden())
                 .child(text(*environment))
                 .children(branch.as_ref().map(|branch| {

@@ -5,20 +5,13 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, headless::DisclosureState, parts::button_part};
 
-use crate::{
-    App,
-    design::{
-        surface::themed_color,
-        tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
-    },
-};
+use crate::design::tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3};
 
 /// A full-width disclosure container whose trigger sits flush on the reading
 /// axis (`pl(0)`) with the semantic icon on the left and a quiet chevron on the
 /// right of the label.
 pub(crate) fn disclosure_row<V: IntoView + 'static>(
     b: &mut BuildCx<'_>,
-    app: App,
     id: &str,
     open: Binding<bool>,
     header: impl IntoView,
@@ -45,9 +38,7 @@ pub(crate) fn disclosure_row<V: IntoView + 'static>(
                     icon(glyph.into())
                         .size(11.0)
                         .shrink(0.0)
-                        .text_color(move |r: &mut ReadCx<'_>| {
-                            app.color(r, ColorToken::TextMuted).multiply_alpha(0.75)
-                        })
+                        .text_color(ColorToken::TextMuted.alpha(0.75))
                         .a11y_hidden()
                 },
             )),
@@ -63,7 +54,7 @@ pub(crate) fn disclosure_row<V: IntoView + 'static>(
     .py(2.0)
     .rounded(RADIUS_SM)
     .text_weight(450)
-    .text_color(themed_color(app, ColorToken::TextMuted));
+    .text_color(ColorToken::TextMuted);
 
     col()
         .test_id(id.to_owned())
@@ -81,7 +72,7 @@ pub(crate) fn disclosure_row<V: IntoView + 'static>(
 }
 
 /// Indented vertical guide rail aligned optically under the 14px trigger icon.
-pub(crate) fn disclosure_branch(app: App, content: impl IntoView) -> El {
+pub(crate) fn disclosure_branch(content: impl IntoView) -> El {
     row()
         .w(rel(1.0))
         .min_w(0.0)
@@ -92,7 +83,7 @@ pub(crate) fn disclosure_branch(app: App, content: impl IntoView) -> El {
         .child(
             el().w(1.0)
                 .shrink(0.0)
-                .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Border).multiply_alpha(0.55))
+                .bg(ColorToken::Border.alpha(0.55))
                 .a11y_hidden(),
         )
         .child(

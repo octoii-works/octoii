@@ -69,27 +69,26 @@ pub(super) fn effect_preview(
                     .text_size(12.0)
                     .text_family(FontFamilyToken::Mono),
             )
-            .child(quiet_text(app, host)),
+            .child(quiet_text(host)),
     );
     if let Some(path) = argument(call, "path").or_else(|| argument(call, "cwd")) {
-        preview = preview.child(quiet_text(app, path.to_owned()).text_wrap(TextWrap::Words));
+        preview = preview.child(quiet_text(path.to_owned()).text_wrap(TextWrap::Words));
     }
     if let Some(command) = argument(call, "command") {
-        preview =
-            preview.child(code_well(app, command.to_owned()).test_id(format!("{id}-command")));
+        preview = preview.child(code_well(command.to_owned()).test_id(format!("{id}-command")));
     }
     match call.call.name.as_str() {
         "edit" => {
             if let (Some(old), Some(new)) = (argument(call, "old"), argument(call, "new")) {
                 let patch = proposed_diff(old, new);
-                preview = preview
-                    .child(diff_well(app, move |_| patch.clone()).test_id(format!("{id}-diff")));
+                preview =
+                    preview.child(diff_well(move |_| patch.clone()).test_id(format!("{id}-diff")));
             }
         }
         "write" => {
             if let Some(content) = argument(call, "content") {
-                preview = preview
-                    .child(code_well(app, content.to_owned()).test_id(format!("{id}-content")));
+                preview =
+                    preview.child(code_well(content.to_owned()).test_id(format!("{id}-content")));
             }
         }
         _ => {}
@@ -99,7 +98,7 @@ pub(super) fn effect_preview(
     let shortcuts = key.clone();
     preview
         .child(
-            nav_row(app, text("Tool arguments"))
+            nav_row(text("Tool arguments"))
                 .test_id(format!("{id}-arguments-toggle"))
                 .expanded(expanded)
                 .on_key(move |w, event| approve_key(w, event, app, &shortcuts))
@@ -110,7 +109,7 @@ pub(super) fn effect_preview(
         )
         .child(show(
             move |r| r.get(expanded),
-            move |_| code_well(app, arguments.clone()).test_id(format!("{id}-arguments")),
+            move |_| code_well(arguments.clone()).test_id(format!("{id}-arguments")),
         ))
 }
 
@@ -200,7 +199,7 @@ pub(super) fn evidence_context(
                 for (title, items) in checks {
                     checked = checked.child(text(title.clone()).text_size(13.0).text_weight(600));
                     for item in items {
-                        checked = checked.child(check(app, item));
+                        checked = checked.child(check(item));
                     }
                 }
                 checked
@@ -224,7 +223,7 @@ pub(super) fn evidence_context(
                         .text_weight(600),
                     )
                     .child(
-                        diff_well(app, move |r: &mut ReadCx<'_>| {
+                        diff_well(move |r: &mut ReadCx<'_>| {
                             r.with(diff, |diff| {
                                 diff.as_ref()
                                     .map(|(_, hunk)| hunk.clone())
@@ -237,7 +236,7 @@ pub(super) fn evidence_context(
         ))
 }
 
-fn check(app: App, item: &ChecklistItem) -> El {
+fn check(item: &ChecklistItem) -> El {
     let (status, token) = match item.status {
         ChecklistStatus::Pass => ("Passed", ColorToken::Success),
         ChecklistStatus::Fail => ("Failed", ColorToken::Danger),
@@ -254,29 +253,23 @@ fn check(app: App, item: &ChecklistItem) -> El {
                     .text_size(12.0)
                     .text_wrap(TextWrap::Words),
             )
-            .child(
-                text(status)
-                    .text_size(11.0)
-                    .text_color(move |r: &mut ReadCx<'_>| app.color(r, token)),
-            ),
+            .child(text(status).text_size(11.0).text_color(token)),
     );
     if let Some(detail) = &item.detail {
-        entry = entry.child(quiet_text(app, detail.clone()).text_wrap(TextWrap::Words));
+        entry = entry.child(quiet_text(detail.clone()).text_wrap(TextWrap::Words));
     }
     entry
 }
 
-fn diff_well(app: App, mut patch: impl FnMut(&mut ReadCx<'_>) -> String + 'static) -> El {
-    code_well(app, move |r: &mut ReadCx<'_>| {
+fn diff_well(mut patch: impl FnMut(&mut ReadCx<'_>) -> String + 'static) -> El {
+    code_well(move |r: &mut ReadCx<'_>| {
         let text = patch(r);
-        let added = app.color(r, DIFF_ADDED);
-        let removed = app.color(r, DIFF_REMOVED);
         let mut body = rich();
         for line in text.split_inclusive('\n') {
             let color = if line.starts_with('+') {
-                Some(added)
+                Some(DIFF_ADDED)
             } else if line.starts_with('-') {
-                Some(removed)
+                Some(DIFF_REMOVED)
             } else {
                 None
             };
@@ -295,14 +288,14 @@ fn diff_well(app: App, mut patch: impl FnMut(&mut ReadCx<'_>) -> String + 'stati
     })
 }
 
-fn code_well(app: App, body: impl IntoText) -> El {
+fn code_well(body: impl IntoText) -> El {
     col()
         .min_w(0.0)
         .max_h(195.0)
         .overflow_y(Overflow::Scroll)
         .p(8.0)
         .rounded(8.0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, WELL))
+        .bg(WELL)
         .child(
             text(body)
                 .role(Role::Code)

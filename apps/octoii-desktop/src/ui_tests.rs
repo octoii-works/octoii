@@ -15,8 +15,8 @@ use octara::{
     BackPhase, EditorEvent, HostCommand, HostReply, Input, InteractionEvent, TextEdit,
     model::native::{NativeEvent, NativeSlot},
     prelude::{
-        A11yAction, Key, KeyEvent, Modifiers, Role, Size, Vec2, VibrancyMaterial, WindowId,
-        WindowMaterial, WindowViewport, point,
+        A11yAction, ColorScheme, Key, KeyEvent, Modifiers, Role, Size, SystemPreferences, Vec2,
+        VibrancyMaterial, WindowId, WindowMaterial, WindowViewport, point,
     },
 };
 use octara_inspect::{
@@ -55,6 +55,47 @@ const SCREEN_WIDE: Size = Size::new(1280.0, 800.0);
 const SCREEN_COMPACT: Size = Size::new(390.0, 844.0);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMED: &str = "The daemon finished the resident turn.";
+
+#[tokio::test]
+async fn system_preferences_retheme_the_window_and_its_modal_in_place() {
+    let (models, _) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press("sidebar-settings");
+        let root = ui.node("octoii").target.node().unwrap();
+        let modal = ui.node("settings").target.node().unwrap();
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.theme_at(root).scheme, ColorScheme::Light);
+        assert_eq!(tree.theme_at(modal).scheme, ColorScheme::Light);
+        let light = tree.visual(modal).background;
+
+        ui.set_system_scheme(ColorScheme::Dark);
+        assert_eq!(ui.node("octoii").target.node(), Some(root));
+        assert_eq!(ui.node("settings").target.node(), Some(modal));
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.theme_at(root).scheme, ColorScheme::Dark);
+        assert_eq!(tree.theme_at(modal).scheme, ColorScheme::Dark);
+        assert_ne!(tree.visual(modal).background, light);
+
+        ui.press("settings-close");
+        ui.press("composer-model");
+        let picker = ui.node("composer-model-popover").target.node().unwrap();
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.theme_at(picker).scheme, ColorScheme::Dark);
+        ui.set_system_scheme(ColorScheme::Light);
+        assert_eq!(
+            ui.node("composer-model-popover").target.node(),
+            Some(picker)
+        );
+        let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        assert_eq!(tree.theme_at(picker).scheme, ColorScheme::Light);
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive() {
@@ -1016,39 +1057,15 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     .await;
 }
 
+#[derive(Default)]
 struct FixturePlatform {
-    variant: octoii_ui::theme::ThemeVariant,
     native_browser: bool,
     saved_theme: Mutex<Option<octoii_ui::theme::ThemeSettings>>,
 }
 
-impl Default for FixturePlatform {
-    fn default() -> Self {
-        Self {
-            variant: octoii_ui::theme::ThemeVariant::Light,
-            native_browser: false,
-            saved_theme: Mutex::new(None),
-        }
-    }
-}
-
 impl octoii_ui::PlatformBridge for FixturePlatform {
-    fn system_theme(&self) -> octoii_ui::theme::ThemeVariant {
-        self.variant
-    }
-
     fn load_theme(&self) -> Option<octoii_ui::theme::ThemeSettings> {
-        use octoii_ui::theme::{AppearanceMode, ThemeSettings, ThemeVariant};
-        if let Some(saved) = self.saved_theme.lock().unwrap().clone() {
-            return Some(saved);
-        }
-        Some(ThemeSettings {
-            appearance: match self.variant {
-                ThemeVariant::Light => AppearanceMode::Light,
-                ThemeVariant::Dark => AppearanceMode::Dark,
-            },
-            ..ThemeSettings::default()
-        })
+        self.saved_theme.lock().unwrap().clone()
     }
 
     fn save_theme(&self, settings: &octoii_ui::theme::ThemeSettings) -> Result<(), String> {
@@ -1068,7 +1085,7 @@ struct Ui {
 
 impl Ui {
     fn launch(runtime: RuntimeHandle, size: Size) -> Self {
-        Self::launch_with_theme(runtime, size, octoii_ui::theme::ThemeVariant::Light)
+        Self::launch_on(runtime, size, Arc::new(FixturePlatform::default()))
     }
 
     fn launch_with_theme(
@@ -1076,14 +1093,24 @@ impl Ui {
         size: Size,
         variant: octoii_ui::theme::ThemeVariant,
     ) -> Self {
-        Self::launch_on(
-            runtime,
-            size,
-            Arc::new(FixturePlatform {
-                variant,
-                ..FixturePlatform::default()
-            }),
-        )
+        let mut ui = Self::launch(runtime, size);
+        let scheme = match variant {
+            octoii_ui::theme::ThemeVariant::Light => ColorScheme::Light,
+            octoii_ui::theme::ThemeVariant::Dark => ColorScheme::Dark,
+        };
+        ui.set_system_scheme(scheme);
+        ui
+    }
+
+    fn set_system_scheme(&mut self, color_scheme: ColorScheme) {
+        self.driver
+            .app_mut()
+            .runtime_mut()
+            .set_system_preferences(SystemPreferences {
+                color_scheme,
+                ..SystemPreferences::default()
+            })
+            .unwrap();
     }
 
     fn launch_on(

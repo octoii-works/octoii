@@ -4,14 +4,10 @@ use std::ops::Range;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button,
-    markdown::{
-        Block, Doc, Inline, Kind, LinkHandler, MarkdownConfig, MarkdownRenderer, MarkdownTheme,
-        ParseOptions, RenderBlock, Style as InlineStyle, default_paragraph, markdown_with,
-    },
-    parts::button_part,
-    popover,
+use octara_kit::{ButtonVariant, Size, button, parts::button_part};
+use octara_markdown::{
+    Block, DocumentStore, Inline, Kind, LinkHandler, MarkdownRenderer, MarkdownTheme, ParseOptions,
+    RenderBlock, Style as InlineStyle, default_paragraph, markdown_with,
 };
 use octoii_core::view::{CardRef, ViewKind, ViewPayload, ViewRef, ViewTarget};
 
@@ -20,7 +16,7 @@ use crate::{
     App,
     design::{
         controls::thread_link,
-        surface::themed_color,
+        popups::popover,
         tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
     },
     panel, prose,
@@ -30,7 +26,7 @@ pub(super) fn message_prose(b: &mut BuildCx<'_>, app: App, thread: &str, source:
     if !source.contains(":::view{") {
         return message_markdown(b, app, thread, source);
     }
-    let mut doc = Doc::new(false, ParseOptions::default());
+    let mut doc = DocumentStore::new(false, prose::parse_options());
     doc.update(source);
     let references = reference_context(&doc);
     let mut from = 0;
@@ -61,10 +57,8 @@ pub(super) fn message_prose(b: &mut BuildCx<'_>, app: App, thread: &str, source:
     body
 }
 
-// Octara 0.0.4 parses the two directive lines as a paragraph. Wave C can render
-// the directive directly through the Markdown block-slot renderer.
 fn block_view(source: &str, block: &Block) -> Option<String> {
-    if !matches!(block.kind, Kind::Paragraph(_)) {
+    if !matches!(&block.kind, Kind::Directive { name, is_complete: true, .. } if name == "view") {
         return None;
     }
     let raw = &source[block.source.clone()];
@@ -76,7 +70,7 @@ fn block_view(source: &str, block: &Block) -> Option<String> {
 }
 
 pub(super) fn markdown_copy(source: &str) -> String {
-    let mut doc = Doc::new(false, ParseOptions::default());
+    let mut doc = DocumentStore::new(false, prose::parse_options());
     doc.update(source);
     let cards = doc
         .blocks()
@@ -88,7 +82,7 @@ pub(super) fn markdown_copy(source: &str) -> String {
     }
 
     let references = reference_context(&doc);
-    let mut fragment = Doc::new(false, ParseOptions::default());
+    let mut fragment = DocumentStore::new(false, prose::parse_options());
     let mut parts = Vec::new();
     let mut from = 0;
     for range in cards
@@ -107,7 +101,7 @@ pub(super) fn markdown_copy(source: &str) -> String {
 
 // Reference definitions are invisible to the block renderer. Keep the document's definitions
 // available when a card splits the surrounding Markdown into fragments.
-fn reference_context(doc: &Doc) -> String {
+fn reference_context(doc: &DocumentStore) -> String {
     let source = doc.source();
     if !source.contains("]:") {
         return String::new();
@@ -144,7 +138,7 @@ fn message_markdown(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -
     let renderer = CardMarkdown {
         app,
         thread: thread.to_owned(),
-        config: prose::config(app, thread),
+        renderer: prose::renderer(app, thread),
     };
     markdown_with(b, source, renderer).min_w(0.0)
 }
@@ -152,30 +146,34 @@ fn message_markdown(b: &mut BuildCx<'_>, app: App, thread: &str, source: &str) -
 struct CardMarkdown {
     app: App,
     thread: String,
-    config: MarkdownConfig,
+    renderer: prose::ProseRenderer,
 }
 
 impl MarkdownRenderer for CardMarkdown {
     fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
-        MarkdownRenderer::theme(&self.config, r)
+        self.renderer.theme(r)
+    }
+
+    fn parse_options(&self) -> ParseOptions {
+        self.renderer.parse_options()
     }
 
     fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        MarkdownRenderer::render_code_block(&self.config, b, block)
+        self.renderer.render_code_block(b, block)
     }
 
     fn on_link(&self) -> Option<&LinkHandler> {
-        MarkdownRenderer::on_link(&self.config)
+        self.renderer.on_link()
     }
 
     fn render_paragraph(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
         let ast = b.read(|r| block.read(r));
         let Some(Kind::Paragraph(inline)) = ast.as_deref().map(|block| &block.kind) else {
-            return default_paragraph(block);
+            return default_paragraph(b, block);
         };
         let mut cards = inline_cards(inline).peekable();
         if cards.peek().is_none() {
-            return default_paragraph(block);
+            return default_paragraph(b, block);
         }
         let mut paragraph = row()
             .role(Role::Paragraph)
@@ -330,9 +328,7 @@ fn view_card(app: App, thread: &str, view: &str) -> El {
                             .my(5.0)
                             .shrink(0.0)
                             .rounded(1.0)
-                            .bg(move |r: &mut ReadCx<'_>| {
-                                app.color(r, ColorToken::Border).multiply_alpha(0.65)
-                            })
+                            .bg(ColorToken::Border.alpha(0.65))
                             .a11y_hidden(),
                     )
                     .child(
@@ -346,7 +342,7 @@ fn view_card(app: App, thread: &str, view: &str) -> El {
                                     icon(glyph.into())
                                         .size(14.0)
                                         .shrink(0.0)
-                                        .text_color(themed_color(app, ColorToken::TextMuted))
+                                        .text_color(ColorToken::TextMuted)
                                         .a11y_hidden(),
                                 )
                                 .child(
@@ -354,16 +350,14 @@ fn view_card(app: App, thread: &str, view: &str) -> El {
                                         .shrink(0.0)
                                         .text_size(13.0)
                                         .text_weight(500)
-                                        .text_color(themed_color(app, ColorToken::Text))
+                                        .text_color(ColorToken::Text)
                                         .max_lines(1),
                                 )
                                 .child(
                                     text("·")
                                         .shrink(0.0)
                                         .text_size(12.0)
-                                        .text_color(move |r: &mut ReadCx<'_>| {
-                                            app.color(r, ColorToken::TextMuted).multiply_alpha(0.6)
-                                        })
+                                        .text_color(ColorToken::TextMuted.alpha(0.6))
                                         .a11y_hidden(),
                                 )
                                 .child(
@@ -373,7 +367,7 @@ fn view_card(app: App, thread: &str, view: &str) -> El {
                                         .min_w(0.0)
                                         .text_size(12.0)
                                         .text_weight(400)
-                                        .text_color(themed_color(app, ColorToken::TextMuted))
+                                        .text_color(ColorToken::TextMuted)
                                         .max_lines(1)
                                         .text_overflow(TextOverflow::Ellipsis),
                                 )
@@ -382,7 +376,7 @@ fn view_card(app: App, thread: &str, view: &str) -> El {
                                         .shrink(0.0)
                                         .gap(SPACE_1)
                                         .align(AlignItems::Center)
-                                        .text_color(themed_color(app, ColorToken::TextMuted))
+                                        .text_color(ColorToken::TextMuted)
                                         .child(text(action_label).text_size(12.0).text_weight(450))
                                         .child(
                                             icon(icons::ARROW_UP_RIGHT.into())
@@ -424,10 +418,9 @@ pub(super) fn reference_chip(
         .clone()
         .unwrap_or_else(|| format!("View {}", reference.view_id));
     popover(
-        b,
         &format!("message-view-ref-{seq}-{index}"),
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+        Placement::ABOVE.fit(true),
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
             let preview = match &reference.evidence {
@@ -463,13 +456,13 @@ mod tests {
 
 [link]: https://example.com
 ";
-        let mut doc = Doc::new(false, ParseOptions::default());
+        let mut doc = DocumentStore::new(false, prose::parse_options());
         doc.update(source);
         let references = reference_context(&doc);
         let before = &source[doc.blocks()[0].source.clone()];
         assert!(!references.contains("ignored"));
 
-        let mut fragment = Doc::new(false, ParseOptions::default());
+        let mut fragment = DocumentStore::new(false, prose::parse_options());
         fragment.update(&format!("{references}{before}"));
         let Kind::Paragraph(inline) = &fragment.blocks()[0].kind else {
             panic!("expected paragraph");
@@ -492,7 +485,7 @@ mod tests {
             ":::view{id=whole}\n:::\n\n",
             ":::view{id=unclosed}\n",
         );
-        let mut doc = Doc::new(false, ParseOptions::default());
+        let mut doc = DocumentStore::new(false, prose::parse_options());
         doc.update(source);
         let blocks = doc
             .blocks()
@@ -515,7 +508,7 @@ mod tests {
     fn markdown_link_round_trips_a_literal_label_and_destination() {
         let card = CardRef::Thread("thread-1".into());
         let label = "@[Rust] \\ `code` *_a_* ~~old~~ &amp; <https://example.com>\nNext";
-        let mut doc = Doc::new(false, ParseOptions::default());
+        let mut doc = DocumentStore::new(false, prose::parse_options());
         doc.update(&card.markdown_link(label));
         let [block] = doc.blocks() else {
             panic!("expected one block");

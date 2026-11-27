@@ -21,7 +21,7 @@ use crate::{
     },
     details::change_counts,
     sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
-    theme::{DIFF_ADDED, DIFF_REMOVED, POPOVER, SELECTED},
+    theme::{DIFF_ADDED, DIFF_REMOVED},
 };
 
 pub(super) fn thread_row(
@@ -105,7 +105,7 @@ pub(super) fn thread_row(
                 .max_lines(1)
                 .text_size(13.0)
                 .text_weight(450)
-                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+                .text_color(ColorToken::Text)
                 .text_overflow(TextOverflow::Ellipsis),
         )
         .child(thread_status(b, summary.clone(), status, now));
@@ -114,13 +114,13 @@ pub(super) fn thread_row(
         .min_w(0.0)
         .align(AlignItems::Center)
         .gap(SPACE_1 + 2.0)
-        .child(project_badge(app, project))
+        .child(project_badge(project))
         .child(show(
             move |r| pin.with(r, |thread| thread.is_some_and(|thread| thread.pinned)),
             move |_| metadata_icon(icons::PIN),
         ))
         .child(
-            quiet_text(app, move |r: &mut ReadCx<'_>| r.get(project))
+            quiet_text(move |r: &mut ReadCx<'_>| r.get(project))
                 .min_w(0.0)
                 .grow(1.0)
                 .basis(0.0)
@@ -146,7 +146,14 @@ pub(super) fn thread_row(
         ButtonVariant::Ghost,
     )
     .test_id(format!("sidebar-thread-{id}"))
-    .style_with(move |r, style| style.style(StyleProp::ColorMotion(app.control_motion(r))))
+    .style_with(move |r, style| {
+        let curve = if r.get(app.appearance.reduce_motion) {
+            Curve::Instant
+        } else {
+            Spring::SNAP.into()
+        };
+        style.style(StyleProp::ColorMotion(curve))
+    })
     .label(move |r: &mut ReadCx<'_>| {
         let phase = r.get(status);
         label.with(r, |thread| {
@@ -365,9 +372,11 @@ fn thread_actions(
     let trigger = context.trigger(
         trigger,
         Placement::BELOW.align(Align::End).fit(true),
-        move |_| {
+        None,
+        move |b| {
             let action_id = id.clone();
-            menu.items(
+            menu.items(crate::design::theme_portal(
+                b,
                 col()
                     .test_id(panel_id.clone())
                     .min_w(144.0)
@@ -375,34 +384,31 @@ fn thread_actions(
                     .rounded(RadiusToken::Md)
                     .border(1.0)
                     .border_color(ColorToken::Border)
-                    .bg(POPOVER)
+                    .bg(ColorToken::SurfaceElevated)
                     .shadow(ShadowToken::Lg)
                     .child(
                         menu.item(
-                            nav_row(
-                                app,
-                                text(move |r: &mut ReadCx<'_>| r.get(settlement).label()),
-                            )
-                            .test_id({
-                                let id = id.clone();
-                                move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)
-                            })
-                            .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
+                            nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
+                                .test_id({
+                                    let id = id.clone();
+                                    move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)
+                                })
+                                .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
                             &ITEM,
                         ),
                     ),
-            )
+            ))
         },
     );
     row()
         .group("sidebar-thread")
         .w(rel(1.0))
         .rounded(RadiusToken::Md)
-        .bg(move |r: &mut ReadCx<'_>| {
+        .style_with(move |r, style| {
             if selected_thread(r, app, &selected_id) {
-                app.color(r, SELECTED)
+                style.bg(ColorToken::SurfaceSelected)
             } else {
-                Color::TRANSPARENT
+                style
             }
         })
         .align(AlignItems::Center)

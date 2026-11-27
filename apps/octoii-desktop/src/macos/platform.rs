@@ -4,13 +4,11 @@ use std::{
     process::Command,
 };
 
-use objc2::{MainThreadMarker, rc::autoreleasepool};
-use objc2_app_kit::{NSApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSString, NSURL};
 use octoii_daemon::launchd;
 use octoii_ui::{
-    BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination,
-    theme::{ThemeSettings, ThemeVariant},
+    BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination, theme::ThemeSettings,
 };
 
 use super::browser;
@@ -40,26 +38,6 @@ impl Desktop {
 }
 
 impl PlatformBridge for Desktop {
-    fn system_theme(&self) -> ThemeVariant {
-        let Some(main) = MainThreadMarker::new() else {
-            return ThemeVariant::Light;
-        };
-        autoreleasepool(|_| {
-            let light = objc2_foundation::ns_string!("NSAppearanceNameAqua");
-            let dark = objc2_foundation::ns_string!("NSAppearanceNameDarkAqua");
-            let appearance = NSApplication::sharedApplication(main).effectiveAppearance();
-            let names = NSArray::from_slice(&[light, dark]);
-            match appearance.bestMatchFromAppearancesWithNames(&names) {
-                Some(name) if &*name == dark => ThemeVariant::Dark,
-                _ => ThemeVariant::Light,
-            }
-        })
-    }
-
-    fn system_reduce_motion(&self) -> bool {
-        autoreleasepool(|_| NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion())
-    }
-
     fn load_theme(&self) -> Option<ThemeSettings> {
         let path = self.theme_path();
         let result = fs::read(&path)

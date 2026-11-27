@@ -9,6 +9,7 @@ license.workspace = true
 octara.workspace = true
 octara-icons.workspace = true
 octara-kit.workspace = true
+octara-markdown.workspace = true
 octoii-core.workspace = true
 octoii-runtime.workspace = true
 serde.workspace = true

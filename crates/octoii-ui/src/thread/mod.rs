@@ -9,9 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, icon_button, parts::button_part, popover,
-};
+use octara_kit::{ButtonVariant, Size, button, icon_button, parts::button_part};
 use octoii_core::agent::AgentPhase;
 use octoii_runtime::workspace::DiffScope;
 
@@ -22,11 +20,11 @@ use crate::{
     design::{
         controls::status_pill,
         keyed_by,
+        popups::popover,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
     details, panel,
     shell::chrome_padding,
-    theme::SELECTED,
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
@@ -196,7 +194,7 @@ fn header(
                     },
                     move |_, name| {
                         name.as_deref()
-                            .map_or_else(el, |name| project_crumb(app, wide, name))
+                            .map_or_else(el, |name| project_crumb(wide, name))
                     },
                 ))
                 .child(header_title(app, Some(id)))
@@ -206,7 +204,7 @@ fn header(
                             p.0.as_ref().is_some_and(|t| t.pending_approval.is_some())
                         })
                     },
-                    move |_| waiting_pill(app),
+                    move |_| waiting_pill(),
                 )),
         )
         .child(
@@ -264,7 +262,7 @@ fn header(
                 )
                 .child(keyed(
                     move |r| r.get(can_float),
-                    move |b, room| {
+                    move |_, room| {
                         let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
                         if *room {
                             trigger
@@ -272,11 +270,11 @@ fn header(
                                 .expanded_state(move |r: &mut ReadCx<'_>| {
                                     Some(r.get(app.layout.details_float))
                                 })
-                                .bg(move |r: &mut ReadCx<'_>| {
+                                .style_with(move |r, style| {
                                     if r.get(app.layout.details_float) {
-                                        app.color(r, SELECTED)
+                                        style.bg(ColorToken::SurfaceSelected)
                                     } else {
-                                        Color::TRANSPARENT
+                                        style.bg(Color::TRANSPARENT)
                                     }
                                 })
                                 .on_press(move |w| {
@@ -285,10 +283,9 @@ fn header(
                         } else {
                             let id = detail_id.clone();
                             popover(
-                                b,
                                 "thread-details",
                                 compact_details.into(),
-                                PopupOptions::default().placement(Placement::BELOW.fit(true)),
+                                Placement::BELOW.fit(true),
                                 trigger,
                                 move |b| details::content(b, app, &id, projection, compact_details),
                             )
@@ -312,7 +309,7 @@ fn header(
         )
 }
 
-fn project_crumb(app: App, wide: ReadSignal<bool>, name: &str) -> El {
+fn project_crumb(wide: ReadSignal<bool>, name: &str) -> El {
     let name = name.to_owned();
     row()
         .test_id("thread-workspace")
@@ -321,7 +318,7 @@ fn project_crumb(app: App, wide: ReadSignal<bool>, name: &str) -> El {
         .min_w(0.0)
         .gap(SPACE_2)
         .align(AlignItems::Center)
-        .child(crate::sidebar::project_mark(app, &name))
+        .child(crate::sidebar::project_mark(&name))
         .child(show(
             move |r| r.get(wide),
             move |_| {
@@ -343,9 +340,8 @@ fn project_crumb(app: App, wide: ReadSignal<bool>, name: &str) -> El {
         ))
 }
 
-fn waiting_pill(app: App) -> El {
+fn waiting_pill() -> El {
     status_pill(
-        app,
         ColorToken::Warning,
         icons::SHIELD_QUESTION_MARK,
         "Waiting for you",
@@ -380,10 +376,9 @@ fn open_menu(b: &mut BuildCx<'_>, app: App, id: &str) -> El {
     let open = b.signal(false);
     let id = id.to_owned();
     popover(
-        b,
         "thread-open-workspace",
         open.into(),
-        PopupOptions::default().placement(Placement::BELOW.fit(true)),
+        Placement::BELOW.fit(true),
         button_part(
             row()
                 .align(AlignItems::Center)
@@ -486,7 +481,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
                 )
                 .test_id("thread-load-earlier")
                 .text_size(12.0)
-                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                .text_color(ColorToken::TextMuted)
                 .align_self(AlignItems::Center)
                 .select_none()
                 .on_press(move |w| {

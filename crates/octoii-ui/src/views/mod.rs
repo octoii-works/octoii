@@ -227,15 +227,15 @@ pub(super) fn code(label: impl IntoText) -> El {
 pub(super) fn source_code(label: impl IntoText, app: App) -> El {
     code(label).style_with(move |r, style| {
         let size = r.with(app.appearance.theme, |theme| theme.code_font_size);
-        style
-            .text_family(app.code_family(r))
-            .text_size(f32::from(size))
+        style.text_size(f32::from(size))
     })
 }
 
 pub(super) fn code_variant(r: &mut ReadCx<'_>, app: App) -> ThemeVariant {
-    let system = r.get(app.appearance.system);
-    r.with(app.appearance.theme, |theme| theme.active(system).variant)
+    r.with(app.appearance.active_theme, |theme| match theme.scheme {
+        ColorScheme::Light => ThemeVariant::Light,
+        ColorScheme::Dark => ThemeVariant::Dark,
+    })
 }
 
 pub(super) fn selectable_row(content: El) -> El {

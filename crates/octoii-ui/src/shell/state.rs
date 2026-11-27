@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octoii_core::{
@@ -165,9 +165,10 @@ impl ComposerState {
 #[derive(Clone, Copy)]
 pub(crate) struct AppearanceState {
     pub theme: Signal<ThemeSettings>,
-    pub system: Signal<ThemeVariant>,
+    pub system: Memo<ThemeVariant>,
+    pub active_theme: Memo<Theme>,
+    pub reduce_motion: Memo<bool>,
     pub prose_theme: Memo<crate::prose::ProseTheme>,
-    system_reduce_motion: Signal<bool>,
     pub window_material: WindowMaterial,
 }
 
@@ -197,7 +198,6 @@ impl App {
         runtime: RuntimeHandle,
         platform: Arc<dyn PlatformBridge>,
         theme: ThemeSettings,
-        system: ThemeVariant,
         window_material: WindowMaterial,
     ) -> Self {
         let launch_agent = platform.launch_agent_installed().ok().flatten();
@@ -212,7 +212,19 @@ impl App {
             .model()
             .to_owned();
         let theme = b.signal(theme);
-        let system = b.signal(system);
+        let preferences = b.system_preferences();
+        let system = b.memo(move |r| match r.get(preferences).color_scheme {
+            ColorScheme::Light => ThemeVariant::Light,
+            ColorScheme::Dark => ThemeVariant::Dark,
+        });
+        let reduce_motion = b.memo(move |r| {
+            let reduced = r.get(preferences).reduced_motion;
+            r.with(theme, |settings| settings.reduce_motion.enabled(reduced))
+        });
+        let active_theme = b.memo(move |r| {
+            let system = r.get(system);
+            r.with(theme, |settings| settings.theme(system))
+        });
         let prose_theme = crate::prose::theme_memo(b, theme, system);
         let app = Self {
             data,
@@ -226,7 +238,8 @@ impl App {
                 theme,
                 system,
                 prose_theme,
-                system_reduce_motion: b.signal(platform.system_reduce_motion()),
+                reduce_motion,
+                active_theme,
                 window_material,
             },
             status: StatusState {
@@ -258,23 +271,6 @@ impl App {
                 let host = host.clone();
                 if let Err(error) = task.background(move || host.save_theme(&theme)).await {
                     task.write(|w| app.report(w, error));
-                }
-            }
-        });
-        b.spawn("System appearance", move |task| async move {
-            let mut clock = task.interval(Duration::from_secs(1));
-            loop {
-                clock.tick().await;
-                let theme = platform.system_theme();
-                let reduce_motion = platform.system_reduce_motion();
-                if task
-                    .write(|w| {
-                        w.set_if_changed(app.appearance.system, theme);
-                        w.set_if_changed(app.appearance.system_reduce_motion, reduce_motion);
-                    })
-                    .is_none()
-                {
-                    break;
                 }
             }
         });
@@ -350,31 +346,6 @@ impl App {
 
     pub fn platform(&self, r: &mut ReadCx<'_>) -> Arc<dyn PlatformBridge> {
         r.get(self.platform)
-    }
-
-    pub fn color(&self, r: &mut ReadCx<'_>, token: ColorToken) -> Color {
-        let system = r.get(self.appearance.system);
-        r.with(self.appearance.theme, |theme| {
-            theme.active(system).color(token)
-        })
-    }
-
-    pub fn code_family(&self, r: &mut ReadCx<'_>) -> FontFamilyToken {
-        let system = r.get(self.appearance.system);
-        r.with(self.appearance.theme, |theme| {
-            theme.active(system).code_family()
-        })
-    }
-
-    pub fn control_motion(&self, r: &mut ReadCx<'_>) -> Curve {
-        let system = r.get(self.appearance.system_reduce_motion);
-        if r.with(self.appearance.theme, |theme| {
-            theme.reduce_motion.enabled(system)
-        }) {
-            Curve::Instant
-        } else {
-            Spring::SNAP.into()
-        }
     }
 
     pub fn reading_width(&self, r: &mut ReadCx<'_>, width: f32) -> Length {

@@ -1,12 +1,13 @@
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, headless::PopoverState, icon_button, popover};
+use octara_kit::{headless::PopoverState, icon_button};
 use octoii_runtime::reactive::PeerPath;
 
 use crate::{
     App, Section,
     design::{
         controls::{nav_row, quiet_text},
+        popups::popover,
         surface::popover_frame,
         tokens::{SPACE_2, SPACE_3},
     },
@@ -33,10 +34,9 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
 fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
     popover(
-        b,
         "sidebar-tools",
         open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
+        Placement::ABOVE.align(Align::End).fit(true),
         icon_button(icons::ELLIPSIS, "More sidebar tools")
             .size(24.0)
             .text_color(ColorToken::TextMuted),
@@ -57,7 +57,7 @@ fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
                     ),
                 ]
                 .map(|(glyph, title, id, section)| {
-                    action(app, glyph, title)
+                    action(glyph, title)
                         .test_id(id)
                         .text_weight(400)
                         .on_press(move |w| {
@@ -70,16 +70,15 @@ fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
     )
 }
 
-fn action(app: App, glyph: icons::LucideIcon, label: &'static str) -> El {
+fn action(glyph: icons::LucideIcon, label: &'static str) -> El {
     nav_row(
-        app,
         row()
             .gap(8.0)
             .child(
                 icon(glyph.into())
                     .size(15.0)
                     .shrink(0.0)
-                    .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                    .text_color(ColorToken::TextMuted)
                     .a11y_hidden(),
             )
             .child(text(label).grow(1.0)),
@@ -93,22 +92,20 @@ fn peers(b: &mut BuildCx<'_>, app: App) -> El {
         .focus_trap(FocusTrapFeatures::INITIAL_FOCUS | FocusTrapFeatures::RESTORE_FOCUS);
     let trigger = state.button(
         nav_row(
-            app,
             row()
                 .min_w(0.0)
                 .gap(6.0)
                 .child(el().size(6.0).shrink(0.0).rounded(3.0).a11y_hidden().bg(
                     move |r: &mut ReadCx<'_>| {
-                        let token = if r.with(app.data.daemon, Option::is_some) {
+                        if r.with(app.data.daemon, Option::is_some) {
                             ColorToken::Success
                         } else {
                             ColorToken::TextMuted
-                        };
-                        app.color(r, token)
+                        }
                     },
                 ))
                 .child(
-                    quiet_text(app, move |r: &mut ReadCx<'_>| {
+                    quiet_text(move |r: &mut ReadCx<'_>| {
                         let daemon = if r.with(app.data.daemon, Option::is_some) {
                             "Daemon"
                         } else {
@@ -129,7 +126,11 @@ fn peers(b: &mut BuildCx<'_>, app: App) -> El {
     state.overlay(
         trigger,
         Placement::ABOVE.align(Align::Start).fit(true),
-        move |b| state.panel(peer_panel(b, app)),
+        None,
+        move |b| {
+            let panel = peer_panel(b, app);
+            state.panel(crate::design::theme_portal(b, panel))
+        },
     )
 }
 
@@ -159,7 +160,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             entries.into_iter().collect()
         })
     });
-    popover_frame(app)
+    popover_frame()
         .test_id("sidebar-peers-popover")
         .w(260.0)
         .max_h(300.0)
@@ -173,7 +174,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                 .text_weight(600),
         )
         .child(
-            quiet_text(app, move |r: &mut ReadCx<'_>| {
+            quiet_text(move |r: &mut ReadCx<'_>| {
                 r.with(app.data.daemon, |daemon| {
                     daemon.as_ref().map_or_else(
                         || "Resident daemon status unavailable".into(),
@@ -185,7 +186,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
         )
         .child(show(
             move |r| r.len(peers) == 0,
-            move |_| quiet_text(app, "No other devices enrolled"),
+            |_| quiet_text("No other devices enrolled"),
         ))
         .child(each(peers, move |_, key, entry| {
             let name = entry.clone();
@@ -201,7 +202,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                     .min_w(0.0)
                     .text_overflow(TextOverflow::Ellipsis),
                 )
-                .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
+                .child(quiet_text(move |r: &mut ReadCx<'_>| {
                     entry.with(r, |peer| {
                         peer.and_then(|peer| peer.1.as_ref())
                             .map_or_else(|| "No active path".into(), path_label)
@@ -211,13 +212,13 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
         .child(show(
             move |r| r.with(app.status.last_sync, Option::is_some),
             move |_| {
-                quiet_text(app, move |r: &mut ReadCx<'_>| {
+                quiet_text(move |r: &mut ReadCx<'_>| {
                     r.get(app.status.last_sync).unwrap_or_default()
                 })
             },
         ))
         .child(
-            action(app, icons::REFRESH_CW, "Sync now")
+            action(icons::REFRESH_CW, "Sync now")
                 .test_id("sidebar-sync")
                 .on_press(move |w| app.sync(w)),
         )

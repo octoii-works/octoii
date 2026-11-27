@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, icon_button, popover, search_field};
+use octara_kit::{icon_button, search_field};
 use octoii_core::catalog::ThreadSummary;
 use octoii_runtime::reactive::CatalogProjection;
 
@@ -15,10 +15,11 @@ use crate::{
     bridge::thread_title_text,
     design::{
         controls::{nav_row, quiet_text},
+        popups::popover,
         tokens::{HEADER_HEIGHT, SPACE_2},
     },
     shell::chrome_padding,
-    theme::{SELECTED, SIDEBAR},
+    theme::SIDEBAR,
 };
 
 pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
@@ -36,8 +37,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .px(SPACE_2)
-        .bg(move |r: &mut ReadCx<'_>| {
-            let tint = app.color(r, SIDEBAR);
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
             let system = r.get(app.appearance.system);
             let opaque = r.with(app.appearance.theme, |theme| {
                 theme.active(system).palette.opaque_windows
@@ -46,15 +46,15 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
                 && !r.get(app.layout.compact)
                 && !opaque
             {
-                tint.multiply_alpha(0.84)
+                SIDEBAR.alpha(0.84)
             } else {
-                tint
+                SIDEBAR.into()
             }
         })
-        .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Text))
+        .text_color(ColorToken::Text)
         .child(brand(b, app))
         .child(toolbar(b, app, query, filter, projects))
-        .child(active_filter(app, filter, projects))
+        .child(active_filter(filter, projects))
         .child(navigation(app, pending))
         .child(threads)
         .child(footer::footer(b, app))
@@ -206,18 +206,17 @@ fn project_filter(
     });
     let trigger = icon_button(icons::LIST_FILTER, "Filter by project")
         .selected(move |r: &mut ReadCx<'_>| r.get(filter) != ProjectFilter::All)
-        .bg(move |r: &mut ReadCx<'_>| {
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
             if r.get(filter) == ProjectFilter::All {
-                Color::TRANSPARENT
+                Color::TRANSPARENT.into()
             } else {
-                app.color(r, SELECTED)
+                ColorToken::SurfaceSelected.into()
             }
         });
     popover(
-        b,
         "sidebar-filter",
         open.into(),
-        PopupOptions::default().placement(Placement::BELOW.align(Align::End).fit(true)),
+        Placement::BELOW.align(Align::End).fit(true),
         trigger,
         move |_| {
             col()
@@ -229,7 +228,6 @@ fn project_filter(
                     let select = key.clone();
                     let current = key.clone();
                     nav_row(
-                        app,
                         text(move |r: &mut ReadCx<'_>| {
                             name.with(r, |name| name.cloned().unwrap_or_default())
                         })
@@ -247,11 +245,7 @@ fn project_filter(
     )
 }
 
-fn active_filter(
-    app: App,
-    filter: Signal<ProjectFilter>,
-    projects: ReadSignal<ProjectNames>,
-) -> View {
+fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectNames>) -> View {
     show(
         move |r| r.get(filter) != ProjectFilter::All,
         move |_| {
@@ -261,15 +255,13 @@ fn active_filter(
                 .gap(5.0)
                 .px(7.0)
                 .rounded(RadiusToken::Md)
-                .bg(SELECTED)
+                .bg(ColorToken::SurfaceSelected)
                 .child(metadata_icon(icons::FOLDER_OPEN))
                 .child(
-                    quiet_text(app, move |r: &mut ReadCx<'_>| {
-                        r.get(filter).label(r, projects)
-                    })
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .text_overflow(TextOverflow::Ellipsis),
+                    quiet_text(move |r: &mut ReadCx<'_>| r.get(filter).label(r, projects))
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(
                     icon_button(icons::X, "Clear project filter")
@@ -305,7 +297,7 @@ fn brand(b: &mut BuildCx<'_>, app: App) -> El {
         .child(
             icon_button(icons::PANEL_LEFT, "Hide sidebar")
                 .test_id("sidebar-collapse")
-                .text_color(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::TextMuted))
+                .text_color(ColorToken::TextMuted)
                 .on_press(move |w| w.set(app.layout.sidebar_open, false)),
         )
 }
@@ -344,7 +336,6 @@ fn navigation(app: App, pending: ReadSignal<usize>) -> El {
             move |r| r.get(pending) > 0,
             move |_| {
                 nav_row(
-                    app,
                     row()
                         .gap(8.0)
                         .child(
@@ -353,10 +344,10 @@ fn navigation(app: App, pending: ReadSignal<usize>) -> El {
                                 .shrink(0.0)
                                 .align(AlignItems::Center)
                                 .justify(JustifyContent::Center)
-                                .child(dot(app, ColorToken::Warning)),
+                                .child(dot(ColorToken::Warning)),
                         )
                         .child(text("Needs you").grow(1.0))
-                        .child(quiet_text(app, move |r: &mut ReadCx<'_>| {
+                        .child(quiet_text(move |r: &mut ReadCx<'_>| {
                             r.get(pending).to_string()
                         })),
                 )
@@ -364,36 +355,33 @@ fn navigation(app: App, pending: ReadSignal<usize>) -> El {
                 .label("Needs you")
                 .a11y_value(move |r: &mut ReadCx<'_>| r.get(pending).to_string())
                 .selected(move |r: &mut ReadCx<'_>| r.get(app.layout.section) == Section::Triage)
-                .bg(move |r: &mut ReadCx<'_>| section_fill(r, app, Section::Triage))
+                .style_with(move |r, style| {
+                    if r.get(app.layout.section) == Section::Triage {
+                        style.bg(ColorToken::SurfaceSelected)
+                    } else {
+                        style
+                    }
+                })
                 .on_press(move |w| app.navigate(w, Section::Triage))
             },
         ))
-}
-
-fn section_fill(r: &mut ReadCx<'_>, app: App, section: Section) -> Color {
-    if r.get(app.layout.section) == section {
-        app.color(r, SELECTED)
-    } else {
-        Color::TRANSPARENT
-    }
 }
 
 fn thread_title(thread: Option<&ThreadSummary>) -> String {
     thread_title_text(thread).to_owned()
 }
 
-pub(crate) fn project_mark(app: App, name: &str) -> El {
+pub(crate) fn project_mark(name: &str) -> El {
     let initial = name
         .chars()
         .next()
         .map(|mark| mark.to_lowercase().collect::<String>())
         .unwrap_or_default();
-    project_badge_box(app, text(initial).text_size(10.0).text_weight(600))
+    project_badge_box(text(initial).text_size(10.0).text_weight(600))
 }
 
-fn project_badge(app: App, project: ReadSignal<String>) -> El {
+fn project_badge(project: ReadSignal<String>) -> El {
     project_badge_box(
-        app,
         text(move |r: &mut ReadCx<'_>| {
             r.with(project, |project| {
                 project
@@ -408,14 +396,14 @@ fn project_badge(app: App, project: ReadSignal<String>) -> El {
     )
 }
 
-fn project_badge_box(app: App, content: El) -> El {
+fn project_badge_box(content: El) -> El {
     row()
         .size(16.0)
         .shrink(0.0)
         .rounded(4.0)
         .align(AlignItems::Center)
         .justify(JustifyContent::Center)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, ColorToken::Success).multiply_alpha(0.14))
+        .bg(ColorToken::Success.alpha(0.14))
         .text_color(ColorToken::Success)
         .a11y_hidden()
         .child(content)
@@ -429,10 +417,10 @@ fn metadata_icon(glyph: icons::LucideIcon) -> El {
         .a11y_hidden()
 }
 
-fn dot(app: App, token: ColorToken) -> El {
+fn dot(token: ColorToken) -> El {
     el().size(6.0)
         .shrink(0.0)
         .rounded(3.0)
-        .bg(move |r: &mut ReadCx<'_>| app.color(r, token))
+        .bg(token)
         .a11y_hidden()
 }

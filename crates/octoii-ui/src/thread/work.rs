@@ -18,7 +18,6 @@ use crate::{
         code::{CodeTone, tool_payload_card},
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
-        surface::themed_color,
         tokens::{SPACE_1, SPACE_2},
     },
     syntax::Language,
@@ -324,10 +323,9 @@ pub(super) fn work(
     });
     disclosure_row(
         b,
-        app,
         &format!("work-{seq}"),
         open.into(),
-        dynamic_work_label(app, indicator, move |r: &mut ReadCx<'_>| {
+        dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
             title.with(r, |row| match row {
                 Some(TimelineRow::Work(calls)) => stretch_title(&calls.0),
                 _ => String::new(),
@@ -342,26 +340,23 @@ pub(super) fn work(
                 })
             });
             let thread = thread.clone();
-            disclosure_branch(
-                app,
-                keyed(
-                    move |r| r.len(calls) == 1,
-                    move |b, single| {
-                        if *single {
-                            call_detail(b, app, &thread, calls.read_only().row(seq))
-                        } else {
-                            let thread = thread.clone();
-                            col()
-                                .w(rel(1.0))
-                                .min_w(0.0)
-                                .gap(SPACE_1)
-                                .child(each(calls, move |b, _, call| {
-                                    call_line(b, app, &thread, call)
-                                }))
-                        }
-                    },
-                ),
-            )
+            disclosure_branch(keyed(
+                move |r| r.len(calls) == 1,
+                move |b, single| {
+                    if *single {
+                        call_detail(b, app, &thread, calls.read_only().row(seq))
+                    } else {
+                        let thread = thread.clone();
+                        col()
+                            .w(rel(1.0))
+                            .min_w(0.0)
+                            .gap(SPACE_1)
+                            .child(each(calls, move |b, _, call| {
+                                call_line(b, app, &thread, call)
+                            }))
+                    }
+                },
+            ))
         },
     )
 }
@@ -488,13 +483,12 @@ fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, call: RowSignal<u64, C
     let thread = thread.to_owned();
     disclosure_row(
         b,
-        app,
         &format!("call-{}", call.key()),
         open.into(),
-        dynamic_work_label(app, indicator, move |r: &mut ReadCx<'_>| {
+        dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
             title.with(r, |call| call.map(call_title).unwrap_or_default())
         }),
-        move |b| disclosure_branch(app, call_detail(b, app, &thread, call.clone())),
+        move |b| disclosure_branch(call_detail(b, app, &thread, call.clone())),
     )
 }
 
@@ -626,7 +620,6 @@ fn result_text(value: &serde_json::Value) -> String {
 }
 
 fn dynamic_work_label(
-    app: App,
     indicator: Memo<(icons::LucideIcon, ColorToken)>,
     caption: impl IntoText,
 ) -> El {
@@ -645,7 +638,7 @@ fn dynamic_work_label(
                     .shrink(0.0)
                     .justify(JustifyContent::Center)
                     .align(AlignItems::Center)
-                    .text_color(themed_color(app, tone))
+                    .text_color(tone)
                     .child(icon(glyph.into()).size(13.0).a11y_hidden())
             },
         ))
@@ -655,12 +648,11 @@ fn dynamic_work_label(
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
                 .text_size(12.5)
-                .text_color(themed_color(app, ColorToken::TextMuted)),
+                .text_color(ColorToken::TextMuted),
         )
 }
 
 pub(super) fn work_label(
-    app: App,
     glyph: icons::LucideIcon,
     icon_tone: ColorToken,
     caption: impl IntoText,
@@ -677,7 +669,7 @@ pub(super) fn work_label(
                 .shrink(0.0)
                 .justify(JustifyContent::Center)
                 .align(AlignItems::Center)
-                .text_color(themed_color(app, icon_tone))
+                .text_color(icon_tone)
                 .child(icon(glyph.into()).size(13.0).a11y_hidden()),
         )
         .child(
@@ -686,7 +678,7 @@ pub(super) fn work_label(
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
                 .text_size(12.5)
-                .text_color(themed_color(app, ColorToken::TextMuted)),
+                .text_color(ColorToken::TextMuted),
         )
 }
 
