@@ -1,30 +1,33 @@
 //! Local node composition and execution capabilities supplied by the embedder.
+mod sessions;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
-    rc::{Rc, Weak},
-    sync::Arc,
+    rc::Rc,
+    sync::{Arc, Weak},
 };
 
 use octoii_ai::models::Models;
 use octoii_core::{
-    agent::{AgentMachine, AgentToolPolicy, InboxItem, submit_inbox},
+    agent::{AgentMachine, AgentToolPolicy},
+    catalog::{ThreadSummary, mcp_key, secret_key, workspace_key},
     extension::{LocalFuture, Registrar},
     permissions::{Bounds, Grants, Sandbox},
-    schema::{META, ThreadMeta, decode},
+    schema::ThreadMeta,
     stream::LiveEventBus,
 };
 use octoii_ext_std::{BlobLoader, ToolServices};
-use siphon_durable::{Clock, DurableEngine};
+use siphon_durable::Clock;
 use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
 use tokio::sync::Mutex;
 
 use crate::{
-    Error, ExecutorHandle, LocalProfile, Result, TurnOutcome,
+    Error, ExecutorHandle, LocalProfile, PeerTunnelConfig, Result,
     runner::{ThreadRunner, selector},
-    session::{OpenThread, ThreadSession, WorkStatus, expired_local_lease, inspect_work, state},
+    session::{OpenThread, WorkStatus, inspect_work, state},
 };
 
 pub struct NodeConfig {
@@ -70,6 +73,7 @@ pub struct Node {
     config: NodeConfig,
     streams: RefCell<BTreeMap<String, LiveEventBus>>,
     turns: RefCell<BTreeMap<String, Weak<Mutex<()>>>>,
+    sessions: sessions::Sessions,
     pending_proposals: RefCell<BTreeSet<ScopeId>>,
     hub: Option<octoii_edge::EdgeSyncClient>,
     host: Rc<dyn ExecutionHost>,
@@ -82,6 +86,7 @@ impl Node {
             config,
             streams: RefCell::default(),
             turns: RefCell::default(),
+            sessions: sessions::Sessions::default(),
             pending_proposals: RefCell::default(),
             hub: None,
             host,
@@ -125,28 +130,33 @@ impl Node {
             .watch_refs(WatchFilter::All)
     }
 
-    pub(crate) fn turn_gate(&self, thread: &str) -> Rc<Mutex<()>> {
+    pub(crate) fn turn_gate(&self, thread: &str) -> Arc<Mutex<()>> {
         let mut turns = self.turns.borrow_mut();
         if let Some(gate) = turns.get(thread).and_then(Weak::upgrade) {
             return gate;
         }
         turns.retain(|_, gate| gate.strong_count() != 0);
-        let gate = Rc::new(Mutex::new(()));
-        turns.insert(thread.into(), Rc::downgrade(&gate));
+        let gate = Arc::new(Mutex::new(()));
+        turns.insert(thread.into(), Arc::downgrade(&gate));
         gate
     }
     pub(crate) async fn open_thread(&self, thread: &str) -> Result<OpenThread> {
-        let summary = self.profile.thread(thread).await?;
+        self.open_summary(self.profile.thread(thread).await?).await
+    }
+
+    async fn open_summary(&self, summary: ThreadSummary) -> Result<OpenThread> {
         let scope = Rc::new(
             self.profile
                 .execution_scope(summary.scope_id, self.hub.as_ref())?,
         );
-        let live = self.live(thread);
+        let authority = self.profile.roster_stamp(summary.scope_id)?;
+        let live = self.live(&summary.id);
         live.advance_watermark(state(&scope).await?.live_watermark);
         Ok(OpenThread {
             summary,
             scope,
             live,
+            authority,
         })
     }
 
@@ -173,29 +183,25 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) async fn thread_session<'a>(
-        &'a self,
+        &self,
         thread: &'a OpenThread,
-    ) -> Result<ThreadSession<'a>> {
-        self.prepare_session(thread, self.config.reviewer_model.clone())
-            .await
+    ) -> Result<crate::session::ThreadSession<'a>> {
+        let mut session =
+            crate::session::ThreadSession::new(thread, self.profile.clock(), self.config.lease);
+        session
+            .prepare(self, self.config.reviewer_model.clone())
+            .await?;
+        Ok(session)
     }
 
-    async fn prepare_session<'a>(
-        &'a self,
-        thread: &'a OpenThread,
+    pub(crate) async fn prepare_resources(
+        &self,
+        thread: &OpenThread,
+        metadata: ThreadMeta,
         reviewer: Option<String>,
-    ) -> Result<ThreadSession<'a>> {
-        let snapshot = thread.scope.reader().snapshot().await?;
-        let metadata: ThreadMeta = decode(
-            thread
-                .scope
-                .reader()
-                .get(&snapshot, META)
-                .await?
-                .ok_or_else(|| Error::UnknownThread(thread.summary.id.clone()))?
-                .as_ref(),
-        )?;
+    ) -> Result<(AgentMachine, ThreadRunner)> {
         let mut registrar = Registrar::default();
         self.host
             .register(Rc::clone(&self.profile), &metadata, &mut registrar)
@@ -299,19 +305,10 @@ impl Node {
             openrouter_catalogue: Rc::default(),
             reviewer,
         };
-        let engine = DurableEngine::new(
-            &*thread.scope,
+        Ok((
             AgentMachine::new(policies).with_permissions(bounds, grants),
-            clock,
-            runner.clone(),
-            self.config.lease,
-        );
-        Ok(ThreadSession {
-            engine,
             runner,
-            node: self,
-            thread: &thread.summary,
-        })
+        ))
     }
     fn blob_loader(&self, scope: ScopeId) -> Rc<BlobLoader> {
         let profile = Rc::clone(&self.profile);
@@ -327,114 +324,14 @@ impl Node {
             })
         })
     }
-    pub async fn submit(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
-        self.submit_with_options(thread, item, None, None).await
-    }
-
-    pub async fn submit_with_options(
-        &self,
-        thread: &str,
-        item: InboxItem,
-        hub: Option<&str>,
-        reviewer_model: Option<String>,
-    ) -> Result<TurnOutcome> {
-        if let Some(endpoint) = hub {
-            let requested = crate::sync_client(endpoint)?;
-            if !self
-                .hub
-                .as_ref()
-                .is_some_and(|hub| hub.same_endpoint(&requested))
-            {
-                return Err(Error::InvalidService(
-                    "chat --hub must match the resident daemon's --sync coordinator",
-                ));
-            }
-        }
-        let gate = self.turn_gate(thread);
-        let Ok(_turn) = gate.try_lock() else {
-            self.queue(thread, &item).await?;
-            return Ok(TurnOutcome::Queued);
-        };
-        let thread = self.open_thread(thread).await?;
-        let reviewer = reviewer_model.or_else(|| self.config.reviewer_model.clone());
-        let mut session = self.prepare_session(&thread, reviewer).await?;
-        let result = session.submit(item).await;
-        session.close().await;
-        result
-    }
-    pub async fn delete_thread(&self, thread: &str) -> Result<()> {
-        let gate = self.turn_gate(thread);
-        let _turn = match gate.try_lock() {
-            Ok(turn) => turn,
-            Err(_) => {
-                self.queue(thread, &InboxItem::Cancel).await?;
-                gate.lock().await
-            }
-        };
-        let open = self.open_thread(thread).await?;
-        let mut session = self.thread_session(&open).await?;
-        let result = session.delete().await;
-        session.close().await;
-        result?;
-        self.forget_live(thread);
-        Ok(())
-    }
-
-    pub async fn queue(&self, thread: &str, item: &InboxItem) -> Result<()> {
-        let summary = self.profile.thread(thread).await?;
-        if self.hub.is_some() {
-            let open = self.open_thread(thread).await?;
-            match submit_inbox(&open.scope, self.profile.timestamp(), item).await {
-                Ok(_) => return Ok(()),
-                Err(error)
-                    if expired_local_lease(&open.scope, self.profile.clock(), &error).await? =>
-                {
-                    return self.queue_in_session(&open, item).await;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let scope = self.profile.scope(summary.scope_id)?;
-        match submit_inbox(&scope, self.profile.timestamp(), item).await {
-            Ok(_) => Ok(()),
-            Err(error) if expired_local_lease(&scope, self.profile.clock(), &error).await? => {
-                let open = self.open_thread(thread).await?;
-                self.queue_in_session(&open, item).await
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn queue_in_session(&self, thread: &OpenThread, item: &InboxItem) -> Result<()> {
-        let gate = self.turn_gate(&thread.summary.id);
-        let _turn = gate.lock().await;
-        let mut session = self.thread_session(thread).await?;
-        let result = session.queue(item).await;
-        session.close().await;
-        result
-    }
-    pub async fn deliver_signal(&self, signal: siphon_durable::RoutedSignal) -> Result<()> {
-        match self
-            .profile
-            .route_signal(signal.clone(), self.hub.as_ref())
-            .await
-        {
-            Err(Error::Agent(error)) => {
-                let local = self.profile.scope(signal.target)?;
-                if !expired_local_lease(&local, self.profile.clock(), &error).await? {
-                    return Err(error.into());
-                }
-                let thread = hex::encode(signal.target.0);
-                let envelope = octoii_core::agent::InboxSignal::from_routed(&signal)?;
-                self.queue(&thread, &InboxItem::Signal(envelope)).await
-            }
-            result => result,
-        }
-    }
-
     pub async fn thread_needs_worker(&self, scope_id: ScopeId) -> Result<bool> {
         let scope = self.profile.scope(scope_id)?;
-        let status = inspect_work(&scope, self.profile.clock().now_ms()).await?;
+        let status = inspect_work(
+            &scope,
+            self.profile.clock().now_ms(),
+            self.sessions.epoch(scope_id),
+        )
+        .await?;
         Ok(self.needs_worker(scope_id, status))
     }
 
@@ -446,52 +343,59 @@ impl Node {
         }
     }
 
-    pub async fn run_pending_thread(&self, thread: &str) -> Result<()> {
-        let gate = self.turn_gate(thread);
-        let Ok(_turn) = gate.try_lock() else {
-            return Ok(());
-        };
-        let summary = self.profile.thread(thread).await?;
-        let scope = self
-            .profile
-            .execution_scope(summary.scope_id, self.hub.as_ref())?;
-        let status = inspect_work(&scope, self.profile.clock().now_ms()).await?;
-        if !self.needs_worker(scope.id(), status) {
-            return Ok(());
-        }
-        let live = self.live(thread);
-        live.advance_watermark(state(&scope).await?.live_watermark);
-        let thread = OpenThread {
-            summary,
-            scope: Rc::new(scope),
-            live,
-        };
-        let mut session = self.thread_session(&thread).await?;
-        let result = session.drive().await;
-        session.close().await;
-        result?;
-        self.pending_proposals
-            .borrow_mut()
-            .remove(&thread.scope.id());
-        Ok(())
-    }
-
     pub async fn sync_now(&self) -> Result<()> {
         let hub = self.hub.as_ref().ok_or(Error::MissingSyncEndpoint)?;
-        self.profile.sync(hub).await
+        self.sync_with(hub).await
+    }
+
+    pub async fn sync_with(&self, client: &octoii_edge::EdgeSyncClient) -> Result<()> {
+        self.sync_configuration(self.profile.sync(client)).await
+    }
+
+    pub async fn sync_peer(&self, device: DeviceId, config: PeerTunnelConfig) -> Result<()> {
+        self.sync_configuration(self.profile.sync_peer(device, config))
+            .await
+    }
+
+    async fn sync_configuration(&self, sync: impl Future<Output = Result<()>>) -> Result<()> {
+        let before = self.profile.catalog().reader().snapshot().await?;
+        sync.await?;
+        let catalog = self.profile.catalog();
+        let after = catalog.reader().snapshot().await?;
+        let mcp = mcp_key("");
+        let secrets = secret_key("");
+        let workspaces = workspace_key("");
+        for change in catalog.reader().diff(&before, &after).await? {
+            let key = change.key();
+            if key.starts_with(&mcp) || key.starts_with(&secrets) {
+                self.sessions.invalidate(None);
+                break;
+            }
+            if let Some(id) = key.strip_prefix(workspaces.as_ref())
+                && let Ok(id) = std::str::from_utf8(id)
+            {
+                self.sessions.invalidate(Some(id));
+            }
+        }
+        Ok(())
     }
 
     /// Synchronize the mirror and detect detached proposals that need a worker.
     pub async fn sync_for_scheduler(&self) -> Result<()> {
         let Some(hub) = &self.hub else { return Ok(()) };
-        self.profile.sync(hub).await?;
+        self.sync_with(hub).await?;
         for thread in self.profile.threads().await? {
             if thread.archived {
                 continue;
             }
             let scope = self.profile.scope(thread.scope_id)?;
             if !matches!(
-                inspect_work(&scope, self.profile.clock().now_ms()).await?,
+                inspect_work(
+                    &scope,
+                    self.profile.clock().now_ms(),
+                    self.sessions.epoch(thread.scope_id)
+                )
+                .await?,
                 WorkStatus::Idle
             ) {
                 continue;
@@ -517,11 +421,12 @@ pub(crate) mod tests {
     };
     use octoii_core::{
         agent::{
-            AgentPhase, ApprovalDecision, ApprovalResolution, MessagePart, ScriptCheckpoint,
-            ThreadEvent, UserMessage, script_key,
+            AgentPhase, ApprovalDecision, ApprovalResolution, InboxItem, MessagePart,
+            ScriptCheckpoint, ThreadEvent, UserMessage, script_key,
         },
         llm::{Credential, CredentialStore, Credentials, MockTransport, Transport},
         permissions::Mode,
+        schema::decode,
     };
     use serde_json::json;
     use siphon_db::BlobStore;
@@ -763,16 +668,18 @@ pub(crate) mod tests {
                 client.publish_roster(&roster).await.unwrap();
             }
             owner.sync(&client).await.unwrap();
-            let owner = Node::new(
-                owner,
-                NodeConfig {
-                    lease: NonZeroU64::new(1500).unwrap(),
-                    reviewer_model: None,
-                },
-                Rc::new(ApprovalProbe),
-            )
-            .with_hub(client.clone())
-            .with_models(owner_models);
+            let owner = Rc::new(
+                Node::new(
+                    owner,
+                    NodeConfig {
+                        lease: NonZeroU64::new(1500).unwrap(),
+                        reviewer_model: None,
+                    },
+                    Rc::new(ApprovalProbe),
+                )
+                .with_hub(client.clone())
+                .with_models(owner_models),
+            );
             let result = owner
                 .submit(
                     &thread.id,
@@ -796,9 +703,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .expires_at
                 .physical_ms;
-            let peer = Node::new(peer, NodeConfig::default(), Rc::new(ApprovalProbe))
-                .with_hub(client.clone())
-                .with_models(peer_models);
+            let peer = Rc::new(
+                Node::new(peer, NodeConfig::default(), Rc::new(ApprovalProbe))
+                    .with_hub(client.clone())
+                    .with_models(peer_models),
+            );
             peer.sync_for_scheduler().await.unwrap();
             assert!(!peer.thread_needs_worker(thread.scope_id).await.unwrap());
 
@@ -851,10 +760,14 @@ pub(crate) mod tests {
                     .is_none()
             );
             assert_eq!(state(&peer_scope).await.unwrap().phase, AgentPhase::Idle);
+            peer.close_sessions().await;
+            owner.close_sessions().await;
         };
-        tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(20), exercise) => result.unwrap(),
-            result = serve_sync_tcp(listener, &hub) => panic!("hub stopped: {result:?}"),
-        }
+        tokio::task::LocalSet::new().run_until(Box::pin(async {
+            tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(20), exercise) => result.unwrap(),
+                result = serve_sync_tcp(listener, &hub) => panic!("hub stopped: {result:?}"),
+            }
+        })).await;
     }
 }

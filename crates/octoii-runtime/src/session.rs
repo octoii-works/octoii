@@ -1,5 +1,5 @@
 //! A thread's leased execution, inbox forwarding and durable turn outcomes.
-use std::{ops::Bound, rc::Rc};
+use std::{cell::RefCell, num::NonZeroU64, ops::Bound, rc::Rc};
 
 use bytes::Bytes;
 use octoii_core::{
@@ -7,12 +7,16 @@ use octoii_core::{
         AgentMachine, AgentPhase, AgentState, InboxItem, ThreadEvent, forward_inbox, submit_inbox,
     },
     catalog::ThreadSummary,
-    schema::{EVENTS, INBOX, STATE, decode, event_key},
+    permissions::Mode,
+    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, decode, encode, event_key, thread_policies},
     stream::LiveEventBus,
 };
-use siphon_db::{KeyRange, ScopeSnapshot};
-use siphon_durable::{Clock, DurableEngine, DurableError, DurableScope, SignalRouter};
-use siphon_store::{RefStore, StoreError};
+use siphon_db::{DbError, KeyRange, ScopeSnapshot, ScopeTx, Value};
+use siphon_durable::{
+    Clock, Directive, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableScope,
+    EffectId, EffectRunner, HandlerError, SignalRouter,
+};
+use siphon_store::{ChunkId, Durability, RefStore, ScopeId, StoreError};
 use siphon_tokio::TokioClock;
 
 use crate::{Error, ExecutionScope, Node, Result, runner::ThreadRunner};
@@ -32,155 +36,365 @@ pub struct OpenThread {
     pub summary: ThreadSummary,
     pub scope: Rc<ExecutionScope>,
     pub live: LiveEventBus,
+    pub(crate) authority: ChunkId,
 }
-type Engine<'a> = DurableEngine<'a, ExecutionScope, AgentMachine, TokioClock, ThreadRunner>;
+
+const UNPREPARED: &str = "thread execution resources are not prepared";
+
+struct Prepared {
+    raw_metadata: Bytes,
+    machine: AgentMachine,
+    runner: Rc<ThreadRunner>,
+}
+
+#[derive(Clone, Default)]
+struct Resources {
+    prepared: Rc<RefCell<Option<Prepared>>>,
+}
+
+impl Resources {
+    fn runner(&self) -> Option<Rc<ThreadRunner>> {
+        self.prepared
+            .borrow()
+            .as_ref()
+            .map(|prepared| Rc::clone(&prepared.runner))
+    }
+}
+
+impl DurableHandler for Resources {
+    fn read_keys(&self, event: &DurableEvent) -> Vec<Bytes> {
+        self.prepared
+            .borrow()
+            .as_ref()
+            .map(|prepared| prepared.machine.read_keys(event))
+            .unwrap_or_default()
+    }
+
+    fn handle(
+        &mut self,
+        tx: &mut ScopeTx,
+        event: DurableEvent,
+    ) -> std::result::Result<Vec<Directive>, HandlerError> {
+        let mut resources = self.prepared.borrow_mut();
+        let prepared = resources
+            .as_mut()
+            .ok_or_else(|| HandlerError::new(UNPREPARED))?;
+        prepared.machine.handle(tx, event)
+    }
+}
+
+impl EffectRunner for Resources {
+    async fn run(
+        &self,
+        scope: ScopeId,
+        id: EffectId,
+        kind: Bytes,
+        payload: Bytes,
+    ) -> std::result::Result<Bytes, Bytes> {
+        let runner = self
+            .runner()
+            .ok_or_else(|| Bytes::from_static(UNPREPARED.as_bytes()))?;
+        runner.run(scope, id, kind, payload).await
+    }
+}
+
+type Engine<'a> = DurableEngine<'a, ExecutionScope, Resources, TokioClock, Resources>;
+
 pub struct ThreadSession<'a> {
-    pub(crate) engine: Engine<'a>,
-    pub(crate) runner: ThreadRunner,
-    pub(crate) node: &'a Node,
-    pub(crate) thread: &'a ThreadSummary,
+    open: &'a OpenThread,
+    clock: TokioClock,
+    engine: Engine<'a>,
 }
-impl ThreadSession<'_> {
-    pub(crate) async fn close(self) {
-        if let Err(error) = self.runner.registrar.session_closed().await {
-            tracing::warn!(thread = %self.thread.id, %error, "session cleanup failed");
+
+impl<'a> ThreadSession<'a> {
+    pub(crate) fn new(open: &'a OpenThread, clock: TokioClock, lease: NonZeroU64) -> Self {
+        let resources = Resources::default();
+        Self {
+            open,
+            clock,
+            engine: DurableEngine::new(&open.scope, resources.clone(), clock, resources, lease),
         }
     }
 
-    pub async fn submit(&mut self, item: InboxItem) -> Result<TurnOutcome> {
-        match self.begin_turn(&item).await? {
-            Some(before) => self.finish_turn(before).await,
+    pub(crate) async fn prepare(&mut self, node: &Node, reviewer: Option<String>) -> Result<()> {
+        let snapshot = self.open.scope.reader().snapshot().await?;
+        let raw_metadata = metadata_at(self.open, &snapshot).await?;
+        if self
+            .engine
+            .handler()
+            .prepared
+            .borrow()
+            .as_ref()
+            .is_some_and(|prepared| {
+                prepared.raw_metadata.as_ref() == raw_metadata.as_ref()
+                    && prepared.runner.reviewer == reviewer
+            })
+        {
+            if let Some(project) = &self.runner()?.metadata.workspace_id {
+                let grants = node.profile().grants(project).await?;
+                self.engine
+                    .handler()
+                    .prepared
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("selected prepared session")
+                    .machine
+                    .replace_grants(grants);
+            }
+            return Ok(());
+        }
+        self.close().await;
+        let metadata = decode(raw_metadata.as_ref())?;
+        let (machine, runner) = node
+            .prepare_resources(self.open, metadata, reviewer)
+            .await?;
+        self.engine.handler().prepared.replace(Some(Prepared {
+            raw_metadata: Bytes::copy_from_slice(raw_metadata.as_ref()),
+            machine,
+            runner: Rc::new(runner),
+        }));
+        Ok(())
+    }
+
+    pub(crate) async fn close(&mut self) {
+        let prepared = self.engine.handler().prepared.take();
+        if let Some(prepared) = prepared
+            && let Err(error) = prepared.runner.registrar.session_closed().await
+        {
+            tracing::warn!(thread = %self.open.summary.id, %error, "session cleanup failed");
+        }
+    }
+
+    fn runner(&self) -> Result<Rc<ThreadRunner>> {
+        self.engine
+            .handler()
+            .runner()
+            .ok_or(Error::InvalidService(UNPREPARED))
+    }
+
+    pub(crate) fn scope(&self) -> &ExecutionScope {
+        &self.open.scope
+    }
+
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.engine.epoch()
+    }
+
+    pub(crate) async fn lease_expires_at(&self) -> Result<Option<u64>> {
+        local_lease_expires_at(&self.open.scope).await
+    }
+
+    pub(crate) async fn submit(&mut self, node: &Rc<Node>, item: InboxItem) -> Result<TurnOutcome> {
+        match self.begin_turn(node, &item).await? {
+            Some(before) => self.finish_turn(node, before).await,
             None => Ok(TurnOutcome::Queued),
         }
     }
 
-    pub(crate) async fn begin_turn(&mut self, item: &InboxItem) -> Result<Option<u64>> {
-        if matches!(&item, InboxItem::SubmitMessage(_) | InboxItem::Steer(_)) {
-            match self.runner.provider(&self.runner.metadata.model).await {
+    pub(crate) async fn begin_turn(
+        &mut self,
+        node: &Node,
+        item: &InboxItem,
+    ) -> Result<Option<u64>> {
+        if matches!(item, InboxItem::SubmitMessage(_) | InboxItem::Steer(_)) {
+            let runner = self.runner()?;
+            match runner.provider(&runner.metadata.model).await {
                 Ok(_) => {}
                 Err(Error::MissingProvider(_)) => {
-                    self.queue(item).await?;
+                    self.queue(node, item).await?;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
         }
-        if self.acquire_for_turn().await?.is_none() {
-            self.queue(item).await?;
-            return Ok(None);
-        }
-        let before = state(&self.runner.scope).await?.next_seq;
-        submit_inbox(&self.runner.scope, self.runner.profile.timestamp(), item).await?;
-        Ok(Some(before))
+        let before = state(&self.open.scope).await?.next_seq;
+        self.queue(node, item).await?;
+        Ok(self.acquire_for_turn().await?.map(|_| before))
     }
 
     async fn acquire_for_turn(&mut self) -> Result<Option<u64>> {
+        let previous_epoch = self.epoch();
         if let Some(epoch) = self.engine.acquire().await? {
             return Ok(Some(epoch));
         }
-        let snapshot = self.runner.scope.reader().snapshot().await?;
-        let Some(lease) = snapshot
-            .head()
-            .and_then(|head| head.lease)
-            .filter(|lease| lease.owner == self.runner.profile.device_id())
-        else {
+        if previous_epoch.is_some() {
+            return Ok(None);
+        }
+        let Some(expires_at) = self.lease_expires_at().await? else {
             return Ok(None);
         };
-        // A fresh session cannot reuse its device's preceding fenced epoch.
-        self.runner
-            .profile
-            .clock()
-            .sleep_until(lease.expires_at.physical_ms)
-            .await;
+        // The inbox is already durable when restarting behind our previous lease.
+        self.clock.sleep_until(expires_at).await;
         Ok(self.engine.acquire().await?)
     }
 
-    pub(crate) async fn finish_turn(&mut self, before: u64) -> Result<TurnOutcome> {
-        self.drive().await?;
-        let snapshot = self.runner.scope.reader().snapshot().await?;
-        let events = events_from(&self.runner.scope, &snapshot, before).await?;
+    pub(crate) async fn finish_turn(
+        &mut self,
+        node: &Rc<Node>,
+        before: u64,
+    ) -> Result<TurnOutcome> {
+        self.drive(node).await?;
+        let snapshot = self.open.scope.reader().snapshot().await?;
+        let events = events_from(&self.open.scope, &snapshot, before).await?;
         Ok(TurnOutcome::Complete(events))
     }
-    pub(crate) async fn queue(&mut self, item: &InboxItem) -> Result<()> {
-        let scope = Rc::clone(&self.runner.scope);
-        match submit_inbox(&scope, self.runner.profile.timestamp(), item).await {
+
+    pub(crate) async fn queue(&mut self, node: &Node, item: &InboxItem) -> Result<()> {
+        let scope = &self.open.scope;
+        let profile = node.profile();
+        match submit_inbox(scope, profile.timestamp(), item).await {
             Ok(_) => Ok(()),
-            Err(error)
-                if expired_local_lease(&scope, self.runner.profile.clock(), &error).await? =>
-            {
+            Err(error) if expired_local_lease(scope, self.clock, &error).await? => {
                 // A same-owner inbox commit after expiry requires a new epoch.
                 if self.engine.acquire().await?.is_none() {
                     return Err(DurableError::LeaseUnavailable.into());
                 }
-                submit_inbox(&scope, self.runner.profile.timestamp(), item).await?;
+                submit_inbox(scope, profile.timestamp(), item).await?;
                 Ok(())
             }
             Err(error) => Err(error.into()),
         }
     }
-    pub async fn delete(&mut self) -> Result<()> {
-        if matches!(self.submit(InboxItem::Cancel).await?, TurnOutcome::Queued) {
-            return Err(DurableError::LeaseUnavailable.into());
+
+    pub(crate) async fn configure(&mut self, node: &Node, model: String, mode: Mode) -> Result<()> {
+        if octoii_ai::catalogue::split_reference(&model).is_none() {
+            return Err(Error::UnknownModel(model));
         }
-        self.runner
-            .registrar
-            .thread_deleted(&self.thread.id)
-            .await
-            .map_err(Error::Extension)?;
-        self.runner.profile.delete_thread(&self.thread.id).await
+        let scope = &self.open.scope;
+        loop {
+            let mut tx = scope.begin().await?;
+            let state = state_at(scope, tx.snapshot()).await?;
+            if !matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
+                return Err(Error::InvalidService(
+                    "finish the current turn before changing its setup",
+                ));
+            }
+            let foreign = tx
+                .snapshot()
+                .head()
+                .and_then(|head| head.lease)
+                .is_some_and(|lease| lease.owner != scope.writer());
+            if foreign {
+                tx = scope.begin_non_fenced().await?;
+            }
+            let raw_metadata = metadata_at(self.open, tx.snapshot()).await?;
+            let mut metadata: ThreadMeta = decode(raw_metadata.as_ref())?;
+            metadata.model.clone_from(&model);
+            metadata.mode = mode;
+            tx.put(META, encode(&metadata)?);
+            let at = node.profile().commit_time(tx.snapshot())?;
+            let result = if foreign {
+                scope
+                    .commit_non_fenced(tx, at, &thread_policies(), Durability::FullSync)
+                    .await
+            } else {
+                scope.commit(tx, at, Durability::FullSync).await
+            };
+            match result {
+                Ok(_) => {
+                    self.close().await;
+                    return Ok(());
+                }
+                Err(DbError::Conflict) => {}
+                Err(DbError::Store(StoreError::EpochFenced))
+                    if !foreign
+                        && self
+                            .lease_expires_at()
+                            .await?
+                            .is_some_and(|expires_at| expires_at <= self.clock.now_ms()) =>
+                {
+                    if self.engine.handler().prepared.borrow().is_none() {
+                        // Recovery uses the state machine. No reviewer effect runs here.
+                        self.prepare(node, None).await?;
+                    }
+                    if self.engine.acquire().await?.is_none() {
+                        return Err(DurableError::LeaseUnavailable.into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
-    pub(crate) async fn drive(&mut self) -> Result<()> {
+    pub(crate) async fn delete(&mut self, node: &Rc<Node>) -> Result<()> {
+        if matches!(
+            self.submit(node, InboxItem::Cancel).await?,
+            TurnOutcome::Queued
+        ) {
+            return Err(DurableError::LeaseUnavailable.into());
+        }
+        self.runner()?
+            .registrar
+            .thread_deleted(&self.open.summary.id)
+            .await
+            .map_err(Error::Extension)?;
+        node.profile().delete_thread(&self.open.summary.id).await
+    }
+
+    pub(crate) async fn drive(&mut self, node: &Rc<Node>) -> Result<()> {
+        let runner = self.runner()?;
         if self.engine.acquire().await?.is_none() {
             return Err(DurableError::LeaseUnavailable.into());
         }
-        let scope = Rc::clone(&self.runner.scope);
-        if let Some(hub) = &self.runner.hub {
-            self.runner
-                .profile
-                .merge_thread_proposals(&scope, hub)
-                .await?;
+        let scope = &self.open.scope;
+        let profile = node.profile();
+        if let Some(hub) = &runner.hub {
+            profile.merge_thread_proposals(scope, hub).await?;
         }
-        let clock = self.runner.profile.clock();
-        let next_seq = state(&scope).await?.next_seq;
+        let clock = self.clock;
+        let next_seq = state(scope).await?.next_seq;
         let forwarding = async {
             let mut watch = scope.reader().watch_range(KeyRange::prefix(INBOX)).await?;
             loop {
-                forward_inbox(&scope, &clock).await?;
+                forward_inbox(scope, &clock).await?;
                 watch.recv().await?.ok_or(Error::UnsupportedTarget)?;
             }
         };
         tokio::select! {
             result = self.engine.run() => result?,
             result = forwarding => { let result: Result<()> = result; result?; },
-            result = await_quiescence(&scope, clock, &self.runner.live, next_seq) => result?,
+            result = await_quiescence(scope, clock, &self.open.live, next_seq) => result?,
         }
-        let router = ProfileRouter(self.node);
+        let router = ProfileRouter(node);
         match self.engine.flush_signals(&router).await {
             Ok(_) | Err(DurableError::LeaseUnavailable) => {}
             Err(error) => return Err(error.into()),
         }
-        if let Some(root) = self.runner.effective_root.as_deref()
-            && self.runner.workspace_host == self.runner.profile.device_id()
+        if let Some(root) = runner.effective_root.as_deref()
+            && runner.workspace_host == profile.device_id()
             && matches!(
-                state(&scope).await?.phase,
+                state(scope).await?.phase,
                 AgentPhase::Idle | AgentPhase::Dormant
             )
-            && let Err(error) = self
-                .runner
-                .profile
-                .finish_workspace_baseline(&self.thread.id, root)
+            && let Err(error) = profile
+                .finish_workspace_baseline(&self.open.summary.id, root)
                 .await
         {
-            tracing::warn!(thread = %self.thread.id, %error, "could not freeze workspace changes");
+            tracing::warn!(thread = %self.open.summary.id, %error, "could not freeze workspace changes");
         }
-        self.runner
-            .profile
-            .refresh_summary(&self.thread.id, &scope)
+        profile
+            .refresh_summary(&self.open.summary.id, scope)
             .await?;
-        self.runner.blobs.release_published_blobs();
+        runner.blobs.release_published_blobs();
         Ok(())
     }
+}
+
+async fn metadata_at(open: &OpenThread, snapshot: &ScopeSnapshot) -> Result<Value> {
+    open.scope
+        .reader()
+        .get(snapshot, META)
+        .await?
+        .ok_or_else(|| Error::UnknownThread(open.summary.id.clone()))
+}
+
+async fn local_lease_expires_at<R: RefStore>(scope: &ExecutionScope<R>) -> Result<Option<u64>> {
+    let snapshot = scope.reader().snapshot().await?;
+    Ok(snapshot
+        .head()
+        .and_then(|head| head.lease)
+        .filter(|lease| lease.owner == scope.writer())
+        .map(|lease| lease.expires_at.physical_ms))
 }
 
 async fn events_from(
@@ -239,13 +453,9 @@ pub(crate) async fn expired_local_lease<R: RefStore>(
     ) {
         return Ok(false);
     }
-    let snapshot = scope.reader().snapshot().await?;
-    Ok(snapshot
-        .head()
-        .and_then(|head| head.lease)
-        .is_some_and(|lease| {
-            lease.owner == scope.writer() && lease.expires_at.physical_ms <= clock.now_ms()
-        }))
+    Ok(local_lease_expires_at(scope)
+        .await?
+        .is_some_and(|expires_at| expires_at <= clock.now_ms()))
 }
 
 async fn has_inbound_work<R: RefStore>(
@@ -291,12 +501,16 @@ pub(crate) enum WorkStatus {
 pub(crate) async fn inspect_work<R: RefStore>(
     scope: &ExecutionScope<R>,
     now_ms: u64,
+    held_epoch: Option<u64>,
 ) -> Result<WorkStatus> {
     let snapshot = scope.reader().snapshot().await?;
     if snapshot
         .head()
         .and_then(|head| head.lease)
-        .is_some_and(|lease| lease.expires_at.physical_ms > now_ms)
+        .is_some_and(|lease| {
+            lease.expires_at.physical_ms > now_ms
+                && !(lease.owner == scope.writer() && Some(lease.epoch) == held_epoch)
+        })
     {
         return Ok(WorkStatus::Leased);
     }
@@ -335,7 +549,7 @@ async fn await_quiescence(
     }
 }
 
-struct ProfileRouter<'a>(&'a Node);
+struct ProfileRouter<'a>(&'a Rc<Node>);
 impl SignalRouter for ProfileRouter<'_> {
     async fn send(&self, signal: siphon_durable::RoutedSignal) -> siphon_durable::Result<()> {
         self.0
@@ -358,7 +572,6 @@ mod tests {
     };
     use serde_json::json;
     use siphon_db::BlobStore;
-    use std::num::NonZeroU64;
 
     #[tokio::test]
     async fn script_approval_restart_and_always_grant_use_one_durable_permission_path() {
@@ -391,22 +604,24 @@ mod tests {
             .unwrap();
         let device = profile.device_id();
         let project = summary.workspace_id.clone().unwrap();
-        let node = Node::new(
-            profile,
-            NodeConfig {
-                lease: NonZeroU64::new(500).unwrap(),
-                reviewer_model: None,
-            },
-            Rc::new(TestHost {
-                sandbox: Sandbox::Unconfined,
-            }),
-        )
-        .with_models(models);
+        let node = Rc::new(
+            Node::new(
+                profile,
+                NodeConfig {
+                    lease: NonZeroU64::new(2_000).unwrap(),
+                    reviewer_model: None,
+                },
+                Rc::new(TestHost {
+                    sandbox: Sandbox::Unconfined,
+                }),
+            )
+            .with_models(models),
+        );
         let thread = node.open_thread(&summary.id).await.unwrap();
         let mut session = node.thread_session(&thread).await.unwrap();
         let first = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(message(device, "run the script")),
+            session.submit(&node, message(device, "run the script")),
         )
         .await
         .unwrap()
@@ -433,24 +648,45 @@ mod tests {
         assert_eq!(source, code);
         assert!(checkpoint.batches.is_empty());
         session.close().await;
-        assert!(
-            snapshot
-                .head()
-                .unwrap()
-                .lease
-                .unwrap()
-                .expires_at
-                .physical_ms
-                > node.profile().clock().now_ms()
-        );
+        drop(session);
+        let expires_at = snapshot
+            .head()
+            .unwrap()
+            .lease
+            .unwrap()
+            .expires_at
+            .physical_ms;
+        assert!(node.profile().clock().now_ms() < expires_at);
         let mut resumed = node.thread_session(&thread).await.unwrap();
+        let resolution = InboxItem::ResolveApproval(ApprovalResolution {
+            id: approval.id,
+            decision: ApprovalDecision::Always,
+            answer: None,
+        });
+        let before = {
+            let mut inbox = reader.watch_range(KeyRange::prefix(INBOX)).await.unwrap();
+            let mut begin = std::pin::pin!(resumed.begin_turn(&node, &resolution));
+            tokio::select! {
+                result = &mut begin => panic!("cold turn acquired before inbox notification: {result:?}"),
+                change = inbox.recv() => assert!(change.unwrap().is_some()),
+            }
+            assert!(node.profile().clock().now_ms() < expires_at);
+            assert!(
+                state(&thread.scope)
+                    .await
+                    .unwrap()
+                    .pending_approval
+                    .is_some()
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), begin)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("cold turn queued")
+        };
         let completion = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            resumed.submit(InboxItem::ResolveApproval(ApprovalResolution {
-                id: approval.id,
-                decision: ApprovalDecision::Always,
-                answer: None,
-            })),
+            resumed.finish_turn(&node, before),
         )
         .await
         .unwrap()
@@ -475,7 +711,7 @@ mod tests {
         );
         let next = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            resumed.submit(message(device, "create the next folder")),
+            resumed.submit(&node, message(device, "create the next folder")),
         )
         .await
         .unwrap()
@@ -520,19 +756,21 @@ mod tests {
             })
             .await
             .unwrap();
-        let node = Node::new(
-            profile,
-            NodeConfig::default(),
-            Rc::new(TestHost {
-                sandbox: Sandbox::Unconfined,
-            }),
-        )
-        .with_models(models);
+        let node = Rc::new(
+            Node::new(
+                profile,
+                NodeConfig::default(),
+                Rc::new(TestHost {
+                    sandbox: Sandbox::Unconfined,
+                }),
+            )
+            .with_models(models),
+        );
         let thread = node.open_thread(&summary.id).await.unwrap();
         let mut session = node.thread_session(&thread).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(message(device, "run both scripts")),
+            session.submit(&node, message(device, "run both scripts")),
         )
         .await
         .unwrap()
@@ -564,6 +802,21 @@ mod tests {
         }
 
         let first_approval = suspended.pending_approval.unwrap().id;
+        let epoch = session.epoch().unwrap();
+        let runner = session.runner().unwrap();
+        session.prepare(&node, None).await.unwrap();
+        assert!(Rc::ptr_eq(&runner, &session.runner().unwrap()));
+        let old_runner = Rc::downgrade(&runner);
+        drop(runner);
+        session.close().await;
+        assert!(old_runner.upgrade().is_none());
+        session
+            .prepare(&node, Some(references[0].clone()))
+            .await
+            .unwrap();
+        let reloaded = session.runner().unwrap();
+        assert_eq!(reloaded.reviewer.as_deref(), Some(references[0].as_str()));
+        assert_eq!(session.epoch(), Some(epoch));
         let approve = |id| {
             InboxItem::ResolveApproval(ApprovalResolution {
                 id,
@@ -573,7 +826,7 @@ mod tests {
         };
         let first = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(approve(first_approval.clone())),
+            session.submit(&node, approve(first_approval.clone())),
         )
         .await
         .unwrap()
@@ -581,6 +834,7 @@ mod tests {
         let TurnOutcome::Complete(events) = first else {
             panic!("first approval queued")
         };
+        assert_eq!(session.epoch(), Some(epoch));
         let first_script = events
             .iter()
             .find_map(|(_, event)| match event {
@@ -617,7 +871,7 @@ mod tests {
         );
         let second = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(approve(second_approval)),
+            session.submit(&node, approve(second_approval)),
         )
         .await
         .unwrap()

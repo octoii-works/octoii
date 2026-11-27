@@ -313,7 +313,7 @@ async fn watch_changes(
     }
 }
 
-async fn execute(node: &Node, request: Request) -> Result<Response> {
+async fn execute(node: &Rc<Node>, request: Request) -> Result<Response> {
     let profile = node.profile();
     match request {
         Request::Status => {
@@ -390,25 +390,24 @@ async fn execute(node: &Node, request: Request) -> Result<Response> {
         Request::SyncNow {
             endpoint: Some(endpoint),
         } => {
-            profile
-                .sync(&octoii_runtime::sync_client(&endpoint)?)
+            node.sync_with(&octoii_runtime::sync_client(&endpoint)?)
                 .await?
         }
         Request::SyncNow { endpoint: None } => node.sync_now().await?,
-        Request::SyncPeer { device, config } => profile.sync_peer(device, config).await?,
-        Request::SetSecret { name, value } => profile.set_secret(&name, value).await?,
+        Request::SyncPeer { device, config } => node.sync_peer(device, config).await?,
+        Request::SetSecret { name, value } => node.set_secret(&name, value).await?,
         Request::SetModelDefaults { model, reasoning } => {
             profile.set_model_defaults(model, reasoning).await?;
         }
-        Request::SetMcp { name, config } => profile.set_mcp(&name, &config).await?,
-        Request::RemoveMcp(name) => profile.remove_mcp(&name).await?,
+        Request::SetMcp { name, config } => node.set_mcp(&name, &config).await?,
+        Request::RemoveMcp(name) => node.remove_mcp(&name).await?,
         Request::RegisterWorkspace(path) => {
             return Ok(Response::Workspace(
                 profile.register_workspace(path).await?.id,
             ));
         }
         Request::SetRemoteWorkspace { workspace, config } => {
-            profile.set_remote_workspace(&workspace, config).await?
+            node.set_remote_workspace(&workspace, config).await?
         }
         Request::AddDevice(request) => {
             return Ok(Response::Grant(profile.add_device(&request).await?));
@@ -720,6 +719,131 @@ mod tests {
         assert!(!data.join(SOCKET_NAME).exists());
     }
 
+    #[tokio::test]
+    async fn consecutive_ipc_turns_complete_and_pick_up_thread_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let profile = LocalProfile::init(data).await.unwrap();
+        let device = profile.device_id();
+        let transport = Arc::new(MockTransport::default());
+        let publish = json!({"type":"function_call","call_id":"publish","name":"artifact",
+            "arguments":json!({"action":"create","title":"Plan mode check","files":{"note.txt":"draft"}}).to_string(),
+            "status":"completed"});
+        transport.responses.lock().unwrap().extend([
+            vec![fixture_message("First answer")],
+            vec![fixture_message("Second answer")],
+            vec![fixture_response(publish)],
+            vec![fixture_message("Plan finished")],
+        ]);
+        let (models, [initial_model, plan_model]) = model_fixture(transport.clone());
+        let daemon = Daemon::new(profile, None).with_models(models);
+        let (shutdown, stopped) = oneshot::channel();
+        let run = daemon.run_until(test_tunnel(), None, async {
+            let _ = stopped.await;
+        });
+
+        let clients = async {
+            let mut status = open_request(&data.join(SOCKET_NAME), Request::Status).await;
+            assert!(matches!(
+                read_frame::<Reply>(&mut status).await.unwrap(),
+                Ok(Response::Status(_))
+            ));
+            let runtime = RuntimeHandle::connect_daemon(data).await.unwrap();
+            let thread = runtime
+                .create_thread(NewThread {
+                    title: "Consecutive turns".into(),
+                    model: initial_model.clone(),
+                    workspace: None,
+                    mode: Mode::Default,
+                })
+                .await
+                .unwrap();
+            let turn = async |prompt: &str, answer: &str| {
+                let outcome = runtime
+                    .submit(
+                        &thread.id,
+                        UserMessage {
+                            sender_device: device,
+                            parts: vec![MessagePart::Content(InputContent::text(prompt))],
+                            active_view: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let TurnOutcome::Complete(events) = outcome else {
+                    panic!("turn was queued");
+                };
+                assert!(
+                    events.iter().any(|(_, event)| {
+                        matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == answer)
+                    }),
+                    "missing assistant reply {answer:?} in {events:?}"
+                );
+                events
+            };
+
+            turn("First question", "First answer").await;
+            let second_started = std::time::Instant::now();
+            timeout(
+                Duration::from_secs(1),
+                turn("Second question", "Second answer"),
+            )
+            .await
+            .expect("second turn took more than one second");
+            println!(
+                "Second warm IPC turn completed in {:?}",
+                second_started.elapsed()
+            );
+
+            let configure_started = std::time::Instant::now();
+            let events = timeout(Duration::from_secs(1), async {
+                runtime
+                    .configure_thread(&thread.id, plan_model.clone(), Mode::Plan)
+                    .await
+                    .unwrap();
+                turn("Publish the draft", "Plan finished").await
+            })
+            .await
+            .expect(
+                "updating configuration and submitting the next turn took more than one second",
+            );
+            println!(
+                "Configuration change and next IPC turn completed in {:?}",
+                configure_started.elapsed()
+            );
+            assert!(
+                events.iter().any(|(_, event)| {
+                    matches!(event, ThreadEvent::ToolResult { call_id, is_error: true, output, .. }
+                        if call_id == "publish" && output["error"] == "effect denied for this audience or invalid arguments")
+                }),
+                "Plan mode did not deny publishing the artifact: {events:?}"
+            );
+
+            let actual_models = transport
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+                    body["model"].as_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>();
+            let (_, initial_id) = octoii_ai::catalogue::split_reference(&initial_model).unwrap();
+            let (_, plan_id) = octoii_ai::catalogue::split_reference(&plan_model).unwrap();
+            assert_eq!(actual_models, [initial_id, initial_id, plan_id, plan_id]);
+            runtime.shutdown().await.unwrap();
+            shutdown.send(()).unwrap();
+        };
+
+        timeout(Duration::from_secs(15), async {
+            let (result, ()) = tokio::join!(run, clients);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     fn has_finished(event: &ThreadEvent) -> bool {
         matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == "still running")
     }
@@ -805,23 +929,31 @@ mod tests {
                 const report = await tools.artifact({action:'create',title:'IPC report',files:{'report.txt':'persisted from daemon'}});
                 return {terminal, report};
             "#}).to_string(),"status":"completed"});
-        let message = json!({"type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":"still running"}]});
         let transport = MockTransport::default();
         transport.responses.lock().unwrap().extend([
             vec![fixture_response(terminal)],
-            vec![fixture_response(message)],
+            vec![fixture_message("still running")],
         ]);
+        let transport = Arc::new(GatedTransport {
+            transport,
+            gates: Mutex::new(Some(ReplyGates { suffix, finish })),
+        });
+        let (models, [model, _]) = model_fixture(transport);
+        (models, model)
+    }
+
+    fn model_fixture(transport: Arc<dyn Transport>) -> (Arc<Models>, [String; 2]) {
         let catalogue = octoii_ai::catalogue::bundled();
-        let model = catalogue
+        let mut references = catalogue
             .iter()
-            .find(|model| {
+            .filter(|model| {
                 model.provider == "openai"
                     && model
                         .context_length
                         .is_some_and(|length| length > 32 * 1024)
             })
-            .unwrap()
-            .reference();
+            .map(|model| model.reference());
+        let models_used = [references.next().unwrap(), references.next().unwrap()];
         let credentials = Arc::new(CredentialStore::default());
         credentials
             .keep(
@@ -834,17 +966,20 @@ mod tests {
         let models = Models::new(
             Host {
                 credentials,
-                transport: Arc::new(GatedTransport {
-                    transport,
-                    gates: Mutex::new(Some(ReplyGates { suffix, finish })),
-                }),
+                transport,
                 new_id: Arc::new(|| "fixture".into()),
                 clock: Arc::new(|| 1000),
             },
             vec![Provider::of(Arc::new(drivers::OPENAI))],
             catalogue,
         );
-        (Arc::new(models), model)
+        (Arc::new(models), models_used)
+    }
+
+    fn fixture_message(text: &str) -> Bytes {
+        fixture_response(
+            json!({"type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":text}]}),
+        )
     }
 
     fn fixture_response(item: serde_json::Value) -> Bytes {

@@ -6,10 +6,8 @@ use std::{
 };
 
 use octoii_core::{
-    agent::AgentPhase,
     llm::InputContent,
-    permissions::Mode,
-    schema::{META, decode, encode},
+    schema::{META, decode},
     view::ViewEvidence,
 };
 use octoii_ext_std::GitExtension;
@@ -246,39 +244,6 @@ impl Node {
                 Ok(WorkspaceReply::Ack)
             }
         }
-    }
-
-    pub async fn configure_thread(&self, thread: &str, model: String, mode: Mode) -> Result<()> {
-        if octoii_ai::catalogue::split_reference(&model).is_none() {
-            return Err(Error::UnknownModel(model));
-        }
-        let gate = self.turn_gate(thread);
-        let _guard = gate.try_lock().map_err(|_| {
-            Error::InvalidService("finish the running turn before changing its setup")
-        })?;
-        let thread = self.open_thread(thread).await?;
-        let scope = thread.scope;
-        let state = crate::session::state(&*scope).await?;
-        if !matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
-            return Err(Error::InvalidService(
-                "finish the current turn before changing its setup",
-            ));
-        }
-        let mut metadata = self.profile().thread_metadata(scope.id()).await?;
-        metadata.model = model;
-        metadata.mode = mode;
-        let mut tx = scope.begin_non_fenced().await?;
-        tx.put(META, encode(&metadata)?);
-        let at = self.profile().commit_time(tx.snapshot())?;
-        scope
-            .commit_non_fenced(
-                tx,
-                at,
-                &octoii_core::schema::thread_policies(),
-                Durability::FullSync,
-            )
-            .await?;
-        Ok(())
     }
 
     pub async fn stage_evidence(
@@ -531,36 +496,32 @@ async fn workspace_diff(
     scope: DiffScope,
     last_turn: Option<WorkspaceBaseline>,
 ) -> Result<WorkspaceDiff> {
-    let Ok(head) = repo.run(&["rev-parse", "--verify", "HEAD"]).await else {
-        return Ok(WorkspaceDiff::default());
+    let (old, after) = match scope {
+        DiffScope::LastTurn => match last_turn {
+            Some(record) => (record.before, record.after),
+            None => return Ok(WorkspaceDiff::default()),
+        },
+        DiffScope::Uncommitted | DiffScope::Branch => {
+            let Ok(head) = repo.run(&["rev-parse", "--verify", "HEAD"]).await else {
+                return Ok(WorkspaceDiff::default());
+            };
+            let reference = if scope == DiffScope::Branch {
+                repo.run(&["merge-base", "HEAD", "@{upstream}"])
+                    .await
+                    .map_err(|_| {
+                        Error::InvalidService("this branch needs an upstream for branch comparison")
+                    })?
+            } else {
+                head
+            };
+            (reference.trim().to_owned(), None)
+        }
     };
-    let head = head.trim().to_owned();
     let branch = repo
         .run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
         .await
         .ok()
         .map(|output| output.trim().to_owned());
-    let (old, after) = match scope {
-        DiffScope::Uncommitted => (head, None),
-        DiffScope::LastTurn => match last_turn {
-            Some(record) => (record.before, record.after),
-            None => {
-                return Ok(WorkspaceDiff {
-                    branch,
-                    ..WorkspaceDiff::default()
-                });
-            }
-        },
-        DiffScope::Branch => {
-            let upstream = repo
-                .run(&["merge-base", "HEAD", "@{upstream}"])
-                .await
-                .map_err(|_| {
-                    Error::InvalidService("this branch needs an upstream for branch comparison")
-                })?;
-            (upstream.trim().to_owned(), None)
-        }
-    };
     let new = match after {
         Some(after) => Some(after),
         None => repo.tree().await?,

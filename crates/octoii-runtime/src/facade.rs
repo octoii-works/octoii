@@ -9,7 +9,7 @@ use octoii_ai::models::Models;
 use octoii_core::{
     agent::{
         ApprovalResolution, InboxItem, UserMessage, ViewVisibility, WatchControl, WatchDirective,
-        WatchRecord, WatchTrigger, submit_inbox,
+        WatchRecord, WatchTrigger,
     },
     catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
     llm::{InputContent, ReasoningEffort},
@@ -30,7 +30,6 @@ use crate::{
     NodeConfig, PeerTunnelConfig, Result, TurnOutcome,
     ipc::{DaemonStatus, TurnOptions},
     reactive::ReactiveStore,
-    session::{OpenThread, ThreadSession},
     workspace::{
         AttachmentData, AttachmentReply, DiffScope, ModelInfo, WorkspaceAction, WorkspaceDiff,
         WorkspaceReply,
@@ -561,12 +560,6 @@ pub(crate) enum Command {
     Shutdown,
 }
 
-enum ThreadCommand {
-    Turn(InboxItem, Reply<TurnOutcome>),
-    Queue(InboxItem, Reply<()>),
-    Delete(Reply<()>),
-}
-
 pub(crate) fn reply<T>(done: Reply<T>, result: Result<T>) {
     let _ = done.send(result);
 }
@@ -602,7 +595,6 @@ async fn start_worker(
         store,
         catalog: Some(catalog),
         bindings: BTreeMap::new(),
-        sessions: BTreeMap::new(),
         tasks: JoinSet::new(),
     }
     .serve(commands)
@@ -631,7 +623,6 @@ struct Worker {
     store: ReactiveStore,
     catalog: Option<JoinHandle<()>>,
     bindings: BTreeMap<String, JoinHandle<()>>,
-    sessions: BTreeMap<String, mpsc::Sender<ThreadCommand>>,
     tasks: JoinSet<()>,
 }
 
@@ -679,17 +670,30 @@ impl Worker {
                 Command::Attachment(thread, attachment, done) => {
                     reply(done, self.node.attachment(&thread, attachment).await)
                 }
-                Command::Turn(thread, item, _options, done) => {
-                    self.dispatch(&thread, ThreadCommand::Turn(item, done))
-                        .await;
+                Command::Turn(thread, item, options, done) => {
+                    if let Err(error) = self.open(&thread).await {
+                        reply(done, Err(error));
+                        continue;
+                    }
+                    let node = Rc::clone(&self.node);
+                    self.tasks.spawn_local(async move {
+                        reply(
+                            done,
+                            node.submit_with_options(
+                                &thread,
+                                item,
+                                options.hub.as_deref(),
+                                options.reviewer_model,
+                            )
+                            .await,
+                        );
+                    });
                 }
                 Command::Queue(thread, item, done) => {
-                    if self.sessions.contains_key(&thread) {
-                        self.dispatch(&thread, ThreadCommand::Queue(item, done))
-                            .await;
-                    } else {
-                        reply(done, self.node.queue(&thread, &item).await);
-                    }
+                    let node = Rc::clone(&self.node);
+                    self.tasks.spawn_local(async move {
+                        reply(done, node.queue(&thread, &item).await);
+                    });
                 }
                 Command::FocusThread(thread, done) => {
                     let result = match &thread {
@@ -720,7 +724,7 @@ impl Worker {
                     self.tasks.spawn_local(async move {
                         let result = match endpoint {
                             Some(endpoint) => match crate::sync_client(&endpoint) {
-                                Ok(client) => node.profile().sync(&client).await,
+                                Ok(client) => node.sync_with(&client).await,
                                 Err(error) => Err(error),
                             },
                             None => node.sync_now().await,
@@ -731,12 +735,12 @@ impl Worker {
                 Command::SyncPeer(device, config, done) => {
                     let node = Rc::clone(&self.node);
                     self.tasks.spawn_local(async move {
-                        reply(done, node.profile().sync_peer(device, config).await);
+                        reply(done, node.sync_peer(device, config).await);
                     });
                 }
                 Command::DaemonStatus(done) => reply(done, Err(Error::NotDaemonRuntime)),
                 Command::SetSecret(name, value, done) => {
-                    reply(done, self.node.profile().set_secret(&name, value).await);
+                    reply(done, self.node.set_secret(&name, value).await);
                 }
                 Command::SetModelDefaults(model, reasoning, done) => {
                     reply(
@@ -748,10 +752,10 @@ impl Worker {
                     );
                 }
                 Command::SetMcp(name, config, done) => {
-                    reply(done, self.node.profile().set_mcp(&name, &config).await);
+                    reply(done, self.node.set_mcp(&name, &config).await);
                 }
                 Command::RemoveMcp(name, done) => {
-                    reply(done, self.node.profile().remove_mcp(&name).await);
+                    reply(done, self.node.remove_mcp(&name).await);
                 }
                 Command::McpTools(name, done) => {
                     reply(done, self.node.profile().mcp_tool_names(&name).await)
@@ -766,10 +770,7 @@ impl Worker {
                 Command::SetRemoteWorkspace(workspace, config, done) => {
                     reply(
                         done,
-                        self.node
-                            .profile()
-                            .set_remote_workspace(&workspace, config)
-                            .await,
+                        self.node.set_remote_workspace(&workspace, config).await,
                     );
                 }
                 Command::AddDevice(request, done) => {
@@ -787,10 +788,10 @@ impl Worker {
                 Command::Shutdown => commands.close(),
             }
         }
-        self.sessions.clear();
         while let Some(result) = self.tasks.join_next().await {
             log_task_result(result);
         }
+        self.node.close_sessions().await;
         for binding in self.bindings.values() {
             binding.abort();
         }
@@ -855,38 +856,12 @@ impl Worker {
         Ok(summary)
     }
 
-    async fn dispatch(&mut self, thread: &str, command: ThreadCommand) {
-        let result = self.open(thread).await;
-        if let Err(error) = result {
-            command.fail(error);
-            return;
-        }
-        if self
-            .sessions
-            .get(thread)
-            .is_none_or(mpsc::Sender::is_closed)
-        {
-            let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
-            self.sessions.insert(thread.into(), commands);
-            self.tasks
-                .spawn_local(serve_thread(Rc::clone(&self.node), thread.into(), receiver));
-        }
-        if let Err(error) = self.sessions[thread].send(command).await {
-            error.0.fail(Error::RuntimeStopped);
-        }
-    }
-
     async fn delete(&mut self, thread: &str) -> Result<()> {
-        let (done, answer) = oneshot::channel();
-        self.dispatch(thread, ThreadCommand::Delete(done)).await;
-        let result = answer.await.map_err(|_| Error::RuntimeStopped)?;
-        self.sessions.remove(thread);
-        result?;
+        self.node.delete_thread(thread).await?;
         if let Some(binding) = self.bindings.remove(thread) {
             binding.abort();
             let _ = binding.await;
         }
-        self.node.forget_live(thread);
         self.store.remove_thread(thread)
     }
 }
@@ -895,106 +870,6 @@ fn log_task_result(result: std::result::Result<(), tokio::task::JoinError>) {
     if let Err(error) = result {
         tracing::warn!(%error, "runtime task stopped");
     }
-}
-
-impl ThreadCommand {
-    fn fail(self, error: Error) {
-        match self {
-            Self::Turn(_, done) => reply(done, Err(error)),
-            Self::Queue(_, done) | Self::Delete(done) => reply(done, Err(error)),
-        }
-    }
-}
-
-async fn serve_thread(node: Rc<Node>, thread: String, mut commands: mpsc::Receiver<ThreadCommand>) {
-    let Some(first) = commands.recv().await else {
-        return;
-    };
-    let open = match node.open_thread(&thread).await {
-        Ok(open) => open,
-        Err(error) => return first.fail(error),
-    };
-    let mut session = match node.thread_session(&open).await {
-        Ok(session) => session,
-        Err(error) => return first.fail(error),
-    };
-    let mut command = first;
-    loop {
-        match command {
-            ThreadCommand::Turn(item, done) => {
-                if let Some(delete) =
-                    run_turn(&node, &open, &mut session, &mut commands, item, done).await
-                {
-                    command = ThreadCommand::Delete(delete);
-                    continue;
-                }
-            }
-            ThreadCommand::Queue(item, done) => reply(done, session.queue(&item).await),
-            ThreadCommand::Delete(done) => {
-                let result = session.delete().await;
-                session.close().await;
-                reply(done, result);
-                return;
-            }
-        }
-        let Some(next) = commands.recv().await else {
-            session.close().await;
-            return;
-        };
-        command = next;
-    }
-}
-
-async fn run_turn(
-    node: &Node,
-    thread: &OpenThread,
-    session: &mut ThreadSession<'_>,
-    commands: &mut mpsc::Receiver<ThreadCommand>,
-    item: InboxItem,
-    done: Reply<TurnOutcome>,
-) -> Option<Reply<()>> {
-    let before = match session.begin_turn(&item).await {
-        Ok(Some(before)) => before,
-        Ok(None) => {
-            reply(done, Ok(TurnOutcome::Queued));
-            return None;
-        }
-        Err(error) => {
-            reply(done, Err(error));
-            return None;
-        }
-    };
-    let mut completion = std::pin::pin!(session.finish_turn(before));
-    let mut delete = None;
-    let outcome = loop {
-        tokio::select! {
-            biased;
-            result = &mut completion => break result,
-            command = commands.recv() => {
-                let Some(command) = command else { break completion.await };
-                let enqueue = |item| submit_inbox(&thread.scope, node.profile().timestamp(), item);
-                match command {
-                    ThreadCommand::Turn(item, done) => {
-                        reply(done, enqueue(&item).await.map(|_| TurnOutcome::Queued).map_err(Error::from));
-                    }
-                    ThreadCommand::Queue(item, done) => {
-                        reply(done, enqueue(&item).await.map(|_| ()).map_err(Error::from));
-                    }
-                    ThreadCommand::Delete(done) => {
-                        match enqueue(&InboxItem::Cancel).await {
-                            Ok(_) => delete = Some(done),
-                            Err(error) => reply(done, Err(error.into())),
-                        }
-                        if delete.is_some() {
-                            break completion.await;
-                        }
-                    }
-                }
-            }
-        }
-    };
-    reply(done, outcome);
-    delete
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

@@ -20,8 +20,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::{Error, Result};
 
 const IDENTITY_FILE: &str = "identity";
-const AUTHORITY_FILE: &str = "authority";
-const MEMBERSHIP_FILE: &str = "membership.json";
+pub(crate) const AUTHORITY_FILE: &str = "authority";
+pub(crate) const MEMBERSHIP_FILE: &str = "membership.json";
 const REQUEST_DOMAIN: &[u8] = b"octoii/v2/device-request\0";
 pub(crate) const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
 pub(crate) const CODEC: Codec = Codec::Lz4;
@@ -377,6 +377,15 @@ impl Membership {
         let scopes = self.scopes.borrow();
         let grant = scopes.get(&scope).ok_or(Error::MissingScopeRoster)?;
         grant.rosters()?.pop().ok_or(Error::MissingScopeRoster)
+    }
+
+    pub(crate) fn roster_stamp(&self, scope: ScopeId) -> Result<siphon_store::ChunkId> {
+        self.scopes
+            .borrow()
+            .get(&scope)
+            .and_then(|grant| grant.rosters.last())
+            .map(|roster| siphon_store::ChunkId::of(roster.as_bytes()))
+            .ok_or(Error::MissingScopeRoster)
     }
 
     pub(crate) fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {

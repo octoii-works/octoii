@@ -209,24 +209,31 @@ mod tests {
             .commit(tx, at, siphon_store::Durability::FullSync)
             .await
             .unwrap();
-        let node = Node::new(
-            profile,
-            NodeConfig {
-                lease: NonZeroU64::new(2000).unwrap(),
-                reviewer_model: Some(references[1].clone()),
-            },
-            Rc::new(TestHost {
-                sandbox: Sandbox::Unconfined,
-            }),
-        )
-        .with_models(models);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            node.submit(&thread.id, message(device, "create the reviewed folder")),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let node = Rc::new(
+            Node::new(
+                profile,
+                NodeConfig {
+                    lease: NonZeroU64::new(2000).unwrap(),
+                    reviewer_model: Some(references[1].clone()),
+                },
+                Rc::new(TestHost {
+                    sandbox: Sandbox::Unconfined,
+                }),
+            )
+            .with_models(models),
+        );
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    node.submit(&thread.id, message(device, "create the reviewed folder")),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                node.close_sessions().await;
+            })
+            .await;
         assert!(
             workspace.join("reviewed").is_dir(),
             "history={:#?}",

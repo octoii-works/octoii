@@ -76,6 +76,10 @@ impl AgentMachine {
         self
     }
 
+    pub fn replace_grants(&mut self, grants: Grants) {
+        self.grants = grants;
+    }
+
     fn transition(
         &mut self,
         tx: &mut ScopeTx,

@@ -97,22 +97,27 @@ mod tests {
             })
             .await
             .unwrap();
-        let node = Node::new(
-            profile,
-            NodeConfig {
-                lease: NonZeroU64::new(2000).unwrap(),
-                reviewer_model: None,
-            },
-            Rc::new(TestHost {
-                sandbox: Sandbox::Confined,
-            }),
-        )
-        .with_models(models);
+        let node = Rc::new(
+            Node::new(
+                profile,
+                NodeConfig {
+                    lease: NonZeroU64::new(2000).unwrap(),
+                    reviewer_model: None,
+                },
+                Rc::new(TestHost {
+                    sandbox: Sandbox::Confined,
+                }),
+            )
+            .with_models(models),
+        );
         let open = node.open_thread(&thread.id).await.unwrap();
         let mut session = node.thread_session(&open).await.unwrap();
-        session.submit(message(device, "first task")).await.unwrap();
         session
-            .submit(message(device, "retained task"))
+            .submit(&node, message(device, "first task"))
+            .await
+            .unwrap();
+        session
+            .submit(&node, message(device, "retained task"))
             .await
             .unwrap();
         let first = open.scope.reader().snapshot().await.unwrap();
@@ -124,7 +129,7 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(message(device, "continue the work")),
+            session.submit(&node, message(device, "continue the work")),
         )
         .await
         .unwrap()
@@ -139,7 +144,7 @@ mod tests {
 
         let next = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            session.submit(message(device, "resume after the first compaction")),
+            session.submit(&node, message(device, "resume after the first compaction")),
         )
         .await
         .unwrap()

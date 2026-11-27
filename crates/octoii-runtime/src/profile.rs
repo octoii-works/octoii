@@ -194,6 +194,10 @@ impl LocalProfile {
         Ok(self.scope_authority(id)?.roster)
     }
 
+    pub(crate) fn roster_stamp(&self, id: ScopeId) -> Result<siphon_store::ChunkId> {
+        self.membership.roster_stamp(id)
+    }
+
     pub fn scope_authority(&self, id: ScopeId) -> Result<ScopeAuthority> {
         self.membership
             .authority_for(id, self.catalog().id(), &self.identity)

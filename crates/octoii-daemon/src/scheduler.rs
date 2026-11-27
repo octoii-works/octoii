@@ -104,12 +104,14 @@ impl Daemon {
             // Keep the tunnel and sync services available as local work drains.
             future::pending::<Result<()>>().await
         };
-        tokio::select! {
+        let result = tokio::select! {
             result = local => result,
             result = tunnel.serve(self.profile()) => result,
             () = self.sync() => Ok(()),
             result = stop_on_shutdown => result,
-        }
+        };
+        self.node.close_sessions().await;
+        result
     }
 
     async fn sync(&self) {
@@ -320,7 +322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starts_sessions_only_for_inbox_or_due_alarm_and_drops_resources_at_quiescence() {
+    async fn starts_sessions_only_for_inbox_or_due_alarm_and_evicts_idle_resources() {
         LocalSet::new()
             .run_until(async {
                 let home = tempfile::tempdir().unwrap();
@@ -414,8 +416,8 @@ mod tests {
                 assert_eq!(next_worker(&mut running, &mut workers).await, queued.id);
                 assert_eq!(host.captures.borrow().len(), 1);
                 assert!(
-                    !host.captures.borrow()[0].exists(),
-                    "session retained its capture directory"
+                    host.captures.borrow()[0].exists(),
+                    "quiescent session should stay warm until the idle deadline"
                 );
                 assert!(
                     profile
@@ -442,6 +444,7 @@ mod tests {
                     clock.now_ms() >= deadline.physical_ms,
                     "lease outlived its original activation"
                 );
+                assert!(!host.captures.borrow()[0].exists());
                 assert_eq!(
                     queued_scope
                         .reader()
@@ -464,6 +467,7 @@ mod tests {
                 assert!(profile.history(&timer.id).await.unwrap().iter().any(|(_, event)|
                 matches!(event, ThreadEvent::WatchTriggered { id, .. } if id == "wake")));
                 assert_eq!(host.captures.borrow().len(), 2);
+                node.close_sessions().await;
                 assert!(host.captures.borrow().iter().all(|path| !path.exists()));
                 daemon
                     .activate_ready_threads(&mut running, &mut workers)

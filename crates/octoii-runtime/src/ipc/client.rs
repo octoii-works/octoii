@@ -30,7 +30,7 @@ use super::{
 use crate::{
     Error, ReadProfile, Result, TurnOutcome,
     facade::{Command, Reply as CommandReply, reply},
-    reactive::{ReactiveStore, Source},
+    reactive::{CatalogProjection, ReactiveStore, Source},
     reader::ProjectedScope,
 };
 
@@ -85,6 +85,7 @@ struct Client {
     socket: PathBuf,
     store: ReactiveStore,
     state: Mutex<ReadState>,
+    binding: Mutex<()>,
 }
 
 struct ReadState {
@@ -139,6 +140,7 @@ impl Client {
                 socket,
                 store,
                 state: Mutex::new(state),
+                binding: Mutex::default(),
             },
             events,
             status.device,
@@ -166,7 +168,11 @@ impl Client {
                 })
                 .await,
             ),
-            Command::Open(thread, done) => reply(done, self.open_thread(&thread).await),
+            Command::Open(thread, done) => reply(
+                done,
+                self.ensure_thread_bound(&thread, |summary| Ok(summary.clone()))
+                    .await,
+            ),
             Command::Delete(thread, done) => reply(done, self.delete_thread(&thread).await),
             Command::Configure(thread, model, mode, done) => reply(
                 done,
@@ -235,13 +241,11 @@ impl Client {
                 reply(done, self.ack(Request::Queue { thread, item }).await);
             }
             Command::FocusThread(thread, done) => reply(done, self.focus_thread(thread).await),
-            Command::FocusView(thread, view, done) => {
-                let result = self.open_thread(&thread).await;
-                reply(
-                    done,
-                    result.and_then(|_| self.store.focus_view(thread, view)),
-                );
-            }
+            Command::FocusView(thread, view, done) => reply(
+                done,
+                self.ensure_thread_bound(&thread, |_| self.store.focus_view(thread.clone(), view))
+                    .await,
+            ),
             Command::Search(query, done) => {
                 reply(done, self.store.search(&query));
             }
@@ -355,58 +359,56 @@ impl Client {
             .ok_or(Error::UnknownThread(id))
     }
 
-    async fn open_thread(&self, thread: &str) -> Result<ThreadSummary> {
+    async fn ensure_thread_bound<T>(
+        &self,
+        thread: &str,
+        apply: impl FnOnce(&ThreadSummary) -> Result<T>,
+    ) -> Result<T> {
+        {
+            let state = self.state.lock().await;
+            if let Some(summary) = state.bound_summary(thread, &self.store.snapshot().catalog) {
+                return apply(summary);
+            }
+        }
+        // Serialize first opens while allowing the change watcher to advance during IPC.
+        let _binding = self.binding.lock().await;
+        {
+            let state = self.state.lock().await;
+            if let Some(summary) = state.bound_summary(thread, &self.store.snapshot().catalog) {
+                return apply(summary);
+            }
+        }
         let response = self.request(Request::OpenThread(thread.into())).await?;
         if thread_id(response)? != thread {
             return Err(Error::DaemonProtocol("unexpected thread id"));
         }
         let mut state = self.state.lock().await;
         state.update_catalog(&self.store).await?;
-        let summary = self
-            .store
-            .snapshot()
-            .catalog
-            .threads
-            .get(thread)
-            .cloned()
-            .ok_or_else(|| Error::UnknownThread(thread.into()))?;
-        let id = summary.scope_id;
-        let ReadState {
-            profile, threads, ..
-        } = &mut *state;
-        let mut initial = ProjectedScope::default();
-        let snapshot = threads
-            .get_mut(&id)
-            .map_or(&mut initial, |bound| &mut bound.snapshot);
-        profile
-            .project_scope(id, &Source::Thread(thread.into()), snapshot, &self.store)
-            .await?;
-        threads.entry(id).or_insert_with(|| BoundThread {
-            thread: thread.into(),
-            snapshot: initial,
-        });
-        Ok(summary)
+        let summary = state.bind_thread(thread, &self.store).await?;
+        apply(&summary)
     }
 
     async fn delete_thread(&self, thread: &str) -> Result<()> {
         self.ack(Request::DeleteThread(thread.into())).await?;
-        self.state
-            .lock()
-            .await
-            .threads
-            .retain(|_, bound| bound.thread != thread);
+        let mut state = self.state.lock().await;
+        state.threads.retain(|_, bound| bound.thread != thread);
         self.store.remove_thread(thread)
     }
 
     async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
-        if let Some(thread) = &thread {
-            self.open_thread(thread).await?;
+        match thread {
+            Some(thread) => {
+                self.ensure_thread_bound(&thread, |_| self.store.focus_thread(Some(thread.clone())))
+                    .await
+            }
+            None => self.store.focus_thread(None),
         }
-        self.store.focus_thread(thread)
     }
 
     async fn turn(&self, request: Request, thread: &str) -> Result<TurnOutcome> {
-        let scope = self.open_thread(thread).await?.scope_id;
+        let scope = self
+            .ensure_thread_bound(thread, |summary| Ok(summary.scope_id))
+            .await?;
         match self.request(request).await? {
             Response::Turn(TurnReceipt::Queued) => Ok(TurnOutcome::Queued),
             Response::Turn(TurnReceipt::Complete(None)) => Ok(TurnOutcome::Complete(Vec::new())),
@@ -444,7 +446,46 @@ impl Client {
 }
 
 impl ReadState {
+    fn bound_summary<'a>(
+        &self,
+        thread: &str,
+        catalog: &'a CatalogProjection,
+    ) -> Option<&'a ThreadSummary> {
+        if !self.catalog.is_verified() {
+            return None;
+        }
+        let summary = catalog.threads.get(thread)?;
+        let bound = self.threads.get(&summary.scope_id)?;
+        (bound.thread == thread && bound.snapshot.is_verified()).then_some(summary)
+    }
+
+    async fn bind_thread(&mut self, thread: &str, store: &ReactiveStore) -> Result<ThreadSummary> {
+        let summary = store
+            .snapshot()
+            .catalog
+            .threads
+            .get(thread)
+            .cloned()
+            .ok_or_else(|| Error::UnknownThread(thread.into()))?;
+        let id = summary.scope_id;
+        let mut initial = ProjectedScope::default();
+        let snapshot = match self.threads.get_mut(&id) {
+            Some(bound) if bound.thread == thread => &mut bound.snapshot,
+            Some(_) => return Err(Error::DaemonProtocol("thread scope is already bound")),
+            None => &mut initial,
+        };
+        self.profile
+            .project_scope(id, &Source::Thread(thread.into()), snapshot, store)
+            .await?;
+        self.threads.entry(id).or_insert_with(|| BoundThread {
+            thread: thread.into(),
+            snapshot: initial,
+        });
+        Ok(summary)
+    }
+
     async fn update_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
+        self.catalog.invalidate();
         self.profile.refresh().await?;
         self.profile
             .project_scope(
@@ -473,6 +514,7 @@ impl ReadState {
         let Some(bound) = self.threads.get_mut(&id) else {
             return Ok(());
         };
+        bound.snapshot.invalidate();
         self.profile.refresh().await?;
         self.profile
             .project_scope(
@@ -615,10 +657,110 @@ fn startup_timeout() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use octoii_core::stream::{LiveEnvelope, LiveEvent, LiveSnapshot};
+    use octoii_core::{
+        agent::InboxItem,
+        permissions::Mode,
+        stream::{LiveEnvelope, LiveEvent, LiveSnapshot},
+    };
     use tokio::{io::AsyncReadExt, net::UnixListener, task::LocalSet};
 
     use super::*;
+    use crate::{LocalProfile, NewThread};
+
+    #[tokio::test]
+    async fn bound_thread_reuses_watch_projection_without_opening_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Cached thread".into(),
+                model: "fixture/model".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let socket = directory.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = ReactiveStore::default();
+        let mut state = ReadState {
+            profile: ReadProfile::open(directory.path()).await.unwrap(),
+            catalog: ProjectedScope::default(),
+            threads: BTreeMap::new(),
+        };
+        state.update_catalog(&store).await.unwrap();
+        let client = Rc::new(Client {
+            socket,
+            store,
+            state: Mutex::new(state),
+            binding: Mutex::default(),
+        });
+        let (changes, mut events) = UnixStream::pair().unwrap();
+        let id = &thread.id;
+        let serve_requests = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(read_frame::<Request>(&mut stream).await.unwrap(),
+                Request::OpenThread(thread) if &thread == id));
+            write_frame(&mut stream, &Reply::Ok(Response::Thread(id.clone())))
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(read_frame::<Request>(&mut stream).await.unwrap(),
+                Request::Turn { thread, .. } if &thread == id));
+            write_frame(&mut stream, &Reply::Ok(Response::Turn(TurnReceipt::Queued)))
+                .await
+                .unwrap();
+            drop(listener);
+        };
+        let use_binding = async {
+            let open = || client.ensure_thread_bound(id, |summary| Ok(summary.clone()));
+            let (opened, focused) = tokio::join!(open(), client.focus_thread(Some(id.clone())));
+            assert_eq!(opened.unwrap(), thread);
+            focused.unwrap();
+            assert_eq!(client.store.snapshot().foreground.as_ref(), Some(id));
+
+            profile.set_archived(id, true).await.unwrap();
+            assert!(!open().await.unwrap().archived);
+            write_frame(&mut events, &Event::ScopeChanged(profile.catalog().id()))
+                .await
+                .unwrap();
+            let mut updates = client.store.subscribe();
+            updates
+                .wait_for(|snapshot| snapshot.catalog.threads[id].archived)
+                .await
+                .unwrap();
+            assert!(open().await.unwrap().archived);
+
+            let request = Request::Turn {
+                thread: id.clone(),
+                item: InboxItem::Cancel,
+                options: Default::default(),
+            };
+            assert!(matches!(
+                client.turn(request, id).await.unwrap(),
+                TurnOutcome::Queued
+            ));
+
+            profile.delete_thread(id).await.unwrap();
+            write_frame(&mut events, &Event::ScopeChanged(profile.catalog().id()))
+                .await
+                .unwrap();
+            updates
+                .wait_for(|snapshot| !snapshot.catalog.threads.contains_key(id))
+                .await
+                .unwrap();
+            assert!(matches!(open().await, Err(Error::DaemonUnavailable(_))));
+            assert!(client.store.snapshot().foreground.is_none());
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = Rc::clone(&client).watch_changes(changes) => panic!("change stream ended: {result:?}"),
+                _ = async { tokio::join!(serve_requests, use_binding) } => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn dropping_live_receiver_closes_an_idle_socket() {
