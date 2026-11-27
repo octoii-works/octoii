@@ -1,9 +1,10 @@
 use std::{cmp::Reverse, future::Future, sync::Arc};
 
-use octara::prelude::*;
+use octara::{module::ModuleError, prelude::*};
 use octara_icons as icons;
-use octara_kit::{FileDrop, PopupOptions, file_dropzone, icon_button, popover, removable_chip};
+use octara_kit::{PopupOptions, file_dropzone, icon_button, popover, removable_chip};
 use octara_markdown::{Completion, MarkdownComposer};
+use octara_picker::{PickFiles, PickedFile};
 use octoii_core::{
     catalog::ThreadStatus,
     memory::MemoryEntry,
@@ -33,10 +34,7 @@ impl Target {
                 w.update(app.composer.new_thread.files, |files| files.push(file))
             }
             Self::New => {}
-            Self::Thread(thread) => match file {
-                DraftFile::Path(path) => app.attach(w, thread, path),
-                DraftFile::Picked(file) => app.attach_picked(w, thread, Arc::unwrap_or_clone(file)),
-            },
+            Self::Thread(thread) => app.attach(w, thread, file),
         }
     }
 }
@@ -227,22 +225,37 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El
             .text_color(ColorToken::TextMuted),
         move |_| {
             let target = target.clone();
+            let drop_target = target.clone();
             file_dropzone(
                 "composer-dropzone",
                 "Choose or drop files",
-                "*/*",
-                ATTACHMENT_LIMIT,
-                move |w, drop| {
-                    match drop {
-                        FileDrop::Dropped(files) => attach_dropped(w, app, &target, &files),
-                        FileDrop::Picked(file) => {
-                            target.attach(w, app, DraftFile::Picked(file.into()))
-                        }
-                        FileDrop::Error(error) => {
-                            app.report(w, format!("Could not attach file: {error:?}"))
-                        }
-                    }
+                move |w, files| {
+                    attach_dropped(w, app, &drop_target, files);
                     w.set(open, false);
+                },
+                move |w| {
+                    let target = target.clone();
+                    w.call_module(
+                        PickFiles {
+                            title: Some("Attach file".into()),
+                            max_bytes: Some(ATTACHMENT_LIMIT),
+                            ..PickFiles::default()
+                        },
+                        move |w, result| {
+                            match result {
+                                Ok(files) => {
+                                    for file in files {
+                                        target.attach(w, app, DraftFile::Picked(file.into()));
+                                    }
+                                }
+                                Err(ModuleError::Cancelled) => {}
+                                Err(error) => {
+                                    app.report(w, format!("Could not attach file: {error}"))
+                                }
+                            }
+                            w.set(open, false);
+                        },
+                    );
                 },
             )
             .w(178.0)
@@ -326,9 +339,10 @@ fn pasted_image(media_type: &str, bytes: &[u8]) -> PickedFile {
         media_type = "application/octet-stream".into();
     }
     PickedFile {
+        path: None,
         name: name.into(),
         media_type,
-        bytes: bytes.to_vec(),
+        bytes: Some(bytes.to_vec()),
     }
 }
 
@@ -725,7 +739,7 @@ mod tests {
             let image = pasted_image(offered, &[1, 2, 3]);
             assert_eq!(image.media_type, media_type);
             assert_eq!(image.name, name);
-            assert_eq!(image.bytes, [1, 2, 3]);
+            assert_eq!(image.bytes.as_deref(), Some(&[1, 2, 3][..]));
         }
     }
 

@@ -1,7 +1,5 @@
 use std::{
-    future::Future,
     ops::Bound::{Excluded, Unbounded},
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -36,9 +34,19 @@ impl DraftFile {
             Self::Path(path) => runtime.attach_path(thread, path).await?,
             Self::Picked(file) => {
                 let file = Arc::unwrap_or_clone(file);
-                runtime
-                    .attach_file(thread, file.name, file.media_type, file.bytes)
-                    .await?
+                match (file.bytes, file.path) {
+                    (Some(bytes), _) => {
+                        runtime
+                            .attach_file(thread, file.name, file.media_type, bytes)
+                            .await?
+                    }
+                    (None, Some(path)) => runtime.attach_path(thread, path).await?,
+                    (None, None) => {
+                        return Err(octoii_runtime::Error::InvalidService(
+                            "the selected attachment has no content",
+                        ));
+                    }
+                }
             }
         };
         Ok(Attachment { name, content })
@@ -57,45 +65,21 @@ impl App {
         });
     }
 
-    pub fn attach(&self, w: &mut WriteCx<'_>, thread: &str, path: PathBuf) {
+    pub fn attach(&self, w: &mut WriteCx<'_>, thread: &str, file: DraftFile) {
         let runtime = self.runtime(w);
         let thread = thread.to_owned();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let id = thread.clone();
-        self.add_attachment(w, thread, name, async move {
-            runtime.attach_path(&id, path).await
-        });
-    }
-
-    pub fn attach_picked(&self, w: &mut WriteCx<'_>, thread: &str, file: PickedFile) {
-        let runtime = self.runtime(w);
-        let id = thread.to_owned();
-        self.add_attachment(w, thread.to_owned(), file.name.clone(), async move {
-            runtime
-                .attach_file(&id, file.name, file.media_type, file.bytes)
-                .await
-        });
-    }
-
-    fn add_attachment(
-        &self,
-        w: &mut WriteCx<'_>,
-        thread: String,
-        name: String,
-        work: impl Future<Output = octoii_runtime::Result<InputContent>> + 'static,
-    ) {
         let attachments = self.composer.attachments;
-        self.run(w, "Attach file", work, move |w, content| {
-            w.update(attachments, |files| {
-                files
-                    .entry(thread)
-                    .or_default()
-                    .push(Attachment { name, content })
-            });
-        });
+        self.run(
+            w,
+            "Attach file",
+            async move { file.attach(&runtime, &id).await },
+            move |w, attachment| {
+                w.update(attachments, |files| {
+                    files.entry(thread).or_default().push(attachment);
+                });
+            },
+        );
     }
 
     pub fn submit(&self, w: &mut WriteCx<'_>, thread: &str) {

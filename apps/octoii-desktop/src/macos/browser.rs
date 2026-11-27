@@ -15,8 +15,8 @@ use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding, NSObjectProtocol, NSU
 pub(super) fn snapshot(expected_url: &str) -> Result<Vec<u8>, String> {
     let main = MainThreadMarker::new().ok_or("Browser capture requires the main thread")?;
     let tiff = autoreleasepool(|_| {
-        // Octara 0.0.3 keeps native snapshots inside the host. Verify the only visible
-        // WKWebView against the page observed by the UI before capturing its viewport.
+        // The web view module exposes snapshots to the host. Verify that the visible
+        // WKWebView still displays the selected page before capturing its viewport.
         let web = capture_view(main).ok_or("Browser capture requires one visible browser view")?;
         let loading = web
             .valueForKey(ns_string!("loading"))

@@ -12,11 +12,11 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use octara::{
-    Answer, Ask, BackPhase, ClipboardItem, EditorEvent, HostCommand, HostReply, Input,
-    InteractionEvent, MenuItem, PasteEvent, TextEdit, UserAttention,
+    BackPhase, ClipboardItem, EditorEvent, HostCommand, HostReply, Input, InteractionEvent,
+    MenuItem, PasteEvent, TextEdit, UserAttention,
     model::{
         diagnostics::codes,
-        native::{NativeEvent, NativeSlot},
+        native::{NativeSlot, TypedNativeEvent},
     },
     prelude::{
         A11yAction, ColorScheme, Key, KeyEvent, Modifiers, Role, Size, SystemPreferences, Vec2,
@@ -28,6 +28,8 @@ use octara_inspect::{
     driver::HeadlessDriver,
     protocol::{NodeSnapshot, TreeSnapshot},
 };
+use octara_picker::{PickFiles, PickFolder, PickedFile, PickedFolder};
+use octara_webview::{NavigationState, WebViewCommand, WebViewEvent};
 use octoii_ai::{
     drivers,
     models::{Host, Models, Provider},
@@ -214,34 +216,16 @@ async fn workspace_browse_requests_one_native_directory_and_registers_it() {
         fs::create_dir(&workspace).unwrap();
         let workspace = workspace.canonicalize().unwrap();
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        let picked = workspace.clone();
+        ui.driver.stub_module_call::<PickFolder>(move |options| {
+            assert_eq!(options.title.as_deref(), Some("Choose workspace folder"));
+            assert_eq!(options.directory, None);
+            assert_eq!(options.max_bytes, None);
+            Ok(PickedFolder::Path(picked.clone().into()))
+        });
         ui.command("octoii.settings");
         ui.press("settings-workspaces");
         ui.press("settings-browse-workspace");
-        let (id, path_options) = ui
-            .driver
-            .take_host_commands()
-            .into_iter()
-            .find_map(|command| match command {
-                HostCommand::Ask {
-                    window,
-                    id,
-                    ask: Ask::Paths(options),
-                } if window == ui.window => Some((id, options)),
-                _ => None,
-            })
-            .expect("Browse should issue a native path request");
-        assert!(path_options.directories);
-        assert!(!path_options.files);
-        assert!(!path_options.multiple);
-        assert_eq!(
-            path_options.prompt.as_deref(),
-            Some("Choose workspace folder")
-        );
-
-        ui.dispatch(Input::Host(HostReply::AskAnswer {
-            id,
-            answer: Answer::Paths(Some(vec![workspace.clone()])),
-        }));
         let registered = format!("picked-workspace  ·  {}", workspace.display());
         ui.wait_for("the chosen workspace is registered", |tree| {
             has_text(tree, &registered)
@@ -257,6 +241,39 @@ async fn workspace_browse_requests_one_native_directory_and_registers_it() {
                 .any(|entry| Path::new(&entry.root_path) == workspace)
         );
         ui.audit("workspace settings");
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn composer_attaches_a_file_from_the_picker_module() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Picker attachment", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.driver.stub_module_call::<PickFiles>(|options| {
+            assert_eq!(
+                options.max_bytes,
+                Some(octoii_runtime::workspace::ATTACHMENT_LIMIT)
+            );
+            assert!(!options.multiple);
+            Ok(vec![PickedFile {
+                path: None,
+                name: "picker.txt".into(),
+                media_type: "text/plain".into(),
+                bytes: Some(b"A file chosen by the picker".to_vec()),
+            }])
+        });
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Picker attachment").await;
+        ui.press("composer-attach");
+        ui.press("composer-dropzone");
+        ui.wait_for_node("composer-file-0").await;
+        assert!(has_text(&ui.snapshot(), "picker.txt"));
+        assert!(!ui.has("composer-dropzone"));
         ui.close();
         runtime.shutdown().await.unwrap();
     })
@@ -719,30 +736,15 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.press("panel-browser-go");
         ui.wait_for_node("panel-browser-native").await;
 
-        let target = {
+        {
             let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
             let id = tree.test_ids("panel-browser-native")[0];
-            assert_eq!(tree.native(id).unwrap().slot, NativeSlot::Underlay);
-            tree.guard(id)
-        };
-        ui.dispatch(Input::Host(HostReply::NativeLive { target, live: true }));
-        ui.dispatch(Input::Host(HostReply::NativeEvent {
-            target,
-            event: NativeEvent {
-                name: "navigation".into(),
-                data: json!({
-                    "url": "https://example.invalid/current",
-                    "title": "Current page",
-                    "loading": false,
-                    "can_go_back": true,
-                    "can_go_forward": false
-                }),
-            },
-        }));
-        assert_eq!(
-            ui.node("panel-browser-title").text.as_deref(),
-            Some("Current page")
-        );
+            let native = tree.native(id).unwrap();
+            assert_eq!(native.slot, NativeSlot::Underlay);
+            assert!(native.live);
+        }
+        ui.replace_text("panel-browser-url", "https://example.invalid/current");
+        ui.press("panel-browser-go");
         assert_eq!(
             ui.node("panel-browser-url").value.as_deref(),
             Some("https://example.invalid/current")
@@ -750,7 +752,40 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         assert!(!ui.node("panel-browser-forward").interactive);
 
         ui.press("panel-browser-back");
-        ui.expect_browser_command("go_back", &Value::Null);
+        assert_eq!(
+            ui.node("panel-browser-url").value.as_deref(),
+            Some("https://example.invalid/start")
+        );
+        ui.press("panel-browser-forward");
+        assert_eq!(
+            ui.node("panel-browser-url").value.as_deref(),
+            Some("https://example.invalid/current")
+        );
+        let native = ui.runtime_window().tree().test_ids("panel-browser-native")[0];
+        ui.driver
+            .app()
+            .runtime()
+            .module_dispatcher()
+            .emit_native_event(
+                ui.window,
+                native.into(),
+                TypedNativeEvent::new(
+                    "navigation",
+                    WebViewEvent::Navigation(NavigationState {
+                        url: Some("https://example.invalid/current".into()),
+                        title: Some("Current page".into()),
+                        can_go_back: true,
+                        ..NavigationState::default()
+                    }),
+                    None,
+                ),
+            )
+            .unwrap();
+        ui.driver.app_mut().runtime_mut().settle().unwrap();
+        assert_eq!(
+            ui.node("panel-browser-title").text.as_deref(),
+            Some("Current page")
+        );
         ui.key(Key::Char('k'), Modifiers::META);
         assert!(ui.has("panel-browser-native"));
         ui.wait_for_node("command-palette-search").await;
@@ -762,11 +797,23 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.wait_for_node("panel-browser-find-query").await;
         ui.tap("panel-browser-find-query");
         ui.text("fixture");
-        ui.expect_browser_command("find", &json!({"query":"fixture","backwards":false}));
-        ui.press("panel-browser-find-previous");
-        ui.expect_browser_command("find", &json!({"query":"fixture","backwards":true}));
-        ui.press("panel-browser-find-close");
-        ui.expect_browser_command("clear_find", &Value::Null);
+        ui.expect_browser_command(
+            "panel-browser-find-next",
+            WebViewCommand::Find {
+                query: "fixture".into(),
+                backwards: false,
+                case_sensitive: false,
+            },
+        );
+        ui.expect_browser_command(
+            "panel-browser-find-previous",
+            WebViewCommand::Find {
+                query: "fixture".into(),
+                backwards: true,
+                case_sensitive: false,
+            },
+        );
+        ui.expect_browser_command("panel-browser-find-close", WebViewCommand::ClearFind);
         assert!(!ui.has("panel-browser-find-query"));
 
         ui.close();
@@ -1574,7 +1621,10 @@ impl Ui {
         platform: Arc<dyn octoii_ui::PlatformBridge>,
     ) -> Self {
         let mut driver = HeadlessDriver::default();
-        let windows = driver.launch(octoii_ui::app(runtime, platform)).unwrap();
+        let app = octoii_ui::app(runtime, platform)
+            .with_module(octara_picker::mock())
+            .with_module(octara_webview::mock());
+        let windows = driver.launch(app).unwrap();
         let [window] = windows.as_slice() else {
             panic!("expected one Octoii window")
         };
@@ -1904,14 +1954,26 @@ impl Ui {
         self.key(Key::Enter, Modifiers::empty());
     }
 
-    fn expect_browser_command(&mut self, name: &str, data: &Value) {
-        let commands = self.driver.take_host_commands();
+    fn expect_browser_command(&mut self, button: &str, expected: WebViewCommand) {
+        let tree = self.runtime_window().tree();
+        let target = tree.guard(tree.test_ids(button)[0]);
+        let app = self.driver.app_mut();
+        // Read the typed request before the headless WebView mock consumes it.
+        app.dispatch(
+            self.window,
+            Input::Host(HostReply::AccessibilityAction {
+                target,
+                action: A11yAction::Press,
+            }),
+        )
+        .unwrap();
+        let commands = app.runtime_mut().take_typed_native_commands();
         assert!(
-            commands.iter().any(|command| matches!(command,
-                HostCommand::NativeCommand { window, command }
-                    if *window == self.window && command.name == name && &command.data == data
-            )),
-            "expected Browser command {name:?} with {data}: {commands:?}"
+            commands.iter().any(|(window, command)| {
+                *window == self.window
+                    && command.payload.downcast_ref::<WebViewCommand>() == Some(&expected)
+            }),
+            "expected Browser command {expected:?}: {commands:?}"
         );
     }
 

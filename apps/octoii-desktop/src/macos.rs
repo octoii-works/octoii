@@ -103,7 +103,9 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
             )
         })?;
     let platform = Arc::new(Desktop::new(directory.clone(), daemon));
-    let application = octoii_ui::app(runtime.clone(), platform);
+    let application = octoii_ui::app(runtime.clone(), platform)
+        .with_module(octara_picker::module())
+        .with_module(octara_webview::module());
     Ok(ConnectedDesktop {
         application,
         directory,

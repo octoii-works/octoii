@@ -38,6 +38,7 @@ mod tests {
         let capture = fixture.0.path().join("first-frame.png");
         let mut desktop = fixture.launch(&cli, &capture);
         let vibrant = desktop.frame(&capture);
+        desktop.quit();
         let mut state = fixture.window_state();
         let first = state.window_geometry[MAIN];
         assert!(first.position.is_some());
@@ -49,8 +50,6 @@ mod tests {
             "sidebar alpha was {sidebar_alpha}"
         );
         assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
-        desktop.quit();
-
         let mut appearance = serde_json::to_value(ThemeSettings::default()).unwrap();
         appearance["light"]["opaqueWindows"] = true.into();
         appearance["dark"]["opaqueWindows"] = true.into();
@@ -81,6 +80,8 @@ mod tests {
         let capture = fixture.0.path().join("restored-frame.png");
         let mut desktop = fixture.launch(&cli, &capture);
         let opaque = desktop.frame(&capture);
+        // The first frame can arrive before the window-state debounce fires.
+        desktop.quit();
         let state = fixture.window_state();
         let restored = state.window_geometry[MAIN];
         assert_eq!(restored.position, Some(position));
@@ -100,8 +101,6 @@ mod tests {
         );
         assert_sidebar_chrome(&opaque, restored.scale);
         assert_eq!(opaque.get_pixel(4, 40)[3], 255);
-        desktop.quit();
-
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

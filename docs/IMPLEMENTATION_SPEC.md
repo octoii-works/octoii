@@ -1,11 +1,11 @@
-# Octoii v2.3 — Implementation Specification (Core Kernel + `octoii-tunnel` + Resident Desktop Daemon & Shared `Octara 0.0.3` UI)
+# Octoii v2.3 — Implementation Specification (Core Kernel + `octoii-tunnel` + Resident Desktop Daemon & Shared `Octara 0.0.9` UI)
 
 > **Foundations**:
 > - `siphon-*`: `git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3"`
 > - `octoii-ai`: `"0.0.2"` (`crates.io`)
 > - `octoii-tunnel`: `"0.0.1"` (`crates.io`, native & `aarch64-apple-ios`; excluded from `wasm32` `SyncHubHandler`)
 > - `quickjs-ng`: `v0.18.0` (embedded C11 inside `crates/octoii-script` only)
-> - `octara`: `"0.0.3"` (`crates.io`, O3–O4 desktop/mobile apps; shared `crates/octoii-ui` binds `RuntimeHandle` + O(1) `ReactiveStore` into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
+> - `octara`: `"0.0.9"` (`crates.io`, O3–O4 desktop/mobile apps; shared `crates/octoii-ui` binds `RuntimeHandle` + O(1) `ReactiveStore` into Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer`)
 
 ---
 
@@ -35,11 +35,11 @@ octoii/
 │   │                      # profile.rs, reader.rs, sync.rs, membership.rs, remote.rs, ipc.rs
 │   ├── octoii-daemon/     # Always-on resident host (On-Demand Lease Scheduler, single Tunnel SYNC+EXEC,
 │   │                      # local UDS binary control plane, launchd service helpers, Webhooks, pollers)
-│   └── octoii-ui/         # (O3) Platform-agnostic Octara 0.0.3 responsive UI (desktop 3-pane + mobile compact)
+│   └── octoii-ui/         # (O3) Platform-agnostic Octara 0.0.9 responsive UI (desktop 3-pane + mobile compact)
 └── apps/
     ├── octoii-cli/        # Fast CLI (TokioPackReader direct-read + local daemon UDS / standalone fallback)
-    ├── octoii-desktop/    # (O3) macOS Octara 0.0.3 native GPU shell (connects to resident octoii-daemon)
-    └── octoii-mobile/     # (O4) iOS Octara 0.0.3 native GPU shell (in-process octoii-runtime light peer)
+    ├── octoii-desktop/    # (O3) macOS Octara 0.0.9 native GPU shell (connects to resident octoii-daemon)
+    └── octoii-mobile/     # (O4) iOS Octara 0.0.9 native GPU shell (in-process octoii-runtime light peer)
 ```
 
 ### Mandatory Engineering Rules
@@ -105,7 +105,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 - `history.rs` — `ThreadEvent` → `LlmMessage` conversion, `ViewRef` evidence projection, deferred steer pairing, multimodal `result_content`.
 - Keep `profile.rs`, `reader.rs`, `reactive.rs`, `sync.rs`, `membership.rs`, `remote.rs`, `coordination.rs`, `executor.rs`, `services.rs`, `memory.rs`, `threads.rs`.
 
-### 3.2 `RuntimeHandle` (`Clone + Send + Sync`) for Octara `0.0.3` (macOS & iOS) & CLI
+### 3.2 `RuntimeHandle` (`Clone + Send + Sync`) for Octara `0.0.9` (macOS & iOS) & CLI
 - Because Siphon `Scope`/`DurableEngine` traits stay `!Send` for `wasm32`, `RuntimeHandle` is the **sole thread-safe application boundary**:
   - Starts a dedicated `LocalSet` worker (either on a dedicated OS thread or injected into a caller's `LocalSet`) owning `Node` and `ReactiveStore`.
   - Exposes `Send + Sync` async methods:
@@ -131,7 +131,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
     - `views: BTreeMap<String, Arc<DurableView>>` (from `v/*`)
     - `live`: streaming `text`, `reasoning`, `tools`, `terminals`, `committed_watermark`, `committed_generation`, `active_generation`
   - `bind_thread` decodes `meta`, `state`, `e/*`, and `v/*` incrementally on every `KeyDiff`, and skips re-parsing unchanged keys.
-- **Octara `0.0.3` Integration Invariant**:
+- **Octara `0.0.9` Integration Invariant**:
   - `ReactiveStore` stays `Clone + Send + Sync` with `subscribe() -> watch::Receiver<Arc<Projection>>` and `snapshot() -> Arc<Projection>`, ready for Octara `TaskCx` / `Signal` / `StateList` / `TextBuffer` projection in O3/O4.
 
 ---
@@ -178,7 +178,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 - **`octoii-runtime`**:
   - Replace certificate-based `RemoteClientConfig` in `remote.rs` with key-addressed `PeerTunnelConfig { relays: Vec<String>, direct_addrs: Vec<SocketAddr> }` (defaulting to the workspace host's `DeviceProfile` in `Catalog`, with optional local overrides).
   - Lazily bind one shared `Arc<Tunnel>` per `LocalProfile` / `Node` using `profile.sync_signer()` (`DeviceId` == `PeerId`), exposing `tunnel.disconnect(peer_id)` immediately on `LocalProfile::revoke_device`!
-  - Surface live peer path telemetry (`PeerPath { via: Via, rtt_ms: u64 }`) in `ReactiveStore::CatalogProjection` (`peer_paths: BTreeMap<String, PeerPath>`) via `Session::watch_path()` so Octara `0.0.3` UI can render live Direct / ICE / Relay badges.
+  - Surface live peer path telemetry (`PeerPath { via: Via, rtt_ms: u64 }`) in `ReactiveStore::CatalogProjection` (`peer_paths: BTreeMap<String, PeerPath>`) via `Session::watch_path()` so Octara `0.0.9` UI can render live Direct / ICE / Relay badges.
 - **`octoii-daemon`**:
   - Replace `RemoteExecConfig` (TCP + TLS certs) with `TunnelServeConfig { relays: Vec<String>, stun: Vec<String> }`: binds one `Tunnel` with `Router` serving both `EXEC_ALPN` (all registered local workspaces on this host, each sandboxed via `sandbox::executor`) and `SYNC_ALPN` (direct peer sync), guarded by live `RosterAuthorizer` (refreshed whenever `Catalog` rosters change, disconnecting newly revoked peers immediately!).
   - Advertises the daemon's active `relays` and local `direct_addrs` in its `Catalog` `DeviceProfile`.
@@ -195,7 +195,7 @@ Break the 1533-line `execute.rs` monolith into focused modules:
 
 ---
 
-## 7. Pillar 7 — Resident Desktop Daemon (Local UDS + `TokioPackReader` Direct-Read) & Shared `Octara 0.0.3` UI (O3–O4)
+## 7. Pillar 7 — Resident Desktop Daemon (Local UDS + `TokioPackReader` Direct-Read) & Shared `Octara 0.0.9` UI (O3–O4)
 
 ### 7.1 Local Daemon UDS Control Plane & Dual-Backend `RuntimeHandle`
 To guarantee that **desktop background services stay running even when `octoii-desktop` is closed (`⌘W` / `⌘Q`)**, zero GPU memory is held while closed, and `octoii-cli` never fights `octoii-desktop` for Siphon's single writer lock:
@@ -216,7 +216,9 @@ To guarantee that **desktop background services stay running even when `octoii-d
   - `octoii daemon install | uninstall | status` manages `~/Library/LaunchAgents/com.octoii.daemon.plist` (`KeepAlive`, `RunAtLoad`, pointed at the active binary and `--data-dir`).
   - Closing or quitting `octoii-desktop` cleanly disconnects its UDS session and exits the UI process (using stock `octara-host-native 0.0.3` with zero upstream patches), releasing 100% of Metal/GPU/AppKit memory while `octoii-daemon` stays alive in the background serving `octoii-tunnel` (`SYNC_ALPN` + `EXEC_ALPN`), Watches/Alarms, and active turns.
 
-### 7.2 Shared Platform-Agnostic UI (`crates/octoii-ui` on `Octara 0.0.3`)
+### 7.2 Shared Platform-Agnostic UI (`crates/octoii-ui` on `Octara 0.0.9`)
+
+Use `octara-picker` and `octara-webview` with default features disabled in shared UI. The macOS entry enables the `platform` feature and registers the modules with `AppDefinition::with_module`. Cargo builds use macOS 15.4 and iOS 18.4 deployment targets from `.cargo/config.toml`.
 Visual reference: `/Users/devxiyang/code/archive/reference/octoii-v1/apps/web/src` (`theme/{colors,metrics}.css`, `styles/language.css`, `components/{frame,sidebar,thread/details,thread/calls,asks,composer,panel/right-panel}`) fused with Codex's multi-agent command-center workflow.
 
 - **Strict Dependency Hygiene**: depends only on `octara = "0.0.3"`, `octara-kit = "0.0.3"`, `octara-icons = "0.0.3"`, `octoii-core`, and `octoii-runtime` — zero `octara-host-native`, zero `octoii-daemon`, zero `octoii-ext-host`, zero OS FFI; compiles cleanly for both macOS and `aarch64-apple-ios`.

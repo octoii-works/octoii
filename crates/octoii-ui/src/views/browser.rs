@@ -1,14 +1,16 @@
-//! Native WKWebView browser tab (`NativeSlot::Underlay`), address bar, and in-page find.
+//! Native browser tab, address bar, and in-page find.
 
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
     ButtonVariant as Variant, Size as ControlSize, button, icon_button, separator, text_field,
 };
+use octara_webview::{
+    NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProps,
+};
 use octoii_core::view::{ViewAnchor, ViewKind};
-use serde_json::{Value, json};
 
-use super::{ViewOwner, prefix, quiet, status, toolbar};
+use super::{ViewOwner, quiet, status, toolbar};
 use crate::{App, panel::TabKey};
 
 const BROWSER_NATIVE: &str = "panel-browser-native";
@@ -16,22 +18,6 @@ const BROWSER_FIND: &str = "panel-browser-find";
 const BROWSER_FIND_QUERY: &str = "panel-browser-find-query";
 const BROWSER_FIND_COMMAND: &str = "panel.browser.find";
 const BROWSER_FOCUS_FIND_COMMAND: &str = "panel.browser.focus-find";
-const BROWSER_NAVIGATE_REQUEST: &str = "octoii.navigate";
-const BROWSER_PAGE_INFO: &str = r#"(() => {
-    const title = document.querySelector("h1")?.firstChild?.nodeValue?.trim().slice(0, 512);
-    if (title) window.webkit.messageHandlers.octara.postMessage({
-        type: "octoii.page_info", url: location.href.slice(0, 4096), title
-    });
-})()"#;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-struct BrowserPage {
-    url: Option<String>,
-    title: Option<String>,
-    loading: bool,
-    can_go_back: bool,
-    can_go_forward: bool,
-}
 
 enum BrowserAddress {
     Page,
@@ -42,7 +28,8 @@ enum BrowserAddress {
 #[derive(Clone, Copy)]
 struct BrowserState {
     requested: Signal<String>,
-    page: Signal<BrowserPage>,
+    mount: Signal<u64>,
+    page: Signal<NavigationState>,
     failure: Signal<Option<String>>,
 }
 
@@ -50,7 +37,8 @@ impl BrowserState {
     fn new(b: &mut BuildCx<'_>, url: String) -> Self {
         Self {
             requested: b.signal(url),
-            page: b.signal(BrowserPage::default()),
+            mount: b.signal(0),
+            page: b.signal(NavigationState::default()),
             failure: b.signal(None),
         }
     }
@@ -87,18 +75,15 @@ impl BrowserState {
         if w.set_if_changed(self.requested, url.into()) {
             return Ok(());
         }
-        if w.with(self.page, |page| page.url.as_deref() == Some(url)) {
-            w.send_native_command(BROWSER_NATIVE, "reload", Value::Null);
-        } else {
-            let url = json!(url);
-            w.send_native_command(
-                BROWSER_NATIVE,
-                "evaluate_js",
-                json!({
-                    "request_id": BROWSER_NAVIGATE_REQUEST,
-                    "script": format!("window.location.href = {url}; void 0"),
-                }),
-            );
+        if w.read(|r| owner.app.platform(r).native_browser()) {
+            if w.with(self.page, |page| page.url.as_deref() == Some(url)) {
+                octara_webview::send(w, BROWSER_NATIVE, WebViewCommand::Reload);
+            } else {
+                // A new instance loads the submitted source when history has moved
+                // away from it. The module only navigates on a source change.
+                w.set(self.page, NavigationState::default());
+                w.update(self.mount, |mount| *mount = mount.wrapping_add(1));
+            }
         }
         Ok(())
     }
@@ -108,15 +93,12 @@ impl BrowserState {
         w: &mut WriteCx<'_>,
         owner: &ViewOwner,
         address: Option<Signal<BrowserAddress>>,
-        event: &NativeEvent,
+        event: &WebViewEvent,
     ) {
-        match event.name.as_str() {
-            "navigation" => {
-                let Ok(page) = serde_json::from_value::<BrowserPage>(event.data.clone()) else {
-                    return;
-                };
-                let previous_url = w.with(self.page, |page| page.url.clone());
-                if let Some(url) = page.url.as_ref().filter(|_| page.url != previous_url) {
+        match event {
+            WebViewEvent::Navigation(page) => {
+                let url_changed = w.with(self.page, |previous| page.url != previous.url);
+                if let Some(url) = page.url.as_ref().filter(|_| url_changed) {
                     if let Some(address) = address
                         && w.with(address, |value| {
                             matches!(value, BrowserAddress::Submitted(_))
@@ -133,54 +115,21 @@ impl BrowserState {
                     }
                     w.set_if_changed(self.failure, None);
                 }
-                w.set_if_changed(self.page, page);
+                w.set_if_changed(self.page, page.clone());
             }
-            "load" => {
+            WebViewEvent::Loaded { .. } => {
                 w.set_if_changed(self.failure, None);
-                if w.with(self.page, |page| {
-                    page.url.as_deref().is_some_and(is_web_url)
-                        && page
-                            .title
-                            .as_deref()
-                            .is_none_or(|title| title.trim().is_empty())
-                }) {
-                    w.send_native_command(
-                        BROWSER_NATIVE,
-                        "evaluate_js",
-                        json!({ "script": BROWSER_PAGE_INFO }),
-                    );
-                }
             }
-            "post_message" => {
-                let data = &event.data;
-                if data["type"] == "octoii.page_info"
-                    && let Some(url) = data["url"].as_str()
-                    && let Some(title) = data["title"].as_str()
-                    && w.with(self.page, |page| {
-                        !page.loading
-                            && page.url.as_deref() == Some(url)
-                            && page
-                                .title
-                                .as_deref()
-                                .is_none_or(|title| title.trim().is_empty())
-                    })
-                {
-                    let title = prefix(title.trim(), 512);
-                    if !title.is_empty() {
-                        w.update(self.page, |page| page.title = Some(title.into()));
-                    }
-                }
+            WebViewEvent::Failed { error } => {
+                w.set(self.failure, Some(error.clone()));
             }
-            "fail" => {
-                let message = event.data["error"]
-                    .as_str()
-                    .unwrap_or("The page could not be loaded.");
-                w.set(self.failure, Some(message.into()));
-            }
-            "js_result" if event.data["request_id"] == BROWSER_NAVIGATE_REQUEST => {
-                if let Some(error) = event.data["error"].as_str() {
-                    w.set(self.failure, Some(error.into()));
-                }
+            WebViewEvent::NavigationBlocked(request)
+                if request.main_frame && !request.new_window =>
+            {
+                w.set(
+                    self.failure,
+                    Some("The browser only opens HTTP or HTTPS pages.".into()),
+                );
             }
             _ => {}
         }
@@ -376,33 +325,54 @@ fn browser_content(
         .children(find.map(BrowserFind::bar))
         .child(browser_error(state.failure, "panel-browser-load-error"))
         .children(native.then(|| {
-            native_view("web")
-                .native_slot(NativeSlot::Underlay)
-                .native_props(bind(move |r| json!({ "url": r.get(state.requested) })))
-                .role(Role::WebView)
-                .label("Web page")
-                .test_id(BROWSER_NATIVE)
-                .grow(1.)
-                .min_h(0)
-                .min_w(0)
-                .on_native(move |w, event| state.on_event(w, &event_owner, address, event))
+            keyed(
+                move |r| r.get(state.mount),
+                move |_, _| {
+                    let owner = event_owner.clone();
+                    octara_webview::view(bind(move |r| browser_props(r.get(state.requested))))
+                        .role(Role::WebView)
+                        .label("Web page")
+                        .test_id(BROWSER_NATIVE)
+                        .grow(1.)
+                        .min_h(0)
+                        .min_w(0)
+                        .on_typed_native::<WebViewEvent>(move |w, _, event| {
+                            state.on_event(w, &owner, address, event);
+                        })
+                },
+            )
         }))
         .children((!native).then(|| status("Embedded browsing is unavailable for this page.")))
 }
 
-fn browser_navigation(page: Signal<BrowserPage>) -> El {
+fn browser_props(url: String) -> WebViewProps {
+    WebViewProps::url(url).on_navigation(|request| {
+        if request.new_window || (request.main_frame && !is_web_url(&request.url)) {
+            NavigationDecision::Cancel
+        } else {
+            NavigationDecision::Allow
+        }
+    })
+}
+
+fn browser_navigation(page: Signal<NavigationState>) -> El {
     row()
         .gap(4)
         .child(
-            browser_button(icons::ARROW_LEFT, "Back", "panel-browser-back", "go_back")
-                .disabled(bind(move |r| r.with(page, |page| !page.can_go_back))),
+            browser_button(
+                icons::ARROW_LEFT,
+                "Back",
+                "panel-browser-back",
+                WebViewCommand::GoBack,
+            )
+            .disabled(bind(move |r| r.with(page, |page| !page.can_go_back))),
         )
         .child(
             browser_button(
                 icons::ARROW_RIGHT,
                 "Forward",
                 "panel-browser-forward",
-                "go_forward",
+                WebViewCommand::GoForward,
             )
             .disabled(bind(move |r| r.with(page, |page| !page.can_go_forward))),
         )
@@ -414,14 +384,14 @@ fn browser_navigation(page: Signal<BrowserPage>) -> El {
                         icons::SQUARE,
                         "Stop loading",
                         "panel-browser-stop",
-                        "stop_loading",
+                        WebViewCommand::StopLoading,
                     )
                 } else {
                     browser_button(
                         icons::REFRESH_CW,
                         "Reload",
                         "panel-browser-reload",
-                        "reload",
+                        WebViewCommand::Reload,
                     )
                     .disabled(bind(move |r| r.with(page, |page| page.url.is_none())))
                 }
@@ -429,9 +399,9 @@ fn browser_navigation(page: Signal<BrowserPage>) -> El {
         ))
 }
 
-fn browser_button(icon: icons::LucideIcon, label: &str, id: &str, command: &'static str) -> El {
+fn browser_button(icon: icons::LucideIcon, label: &str, id: &str, command: WebViewCommand) -> El {
     icon_button(icon, label).test_id(id).on_press(move |w| {
-        w.send_native_command(BROWSER_NATIVE, command, Value::Null);
+        octara_webview::send(w, BROWSER_NATIVE, command.clone());
     })
 }
 
@@ -522,7 +492,7 @@ impl BrowserFind {
     }
 
     fn close(self, w: &mut WriteCx<'_>) {
-        w.send_native_command(BROWSER_NATIVE, "clear_find", Value::Null);
+        octara_webview::send(w, BROWSER_NATIVE, WebViewCommand::ClearFind);
         w.set(self.visible, false);
         w.set(self.query, String::new());
         w.focus(BROWSER_FIND);
@@ -538,15 +508,16 @@ impl BrowserFind {
 
     fn search(self, w: &mut WriteCx<'_>, direction: FindDirection) {
         let query = w.get(self.query);
-        if query.is_empty() {
-            w.send_native_command(BROWSER_NATIVE, "clear_find", Value::Null);
+        let command = if query.is_empty() {
+            WebViewCommand::ClearFind
         } else {
-            w.send_native_command(
-                BROWSER_NATIVE,
-                "find",
-                json!({"query": query, "backwards": matches!(direction, FindDirection::Previous)}),
-            );
-        }
+            WebViewCommand::Find {
+                query,
+                backwards: matches!(direction, FindDirection::Previous),
+                case_sensitive: false,
+            }
+        };
+        octara_webview::send(w, BROWSER_NATIVE, command);
     }
 
     fn bar(self) -> impl IntoView {

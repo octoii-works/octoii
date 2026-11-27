@@ -676,7 +676,7 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                             let result = match outcome {
                                 ServiceOutcome::ClipboardWritten => Ok("Theme copied"),
                                 ServiceOutcome::Error(error) => Err(error.to_string()),
-                                ServiceOutcome::Clipboard(_) | ServiceOutcome::FilePicked(_) => {
+                                ServiceOutcome::Clipboard(_) => {
                                     Err("The clipboard write did not complete".into())
                                 }
                             };

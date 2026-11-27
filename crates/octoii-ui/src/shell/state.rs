@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
+use octara_picker::PickedFile;
 use octoii_core::{
     agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,

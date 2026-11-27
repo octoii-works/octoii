@@ -17,6 +17,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSKeyValueCoding", "NSObject", "NSString", "NSURL", "NSValue"] }
 octara.workspace = true
 octara-host-native.workspace = true
+octara-picker = { workspace = true, features = ["platform"] }
+octara-webview = { workspace = true, features = ["platform"] }
 octoii-daemon.workspace = true
 octoii-runtime.workspace = true
 octoii-ui.workspace = true

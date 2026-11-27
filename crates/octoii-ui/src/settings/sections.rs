@@ -1,7 +1,8 @@
 //! Settings sections: Models, Workspaces, Devices, Daemon, and Keybindings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use octara::module::ModuleError;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
@@ -10,6 +11,7 @@ use octara_kit::{
     parts::button_part,
     text_area, text_field,
 };
+use octara_picker::{PickFolder, PickedFolder};
 use octoii_runtime::PeerTunnelConfig;
 
 use crate::{
@@ -251,22 +253,28 @@ fn browse_workspace(app: App, path: Signal<String>) -> El {
     .label("Browse for a workspace folder")
     .shrink(0.0)
     .on_press(move |w| {
-        w.ask(
-            Ask::pick_directory(Some("Choose workspace folder".into())),
-            move |w, answer| {
-                if let Answer::Paths(Some(paths)) = answer
-                    && let Some(directory) = paths.into_iter().next()
-                {
-                    w.set(path, directory.to_string_lossy().into_owned());
+        w.call_module(
+            PickFolder {
+                title: Some("Choose workspace folder".into()),
+                ..PickFolder::default()
+            },
+            move |w, result| match result {
+                Ok(PickedFolder::Path(directory)) => {
+                    w.set(path, directory.path().to_string_lossy().into_owned());
                     register_workspace(w, app, directory);
                 }
+                Ok(PickedFolder::Files { .. }) => {
+                    app.report(w, "A workspace requires a local directory path");
+                }
+                Err(ModuleError::Cancelled) => {}
+                Err(error) => app.report(w, format!("Cannot choose a workspace: {error}")),
             },
         );
     })
 }
 
-fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: PathBuf) {
-    if !directory.is_absolute() {
+fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: impl AsRef<Path> + 'static) {
+    if !directory.as_ref().is_absolute() {
         app.report(w, "Enter an absolute workspace path");
         return;
     }
@@ -274,7 +282,12 @@ fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: PathBuf) {
     app.run(
         w,
         "Register workspace",
-        async move { runtime.register_workspace(directory).await },
+        // Keep a picked folder's security scope alive through registration on iOS.
+        async move {
+            runtime
+                .register_workspace(directory.as_ref().to_owned())
+                .await
+        },
         |_, _| {},
     );
 }
