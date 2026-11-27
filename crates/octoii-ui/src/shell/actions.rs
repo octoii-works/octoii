@@ -95,34 +95,25 @@ impl App {
         let runtime = self.runtime(w);
         let app = *self;
         let id = id.to_owned();
-        let id_for_open = id.clone();
-        let connection = runtime.clone();
         self.run(
             w,
-            "Open thread",
+            "Focus thread",
             async move {
-                runtime.open_thread(&id_for_open).await?;
+                runtime.focus_thread(Some(id.clone())).await?;
                 let snapshot = runtime.reactive().snapshot();
-                Ok::<_, octoii_runtime::Error>(
-                    snapshot
-                        .threads
-                        .get(&id_for_open)
-                        .and_then(|thread| thread.meta.clone()),
-                )
+                let meta = snapshot
+                    .threads
+                    .get(&id)
+                    .and_then(|thread| thread.meta.clone());
+                Ok::<_, octoii_runtime::Error>((id, meta))
             },
-            move |w, meta| {
-                if w.get(app.layout.current).as_deref() == Some(&id) {
-                    if let Some(meta) = meta {
-                        w.set(app.composer.model, meta.model);
-                        w.set(app.composer.mode, meta.mode);
-                        w.set(app.composer.workspace, meta.workspace_id);
-                    }
-                    app.run(
-                        w,
-                        "Focus thread",
-                        async move { connection.focus_thread(Some(id)).await },
-                        |_, ()| {},
-                    );
+            move |w, (id, meta)| {
+                if w.get(app.layout.current).as_deref() == Some(&id)
+                    && let Some(meta) = meta
+                {
+                    w.set(app.composer.model, meta.model);
+                    w.set(app.composer.mode, meta.mode);
+                    w.set(app.composer.workspace, meta.workspace_id);
                 }
             },
         );

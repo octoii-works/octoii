@@ -28,7 +28,7 @@ pub use siphon_store::DeviceId;
 pub use workspace::ModelInfo;
 pub mod hosting {
     //! Local execution controls for the headless host.
-    pub use crate::node::Node;
+    pub use crate::node::{Node, ThreadWork};
 }
 pub use profile::{
     DeviceGrant, DeviceRequest, LocalProfile, LocalScope, NewThread, ScopeAuthority, ScopeVerifier,
@@ -122,6 +122,14 @@ pub enum Error {
     Daemon(String),
     #[error("invalid local daemon response: {0}")]
     DaemonProtocol(&'static str),
+    #[error(
+        "daemon protocol {actual} ({build}) differs from client protocol {expected}. Restart the daemon with the matching build"
+    )]
+    DaemonProtocolVersion {
+        expected: u32,
+        actual: u32,
+        build: String,
+    },
     #[error("this runtime is embedded in the current process")]
     NotDaemonRuntime,
     #[error("no synchronization endpoint is configured")]

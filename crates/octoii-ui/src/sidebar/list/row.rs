@@ -4,7 +4,7 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, Size as KitSize,
-    headless::{Choice, ContextMenuState, MenuState},
+    headless::{Choice, MenuState},
     parts::{button_part, popup_surface},
 };
 use octoii_core::{
@@ -42,7 +42,7 @@ pub(super) fn thread_row(
     });
     let press = id.to_owned();
     let selected = id.to_owned();
-    let count = id.to_owned();
+    let count = b.row_signal(app.data.child_counts, id.to_owned());
     let model_id = id.to_owned();
     let status_id = id.to_owned();
     let status = b.memo(move |r| {
@@ -126,9 +126,7 @@ pub(super) fn thread_row(
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis),
         )
-        .child(child_count(b.memo(move |r| {
-            r.get_row(app.data.child_counts, &count).unwrap_or_default()
-        })))
+        .child(child_count(count))
         .child(thread_changes(b, app, id, summary, status))
         .child(show(
             move |r| r.with(model, Option::is_some),
@@ -187,16 +185,21 @@ pub(super) fn thread_row(
     thread_actions(b, app, id, summary, trigger)
 }
 
-fn child_count(count: ReadSignal<usize>) -> View {
+fn child_count(count: RowSignal<usize>) -> View {
     show(
-        move |r| r.get(count) > 0,
+        move |r| r.try_get(count).is_some_and(|count| count > 0),
         move |_| {
             row()
                 .gap(3.0)
                 .align(AlignItems::Center)
                 .shrink(0.0)
                 .child(metadata_icon(icons::BOT))
-                .child(text(move |r: &mut ReadCx<'_>| r.get(count).to_string()).text_size(11.0))
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.try_get(count).unwrap_or_default().to_string()
+                    })
+                    .text_size(11.0),
+                )
         },
     )
 }
@@ -315,14 +318,17 @@ enum Settlement {
 }
 
 impl Settlement {
-    fn from_summary(thread: &ThreadSummary) -> Self {
-        if thread.archived {
-            Self::Restore
-        } else if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) {
-            Self::Settle
-        } else {
-            Self::InProgress
-        }
+    fn read(r: &mut ReadCx<'_>, summary: RowSignal<ThreadSummary>) -> Self {
+        r.try_with(summary, |thread| {
+            if thread.archived {
+                Self::Restore
+            } else if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) {
+                Self::Settle
+            } else {
+                Self::InProgress
+            }
+        })
+        .unwrap_or(Self::InProgress)
     }
 
     fn label(self) -> &'static str {
@@ -348,6 +354,12 @@ impl Settlement {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAnchor {
+    Row,
+    Pointer(Point),
+}
+
 fn thread_actions(
     b: &mut BuildCx<'_>,
     app: App,
@@ -355,50 +367,34 @@ fn thread_actions(
     summary: RowSignal<ThreadSummary>,
     trigger: El,
 ) -> El {
-    const ITEM: &str = "settlement";
-    let settlement = b.memo(move |r| {
-        r.try_with(summary, Settlement::from_summary)
-            .unwrap_or(Settlement::InProgress)
-    });
-    let open = b.signal(false);
-    let choices = b.derive_list(move |r| {
-        let action = r.get(settlement);
-        vec![(
-            ITEM,
-            Choice::new(action.label()).disabled(action == Settlement::InProgress),
-        )]
-    });
-    let menu = MenuState::new(b, Binding::from(open), choices);
-    let context = ContextMenuState::new(b, menu);
-    let id = id.to_owned();
-    let selected_id = id.clone();
-    let panel_id = format!("sidebar-thread-menu-{id}");
     let actions_id = format!("sidebar-thread-actions-{id}");
-    let trigger = context.trigger(
-        trigger,
-        Placement::BELOW.align(Align::End).fit(true),
-        None,
-        move |_| {
-            let action_id = id.clone();
-            menu.items(
-                popup_surface(col())
-                    .test_id(panel_id.clone())
-                    .min_w(144.0)
-                    .p(4.0)
-                    .child(
-                        menu.item(
-                            nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
-                                .test_id({
-                                    let id = id.clone();
-                                    move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)
-                                })
-                                .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
-                            &ITEM,
-                        ),
-                    ),
-            )
-        },
-    );
+    let trigger_id = format!("sidebar-thread-{id}");
+    let panel_id = format!("sidebar-thread-menu-{id}");
+    let menu_id = id.to_owned();
+    let selected_id = id.to_owned();
+    let anchor = b.signal(None);
+    let is_open = move |r: &mut ReadCx<'_>| r.with(anchor, Option::is_some);
+    let trigger = trigger
+        .id(trigger_id.clone())
+        .expanded(is_open)
+        .controls(panel_id.clone())
+        .on_context_menu(move |w, event| {
+            w.set_if_changed(
+                anchor,
+                Some(event.position.map_or(MenuAnchor::Row, MenuAnchor::Pointer)),
+            );
+            true
+        })
+        // The portal owns the menu's choices and focus state for the lifetime of the popup.
+        .overlay_target(
+            Placement::BELOW.align(Align::End).fit(true),
+            move |r: &mut ReadCx<'_>| match r.get(anchor) {
+                Some(MenuAnchor::Pointer(point)) => Some(AnchorTarget::Point(point)),
+                _ => None,
+            },
+            is_open,
+            move |b| thread_action_menu(b, app, &menu_id, summary, anchor, &trigger_id, &panel_id),
+        );
     row()
         .group("sidebar-thread")
         .w(rel(1.0))
@@ -414,7 +410,7 @@ fn thread_actions(
         .min_w(0.0)
         .child(trigger)
         .child(show(
-            move |r| r.get(settlement) != Settlement::InProgress,
+            move |r| Settlement::read(r, summary) != Settlement::InProgress,
             move |_| {
                 // The row's context menu provides keyboard and assistive-technology access.
                 let label = "Thread actions";
@@ -447,9 +443,59 @@ fn thread_actions(
                         style.display(Display::Flex).min_w(44.0).min_h(44.0)
                     })
                     .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
-                    .on_press(move |w| menu.set_open(w, true))
+                    .on_press(move |w| {
+                        w.set_if_changed(anchor, Some(MenuAnchor::Row));
+                    })
             },
         ))
+}
+
+fn thread_action_menu(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<ThreadSummary>,
+    anchor: Signal<Option<MenuAnchor>>,
+    trigger_id: &str,
+    panel_id: &str,
+) -> El {
+    const ITEM: &str = "settlement";
+    let settlement = b.memo(move |r| Settlement::read(r, summary));
+    let choices = b.derive_list(move |r| {
+        let action = r.get(settlement);
+        vec![(
+            ITEM,
+            Choice::new(action.label()).disabled(action == Settlement::InProgress),
+        )]
+    });
+    let open = b.binding(
+        move |r| r.with(anchor, Option::is_some),
+        move |w, open| {
+            if !open {
+                w.set_if_changed(anchor, None);
+            }
+        },
+    );
+    let menu = MenuState::new(b, open, choices);
+    b.provide_close(move |w| menu.set_open(w, false));
+    let action_id = id.to_owned();
+    let id = id.to_owned();
+    menu.items(
+        popup_surface(col())
+            .test_id(panel_id.to_owned())
+            .min_w(144.0)
+            .p(4.0)
+            .child(
+                menu.item(
+                    nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
+                        .test_id(move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id))
+                        .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
+                    &ITEM,
+                ),
+            ),
+    )
+    .id(panel_id.to_owned())
+    .labelled_by(trigger_id.to_owned())
 }
 
 fn selected_thread(r: &mut ReadCx<'_>, app: App, id: &str) -> bool {

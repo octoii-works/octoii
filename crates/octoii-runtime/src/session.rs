@@ -464,6 +464,21 @@ async fn has_inbound_work<R: RefStore>(
     state: &AgentState,
     now_ms: u64,
 ) -> Result<bool> {
+    if has_pending_input(scope, snapshot, state).await? {
+        return Ok(true);
+    }
+    let mut due = KeyRange::prefix(ALARMS);
+    if let Some(after_now) = now_ms.checked_add(1) {
+        due.upper = Bound::Excluded(Bytes::from([ALARMS, &after_now.to_be_bytes()].concat()));
+    }
+    has_rows(scope, snapshot, due).await
+}
+
+async fn has_pending_input<R: RefStore>(
+    scope: &ExecutionScope<R>,
+    snapshot: &ScopeSnapshot,
+    state: &AgentState,
+) -> Result<bool> {
     if !state.pending_effects.is_empty()
         || matches!(
             state.phase,
@@ -477,11 +492,7 @@ async fn has_inbound_work<R: RefStore>(
             return Ok(true);
         }
     }
-    let mut due = KeyRange::prefix(ALARMS);
-    if let Some(after_now) = now_ms.checked_add(1) {
-        due.upper = Bound::Excluded(Bytes::from([ALARMS, &after_now.to_be_bytes()].concat()));
-    }
-    has_rows(scope, snapshot, due).await
+    Ok(false)
 }
 
 async fn has_rows<R: RefStore>(
@@ -492,36 +503,40 @@ async fn has_rows<R: RefStore>(
     Ok(!scope.reader().range(snapshot, range).await?.is_empty())
 }
 
-pub(crate) enum WorkStatus {
-    Leased,
-    Ready,
-    Idle,
+pub(crate) struct WorkInspection {
+    pub(crate) lease: Option<siphon_store::Lease>,
+    pub(crate) ready_at: Option<u64>,
 }
 
 pub(crate) async fn inspect_work<R: RefStore>(
     scope: &ExecutionScope<R>,
     now_ms: u64,
-    held_epoch: Option<u64>,
-) -> Result<WorkStatus> {
+) -> Result<WorkInspection> {
     let snapshot = scope.reader().snapshot().await?;
-    if snapshot
-        .head()
-        .and_then(|head| head.lease)
-        .is_some_and(|lease| {
-            lease.expires_at.physical_ms > now_ms
-                && !(lease.owner == scope.writer() && Some(lease.epoch) == held_epoch)
-        })
-    {
-        return Ok(WorkStatus::Leased);
-    }
     let state = state_at(scope, &snapshot).await?;
-    if has_inbound_work(scope, &snapshot, &state, now_ms).await?
+    let ready_at = if has_pending_input(scope, &snapshot, &state).await?
         || has_rows(scope, &snapshot, KeyRange::prefix(OUTBOX)).await?
     {
-        Ok(WorkStatus::Ready)
+        Some(now_ms)
     } else {
-        Ok(WorkStatus::Idle)
-    }
+        let alarms = scope
+            .reader()
+            .range(&snapshot, KeyRange::prefix(ALARMS))
+            .await?;
+        alarms
+            .first_key_value()
+            .map(|(key, _)| {
+                let at = key[ALARMS.len()..]
+                    .first_chunk()
+                    .ok_or(DurableError::InvalidRecord("alarm key"))?;
+                Ok::<_, DurableError>(u64::from_be_bytes(*at))
+            })
+            .transpose()?
+    };
+    Ok(WorkInspection {
+        lease: snapshot.head().and_then(|head| head.lease),
+        ready_at,
+    })
 }
 
 async fn await_quiescence(

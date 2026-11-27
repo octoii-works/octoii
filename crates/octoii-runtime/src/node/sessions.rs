@@ -20,7 +20,7 @@ use tokio::{
     task::{Id, JoinHandle},
 };
 
-use super::Node;
+use super::{Node, ThreadWork};
 use crate::{
     Error, ExecutionScope, PeerTunnelConfig, Result, TurnOutcome,
     session::{ThreadSession, expired_local_lease, inspect_work},
@@ -379,10 +379,19 @@ impl Node {
     }
 
     pub async fn run_pending_thread(self: &Rc<Self>, thread: &str) -> Result<()> {
-        let Ok(turn) = self.turn_gate(thread).try_lock_owned() else {
-            return Ok(());
-        };
-        self.request(thread, turn, Operation::Drive).await
+        let scope = self.profile.thread(thread).await?.scope_id;
+        let gate = self.turn_gate(thread);
+        loop {
+            // Wait for an active turn to publish its epoch without holding the gate during inspection.
+            drop(gate.lock().await);
+            let work = self.inspect_thread_work(scope).await?;
+            if self.worker_demand(scope, &work, self.sessions.epoch(scope)) != ThreadWork::Ready {
+                return Ok(());
+            }
+            if let Ok(turn) = Arc::clone(&gate).try_lock_owned() {
+                return self.request(thread, turn, Operation::Drive).await;
+            }
+        }
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
@@ -559,9 +568,8 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
             let result = async {
                 let scope = session.scope();
                 let id = scope.id();
-                let status =
-                    inspect_work(scope, node.profile.clock().now_ms(), session.epoch()).await?;
-                if node.needs_worker(id, status) {
+                let work = inspect_work(scope, node.profile.clock().now_ms()).await?;
+                if node.worker_demand(id, &work, session.epoch()) == ThreadWork::Ready {
                     session.prepare(node, default()).await?;
                     session.drive(node).await?;
                     node.pending_proposals.borrow_mut().remove(&id);

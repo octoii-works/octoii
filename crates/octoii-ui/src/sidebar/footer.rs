@@ -179,6 +179,22 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             .test_id("sidebar-daemon-status"),
         )
         .child(show(
+            move |r| r.with(app.data.daemon, Option::is_some),
+            move |_| {
+                quiet_text(move |r: &mut ReadCx<'_>| {
+                    r.with(app.data.daemon, |daemon| {
+                        daemon
+                            .as_ref()
+                            .map(|status| {
+                                format!("{} · IPC {}", status.build, status.protocol_version)
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .test_id("sidebar-daemon-build")
+            },
+        ))
+        .child(show(
             move |r| r.len(peers) == 0,
             |_| quiet_text("No other devices enrolled"),
         ))

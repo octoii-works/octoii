@@ -27,8 +27,16 @@ use tokio::sync::Mutex;
 use crate::{
     Error, ExecutorHandle, LocalProfile, PeerTunnelConfig, Result,
     runner::{ThreadRunner, selector},
-    session::{OpenThread, WorkStatus, inspect_work, state},
+    session::{OpenThread, WorkInspection, inspect_work, state},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadWork {
+    Idle,
+    Ready,
+    /// Reinspect at this Unix-epoch millisecond.
+    WakeAt(u64),
+}
 
 pub struct NodeConfig {
     pub lease: NonZeroU64,
@@ -324,22 +332,62 @@ impl Node {
             })
         })
     }
-    pub async fn thread_needs_worker(&self, scope_id: ScopeId) -> Result<bool> {
-        let scope = self.profile.scope(scope_id)?;
-        let status = inspect_work(
-            &scope,
-            self.profile.clock().now_ms(),
-            self.sessions.epoch(scope_id),
-        )
-        .await?;
-        Ok(self.needs_worker(scope_id, status))
+    pub async fn thread_work(&self, thread: &ThreadSummary) -> Result<ThreadWork> {
+        let work = self.inspect_thread_work(thread.scope_id).await?;
+        let now = self.profile.clock().now_ms();
+        let ready_at = self.ready_at(thread.scope_id, &work, now);
+        if ready_at.is_some_and(|at| at <= now)
+            && work
+                .lease
+                .is_some_and(|lease| lease.owner == self.profile.device_id())
+            && self
+                .turns
+                .borrow()
+                .get(&thread.id)
+                .and_then(Weak::upgrade)
+                .is_some_and(|gate| gate.try_lock().is_err())
+        {
+            // Queue a recheck behind the turn, which may still be publishing its epoch.
+            return Ok(ThreadWork::Ready);
+        }
+        Ok(self.worker_demand(thread.scope_id, &work, self.sessions.epoch(thread.scope_id)))
     }
 
-    fn needs_worker(&self, scope_id: ScopeId, status: WorkStatus) -> bool {
-        match status {
-            WorkStatus::Leased => false,
-            WorkStatus::Ready => true,
-            WorkStatus::Idle => self.pending_proposals.borrow().contains(&scope_id),
+    async fn inspect_thread_work(&self, scope: ScopeId) -> Result<WorkInspection> {
+        let scope = self.profile.scope(scope)?;
+        inspect_work(&scope, self.profile.clock().now_ms()).await
+    }
+
+    fn ready_at(&self, scope: ScopeId, work: &WorkInspection, now: u64) -> Option<u64> {
+        if self.pending_proposals.borrow().contains(&scope) {
+            Some(now)
+        } else {
+            work.ready_at
+        }
+    }
+
+    fn worker_demand(
+        &self,
+        scope: ScopeId,
+        work: &WorkInspection,
+        held_epoch: Option<u64>,
+    ) -> ThreadWork {
+        let now = self.profile.clock().now_ms();
+        let Some(at) = self.ready_at(scope, work, now) else {
+            return ThreadWork::Idle;
+        };
+        let at = match work.lease {
+            Some(lease)
+                if lease.owner != self.profile.device_id() || Some(lease.epoch) != held_epoch =>
+            {
+                at.max(lease.expires_at.physical_ms)
+            }
+            _ => at,
+        };
+        if at <= now {
+            ThreadWork::Ready
+        } else {
+            ThreadWork::WakeAt(at)
         }
     }
 
@@ -380,33 +428,27 @@ impl Node {
         Ok(())
     }
 
-    /// Synchronize the mirror and detect detached proposals that need a worker.
-    pub async fn sync_for_scheduler(&self) -> Result<()> {
-        let Some(hub) = &self.hub else { return Ok(()) };
+    /// Synchronize the mirror and return scopes whose detached proposal status changed.
+    /// `None` indicates that no hub is configured.
+    pub async fn sync_for_scheduler(&self) -> Result<Option<BTreeSet<ScopeId>>> {
+        let Some(hub) = &self.hub else {
+            return Ok(None);
+        };
+        let mut pending = BTreeSet::new();
         self.sync_with(hub).await?;
         for thread in self.profile.threads().await? {
             if thread.archived {
                 continue;
             }
             let scope = self.profile.scope(thread.scope_id)?;
-            if !matches!(
-                inspect_work(
-                    &scope,
-                    self.profile.clock().now_ms(),
-                    self.sessions.epoch(thread.scope_id)
-                )
-                .await?,
-                WorkStatus::Idle
-            ) {
-                continue;
-            }
             if self.profile.has_unmerged_proposals(&scope, hub).await? {
-                self.pending_proposals.borrow_mut().insert(thread.scope_id);
-            } else {
-                self.pending_proposals.borrow_mut().remove(&thread.scope_id);
+                pending.insert(thread.scope_id);
             }
         }
-        Ok(())
+        let mut known = self.pending_proposals.borrow_mut();
+        let changed = known.symmetric_difference(&pending).copied().collect();
+        *known = pending;
+        Ok(Some(changed))
     }
 }
 
@@ -709,7 +751,7 @@ pub(crate) mod tests {
                     .with_models(peer_models),
             );
             peer.sync_for_scheduler().await.unwrap();
-            assert!(!peer.thread_needs_worker(thread.scope_id).await.unwrap());
+            assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Idle);
 
             sender
                 .enqueue(
@@ -744,7 +786,7 @@ pub(crate) mod tests {
             let blobs = BlobStore::new(peer_scope.reader().chunks(), snapshot.crypto());
             assert!(blobs.read_range(&checkpoint.source, 0, 1).await.is_err());
             assert!(blobs.read_range(&checkpoint.catalog, 0, 1).await.is_err());
-            assert!(peer.thread_needs_worker(thread.scope_id).await.unwrap());
+            assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Ready);
             peer.run_pending_thread(&thread.id).await.unwrap();
             let history = peer.profile().history(&thread.id).await.unwrap();
             assert!(history.iter().any(|(_, event)| matches!(event,

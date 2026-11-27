@@ -21,6 +21,7 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
+    shell::MessagePreview,
     theme::WELL,
 };
 
@@ -55,28 +56,17 @@ pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<Timeline
 
 fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &ThreadEvent) -> El {
     match event {
-        ThreadEvent::UserMessage { parts, .. } => col()
+        ThreadEvent::UserMessage { parts, .. } => user_message()
             .test_id(format!("user-message-{seq}"))
-            .align_self(AlignItems::End)
-            .min_w(0.0)
-            .max_w(rel(0.74))
-            .pt(SPACE_2)
-            .gap(SPACE_1)
-            .children(parts.iter().enumerate().map(|(index, part)| {
-                match part {
-                    MessagePart::Content(InputContent::InputText { text: source }) => {
-                        markdown(b, source)
-                            .bg(WELL)
-                            .rounded(RADIUS_LG)
-                            .px(14.0)
-                            .py(SPACE_2)
-                    }
-                    MessagePart::Content(content) => chip(attachment_name(content))
-                        .test_id(format!("message-attachment-{seq}-{index}"))
-                        .align_self(AlignItems::End),
-                    MessagePart::ViewRef(reference) => {
-                        cards::reference_chip(b, app, thread, seq, index, reference)
-                    }
+            .children(parts.iter().enumerate().map(|(index, part)| match part {
+                MessagePart::Content(content @ InputContent::InputText { .. }) => {
+                    user_content(b, content)
+                }
+                MessagePart::Content(content) => {
+                    user_content(b, content).test_id(format!("message-attachment-{seq}-{index}"))
+                }
+                MessagePart::ViewRef(reference) => {
+                    cards::reference_chip(b, app, thread, seq, index, reference)
                 }
             })),
         ThreadEvent::AssistantTurn(reply) => {
@@ -153,6 +143,61 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
         }
         _ => el(),
     }
+}
+
+fn user_message() -> El {
+    col()
+        .align_self(AlignItems::End)
+        .min_w(0.0)
+        .max_w(rel(0.74))
+        .pt(SPACE_2)
+        .gap(SPACE_1)
+}
+
+fn user_content(b: &mut BuildCx<'_>, content: &InputContent) -> El {
+    match content {
+        InputContent::InputText { text: source } => markdown(b, source)
+            .bg(WELL)
+            .rounded(RADIUS_LG)
+            .px(14.0)
+            .py(SPACE_2),
+        content => chip(attachment_name(content)).align_self(AlignItems::End),
+    }
+}
+
+pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
+    let id = preview.id;
+    col().min_w(0.0).pb(SPACE_4).child(
+        user_message()
+            .test_id(format!("optimistic-user-message-{id}"))
+            .children(preview.parts.iter().map(|part| {
+                match part {
+                    MessagePart::Content(content) => user_content(b, content),
+                    MessagePart::ViewRef(reference) => chip(
+                        reference
+                            .note
+                            .clone()
+                            .unwrap_or_else(|| format!("View {}", reference.view_id)),
+                    )
+                    .align_self(AlignItems::End),
+                }
+            }))
+            .children(
+                preview
+                    .files
+                    .iter()
+                    .map(|name| chip(name.as_str()).align_self(AlignItems::End)),
+            )
+            .child(
+                text("Sending…")
+                    .test_id(format!("message-sending-{id}"))
+                    .align_self(AlignItems::End)
+                    .role(Role::Status)
+                    .live(Live::Polite)
+                    .text_size(11.5)
+                    .text_color(ColorToken::TextMuted),
+            ),
+    )
 }
 
 pub(crate) fn attachment_name(content: &InputContent) -> String {

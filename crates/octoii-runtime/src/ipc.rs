@@ -24,6 +24,8 @@ use crate::workspace::{AttachmentData, AttachmentReply, WorkspaceAction, Workspa
 use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::PeerPath};
 
 pub const SOCKET_NAME: &str = "daemon.sock";
+/// Bump for wire-incompatible changes to daemon commands, replies, or events.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -119,11 +121,13 @@ pub enum Response {
 
 pub type Reply = std::result::Result<Response, String>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     #[serde(with = "WireDeviceId")]
     pub device: DeviceId,
+    pub protocol_version: u32,
+    pub build: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

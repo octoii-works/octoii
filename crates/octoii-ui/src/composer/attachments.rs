@@ -13,7 +13,7 @@ use octoii_runtime::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 
 use crate::{
     App, Section,
-    bridge::{SharedThread, thread_title_text},
+    bridge::thread_title_text,
     design::{
         keyed_by,
         tokens::{RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3},
@@ -41,38 +41,21 @@ impl Target {
     }
 }
 
-pub(super) fn queued_strip(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    projection: ReadSignal<SharedThread>,
-) -> El {
+pub(super) fn queued_strip(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let thread = thread.to_owned();
-    b.watch(
-        move |r| {
-            r.with(projection, |projection| {
-                projection
-                    .0
-                    .as_ref()?
-                    .events
-                    .last_key_value()
-                    .map(|(seq, _)| *seq)
-            })
-        },
-        {
-            let thread = thread.clone();
-            move |w, _, _| app.reconcile_queue(w, &thread)
-        },
-    );
     let messages = b.memo(move |r| {
-        r.with(app.composer.queued, |queued| {
-            let queued = queued.get(&thread).filter(|queued| !queued.is_empty())?;
-            let preview = queued
+        r.with(app.composer.pending, |pending| {
+            let mut queued = pending
+                .get(&thread)?
                 .iter()
+                .filter(|message| message.is_queued());
+            let preview = queued
+                .by_ref()
                 .take(3)
                 .map(|message| message.summary())
                 .collect::<Vec<_>>();
-            Some((queued.len(), preview))
+            let count = preview.len() + queued.count();
+            (count > 0).then_some((count, preview))
         })
     });
     el().child(keyed_by(

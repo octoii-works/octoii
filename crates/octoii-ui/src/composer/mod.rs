@@ -140,6 +140,17 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
                                 .align(AlignItems::Center)
                                 .px(SPACE_1)
                                 .min_h(22.0)
+                                .child(show(
+                                    move |r| r.get(app.composer.new_thread.sending),
+                                    |_| {
+                                        text("Starting thread…")
+                                            .test_id("new-thread-sending")
+                                            .role(Role::Status)
+                                            .live(Live::Polite)
+                                            .text_color(ColorToken::TextMuted)
+                                            .text_size(11.5)
+                                    },
+                                ))
                                 .child(spacer().grow(1.0))
                                 .child(mode),
                         ),
@@ -156,7 +167,7 @@ fn composer(
     let mode = mode_picker(b, app.composer.mode);
     col()
         .gap(SPACE_1 + 2.0)
-        .child(queued_strip(b, app, thread, projection))
+        .child(queued_strip(b, app, thread))
         .child(compose_box(
             b,
             app,
@@ -206,19 +217,27 @@ fn compose_box(
             Target::Thread(thread) => has_draft(r, app, thread),
         }
     });
-    let can_send = b.memo(move |r| {
-        r.get(has_content)
-            && !r.get(model).trim().is_empty()
-            && !r.get(app.composer.saving_effort)
-            && match projection {
-                None => !r.get(app.composer.new_thread.sending),
-                Some(projection) => r.with(projection, |projection| {
-                    projection
-                        .0
-                        .as_ref()
-                        .is_some_and(|thread| thread.meta.is_some())
-                }),
-            }
+    let can_send = b.memo({
+        let target = target.clone();
+        move |r| {
+            r.get(has_content)
+                && !r.get(model).trim().is_empty()
+                && !r.get(app.composer.saving_effort)
+                && match &target {
+                    Target::New => !r.get(app.composer.new_thread.sending),
+                    Target::Thread(thread) => {
+                        !app.composer.preparing(r, thread)
+                            && projection.is_some_and(|projection| {
+                                r.with(projection, |projection| {
+                                    projection
+                                        .0
+                                        .as_ref()
+                                        .is_some_and(|state| state.meta.is_some())
+                                })
+                            })
+                    }
+                }
+        }
     });
     let chips = match &target {
         Target::New => new_file_chips(app),

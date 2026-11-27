@@ -1,16 +1,30 @@
 //! Multi-thread leases and always-on observers belong to the host.
 use crate::{
-    HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, ipc::IpcServer,
+    Error, HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, ipc::IpcServer,
     observer::GitHubObserver,
 };
+use futures_util::FutureExt;
 use octoii_ai::models::Models;
 use octoii_core::{catalog::ThreadSummary, stream::LiveEventBus};
 use octoii_edge::EdgeSyncClient;
-use octoii_runtime::{NodeConfig, hosting::Node, reactive::ReactiveStore};
-use std::{collections::BTreeSet, future, rc::Rc, sync::Arc, time::Duration};
+use octoii_runtime::{
+    NodeConfig,
+    hosting::{Node, ThreadWork},
+    reactive::ReactiveStore,
+};
+use siphon_durable::Clock;
+use siphon_store::ScopeId;
+use siphon_tokio::TokioClock;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinSet, LocalSet},
 };
 
@@ -19,7 +33,93 @@ pub struct Daemon {
     peer_paths: ReactiveStore,
 }
 
-type Workers = JoinSet<(String, Result<()>)>;
+type Workers = JoinSet<(ScopeId, String, Result<()>)>;
+
+#[derive(Default)]
+struct ThreadSchedule {
+    threads: BTreeMap<ScopeId, ScheduledThread>,
+    deadlines: BTreeSet<(u64, ScopeId)>,
+    running: BTreeSet<ScopeId>,
+}
+
+struct ScheduledThread {
+    summary: ThreadSummary,
+    wake: Option<Wake>,
+    failures: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Wake {
+    WorkAt(u64),
+    RetryAt(u64),
+}
+
+impl Wake {
+    fn at(self) -> u64 {
+        match self {
+            Self::WorkAt(at) | Self::RetryAt(at) => at,
+        }
+    }
+}
+
+impl ThreadSchedule {
+    fn refresh(&mut self, summaries: Vec<ThreadSummary>) -> BTreeSet<ScopeId> {
+        let mut added = BTreeSet::new();
+        let mut current = BTreeMap::new();
+        for summary in summaries.into_iter().filter(|summary| !summary.archived) {
+            let scope = summary.scope_id;
+            let thread = if let Some(mut thread) = self.threads.remove(&scope) {
+                thread.summary = summary;
+                thread
+            } else {
+                added.insert(scope);
+                ScheduledThread {
+                    summary,
+                    wake: None,
+                    failures: 0,
+                }
+            };
+            current.insert(scope, thread);
+        }
+        for (scope, thread) in std::mem::replace(&mut self.threads, current) {
+            if let Some(wake) = thread.wake {
+                self.deadlines.remove(&(wake.at(), scope));
+            }
+        }
+        added
+    }
+
+    fn set_wake(&mut self, scope: ScopeId, wake: Option<Wake>) {
+        let thread = self.threads.get_mut(&scope).expect("known scope");
+        if let Some(previous) = std::mem::replace(&mut thread.wake, wake) {
+            self.deadlines.remove(&(previous.at(), scope));
+        }
+        if let Some(wake) = wake {
+            self.deadlines.insert((wake.at(), scope));
+        }
+    }
+
+    fn finished(&mut self, scope: ScopeId, result: Result<()>, now: u64) -> bool {
+        self.running.remove(&scope);
+        let Some(thread) = self.threads.get_mut(&scope) else {
+            return false;
+        };
+        match result {
+            Ok(()) => {
+                thread.failures = 0;
+                true
+            }
+            Err(Error::UnknownThread(_) | Error::RuntimeStopped) => false,
+            Err(_) => {
+                // Refs written by a failed attempt must not immediately start another one.
+                let delay = 1_000_u64 << thread.failures.min(6);
+                thread.failures = thread.failures.saturating_add(1);
+                self.set_wake(scope, Some(Wake::RetryAt(now.saturating_add(delay))));
+                false
+            }
+        }
+    }
+}
 
 impl Daemon {
     pub fn new(mut profile: LocalProfile, hub: Option<EdgeSyncClient>) -> Self {
@@ -87,6 +187,7 @@ impl Daemon {
         let ipc = IpcServer::bind(self.profile().directory()).await?;
         let tunnel = tunnel.bind(self.profile()).await?;
         let (stop, stopping) = watch::channel(());
+        let (sync_updates, synced) = mpsc::channel(1);
         let local = async {
             tokio::try_join!(
                 ipc.serve(
@@ -94,7 +195,13 @@ impl Daemon {
                     self.peer_paths.clone(),
                     stopping.clone()
                 ),
-                self.schedule(webhooks, stopping),
+                self.schedule(
+                    webhooks,
+                    stopping,
+                    synced,
+                    #[cfg(test)]
+                    None,
+                ),
             )?;
             Ok(())
         };
@@ -107,17 +214,22 @@ impl Daemon {
         let result = tokio::select! {
             result = local => result,
             result = tunnel.serve(self.profile()) => result,
-            () = self.sync() => Ok(()),
+            () = self.sync(sync_updates) => Ok(()),
             result = stop_on_shutdown => result,
         };
         self.node.close_sessions().await;
         result
     }
 
-    async fn sync(&self) {
+    async fn sync(&self, updates: mpsc::Sender<BTreeSet<ScopeId>>) {
         loop {
-            if let Err(error) = self.node.sync_for_scheduler().await {
-                tracing::warn!(%error, "daemon sync attempt failed");
+            match self.node.sync_for_scheduler().await {
+                Ok(None) => future::pending::<()>().await,
+                Ok(Some(scopes)) if !scopes.is_empty() => {
+                    let _ = updates.send(scopes).await;
+                }
+                Ok(Some(_)) => {}
+                Err(error) => tracing::warn!(%error, "daemon sync attempt failed"),
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -127,19 +239,52 @@ impl Daemon {
         &self,
         mut webhooks: Option<WebhookInbox>,
         mut stopping: watch::Receiver<()>,
+        mut synced: mpsc::Receiver<BTreeSet<ScopeId>>,
+        #[cfg(test)] inspected: Option<mpsc::UnboundedSender<ScopeId>>,
     ) -> Result<()> {
-        let mut running = BTreeSet::new();
+        let mut refs = self.node.watch_refs();
+        let catalog = self.profile().catalog().id();
+        let clock = self.profile().clock();
+        let mut schedule = ThreadSchedule::default();
         let mut workers = JoinSet::new();
         let mut pollers = JoinSet::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let observer = GitHubObserver::new()?;
         let mut poll = tokio::time::interval(Duration::from_secs(30));
-        loop {
+        let mut inspect = schedule.refresh(self.profile().threads().await?);
+        'run: loop {
+            for scope in std::mem::take(&mut inspect) {
+                tokio::select! {
+                    biased;
+                    _ = stopping.changed() => break 'run,
+                    () = self.activate_ready_thread(
+                        scope,
+                        &mut schedule,
+                        &mut workers,
+                        #[cfg(test)]
+                        inspected.as_ref(),
+                    ) => {},
+                }
+            }
+            let next_wake = schedule.deadlines.first().map(|&(at, _)| at);
             tokio::select! {
                 _ = stopping.changed() => break,
-                _ = tick.tick() => {
-                    self.activate_ready_threads(&mut running, &mut workers).await?;
+                head = refs.recv() => {
+                    inspect.insert(head.ok_or(Error::RuntimeStopped)?.scope_id);
+                    // Coalesce the ref burst produced by a turn without starving other work.
+                    for _ in 0..63 {
+                        let Some(Some(head)) = refs.recv().now_or_never() else { break };
+                        inspect.insert(head.scope_id);
+                    }
+                    if inspect.remove(&catalog) {
+                        inspect.extend(schedule.refresh(self.profile().threads().await?));
+                    }
+                },
+                () = sleep_until(clock, next_wake) => {
+                    let now = clock.now_ms();
+                    inspect.extend(schedule.deadlines.iter().take_while(|(at, _)| *at <= now).map(|&(_, scope)| scope));
+                },
+                Some(scopes) = synced.recv() => {
+                    inspect.extend(scopes);
                 },
                 _ = poll.tick(), if pollers.is_empty() => {
                     pollers.spawn_local(poll_watches(Rc::clone(&self.node), observer.clone()));
@@ -155,46 +300,60 @@ impl Daemon {
                     let _ = request.accepted.send(accepted.is_ok());
                 },
                 Some(result) = workers.join_next() => {
-                    running.remove(&report_worker(result)?);
+                    let (scope, result) = report_worker(result)?;
+                    if schedule.finished(scope, result, clock.now_ms()) {
+                        inspect.insert(scope);
+                    }
                 }
             }
         }
         pollers.shutdown().await;
         while let Some(result) = workers.join_next().await {
-            report_worker(result)?;
+            let _ = report_worker(result)?;
         }
         Ok(())
     }
 
-    async fn activate_ready_threads(
+    async fn activate_ready_thread(
         &self,
-        running: &mut BTreeSet<String>,
+        scope: ScopeId,
+        schedule: &mut ThreadSchedule,
         workers: &mut Workers,
-    ) -> Result<()> {
-        for summary in self.node.profile().threads().await? {
-            if summary.archived || running.contains(&summary.id) {
-                continue;
-            }
-            match self.node.thread_needs_worker(summary.scope_id).await {
-                Ok(true) => {
-                    running.insert(summary.id.clone());
-                    self.activate(summary, workers);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(thread = %summary.id, %error, "thread inspection failed")
-                }
-            }
+        #[cfg(test)] inspected: Option<&mpsc::UnboundedSender<ScopeId>>,
+    ) {
+        if schedule.running.contains(&scope) {
+            return;
         }
-        Ok(())
-    }
-
-    fn activate(&self, summary: ThreadSummary, workers: &mut Workers) {
-        let node = Rc::clone(&self.node);
-        workers.spawn_local(async move {
-            let result = node.run_pending_thread(&summary.id).await;
-            (summary.id, result)
-        });
+        let Some(thread) = schedule.threads.get(&scope) else {
+            return;
+        };
+        if matches!(thread.wake, Some(Wake::RetryAt(at)) if at > self.profile().clock().now_ms()) {
+            return;
+        }
+        let summary = &thread.summary;
+        let wake = match self.node.thread_work(summary).await {
+            Ok(ThreadWork::Idle) => None,
+            Ok(ThreadWork::Ready) => {
+                schedule.running.insert(scope);
+                let node = Rc::clone(&self.node);
+                let thread = summary.id.clone();
+                workers.spawn_local(async move {
+                    let result = node.run_pending_thread(&thread).await;
+                    (scope, thread, result)
+                });
+                None
+            }
+            Ok(ThreadWork::WakeAt(at)) => Some(Wake::WorkAt(at)),
+            Err(error) => {
+                tracing::warn!(thread = %summary.id, %error, "thread inspection failed");
+                None
+            }
+        };
+        schedule.set_wake(scope, wake);
+        #[cfg(test)]
+        if let Some(inspected) = inspected {
+            let _ = inspected.send(scope);
+        }
     }
 
     async fn webhook(&self, event: serde_json::Value) -> Result<()> {
@@ -205,14 +364,21 @@ impl Daemon {
     }
 }
 
+async fn sleep_until(clock: TokioClock, next: Option<u64>) {
+    match next {
+        Some(at) => clock.sleep_until(at).await,
+        None => future::pending().await,
+    }
+}
+
 fn report_worker(
-    result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
-) -> Result<String> {
-    let (id, result) = result.map_err(std::io::Error::other)?;
-    if let Err(error) = result {
+    result: std::result::Result<(ScopeId, String, Result<()>), tokio::task::JoinError>,
+) -> Result<(ScopeId, Result<()>)> {
+    let (scope, id, result) = result.map_err(std::io::Error::other)?;
+    if let Err(error) = &result {
         tracing::warn!(thread = %id, %error, "thread worker stopped");
     }
-    Ok(id)
+    Ok((scope, result))
 }
 
 async fn poll_watches(node: Rc<Node>, observer: GitHubObserver) -> Result<()> {
@@ -234,6 +400,7 @@ mod tests {
         cell::RefCell,
         num::NonZeroU64,
         path::{Path, PathBuf},
+        time::Instant,
     };
 
     use bytes::Bytes;
@@ -250,8 +417,7 @@ mod tests {
         schema::{ThreadMeta, encode},
     };
     use octoii_runtime::{ExecutionHost, NewThread, WorkspaceTools};
-    use siphon_durable::{Clock, DurableEngine, EffectId, EffectRunner, Step};
-    use siphon_store::ScopeId;
+    use siphon_durable::{DurableEngine, EffectId, EffectRunner, Step};
 
     use super::*;
 
@@ -310,30 +476,61 @@ mod tests {
         }
     }
 
-    async fn next_worker(running: &mut BTreeSet<String>, workers: &mut Workers) -> String {
-        let (id, result) = tokio::time::timeout(Duration::from_secs(5), workers.join_next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        result.unwrap();
-        assert!(running.remove(&id));
-        id
+    async fn inspections(
+        observed: &mut mpsc::UnboundedReceiver<ScopeId>,
+        expected: impl IntoIterator<Item = ScopeId>,
+    ) {
+        let mut expected: BTreeSet<_> = expected.into_iter().collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !expected.is_empty() {
+            if let Ok(scope) = observed.try_recv() {
+                expected.remove(&scope);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing inspections for {expected:?}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn wait_for_event(
+        profile: &LocalProfile,
+        thread: &str,
+        expected: impl Fn(&ThreadEvent) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let history = profile.history(thread).await.unwrap();
+            if history.iter().any(|(_, event)| expected(event)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing event in {thread}");
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]
-    async fn starts_sessions_only_for_inbox_or_due_alarm_and_evicts_idle_resources() {
+    async fn wakes_on_external_inbox_and_alarm_without_scanning_idle_threads() {
         LocalSet::new()
             .run_until(async {
+                tokio::time::pause();
+                // Keep Tokio from advancing timers while the pack work pool finishes I/O.
+                let keep_time = tokio::task::spawn_local(async {
+                    loop {
+                        tokio::task::yield_now().await;
+                    }
+                });
                 let home = tempfile::tempdir().unwrap();
                 let workspace = home.path().join("workspace");
                 std::fs::create_dir(&workspace).unwrap();
                 let profile = LocalProfile::init(&home.path().join("profile"))
                     .await
                     .unwrap();
-                let (idle, queued, timer) = (
+                let (idle, queued, leased, timer) = (
                     new_thread(&profile, &workspace, "historical").await,
                     new_thread(&profile, &workspace, "new inbox").await,
+                    new_thread(&profile, &workspace, "previous lease").await,
                     new_thread(&profile, &workspace, "sleeping alarm").await,
                 );
                 let host = Rc::new(CountingHost::default());
@@ -346,16 +543,42 @@ mod tests {
                     },
                     host.clone(),
                 ));
-                let daemon = Daemon {
+                let daemon = Rc::new(Daemon {
                     node: node.clone(),
                     peer_paths: ReactiveStore::default(),
-                };
+                });
                 let profile = node.profile();
                 let idle_scope = profile.scope(idle.scope_id).unwrap();
                 let timer_scope = profile.scope(timer.scope_id).unwrap();
                 let queued_scope = profile.scope(queued.scope_id).unwrap();
                 let clock = profile.clock();
-                let at = clock.now_ms() + 1500;
+                let at = clock.now_ms() + 20_000;
+                let leased_scope = profile.scope(leased.scope_id).unwrap();
+                let mut previous = DurableEngine::new(
+                    &leased_scope,
+                    AgentMachine::new(Default::default()),
+                    clock,
+                    ArmTimer(at),
+                    NonZeroU64::new(5_000).unwrap(),
+                );
+                assert!(previous.acquire().await.unwrap().is_some());
+                drop(previous);
+                profile
+                    .enqueue(&leased.id, &InboxItem::Cancel)
+                    .await
+                    .unwrap();
+                let lease_expires = leased_scope
+                    .reader()
+                    .snapshot()
+                    .await
+                    .unwrap()
+                    .head()
+                    .unwrap()
+                    .lease
+                    .unwrap()
+                    .expires_at
+                    .physical_ms;
+
                 profile
                     .enqueue(
                         &timer.id,
@@ -384,13 +607,22 @@ mod tests {
                 assert_eq!(engine.step().await.unwrap(), Step::Idle);
                 drop(engine);
 
-                let mut workers = JoinSet::new();
-                let mut running = BTreeSet::new();
-                daemon
-                    .activate_ready_threads(&mut running, &mut workers)
-                    .await
-                    .unwrap();
-                assert!(workers.is_empty());
+                let (stop, stopping) = watch::channel(());
+                let (_sync, synced) = mpsc::channel(1);
+                let (inspect, mut observed) = mpsc::unbounded_channel();
+                let scheduler = tokio::task::spawn_local(async move {
+                    daemon.schedule(None, stopping, synced, Some(inspect)).await
+                });
+                inspections(
+                    &mut observed,
+                    [
+                        idle.scope_id,
+                        queued.scope_id,
+                        leased.scope_id,
+                        timer.scope_id,
+                    ],
+                )
+                .await;
                 assert!(host.captures.borrow().is_empty());
                 assert!(
                     idle_scope
@@ -404,28 +636,24 @@ mod tests {
                         .is_none()
                 );
 
+                tokio::time::advance(Duration::from_secs(2)).await;
+                assert!(observed.try_recv().is_err());
+
+                // Commit directly through the profile and leave the clock fixed.
                 profile
                     .enqueue(&queued.id, &InboxItem::Cancel)
                     .await
                     .unwrap();
-                daemon
-                    .activate_ready_threads(&mut running, &mut workers)
-                    .await
-                    .unwrap();
-                assert_eq!(running, [queued.id.clone()].into());
-                assert_eq!(next_worker(&mut running, &mut workers).await, queued.id);
+                inspections(&mut observed, [queued.scope_id]).await;
+                wait_for_event(profile, &queued.id, |event| {
+                    matches!(event, ThreadEvent::TurnCancelled)
+                })
+                .await;
+                inspections(&mut observed, [queued.scope_id]).await;
                 assert_eq!(host.captures.borrow().len(), 1);
                 assert!(
                     host.captures.borrow()[0].exists(),
                     "quiescent session should stay warm until the idle deadline"
-                );
-                assert!(
-                    profile
-                        .history(&queued.id)
-                        .await
-                        .unwrap()
-                        .iter()
-                        .any(|(_, event)| matches!(event, ThreadEvent::TurnCancelled))
                 );
                 let deadline = queued_scope
                     .reader()
@@ -438,13 +666,35 @@ mod tests {
                     .unwrap()
                     .expires_at;
 
-                tokio::time::sleep(Duration::from_millis(at.saturating_sub(clock.now_ms()) + 5))
+                tokio::time::advance(Duration::from_millis(
+                    lease_expires.saturating_sub(clock.now_ms()) + 1,
+                ))
+                .await;
+                wait_for_event(profile, &leased.id, |event| {
+                    matches!(event, ThreadEvent::TurnCancelled)
+                })
+                .await;
+                assert_eq!(host.captures.borrow().len(), 2);
+
+                tokio::time::advance(Duration::from_millis(at.saturating_sub(clock.now_ms()) - 1))
                     .await;
+                assert_eq!(host.captures.borrow().len(), 2);
+                tokio::time::advance(Duration::from_millis(2)).await;
+                wait_for_event(
+                    profile,
+                    &timer.id,
+                    |event| matches!(event, ThreadEvent::WatchTriggered { id, .. } if id == "wake"),
+                )
+                .await;
                 assert!(
                     clock.now_ms() >= deadline.physical_ms,
                     "lease outlived its original activation"
                 );
-                assert!(!host.captures.borrow()[0].exists());
+                let cleanup = Instant::now() + Duration::from_secs(8);
+                while host.captures.borrow()[0].exists() {
+                    assert!(Instant::now() < cleanup, "idle resources were not retired");
+                    tokio::task::yield_now().await;
+                }
                 assert_eq!(
                     queued_scope
                         .reader()
@@ -458,22 +708,15 @@ mod tests {
                         .expires_at,
                     deadline
                 );
-                daemon
-                    .activate_ready_threads(&mut running, &mut workers)
-                    .await
-                    .unwrap();
-                assert_eq!(running, [timer.id.clone()].into());
-                assert_eq!(next_worker(&mut running, &mut workers).await, timer.id);
-                assert!(profile.history(&timer.id).await.unwrap().iter().any(|(_, event)|
-                matches!(event, ThreadEvent::WatchTriggered { id, .. } if id == "wake")));
-                assert_eq!(host.captures.borrow().len(), 2);
+                assert_eq!(host.captures.borrow().len(), 3);
+                drop(stop);
+                scheduler.await.unwrap().unwrap();
                 node.close_sessions().await;
                 assert!(host.captures.borrow().iter().all(|path| !path.exists()));
-                daemon
-                    .activate_ready_threads(&mut running, &mut workers)
-                    .await
-                    .unwrap();
-                assert!(workers.is_empty());
+                keep_time.abort();
+                while let Ok(scope) = observed.try_recv() {
+                    assert_ne!(scope, idle.scope_id, "an unrelated scope was inspected");
+                }
                 assert!(
                     idle_scope
                         .reader()

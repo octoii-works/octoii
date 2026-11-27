@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octoii_core::{
-    agent::{AgentPhase, MessagePart, ThreadEvent, UserMessage},
+    agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,
     permissions::Mode,
     view::ViewRef,
@@ -15,7 +15,7 @@ use octoii_runtime::{
 use super::FILL;
 use crate::{
     PlatformBridge,
-    bridge::Bridge,
+    bridge::{Bridge, SharedEvents},
     panel::PanelState,
     theme::{AppearanceMode, CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
 };
@@ -59,16 +59,40 @@ impl DraftFile {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct QueuedMessage {
-    pub(super) id: u64,
-    pub(super) after: Option<u64>,
-    pub(super) message: UserMessage,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Preparing,
+    Sending(DeviceId),
+    Queued(DeviceId),
 }
 
-impl QueuedMessage {
+#[derive(Clone)]
+pub(crate) struct MessagePreview {
+    pub id: u64,
+    pub parts: Arc<[MessagePart]>,
+    pub files: Vec<String>,
+}
+
+impl PartialEq for MessagePreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && Arc::ptr_eq(&self.parts, &other.parts) && self.files == other.files
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingMessage {
+    pub(super) after: Option<u64>,
+    pub preview: MessagePreview,
+    pub delivery: Delivery,
+}
+
+impl PendingMessage {
+    pub(crate) fn is_queued(&self) -> bool {
+        matches!(self.delivery, Delivery::Queued(_))
+    }
+
     pub(crate) fn summary(&self) -> String {
-        self.message
+        self.preview
             .parts
             .iter()
             .find_map(|part| match part {
@@ -170,8 +194,8 @@ pub(crate) struct ComposerState {
     pub(super) saved: Signal<BTreeMap<String, String>>,
     pub references: Signal<BTreeMap<String, Vec<ViewRef>>>,
     pub attachments: Signal<BTreeMap<String, Vec<Attachment>>>,
-    pub queued: Signal<BTreeMap<String, Vec<QueuedMessage>>>,
-    pub(super) queue_seq: Signal<u64>,
+    pub pending: Signal<BTreeMap<String, Vec<PendingMessage>>>,
+    pub(super) send_seq: Signal<u64>,
     pub models: Signal<Vec<ModelInfo>>,
     pub model: Signal<String>,
     pub mode: Signal<Mode>,
@@ -187,8 +211,8 @@ impl ComposerState {
             saved: b.persisted("octoii.drafts", BTreeMap::new),
             references: b.persisted("octoii.references", BTreeMap::new),
             attachments: b.signal(BTreeMap::new()),
-            queued: b.signal(BTreeMap::new()),
-            queue_seq: b.signal(0),
+            pending: b.signal(BTreeMap::new()),
+            send_seq: b.signal(0),
             models: b.signal(RuntimeHandle::models()),
             model: b.signal(model.clone()),
             mode: b.signal(Mode::Default),
@@ -202,6 +226,16 @@ impl ComposerState {
             },
             saving_effort: b.signal(false),
         }
+    }
+
+    pub(crate) fn preparing(self, r: &mut ReadCx<'_>, thread: &str) -> bool {
+        r.with(self.pending, |pending| {
+            pending.get(thread).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.delivery == Delivery::Preparing)
+            })
+        })
     }
 }
 
@@ -329,6 +363,25 @@ impl App {
                 w.set_app_badge((count > 0).then(|| Arc::from(count.to_string())));
                 if previous == Some(&0) && count > 0 {
                     w.request_user_attention(UserAttention::Informational);
+                }
+            },
+        );
+        b.watch(
+            move |r| {
+                let threads = r.with(app.composer.pending, |pending| {
+                    pending.keys().cloned().collect::<Vec<_>>()
+                });
+                threads
+                    .into_iter()
+                    .filter_map(|id| {
+                        let events = SharedEvents::from(app.data.thread(r, &id)?.as_ref());
+                        Some((id, events))
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |w, projections, _| {
+                for (id, events) in projections {
+                    app.reconcile_messages(w, id, &events.events);
                 }
             },
         );

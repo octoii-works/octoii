@@ -14,8 +14,8 @@ use crate::{
     thread::live::ThreadLiveHub,
 };
 
-pub(crate) use state::{App, ChromePadding, DraftFile, LaunchAgentAction, Section};
-use state::{Attachment, QueuedMessage};
+use state::Attachment;
+pub(crate) use state::{App, ChromePadding, DraftFile, LaunchAgentAction, MessagePreview, Section};
 
 const FILL: Length = rel(1.0);
 

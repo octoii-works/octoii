@@ -14,8 +14,8 @@ use octoii_runtime::{
     TurnOutcome,
     hosting::Node,
     ipc::{
-        DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME, TurnReceipt, read_frame,
-        write_frame,
+        DAEMON_PROTOCOL_VERSION, DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME,
+        TurnReceipt, read_frame, write_frame,
     },
     reactive::ReactiveStore,
 };
@@ -320,6 +320,16 @@ async fn execute(node: &Rc<Node>, request: Request) -> Result<Response> {
             return Ok(Response::Status(DaemonStatus {
                 pid: std::process::id(),
                 device: profile.device_id(),
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                build: format!(
+                    "{} {}",
+                    env!("CARGO_PKG_VERSION"),
+                    if cfg!(debug_assertions) {
+                        "debug"
+                    } else {
+                        "release"
+                    }
+                ),
             }));
         }
         Request::CreateThread(new) => {
@@ -782,7 +792,12 @@ mod tests {
                 events
             };
 
+            let first_started = std::time::Instant::now();
             turn("First question", "First answer").await;
+            println!(
+                "First cold IPC turn completed in {:?}",
+                first_started.elapsed()
+            );
             let second_started = std::time::Instant::now();
             timeout(
                 Duration::from_secs(1),

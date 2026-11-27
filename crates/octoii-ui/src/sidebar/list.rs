@@ -39,8 +39,8 @@ pub(super) fn threads(
     let summaries = app.data.summaries.read_only();
     let matches = summaries.filter_with(b, search, ThreadSearch::includes);
     let threads = sorted_shelves(b, matches);
-    let active = threads.filter(b, |shelf| *shelf == Shelf::Active);
-    let settled = threads.filter(b, |shelf| *shelf == Shelf::Settled);
+    let active = threads.filter(b, |shelf| matches!(shelf, Shelf::Active));
+    let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled(_)));
     let now = clock(b);
 
     col()
@@ -65,19 +65,20 @@ pub(super) fn threads(
                 .py(7.0)
             },
         ))
+        // Keep offscreen rows reachable by Tab and assistive technology.
         .child(each(active, move |b, id, _| {
             thread_row(b, app, id, now, projects)
         }))
         .child(show(
             move |r| r.len(settled) > 0,
-            move |_| settled_shelf(app, settled, settled_open, now, projects),
+            move |b| settled_shelf(b, app, settled, settled_open, now, projects),
         ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Shelf {
     Active,
-    Settled,
+    Settled(String),
 }
 
 #[derive(PartialEq)]
@@ -155,7 +156,7 @@ fn sorted_shelves(
         })
         .map(b, |thread| {
             if thread.archived {
-                Shelf::Settled
+                Shelf::Settled(thread.id.clone())
             } else {
                 Shelf::Active
             }
@@ -163,12 +164,14 @@ fn sorted_shelves(
 }
 
 fn settled_shelf(
+    b: &mut BuildCx<'_>,
     app: App,
     threads: ReadList<String, Shelf>,
     open: Signal<bool>,
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
 ) -> El {
+    let visible = visible_settled(b, threads, open, app.layout.current);
     col()
         .test_id("sidebar-settled")
         .child(
@@ -202,20 +205,39 @@ fn settled_shelf(
             col()
                 .id("sidebar-settled-rows")
                 .gap(2.0)
-                .child(each(threads, move |_, id, _| {
-                    let id = id.clone();
-                    let selected = id.clone();
-                    col().child(show(
-                        move |r| {
-                            r.get(open)
-                                || r.with(app.layout.current, |active| {
-                                    active.as_ref() == Some(&selected)
-                                })
-                        },
-                        move |b| thread_row(b, app, &id, now, projects),
-                    ))
+                .child(each(visible, move |b, id, _| {
+                    thread_row(b, app, id, now, projects)
                 })),
         )
+}
+
+#[derive(PartialEq)]
+enum SettledRows {
+    All,
+    Selected(Option<String>),
+}
+
+fn visible_settled(
+    b: &mut BuildCx<'_>,
+    threads: ReadList<String, Shelf>,
+    open: Signal<bool>,
+    current: Signal<Option<String>>,
+) -> ReadList<String, Shelf> {
+    let visibility = b.memo(move |r| {
+        if r.get(open) {
+            SettledRows::All
+        } else {
+            let selected = r.get(current).filter(|id| r.rank(threads, id).is_some());
+            SettledRows::Selected(selected)
+        }
+    });
+    threads.filter_with(b, visibility, |shelf, visibility| {
+        match (shelf, visibility) {
+            (_, SettledRows::All) => true,
+            (Shelf::Settled(id), SettledRows::Selected(selected)) => selected.as_ref() == Some(id),
+            _ => false,
+        }
+    })
 }
 
 fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {
@@ -449,7 +471,7 @@ mod tests {
 
         let mut world = ReactiveWorld::new();
         let scope = world.root_scope();
-        let (bridge, query, project, active, settled) = {
+        let (bridge, query, project, active, settled, visible, settled_open, current) = {
             let b = &mut world.build(scope, None);
             let bridge = Bridge::new(b, &initial);
             let query = b.signal(String::new());
@@ -462,12 +484,18 @@ mod tests {
                     .read_only()
                     .filter_with(b, search, ThreadSearch::includes);
             let threads = sorted_shelves(b, matches);
+            let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled(_)));
+            let settled_open = b.signal(false);
+            let current = b.signal(None);
             (
                 bridge,
                 query,
                 project,
-                threads.filter(b, |shelf| *shelf == Shelf::Active),
-                threads.filter(b, |shelf| *shelf == Shelf::Settled),
+                threads.filter(b, |shelf| matches!(shelf, Shelf::Active)),
+                settled,
+                visible_settled(b, settled, settled_open, current),
+                settled_open,
+                current,
             )
         };
         assert_eq!(world.read().keys(active), ["b", "c"]);
@@ -492,9 +520,18 @@ mod tests {
         let catalog = Arc::make_mut(&mut archived.catalog);
         catalog.threads.get_mut("c").unwrap().archived = true;
         catalog.threads.get_mut("b").unwrap().status = ThreadStatus::Running;
+        world.write(scope, None).set(current, Some("c".into()));
+        assert_eq!(world.read().len(visible), 0);
         bridge.apply(&mut world.write(scope, None), &inserted, &archived);
         assert_eq!(world.read().keys(active), ["b", "a"]);
         assert_eq!(world.read().keys(settled), ["c"]);
+        assert_eq!(world.read().keys(visible), ["c"]);
+        let mut w = world.write(scope, None);
+        w.set(settled_open, true);
+        w.set(current, None);
+        assert_eq!(w.keys(visible), ["c"]);
+        w.set(settled_open, false);
+        assert_eq!(w.len(visible), 0);
         assert_eq!(world.read().get_row(bridge.child_counts, &"a".into()), None);
 
         world.write(scope, None).set(query, " PROJECT ".into());

@@ -24,8 +24,8 @@ use tokio::{
 };
 
 use super::{
-    DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME, TurnReceipt, read_frame,
-    write_frame,
+    DAEMON_PROTOCOL_VERSION, DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME,
+    TurnReceipt, read_frame, write_frame,
 };
 use crate::{
     Error, ReadProfile, Result, TurnOutcome,
@@ -83,6 +83,7 @@ pub(crate) async fn serve(
 
 struct Client {
     socket: PathBuf,
+    status: DaemonStatus,
     store: ReactiveStore,
     state: Mutex<ReadState>,
     binding: Mutex<()>,
@@ -114,12 +115,8 @@ impl Client {
             }
             Err(error) => return Err(error),
         };
-        let status = timeout(STARTUP_TIMEOUT, exchange(connection, Request::Status))
-            .await
-            .map_err(|_| startup_timeout())??;
-        let Response::Status(status) = status else {
-            return Err(Error::DaemonProtocol("expected daemon status"));
-        };
+        let status = handshake(connection).await?;
+        let device = status.device;
         let events = timeout(STARTUP_TIMEOUT, watch(&socket, Request::WatchChanges))
             .await
             .map_err(|_| startup_timeout())??;
@@ -138,12 +135,13 @@ impl Client {
         Ok((
             Self {
                 socket,
+                status,
                 store,
                 state: Mutex::new(state),
                 binding: Mutex::default(),
             },
             events,
-            status.device,
+            device,
         ))
     }
 
@@ -262,7 +260,7 @@ impl Client {
             Command::SyncPeer(device, config, done) => {
                 reply(done, self.ack(Request::SyncPeer { device, config }).await);
             }
-            Command::DaemonStatus(done) => reply(done, self.status().await),
+            Command::DaemonStatus(done) => reply(done, Ok(self.status.clone())),
             Command::SetSecret(name, value, done) => {
                 reply(done, self.ack(Request::SetSecret { name, value }).await);
             }
@@ -330,13 +328,6 @@ impl Client {
 
     async fn ack(&self, request: Request) -> Result<()> {
         ack(self.request(request).await?)
-    }
-
-    async fn status(&self) -> Result<DaemonStatus> {
-        match self.request(Request::Status).await? {
-            Response::Status(status) => Ok(status),
-            _ => Err(Error::DaemonProtocol("expected daemon status")),
-        }
     }
 
     async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
@@ -443,6 +434,29 @@ impl Client {
             }
         }
     }
+}
+
+async fn handshake(stream: UnixStream) -> Result<DaemonStatus> {
+    let response = timeout(STARTUP_TIMEOUT, exchange(stream, Request::Status))
+        .await
+        .map_err(|_| startup_timeout())?
+        .map_err(|error| match error {
+            Error::Io(error) if error.kind() == ErrorKind::InvalidData => Error::DaemonProtocol(
+                "incompatible daemon status response. Restart the daemon with the matching build",
+            ),
+            error => error,
+        })?;
+    let Response::Status(status) = response else {
+        return Err(Error::DaemonProtocol("expected daemon status"));
+    };
+    if status.protocol_version != DAEMON_PROTOCOL_VERSION {
+        return Err(Error::DaemonProtocolVersion {
+            expected: DAEMON_PROTOCOL_VERSION,
+            actual: status.protocol_version,
+            build: status.build,
+        });
+    }
+    Ok(status)
 }
 
 impl ReadState {
@@ -691,6 +705,12 @@ mod tests {
         state.update_catalog(&store).await.unwrap();
         let client = Rc::new(Client {
             socket,
+            status: DaemonStatus {
+                pid: std::process::id(),
+                device: profile.device_id(),
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                build: "test".into(),
+            },
             store,
             state: Mutex::new(state),
             binding: Mutex::default(),
@@ -814,4 +834,31 @@ mod tests {
         .await
         .unwrap();
     }
+}
+#[tokio::test]
+async fn rejects_an_incompatible_daemon_during_handshake() {
+    let (client, mut daemon) = UnixStream::pair().unwrap();
+    let actual = DAEMON_PROTOCOL_VERSION + 1;
+    let serve = async {
+        assert!(matches!(
+            read_frame::<Request>(&mut daemon).await.unwrap(),
+            Request::Status
+        ));
+        write_frame(
+            &mut daemon,
+            &Reply::Ok(Response::Status(DaemonStatus {
+                pid: 100,
+                device: DeviceId([0; 32]),
+                protocol_version: actual,
+                build: "test build".into(),
+            })),
+        )
+        .await
+        .unwrap();
+    };
+    let (result, ()) = tokio::join!(handshake(client), serve);
+    assert!(
+        matches!(result, Err(Error::DaemonProtocolVersion { expected: DAEMON_PROTOCOL_VERSION, actual: received, build })
+            if received == actual && build == "test build")
+    );
 }

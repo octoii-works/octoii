@@ -1091,9 +1091,11 @@ async fn daemon_command(directory: &Path, command: DaemonCommand) -> Result<()> 
                 runtime.shutdown().await?;
                 let status = status?;
                 println!(
-                    "Daemon running (PID {}, device {})",
+                    "Daemon running (PID {}, device {}, IPC {}, {})",
                     status.pid,
-                    hex::encode(status.device.0)
+                    hex::encode(status.device.0),
+                    status.protocol_version,
+                    status.build
                 );
             } else {
                 println!("Daemon stopped");

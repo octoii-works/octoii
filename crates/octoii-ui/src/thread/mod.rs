@@ -449,6 +449,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         },
     );
     let id = id.to_owned();
+    let pending_id = id.clone();
     let now = details::now(b, app, &id);
     let summary = turn_changes(b, app, &id, projection);
     col()
@@ -515,6 +516,27 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .child(show(
             move |r| r.get(live.has_live),
             move |b| transcript_width(message::live(b, live), app),
+        ))
+        .child(keyed_by(
+            "optimistic-user-messages",
+            move |r| {
+                r.with(app.composer.pending, |pending| {
+                    pending
+                        .get(&pending_id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|entry| !entry.is_queued())
+                        .map(|entry| entry.preview.clone())
+                        .collect::<Vec<_>>()
+                })
+            },
+            move |b, previews| {
+                col().min_w(0.0).children(
+                    previews
+                        .iter()
+                        .map(|preview| transcript_width(message::optimistic(b, preview), app)),
+                )
+            },
         ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))
