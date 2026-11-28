@@ -156,7 +156,10 @@ Built on **`quickjs-ng v0.18.0`** (strictly isolated C11 inside `crates/octoii-s
 ### 7.4 Shared `crates/octoii-ui` & Desktop / Mobile UX Model (`Octara 0.0.9`)
 
 Shared UI depends on the platform-neutral picker and WebView APIs. The macOS entry enables and registers both native modules. Apple builds target macOS 15.4 and iOS 18.4.
-- **Shared UI**. Uses Octara 0.0.9 and the `octoii-client` and `octoii-core` interfaces on both macOS and iOS.
+- **Shared UI**. Uses Octara 0.0.9 and the `octoii-client` and `octoii-core` interfaces on both macOS and iOS. The dependency graph runs from `octoii-ui` through independent `octoii-ui-views` and `octoii-ui-settings` to `octoii-ui-core`.
+  - `octoii-ui-core` owns state, the client projection bridge, platform interfaces, design primitives, and Markdown presentation. Markdown delegates product view rendering to the caller.
+  - `octoii-ui-views` owns panel state, durable cards, and the Diff, Files, Terminal, Browser, Surface, and Artifact views. The app binds one panel state per window.
+  - `octoii-ui-settings` owns settings, integrations, and automations. `octoii-ui` assembles the window, sidebar, conversation, composer, and command palette.
 - **120Hz Bridge**: an Octara `TaskCx` watches `ReactiveStore::subscribe()`, compares `Arc::ptr_eq` on `catalog` and per-thread `Arc<ThreadProjection>`, and commits minimal incremental mutations into Octara `StateList` / `Signal` via `WriteCx`.
 - **Design Language (Octoii v1 Restraint × Codex Command-Center × v2 Multi-Device)**:
   - Defaults to the paired ChatGPT Light and Dark themes with System appearance, a translucent sidebar, contrast-derived surfaces, and `codex-theme-v1` import and export. Preserves single-edge alignment, quiet `work-line` + hairline `WorkBranch`, and strict *"a box only for what asks the person to act, and for code; nothing is said twice"* restraint.
@@ -202,7 +205,10 @@ octoii/
 │   ├── octoii-runtime        # Execution node, sessions, profile writer, sync, embedded backend
 │   ├── octoii-daemon         # Always-on resident host (On-Demand Lease Scheduler, Tunnel SYNC+EXEC,
 │   │                         # local UDS binary control plane, webhooks)
-│   └── octoii-ui             # (O3) Platform-agnostic Octara 0.0.9 responsive UI (Desktop + Mobile)
+│   ├── octoii-ui-core        # Shared UI state, design system, Markdown, platform interfaces
+│   ├── octoii-ui-views       # Right panel and inline product views
+│   ├── octoii-ui-settings    # Configuration, integrations, and automations
+│   └── octoii-ui             # Window, sidebar, and conversation (Desktop + Mobile)
 └── apps/
     ├── octoii-cli            # Fast pure-Rust CLI (TokioPackReader direct-read + local daemon UDS)
     ├── octoii-desktop        # (O3) macOS Octara 0.0.9 thin GPU shell over resident octoii-daemon

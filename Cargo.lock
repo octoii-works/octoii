@@ -5285,12 +5285,60 @@ dependencies = [
  "octara-kit",
  "octara-markdown",
  "octara-picker",
- "octara-webview",
+ "octoii-client",
+ "octoii-core",
+ "octoii-ui-core",
+ "octoii-ui-settings",
+ "octoii-ui-views",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "octoii-ui-core"
+version = "0.0.1"
+dependencies = [
+ "octara",
+ "octara-icons",
+ "octara-inspect",
+ "octara-kit",
+ "octara-markdown",
+ "octara-picker",
  "octoii-client",
  "octoii-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "octoii-ui-settings"
+version = "0.0.1"
+dependencies = [
+ "octara",
+ "octara-icons",
+ "octara-kit",
+ "octara-picker",
+ "octoii-client",
+ "octoii-core",
+ "octoii-ui-core",
+ "serde_json",
+]
+
+[[package]]
+name = "octoii-ui-views"
+version = "0.0.1"
+dependencies = [
+ "octara",
+ "octara-icons",
+ "octara-inspect",
+ "octara-kit",
+ "octara-markdown",
+ "octara-webview",
+ "octoii-client",
+ "octoii-core",
+ "octoii-ui-core",
+ "serde",
 ]
 
 [[package]]

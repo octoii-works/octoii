@@ -1,7 +1,6 @@
 //! Window layout and application shell.
 
 mod actions;
-mod state;
 
 use std::sync::Arc;
 
@@ -9,13 +8,12 @@ use octara::prelude::*;
 use octara_kit::{ButtonVariant, Size as ControlSize, button, headless::DialogState, splitter};
 use octoii_client::RuntimeHandle;
 
-use crate::{
-    PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings,
-    thread::live::ThreadLiveHub,
-};
+use crate::{PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings};
 
-use state::Attachment;
-pub(crate) use state::{App, ChromePadding, DraftFile, LaunchAgentAction, MessagePreview, Section};
+use octoii_ui_core::live::ThreadLiveHub;
+use octoii_ui_views::panel::PanelState;
+
+use crate::{App, Section};
 
 const FILL: Length = rel(1.0);
 
@@ -26,6 +24,7 @@ pub(crate) fn root(
     theme: ThemeSettings,
 ) -> View {
     let app = App::new(b, runtime.clone(), platform, theme);
+    let panel = PanelState::bind(b);
     let hub = ThreadLiveHub::bind(b, app, runtime);
     b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
@@ -62,7 +61,7 @@ pub(crate) fn root(
                 WindowMaterial::Vibrancy(_) => Color::TRANSPARENT.into(),
             }
         });
-    actions::register_commands(b, app, root)
+    actions::register_commands(b, app, panel, root)
         .child(
             row()
                 .grow(1.0)

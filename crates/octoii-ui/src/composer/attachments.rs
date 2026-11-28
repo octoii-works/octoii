@@ -19,11 +19,12 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3},
     },
-    panel::{TabKey, open_tab},
-    shell::DraftFile,
+    panel::{PanelState, TabKey, open_tab},
+    prose::view_kind_glyph,
     theme::WELL,
-    thread::cards::view_kind_glyph,
 };
+
+use octoii_ui_core::DraftFile;
 
 use super::{Draft, Target};
 
@@ -411,6 +412,7 @@ pub(super) fn completion_editor(
     );
 
     let completion_thread = thread.clone();
+    let panel = PanelState::from_context(b);
     composer.editor_with_completion_row(
         b,
         editor,
@@ -424,7 +426,15 @@ pub(super) fn completion_editor(
         },
         move |w, completion| {
             if let Some(key) = completion.action_key() {
-                apply_command(w, app, composer, completion_thread.as_deref(), skills, key);
+                apply_command(
+                    w,
+                    app,
+                    panel,
+                    composer,
+                    completion_thread.as_deref(),
+                    skills,
+                    key,
+                );
             }
         },
         completion_row,
@@ -687,6 +697,7 @@ fn command_suggestions(
 fn apply_command(
     w: &mut WriteCx<'_>,
     app: App,
+    panel: PanelState,
     composer: MarkdownComposer,
     thread: Option<&str>,
     skills: Signal<CompletionCache<MemoryEntry>>,
@@ -700,7 +711,7 @@ fn apply_command(
                 } else {
                     TabKey::Files
                 };
-                open_tab(w, app, thread, tab);
+                open_tab(w, app, panel, thread, tab);
             }
         }
         "new" => w.request_command_after_commit("octoii.new"),

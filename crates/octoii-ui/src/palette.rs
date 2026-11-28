@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     App, Section,
-    panel::{BUILTIN_TABS, open_tab},
+    panel::{BUILTIN_TABS, PanelState, open_tab},
     theme::{AppearanceMode, ThemePreset},
 };
 
@@ -25,6 +25,7 @@ const APPEARANCES: [(&str, &str, AppearanceMode); 3] = [
 ];
 
 pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
+    let panel = PanelState::from_context(b);
     let projects = b.memo(move |r| {
         r.with(app.data.catalog, |catalog| {
             catalog
@@ -108,7 +109,7 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                         match command.as_str() {
                             "new" => w.request_command_after_commit("octoii.new"),
                             "sync" => app.sync(w),
-                            _ => dispatch(w, app, &command),
+                            _ => dispatch(w, app, panel, &command),
                         }
                     }
                 },
@@ -175,7 +176,7 @@ fn palette_options(b: &mut BuildCx<'_>, picker: ComboboxState<String>, locale: K
     ))
 }
 
-fn dispatch(w: &mut WriteCx<'_>, app: App, command: &str) {
+fn dispatch(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &str) {
     if let Some((_, _, section)) = PAGES.into_iter().find(|(id, _, _)| *id == command) {
         app.navigate(w, section);
     } else if let Some((_, _, appearance)) =
@@ -197,6 +198,6 @@ fn dispatch(w: &mut WriteCx<'_>, app: App, command: &str) {
             .into_iter()
             .find(|(tab, _, _)| tab.to_string() == key)
     {
-        open_tab(w, app, &thread, tab);
+        open_tab(w, app, panel, &thread, tab);
     }
 }

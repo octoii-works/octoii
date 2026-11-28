@@ -1,7 +1,8 @@
 //! Thread conversation page: header, virtualized transcript, floating details card, and dock.
 
-pub(crate) mod cards;
-pub(crate) mod live;
+use crate::cards;
+use octoii_ui_core::live;
+use octoii_ui_views::panel::PanelState;
 mod message;
 mod work;
 
@@ -30,6 +31,7 @@ use crate::{
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
+    let panel = PanelState::from_context(b);
     let geometry = b.signal(None::<LayoutBox>);
     let wide = b.memo(move |r| r.get(geometry).is_some_and(|layout| layout.rect.w >= 832.0));
     let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
@@ -70,6 +72,7 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
             can_float,
             compact_details,
             selected,
+            panel,
         ))
         .child(show(
             move |r| !r.get(selected),
@@ -82,7 +85,6 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 fn thread_body(app: App, projection: ReadSignal<SharedThread>, can_float: ReadSignal<bool>) -> El {
-    let peek = app.layout.peek;
     row()
         .grow(1.0)
         .basis(0.0)
@@ -100,11 +102,11 @@ fn thread_body(app: App, projection: ReadSignal<SharedThread>, can_float: ReadSi
                         let thread = b.row_signal(app.data.threads, id.clone());
                         let projection =
                             b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
-                        crate::prose::provide(b, app, id, peek);
+                        octoii_ui_views::provide_prose(b, app, id);
                         View::fragment([
                             transcript(b, app, id, projection),
                             transcript_width(
-                                col().min_h(0.0).child(cards::inline_peek(app, id, peek)),
+                                col().min_h(0.0).child(cards::inline_peek(b, app, id)),
                                 app,
                             ),
                         ])
@@ -184,6 +186,7 @@ fn header(
     can_float: ReadSignal<bool>,
     compact_details: Signal<bool>,
     selected: ReadSignal<bool>,
+    panel: PanelState,
 ) -> El {
     header_bar(app, wide)
         .child(
@@ -216,7 +219,7 @@ fn header(
         )
         .child(show(
             move |r| r.get(selected),
-            move |_| header_controls(app, projection, can_float, compact_details),
+            move |_| header_controls(app, projection, can_float, compact_details, panel),
         ))
 }
 
@@ -225,6 +228,7 @@ fn header_controls(
     projection: ReadSignal<SharedThread>,
     can_float: ReadSignal<bool>,
     compact_details: Signal<bool>,
+    panel: PanelState,
 ) -> El {
     row()
         .role(Role::Group)
@@ -274,7 +278,7 @@ fn header_controls(
             )
             .test_id("thread-changes")
             .label("Changes")
-            .on_press(move |w| toggle_changes(w, app)),
+            .on_press(move |w| toggle_changes(w, app, panel)),
         )
         .child(keyed(
             move |r| r.get(can_float),
@@ -365,23 +369,21 @@ fn waiting_pill() -> El {
     .live(Live::Polite)
 }
 
-fn toggle_changes(w: &mut WriteCx<'_>, app: App) {
+fn toggle_changes(w: &mut WriteCx<'_>, app: App, panel: PanelState) {
     let active = w.read(|r| {
         let Some(thread) = r.get(app.layout.current) else {
             return false;
         };
-        let path = app.layout.panel.change_path(r, &thread);
-        panel::active_context(r, &app, &thread)
+        let path = panel.change_path(r, &thread);
+        panel::active_context(r, &app, panel, &thread)
             .is_some_and(|context| context.view_id == crate::views::diff_id(path.as_deref()))
     });
     if active {
         w.set(app.layout.panel_open, false);
         w.set(app.layout.panel_filled, false);
     } else if let Some(thread) = w.get(app.layout.current) {
-        app.layout
-            .panel
-            .set_change_scope(w, &thread, DiffScope::Uncommitted);
-        panel::open_changes(w, &app, None);
+        panel.set_change_scope(w, &thread, DiffScope::Uncommitted);
+        panel::open_changes(w, &app, panel, None);
     }
 }
 
@@ -562,6 +564,7 @@ fn turn_changes(
     thread: &str,
     projection: ReadSignal<SharedThread>,
 ) -> El {
+    let panel = PanelState::from_context(b);
     let changes = b.signal(None::<Arc<WorkspaceDiff>>);
     let scope = b.scope();
     let id = thread.to_owned();
@@ -641,12 +644,8 @@ fn turn_changes(
                         "Review in panel",
                         "turn-change-open-panel",
                         move |w| {
-                            app.layout.panel.set_change_scope(
-                                w,
-                                &panel_thread,
-                                DiffScope::LastTurn,
-                            );
-                            panel::open_tab(w, app, &panel_thread, panel::TabKey::Changes);
+                            panel.set_change_scope(w, &panel_thread, DiffScope::LastTurn);
+                            panel::open_tab(w, app, panel, &panel_thread, panel::TabKey::Changes);
                         },
                     )
                     .align_self(AlignItems::Start);

@@ -12,6 +12,8 @@ use octoii_core::{
     llm::InputContent,
 };
 
+use octoii_ui_views::panel::{PanelState, active_context};
+
 use crate::{
     App,
     approval::ask_dock,
@@ -85,10 +87,13 @@ enum Target {
 }
 
 impl Target {
-    fn send(&self, w: &mut WriteCx<'_>, app: App) {
+    fn send(&self, w: &mut WriteCx<'_>, app: App, panel: PanelState) {
         match self {
             Self::New => app.send_new(w),
-            Self::Thread(thread) => app.submit(w, thread),
+            Self::Thread(thread) => {
+                let view = w.read(|r| active_context(r, &app, panel, thread));
+                app.submit(w, thread, view);
+            }
         }
     }
 }
@@ -186,6 +191,7 @@ fn composer(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>)
 }
 
 fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
+    let panel = PanelState::from_context(b);
     let (text, model) = match draft {
         Draft::New => (app.composer.new_thread.text, app.composer.new_thread.model),
         Draft::Selected(_) => (app.composer.text, app.composer.model),
@@ -356,7 +362,7 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                             .on_press(move |w| {
                                 if let Some(target) = draft.target(w, app) {
                                     w.set_if_changed(recall, None);
-                                    target.send(w, app);
+                                    target.send(w, app, panel);
                                 }
                             })
                     },
@@ -387,6 +393,7 @@ fn editor(
     } = controls;
     let composer =
         MarkdownComposer::bind_with_triggers(b, draft, ['@', '/'].map(TriggerConfig::new));
+    let panel = PanelState::from_context(b);
     let editor_target = target.clone();
     let key_target = target.clone();
     let paste_target = target.clone();
@@ -418,7 +425,7 @@ fn editor(
         .on_submit(move |w| {
             if w.get(can_send) {
                 w.set_if_changed(recall, None);
-                editor_target.send(w, app);
+                editor_target.send(w, app, panel);
             }
         })
         .on_key(move |w, key| {
@@ -434,8 +441,11 @@ fn editor(
             if !key.repeat && w.get(can_send) {
                 w.set_if_changed(recall, None);
                 match &key_target {
-                    Target::Thread(thread) if w.get(running) => app.queue(w, thread),
-                    _ => key_target.send(w, app),
+                    Target::Thread(thread) if w.get(running) => {
+                        let view = w.read(|r| active_context(r, &app, panel, thread));
+                        app.queue(w, thread, view);
+                    }
+                    _ => key_target.send(w, app, panel),
                 }
             }
             true

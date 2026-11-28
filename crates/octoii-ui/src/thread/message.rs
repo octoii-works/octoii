@@ -1,5 +1,7 @@
 //! Message timeline rows: user bubbles, assistant turns, notices, and live streaming.
 
+use octoii_ui_core::MessagePreview;
+
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::chip;
@@ -21,7 +23,6 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
-    shell::MessagePreview,
     theme::WELL,
 };
 

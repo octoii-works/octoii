@@ -10,6 +10,9 @@ members = [
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
+    "crates/octoii-ui-core",
+    "crates/octoii-ui-views",
+    "crates/octoii-ui-settings",
     "crates/octoii-ui",
     "apps/octoii-cli",
     "apps/octoii-desktop",
@@ -55,6 +58,9 @@ octoii-edge = { path = "crates/octoii-edge", default-features = false }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }
+octoii-ui-core = { path = "crates/octoii-ui-core" }
+octoii-ui-views = { path = "crates/octoii-ui-views" }
+octoii-ui-settings = { path = "crates/octoii-ui-settings" }
 octoii-ui = { path = "crates/octoii-ui" }
 
 # Pure-Rust ecosystem crates

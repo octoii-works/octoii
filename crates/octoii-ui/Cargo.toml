@@ -11,12 +11,13 @@ octara-icons.workspace = true
 octara-kit.workspace = true
 octara-markdown.workspace = true
 octara-picker.workspace = true
-octara-webview.workspace = true
 octoii-core.workspace = true
 octoii-client.workspace = true
+octoii-ui-core.workspace = true
+octoii-ui-views.workspace = true
+octoii-ui-settings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 octara-inspect.workspace = true

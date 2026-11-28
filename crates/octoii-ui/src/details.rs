@@ -14,6 +14,8 @@ use octoii_core::{
     view::ViewKind,
 };
 
+use octoii_ui_views::panel::PanelState;
+
 use crate::{
     App,
     bridge::{EventChanges, SharedEvents, SharedThread, SharedWatches},
@@ -133,7 +135,7 @@ fn panel_content(
             },
             move |_, info| workspace_section(info.as_ref(), open, path_open),
         ))
-        .child(repository(app))
+        .child(repository(app, PanelState::from_context(b)))
         .child(activities(b, app, projection))
         .child(keyed_by(
             "thread-lineage",
@@ -370,7 +372,7 @@ pub(crate) fn diff_counts(added: u64, removed: u64) -> El {
     diff_badge(added, removed)
 }
 
-fn repository(app: App) -> View {
+fn repository(app: App, panel: PanelState) -> View {
     keyed_by(
         "thread-repository",
         move |r| {
@@ -408,10 +410,8 @@ fn repository(app: App) -> View {
                     .label(format!("Review {title}, +{added} −{removed}"))
                     .on_press(move |w| {
                         if let Some(thread) = w.get(app.layout.current) {
-                            app.layout
-                                .panel
-                                .set_change_scope(w, &thread, DiffScope::Uncommitted);
-                            panel::open_changes(w, &app, None);
+                            panel.set_change_scope(w, &thread, DiffScope::Uncommitted);
+                            panel::open_changes(w, &app, panel, None);
                         }
                     })
                 }))
@@ -420,6 +420,7 @@ fn repository(app: App) -> View {
 }
 
 fn activities(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> View {
+    let panel = PanelState::from_context(b);
     let views = b.memo(move |r| {
         r.with(projection, |projection| {
             Some(panel::SharedRows(projection.0.as_ref()?.views.clone()))
@@ -471,7 +472,7 @@ fn activities(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread
                     .label(format!("Open terminal {title}"))
                     .on_press(move |w| {
                         if let Some(thread) = w.get(app.layout.current) {
-                            panel::open_view(w, &app, &thread, &view);
+                            panel::open_view(w, &app, panel, &thread, &view);
                         }
                     })
                 }))

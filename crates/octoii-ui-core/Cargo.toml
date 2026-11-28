@@ -1,0 +1,24 @@
+[package]
+name = "octoii-ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+octara.workspace = true
+octara-icons.workspace = true
+octara-kit.workspace = true
+octara-markdown.workspace = true
+octara-picker.workspace = true
+octoii-client.workspace = true
+octoii-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+octara-inspect.workspace = true
+
+[lints]
+workspace = true

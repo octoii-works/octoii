@@ -1,0 +1,23 @@
+[package]
+name = "octoii-ui-views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+octara.workspace = true
+octara-icons.workspace = true
+octara-kit.workspace = true
+octara-markdown.workspace = true
+octara-webview.workspace = true
+octoii-client.workspace = true
+octoii-core.workspace = true
+octoii-ui-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+octara-inspect.workspace = true
+
+[lints]
+workspace = true
