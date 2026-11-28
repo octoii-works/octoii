@@ -321,6 +321,7 @@ fn browser_content(
                 move |r| r.get(state.mount),
                 move |_, _| {
                     let owner = event_owner.clone();
+                    // The macOS default underlay keeps Octara popups above the live page.
                     octara_webview::view(bind(move |r| browser_props(r.get(state.requested))))
                         .role(Role::WebView)
                         .label("Web page")

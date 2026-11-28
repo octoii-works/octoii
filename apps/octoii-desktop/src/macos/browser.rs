@@ -1,22 +1,17 @@
-use std::io::Cursor;
-
-use image::{
-    DynamicImage, ImageDecoder, ImageEncoder, ImageError, ImageResult,
-    codecs::{png::PngEncoder, tiff::TiffDecoder},
-};
 use objc2::{
     MainThreadMarker,
     rc::{Retained, autoreleasepool},
     runtime::AnyClass,
 };
-use objc2_app_kit::{NSApplication, NSTIFFCompression, NSView};
-use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding, NSObjectProtocol, NSURL, ns_string};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSView};
+use objc2_foundation::{
+    NSDictionary, NSNumber, NSObjectNSKeyValueCoding, NSObjectProtocol, NSURL, ns_string,
+};
 
 pub(super) fn snapshot(expected_url: &str) -> Result<Vec<u8>, String> {
     let main = MainThreadMarker::new().ok_or("Browser capture requires the main thread")?;
-    let tiff = autoreleasepool(|_| {
-        // The web view module exposes snapshots to the host. Verify that the visible
-        // WKWebView still displays the selected page before capturing its viewport.
+    autoreleasepool(|_| {
+        // Verify that the visible WKWebView still displays the selected page.
         let web = capture_view(main).ok_or("Browser capture requires one visible browser view")?;
         let loading = web
             .valueForKey(ns_string!("loading"))
@@ -34,32 +29,17 @@ pub(super) fn snapshot(expected_url: &str) -> Result<Vec<u8>, String> {
             .bitmapImageRepForCachingDisplayInRect(viewport)
             .ok_or("Cannot allocate a browser bitmap")?;
         web.cacheDisplayInRect_toBitmapImageRep(viewport, &bitmap);
-        let data = bitmap
-            .TIFFRepresentationUsingCompression_factor(NSTIFFCompression::None, 1.0)
-            .ok_or("Cannot read the browser bitmap")?;
+        // SAFETY: An empty property dictionary uses AppKit's PNG encoder defaults.
+        let data = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }
+        .ok_or("Cannot encode the browser PNG")?;
         Ok(data.to_vec())
-    })?;
-    png_from_tiff(tiff).map_err(|error| format!("Cannot encode the browser PNG: {error}"))
-}
-
-fn png_from_tiff(tiff: Vec<u8>) -> ImageResult<Vec<u8>> {
-    let mut decoder = TiffDecoder::new(Cursor::new(tiff))?;
-    let profile = decoder.icc_profile()?;
-    let bitmap = DynamicImage::from_decoder(decoder)?;
-    let mut png = Vec::new();
-    let mut encoder = PngEncoder::new(&mut png);
-    if let Some(profile) = profile {
-        encoder
-            .set_icc_profile(profile)
-            .map_err(ImageError::Unsupported)?;
-    }
-    encoder.write_image(
-        bitmap.as_bytes(),
-        bitmap.width(),
-        bitmap.height(),
-        bitmap.color().into(),
-    )?;
-    Ok(png)
+    })
+    .map_err(str::to_owned)
 }
 
 fn capture_url(web: &NSView) -> Option<String> {

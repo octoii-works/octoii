@@ -40,12 +40,14 @@ fn window_options(settings: &ThemeSettings, system: ThemeVariant) -> WindowOptio
             title: "Octoii".into(),
             theme: settings.theme(system),
             material: theme::window_material(settings.active(system).palette.opaque_windows),
+            ..WindowPresentation::default()
         },
         titlebar: TitlebarStyle::HiddenInset {
             traffic_light_offset: Some(point(16.0, 16.0)),
         },
         min_size: Some(Size::new(800.0, 560.0)),
         persistence_key: Some("octoii.main".into()),
+        touch: cfg!(target_os = "ios"),
         ..WindowOptions::default()
     };
     window.viewport.size = Size::new(1280.0, 800.0);

@@ -16,8 +16,8 @@ use std::{
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use octara::{
-    BackPhase, ClipboardItem, EditorEvent, HostCommand, HostReply, Input, InteractionEvent,
-    MenuItem, PasteEvent, TextEdit, UserAttention,
+    BackPhase, ClipboardItem, EditorCommand, EditorEvent, HostCommand, HostReply, Input,
+    InteractionEvent, MenuItem, PasteEvent, TextEdit, UserAttention,
     model::{
         diagnostics::codes,
         native::{NativeSlot, TypedNativeEvent},
@@ -121,15 +121,9 @@ async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
         assert_eq!(tree.editor(input).unwrap().atoms().len(), 1);
         assert!(ui.has("new-thread-page"), "Enter accepted the suggestion without sending");
 
-        ui.dispatch(Input::Interaction(InteractionEvent::Key(KeyEvent::new(
-            Key::Backspace,
-            Modifiers::empty(),
-        ))));
+        ui.editor_command(EditorCommand::DeleteBackward);
         assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(draft));
-        ui.dispatch(Input::Interaction(InteractionEvent::Key(KeyEvent::new(
-            Key::Char('z'),
-            Modifiers::META,
-        ))));
+        ui.editor_command(EditorCommand::Undo);
         assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(inserted.as_str()));
 
         ui.replace_text("composer", "/clear");
@@ -142,6 +136,36 @@ async fn composer_completes_at_the_caret_and_undoes_a_reference_as_one_token() {
         ui.close();
         runtime.shutdown().await.unwrap();
     }).await;
+}
+
+#[tokio::test]
+async fn composer_commits_marked_text_without_submitting_the_draft() {
+    let (models, _) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.command("octoii.focus");
+        ui.edit(TextEdit::Mark {
+            text: "ni".into(),
+            selection: Some(0..2),
+            replacement: None,
+            clauses: Default::default(),
+        });
+        ui.dispatch(Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+            Key::Enter,
+            Modifiers::empty(),
+        ))));
+        assert!(ui.has("new-thread-page"));
+        ui.edit(TextEdit::Insert {
+            text: "你".into(),
+            replacement: None,
+        });
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some("你"));
+        assert!(runtime.reactive().snapshot().catalog.threads.is_empty());
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -989,8 +1013,8 @@ async fn appearance_preferences_apply_to_the_open_thread() {
                 .iter()
                 .any(|command| matches!(command,
                     HostCommand::Service {
-                        request: octara::prelude::ServiceRequest::WriteClipboardText { text }, ..
-                    } if text == &exported
+                        request: octara::prelude::ServiceRequest::WriteClipboard { items }, ..
+                    } if matches!(items.as_slice(), [ClipboardItem::Text(text)] if text == &exported)
                 ))
         );
 
@@ -1895,19 +1919,23 @@ impl Ui {
     }
 
     fn text(&mut self, value: &str) {
+        self.edit(TextEdit::Insert {
+            text: value.into(),
+            replacement: None,
+        });
+    }
+
+    fn edit(&mut self, edit: TextEdit) {
         let snapshot = self.snapshot();
         let editor = snapshot.editor.expect("focus must own an editor");
         self.act(
             snapshot.focus.unwrap(),
             AgentAction::Editor {
-                event: EditorEvent::ProposeEdit {
+                event: Box::new(EditorEvent::Edit {
                     session: editor.session,
                     expected_rev: editor.document_rev,
-                    edit: TextEdit::Insert {
-                        text: value.into(),
-                        replacement: None,
-                    },
-                },
+                    edit,
+                }),
             },
         );
     }
@@ -1924,14 +1952,14 @@ impl Ui {
         self.act(
             target,
             AgentAction::Editor {
-                event: EditorEvent::ProposeEdit {
+                event: Box::new(EditorEvent::Edit {
                     session: editor.session,
                     expected_rev: editor.document_rev,
                     edit: TextEdit::Insert {
                         text: value.into(),
                         replacement: Some(0..editor.value.unwrap().len()),
                     },
-                },
+                }),
             },
         );
     }
@@ -1943,11 +1971,11 @@ impl Ui {
             self.act(
                 snapshot.focus.unwrap(),
                 AgentAction::Editor {
-                    event: EditorEvent::KeyIntercept {
+                    event: Box::new(EditorEvent::KeyIntercept {
                         session: editor.session,
                         expected_rev: editor.document_rev,
                         key,
-                    },
+                    }),
                 },
             );
         } else {
@@ -1964,11 +1992,26 @@ impl Ui {
         self.act(
             snapshot.focus.unwrap(),
             AgentAction::Editor {
-                event: EditorEvent::ProposeSelection {
+                event: Box::new(EditorEvent::Select {
                     session: editor.session,
                     expected_rev: editor.document_rev,
                     selection: (caret, caret),
-                },
+                }),
+            },
+        );
+    }
+
+    fn editor_command(&mut self, command: EditorCommand) {
+        let snapshot = self.snapshot();
+        let editor = snapshot.editor.expect("focus must own an editor");
+        self.act(
+            snapshot.focus.unwrap(),
+            AgentAction::Editor {
+                event: Box::new(EditorEvent::Command {
+                    session: editor.session,
+                    expected_rev: editor.document_rev,
+                    command,
+                }),
             },
         );
     }

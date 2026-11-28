@@ -357,6 +357,7 @@ pub(super) fn work(
                     }
                 },
             ))
+            .contain_content()
         },
     )
 }

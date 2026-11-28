@@ -41,6 +41,7 @@ pub(crate) fn float(
         .mr(SPACE_4)
         .ml(SPACE_3)
         .overflow_y(Overflow::Scroll)
+        .contain_content()
         .child(panel_content(b, app, projection, open))
 }
 
@@ -338,7 +339,9 @@ fn workspace_section(
                             .test_id("thread-details-copy-path")
                             .on_press(move |w| {
                                 w.request_service(
-                                    ServiceRequest::WriteClipboardText { text: copy.clone() },
+                                    ServiceRequest::WriteClipboard {
+                                        items: vec![ClipboardItem::Text(copy.clone())],
+                                    },
                                     |_, _| {},
                                 );
                             }),

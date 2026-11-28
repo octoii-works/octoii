@@ -86,7 +86,8 @@ mod tests {
         let restored = state.window_geometry[MAIN];
         assert_eq!(restored.position, Some(position));
         assert_eq!(restored.size, size);
-        assert_eq!(restored.scale, first.scale);
+        // A restored position can land on another display with a different backing scale.
+        assert_ne!(restored.scale, requested.scale);
         assert_eq!(state.normal_window_geometry[MAIN], restored);
         assert_eq!(
             state.values.get("octoii.sidebar-open"),

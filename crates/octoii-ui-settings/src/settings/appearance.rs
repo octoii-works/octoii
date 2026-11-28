@@ -671,7 +671,9 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                 .on_press(move |w| {
                     let text = w.read(|r| active(r, app, export_codex_theme));
                     w.request_service(
-                        ServiceRequest::WriteClipboardText { text },
+                        ServiceRequest::WriteClipboard {
+                            items: vec![ClipboardItem::Text(text)],
+                        },
                         move |w, outcome| {
                             let result = match outcome {
                                 ServiceOutcome::ClipboardWritten => Ok("Theme copied"),

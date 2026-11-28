@@ -307,6 +307,7 @@ pub(super) fn source_code(label: impl IntoText, app: App) -> El {
 
 fn preview_viewport() -> El {
     col()
+        .contain_content()
         .min_w(0)
         .min_h(0)
         .max_h(360)

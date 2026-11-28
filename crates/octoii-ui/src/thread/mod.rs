@@ -544,6 +544,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .pt(SPACE_2)
         .pb(SPACE_4)
         .overflow_y(Overflow::Scroll)
+        .contain_content()
         .follow_tail()
         .maintain_scroll_anchor(true)
         .scroll_dismisses_keyboard(ScrollDismissesKeyboard::Interactively)

@@ -440,7 +440,9 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
                         secondary_action("Copy device grant", move |w| {
                             if let Some(text) = w.get(grant) {
                                 w.request_service(
-                                    ServiceRequest::WriteClipboardText { text },
+                                    ServiceRequest::WriteClipboard {
+                                        items: vec![ClipboardItem::Text(text)],
+                                    },
                                     move |w, result| {
                                         if result != ServiceOutcome::ClipboardWritten {
                                             app.report(w, "Could not copy the device grant");

@@ -527,8 +527,8 @@ fn configure_thread(w: &mut WriteCx<'_>, app: App, change: Configuration) {
 
 fn copy_thread_link(w: &mut WriteCx<'_>, app: App, thread: String) {
     w.request_service(
-        ServiceRequest::WriteClipboardText {
-            text: CardRef::Thread(thread).url(),
+        ServiceRequest::WriteClipboard {
+            items: vec![ClipboardItem::Text(CardRef::Thread(thread).url())],
         },
         move |w, result| {
             if result != ServiceOutcome::ClipboardWritten {

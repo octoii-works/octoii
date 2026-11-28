@@ -137,6 +137,7 @@ pub fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                 .shadow(ShadowToken::Lg)
                 .overflow_x(Overflow::Hidden)
                 .overflow_y(Overflow::Hidden)
+                .contain_strict()
                 .child(
                     row()
                         .h(HEADER_HEIGHT)

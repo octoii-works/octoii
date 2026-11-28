@@ -25,6 +25,7 @@ use crate::{
 
 const ROW_INSET: f32 = SPACE_2 + 2.0;
 const TOUCH_ACTION_SIZE: f32 = 44.0;
+const ROW_GROUP: &str = "sidebar-thread-row";
 
 pub(super) fn thread_row(
     b: &mut BuildCx<'_>,
@@ -40,7 +41,6 @@ pub(super) fn thread_row(
     let status_id = id.to_owned();
     let unread_id = id.to_owned();
     let visual_id = id.to_owned();
-    let focused = b.signal(false);
     let status = b.memo(move |r| {
         if r.try_with(summary, |thread| thread.archived)
             .unwrap_or_default()
@@ -100,12 +100,6 @@ pub(super) fn thread_row(
         })
         .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
         .on_press(move |w| app.select(w, &press))
-        .on_focus(move |w| {
-            w.set_if_changed(focused, true);
-        })
-        .on_blur(move |w| {
-            w.set_if_changed(focused, false);
-        })
         .w(rel(1.0))
         .h(THREAD_ROW_HEIGHT)
         .min_w(0.0)
@@ -125,7 +119,7 @@ pub(super) fn thread_row(
             move |r| r.get(visible),
             move |b| thread_content(b, app, &visual_id, summary, status, now, projects),
         ));
-    thread_actions(b, app, id, summary, trigger, focused, visible)
+    thread_actions(b, app, id, summary, trigger, visible)
 }
 
 fn thread_content(
@@ -403,7 +397,6 @@ fn thread_actions(
     id: &str,
     summary: RowSignal<ThreadSummary>,
     trigger: El,
-    focused: Signal<bool>,
     visible: ReadSignal<bool>,
 ) -> El {
     let actions_id = format!("sidebar-thread-actions-{id}");
@@ -412,12 +405,18 @@ fn thread_actions(
     let menu_id = id.to_owned();
     let selected_id = id.to_owned();
     let anchor = b.signal(None);
-    let hovered = b.signal(false);
+    let focused = b.signal(false);
     let is_open = move |r: &mut ReadCx<'_>| r.with(anchor, Option::is_some);
     let trigger = trigger
         .id(trigger_id.clone())
         .expanded(is_open)
         .controls(panel_id.clone())
+        .on_focus(move |w| {
+            w.set_if_changed(focused, true);
+        })
+        .on_blur(move |w| {
+            w.set_if_changed(focused, false);
+        })
         .on_context_menu(move |w, event| {
             w.set_if_changed(
                 anchor,
@@ -436,6 +435,7 @@ fn thread_actions(
             move |b| thread_action_menu(b, app, &menu_id, summary, anchor, &trigger_id, &panel_id),
         );
     row()
+        .group(ROW_GROUP)
         .position(Position::Relative)
         .w(rel(1.0))
         .h(THREAD_ROW_HEIGHT)
@@ -450,51 +450,63 @@ fn thread_actions(
         })
         .align(AlignItems::Center)
         .min_w(0.0)
-        .on_hover_change(move |w, hover| {
-            w.set_if_changed(hovered, hover);
-        })
         .child(trigger)
         .child(show(
-            move |r| {
-                r.get(visible) && (cfg!(target_os = "ios") || r.get(hovered) || r.get(focused))
-            },
-            move |_| {
-                // The row's context menu provides keyboard and assistive-technology access.
-                let label = "Thread actions";
-                el().test_id(actions_id.clone())
-                    .track_interaction()
-                    .role(Role::Button)
-                    .label(label)
-                    .tooltip(label)
-                    .preserve_focus_on_press()
-                    .position(Position::Absolute)
-                    .right(0.0)
-                    .top((THREAD_ROW_HEIGHT - CONTROL_SM) / 2.0)
-                    .align(AlignItems::Center)
-                    .justify(JustifyContent::Center)
-                    .size(CONTROL_SM)
-                    .rounded(RadiusToken::Md)
-                    .border(1.0)
-                    .border_color(Color::TRANSPARENT)
-                    .style(StyleProp::ColorMotion(Spring::SNAP.into()))
-                    .text_color(ColorToken::TextMuted)
-                    .when(State::HOVER, |style| {
-                        style
-                            .bg(ColorToken::SurfaceHover)
-                            .text_color(ColorToken::Text)
-                    })
-                    .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
-                    .when(When::Touch, |style| {
-                        style
-                            .size(TOUCH_ACTION_SIZE)
-                            .top((THREAD_ROW_HEIGHT - TOUCH_ACTION_SIZE) / 2.0)
-                    })
-                    .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
-                    .on_press(move |w| {
-                        w.set_if_changed(anchor, Some(MenuAnchor::Row));
-                    })
-            },
+            move |r| r.get(visible),
+            move |_| thread_action_slot(actions_id.clone(), focused, anchor),
         ))
+}
+
+fn thread_action_slot(id: String, focused: Signal<bool>, anchor: Signal<Option<MenuAnchor>>) -> El {
+    let label = "Thread actions";
+    // Keep the fixed-size slot out of the title's layout and keep the row's focus ring unclipped.
+    el().position(Position::Absolute)
+        .right(0.0)
+        .top((THREAD_ROW_HEIGHT - CONTROL_SM) / 2.0)
+        .size(CONTROL_SM)
+        .contain_strict()
+        .pointer_events_none()
+        .when(When::Touch, |style| {
+            style
+                .size(TOUCH_ACTION_SIZE)
+                .top((THREAD_ROW_HEIGHT - TOUCH_ACTION_SIZE) / 2.0)
+        })
+        .child(
+            el().test_id(id)
+                .role(Role::Button)
+                .label(label)
+                .tooltip(label)
+                .preserve_focus_on_press()
+                .size(rel(1.0))
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .rounded(RadiusToken::Md)
+                .border(1.0)
+                .border_color(Color::TRANSPARENT)
+                .style(StyleProp::ColorMotion(Spring::SNAP.into()))
+                .text_color(ColorToken::TextMuted)
+                .style_with(move |r, style| {
+                    style.display(if r.get(focused) {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    })
+                })
+                .when(When::GroupHover(ROW_GROUP), |style| {
+                    style.display(Display::Flex)
+                })
+                .when(When::Touch, |style| style.display(Display::Flex))
+                .when(State::HOVER, |style| {
+                    style
+                        .bg(ColorToken::SurfaceHover)
+                        .text_color(ColorToken::Text)
+                })
+                .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
+                .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
+                .on_press(move |w| {
+                    w.set_if_changed(anchor, Some(MenuAnchor::Row));
+                }),
+        )
 }
 
 fn thread_action_menu(
@@ -601,5 +613,48 @@ fn working_time(now: u64, began: u64) -> ThreadAge {
         ThreadAge::Seconds(seconds)
     } else {
         relative_time(now, began)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use octara_inspect::driver::HeadlessDriver;
+
+    use super::*;
+
+    #[test]
+    fn touch_action_is_visible_and_hittable_without_hover() {
+        const ROW_WIDTH: f32 = 160.0;
+        let mut driver = HeadlessDriver::default();
+        let options = WindowOptions {
+            touch: true,
+            ..Default::default()
+        };
+        let id = driver
+            .app_mut()
+            .open_window(options, |b| {
+                row()
+                    .position(Position::Relative)
+                    .w(ROW_WIDTH)
+                    .h(THREAD_ROW_HEIGHT)
+                    .child(thread_action_slot(
+                        "actions".into(),
+                        b.signal(false),
+                        b.signal(None),
+                    ))
+            })
+            .unwrap();
+        let window = driver.app().runtime().window(id).unwrap();
+        let action = window.tree().test_ids("actions")[0];
+        assert!(window.tree().is_shown(action));
+        let bounds = window.geometry(action).unwrap().rect;
+        assert_eq!((bounds.w, bounds.h), (TOUCH_ACTION_SIZE, TOUCH_ACTION_SIZE));
+        let target = window
+            .hit_test(point(
+                ROW_WIDTH - TOUCH_ACTION_SIZE / 2.0,
+                THREAD_ROW_HEIGHT / 2.0,
+            ))
+            .unwrap();
+        assert_eq!(target.action.and_then(|guard| guard.node()), Some(action));
     }
 }

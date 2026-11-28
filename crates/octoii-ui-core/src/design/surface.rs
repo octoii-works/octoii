@@ -51,6 +51,7 @@ pub fn popover_frame() -> El {
 
 pub fn popover_style() -> StylePatch {
     StylePatch::default()
+        .contain_content()
         .rounded(RADIUS_MD)
         .border_color(ColorToken::Border.alpha(0.8))
 }

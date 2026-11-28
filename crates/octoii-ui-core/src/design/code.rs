@@ -369,7 +369,12 @@ fn code_header(
             .rounded(6.0)
             .on_press(move |w| {
                 let text = read_text(w);
-                w.request_service(ServiceRequest::WriteClipboardText { text }, |_, _| {});
+                w.request_service(
+                    ServiceRequest::WriteClipboard {
+                        items: vec![ClipboardItem::Text(text)],
+                    },
+                    |_, _| {},
+                );
                 w.set(copied, true);
                 w.spawn_in(scope, "Reset copy indicator", move |task| async move {
                     task.sleep(Duration::from_millis(1400)).await;

@@ -250,6 +250,7 @@ fn thread_panel(
                             .size(rel(1.0))
                             .min_h(0)
                             .min_w(0)
+                            .contain_content()
                             .test_id(format!("panel-body-{key}"))
                             .child(show(
                                 move |r| control.is_selected(r, &visible),
