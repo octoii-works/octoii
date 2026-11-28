@@ -11,6 +11,7 @@ use std::{
 };
 
 use octoii_ai::models::Models;
+use octoii_client::PeerTunnelConfig;
 use octoii_core::{
     agent::{AgentMachine, AgentToolPolicy},
     catalog::{ThreadSummary, mcp_key, secret_key, workspace_key},
@@ -25,7 +26,7 @@ use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
 use tokio::sync::Mutex;
 
 use crate::{
-    Error, ExecutorHandle, LocalProfile, PeerTunnelConfig, Result,
+    Error, ExecutorHandle, LocalProfile, Result,
     runner::{ThreadRunner, selector},
     session::{OpenThread, WorkInspection, inspect_work, state},
 };
@@ -455,12 +456,12 @@ impl Node {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod tests {
     use super::*;
-    use crate::{NewThread, TurnOutcome};
     use bytes::Bytes;
     use octoii_ai::{
         drivers,
         models::{Host, Provider},
     };
+    use octoii_client::{NewThread, TurnOutcome};
     use octoii_core::{
         agent::{
             AgentPhase, ApprovalDecision, ApprovalResolution, InboxItem, MessagePart,

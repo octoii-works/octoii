@@ -13,7 +13,6 @@ mod prose;
 mod settings;
 mod shell;
 mod sidebar;
-mod syntax;
 pub mod theme;
 mod thread;
 mod views;
@@ -21,7 +20,7 @@ mod views;
 use std::{path::Path, sync::Arc};
 
 use octara::prelude::*;
-use octoii_runtime::RuntimeHandle;
+use octoii_client::RuntimeHandle;
 
 use theme::{ThemeSettings, ThemeVariant};
 

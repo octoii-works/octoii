@@ -7,6 +7,7 @@ members = [
     "crates/octoii-ext-std",
     "crates/octoii-ext-host",
     "crates/octoii-edge",
+    "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
     "crates/octoii-ui",
@@ -51,6 +52,7 @@ octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-ext-std = { path = "crates/octoii-ext-std" }
 octoii-edge = { path = "crates/octoii-edge", default-features = false }
+octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }
 octoii-ui = { path = "crates/octoii-ui" }

@@ -19,8 +19,7 @@ octara.workspace = true
 octara-host-native.workspace = true
 octara-picker = { workspace = true, features = ["platform"] }
 octara-webview = { workspace = true, features = ["platform"] }
-octoii-daemon.workspace = true
-octoii-runtime.workspace = true
+octoii-client.workspace = true
 octoii-ui.workspace = true
 serde_json.workspace = true
 tempfile = "3"
@@ -34,6 +33,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunn
 octara-inspect.workspace = true
 octoii-ai.workspace = true
 octoii-core.workspace = true
+octoii-daemon.workspace = true
+octoii-runtime.workspace = true
 siphon-db.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

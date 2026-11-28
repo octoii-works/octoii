@@ -1,9 +1,6 @@
-use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
+use std::{path::PathBuf, rc::Rc};
 
-use octoii_core::{
-    catalog::{MCP, McpConfig, McpTransport, valid_mcp_server_name},
-    schema::decode,
-};
+use octoii_core::catalog::McpTransport;
 use octoii_ext_std::{
     ToolServices,
     mcp::{HttpMcpClient, McpClient, StdioMcpClient},
@@ -12,9 +9,7 @@ use reqwest::{
     Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
-use siphon_db::{KeyRange, ScopeReader};
 use siphon_sandbox::Executor;
-use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
 use crate::{Error, LocalProfile, Result};
 
@@ -42,31 +37,6 @@ impl LocalProfile {
         client.close().await;
         Ok(result?.into_iter().map(|tool| tool.name).collect())
     }
-}
-
-pub(crate) async fn read_mcp_servers<C, R, A, K>(
-    catalog: &ScopeReader<C, R, A, K>,
-) -> Result<BTreeMap<String, McpConfig>>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-{
-    let snapshot = catalog.snapshot().await?;
-    catalog
-        .range(&snapshot, KeyRange::prefix(MCP))
-        .await?
-        .into_iter()
-        .map(|(key, bytes)| {
-            let name = str::from_utf8(&key[MCP.len()..])
-                .map_err(|_| Error::InvalidService("MCP server name is not UTF-8"))?;
-            if !valid_mcp_server_name(name) {
-                return Err(Error::InvalidService("invalid MCP server name"));
-            }
-            Ok((name.into(), decode(&bytes)?))
-        })
-        .collect()
 }
 
 async fn mcp_client(profile: &LocalProfile, transport: McpTransport) -> Result<Rc<dyn McpClient>> {

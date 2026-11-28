@@ -5,12 +5,12 @@ use octara_icons as icons;
 use octara_kit::{PopupOptions, file_dropzone, icon_button, popover, removable_chip};
 use octara_markdown::{Completion, MarkdownComposer};
 use octara_picker::{PickFiles, PickedFile};
+use octoii_client::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 use octoii_core::{
     catalog::ThreadStatus,
     memory::MemoryEntry,
     view::{CardRef, FILE_SCHEME, ViewKind},
 };
-use octoii_runtime::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 
 use crate::{
     App, Section,
@@ -25,7 +25,7 @@ use crate::{
     thread::cards::view_kind_glyph,
 };
 
-use super::Target;
+use super::{Draft, Target};
 
 impl Target {
     fn attach(&self, w: &mut WriteCx<'_>, app: App, file: DraftFile) {
@@ -39,9 +39,9 @@ impl Target {
     }
 }
 
-pub(super) fn queued_strip(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
-    let thread = thread.to_owned();
+pub(super) fn queued_strip(b: &mut BuildCx<'_>, app: App) -> El {
     let messages = b.memo(move |r| {
+        let thread = r.get(app.layout.current)?;
         r.with(app.composer.pending, |pending| {
             let mut queued = pending
                 .get(&thread)?
@@ -91,26 +91,29 @@ pub(super) fn queued_strip(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     ))
 }
 
-pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
-    let refs_thread = thread.to_owned();
-    let files_thread = thread.to_owned();
+pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
     let refs = b.memo(move |r| {
+        let thread = r.get(app.layout.current);
         r.with(app.composer.references, |refs| {
-            refs.get(&refs_thread).cloned().unwrap_or_default()
+            thread
+                .as_ref()
+                .and_then(|thread| refs.get(thread))
+                .cloned()
+                .unwrap_or_default()
         })
     });
     let files = b.memo(move |r| {
+        let thread = r.get(app.layout.current);
         r.with(app.composer.attachments, |files| {
-            files
-                .get(&files_thread)
+            thread
+                .as_ref()
+                .and_then(|thread| files.get(thread))
                 .into_iter()
                 .flatten()
                 .map(|file| (file.name.clone(), file.content.clone()))
                 .collect::<Vec<_>>()
         })
     });
-    let refs_thread = thread.to_owned();
-    let files_thread = thread.to_owned();
     el().child(keyed_by(
         "draft-attachments",
         move |r| (r.get(refs), r.get(files)),
@@ -127,12 +130,14 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                         .note
                         .clone()
                         .unwrap_or_else(|| format!("View {}", reference.view_id));
-                    let thread = refs_thread.clone();
                     let reference = reference.clone();
                     removable_chip(b, &label, |remove| {
                         remove
                             .test_id(format!("composer-remove-view-ref-{index}"))
                             .on_press(move |w| {
+                                let Some(thread) = w.get(app.layout.current) else {
+                                    return;
+                                };
                                 w.update(app.composer.references, |refs| {
                                     if let Some(refs) = refs.get_mut(&thread)
                                         && let Some(index) = refs
@@ -148,12 +153,14 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                     .max_w(rel(1.0))
                 }))
                 .children(files.iter().enumerate().map(|(index, (name, content))| {
-                    let thread = files_thread.clone();
                     let content = content.clone();
                     removable_chip(b, name, |remove| {
                         remove
                             .test_id(format!("composer-remove-file-{index}"))
                             .on_press(move |w| {
+                                let Some(thread) = w.get(app.layout.current) else {
+                                    return;
+                                };
                                 w.update(app.composer.attachments, |files| {
                                     if let Some(files) = files.get_mut(&thread)
                                         && files
@@ -211,8 +218,16 @@ pub(super) fn new_file_chips(app: App) -> El {
     ))
 }
 
-pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El {
+pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     let open = b.signal(false);
+    if let Draft::Selected(_) = draft {
+        b.watch(
+            move |r| r.get(app.layout.current),
+            move |w, _, _| {
+                w.set_if_changed(open, false);
+            },
+        );
+    }
     popover(
         b,
         "composer-attach",
@@ -224,17 +239,19 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, target: Target) -> El
             .shrink(0.0)
             .text_color(ColorToken::TextMuted),
         move |_| {
-            let target = target.clone();
-            let drop_target = target.clone();
             file_dropzone(
                 "composer-dropzone",
                 "Choose or drop files",
                 move |w, files| {
-                    attach_dropped(w, app, &drop_target, files);
+                    if let Some(target) = draft.target(w, app) {
+                        attach_dropped(w, app, &target, files);
+                    }
                     w.set(open, false);
                 },
                 move |w| {
-                    let target = target.clone();
+                    let Some(target) = draft.target(w, app) else {
+                        return;
+                    };
                     w.call_module(
                         PickFiles {
                             title: Some("Attach file".into()),
@@ -495,7 +512,7 @@ fn completion_cache<T, Fut>(
 ) -> Signal<CompletionCache<T>>
 where
     T: 'static,
-    Fut: Future<Output = octoii_runtime::Result<Vec<T>>> + 'static,
+    Fut: Future<Output = octoii_client::Result<Vec<T>>> + 'static,
 {
     let cache = b.signal(CompletionCache::Unloaded);
     b.watch(requested, move |w, active, _| {

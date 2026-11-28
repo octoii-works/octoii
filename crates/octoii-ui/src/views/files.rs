@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     App,
+    design::code::{source_language, source_lines},
     panel::TabKey,
-    syntax::{self, Language},
 };
 
 pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -293,12 +293,15 @@ pub(super) fn file_inline(
     anchor: ViewAnchor,
 ) -> El {
     let bytes = file_query(b, app, thread, path);
-    let language = Language::from_path(path);
     let path = path.to_owned();
     col()
         .min_w(0)
         .test_id("inline-file")
-        .child(quiet(path).px(8).text_overflow(TextOverflow::Ellipsis))
+        .child(
+            quiet(path.as_str())
+                .px(8)
+                .text_overflow(TextOverflow::Ellipsis),
+        )
         .child(loaded(bytes, "Loading file…", move |b, value| {
             let text = match file_text(value) {
                 Ok(text) => text,
@@ -320,7 +323,7 @@ pub(super) fn file_inline(
                 .skip((first - 1) as usize)
                 .take((last - first + 1) as usize)
                 .collect();
-            let painted = syntax::highlight_lines(&snippet, language);
+            let painted = source_lines(&snippet, source_language(&path));
             let rows = b.list_from((first..=last).zip(painted));
             let highlighted = anchor.clone();
             col()
@@ -335,16 +338,13 @@ pub(super) fn file_inline(
                         estimated_row_height: 23.0,
                         ..VirtualOptions::default()
                     },
-                    move |_, line, value| {
+                    move |b, line, value| {
                         let line = *line;
-                        let visual = numbered_line(
-                            app,
-                            line,
-                            bind(move |r| r.try_get(value).unwrap_or_default()),
-                        )
-                        .min_h(23)
-                        .px(8)
-                        .test_id(format!("inline-file-line-{line}"));
+                        let value = b.read(|r| r.try_get(value)).unwrap_or_default();
+                        let visual = numbered_line(app, line, value)
+                            .min_h(23)
+                            .px(8)
+                            .test_id(format!("inline-file-line-{line}"));
                         match highlighted {
                             ViewAnchor::Lines { start, end } if (start..=end).contains(&line) => {
                                 visual.bg(ColorToken::SurfaceSelected)
@@ -381,8 +381,7 @@ fn file_lines(
 ) -> El {
     let max = text.lines().count() as u64;
     let app = owner.app;
-    let language = Language::from_path(&path);
-    let painted = b.signal(syntax::highlight_lines(text, language));
+    let painted = Arc::new(source_lines(text, source_language(&path)));
     let initial = initial.clone();
     let selection_owner = owner.clone();
     let range = b.memo(move |r| {
@@ -399,6 +398,7 @@ fn file_lines(
     });
     let row_owner = owner.clone();
     let content = b.list_from((1..=max).map(|line| (line, ())));
+    let evidence = painted.clone();
     let scroll_id = "panel-file-content";
     b.watch(
         move |r| r.get(range).map(|(start, _)| start),
@@ -433,9 +433,10 @@ fn file_lines(
                             };
                             let from = (start - 1) as usize;
                             let to = end as usize;
-                            let excerpt = w.with(painted, |lines| {
-                                excerpt(lines[from..to].iter().map(|line| line.as_str()), 12 * 1024)
-                            });
+                            let excerpt = excerpt(
+                                evidence[from..to].iter().map(|line| line.as_str()),
+                                12 * 1024,
+                            );
                             owner.stage_text(
                                 w,
                                 ViewKind::File,
@@ -456,11 +457,7 @@ fn file_lines(
                 let line = *line;
                 let owner = row_owner.clone();
                 button_part(
-                    numbered_line(
-                        app,
-                        line,
-                        bind(move |r| r.with(painted, |lines| lines[(line - 1) as usize].clone())),
-                    ),
+                    numbered_line(app, line, painted[(line - 1) as usize].clone()),
                     ControlSize::Sm,
                     Variant::Ghost,
                 )

@@ -6,7 +6,7 @@ use std::{
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
-use octoii_daemon::launchd;
+use octoii_client::launchd;
 use octoii_ui::{
     BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination, theme::ThemeSettings,
 };

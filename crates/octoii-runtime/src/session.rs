@@ -2,6 +2,7 @@
 use std::{cell::RefCell, num::NonZeroU64, ops::Bound, rc::Rc};
 
 use bytes::Bytes;
+use octoii_client::TurnOutcome;
 use octoii_core::{
     agent::{
         AgentMachine, AgentPhase, AgentState, InboxItem, ThreadEvent, forward_inbox, submit_inbox,
@@ -26,11 +27,6 @@ use crate::{Error, ExecutionScope, Node, Result, runner::ThreadRunner};
 const SIGNALS: &[u8] = b"\x00siphon/signal/";
 const ALARMS: &[u8] = b"\x00siphon/alarm/";
 const OUTBOX: &[u8] = b"\x00siphon/outbox/";
-
-pub enum TurnOutcome {
-    Queued,
-    Complete(Vec<(u64, ThreadEvent)>),
-}
 
 pub struct OpenThread {
     pub summary: ThreadSummary,
@@ -578,9 +574,10 @@ impl SignalRouter for ProfileRouter<'_> {
 mod tests {
     use super::*;
     use crate::{
-        LocalProfile, NewThread, NodeConfig,
+        LocalProfile, NodeConfig,
         node::tests::{TestHost, call, message, models, response, words},
     };
+    use octoii_client::NewThread;
     use octoii_core::{
         agent::{ApprovalDecision, ApprovalResolution, ScriptCheckpoint, script_key},
         permissions::{Mode, Sandbox},

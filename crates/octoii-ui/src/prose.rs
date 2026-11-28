@@ -1,21 +1,24 @@
 use std::{
     path::{Component, Path},
-    sync::Arc,
+    rc::Rc,
+    sync::{Arc, LazyLock},
 };
 
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_markdown::{
-    BlockSlot, BlockSlotRenderer, CodeBlockStyle, CodeHighlighter, HeadingStyle, InlineCodeStyle,
-    LinkPillContent, LinkVariantRule, LinkVariantRules, MarkdownConfig, MarkdownRenderer,
-    MarkdownTheme, ParseOptions, StreamingEffects, TextRecognizer,
+    CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
+    LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,
+    StreamingEffects, TextRecognizer, default_directive,
 };
 use octoii_core::view::{CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor};
 
 use crate::{
     App,
-    design::code::markdown_code_block,
-    syntax::OctoiiCodeHighlighter,
+    design::{
+        code::{live_fence, static_fence},
+        keyed_by,
+    },
     theme::{ThemeSettings, WELL},
     thread::cards::{PeekTarget, inline_view_card, view_kind_glyph},
 };
@@ -97,8 +100,27 @@ pub(crate) fn provide(
     peek: Signal<Option<PeekTarget>>,
 ) {
     let thread: Arc<str> = thread.into();
-    let link_thread = thread.clone();
-    let pill_thread = thread.clone();
+    let link_thread = Arc::clone(&thread);
+    let presentation = Rc::new(ThreadProse {
+        app,
+        thread,
+        link: Box::new(move |w, event| activate_link(w, app, &link_thread, peek, event)),
+    });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let static_prose = Arc::new(ProseRenderer {
+        presentation: Rc::clone(&presentation),
+        source: ProseSource::Static,
+    });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let live = Arc::new(ProseRenderer {
+        presentation,
+        source: ProseSource::Live,
+    });
+    b.provide::<Arc<dyn MarkdownRenderer>>(static_prose);
+    b.provide(LiveProse(live));
+}
+
+static PILL_RULES: LazyLock<LinkVariantRules> = LazyLock::new(|| {
     let pill_style = Span {
         color: Some(ColorToken::Accent.into()),
         background: Some(ColorToken::Background.mix(ColorToken::Accent, 0.09)),
@@ -107,54 +129,122 @@ pub(crate) fn provide(
         padding_y: Some(1.0),
         ..Span::default()
     };
-    let pill_rules = LinkVariantRules::new(
+    LinkVariantRules::new(
         [VIEW_SCHEME, THREAD_SCHEME, FILE_SCHEME]
             .map(|scheme| LinkVariantRule::new(scheme, pill_style)),
     )
-    .expect("the Octoii link schemes fit a DFA");
-    let renderer = MarkdownConfig::chat()
-        .theme_with(move |r| r.with(app.appearance.prose_theme, |prose| prose.theme))
-        .parse_options(parse_options())
-        .text_recognizer(TextRecognizer::new().file_paths(recognize_workspace_path))
-        .link_variant_rules(pill_rules)
-        .link_pill_content(move |r, url| link_pill_content(r, app, &pill_thread, url))
-        .on_link(move |w, event| activate_link(w, app, &link_thread, peek, event))
-        .streaming_effects_with(move |r| {
-            if r.get(app.appearance.reduce_motion) {
-                StreamingEffects::None
-            } else {
-                StreamingEffects::Fade {
-                    duration_secs: 0.14,
-                }
-            }
-        });
-    // MarkdownConfig owns callbacks local to this UI scope.
-    #[allow(clippy::arc_with_non_send_sync)]
-    b.provide::<Arc<dyn MarkdownRenderer>>(Arc::new(renderer));
-    b.provide::<Arc<dyn BlockSlotRenderer>>(Arc::new(OctoiiSlotRenderer { app, thread }));
-    b.provide::<Arc<dyn CodeHighlighter>>(Arc::new(OctoiiCodeHighlighter));
+    .expect("the Octoii link schemes fit a DFA")
+});
+
+static WORKSPACE_PATHS: LazyLock<TextRecognizer> =
+    LazyLock::new(|| TextRecognizer::new().file_paths(recognize_workspace_path));
+
+pub(crate) fn provide_live(b: &mut BuildCx<'_>) {
+    let live = b.context::<LiveProse>().expect("thread prose");
+    b.provide(live.0);
 }
 
-struct OctoiiSlotRenderer {
+#[derive(Clone)]
+struct LiveProse(Arc<dyn MarkdownRenderer>);
+
+struct ThreadProse {
     app: App,
     thread: Arc<str>,
+    link: Box<LinkHandler>,
 }
 
-impl BlockSlotRenderer for OctoiiSlotRenderer {
-    fn render_slot(&self, b: &mut BuildCx<'_>, slot: &BlockSlot) -> Option<El> {
-        match slot {
-            BlockSlot::Directive { name, attrs, .. } => {
-                let CardRef::BlockView(id) = CardRef::from_directive(name, attrs)? else {
-                    return None;
-                };
-                Some(inline_view_card(b, self.app, &self.thread, &id))
+enum ProseSource {
+    Static,
+    Live,
+}
+
+struct ProseRenderer {
+    presentation: Rc<ThreadProse>,
+    source: ProseSource,
+}
+
+impl MarkdownRenderer for ProseRenderer {
+    fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
+        r.with(self.presentation.app.appearance.prose_theme, |prose| {
+            prose.theme
+        })
+    }
+
+    fn parse_options(&self) -> ParseOptions {
+        parse_options()
+    }
+
+    fn text_recognizer(&self) -> Option<&TextRecognizer> {
+        Some(&WORKSPACE_PATHS)
+    }
+
+    fn link_variant_rules(&self) -> Option<&LinkVariantRules> {
+        Some(&PILL_RULES)
+    }
+
+    fn link_pill_content(&self, r: &mut ReadCx<'_>, url: &str) -> Option<LinkPillContent> {
+        link_pill_content(r, self.presentation.app, &self.presentation.thread, url)
+    }
+
+    fn on_link(&self) -> Option<&LinkHandler> {
+        Some(&*self.presentation.link)
+    }
+
+    fn streaming_effects(&self, r: &mut ReadCx<'_>) -> StreamingEffects {
+        if r.get(self.presentation.app.appearance.reduce_motion) {
+            StreamingEffects::None
+        } else {
+            StreamingEffects::Fade {
+                duration_secs: 0.14,
             }
-            BlockSlot::Code { info, code, .. } => {
-                Some(markdown_code_block(b, self.app, &info.lang, *code))
-            }
-            _ => None,
         }
     }
+
+    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        let app = self.presentation.app;
+        match self.source {
+            ProseSource::Static => {
+                let Some(ast) = b.read(|r| block.read(r)) else {
+                    return el();
+                };
+                static_fence(b, app, ast)
+            }
+            ProseSource::Live => live_fence(b, app, block),
+        }
+    }
+
+    fn render_directive(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        let app = self.presentation.app;
+        match self.source {
+            ProseSource::Static => {
+                if let Some(CardRef::BlockView(id)) = b.read(|r| directive_ref(r, block)) {
+                    return inline_view_card(b, app, &self.presentation.thread, &id);
+                }
+                default_directive(block)
+            }
+            ProseSource::Live => {
+                let thread = Arc::clone(&self.presentation.thread);
+                let reference = block.clone();
+                let fallback = block.clone();
+                col().min_w(0).child(keyed_by(
+                    "view-directive",
+                    move |r| directive_ref(r, &reference),
+                    move |b, card| match card {
+                        Some(CardRef::BlockView(id)) => inline_view_card(b, app, &thread, id),
+                        _ => default_directive(&fallback),
+                    },
+                ))
+            }
+        }
+    }
+}
+
+fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<CardRef> {
+    let ast = block.read(r)?;
+    let Kind::Directive { name, attrs, .. } = &ast.kind else {
+        return None;
+    };
+    CardRef::from_directive(name, attrs)
 }
 
 fn link_pill_content(

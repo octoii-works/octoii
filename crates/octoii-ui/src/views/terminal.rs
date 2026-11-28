@@ -16,8 +16,12 @@ use crate::{
 
 pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let thread = Arc::<str>::from(thread);
+    let owner = thread.clone();
     let live = b.context::<ThreadLiveHub>().expect("thread live hub");
     let rows = b.derive_list(move |r| {
+        if !live.owns(r, &owner) {
+            return Vec::new();
+        }
         let mut ids = r.keys(live.terminals);
         ids.sort_unstable();
         ids.into_iter().map(|id| (id.clone(), id)).collect()
@@ -82,7 +86,7 @@ fn snapshot_text(source: Option<&TerminalStreamState>, clear_at: u64) -> String 
 
 pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     let app = owner.app;
-    let source = terminal_source(b, id);
+    let source = terminal_source(b, &owner.thread, id);
     let terminal = owner.clone();
     let state = b.memo(move |r| {
         let state = app
@@ -194,8 +198,8 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
         .child(terminal_output(viewport(), rows, "panel-terminal"))
 }
 
-pub(super) fn terminal_inline(b: &mut BuildCx<'_>, id: &str) -> El {
-    let source = terminal_source(b, id);
+pub(super) fn terminal_inline(b: &mut BuildCx<'_>, thread: &str, id: &str) -> El {
+    let source = terminal_source(b, thread, id);
     let rows = terminal_rows(b, move |r| TerminalInput::Live(r.get(source), 0));
     let body = col()
         .min_w(0)
@@ -204,10 +208,21 @@ pub(super) fn terminal_inline(b: &mut BuildCx<'_>, id: &str) -> El {
     terminal_output(body, rows, "inline-terminal")
 }
 
-fn terminal_source(b: &mut BuildCx<'_>, id: &str) -> Memo<Option<TerminalStreamState>> {
+fn terminal_source(
+    b: &mut BuildCx<'_>,
+    thread: &str,
+    id: &str,
+) -> Memo<Option<TerminalStreamState>> {
     let live = b.context::<ThreadLiveHub>().expect("thread live hub");
     let live_row = b.row_signal(live.terminals, id.to_owned());
-    b.memo(move |r| r.try_get(live_row))
+    let thread = thread.to_owned();
+    b.memo(move |r| {
+        if live.owns(r, &thread) {
+            r.try_get(live_row)
+        } else {
+            None
+        }
+    })
 }
 
 fn terminal_output(body: El, rows: ReadList<u64, String>, id: &'static str) -> El {

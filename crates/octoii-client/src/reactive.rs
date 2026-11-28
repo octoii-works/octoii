@@ -10,15 +10,10 @@ use octoii_core::{
     schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
     view::{ArtifactManifest, DurableView},
 };
-use octoii_tunnel::{Path, PeerId, Via};
 use serde::{Deserialize, Serialize};
-use siphon_db::{DerivedIndex, GcsParams, KeyDiff, KeyRange, ScopeReader, ScopeSnapshot};
-use siphon_store::{
-    AuthVerifier, ChunkStore, RefStore, RefWatch, ScopeKeyResolver, SignedRefHead, WatchFilter,
-};
+use siphon_db::{DerivedIndex, GcsParams, KeyDiff};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -38,108 +33,18 @@ pub struct CatalogProjection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerPath {
-    #[serde(with = "WireVia")]
-    pub via: Via,
-    pub rtt_ms: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "Via")]
-enum WireVia {
+pub enum PeerRoute {
     Direct,
     Ice,
     Relay,
 }
 
-impl From<Path> for PeerPath {
-    fn from(path: Path) -> Self {
-        Self {
-            via: path.via,
-            rtt_ms: u64::try_from(path.rtt.as_millis()).unwrap_or(u64::MAX),
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPath {
+    pub via: PeerRoute,
+    pub rtt_ms: u64,
 }
 
-pub(crate) struct PeerPathBindings {
-    store: ReactiveStore,
-    watches: Mutex<PathWatches>,
-    alive: watch::Sender<()>,
-}
-
-#[derive(Default)]
-struct PathWatches {
-    next: u64,
-    peers: BTreeMap<String, BTreeMap<u64, Option<PeerPath>>>,
-}
-
-impl PeerPathBindings {
-    pub(crate) fn new(store: ReactiveStore) -> Self {
-        Self {
-            store,
-            watches: Mutex::default(),
-            alive: watch::channel(()).0,
-        }
-    }
-
-    pub(crate) fn watch(self: &Arc<Self>, peer: PeerId, mut paths: watch::Receiver<Option<Path>>) {
-        let peer = hex::encode(peer.as_bytes());
-        let id = {
-            let mut watches = self.watches.lock().expect("peer path watch lock");
-            let id = watches.next;
-            watches.next += 1;
-            let current = (*paths.borrow_and_update()).map(PeerPath::from);
-            let sessions = watches.peers.entry(peer.clone()).or_default();
-            sessions.insert(id, current);
-            self.store.set_peer_path(&peer, latest_path(sessions));
-            id
-        };
-        let binding = Arc::downgrade(self);
-        let mut alive = self.alive.subscribe();
-        tokio::spawn(async move {
-            loop {
-                let update = tokio::select! {
-                    _ = alive.changed() => return,
-                    update = paths.changed() => update,
-                };
-                let Some(binding) = binding.upgrade() else {
-                    return;
-                };
-                let mut watches = binding.watches.lock().expect("peer path watch lock");
-                let sessions = watches.peers.get_mut(&peer).expect("registered peer watch");
-                if update.is_ok() {
-                    sessions.insert(id, (*paths.borrow_and_update()).map(PeerPath::from));
-                    binding.store.set_peer_path(&peer, latest_path(sessions));
-                } else {
-                    sessions.remove(&id);
-                    binding.store.set_peer_path(&peer, latest_path(sessions));
-                    if sessions.is_empty() {
-                        watches.peers.remove(&peer);
-                    }
-                    return;
-                }
-            }
-        });
-    }
-}
-
-impl Drop for PeerPathBindings {
-    fn drop(&mut self) {
-        let watches = self.watches.get_mut().expect("peer path watch lock");
-        for peer in watches.peers.keys() {
-            self.store.set_peer_path(peer, None);
-        }
-    }
-}
-
-fn latest_path(sessions: &BTreeMap<u64, Option<PeerPath>>) -> Option<PeerPath> {
-    sessions.values().rev().find_map(|path| *path)
-}
-
-/// Persistent append-only text buffer with O(1) clone and O(1) token append.
-///
-/// Each appended delta links onto the previous tail via a single `Arc`, so
-/// streaming thousands of tokens never re-copies accumulated text.
 #[derive(Clone, Default)]
 pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
@@ -196,7 +101,7 @@ impl ReactiveStore {
         Arc::clone(&self.updates.borrow())
     }
 
-    pub(crate) fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
+    pub fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
         self.updates.send_if_modified(|projection| {
             if projection.catalog.peer_paths.get(peer).copied() == path {
                 return false;
@@ -253,12 +158,7 @@ impl ReactiveStore {
             {
                 return Ok(false);
             }
-            let projection = Arc::make_mut(projection);
-            projection.threads.remove(thread);
-            projection.focused_views.remove(thread);
-            if foreground {
-                projection.foreground = None;
-            }
+            Arc::make_mut(projection).forget_thread(thread);
             Ok(true)
         })
     }
@@ -270,16 +170,30 @@ impl ReactiveStore {
                     return Ok(false);
                 }
 
-                let mut catalog = Arc::clone(&projection.catalog);
+                let previous = Arc::clone(&projection.catalog);
+                let mut catalog = Arc::clone(&previous);
                 Arc::make_mut(&mut catalog).apply(diffs)?;
                 let mut index = self
                     .catalog_index
                     .lock()
-                    .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
+                    .map_err(|_| Error::Projection("catalog index lock poisoned"))?;
                 for diff in diffs {
                     index.apply(diff);
                 }
-                Arc::make_mut(projection).catalog = catalog;
+                let projection = Arc::make_mut(projection);
+                for diff in diffs {
+                    if let Some(id) = diff
+                        .key()
+                        .strip_prefix(THREADS)
+                        .and_then(|key| str::from_utf8(key).ok())
+                        && let Some(thread) = previous.threads.get(id)
+                        && catalog.threads.get(id).map(|current| current.scope_id)
+                            != Some(thread.scope_id)
+                    {
+                        projection.forget_thread(id);
+                    }
+                }
+                projection.catalog = catalog;
                 Ok(true)
             }
             Source::Thread(id) => {
@@ -300,7 +214,7 @@ impl ReactiveStore {
         let index = self
             .catalog_index
             .lock()
-            .map_err(|_| Error::Extension("catalog index lock poisoned".into()))?;
+            .map_err(|_| Error::Projection("catalog index lock poisoned"))?;
         index
             .search(query)
             .into_iter()
@@ -308,98 +222,15 @@ impl ReactiveStore {
             .map(|value| Ok(decode(value)?))
             .collect()
     }
+}
 
-    pub async fn bind_catalog<C, R, A, K>(&self, reader: &ScopeReader<C, R, A, K>) -> Result<()>
-    where
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-    {
-        self.prepare_catalog_binding(reader).await?.await
-    }
-
-    /// Publish the initial catalog and return the future that owns its subscription.
-    pub(crate) async fn prepare_catalog_binding<'a, C, R, A, K>(
-        &'a self,
-        reader: &'a ScopeReader<C, R, A, K>,
-    ) -> Result<impl Future<Output = Result<()>> + 'a>
-    where
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-    {
-        let mut binding = ScopeBinding::new(reader).await?;
-        let diffs = binding.initial_diffs().await?;
-        let mut catalog = CatalogProjection::default();
-        catalog.apply(&diffs)?;
-        let mut index = catalog_index();
-        for diff in &diffs {
-            index.apply(diff);
+impl Projection {
+    fn forget_thread(&mut self, thread: &str) {
+        self.threads.remove(thread);
+        self.focused_views.remove(thread);
+        if self.foreground.as_deref() == Some(thread) {
+            self.foreground = None;
         }
-        self.change(|projection| {
-            *self
-                .catalog_index
-                .lock()
-                .map_err(|_| Error::Extension("catalog index lock poisoned".into()))? = index;
-            catalog.peer_paths = projection.catalog.peer_paths.clone();
-            Arc::make_mut(projection).catalog = Arc::new(catalog);
-            Ok(true)
-        })?;
-
-        Ok(async move {
-            while let Some(head) = binding.heads.recv().await {
-                self.durable(&Source::Catalog, &binding.diffs_at(head).await?)?;
-            }
-            Ok(())
-        })
-    }
-
-    pub async fn bind_thread<C, R, A, K>(
-        &self,
-        thread: &str,
-        reader: &ScopeReader<C, R, A, K>,
-    ) -> Result<()>
-    where
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-    {
-        self.prepare_thread_binding(thread, reader).await?.await
-    }
-
-    /// Publish the initial thread and return the future that watches scope commits.
-    pub(crate) async fn prepare_thread_binding<'a, C, R, A, K>(
-        &'a self,
-        thread: &str,
-        reader: &'a ScopeReader<C, R, A, K>,
-    ) -> Result<impl Future<Output = Result<()>> + 'a + use<'a, C, R, A, K>>
-    where
-        C: ChunkStore,
-        R: RefStore,
-        A: AuthVerifier,
-        K: ScopeKeyResolver,
-    {
-        let mut binding = ScopeBinding::new(reader).await?;
-        let diffs = binding.initial_diffs().await?;
-        let mut initial = ThreadProjection::default();
-        initial.apply(thread_records(&diffs))?;
-        self.change(|projection| {
-            Arc::make_mut(projection)
-                .threads
-                .insert(thread.into(), Arc::new(initial));
-            Ok(true)
-        })?;
-
-        let source = Source::Thread(thread.to_owned());
-        Ok(async move {
-            while let Some(head) = binding.heads.recv().await {
-                self.durable(&source, &binding.diffs_at(head).await?)?;
-            }
-            Ok(())
-        })
     }
 }
 
@@ -558,66 +389,6 @@ impl ThreadProjection {
     }
 }
 
-struct ScopeBinding<'a, C, R, A, K> {
-    reader: &'a ScopeReader<C, R, A, K>,
-    snapshot: ScopeSnapshot,
-    heads: RefWatch,
-}
-
-pub(crate) async fn initial_diffs<C, R, A, K>(
-    reader: &ScopeReader<C, R, A, K>,
-    snapshot: &ScopeSnapshot,
-) -> Result<Vec<KeyDiff>>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-{
-    Ok(reader
-        .range(snapshot, KeyRange::default())
-        .await?
-        .into_iter()
-        .map(|(key, value)| KeyDiff::Put { key, value })
-        .collect())
-}
-
-impl<'a, C, R, A, K> ScopeBinding<'a, C, R, A, K>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-{
-    async fn new(reader: &'a ScopeReader<C, R, A, K>) -> Result<Self> {
-        let heads = reader.refs().watch_refs(WatchFilter::Scope(reader.id()));
-        let snapshot = reader.snapshot().await?;
-        Ok(Self {
-            reader,
-            snapshot,
-            heads,
-        })
-    }
-
-    async fn initial_diffs(&self) -> Result<Vec<KeyDiff>> {
-        initial_diffs(self.reader, &self.snapshot).await
-    }
-
-    async fn diffs_at(&mut self, head: SignedRefHead) -> Result<Vec<KeyDiff>> {
-        if self
-            .snapshot
-            .head()
-            .is_some_and(|previous| (head.epoch, head.seq) <= (previous.epoch, previous.seq))
-        {
-            return Ok(Vec::new());
-        }
-        let next = self.reader.snapshot_at(Some(head)).await?;
-        let diffs = self.reader.diff(&self.snapshot, &next).await?;
-        self.snapshot = next;
-        Ok(diffs)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +400,6 @@ mod tests {
         schema::{Audience, encode, event_key, view_key},
         view::{ViewPayload, ViewTarget},
     };
-    use std::time::Duration;
 
     fn put(key: impl Into<Bytes>, record: &impl serde::Serialize) -> KeyDiff {
         KeyDiff::Put {
@@ -651,79 +421,6 @@ mod tests {
             .durable(&source, &[KeyDiff::Delete { key: event_key(2) }, event(5)])
             .unwrap();
         assert_eq!(store.snapshot().threads["thread"].history_revision, 2);
-    }
-
-    #[tokio::test]
-    async fn peer_path_changes_share_threads_and_prefer_the_latest_live_session() {
-        let store = ReactiveStore::default();
-        store
-            .durable(
-                &Source::Thread("thread".into()),
-                &[put(STATE, &AgentState::default())],
-            )
-            .unwrap();
-        let bindings = Arc::new(PeerPathBindings::new(store.clone()));
-        let peer = octoii_tunnel::Keypair::generate().peer_id();
-        let key = hex::encode(peer.as_bytes());
-        let path = |via, ms| Path {
-            via,
-            rtt: Duration::from_millis(ms),
-        };
-        let (original, paths) = watch::channel(Some(path(Via::Relay, 25)));
-        bindings.watch(peer, paths);
-        let mut updates = store.subscribe();
-        let initial = store.snapshot();
-        assert_eq!(
-            initial.catalog.peer_paths[&key],
-            PeerPath {
-                via: Via::Relay,
-                rtt_ms: 25
-            }
-        );
-
-        original.send_replace(Some(path(Via::Ice, 8)));
-        tokio::time::timeout(Duration::from_secs(2), updates.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let updated = store.snapshot();
-        assert_eq!(
-            updated.catalog.peer_paths[&key],
-            PeerPath {
-                via: Via::Ice,
-                rtt_ms: 8
-            }
-        );
-        assert!(!Arc::ptr_eq(&initial.catalog, &updated.catalog));
-        assert!(Arc::ptr_eq(
-            &initial.threads["thread"],
-            &updated.threads["thread"]
-        ));
-
-        let (replacement, paths) = watch::channel(Some(path(Via::Direct, 3)));
-        bindings.watch(peer, paths);
-        let current = updates.borrow_and_update().clone();
-        original.send_replace(Some(path(Via::Relay, 50)));
-        drop(original);
-        tokio::task::yield_now().await;
-        assert!(Arc::ptr_eq(&current, &store.snapshot()));
-        assert_eq!(
-            current.catalog.peer_paths[&key],
-            PeerPath {
-                via: Via::Direct,
-                rtt_ms: 3
-            }
-        );
-
-        drop(replacement);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            updates.wait_for(|projection| projection.catalog.peer_paths.is_empty()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(store.snapshot().catalog.peer_paths.is_empty());
     }
 
     #[test]
@@ -853,62 +550,6 @@ mod tests {
         assert_eq!(thread.active_window_start, 0);
         assert!(thread.events.is_empty());
         assert!(thread.views.is_empty());
-    }
-
-    #[tokio::test]
-    async fn prepared_binding_projects_initial_data_and_consumes_queued_changes() {
-        use crate::{LocalProfile, NewThread};
-        use siphon_store::Durability;
-
-        let directory = tempfile::tempdir().unwrap();
-        let profile = LocalProfile::init(directory.path()).await.unwrap();
-        let summary = profile
-            .create_thread(NewThread {
-                title: "Initial".into(),
-                model: "test".into(),
-                workspace: None,
-                mode: Mode::Default,
-            })
-            .await
-            .unwrap();
-        let scope = profile.scope(summary.scope_id).unwrap();
-        let store = ReactiveStore::default();
-        let mut updates = store.subscribe();
-        {
-            let binding = store
-                .prepare_thread_binding(&summary.id, scope.reader())
-                .await
-                .unwrap();
-            let mut metadata = store.snapshot().threads[&summary.id].meta.clone().unwrap();
-            assert_eq!(metadata.title, "Initial");
-            metadata.title = "Updated".into();
-            let mut tx = scope.begin().await.unwrap();
-            let at = profile.commit_time(tx.snapshot()).unwrap();
-            tx.put(META, encode(&metadata).unwrap());
-            scope.commit(tx, at, Durability::FullSync).await.unwrap();
-
-            let observe = async {
-                loop {
-                    let snapshot = updates.borrow_and_update().clone();
-                    let thread = &snapshot.threads[&summary.id];
-                    if thread.meta.as_ref() == Some(&metadata) {
-                        break;
-                    }
-                    updates.changed().await.unwrap();
-                }
-            };
-            tokio::select! {
-                result = binding => panic!("binding ended before projection converged: {result:?}"),
-                result = tokio::time::timeout(Duration::from_secs(5), observe) => result.unwrap(),
-            }
-        }
-        store.focus_thread(Some(summary.id.clone())).unwrap();
-        store.focus_view(summary.id.clone(), "view".into()).unwrap();
-        store.remove_thread(&summary.id).unwrap();
-        let removed = store.snapshot();
-        assert!(!removed.threads.contains_key(&summary.id));
-        assert!(!removed.focused_views.contains_key(&summary.id));
-        assert!(removed.foreground.is_none());
     }
 
     #[test]

@@ -10,8 +10,8 @@ use octara_kit::{
     headless::DisclosureState, icon_button, parts::button_part, popover, separator, text_area,
     text_field,
 };
+use octoii_client::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
 use octoii_core::view::{ViewAnchor, ViewKind};
-use octoii_runtime::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
 
 use super::{
     ViewOwner, committed_generation, diff_id, loaded, prefix, preview_viewport, query,
@@ -20,11 +20,11 @@ use super::{
 use crate::{
     App,
     design::{
+        code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
         popups::{picker_option, picker_popup},
         surface::picker_trigger,
     },
     panel::TabKey,
-    syntax::{self, Language},
     theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, WELL},
 };
 
@@ -506,14 +506,18 @@ fn paint_diff(file: &DiffFile) -> Vec<Rich> {
         .iter()
         .map(|line| line.text.len() + 1)
         .sum::<usize>();
-    let language = if size <= syntax::HIGHLIGHT_BYTE_LIMIT {
-        Language::from_path(&file.path)
-    } else {
-        Language::Plain
-    };
+    let language = source_language(&file.path);
     file.lines
         .iter()
-        .map(|line| syntax::highlight(&line.text, language))
+        .map(|line| {
+            if size <= SOURCE_PREVIEW_BYTES
+                && let Some(mut painted) = paint_source(&line.text, language)
+                && painted.len() == 1
+            {
+                return painted.remove(0);
+            }
+            Rich::from(line.text.as_str())
+        })
         .collect()
 }
 

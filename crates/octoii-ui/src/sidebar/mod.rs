@@ -7,8 +7,8 @@ use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{PopupOptions, icon_button, popover, search_field};
+use octoii_client::reactive::CatalogProjection;
 use octoii_core::catalog::ThreadSummary;
-use octoii_runtime::reactive::CatalogProjection;
 
 use crate::{
     App, Section,

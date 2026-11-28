@@ -69,6 +69,7 @@ impl App {
             );
             w.set(self.composer.new_thread.mode, Mode::Default);
         }
+        w.set_if_changed(self.layout.peek, None);
         w.set(self.layout.current, None);
         w.set(self.layout.panel_open, false);
         w.set(self.layout.panel_filled, false);
@@ -87,6 +88,7 @@ impl App {
             })
         });
         w.set(self.composer.text, draft);
+        w.set_if_changed(self.layout.peek, None);
         w.set(self.layout.current, Some(id.to_owned()));
         self.open_selection(w, id);
     }
@@ -105,7 +107,7 @@ impl App {
                     .threads
                     .get(&id)
                     .and_then(|thread| thread.meta.clone());
-                Ok::<_, octoii_runtime::Error>((id, meta))
+                Ok::<_, octoii_client::Error>((id, meta))
             },
             move |w, (id, meta)| {
                 if w.get(app.layout.current).as_deref() == Some(&id)

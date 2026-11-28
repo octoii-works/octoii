@@ -1,3 +1,4 @@
+use octoii_client::profile::{CODEC, PADDING, SUITE, ScopeVerifier};
 use std::sync::Arc;
 
 use octoii_edge::{EdgeSyncClient, HubCoordinatedRefStore, HubCredential};
@@ -5,10 +6,7 @@ use siphon_db::{BlobCap, Scope, ScopeConfig};
 use siphon_store::{DynRefStore, EncryptedChunkAccess, Permission, PersonalMembership, ScopeId};
 use siphon_tokio::{TokioPackStore, TokioWorkPool};
 
-use crate::{
-    Error, LocalProfile, Result,
-    membership::{CODEC, PADDING, SUITE, ScopeVerifier},
-};
+use crate::{Error, LocalProfile, Result};
 
 pub(crate) type ExecutionScope<R = DynRefStore> =
     Scope<TokioPackStore, R, ScopeVerifier, PersonalMembership, TokioWorkPool>;

@@ -4,23 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii v2 pure-Rust CLI directly over local Siphon PackStore."
+description = "Octoii CLI for the resident daemon and local read-only profile."
 
 [dependencies]
 clap.workspace = true
 hex = "0.4"
+octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-daemon.workspace = true
 octoii-runtime.workspace = true
-octoii-edge.workspace = true
-octoii-ext-std.workspace = true
-reqwest.workspace = true
 rpassword = "7"
 serde_json.workspace = true
-siphon-db.workspace = true
-siphon-durable.workspace = true
-siphon-store.workspace = true
-siphon-tokio.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -28,6 +22,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 octoii-ai.workspace = true
+siphon-db.workspace = true
+siphon-store.workspace = true
 tempfile = "3"
 
 [[bin]]

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use octoii_client::{PeerTunnelConfig, TurnOutcome};
 use octoii_core::{
     agent::{InboxItem, submit_inbox},
     catalog::{McpConfig, ThreadSummary},
@@ -22,7 +23,7 @@ use tokio::{
 
 use super::{Node, ThreadWork};
 use crate::{
-    Error, ExecutionScope, PeerTunnelConfig, Result, TurnOutcome,
+    Error, ExecutionScope, Result,
     session::{ThreadSession, expired_local_lease, inspect_work},
 };
 

@@ -23,7 +23,7 @@ use octoii_core::{
     schema::STATE,
 };
 use rand::{RngCore, rngs::OsRng};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeConfig, ScopeSnapshot};
 use siphon_durable::Clock;
 use siphon_store::{
@@ -35,19 +35,16 @@ use tokio::sync::Mutex;
 
 use crate::{Error, Result, remote::TunnelState};
 
-use crate::membership::{CODEC, Identity, Membership, PADDING, SUITE};
-pub use crate::membership::{DeviceGrant, DeviceRequest, ScopeAuthority, ScopeVerifier};
+use crate::membership::{Membership, create_identity};
+use octoii_client::{
+    NewThread,
+    profile::{
+        CODEC, DeviceGrant, DeviceRequest, Identity, PADDING, SUITE, ScopeAuthority, ScopeVerifier,
+    },
+};
 
 pub type LocalScope =
     Scope<TokioPackStore, TokioPackStore, ScopeVerifier, PersonalMembership, TokioWorkPool>;
-
-#[derive(Deserialize, Serialize)]
-pub struct NewThread {
-    pub title: String,
-    pub model: String,
-    pub workspace: Option<PathBuf>,
-    pub mode: octoii_core::permissions::Mode,
-}
 
 pub struct LocalProfile {
     directory: PathBuf,
@@ -64,7 +61,7 @@ pub struct LocalProfile {
 impl LocalProfile {
     pub async fn init(path: &Path) -> Result<Self> {
         let store = create_store(path).await?;
-        let identity = Identity::create(path)?;
+        let identity = create_identity(path)?;
         Membership::create_owner(path, &identity)?;
         let profile = Self::from_store(path, store, identity)?;
         if profile.roster(profile.catalog().id())?.devices[&profile.device_id()]
@@ -85,7 +82,7 @@ impl LocalProfile {
     fn from_store(path: &Path, store: TokioPackStore, identity: Identity) -> Result<Self> {
         let directory = path.canonicalize()?;
         let membership = Membership::load(&directory)?;
-        let catalog_id = catalog_scope_id(membership.authority_id());
+        let catalog_id = catalog_scope_id(membership.data.authority_id());
         let scope = membership.authority_for(catalog_id, catalog_id, &identity)?;
         let cache = Arc::new(NodeCache::new(16 * 1024 * 1024));
         let catalog = open_scope(&store, &identity, scope, Arc::clone(&cache))?;
@@ -104,7 +101,7 @@ impl LocalProfile {
 
     pub fn device_request(path: &Path, name: String) -> Result<DeviceRequest> {
         create_private_directory(path)?;
-        Identity::create(path)?.request(name)
+        Ok(create_identity(path)?.request(name)?)
     }
 
     pub async fn join(path: &Path, grant: DeviceGrant, authority: DeviceId) -> Result<Self> {
@@ -153,7 +150,7 @@ impl LocalProfile {
     }
 
     pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
-        self.membership.current_rosters()
+        Ok(self.membership.data.current_rosters()?)
     }
 
     pub(crate) fn signed_catalog_roster(&self) -> Result<DeviceRoster> {
@@ -187,7 +184,7 @@ impl LocalProfile {
     }
 
     pub fn authority_id(&self) -> DeviceId {
-        self.membership.authority_id()
+        self.membership.data.authority_id()
     }
 
     pub fn roster(&self, id: ScopeId) -> Result<DeviceRoster> {
@@ -521,7 +518,7 @@ impl LocalProfile {
     }
 
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
-        crate::services::read_mcp_servers(self.catalog().reader()).await
+        Ok(octoii_client::records::read_mcp_servers(self.catalog().reader()).await?)
     }
 
     pub async fn preferences(&self) -> Result<Preferences> {
@@ -588,7 +585,7 @@ impl LocalProfile {
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
-        let current = self.membership.current(self.catalog().id())?;
+        let current = self.membership.data.current(self.catalog().id())?;
         let mut devices = self.catalog_values::<DeviceProfile>(DEVICES).await?;
         devices.retain(|device| current.devices.contains_key(&device.id));
         Ok(devices)
@@ -987,6 +984,55 @@ mod tests {
             Err(Error::InvalidEnrollment(
                 "the grant rolls back a trusted roster history"
             ))
+        ));
+    }
+
+    use octoii_client::{ReadProfile, profile::MEMBERSHIP_FILE};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn roster_cache_observes_atomic_replacements() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        let catalog = reader.catalog_id();
+        let joining = tempfile::tempdir().unwrap();
+        let request =
+            LocalProfile::device_request(joining.path(), "Joining device".into()).unwrap();
+        let original = reader.roster(catalog).unwrap();
+        assert!(!original.devices.contains_key(&request.device));
+
+        profile.add_device(&request).await.unwrap();
+        assert!(
+            reader
+                .roster(catalog)
+                .unwrap()
+                .devices
+                .contains_key(&request.device)
+        );
+        profile.revoke_device(request.device).await.unwrap();
+        let revoked = reader.roster(catalog).unwrap();
+        assert!(!revoked.devices.contains_key(&request.device));
+        assert!(revoked.key_epoch > original.key_epoch);
+
+        let path = directory.path().join(MEMBERSHIP_FILE);
+        let original = fs::metadata(&path).unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        replacement.as_file().set_len(original.len()).unwrap();
+        replacement
+            .as_file()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        replacement.persist(&path).unwrap();
+        let changed = fs::metadata(&path).unwrap();
+        assert_eq!(changed.len(), original.len());
+        assert_eq!(changed.modified().unwrap(), original.modified().unwrap());
+        assert_ne!(changed.ino(), original.ino());
+        assert!(matches!(
+            reader.roster(catalog),
+            Err(octoii_client::Error::Json(_))
         ));
     }
 }

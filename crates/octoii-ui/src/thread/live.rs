@@ -1,16 +1,22 @@
 //! Live presentation for the selected thread, shared by the transcript and its views.
 
-use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use octara::{
     prelude::*,
     runtime::{TextStreamError, TextStreamOp, TextStreamSink},
 };
+use octoii_client::{Error, RuntimeHandle};
 use octoii_core::stream::{
     LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription, TERMINAL_BUFFER_LIMIT,
     TerminalTail,
 };
-use octoii_runtime::{Error, RuntimeHandle};
 
 use crate::App;
 
@@ -57,6 +63,7 @@ impl From<TerminalTail> for TerminalStreamState {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadLiveHub {
+    thread: Signal<Option<String>>,
     pub(super) text_buffer: TextBuffer,
     pub(super) reasoning_buffer: TextBuffer,
     pub(super) text_finished: Signal<bool>,
@@ -108,6 +115,11 @@ struct LiveIngress {
     reasoning: TextIngress,
 }
 
+struct SubscriptionState {
+    active: Cell<Option<Position>>,
+    ingress: RefCell<LiveIngress>,
+}
+
 impl ThreadLiveHub {
     fn new(b: &mut BuildCx<'_>, capacity: usize) -> (Self, LiveIngress) {
         let text_buffer = b.text_buffer(String::new());
@@ -117,6 +129,7 @@ impl ThreadLiveHub {
         let has_reasoning = b.memo(move |r| r.with_text(reasoning_buffer, |text| !text.is_empty()));
         let tools = b.list();
         let hub = Self {
+            thread: b.signal(None),
             text_buffer,
             reasoning_buffer,
             text_finished,
@@ -137,82 +150,128 @@ impl ThreadLiveHub {
         (hub, ingress)
     }
 
-    pub(crate) fn bind(
-        b: &mut BuildCx<'_>,
+    pub(crate) fn bind(b: &mut BuildCx<'_>, app: App, runtime: RuntimeHandle) -> Self {
+        let (hub, ingress) = Self::new(b, 256);
+        let state = Rc::new(SubscriptionState {
+            active: Cell::new(None),
+            ingress: RefCell::new(ingress),
+        });
+        let committed = b.memo(move |r| {
+            r.get(app.layout.current)
+                .and_then(|id| app.data.thread(r, &id))
+                .map(|thread| Position {
+                    generation: thread.committed_generation,
+                    sequence: thread.committed_watermark,
+                })
+                .unwrap_or_default()
+        });
+        let visible = Rc::clone(&state);
+        b.watch(
+            move |r| r.get(committed),
+            move |w, committed, _| hub.reconcile_turn(w, &visible.active, *committed),
+        );
+        let mut subscription = None;
+        b.watch(
+            move |r| r.get(app.layout.current),
+            move |w, thread, _| {
+                if let Some(task) = subscription.take() {
+                    w.cancel_task(task);
+                    state.active.set(None);
+                    hub.finish_turn(w);
+                    w.reconcile_list(hub.terminals, Vec::new());
+                }
+                w.set_if_changed(hub.thread, thread.clone());
+                let Some(thread) = thread.clone() else { return };
+                let state = Rc::clone(&state);
+                let runtime = runtime.clone();
+                subscription = Some(w.spawn("Thread live stream", move |task| {
+                    hub.receive(task, app, runtime, thread, committed, state)
+                }));
+            },
+        );
+        hub
+    }
+
+    async fn receive(
+        self,
+        task: TaskCx,
         app: App,
         runtime: RuntimeHandle,
         thread: String,
-    ) -> Self {
-        let (hub, mut ingress) = Self::new(b, 256);
-        let projection = b.row_signal(app.data.threads, thread.clone());
-        let committed = b.memo(move |r| {
-            r.try_with(projection, |thread| Position {
-                generation: thread.committed_generation,
-                sequence: thread.committed_watermark,
-            })
-            .unwrap_or_default()
-        });
-        let active = Rc::new(Cell::new(None));
-        let visible = Rc::clone(&active);
-        b.watch(
-            move |r| r.get(committed),
-            move |w, committed, _| hub.reconcile_turn(w, &visible, *committed),
-        );
-        b.spawn("Thread live stream", move |task| async move {
-            loop {
-                let LiveSubscription {
-                    snapshot,
-                    mut receiver,
-                } = match runtime.subscribe_live(&thread).await {
-                    Ok(subscription) => subscription,
-                    Err(Error::RuntimeStopped | Error::UnknownThread(_)) => return,
-                    Err(Error::DaemonUnavailable(_) | Error::Io(_)) => {
-                        task.sleep(RETRY_DELAY).await;
-                        continue;
-                    }
-                    Err(error) => {
-                        task.write(|w| app.report(w, error));
-                        return;
-                    }
+        committed: Memo<Position>,
+        state: Rc<SubscriptionState>,
+    ) {
+        loop {
+            let LiveSubscription {
+                snapshot,
+                mut receiver,
+            } = match runtime.subscribe_live(&thread).await {
+                Ok(subscription) => subscription,
+                Err(Error::RuntimeStopped | Error::UnknownThread(_)) => return,
+                Err(Error::DaemonUnavailable(_) | Error::Io(_)) => {
+                    task.sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(error) => {
+                    task.write(|w| app.report(w, error));
+                    return;
+                }
+            };
+            let mut sequence = snapshot.sequence;
+            let bus_commit = Position {
+                generation: snapshot.committed_generation,
+                sequence: snapshot.committed_watermark,
+            };
+            if !matches!(
+                task.write(|w| {
+                    let durable = w.get(committed);
+                    self.seed(
+                        w,
+                        &state.active,
+                        snapshot,
+                        durable,
+                        bus_commit,
+                        &mut state.ingress.borrow_mut(),
+                    )
+                }),
+                Some(Ok(()))
+            ) {
+                return;
+            }
+            let stopped = loop {
+                let envelope = match receiver.recv_envelope().await {
+                    Ok(envelope) if envelope.sequence > sequence => envelope,
+                    Ok(_) => continue,
+                    Err(error) => break error,
                 };
-                let mut sequence = snapshot.sequence;
-                let bus_commit = Position {
-                    generation: snapshot.committed_generation,
-                    sequence: snapshot.committed_watermark,
-                };
+                sequence = envelope.sequence;
                 if !matches!(
                     task.write(|w| {
                         let durable = w.get(committed);
-                        hub.seed(w, &active, snapshot, durable, bus_commit, &mut ingress)
+                        self.apply(
+                            w,
+                            &state.active,
+                            envelope,
+                            durable,
+                            bus_commit,
+                            &mut state.ingress.borrow_mut(),
+                        )
                     }),
                     Some(Ok(()))
                 ) {
                     return;
                 }
-                let stopped = loop {
-                    let envelope = match receiver.recv_envelope().await {
-                        Ok(envelope) if envelope.sequence > sequence => envelope,
-                        Ok(_) => continue,
-                        Err(error) => break error,
-                    };
-                    sequence = envelope.sequence;
-                    if !matches!(
-                        task.write(|w| {
-                            let durable = w.get(committed);
-                            hub.apply(w, &active, envelope, durable, bus_commit, &mut ingress)
-                        }),
-                        Some(Ok(()))
-                    ) {
-                        return;
-                    }
-                };
-                drop(receiver);
-                if !matches!(stopped, LiveRecvError::Lagged(_)) {
-                    task.sleep(RETRY_DELAY).await;
-                }
+            };
+            drop(receiver);
+            if !matches!(stopped, LiveRecvError::Lagged(_)) {
+                task.sleep(RETRY_DELAY).await;
             }
-        });
-        hub
+        }
+    }
+
+    pub(crate) fn owns(self, r: &mut ReadCx<'_>, thread: &str) -> bool {
+        // New views may mount before the selection watcher clears the previous buffers.
+        r.with(self.thread, |owner| owner.as_deref() == Some(thread))
     }
 
     fn seed(

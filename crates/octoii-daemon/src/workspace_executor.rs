@@ -159,7 +159,7 @@ mod tests {
     use siphon_sandbox::SandboxError;
 
     use super::*;
-    use octoii_runtime::NewThread;
+    use octoii_client::NewThread;
 
     #[tokio::test]
     async fn local_workspace_captures_shell_output_inside_the_platform_policy() {

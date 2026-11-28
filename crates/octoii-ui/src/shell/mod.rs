@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use octara::prelude::*;
 use octara_kit::{ButtonVariant, Size as ControlSize, button, headless::DialogState, splitter};
-use octoii_runtime::RuntimeHandle;
+use octoii_client::RuntimeHandle;
 
 use crate::{
     PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings,
@@ -26,6 +26,8 @@ pub(crate) fn root(
     theme: ThemeSettings,
 ) -> View {
     let app = App::new(b, runtime.clone(), platform, theme);
+    let hub = ThreadLiveHub::bind(b, app, runtime);
+    b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
     b.bind_window_material(move |r| r.get(app.appearance.material));
     b.bind_window_title(move |r| {
@@ -74,79 +76,54 @@ pub(crate) fn root(
                             .h(FILL)
                     },
                 ))
-                .child(keyed(
-                    move |r| r.get(app.layout.current).unwrap_or_default(),
-                    move |b, thread| {
-                        if !thread.is_empty() {
-                            let hub = ThreadLiveHub::bind(b, app, runtime.clone(), thread.clone());
-                            b.provide(hub);
-                            let peek = b.signal(None::<crate::thread::cards::PeekTarget>);
-                            b.provide(peek);
-                            crate::prose::provide(b, app, thread, peek);
-                        }
-                        View::fragment([
-                            show(
-                                move |r| {
-                                    !(r.get(app.layout.panel_open)
-                                        && (r.get(app.layout.compact)
-                                            || r.get(app.layout.panel_filled)))
+                .child(show(
+                    move |r| {
+                        !(r.get(app.layout.panel_open)
+                            && (r.get(app.layout.compact) || r.get(app.layout.panel_filled)))
+                    },
+                    move |_| {
+                        col()
+                            .grow(1.0)
+                            .basis(0.0)
+                            .min_w(0.0)
+                            .min_h(0.0)
+                            .bg(ColorToken::Surface)
+                            .child(keyed(
+                                move |r| format!("{:?}", r.get(app.layout.section)),
+                                move |b, section| match section.as_str() {
+                                    "Triage" => crate::approval::triage(b, app),
+                                    "Automations" => crate::automations::automations(b, app),
+                                    "Integrations" => crate::integrations::integrations(b, app),
+                                    _ => crate::thread::conversation(b, app),
                                 },
-                                move |_| {
-                                    col()
-                                        .grow(1.0)
-                                        .basis(0.0)
-                                        .min_w(0.0)
-                                        .min_h(0.0)
-                                        .bg(ColorToken::Surface)
-                                        .child(keyed(
-                                            move |r| format!("{:?}", r.get(app.layout.section)),
-                                            move |b, section| match section.as_str() {
-                                                "Triage" => crate::approval::triage(b, app),
-                                                "Automations" => {
-                                                    crate::automations::automations(b, app)
-                                                }
-                                                "Integrations" => {
-                                                    crate::integrations::integrations(b, app)
-                                                }
-                                                _ => crate::thread::conversation(b, app),
-                                            },
-                                        ))
-                                },
-                            ),
-                            show(
-                                move |r| {
-                                    r.get(app.layout.panel_open)
-                                        && !r.get(app.layout.compact)
-                                        && !r.get(app.layout.panel_filled)
-                                },
-                                move |b| {
-                                    splitter(b, "panel-splitter", width).bg(ColorToken::Surface)
-                                },
-                            ),
-                            show(
-                                move |r| r.get(app.layout.panel_open),
-                                move |b| {
-                                    panel::panel(b, app)
-                                        .h(FILL)
-                                        .min_w(0.0)
-                                        .bg(ColorToken::Surface)
-                                        .style_with(move |r, style| {
-                                            if r.get(app.layout.compact)
-                                                || r.get(app.layout.panel_filled)
-                                            {
-                                                style.grow(1.0).basis(0.0)
-                                            } else {
-                                                style
-                                                    .w(r.get(panel_width).min(
-                                                        (r.get(viewport).size.width - 540.0)
-                                                            .max(300.0),
-                                                    ))
-                                                    .shrink(0.0)
-                                            }
-                                        })
-                                },
-                            ),
-                        ])
+                            ))
+                    },
+                ))
+                .child(show(
+                    move |r| {
+                        r.get(app.layout.panel_open)
+                            && !r.get(app.layout.compact)
+                            && !r.get(app.layout.panel_filled)
+                    },
+                    move |b| splitter(b, "panel-splitter", width).bg(ColorToken::Surface),
+                ))
+                .child(show(
+                    move |r| r.get(app.layout.panel_open),
+                    move |b| {
+                        panel::panel(b, app)
+                            .h(FILL)
+                            .min_w(0.0)
+                            .bg(ColorToken::Surface)
+                            .style_with(move |r, style| {
+                                if r.get(app.layout.compact) || r.get(app.layout.panel_filled) {
+                                    style.grow(1.0).basis(0.0)
+                                } else {
+                                    style
+                                        .w(r.get(panel_width)
+                                            .min((r.get(viewport).size.width - 540.0).max(300.0)))
+                                        .shrink(0.0)
+                                }
+                            })
                     },
                 )),
         )

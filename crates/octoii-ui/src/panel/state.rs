@@ -1,11 +1,11 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use octara::prelude::*;
+use octoii_client::workspace::DiffScope;
 use octoii_core::agent::ViewVisibility;
 use octoii_core::view::{
     ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewTarget,
 };
-use octoii_runtime::workspace::DiffScope;
 use serde::{Deserialize, Serialize};
 
 use super::ThreadTabs;
@@ -547,8 +547,8 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use octara::AppRuntime;
+    use octoii_client::reactive::ThreadProjection;
     use octoii_core::view::{SurfaceContent, ViewPayload};
-    use octoii_runtime::reactive::ThreadProjection;
 
     use super::*;
 

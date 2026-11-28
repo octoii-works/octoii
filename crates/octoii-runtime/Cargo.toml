@@ -11,8 +11,10 @@ async-trait = "0.1"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
+octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-edge = { workspace = true, default-features = false }
 octoii-ext-std.workspace = true
@@ -33,12 +35,8 @@ tokio.workspace = true
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["user"] }
-
 [dev-dependencies]
 http = "1"
-futures-util.workspace = true
 octoii-edge = { workspace = true, features = ["host"] }
 
 [lints]

@@ -93,6 +93,7 @@ fn review_context(window: &Window<'_>, budget: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octoii_client::NewThread;
     use octoii_core::{agent::ThreadEvent, compaction::Cut};
     use serde_json::json;
 
@@ -128,7 +129,7 @@ mod tests {
     #[tokio::test]
     async fn auto_mode_uses_a_dedicated_model_before_executing_the_tool() {
         use crate::{
-            LocalProfile, NewThread, Node, NodeConfig,
+            LocalProfile, Node, NodeConfig,
             node::tests::{TestHost, call, message, models, response, words},
         };
         use octoii_core::{

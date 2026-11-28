@@ -133,17 +133,17 @@ async fn workspace_executor(
 
 #[cfg(test)]
 mod tests {
+    use octoii_client::PeerTunnelConfig;
     use octoii_core::catalog::{DeviceProfile, device_key};
-    use octoii_runtime::PeerTunnelConfig;
     use siphon_sandbox::Executor;
 
     use super::*;
 
     #[tokio::test]
     async fn peer_path_crosses_uds_without_replacing_unrelated_thread_projections() {
+        use octoii_client::reactive::PeerRoute;
+        use octoii_client::{NewThread, RuntimeHandle};
         use octoii_core::permissions::Mode;
-        use octoii_runtime::{NewThread, RuntimeHandle};
-        use octoii_tunnel::Via;
 
         let owner_dir = tempfile::tempdir_in("/tmp").unwrap();
         let peer_dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -196,7 +196,7 @@ mod tests {
             let client = loop {
                 match RuntimeHandle::connect_daemon(owner_dir.path()).await {
                     Ok(client) => break client,
-                    Err(Error::DaemonUnavailable(_)) => {
+                    Err(octoii_client::Error::DaemonUnavailable(_)) => {
                         tokio::time::sleep(Duration::from_millis(5)).await
                     }
                     Err(error) => panic!("daemon connection failed: {error}"),
@@ -225,7 +225,7 @@ mod tests {
                 paths,
             );
             synced.unwrap();
-            assert_eq!(during.catalog.peer_paths[&peer_key].via, Via::Direct);
+            assert_eq!(during.catalog.peer_paths[&peer_key].via, PeerRoute::Direct);
             assert!(Arc::ptr_eq(
                 &before.threads[&other.id],
                 &during.threads[&other.id]

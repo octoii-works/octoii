@@ -414,9 +414,9 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
     )
 }
 
-pub(super) fn environment(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
-    let thread = thread.to_owned();
+pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
     let info = b.memo(move |r| {
+        let thread = r.get(app.layout.current)?;
         let workspace = app.data.workspace(r, &thread)?;
         let local = workspace.host_device_id == app.local_device(r);
         let (branch, worktree) = r.with(app.workspace_info, |workspaces| {

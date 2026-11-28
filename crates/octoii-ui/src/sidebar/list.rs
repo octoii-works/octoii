@@ -3,6 +3,7 @@ mod row;
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
+    ops::Range,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,12 +13,20 @@ use octoii_core::catalog::{ThreadStatus, ThreadSummary};
 
 use crate::{
     App,
-    design::controls::{nav_row, quiet_text},
+    design::{
+        controls::{nav_row, quiet_text},
+        tokens::{NAV_ROW_HEIGHT, THREAD_ROW_HEIGHT},
+    },
 };
 
 use self::row::thread_row;
 use super::{ProjectFilter, ProjectNames};
 use crate::bridge::thread_title_text;
+
+const TOP_PADDING: f32 = 6.0;
+const ROW_GAP: f32 = 2.0;
+const ROW_PITCH: f32 = THREAD_ROW_HEIGHT + ROW_GAP;
+const OVERSCAN: usize = 2;
 
 pub(super) fn threads(
     b: &mut BuildCx<'_>,
@@ -41,15 +50,41 @@ pub(super) fn threads(
     let threads = sorted_shelves(b, matches);
     let active = threads.filter(b, |shelf| matches!(shelf, Shelf::Active));
     let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled(_)));
+    let visible = visible_settled(b, settled, settled_open, app.layout.current);
     let now = clock(b);
+    let geometry = b.signal(None::<LayoutBox>);
+    let scroll = b.signal(Vec2::default());
+    let settled_header = b.signal(None::<LayoutBox>);
+    let viewport = b.viewport();
+    let viewport_span = b.memo(move |r| {
+        let height = r.get(geometry).map_or_else(
+            || r.get(viewport).unobscured_size().height,
+            |layout| layout.rect.h,
+        );
+        (r.get(scroll).y - TOP_PADDING, height)
+    });
+    let active_window = b.memo(move |r| {
+        let (top, height) = r.get(viewport_span);
+        visible_ranks(top, height)
+    });
+    let settled_window = b.memo(move |r| {
+        let (top, height) = r.get(viewport_span);
+        let active_end = r.len(active) as f32 * ROW_PITCH;
+        let header = r
+            .get(settled_header)
+            .map_or(NAV_ROW_HEIGHT, |layout| layout.rect.h);
+        visible_ranks(top - active_end - header, height)
+    });
 
     col()
         .test_id("sidebar-threads")
         .min_h(0.0)
         .grow(1.0)
         .overflow_y(Overflow::Scroll)
-        .pt(6.0)
-        .gap(2.0)
+        .observe_geometry(geometry)
+        .observe_scroll(scroll)
+        .pt(TOP_PADDING)
+        .gap(ROW_GAP)
         .child(show(
             move |r| r.len(threads) == 0,
             move |_| {
@@ -65,14 +100,47 @@ pub(super) fn threads(
                 .py(7.0)
             },
         ))
-        // Keep offscreen rows reachable by Tab and assistive technology.
-        .child(each(active, move |b, id, _| {
-            thread_row(b, app, id, now, projects)
-        }))
+        .child(thread_rows(active, active_window, app, now, projects))
         .child(show(
             move |r| r.len(settled) > 0,
-            move |b| settled_shelf(b, app, settled, settled_open, now, projects),
+            move |_| {
+                settled_shelf(
+                    settled,
+                    settled_open,
+                    settled_header,
+                    thread_rows(visible, settled_window, app, now, projects),
+                )
+            },
         ))
+}
+
+fn visible_ranks(top: f32, height: f32) -> Range<usize> {
+    let bottom = top + height;
+    if bottom <= 0.0 {
+        return 0..0;
+    }
+    let first = (top / ROW_PITCH).floor() as usize;
+    let end = (bottom / ROW_PITCH).ceil() as usize;
+    first.saturating_sub(OVERSCAN)..end.saturating_add(OVERSCAN)
+}
+
+fn thread_rows(
+    rows: ReadList<String, Shelf>,
+    window: ReadSignal<Range<usize>>,
+    app: App,
+    now: Signal<u64>,
+    projects: ReadSignal<ProjectNames>,
+) -> View {
+    each(rows, move |b, id, _| {
+        let key = id.clone();
+        // Retain the navigation button for Tab and assistive technology. Only
+        // the visible rows need their title, badges, status, and metadata.
+        let visible = b.memo(move |r: &mut ReadCx<'_>| {
+            r.rank(rows, &key)
+                .is_some_and(|rank| r.with(window, |window| window.contains(&rank)))
+        });
+        thread_row(b, app, id, now, projects, visible)
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -164,14 +232,11 @@ fn sorted_shelves(
 }
 
 fn settled_shelf(
-    b: &mut BuildCx<'_>,
-    app: App,
     threads: ReadList<String, Shelf>,
     open: Signal<bool>,
-    now: Signal<u64>,
-    projects: ReadSignal<ProjectNames>,
+    header: Signal<Option<LayoutBox>>,
+    rows: View,
 ) -> El {
-    let visible = visible_settled(b, threads, open, app.layout.current);
     col()
         .test_id("sidebar-settled")
         .child(
@@ -195,20 +260,14 @@ fn settled_shelf(
                     })),
             )
             .test_id("sidebar-settled-toggle")
+            .observe_geometry(header)
             .controls("sidebar-settled-rows")
             .expanded(open)
             .text_color(ColorToken::TextMuted)
             .text_size(12.0)
             .on_press(move |w| w.update(open, |open| *open = !*open)),
         )
-        .child(
-            col()
-                .id("sidebar-settled-rows")
-                .gap(2.0)
-                .child(each(visible, move |b, id, _| {
-                    thread_row(b, app, id, now, projects)
-                })),
-        )
+        .child(col().id("sidebar-settled-rows").gap(ROW_GAP).child(rows))
 }
 
 #[derive(PartialEq)]
@@ -267,7 +326,7 @@ mod tests {
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
     use octara::runtime::ReactiveWorld;
-    use octoii_runtime::reactive::Projection;
+    use octoii_client::reactive::Projection;
     use serde_json::json;
 
     use super::*;
@@ -298,6 +357,14 @@ mod tests {
             "sync_scope_id": null,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn row_window_tracks_partial_rows_and_skips_a_shelf_below_the_viewport() {
+        assert_eq!(visible_ranks(-TOP_PADDING, ROW_PITCH), 0..3);
+        assert_eq!(visible_ranks(3.0 * ROW_PITCH, ROW_PITCH), 1..6);
+        assert_eq!(visible_ranks(3.0 * ROW_PITCH + 1.0, ROW_PITCH), 1..7);
+        assert_eq!(visible_ranks(-2.0 * ROW_PITCH, ROW_PITCH), 0..0);
     }
 
     #[test]

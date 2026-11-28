@@ -1,7 +1,7 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{PopupOptions, icon_button, popover};
-use octoii_runtime::reactive::PeerPath;
+use octoii_client::reactive::PeerPath;
 
 use crate::{
     App, Section,

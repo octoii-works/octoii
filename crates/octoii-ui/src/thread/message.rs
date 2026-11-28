@@ -246,6 +246,7 @@ fn markdown_copy(source: &str) -> String {
 }
 
 pub(super) fn live(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
+    crate::prose::provide_live(b);
     let options = StreamingOptions::default();
     col()
         .test_id("thread-live")

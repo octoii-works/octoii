@@ -11,17 +11,12 @@ use siphon_store::StoreError;
 use crate::{Error, ExecutionScope, LocalProfile, LocalScope, Result};
 
 pub fn sync_client(endpoint: &str) -> Result<EdgeSyncClient> {
-    if let Some(address) = endpoint.strip_prefix("tcp://") {
-        return address
-            .parse()
-            .map(EdgeSyncClient::tcp)
-            .map_err(|_| Error::InvalidSyncEndpoint);
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|_| Error::InvalidSyncEndpoint)?;
-    match url.scheme() {
-        "http" | "https" => Ok(EdgeSyncClient::http(url)),
-        "ws" | "wss" => Ok(EdgeSyncClient::websocket(url)),
-        _ => Err(Error::InvalidSyncEndpoint),
+    use octoii_client::SyncEndpoint;
+
+    match endpoint.parse().map_err(|_| Error::InvalidSyncEndpoint)? {
+        SyncEndpoint::Tcp(address) => Ok(EdgeSyncClient::tcp(address)),
+        SyncEndpoint::Http(url) => Ok(EdgeSyncClient::http(url)),
+        SyncEndpoint::WebSocket(url) => Ok(EdgeSyncClient::websocket(url)),
     }
 }
 
@@ -336,7 +331,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::NewThread;
+    use octoii_client::NewThread;
 
     #[tokio::test]
     async fn hub_receives_ciphertext_and_lazily_returns_an_artifact_range() {

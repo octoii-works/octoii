@@ -16,6 +16,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
+octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-runtime.workspace = true
 octoii-ext-host.workspace = true
@@ -39,9 +40,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["user"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-plist = "1"
 
 [dev-dependencies]
 http = "1"

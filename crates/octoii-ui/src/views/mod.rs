@@ -14,11 +14,11 @@ use octara::{
     runtime::task::{AsyncMemo, AsyncState},
 };
 use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button};
-use octara_markdown::{BlockSlot, BlockSlotRenderer, MarkdownConfig, markdown_with};
+use octara_markdown::{MarkdownConfig, markdown_with};
+use octoii_client::{RuntimeHandle, workspace::WorkspaceDiff};
 use octoii_core::view::{
     DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,
 };
-use octoii_runtime::{RuntimeHandle, workspace::WorkspaceDiff};
 
 use crate::{
     App,
@@ -105,7 +105,7 @@ pub(crate) fn inline_target(
         ViewTarget::Diff { old, new, path } => {
             diff::target_inline(b, app, thread, old.clone(), new.clone(), path.clone())
         }
-        ViewTarget::Terminal { terminal } => terminal::terminal_inline(b, terminal),
+        ViewTarget::Terminal { terminal } => terminal::terminal_inline(b, thread, terminal),
         ViewTarget::Artifact { artifact_id, path } => {
             artifact::artifact_inline(app, thread, artifact_id, path.clone())
         }
@@ -309,7 +309,6 @@ fn preview_viewport() -> El {
 }
 
 fn preview_markdown(b: &mut BuildCx<'_>, app: App, content: &str) -> El {
-    b.provide::<Arc<dyn BlockSlotRenderer>>(Arc::new(PreviewSlots));
     markdown_with(
         b,
         content,
@@ -318,14 +317,6 @@ fn preview_markdown(b: &mut BuildCx<'_>, app: App, content: &str) -> El {
             .on_link(|_, _| true),
     )
     .min_w(0)
-}
-
-struct PreviewSlots;
-
-impl BlockSlotRenderer for PreviewSlots {
-    fn render_slot(&self, _b: &mut BuildCx<'_>, _slot: &BlockSlot) -> Option<El> {
-        None
-    }
 }
 
 pub(super) fn selectable_row(content: El) -> El {

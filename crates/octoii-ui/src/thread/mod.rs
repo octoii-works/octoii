@@ -13,8 +13,8 @@ use octara_kit::{
     ButtonVariant, PopupOptions, Size, button, headless::DisclosureState, icon_button,
     parts::button_part, popover,
 };
+use octoii_client::workspace::{DiffScope, WorkspaceDiff};
 use octoii_core::agent::AgentPhase;
-use octoii_runtime::workspace::{DiffScope, WorkspaceDiff};
 
 use crate::{
     App, WorkspaceDestination,
@@ -32,6 +32,29 @@ use crate::{
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
     let geometry = b.signal(None::<LayoutBox>);
     let wide = b.memo(move |r| r.get(geometry).is_some_and(|layout| layout.rect.w >= 832.0));
+    let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
+    let projection = b.memo(move |r| {
+        SharedThread(
+            r.get(app.layout.current)
+                .and_then(|id| app.data.thread(r, &id)),
+        )
+    });
+    let can_float = b.memo(move |r| r.get(wide) && !r.get(app.layout.panel_open));
+    let compact_details = b.signal(false);
+    b.watch(
+        move |r| {
+            (
+                r.get(app.layout.current),
+                r.get(can_float),
+                r.get(app.layout.panel_open),
+            )
+        },
+        move |w, (thread, room, panel_open), previous| {
+            if *room || *panel_open || previous.is_some_and(|(id, _, _)| id != thread) {
+                w.set_if_changed(compact_details, false);
+            }
+        },
+    );
     col()
         .test_id("conversation")
         .observe_geometry(geometry)
@@ -40,73 +63,59 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
         .grow(1.0)
         .basis(0.0)
         .h(rel(1.0))
-        .child(keyed(
-            move |r| r.get(app.layout.current).unwrap_or_default(),
-            move |b, id| match id.as_str() {
-                "" => col()
-                    .h(rel(1.0))
-                    .child(header_bar(app, wide).child(header_title(app, None)))
-                    .child(composer::new_thread(b, app)),
-                id => thread(b, app, id, wide),
-            },
-        ))
-}
-
-fn thread(b: &mut BuildCx<'_>, app: App, id: &str, wide: ReadSignal<bool>) -> El {
-    let thread_id = id.to_owned();
-    let projection = b.memo(move |r| SharedThread(app.data.thread(r, &thread_id)));
-    let details_id = id.to_owned();
-    let can_float = b.memo(move |r| r.get(wide) && !r.get(app.layout.panel_open));
-    let compact_details = b.signal(false);
-    let peek = b
-        .context::<Signal<Option<cards::PeekTarget>>>()
-        .expect("thread peek state");
-    b.watch(
-        move |r| (r.get(can_float), r.get(app.layout.panel_open)),
-        move |w, (room, panel_open), _| {
-            if *room || *panel_open {
-                w.set_if_changed(compact_details, false);
-            }
-        },
-    );
-    col()
-        .h(rel(1.0))
-        .min_h(0.0)
-        .min_w(0.0)
         .child(header(
             app,
-            id,
             wide,
             projection,
             can_float,
             compact_details,
+            selected,
         ))
+        .child(show(
+            move |r| !r.get(selected),
+            move |b| composer::new_thread(b, app),
+        ))
+        .child(show(
+            move |r| r.get(selected),
+            move |_| thread_body(app, projection, can_float),
+        ))
+}
+
+fn thread_body(app: App, projection: ReadSignal<SharedThread>, can_float: ReadSignal<bool>) -> El {
+    let peek = app.layout.peek;
+    row()
+        .grow(1.0)
+        .basis(0.0)
+        .min_h(0.0)
+        .min_w(0.0)
         .child(
-            row()
+            col()
                 .grow(1.0)
                 .basis(0.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .min_h(0.0)
-                        .min_w(0.0)
-                        .child(transcript(b, app, id, projection))
-                        .child(transcript_width(
-                            col().min_h(0.0).child(cards::inline_peek(app, id, peek)),
-                            app,
-                        ))
-                        .child(composer::dock(app, id, projection)),
-                )
-                .child(show(
-                    move |r| r.get(can_float) && r.get(app.layout.details_float),
-                    move |b| {
-                        details::float(b, app, &details_id, projection, app.layout.details_float)
+                .child(keyed(
+                    move |r| r.get(app.layout.current).unwrap_or_default(),
+                    move |b, id| {
+                        let thread = b.row_signal(app.data.threads, id.clone());
+                        let projection =
+                            b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
+                        crate::prose::provide(b, app, id, peek);
+                        View::fragment([
+                            transcript(b, app, id, projection),
+                            transcript_width(
+                                col().min_h(0.0).child(cards::inline_peek(app, id, peek)),
+                                app,
+                            ),
+                        ])
                     },
-                )),
+                ))
+                .child(composer::dock(app, projection)),
         )
+        .child(show(
+            move |r| r.get(can_float) && r.get(app.layout.details_float),
+            move |b| details::float(b, app, projection, app.layout.details_float),
+        ))
 }
 
 fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
@@ -145,19 +154,16 @@ fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
         ))
 }
 
-fn header_title(app: App, id: Option<&str>) -> El {
-    let id = id.map(str::to_owned);
+fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
     text(move |r: &mut ReadCx<'_>| {
-        let Some(id) = &id else {
+        let Some(id) = r.get(app.layout.current) else {
             return "New thread".to_owned();
         };
-        r.with_row(app.data.summaries, id, |row| row.map(|t| t.title.clone()))
+        r.with_row(app.data.summaries, &id, |row| row.map(|t| t.title.clone()))
             .or_else(|| {
-                app.data
-                    .thread(r, id)?
-                    .meta
-                    .as_ref()
-                    .map(|meta| meta.title.clone())
+                r.with(projection, |projection| {
+                    Some(projection.0.as_ref()?.meta.as_ref()?.title.clone())
+                })
             })
             .unwrap_or_else(|| "Thread".to_owned())
     })
@@ -173,16 +179,12 @@ fn header_title(app: App, id: Option<&str>) -> El {
 
 fn header(
     app: App,
-    id: &str,
     wide: ReadSignal<bool>,
     projection: ReadSignal<SharedThread>,
     can_float: ReadSignal<bool>,
     compact_details: Signal<bool>,
+    selected: ReadSignal<bool>,
 ) -> El {
-    let workspace_id = id.to_owned();
-    let open_id = id.to_owned();
-    let diff_id = id.to_owned();
-    let detail_id = id.to_owned();
     header_bar(app, wide)
         .child(
             row()
@@ -194,16 +196,15 @@ fn header(
                 .child(keyed_by(
                     "header-workspace",
                     move |r| {
-                        app.data
-                            .workspace(r, &workspace_id)
-                            .map(|workspace| workspace.name)
+                        let id = r.get(app.layout.current)?;
+                        app.data.workspace(r, &id).map(|workspace| workspace.name)
                     },
                     move |_, name| {
                         name.as_deref()
                             .map_or_else(el, |name| project_crumb(wide, name))
                     },
                 ))
-                .child(header_title(app, Some(id)))
+                .child(header_title(app, projection))
                 .child(show(
                     move |r| {
                         r.with(projection, |p| {
@@ -213,106 +214,111 @@ fn header(
                     move |_| waiting_pill(),
                 )),
         )
+        .child(show(
+            move |r| r.get(selected),
+            move |_| header_controls(app, projection, can_float, compact_details),
+        ))
+}
+
+fn header_controls(
+    app: App,
+    projection: ReadSignal<SharedThread>,
+    can_float: ReadSignal<bool>,
+    compact_details: Signal<bool>,
+) -> El {
+    row()
+        .role(Role::Group)
+        .label("View controls")
+        .shrink(0.0)
+        .gap(4.0)
+        .align(AlignItems::Center)
+        .child(show(
+            move |r| {
+                !r.get(app.layout.compact)
+                    && r.get(app.layout.current)
+                        .is_some_and(|id| details::local_workspace_path(r, app, &id).is_some())
+            },
+            move |b| open_menu(b, app),
+        ))
         .child(
-            row()
-                .role(Role::Group)
-                .label("View controls")
-                .shrink(0.0)
-                .gap(4.0)
-                .align(AlignItems::Center)
-                .child(show(
-                    move |r| {
-                        !r.get(app.layout.compact)
-                            && details::local_workspace_path(r, app, &open_id).is_some()
-                    },
-                    {
-                        let id = id.to_owned();
-                        move |b| open_menu(b, app, &id)
-                    },
-                ))
-                .child(
-                    button_part(
-                        row()
-                            .align(AlignItems::Center)
-                            .child(show(
-                                move |r| r.get(app.layout.compact),
-                                |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
-                            ))
-                            .child(show(
-                                move |r| !r.get(app.layout.compact),
-                                move |_| {
-                                    let id = diff_id.clone();
-                                    text(move |r: &mut ReadCx<'_>| {
-                                        r.with(app.workspace_info, |workspaces| {
-                                            workspaces
-                                                .get(&id)
-                                                .filter(|diff| !diff.files.is_empty())
-                                                .map_or_else(
-                                                    || "Changes".to_owned(),
-                                                    |diff| {
-                                                        let (_, added, removed) =
-                                                            details::change_counts(diff);
-                                                        format!("+{added} −{removed}")
-                                                    },
-                                                )
-                                        })
-                                    })
-                                },
-                            )),
-                        Size::Sm,
-                        ButtonVariant::Ghost,
-                    )
-                    .test_id("thread-changes")
-                    .label("Changes")
-                    .on_press(move |w| toggle_changes(w, app)),
-                )
-                .child(keyed(
-                    move |r| r.get(can_float),
-                    move |b, room| {
-                        let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
-                        if *room {
-                            trigger
-                                .test_id("thread-details")
-                                .expanded_state(move |r: &mut ReadCx<'_>| {
-                                    Some(r.get(app.layout.details_float))
+            button_part(
+                row()
+                    .align(AlignItems::Center)
+                    .child(show(
+                        move |r| r.get(app.layout.compact),
+                        |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
+                    ))
+                    .child(show(
+                        move |r| !r.get(app.layout.compact),
+                        move |_| {
+                            text(move |r: &mut ReadCx<'_>| {
+                                let id = r.get(app.layout.current);
+                                r.with(app.workspace_info, |workspaces| {
+                                    id.as_ref()
+                                        .and_then(|id| workspaces.get(id))
+                                        .filter(|diff| !diff.files.is_empty())
+                                        .map_or_else(
+                                            || "Changes".to_owned(),
+                                            |diff| {
+                                                let (_, added, removed) =
+                                                    details::change_counts(diff);
+                                                format!("+{added} −{removed}")
+                                            },
+                                        )
                                 })
-                                .style_with(move |r, style| {
-                                    if r.get(app.layout.details_float) {
-                                        style.bg(ColorToken::SurfaceSelected)
-                                    } else {
-                                        style.bg(Color::TRANSPARENT)
-                                    }
-                                })
-                                .on_press(move |w| {
-                                    w.update(app.layout.details_float, |open| *open = !*open)
-                                })
-                        } else {
-                            let id = detail_id.clone();
-                            popover(
-                                b,
-                                "thread-details",
-                                compact_details.into(),
-                                PopupOptions::default().placement(Placement::BELOW.fit(true)),
-                                trigger,
-                                move |b| details::content(b, app, &id, projection, compact_details),
-                            )
-                        }
-                    },
-                ))
-                .child(
-                    icon_button(icons::PANEL_RIGHT, "Toggle right panel")
-                        .test_id("thread-panel-toggle")
+                            })
+                        },
+                    )),
+                Size::Sm,
+                ButtonVariant::Ghost,
+            )
+            .test_id("thread-changes")
+            .label("Changes")
+            .on_press(move |w| toggle_changes(w, app)),
+        )
+        .child(keyed(
+            move |r| r.get(can_float),
+            move |b, room| {
+                let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
+                if *room {
+                    trigger
+                        .test_id("thread-details")
                         .expanded_state(move |r: &mut ReadCx<'_>| {
-                            Some(r.get(app.layout.panel_open))
+                            Some(r.get(app.layout.details_float))
+                        })
+                        .style_with(move |r, style| {
+                            if r.get(app.layout.details_float) {
+                                style.bg(ColorToken::SurfaceSelected)
+                            } else {
+                                style.bg(Color::TRANSPARENT)
+                            }
                         })
                         .on_press(move |w| {
-                            let open = !w.get(app.layout.panel_open);
-                            w.set(app.layout.panel_open, open);
-                            if !open {
-                                w.set(app.layout.panel_filled, false);
-                            }
-                        }),
-                ),
+                            w.update(app.layout.details_float, |open| *open = !*open)
+                        })
+                } else {
+                    popover(
+                        b,
+                        "thread-details",
+                        compact_details.into(),
+                        PopupOptions::default().placement(Placement::BELOW.fit(true)),
+                        trigger,
+                        move |b| details::content(b, app, projection, compact_details),
+                    )
+                }
+            },
+        ))
+        .child(
+            icon_button(icons::PANEL_RIGHT, "Toggle right panel")
+                .test_id("thread-panel-toggle")
+                .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.layout.panel_open)))
+                .on_press(move |w| {
+                    let open = !w.get(app.layout.panel_open);
+                    w.set(app.layout.panel_open, open);
+                    if !open {
+                        w.set(app.layout.panel_filled, false);
+                    }
+                }),
         )
 }
 
@@ -379,9 +385,14 @@ fn toggle_changes(w: &mut WriteCx<'_>, app: App) {
     }
 }
 
-fn open_menu(b: &mut BuildCx<'_>, app: App, id: &str) -> El {
+fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
-    let id = id.to_owned();
+    b.watch(
+        move |r| r.get(app.layout.current),
+        move |w, _, _| {
+            w.set_if_changed(open, false);
+        },
+    );
     popover(
         b,
         "thread-open-workspace",
@@ -405,11 +416,13 @@ fn open_menu(b: &mut BuildCx<'_>, app: App, id: &str) -> El {
                 ]
                 .into_iter()
                 .map(|(label, key, destination)| {
-                    let id = id.clone();
                     button(label, Size::Sm, ButtonVariant::Ghost)
                         .test_id(format!("thread-open-{key}"))
                         .on_press(move |w| {
-                            let path = w.read(|r| details::local_workspace_path(r, app, &id));
+                            let path = w.read(|r| {
+                                let id = r.get(app.layout.current)?;
+                                details::local_workspace_path(r, app, &id)
+                            });
                             if let Some(path) = path {
                                 let platform = w.read(|r| app.platform(r));
                                 if let Err(error) = platform.open_workspace(&path, destination) {
@@ -450,6 +463,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     );
     let id = id.to_owned();
     let pending_id = id.clone();
+    let live_id = id.clone();
     let now = details::now(b, app, &id);
     let summary = turn_changes(b, app, &id, projection);
     col()
@@ -514,7 +528,7 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
             |_, row| message::copy_text(row),
         ))
         .child(show(
-            move |r| r.get(live.has_live),
+            move |r| live.owns(r, &live_id) && r.get(live.has_live),
             move |b| transcript_width(message::live(b, live), app),
         ))
         .child(keyed_by(

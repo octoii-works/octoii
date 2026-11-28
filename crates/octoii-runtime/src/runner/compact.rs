@@ -53,10 +53,11 @@ impl ThreadRunner {
 mod tests {
     use super::*;
     use crate::{
-        LocalProfile, NewThread, Node, NodeConfig, TurnOutcome,
+        LocalProfile, Node, NodeConfig,
         node::tests::{TestHost, message, models, response, words},
         session::state,
     };
+    use octoii_client::{NewThread, TurnOutcome};
     use octoii_core::{
         agent::{AgentPhase, ThreadEvent},
         permissions::{Mode, Sandbox},

@@ -1,8 +1,6 @@
 //! Always-on host services over the embeddable runtime.
 mod host;
 mod ipc;
-#[cfg(target_os = "macos")]
-pub mod launchd;
 mod observer;
 mod sandbox;
 mod scheduler;

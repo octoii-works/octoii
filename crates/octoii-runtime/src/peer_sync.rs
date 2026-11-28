@@ -29,7 +29,7 @@ mod tests {
     use siphon_store::{DeviceId, ScopeId};
 
     use super::*;
-    use crate::{NewThread, PeerTunnelConfig};
+    use octoii_client::{NewThread, PeerTunnelConfig};
 
     fn message(device: DeviceId, text: &str) -> InboxItem {
         InboxItem::SubmitMessage(UserMessage {

@@ -1,18 +1,16 @@
 //! Embeddable local node: no host services or desktop capability dependencies.
 mod coordination;
+mod embedding;
 mod executor;
-mod facade;
 mod history;
-pub mod ipc;
+mod operations;
+mod remote_paths;
 pub use executor::ExecutorHandle;
 mod membership;
 mod memory;
 mod node;
 mod peer_sync;
 mod profile;
-mod reader;
-pub use reader::{LocalReader, ReadProfile};
-pub mod reactive;
 mod remote;
 mod runner;
 mod services;
@@ -21,20 +19,17 @@ mod sync;
 mod threads;
 pub mod workspace;
 pub(crate) use coordination::ExecutionScope;
-pub use facade::{RuntimeConfig, RuntimeHandle};
+pub use embedding::{RuntimeConfig, start};
 pub(crate) use node::Node;
 pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
 pub use siphon_store::DeviceId;
-pub use workspace::ModelInfo;
 pub mod hosting {
     //! Local execution controls for the headless host.
     pub use crate::node::{Node, ThreadWork};
+    pub use crate::operations::execute_op;
 }
-pub use profile::{
-    DeviceGrant, DeviceRequest, LocalProfile, LocalScope, NewThread, ScopeAuthority, ScopeVerifier,
-};
-pub use remote::{PeerTunnelConfig, RemoteWorkspace, remote_workspace_root};
-pub use session::TurnOutcome;
+pub use profile::{LocalProfile, LocalScope};
+pub use remote::{RemoteWorkspace, remote_workspace_root};
 pub use sync::sync_client;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -116,26 +111,41 @@ pub enum Error {
     InvalidSyncEndpoint,
     #[error("the local runtime worker has stopped")]
     RuntimeStopped,
-    #[error("the daemon is unavailable at {0}")]
-    DaemonUnavailable(std::path::PathBuf),
-    #[error("the daemon rejected the request: {0}")]
-    Daemon(String),
-    #[error("invalid local daemon response: {0}")]
-    DaemonProtocol(&'static str),
-    #[error(
-        "daemon protocol {actual} ({build}) differs from client protocol {expected}. Restart the daemon with the matching build"
-    )]
-    DaemonProtocolVersion {
-        expected: u32,
-        actual: u32,
-        build: String,
-    },
-    #[error("this runtime is embedded in the current process")]
-    NotDaemonRuntime,
+    #[error(transparent)]
+    Client(octoii_client::Error),
     #[error("no synchronization endpoint is configured")]
     MissingSyncEndpoint,
     #[error(transparent)]
     Sync(#[from] octoii_edge::EdgeError),
+}
+
+impl From<octoii_client::Error> for Error {
+    fn from(error: octoii_client::Error) -> Self {
+        use octoii_client::Error as ReadError;
+
+        match error {
+            ReadError::Io(error) => Self::Io(error),
+            ReadError::Store(error) => Self::Store(error),
+            ReadError::Db(error) => Self::Db(error),
+            ReadError::Membership(error) => Self::Membership(error),
+            ReadError::ScopeKey(error) => Self::ScopeKey(error),
+            ReadError::Agent(error) => Self::Agent(error),
+            ReadError::Json(error) => Self::Json(error),
+            ReadError::Uninitialized => Self::Uninitialized,
+            ReadError::InvalidIdentity => Self::InvalidIdentity,
+            ReadError::InvalidEnrollment(message) => Self::InvalidEnrollment(message),
+            ReadError::MissingScopeRoster => Self::MissingScopeRoster,
+            ReadError::DeviceNotAuthorized => Self::DeviceNotAuthorized,
+            ReadError::UnknownThread(thread) => Self::UnknownThread(thread),
+            ReadError::UnknownArtifact(artifact) => Self::UnknownArtifact(artifact),
+            ReadError::UnknownArtifactFile(path) => Self::UnknownArtifactFile(path),
+            ReadError::UnknownWorkspace(workspace) => Self::UnknownWorkspace(workspace),
+            ReadError::InvalidService(message) => Self::InvalidService(message),
+            ReadError::RuntimeStopped => Self::RuntimeStopped,
+            ReadError::InvalidSyncEndpoint => Self::InvalidSyncEndpoint,
+            other => Self::Client(other),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

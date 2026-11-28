@@ -15,7 +15,7 @@ mod tests {
         model::geometry::{Point, Size},
         runtime::RestartState,
     };
-    use octoii_runtime::RuntimeHandle;
+    use octoii_client::RuntimeHandle;
     use octoii_ui::theme::ThemeSettings;
 
     const MAIN: &str = "octoii.main";
@@ -266,7 +266,7 @@ mod tests {
             let profile = self.profile();
             if command.contains(profile.to_str().unwrap()) {
                 let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
-                let socket = profile.join(octoii_runtime::ipc::SOCKET_NAME);
+                let socket = profile.join(octoii_client::ipc::SOCKET_NAME);
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while socket.exists() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(20));

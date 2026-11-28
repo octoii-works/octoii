@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     App,
+    design::code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
     panel::{self, TabKey},
-    syntax::{self, Language},
 };
 
 pub(super) fn artifact_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -82,7 +82,7 @@ pub(super) fn artifact_inline(app: App, thread: &str, artifact: &str, path: Opti
                                 return el();
                             };
                             let bytes = artifact_query(b, app, &thread, &chosen.id, path);
-                            let language = Language::from_path(path);
+                            let path = path.clone();
                             col()
                                 .min_w(0)
                                 .test_id("inline-artifact-preview")
@@ -99,18 +99,19 @@ pub(super) fn artifact_inline(app: App, thread: &str, artifact: &str, path: Opti
                                             preview_markdown(
                                                 b,
                                                 app,
-                                                prefix(value, syntax::HIGHLIGHT_BYTE_LIMIT),
+                                                prefix(value, SOURCE_PREVIEW_BYTES),
                                             )
                                         },
                                         |value| {
                                             let snippet: String =
-                                                prefix(value, syntax::HIGHLIGHT_BYTE_LIMIT)
+                                                prefix(value, SOURCE_PREVIEW_BYTES)
                                                     .split_inclusive('\n')
                                                     .take(80)
                                                     .collect();
-                                            code(syntax::highlight(&snippet, language))
-                                                .text_wrap(TextWrap::Words)
-                                                .selectable(true)
+                                            artifact_source_preview(
+                                                &snippet,
+                                                source_language(&path),
+                                            )
                                         },
                                     )
                                 }))
@@ -349,6 +350,17 @@ fn artifact_text(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))
+}
+
+fn artifact_source_preview(source: &str, language: &str) -> El {
+    match paint_source(source, language) {
+        Some(lines) => col().min_w(0).selectable(true).children(
+            lines
+                .into_iter()
+                .map(|line| code(line).text_wrap(TextWrap::Words)),
+        ),
+        None => code(source).text_wrap(TextWrap::Words).selectable(true),
+    }
 }
 
 fn artifact_image(entry: &ArtifactEntry, bytes: &[u8]) -> Option<El> {

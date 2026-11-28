@@ -2,43 +2,14 @@ use crate::LocalProfile;
 use octoii_core::{
     extension::LocalFuture,
     index::{SearchIndex, SearchScope},
-    memory::{MEMORY_ENTRIES, MemoryEntry, memory_key, memory_scope_id},
+    memory::{MemoryEntry, memory_key, memory_scope_id},
     schema::{decode, encode},
 };
 use octoii_ext_std::MemoryHost;
-use siphon_db::{GcsParams, KeyRange, ScopeReader};
-use siphon_store::{AuthVerifier, ChunkStore, Durability, RefStore, ScopeKeyResolver};
+use siphon_db::GcsParams;
+use siphon_store::Durability;
 use std::rc::Rc;
 pub(crate) struct ProfileMemory(pub Rc<LocalProfile>);
-
-pub(crate) async fn entries<C, R, A, K>(
-    reader: &ScopeReader<C, R, A, K>,
-) -> crate::Result<Vec<MemoryEntry>>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-{
-    let snapshot = reader.snapshot().await?;
-    reader
-        .range(&snapshot, KeyRange::prefix(MEMORY_ENTRIES))
-        .await?
-        .into_values()
-        .map(|value| Ok(decode(&value)?))
-        .collect()
-}
-
-impl LocalProfile {
-    pub(crate) async fn skills(&self) -> crate::Result<Vec<MemoryEntry>> {
-        let scope = self.scope(memory_scope_id(self.authority_id()))?;
-        Ok(entries(scope.reader())
-            .await?
-            .into_iter()
-            .filter(|entry| entry.scope_tag == "skill")
-            .collect())
-    }
-}
 
 impl crate::Node {
     pub async fn save_skill(&self, title: String, body: String) -> crate::Result<()> {
@@ -65,7 +36,7 @@ impl MemoryHost for ProfileMemory {
             let result = async {
                 let scope = self.0.scope(memory_scope_id(self.0.authority_id()))?;
                 if query.is_empty() {
-                    return entries(scope.reader()).await;
+                    return Ok(octoii_client::records::memory_entries(scope.reader()).await?);
                 }
                 let index = SearchIndex::load(
                     scope.reader(),

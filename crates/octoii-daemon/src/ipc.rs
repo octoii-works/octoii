@@ -9,16 +9,13 @@ use std::{
 };
 
 use nix::unistd::geteuid;
-use octoii_core::stream::{LiveRecvError, LiveSubscription};
-use octoii_runtime::{
-    TurnOutcome,
-    hosting::Node,
-    ipc::{
-        DAEMON_PROTOCOL_VERSION, DaemonStatus, Event, Reply, Request, Response, SOCKET_NAME,
-        TurnReceipt, read_frame, write_frame,
-    },
+use octoii_client::{
+    RuntimeEvent, RuntimeOp, RuntimeReply,
+    ipc::{DAEMON_PROTOCOL_VERSION, DaemonStatus, SOCKET_NAME, WireReply, read_frame, write_frame},
     reactive::ReactiveStore,
 };
+use octoii_core::stream::{LiveRecvError, LiveSubscription};
+use octoii_runtime::hosting::{Node, execute_op};
 use siphon_store::RefWatch;
 use tokio::{
     io::{AsyncReadExt, AsyncWrite},
@@ -206,12 +203,14 @@ async fn connection(
         frame = timeout(IO_TIMEOUT, read_frame(&mut stream)) => frame??,
     };
     let watch = match request {
-        Request::WatchChanges => Watch::Changes(node.watch_refs(), paths),
-        Request::WatchThread(thread) => Watch::Thread(thread),
-        request => {
-            let reply: Reply = execute(&node, request)
-                .await
-                .map_err(|error| error.to_string());
+        RuntimeOp::Status => {
+            let reply: WireReply = Ok(RuntimeReply::Status(status(&node)));
+            return send(&mut stream, &reply).await;
+        }
+        RuntimeOp::WatchChanges => Watch::Changes(node.watch_refs(), paths),
+        RuntimeOp::WatchThread(thread) => Watch::Thread(thread),
+        op => {
+            let reply = execute_op(&node, op).await;
             return send(&mut stream, &reply).await;
         }
     };
@@ -245,7 +244,7 @@ impl Watch {
             Self::Changes(scopes, paths) => watch_changes(&mut writer, scopes, paths).await,
             Self::Thread(thread) => {
                 if let Err(error) = node.profile().thread(&thread).await {
-                    let reply: Reply = Err(error.to_string());
+                    let reply: WireReply = Err(error.into());
                     return send(&mut writer, &reply).await;
                 }
                 let LiveSubscription {
@@ -253,12 +252,12 @@ impl Watch {
                     mut receiver,
                 } = node.live(&thread).subscribe_with_snapshot();
                 let sequence = snapshot.sequence;
-                send(&mut writer, &Reply::Ok(Response::Ack)).await?;
-                send(&mut writer, &Event::LiveSnapshot(snapshot)).await?;
+                send(&mut writer, &WireReply::Ok(RuntimeReply::Ack)).await?;
+                send(&mut writer, &RuntimeEvent::LiveSnapshot(snapshot)).await?;
                 loop {
                     match receiver.recv_envelope().await {
                         Ok(envelope) if envelope.sequence > sequence => {
-                            send(&mut writer, &Event::Live(envelope)).await?;
+                            send(&mut writer, &RuntimeEvent::Live(envelope)).await?;
                         }
                         Ok(_) => {}
                         Err(LiveRecvError::Lagged(_) | LiveRecvError::Closed) => return Ok(()),
@@ -277,11 +276,11 @@ async fn watch_changes(
 ) -> io::Result<()> {
     let mut paths = paths.subscribe();
     let mut published = paths.borrow_and_update().catalog.clone();
-    send(writer, &Reply::Ok(Response::Ack)).await?;
+    send(writer, &WireReply::Ok(RuntimeReply::Ack)).await?;
     for (peer, path) in &published.peer_paths {
         send(
             writer,
-            &Event::PeerPath {
+            &RuntimeEvent::PeerPath {
                 peer: peer.clone(),
                 path: Some(*path),
             },
@@ -292,19 +291,19 @@ async fn watch_changes(
         tokio::select! {
             head = refs.recv() => {
                 let Some(head) = head else { return Ok(()); };
-                send(writer, &Event::ScopeChanged(head.scope_id)).await?;
+                send(writer, &RuntimeEvent::ScopeChanged(head.scope_id)).await?;
             }
             changed = paths.changed() => {
                 changed.map_err(io::Error::other)?;
                 let current = paths.borrow_and_update().catalog.clone();
                 for (peer, path) in &current.peer_paths {
                     if published.peer_paths.get(peer) != Some(path) {
-                        send(writer, &Event::PeerPath { peer: peer.clone(), path: Some(*path) }).await?;
+                        send(writer, &RuntimeEvent::PeerPath { peer: peer.clone(), path: Some(*path) }).await?;
                     }
                 }
                 for peer in published.peer_paths.keys() {
                     if !current.peer_paths.contains_key(peer) {
-                        send(writer, &Event::PeerPath { peer: peer.clone(), path: None }).await?;
+                        send(writer, &RuntimeEvent::PeerPath { peer: peer.clone(), path: None }).await?;
                     }
                 }
                 published = current;
@@ -313,121 +312,21 @@ async fn watch_changes(
     }
 }
 
-async fn execute(node: &Rc<Node>, request: Request) -> Result<Response> {
-    let profile = node.profile();
-    match request {
-        Request::Status => {
-            return Ok(Response::Status(DaemonStatus {
-                pid: std::process::id(),
-                device: profile.device_id(),
-                protocol_version: DAEMON_PROTOCOL_VERSION,
-                build: format!(
-                    "{} {}",
-                    env!("CARGO_PKG_VERSION"),
-                    if cfg!(debug_assertions) {
-                        "debug"
-                    } else {
-                        "release"
-                    }
-                ),
-            }));
-        }
-        Request::CreateThread(new) => {
-            return Ok(Response::Thread(profile.create_thread(new).await?.id));
-        }
-        Request::CreateThreadInWorkspace {
-            title,
-            model,
-            workspace,
-            mode,
-        } => {
-            let thread = profile
-                .create_thread_in_workspace(title, model, &workspace, mode)
-                .await?;
-            return Ok(Response::Thread(thread.id));
-        }
-        Request::OpenThread(thread) => {
-            return Ok(Response::Thread(profile.thread(&thread).await?.id));
-        }
-        Request::DeleteThread(thread) => node.delete_thread(&thread).await?,
-        Request::ConfigureThread {
-            thread,
-            model,
-            mode,
-        } => node.configure_thread(&thread, model, mode).await?,
-        Request::ArchiveThread { thread, archived } => {
-            profile.set_archived(&thread, archived).await?
-        }
-        Request::WorkspaceAction { thread, action } => {
-            return Ok(Response::WorkspaceData(
-                node.workspace_action(&thread, action).await?,
-            ));
-        }
-        Request::Attach { thread, attachment } => {
-            return Ok(Response::Attachment(
-                node.attachment(&thread, attachment).await?,
-            ));
-        }
-        Request::McpTools(name) => {
-            return Ok(Response::ToolNames(profile.mcp_tool_names(&name).await?));
-        }
-        Request::SaveSkill { title, body } => node.save_skill(title, body).await?,
-        Request::Turn {
-            thread,
-            item,
-            options,
-        } => {
-            let outcome = node
-                .submit_with_options(
-                    &thread,
-                    item,
-                    options.hub.as_deref(),
-                    options.reviewer_model,
-                )
-                .await?;
-            let receipt = match outcome {
-                TurnOutcome::Queued => TurnReceipt::Queued,
-                TurnOutcome::Complete(events) => TurnReceipt::Complete(
-                    events
-                        .first()
-                        .zip(events.last())
-                        .map(|(first, last)| (first.0, last.0)),
-                ),
-            };
-            return Ok(Response::Turn(receipt));
-        }
-        Request::Queue { thread, item } => node.queue(&thread, &item).await?,
-        Request::SyncNow {
-            endpoint: Some(endpoint),
-        } => {
-            node.sync_with(&octoii_runtime::sync_client(&endpoint)?)
-                .await?
-        }
-        Request::SyncNow { endpoint: None } => node.sync_now().await?,
-        Request::SyncPeer { device, config } => node.sync_peer(device, config).await?,
-        Request::SetSecret { name, value } => node.set_secret(&name, value).await?,
-        Request::SetModelDefaults { model, reasoning } => {
-            profile.set_model_defaults(model, reasoning).await?;
-        }
-        Request::SetMcp { name, config } => node.set_mcp(&name, &config).await?,
-        Request::RemoveMcp(name) => node.remove_mcp(&name).await?,
-        Request::RegisterWorkspace(path) => {
-            return Ok(Response::Workspace(
-                profile.register_workspace(path).await?.id,
-            ));
-        }
-        Request::SetRemoteWorkspace { workspace, config } => {
-            node.set_remote_workspace(&workspace, config).await?
-        }
-        Request::AddDevice(request) => {
-            return Ok(Response::Grant(profile.add_device(&request).await?));
-        }
-        Request::RevokeDevice(device) => profile.revoke_device(device).await?,
-        Request::WatchChanges | Request::WatchThread(_) => {
-            unreachable!("watch requests use streaming connections")
-        }
+fn status(node: &Node) -> DaemonStatus {
+    DaemonStatus {
+        pid: std::process::id(),
+        device: node.profile().device_id(),
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+        build: format!(
+            "{} {}",
+            env!("CARGO_PKG_VERSION"),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        ),
     }
-    Ok(Response::Ack)
 }
 
 #[cfg(test)]
@@ -443,6 +342,7 @@ mod tests {
         drivers,
         models::{Host, Models, Provider},
     };
+    use octoii_client::{NewThread, ReadProfile, RuntimeHandle, TurnOutcome};
     use octoii_core::{
         agent::{InboxItem, MessagePart, ThreadEvent, UserMessage},
         llm::{
@@ -452,13 +352,124 @@ mod tests {
         permissions::Mode,
         stream::LiveEvent,
     };
-    use octoii_runtime::{NewThread, NodeConfig, ReadProfile, RuntimeHandle};
+    use octoii_runtime::NodeConfig;
     use serde_json::json;
     use tokio::{sync::oneshot, task::LocalSet};
 
     use crate::{Daemon, HostExecution, LocalProfile, TunnelServeConfig};
 
     use super::*;
+
+    #[tokio::test]
+    async fn client_reuses_bound_threads_across_catalog_updates() {
+        use octoii_client::ipc::TurnReceipt;
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Cached thread".into(),
+                model: "fixture/model".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let id = &thread.id;
+        let device = profile.device_id();
+        let listener = UnixListener::bind(directory.path().join(SOCKET_NAME)).unwrap();
+        let (changes, events) = oneshot::channel();
+        let serve = async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                RuntimeOp::Status
+            ));
+            write_frame(
+                &mut socket,
+                &WireReply::Ok(RuntimeReply::Status(DaemonStatus {
+                    pid: std::process::id(),
+                    device,
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    build: "fixture".into(),
+                })),
+            )
+            .await
+            .unwrap();
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                RuntimeOp::WatchChanges
+            ));
+            write_frame(&mut socket, &WireReply::Ok(RuntimeReply::Ack))
+                .await
+                .unwrap();
+            changes.send(socket).unwrap();
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(
+                matches!(read_frame(&mut socket).await.unwrap(), RuntimeOp::OpenThread(thread) if &thread == id)
+            );
+            write_frame(
+                &mut socket,
+                &WireReply::Ok(RuntimeReply::Thread(id.clone())),
+            )
+            .await
+            .unwrap();
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(
+                matches!(read_frame(&mut socket).await.unwrap(), RuntimeOp::Turn { thread, item: InboxItem::Cancel, .. } if &thread == id)
+            );
+            write_frame(
+                &mut socket,
+                &WireReply::Ok(RuntimeReply::Turn(TurnReceipt::Queued)),
+            )
+            .await
+            .unwrap();
+        };
+        let exercise = async {
+            let client = RuntimeHandle::connect_daemon(directory.path())
+                .await
+                .unwrap();
+            let mut events = events.await.unwrap();
+            let store = client.reactive();
+            let mut updates = store.subscribe();
+            let open = || client.open_thread(id);
+            let (opened, focused) = tokio::join!(open(), client.focus_thread(Some(id.clone())));
+            assert_eq!(opened.unwrap(), thread);
+            focused.unwrap();
+
+            profile.set_archived(id, true).await.unwrap();
+            assert!(!open().await.unwrap().archived);
+            let changed = RuntimeEvent::ScopeChanged(profile.catalog().id());
+            write_frame(&mut events, &changed).await.unwrap();
+            updates
+                .wait_for(|projection| projection.catalog.threads[id].archived)
+                .await
+                .unwrap();
+            assert!(open().await.unwrap().archived);
+            assert!(matches!(
+                client.cancel(id).await.unwrap(),
+                TurnOutcome::Queued
+            ));
+
+            profile.delete_thread(id).await.unwrap();
+            write_frame(&mut events, &changed).await.unwrap();
+            updates
+                .wait_for(|projection| !projection.catalog.threads.contains_key(id))
+                .await
+                .unwrap();
+            assert!(store.snapshot().foreground.is_none());
+            client.shutdown().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, exercise)
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn recovers_only_stale_socket_and_cleans_up_its_own_inode() {
@@ -536,14 +547,15 @@ mod tests {
                 ReactiveStore::default(),
                 closing.clone(),
             ));
-            write_frame(&mut client, &Request::WatchThread(thread.id.clone()))
+            write_frame(&mut client, &RuntimeOp::WatchThread(thread.id.clone()))
                 .await
                 .unwrap();
             assert!(matches!(
-                read_frame::<Reply>(&mut client).await.unwrap(),
-                Ok(Response::Ack)
+                read_frame::<WireReply>(&mut client).await.unwrap(),
+                Ok(RuntimeReply::Ack)
             ));
-            let Event::LiveSnapshot(snapshot) = read_frame(&mut client).await.unwrap() else {
+            let RuntimeEvent::LiveSnapshot(snapshot) = read_frame(&mut client).await.unwrap()
+            else {
                 panic!("expected live snapshot");
             };
             (client, task, snapshot)
@@ -590,9 +602,9 @@ mod tests {
 
         let clients = async {
             let socket = data.join(SOCKET_NAME);
-            let mut status = open_request(&socket, Request::Status).await;
+            let mut status = open_request(&socket, RuntimeOp::Status).await;
             assert!(
-                matches!(read_frame::<Reply>(&mut status).await.unwrap(), Ok(Response::Status(status)) if status.pid == std::process::id() && status.device == device)
+                matches!(read_frame::<WireReply>(&mut status).await.unwrap(), Ok(RuntimeReply::Status(status)) if status.pid == std::process::id() && status.device == device)
             );
             let runtime = RuntimeHandle::connect_daemon(&data).await.unwrap();
             let other = runtime
@@ -620,7 +632,7 @@ mod tests {
             let idle = store.snapshot().threads[&other.id].clone();
             let command = open_request(
                 &socket,
-                Request::Turn {
+                RuntimeOp::Turn {
                     thread: thread.id.clone(),
                     item: InboxItem::SubmitMessage(UserMessage {
                         sender_device: device,
@@ -711,7 +723,7 @@ mod tests {
             assert!(history.iter().any(|(_, event)| has_finished(event)));
             assert!(!reader.views(&thread.id).await.unwrap().is_empty());
             let contents = reader
-                .read_artifact_file(&thread.id, &artifact_id, "report.txt", (0, 1024), None)
+                .read_artifact_file(&thread.id, &artifact_id, "report.txt", (0, 1024))
                 .await
                 .unwrap();
             assert_eq!(contents.as_ref(), b"persisted from daemon");
@@ -753,10 +765,10 @@ mod tests {
         });
 
         let clients = async {
-            let mut status = open_request(&data.join(SOCKET_NAME), Request::Status).await;
+            let mut status = open_request(&data.join(SOCKET_NAME), RuntimeOp::Status).await;
             assert!(matches!(
-                read_frame::<Reply>(&mut status).await.unwrap(),
-                Ok(Response::Status(_))
+                read_frame::<WireReply>(&mut status).await.unwrap(),
+                Ok(RuntimeReply::Status(_))
             ));
             let runtime = RuntimeHandle::connect_daemon(data).await.unwrap();
             let thread = runtime
@@ -863,7 +875,7 @@ mod tests {
         matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == "still running")
     }
 
-    async fn open_request(socket: &Path, request: Request) -> UnixStream {
+    async fn open_request(socket: &Path, request: RuntimeOp) -> UnixStream {
         let mut stream = loop {
             match UnixStream::connect(socket).await {
                 Ok(stream) => break stream,

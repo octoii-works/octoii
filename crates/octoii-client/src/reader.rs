@@ -1,14 +1,12 @@
 //! Concurrent, authenticated read-only access to a daemon-owned local pack.
 #[cfg(unix)]
-use crate::membership::{AUTHORITY_FILE, MEMBERSHIP_FILE};
-#[cfg(unix)]
-use crate::reactive::{ReactiveStore, Source, initial_diffs};
+use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
+use crate::reactive::{ReactiveStore, Source};
 use crate::{
-    DeviceGrant, Error, Result, ScopeAuthority, ScopeVerifier,
-    membership::{CODEC, Identity, Membership, PADDING, SUITE},
+    Error, Result,
+    profile::{CODEC, Identity, PADDING, ProfileMembership, SUITE, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
-#[cfg(unix)]
 use octoii_core::schema::{EVENTS, event_key};
 use octoii_core::{
     agent::{ThreadEvent, read_timeline},
@@ -21,13 +19,12 @@ use octoii_core::{
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
-#[cfg(unix)]
 use siphon_db::ScopeSnapshot;
-use siphon_db::{GcsParams, KeyRange, NodeCache, ScopeConfig, ScopeReader};
+use siphon_db::{GcsParams, KeyDiff, KeyRange, NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{DeviceId, DeviceRoster, EncryptedChunkAccess, PersonalMembership, ScopeId};
-#[cfg(unix)]
 use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
+use std::ops::Bound::Included;
 use std::{
     collections::BTreeMap,
     io::{self, ErrorKind},
@@ -35,12 +32,11 @@ use std::{
     sync::Arc,
 };
 #[cfg(unix)]
-use std::{fs, ops::Bound::Included, os::unix::fs::MetadataExt, sync::Mutex};
+use std::{fs, os::unix::fs::MetadataExt, sync::Mutex};
 
 pub type LocalReader =
     ScopeReader<TokioPackReader, TokioPackReader, ScopeVerifier, PersonalMembership>;
 
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct ProjectedScope {
     snapshot: Option<ScopeSnapshot>,
@@ -48,7 +44,6 @@ pub(crate) struct ProjectedScope {
     validation: ProjectionValidation,
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 enum ProjectionValidation {
     #[default]
@@ -56,7 +51,6 @@ enum ProjectionValidation {
     Verified,
 }
 
-#[cfg(unix)]
 impl ProjectedScope {
     pub(crate) fn invalidate(&mut self) {
         self.validation = ProjectionValidation::Pending;
@@ -77,7 +71,7 @@ struct ReadMembership {
 #[cfg(unix)]
 struct CachedMembership {
     files: MembershipFiles,
-    membership: Membership,
+    membership: ProfileMembership,
 }
 
 #[cfg(unix)]
@@ -134,7 +128,7 @@ impl CachedMembership {
         loop {
             // The writer replaces the file atomically. Only cache a read bracketed
             // by the same file identities so it cannot be keyed to another version.
-            let membership = Membership::load(directory);
+            let membership = ProfileMembership::load(directory);
             let current = MembershipFiles::read(directory)?;
             if files == current {
                 return Ok(Self {
@@ -154,7 +148,7 @@ impl ReadMembership {
         #[cfg(unix)]
         let authority = cached.membership.authority_id();
         #[cfg(not(unix))]
-        let authority = Membership::load(directory)?.authority_id();
+        let authority = ProfileMembership::load(directory)?.authority_id();
         Ok(Self {
             directory: directory.to_owned(),
             authority,
@@ -163,7 +157,7 @@ impl ReadMembership {
         })
     }
 
-    fn read<T>(&self, read: impl FnOnce(&Membership) -> Result<T>) -> Result<T> {
+    fn read<T>(&self, read: impl FnOnce(&ProfileMembership) -> Result<T>) -> Result<T> {
         #[cfg(unix)]
         let mut cached = self.cached.lock().expect("read profile membership lock");
         #[cfg(unix)]
@@ -175,7 +169,7 @@ impl ReadMembership {
             &cached.membership
         };
         #[cfg(not(unix))]
-        let membership = &Membership::load(&self.directory)?;
+        let membership = &ProfileMembership::load(&self.directory)?;
         if membership.authority_id() != self.authority {
             return Err(Error::InvalidEnrollment(
                 "membership belongs to another authority",
@@ -194,6 +188,10 @@ pub struct ReadProfile {
 }
 impl ReadProfile {
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cache(path, Arc::new(NodeCache::new(16 * 1024 * 1024))).await
+    }
+
+    pub(crate) async fn open_with_cache(path: &Path, cache: Arc<NodeCache>) -> Result<Self> {
         let identity = Identity::load(path)?;
         let membership = ReadMembership::open(path)?;
         let catalog_id = catalog_scope_id(membership.authority);
@@ -202,7 +200,7 @@ impl ReadProfile {
             identity,
             membership,
             catalog_id,
-            cache: Arc::new(NodeCache::new(16 * 1024 * 1024)),
+            cache,
         })
     }
     pub async fn refresh(&self) -> Result<()> {
@@ -222,14 +220,10 @@ impl ReadProfile {
         self.catalog_id
     }
     pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
-        self.membership.read(Membership::current_rosters)
+        self.membership.read(ProfileMembership::current_rosters)
     }
     pub fn roster(&self, id: ScopeId) -> Result<DeviceRoster> {
         Ok(self.scope_authority(id)?.roster)
-    }
-    pub fn export_device(&self, device: DeviceId) -> Result<DeviceGrant> {
-        self.membership
-            .read(|membership| membership.export(device, self.catalog_id))
     }
     fn scope_authority(&self, id: ScopeId) -> Result<ScopeAuthority> {
         self.membership
@@ -289,7 +283,7 @@ impl ReadProfile {
     }
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
         self.refresh().await?;
-        crate::services::read_mcp_servers(&self.scope(self.catalog_id)?).await
+        crate::records::read_mcp_servers(&self.scope(self.catalog_id)?).await
     }
 
     pub async fn preferences(&self) -> Result<Preferences> {
@@ -298,7 +292,7 @@ impl ReadProfile {
 
     pub(crate) async fn skills(&self) -> Result<Vec<octoii_core::memory::MemoryEntry>> {
         let scope = self.scope(octoii_core::memory::memory_scope_id(self.authority_id()))?;
-        Ok(crate::memory::entries(&scope)
+        Ok(crate::records::memory_entries(&scope)
             .await?
             .into_iter()
             .filter(|entry| entry.scope_tag == "skill")
@@ -323,7 +317,6 @@ impl ReadProfile {
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
         Ok(read_timeline(&scope, &scope.snapshot().await?).await?)
     }
-    #[cfg(unix)]
     pub(crate) async fn history_range(
         &self,
         id: ScopeId,
@@ -355,7 +348,6 @@ impl ReadProfile {
             .collect()
     }
 
-    #[cfg(unix)]
     pub(crate) async fn project_scope(
         &self,
         id: ScopeId,
@@ -374,7 +366,14 @@ impl ReadProfile {
         let diffs = match &previous.snapshot {
             Some(old) if old.ref_hash() == next.ref_hash() => None,
             Some(old) => Some(scope.diff(old, &next).await?),
-            None => Some(initial_diffs(&scope, &next).await?),
+            None => Some(
+                scope
+                    .range(&next, KeyRange::default())
+                    .await?
+                    .into_iter()
+                    .map(|(key, value)| KeyDiff::Put { key, value })
+                    .collect(),
+            ),
         };
         if let Some(diffs) = diffs {
             store.durable(source, &diffs)?;
@@ -405,11 +404,9 @@ impl ReadProfile {
         artifact: &str,
         path: &str,
         range: (u64, usize),
-        hub: Option<&octoii_edge::EdgeSyncClient>,
     ) -> Result<Bytes> {
         use octoii_core::{schema::artifact_key, view::ArtifactManifest};
         use siphon_db::BlobStore;
-        use siphon_store::{MemStore, TieredStore};
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
         let snapshot = scope.snapshot().await?;
         let value = scope
@@ -422,35 +419,15 @@ impl ReadProfile {
             .get(path)
             .ok_or_else(|| Error::UnknownArtifactFile(path.into()))?;
         let authority = self.scope_authority(scope.id())?;
-        let cache = Arc::new(TieredStore::new(
-            Arc::new(MemStore::new()),
-            self.store.clone(),
-        ));
-        let credential = octoii_edge::HubCredential::new(
-            self.identity.signer.clone(),
-            Some(authority.roster.id()?),
-            authority.roster.key_epoch,
-        );
         let mut last = None;
         for epoch in (0..=authority.roster.key_epoch).rev() {
             let Ok(crypto) = authority.crypto(epoch) else {
                 continue;
             };
-            let result = match hub {
-                Some(hub) => hub
-                    .blob_access(scope.id(), &credential, &cache)
-                    .await?
-                    .read_blob_range(&file.blob, &crypto, range.0, range.1)
-                    .await
-                    .map_err(|e| match e {
-                        octoii_edge::EdgeError::Database(e) => Error::Db(e),
-                        e => Error::Sync(e),
-                    }),
-                None => BlobStore::new(&cache, &crypto)
-                    .read_range(&file.blob, range.0, range.1)
-                    .await
-                    .map_err(Error::from),
-            };
+            let result = BlobStore::new(&self.store, &crypto)
+                .read_range(&file.blob, range.0, range.1)
+                .await
+                .map_err(Error::from);
             match result {
                 Ok(bytes) => return Ok(bytes),
                 Err(Error::Db(siphon_db::DbError::Store(
@@ -487,52 +464,5 @@ impl ReadProfile {
             .into_values()
             .map(|bytes: Bytes| Ok(decode(&bytes)?))
             .collect()
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::LocalProfile;
-
-    #[tokio::test]
-    async fn roster_cache_observes_atomic_replacements() {
-        let directory = tempfile::tempdir().unwrap();
-        let profile = LocalProfile::init(directory.path()).await.unwrap();
-        let reader = ReadProfile::open(directory.path()).await.unwrap();
-        let catalog = reader.catalog_id();
-        let joining = tempfile::tempdir().unwrap();
-        let request =
-            LocalProfile::device_request(joining.path(), "Joining device".into()).unwrap();
-        let original = reader.roster(catalog).unwrap();
-        assert!(!original.devices.contains_key(&request.device));
-
-        profile.add_device(&request).await.unwrap();
-        assert!(
-            reader
-                .roster(catalog)
-                .unwrap()
-                .devices
-                .contains_key(&request.device)
-        );
-        profile.revoke_device(request.device).await.unwrap();
-        let revoked = reader.roster(catalog).unwrap();
-        assert!(!revoked.devices.contains_key(&request.device));
-        assert!(revoked.key_epoch > original.key_epoch);
-
-        let path = directory.path().join(MEMBERSHIP_FILE);
-        let original = fs::metadata(&path).unwrap();
-        let replacement = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
-        replacement.as_file().set_len(original.len()).unwrap();
-        replacement
-            .as_file()
-            .set_modified(original.modified().unwrap())
-            .unwrap();
-        replacement.persist(&path).unwrap();
-        let changed = fs::metadata(&path).unwrap();
-        assert_eq!(changed.len(), original.len());
-        assert_eq!(changed.modified().unwrap(), original.modified().unwrap());
-        assert_ne!(changed.ino(), original.ino());
-        assert!(matches!(reader.roster(catalog), Err(Error::Json(_))));
     }
 }

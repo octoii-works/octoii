@@ -2,15 +2,15 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octara_picker::PickedFile;
+use octoii_client::{
+    DeviceId, ModelInfo, RuntimeHandle,
+    workspace::{DiffScope, WorkspaceDiff},
+};
 use octoii_core::{
     agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,
     permissions::Mode,
     view::ViewRef,
-};
-use octoii_runtime::{
-    DeviceId, ModelInfo, RuntimeHandle,
-    workspace::{DiffScope, WorkspaceDiff},
 };
 
 use super::FILL;
@@ -158,6 +158,7 @@ pub(crate) struct LayoutState {
     pub panel_filled: Signal<bool>,
     pub panel: PanelState,
     pub details_float: Signal<bool>,
+    pub peek: Signal<Option<crate::thread::cards::PeekTarget>>,
     pub commands_open: Signal<bool>,
     pub settings_open: Signal<bool>,
 }
@@ -174,6 +175,7 @@ impl LayoutState {
             panel_filled: b.persisted("octoii.panel-filled", || false),
             panel: PanelState::new(b),
             details_float: b.persisted("octoii.details-float", || true),
+            peek: b.signal(None),
             commands_open: b.signal(false),
             settings_open: b.signal(false),
         }

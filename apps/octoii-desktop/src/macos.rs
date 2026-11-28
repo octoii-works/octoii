@@ -13,7 +13,7 @@ use octara::{
     runtime::{RestartState, WindowId},
 };
 use octara_host_native::{ShellError, ShellHook};
-use octoii_runtime::{ReadProfile, RuntimeHandle};
+use octoii_client::{ReadProfile, RuntimeHandle};
 
 mod browser;
 mod platform;
@@ -217,7 +217,7 @@ fn open_profile(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match tokio.block_on(ReadProfile::open(directory)) {
         Ok(_) => return Ok(()),
-        Err(octoii_runtime::Error::Uninitialized) if empty_or_missing(directory)? => {}
+        Err(octoii_client::Error::Uninitialized) if empty_or_missing(directory)? => {}
         Err(error) => return Err(error.into()),
     }
     let output = Command::new(daemon)
@@ -319,8 +319,8 @@ mod tests {
             .unwrap();
         let error = open_profile(&tokio, directory.path(), Path::new("unused")).unwrap_err();
         assert!(matches!(
-            error.downcast_ref::<octoii_runtime::Error>(),
-            Some(octoii_runtime::Error::Uninitialized)
+            error.downcast_ref::<octoii_client::Error>(),
+            Some(octoii_client::Error::Uninitialized)
         ));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }

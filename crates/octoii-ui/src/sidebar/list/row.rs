@@ -16,12 +16,15 @@ use crate::{
     App, Section,
     design::{
         controls::{nav_row, quiet_text},
-        tokens::{SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
+        tokens::{CONTROL_SM, SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
     },
     details::change_counts,
     sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
     theme::{DIFF_ADDED, DIFF_REMOVED},
 };
+
+const ROW_INSET: f32 = SPACE_2 + 2.0;
+const TOUCH_ACTION_SIZE: f32 = 44.0;
 
 pub(super) fn thread_row(
     b: &mut BuildCx<'_>,
@@ -29,22 +32,14 @@ pub(super) fn thread_row(
     id: &str,
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
+    visible: ReadSignal<bool>,
 ) -> El {
     let summary = b.row_signal(app.data.summaries, id.to_owned());
-    let project = b.memo(move |r| {
-        let workspace = r
-            .try_with(summary, |thread| thread.workspace_id.clone())
-            .flatten();
-        workspace.map_or_else(
-            || "No project".into(),
-            |id| ProjectFilter::Workspace(id).label(r, projects),
-        )
-    });
     let press = id.to_owned();
     let selected = id.to_owned();
-    let count = b.row_signal(app.data.child_counts, id.to_owned());
-    let model_id = id.to_owned();
     let status_id = id.to_owned();
+    let visual_id = id.to_owned();
+    let focused = b.signal(false);
     let status = b.memo(move |r| {
         if r.try_with(summary, |thread| thread.archived)
             .unwrap_or_default()
@@ -69,6 +64,84 @@ pub(super) fn thread_row(
                 .unwrap_or(ThreadStatus::Idle)
         })
     });
+    let trigger = button_part(col(), KitSize::Sm, ButtonVariant::Ghost)
+        .test_id(format!("sidebar-thread-{id}"))
+        .style_with(move |r, style| {
+            let curve = if r.get(app.appearance.reduce_motion) {
+                Curve::Instant
+            } else {
+                Spring::SNAP.into()
+            };
+            style.style(StyleProp::ColorMotion(curve))
+        })
+        .label(move |r: &mut ReadCx<'_>| {
+            let phase = r.get(status);
+            r.try_with(summary, |thread| {
+                let title = thread_title(Some(thread));
+                let state = if thread.archived {
+                    "Settled"
+                } else {
+                    match phase {
+                        ThreadStatus::Idle => "Idle",
+                        ThreadStatus::Running => "Working",
+                        ThreadStatus::WaitingApproval => "Needs you",
+                        ThreadStatus::Dormant => "Dormant",
+                    }
+                };
+                format!("{title}, {state}")
+            })
+            .unwrap_or_else(|| thread_title(None))
+        })
+        .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
+        .on_press(move |w| app.select(w, &press))
+        .on_focus(move |w| {
+            w.set_if_changed(focused, true);
+        })
+        .on_blur(move |w| {
+            w.set_if_changed(focused, false);
+        })
+        .w(rel(1.0))
+        .h(THREAD_ROW_HEIGHT)
+        .min_w(0.0)
+        .align(AlignItems::Stretch)
+        .justify(JustifyContent::Center)
+        .gap(SPACE_1)
+        .pl(ROW_INSET)
+        .pr(ROW_INSET + CONTROL_SM)
+        .py(SPACE_2)
+        .when(When::Touch, |style| {
+            style.pr(ROW_INSET + TOUCH_ACTION_SIZE).py(SPACE_2)
+        })
+        .text_size(13.0)
+        .text_weight(400)
+        .text_color(ColorToken::TextMuted)
+        .child(show(
+            move |r| r.get(visible),
+            move |b| thread_content(b, app, &visual_id, summary, status, now, projects),
+        ));
+    thread_actions(b, app, id, summary, trigger, focused, visible)
+}
+
+fn thread_content(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    summary: RowSignal<ThreadSummary>,
+    status: ReadSignal<ThreadStatus>,
+    now: Signal<u64>,
+    projects: ReadSignal<ProjectNames>,
+) -> View {
+    let project = b.memo(move |r| {
+        let workspace = r
+            .try_with(summary, |thread| thread.workspace_id.clone())
+            .flatten();
+        workspace.map_or_else(
+            || "No project".into(),
+            |id| ProjectFilter::Workspace(id).label(r, projects),
+        )
+    });
+    let count = b.row_signal(app.data.child_counts, id.to_owned());
+    let model_id = id.to_owned();
     let model = b.memo(move |r| {
         r.with_row(app.data.threads, &model_id, |thread| {
             thread
@@ -95,6 +168,7 @@ pub(super) fn thread_row(
                 r.try_with(summary, |thread| thread_title(Some(thread)))
                     .unwrap_or_else(|| thread_title(None))
             })
+            .test_id(format!("sidebar-thread-title-{id}"))
             .grow(1.0)
             .basis(0.0)
             .min_w(0.0)
@@ -133,56 +207,7 @@ pub(super) fn thread_row(
             move |_| model_label(model),
         ));
 
-    let trigger = button_part(
-        col()
-            .gap(SPACE_1)
-            .align(AlignItems::Stretch)
-            .child(primary_row)
-            .child(meta_row),
-        KitSize::Sm,
-        ButtonVariant::Ghost,
-    )
-    .test_id(format!("sidebar-thread-{id}"))
-    .style_with(move |r, style| {
-        let curve = if r.get(app.appearance.reduce_motion) {
-            Curve::Instant
-        } else {
-            Spring::SNAP.into()
-        };
-        style.style(StyleProp::ColorMotion(curve))
-    })
-    .label(move |r: &mut ReadCx<'_>| {
-        let phase = r.get(status);
-        r.try_with(summary, |thread| {
-            let title = thread_title(Some(thread));
-            let state = if thread.archived {
-                "Settled"
-            } else {
-                match phase {
-                    ThreadStatus::Idle => "Idle",
-                    ThreadStatus::Running => "Working",
-                    ThreadStatus::WaitingApproval => "Needs you",
-                    ThreadStatus::Dormant => "Dormant",
-                }
-            };
-            format!("{title}, {state}")
-        })
-        .unwrap_or_else(|| thread_title(None))
-    })
-    .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
-    .on_press(move |w| app.select(w, &press))
-    .grow(1.0)
-    .basis(0.0)
-    .min_w(0.0)
-    .align(AlignItems::Stretch)
-    .justify(JustifyContent::Center)
-    .min_h(THREAD_ROW_HEIGHT)
-    .px(SPACE_2 + 2.0)
-    .py(SPACE_2)
-    .text_size(13.0)
-    .text_weight(400)
-    .text_color(ColorToken::TextMuted);
-    thread_actions(b, app, id, summary, trigger)
+    View::fragment([primary_row, meta_row])
 }
 
 fn child_count(count: RowSignal<usize>) -> View {
@@ -366,6 +391,8 @@ fn thread_actions(
     id: &str,
     summary: RowSignal<ThreadSummary>,
     trigger: El,
+    focused: Signal<bool>,
+    visible: ReadSignal<bool>,
 ) -> El {
     let actions_id = format!("sidebar-thread-actions-{id}");
     let trigger_id = format!("sidebar-thread-{id}");
@@ -373,6 +400,7 @@ fn thread_actions(
     let menu_id = id.to_owned();
     let selected_id = id.to_owned();
     let anchor = b.signal(None);
+    let hovered = b.signal(false);
     let is_open = move |r: &mut ReadCx<'_>| r.with(anchor, Option::is_some);
     let trigger = trigger
         .id(trigger_id.clone())
@@ -396,8 +424,10 @@ fn thread_actions(
             move |b| thread_action_menu(b, app, &menu_id, summary, anchor, &trigger_id, &panel_id),
         );
     row()
-        .group("sidebar-thread")
+        .position(Position::Relative)
         .w(rel(1.0))
+        .h(THREAD_ROW_HEIGHT)
+        .shrink(0.0)
         .rounded(RadiusToken::Md)
         .style_with(move |r, style| {
             if selected_thread(r, app, &selected_id) {
@@ -408,9 +438,16 @@ fn thread_actions(
         })
         .align(AlignItems::Center)
         .min_w(0.0)
+        .on_hover_change(move |w, hover| {
+            w.set_if_changed(hovered, hover);
+        })
         .child(trigger)
         .child(show(
-            move |r| Settlement::read(r, summary) != Settlement::InProgress,
+            move |r| {
+                r.get(visible)
+                    && (cfg!(target_os = "ios") || r.get(hovered) || r.get(focused))
+                    && Settlement::read(r, summary) != Settlement::InProgress
+            },
             move |_| {
                 // The row's context menu provides keyboard and assistive-technology access.
                 let label = "Thread actions";
@@ -420,27 +457,27 @@ fn thread_actions(
                     .label(label)
                     .tooltip(label)
                     .preserve_focus_on_press()
+                    .position(Position::Absolute)
+                    .right(0.0)
+                    .top((THREAD_ROW_HEIGHT - CONTROL_SM) / 2.0)
                     .align(AlignItems::Center)
                     .justify(JustifyContent::Center)
-                    .size(28.0)
-                    .shrink(0.0)
+                    .size(CONTROL_SM)
                     .rounded(RadiusToken::Md)
                     .border(1.0)
                     .border_color(Color::TRANSPARENT)
                     .style(StyleProp::ColorMotion(Spring::SNAP.into()))
                     .text_color(ColorToken::TextMuted)
-                    .display(Display::None)
                     .when(State::HOVER, |style| {
                         style
                             .bg(ColorToken::SurfaceHover)
                             .text_color(ColorToken::Text)
                     })
                     .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
-                    .when(When::GroupHover("sidebar-thread"), |style| {
-                        style.display(Display::Flex)
-                    })
                     .when(When::Touch, |style| {
-                        style.display(Display::Flex).min_w(44.0).min_h(44.0)
+                        style
+                            .size(TOUCH_ACTION_SIZE)
+                            .top((THREAD_ROW_HEIGHT - TOUCH_ACTION_SIZE) / 2.0)
                     })
                     .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
                     .on_press(move |w| {

@@ -5,12 +5,12 @@ use crate::{
 };
 use futures_util::FutureExt;
 use octoii_ai::models::Models;
+use octoii_client::reactive::ReactiveStore;
 use octoii_core::{catalog::ThreadSummary, stream::LiveEventBus};
 use octoii_edge::EdgeSyncClient;
 use octoii_runtime::{
     NodeConfig,
     hosting::{Node, ThreadWork},
-    reactive::ReactiveStore,
 };
 use siphon_durable::Clock;
 use siphon_store::ScopeId;
@@ -404,6 +404,7 @@ mod tests {
     };
 
     use bytes::Bytes;
+    use octoii_client::NewThread;
     use octoii_core::{
         agent::{
             AgentMachine, AgentToolPolicy, InboxItem, LLM_EFFECT_KIND, ThreadEvent,
@@ -416,7 +417,7 @@ mod tests {
         routing::DeviceSelector,
         schema::{ThreadMeta, encode},
     };
-    use octoii_runtime::{ExecutionHost, NewThread, WorkspaceTools};
+    use octoii_runtime::{ExecutionHost, WorkspaceTools};
     use siphon_durable::{DurableEngine, EffectId, EffectRunner, Step};
 
     use super::*;

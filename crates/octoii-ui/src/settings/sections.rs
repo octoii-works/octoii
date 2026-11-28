@@ -12,7 +12,7 @@ use octara_kit::{
     text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
-use octoii_runtime::PeerTunnelConfig;
+use octoii_client::PeerTunnelConfig;
 
 use crate::{
     App, LaunchAgentAction,

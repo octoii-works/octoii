@@ -7,8 +7,8 @@ pub(crate) use triage::triage;
 use std::fmt;
 
 use octara::prelude::*;
+use octoii_client::workspace::{DiffLineKind, WorkspaceDiff};
 use octoii_core::agent::{ApprovalDecision, ApprovalRequest, ApprovalResolution, ToolEffectInput};
-use octoii_runtime::workspace::{DiffLineKind, WorkspaceDiff};
 
 use crate::App;
 

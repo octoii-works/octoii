@@ -1,10 +1,10 @@
 use octara::prelude::*;
+use octoii_client::workspace::DiffScope;
 use octoii_core::{
     agent::ToolEffectInput,
     routing::DeviceSelector,
     view::{ChecklistItem, ChecklistStatus, SurfaceContent, ViewPayload, ViewTarget},
 };
-use octoii_runtime::workspace::DiffScope;
 
 use super::{RequestKey, approve_key};
 use crate::{

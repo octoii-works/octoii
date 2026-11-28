@@ -19,7 +19,7 @@ impl PartialEq for SharedWatches {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-use octoii_runtime::{
+use octoii_client::{
     RuntimeHandle,
     ipc::DaemonStatus,
     reactive::{CatalogProjection, Projection, ThreadProjection},

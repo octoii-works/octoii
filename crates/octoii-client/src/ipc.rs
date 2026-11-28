@@ -25,11 +25,11 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
-pub enum Request {
+pub enum RuntimeOp {
     Status,
     CreateThread(NewThread),
     CreateThreadInWorkspace {
@@ -76,6 +76,15 @@ pub enum Request {
     },
     AddDevice(DeviceRequest),
     RevokeDevice(#[serde(with = "WireDeviceId")] DeviceId),
+    ExportDevice(#[serde(with = "WireDeviceId")] DeviceId),
+    PublishRosters(String),
+    ReadArtifact {
+        thread: String,
+        artifact: String,
+        path: String,
+        range: (u64, usize),
+        endpoint: Option<String>,
+    },
     WatchChanges,
     WatchThread(String),
     ConfigureThread {
@@ -107,7 +116,7 @@ pub enum Request {
 }
 
 #[derive(Serialize, Deserialize)]
-pub enum Response {
+pub enum RuntimeReply {
     Status(DaemonStatus),
     Ack,
     Thread(String),
@@ -117,9 +126,29 @@ pub enum Response {
     WorkspaceData(WorkspaceReply),
     Attachment(#[serde(with = "value")] AttachmentReply),
     ToolNames(Vec<String>),
+    Bytes(Vec<u8>),
 }
 
-pub type Reply = std::result::Result<Response, String>;
+impl RuntimeReply {
+    pub(crate) fn ack(self) -> crate::Result<()> {
+        match self {
+            Self::Ack => Ok(()),
+            _ => Err(crate::Error::DaemonProtocol("expected acknowledgement")),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum OperationError {
+    #[error("thread {0} does not exist")]
+    UnknownThread(String),
+    #[error("use an HTTP(S), WebSocket, or tcp://IP:PORT sync endpoint")]
+    InvalidSyncEndpoint,
+    #[error("{0}")]
+    Rejected(String),
+}
+
+pub type WireReply = std::result::Result<RuntimeReply, OperationError>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -144,7 +173,7 @@ pub enum TurnReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
-pub enum Event {
+pub enum RuntimeEvent {
     ScopeChanged(#[serde(with = "WireScopeId")] ScopeId),
     PeerPath {
         peer: String,
@@ -224,6 +253,7 @@ enum WireLiveEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reactive::PeerRoute;
     use octoii_core::{
         agent::{InboxSignal, MessagePart, UserMessage},
         catalog::McpTransport,
@@ -231,7 +261,6 @@ mod tests {
         stream::TerminalTail,
         view::{ActiveViewContext, ViewAnchor, ViewKind},
     };
-    use octoii_tunnel::Via;
     use serde_json::{json, to_value};
     use tokio::io::duplex;
 
@@ -264,11 +293,11 @@ mod tests {
             sender_device: DeviceId([1; 32]),
         });
         let expected = to_value(&item).unwrap();
-        let Request::Turn {
+        let RuntimeOp::Turn {
             thread,
             item,
             options,
-        } = roundtrip(Request::Turn {
+        } = roundtrip(RuntimeOp::Turn {
             thread: "thread".into(),
             item,
             options: TurnOptions {
@@ -286,10 +315,10 @@ mod tests {
         assert_eq!(options.reviewer_model.as_deref(), Some("test/reviewer"));
 
         let payload = json!({"values": [u64::MAX, -20, 0.5, null, {"nested": true}]});
-        let Request::Queue {
+        let RuntimeOp::Queue {
             item: InboxItem::Signal(signal),
             ..
-        } = roundtrip(Request::Queue {
+        } = roundtrip(RuntimeOp::Queue {
             thread,
             item: InboxItem::Signal(InboxSignal {
                 id: [2; 16],
@@ -318,7 +347,7 @@ mod tests {
             },
         ] {
             let expected = McpConfig { transport };
-            let Request::SetMcp { name, config } = roundtrip(Request::SetMcp {
+            let RuntimeOp::SetMcp { name, config } = roundtrip(RuntimeOp::SetMcp {
                 name: "fixture".into(),
                 config: expected.clone(),
             })
@@ -354,7 +383,8 @@ mod tests {
                 generation: Some(4),
                 event,
             };
-            let Event::Live(actual) = roundtrip(Event::Live(expected.clone())).await else {
+            let RuntimeEvent::Live(actual) = roundtrip(RuntimeEvent::Live(expected.clone())).await
+            else {
                 panic!("expected live event");
             };
             assert_eq!(actual, expected);
@@ -376,17 +406,18 @@ mod tests {
             )]
             .into(),
         };
-        let Event::LiveSnapshot(actual) = roundtrip(Event::LiveSnapshot(expected.clone())).await
+        let RuntimeEvent::LiveSnapshot(actual) =
+            roundtrip(RuntimeEvent::LiveSnapshot(expected.clone())).await
         else {
             panic!("expected live snapshot");
         };
         assert_eq!(actual, expected);
 
         let expected = PeerPath {
-            via: Via::Ice,
+            via: PeerRoute::Ice,
             rtt_ms: 5,
         };
-        let Event::PeerPath { peer, path } = roundtrip(Event::PeerPath {
+        let RuntimeEvent::PeerPath { peer, path } = roundtrip(RuntimeEvent::PeerPath {
             peer: "peer".into(),
             path: Some(expected),
         })
@@ -403,10 +434,10 @@ mod tests {
         let (mut writer, mut reader) = duplex(32);
         writer.write_u32(MAX_FRAME_LEN + 1).await.unwrap();
         assert!(
-            matches!(read_frame::<Request>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
+            matches!(read_frame::<RuntimeOp>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
         );
 
-        let mut bytes = postcard::to_allocvec(&Request::Status).unwrap();
+        let mut bytes = postcard::to_allocvec(&RuntimeOp::Status).unwrap();
         bytes.push(0);
         writer
             .write_u32(bytes.len().try_into().unwrap())
@@ -414,7 +445,7 @@ mod tests {
             .unwrap();
         writer.write_all(&bytes).await.unwrap();
         assert!(
-            matches!(read_frame::<Request>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
+            matches!(read_frame::<RuntimeOp>(&mut reader).await, Err(error) if error.kind() == ErrorKind::InvalidData)
         );
     }
 }

@@ -11,8 +11,8 @@ use octara_kit::{
     parts::button_part,
     popover, separator,
 };
+use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
-use octoii_runtime::{reactive::ThreadProjection, workspace::DiffScope};
 use serde::{Deserialize, Serialize};
 
 use crate::{App, shell::ChromePadding, views};
@@ -98,6 +98,7 @@ pub(crate) fn panel(b: &mut BuildCx<'_>, app: App) -> El {
                         })
                         .child(views::status("Select a thread to open its views."))
                 } else {
+                    crate::prose::provide(b, app, thread, app.layout.peek);
                     thread_panel(b, app, thread.clone(), toolbar_edges)
                 }
             },

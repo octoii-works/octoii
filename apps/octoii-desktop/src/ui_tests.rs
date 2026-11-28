@@ -34,6 +34,10 @@ use octoii_ai::{
     drivers,
     models::{Host, Models, Provider},
 };
+use octoii_client::{
+    DeviceId, NewThread, ReadProfile, RuntimeHandle, ipc::SOCKET_NAME, reactive::Source,
+    workspace::DiffScope,
+};
 use octoii_core::{
     agent::{ApprovalDecision, MessagePart, ThreadEvent},
     llm::{
@@ -46,10 +50,7 @@ use octoii_core::{
     view::{CardRef, ViewAnchor, ViewEvidence, ViewKind, ViewRef},
 };
 use octoii_daemon::{Daemon, LocalProfile, TunnelServeConfig};
-use octoii_runtime::{
-    DeviceId, NewThread, NodeConfig, ReadProfile, RuntimeHandle, ipc::SOCKET_NAME,
-    reactive::Source, workspace::DiffScope,
-};
+use octoii_runtime::NodeConfig;
 use serde_json::{Value, json};
 use siphon_db::KeyDiff;
 use tokio::{
@@ -257,7 +258,7 @@ async fn composer_attaches_a_file_from_the_picker_module() {
         ui.driver.stub_module_call::<PickFiles>(|options| {
             assert_eq!(
                 options.max_bytes,
-                Some(octoii_runtime::workspace::ATTACHMENT_LIMIT)
+                Some(octoii_client::workspace::ATTACHMENT_LIMIT)
             );
             assert!(!options.multiple);
             Ok(vec![PickedFile {
@@ -1038,8 +1039,33 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
             ui.runtime_window().presentation().title.as_ref(),
             "Release planner — Octoii"
         );
+        ui.wait_for_node("thread-details-float").await;
+        let shell = ["thread-header", "composer-card", "thread-details-float"];
+        let shell_nodes = shell.map(|id| ui.node(id).target.node().unwrap());
+        let transcript = ui.node("thread-transcript").target.node().unwrap();
+        let notes_title = format!("sidebar-thread-title-{notes}");
+        let notes_actions = format!("sidebar-thread-actions-{notes}");
+        let title_width = ui.width(&notes_title);
+        assert!(!ui.has(&notes_actions));
+        let notes_target = ui.node(&sidebar_id(&notes)).target;
+        ui.act(
+            notes_target,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
+        ui.wait_for_node(&notes_actions).await;
+        assert_eq!(ui.width(&notes_title), title_width);
         ui.press(&sidebar_id(&notes));
         ui.wait_for_title("Architecture notes").await;
+        assert_eq!(
+            shell.map(|id| ui.node(id).target.node().unwrap()),
+            shell_nodes
+        );
+        assert_ne!(
+            ui.node("thread-transcript").target.node().unwrap(),
+            transcript
+        );
         assert_eq!(
             ui.runtime_window().presentation().title.as_ref(),
             "Architecture notes — Octoii"
@@ -2160,7 +2186,7 @@ async fn connect(profile: &Path) -> RuntimeHandle {
         loop {
             match RuntimeHandle::connect_daemon(profile).await {
                 Ok(runtime) => return runtime,
-                Err(octoii_runtime::Error::DaemonUnavailable(_)) => {
+                Err(octoii_client::Error::DaemonUnavailable(_)) => {
                     sleep(Duration::from_millis(10)).await
                 }
                 Err(error) => panic!("failed to connect to the fixture daemon: {error}"),

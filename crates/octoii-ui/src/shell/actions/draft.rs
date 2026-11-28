@@ -4,12 +4,12 @@ use std::{
 };
 
 use octara::prelude::*;
+use octoii_client::{NewThread, RuntimeHandle};
 use octoii_core::{
     agent::{AgentPhase, InboxItem, MessagePart, ThreadEvent, UserMessage},
     llm::InputContent,
     view::ViewRef,
 };
-use octoii_runtime::{NewThread, RuntimeHandle};
 
 use super::super::{
     App, Attachment, DraftFile, Section,
@@ -28,7 +28,7 @@ impl DraftFile {
         self,
         runtime: &RuntimeHandle,
         thread: &str,
-    ) -> octoii_runtime::Result<Attachment> {
+    ) -> octoii_client::Result<Attachment> {
         let name = self.name();
         let content = match self {
             Self::Path(path) => runtime.attach_path(thread, path).await?,
@@ -42,7 +42,7 @@ impl DraftFile {
                     }
                     (None, Some(path)) => runtime.attach_path(thread, path).await?,
                     (None, None) => {
-                        return Err(octoii_runtime::Error::InvalidService(
+                        return Err(octoii_client::Error::InvalidService(
                             "the selected attachment has no content",
                         ));
                     }
@@ -546,7 +546,7 @@ fn draft_title(draft: &str, file: Option<&DraftFile>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use octoii_runtime::DeviceId;
+    use octoii_client::DeviceId;
 
     use super::*;
 

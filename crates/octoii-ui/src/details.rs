@@ -3,15 +3,15 @@ use std::{path::PathBuf, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, icon_button, parts::button_part, progress};
-use octoii_core::{
-    agent::ThreadEvent,
-    catalog::{ThreadStatus, WorkspaceSpec},
-    llm::Usage,
-    view::ViewKind,
-};
-use octoii_runtime::{
+use octoii_client::{
     reactive::ThreadProjection,
     workspace::{DiffScope, WorkspaceDiff},
+};
+use octoii_core::{
+    agent::ThreadEvent,
+    catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
+    llm::Usage,
+    view::ViewKind,
 };
 
 use crate::{
@@ -29,7 +29,6 @@ use crate::{
 pub(crate) fn float(
     b: &mut BuildCx<'_>,
     app: App,
-    thread: &str,
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
@@ -40,17 +39,16 @@ pub(crate) fn float(
         .mr(SPACE_4)
         .ml(SPACE_3)
         .overflow_y(Overflow::Scroll)
-        .child(panel_content(b, app, thread, projection, open))
+        .child(panel_content(b, app, projection, open))
 }
 
 pub(crate) fn content(
     b: &mut BuildCx<'_>,
     app: App,
-    thread: &str,
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    panel_content(b, app, thread, projection, open)
+    panel_content(b, app, projection, open)
         .w(264.0)
         .max_h(500.0)
         .overflow_y(Overflow::Scroll)
@@ -59,14 +57,17 @@ pub(crate) fn content(
 fn panel_content(
     b: &mut BuildCx<'_>,
     app: App,
-    thread: &str,
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    let workspace_id = thread.to_owned();
-    let lineage_id = thread.to_owned();
     let mut spending = SpendingCache::default();
+    let mut spending_thread = None;
     let usage = b.memo(move |r| {
+        let thread = r.get(app.layout.current);
+        if spending_thread != thread {
+            spending_thread = thread;
+            spending = SpendingCache::default();
+        }
         r.with(projection, |projection| {
             let Some(thread) = &projection.0 else {
                 spending = SpendingCache::default();
@@ -102,8 +103,22 @@ fn panel_content(
             )
         })
     });
-    let children = child_threads(b, app, thread);
+    let children =
+        app.data
+            .summaries
+            .read_only()
+            .filter_with(b, app.layout.current, |summary, thread| {
+                thread.is_some() && &summary.parent_thread_id == thread
+            });
+    let children = children.map(b, Child::from_summary);
     let children = b.memo(move |r| child_rows(r, children));
+    let path_open = b.signal(false);
+    b.watch(
+        move |r| r.get(app.layout.current),
+        move |w, _, _| {
+            w.set_if_changed(path_open, false);
+        },
+    );
     col()
         .test_id("thread-details-content")
         .role(Role::Group)
@@ -112,22 +127,30 @@ fn panel_content(
         .min_h(0.0)
         .child(keyed_by(
             "workspace-details",
-            move |r| workspace_details(r, app, &workspace_id),
-            move |b, info| workspace_section(b, info.as_ref(), open),
+            move |r| {
+                let id = r.get(app.layout.current)?;
+                workspace_details(r, app, &id)
+            },
+            move |_, info| workspace_section(info.as_ref(), open, path_open),
         ))
-        .child(repository(app, thread))
-        .child(activities(b, app, thread, projection))
+        .child(repository(app))
+        .child(activities(b, app, projection))
         .child(keyed_by(
             "thread-lineage",
             move |r| {
-                let (parent, updated) = r.with_row(app.data.summaries, &lineage_id, |row| {
-                    row.map_or((None, None), |summary| {
-                        (
-                            summary.parent_thread_id.clone(),
-                            Some(summary.updated_hlc.physical_ms),
-                        )
+                let (parent, updated) = r
+                    .get(app.layout.current)
+                    .and_then(|id| {
+                        r.with_row(app.data.summaries, &id, |row| {
+                            row.map(|summary| {
+                                (
+                                    summary.parent_thread_id.clone(),
+                                    Some(summary.updated_hlc.physical_ms),
+                                )
+                            })
+                        })
                     })
-                });
+                    .unwrap_or_default();
                 let span = updated
                     .and_then(|updated| updated.checked_sub(r.get(created)?))
                     .filter(|span| *span >= 1000);
@@ -237,9 +260,9 @@ pub(crate) fn local_workspace_path(r: &mut ReadCx<'_>, app: App, thread: &str) -
 }
 
 fn workspace_section(
-    b: &mut BuildCx<'_>,
     info: Option<&WorkspaceDetails>,
     open: Signal<bool>,
+    path_open: Signal<bool>,
 ) -> El {
     let close = icon_button(icons::X, "Close thread details")
         .test_id("thread-details-close")
@@ -267,7 +290,6 @@ fn workspace_section(
         |connection| format!("{} · {connection}", info.host),
     );
     let path = info.path.clone();
-    let path_open = b.signal(false);
     col()
         .role(Role::Group)
         .label("Workspace and host")
@@ -348,12 +370,11 @@ pub(crate) fn diff_counts(added: u64, removed: u64) -> El {
     diff_badge(added, removed)
 }
 
-fn repository(app: App, thread: &str) -> View {
-    let id = thread.to_owned();
-    let owner = id.clone();
+fn repository(app: App) -> View {
     keyed_by(
         "thread-repository",
         move |r| {
+            let id = r.get(app.layout.current)?;
             r.with(app.workspace_info, |workspaces| {
                 let diff = workspaces.get(&id)?;
                 let branch = diff
@@ -370,7 +391,6 @@ fn repository(app: App, thread: &str) -> View {
             if branch.is_none() && *files == 0 {
                 return el();
             }
-            let owner = owner.clone();
             section("Repository")
                 .children(
                     branch
@@ -387,24 +407,24 @@ fn repository(app: App, thread: &str) -> View {
                     .test_id("thread-details-changes")
                     .label(format!("Review {title}, +{added} −{removed}"))
                     .on_press(move |w| {
-                        app.layout
-                            .panel
-                            .set_change_scope(w, &owner, DiffScope::Uncommitted);
-                        panel::open_changes(w, &app, None);
+                        if let Some(thread) = w.get(app.layout.current) {
+                            app.layout
+                                .panel
+                                .set_change_scope(w, &thread, DiffScope::Uncommitted);
+                            panel::open_changes(w, &app, None);
+                        }
                     })
                 }))
         },
     )
 }
 
-fn activities(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    projection: ReadSignal<SharedThread>,
-) -> View {
-    let owner = thread.to_owned();
-    let views = panel::durable_views(b, app.data.threads, thread);
+fn activities(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> View {
+    let views = b.memo(move |r| {
+        r.with(projection, |projection| {
+            Some(panel::SharedRows(projection.0.as_ref()?.views.clone()))
+        })
+    });
     let terminals = b.memo(move |r| {
         r.with(views, |views| {
             views
@@ -442,7 +462,6 @@ fn activities(
             section("Terminals and watches")
                 .children(terminals.iter().map(|(id, title)| {
                     let view = id.clone();
-                    let owner = owner.clone();
                     detail_button(detail_row(
                         icons::SQUARE_TERMINAL,
                         title.clone(),
@@ -451,7 +470,9 @@ fn activities(
                     .test_id(format!("thread-details-terminal-{id}"))
                     .label(format!("Open terminal {title}"))
                     .on_press(move |w| {
-                        panel::open_view(w, &app, &owner, &view);
+                        if let Some(thread) = w.get(app.layout.current) {
+                            panel::open_view(w, &app, &thread, &view);
+                        }
                     })
                 }))
                 .children(watches.iter().map(|(id, reason)| {
@@ -478,15 +499,21 @@ struct Child {
     status: ThreadStatus,
 }
 
+impl Child {
+    fn from_summary(summary: &ThreadSummary) -> Self {
+        Self {
+            id: summary.id.clone(),
+            status: summary.status,
+        }
+    }
+}
+
 fn child_threads(b: &mut BuildCx<'_>, app: App, thread: &str) -> ReadList<String, Child> {
     let id = thread.to_owned();
     let children = app.data.summaries.read_only().filter(b, move |summary| {
         summary.parent_thread_id.as_deref() == Some(id.as_str())
     });
-    children.map(b, |summary| Child {
-        id: summary.id.clone(),
-        status: summary.status,
-    })
+    children.map(b, Child::from_summary)
 }
 
 fn child_rows(r: &mut ReadCx<'_>, children: ReadList<String, Child>) -> Vec<Child> {

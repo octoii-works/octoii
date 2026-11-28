@@ -20,7 +20,6 @@ use crate::{
         keyed_by,
         tokens::{SPACE_1, SPACE_2},
     },
-    syntax::Language,
 };
 
 #[derive(Clone)]
@@ -298,7 +297,7 @@ pub(super) fn work(
 ) -> El {
     let open = b.signal(false);
     let thread = thread.to_owned();
-    let indicator = b.memo(move |r| {
+    let indicator = move |r: &mut ReadCx<'_>| {
         r.try_with(source, |row| match row {
             TimelineRow::Work(calls) => {
                 let failed = calls.0.iter().any(call_failed);
@@ -319,7 +318,7 @@ pub(super) fn work(
             _ => (icons::LAYERS, ColorToken::TextMuted),
         })
         .unwrap_or((icons::LAYERS, ColorToken::TextMuted))
-    });
+    };
     disclosure_row(
         b,
         &format!("work-{seq}"),
@@ -465,7 +464,7 @@ fn call_title(call: &Call) -> String {
 }
 
 fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
-    let indicator = b.memo(move |r| {
+    let indicator = move |r: &mut ReadCx<'_>| {
         r.try_with(call, |call| {
             (
                 tool_glyph(&call.call().name),
@@ -477,7 +476,7 @@ fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSig
             )
         })
         .unwrap_or((icons::WRENCH, ColorToken::TextMuted))
-    });
+    };
     let open = b.signal(false);
     let thread = thread.to_owned();
     disclosure_row(
@@ -501,17 +500,17 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
     let (input_label, input_lang, input) = if tool.name == "execute" {
         (
             "JavaScript",
-            Language::JavaScript,
+            "js",
             result_text(tool.arguments.get("code").unwrap_or(&tool.arguments)),
         )
     } else if tool.name == "shell"
         && let Some(command) = tool.arguments.get("command").and_then(|v| v.as_str())
     {
-        ("Command", Language::Shell, command.to_owned())
+        ("Command", "sh", command.to_owned())
     } else {
         (
             "Input",
-            Language::Json,
+            "json",
             serde_json::to_string_pretty(&tool.arguments)
                 .unwrap_or_else(|_| tool.arguments.to_string()),
         )
@@ -596,15 +595,11 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
         ))
 }
 
-fn output_language(value: &serde_json::Value, text: &str) -> Language {
-    if !value.is_string() {
-        return Language::Json;
-    }
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        Language::Json
+fn output_language(value: &serde_json::Value, text: &str) -> &'static str {
+    if !value.is_string() || text.trim_start().starts_with(['{', '[']) {
+        "json"
     } else {
-        Language::Plain
+        ""
     }
 }
 
@@ -615,36 +610,15 @@ fn result_text(value: &serde_json::Value) -> String {
 }
 
 fn dynamic_work_label(
-    indicator: Memo<(icons::LucideIcon, ColorToken)>,
+    indicator: impl Fn(&mut ReadCx<'_>) -> (icons::LucideIcon, ColorToken) + 'static,
     caption: impl IntoText,
 ) -> El {
-    row()
-        .min_h(20.0)
-        .min_w(0.0)
-        .align(AlignItems::Center)
-        .justify(JustifyContent::Start)
-        .gap(SPACE_2)
-        .child(keyed_by(
-            "work-icon",
-            move |r| r.get(indicator),
-            move |_, &(glyph, tone)| {
-                row()
-                    .size(14.0)
-                    .shrink(0.0)
-                    .justify(JustifyContent::Center)
-                    .align(AlignItems::Center)
-                    .text_color(tone)
-                    .child(icon(glyph.into()).size(13.0).a11y_hidden())
-            },
-        ))
-        .child(
-            text(caption)
-                .min_w(0.0)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .text_size(12.5)
-                .text_color(ColorToken::TextMuted),
-        )
+    work_header(
+        keyed_by("work-icon", indicator, |_, &(glyph, tone)| {
+            work_icon(glyph, tone)
+        }),
+        caption,
+    )
 }
 
 pub(super) fn work_label(
@@ -652,21 +626,26 @@ pub(super) fn work_label(
     icon_tone: ColorToken,
     caption: impl IntoText,
 ) -> El {
+    work_header(work_icon(glyph, icon_tone), caption)
+}
+
+fn work_icon(glyph: icons::LucideIcon, tone: ColorToken) -> El {
+    icon(glyph.into())
+        .w(14.0)
+        .h(13.0)
+        .shrink(0.0)
+        .text_color(tone)
+        .a11y_hidden()
+}
+
+fn work_header(leading: impl IntoView, caption: impl IntoText) -> El {
     row()
         .min_h(20.0)
         .min_w(0.0)
         .align(AlignItems::Center)
         .justify(JustifyContent::Start)
         .gap(SPACE_2)
-        .child(
-            row()
-                .size(14.0)
-                .shrink(0.0)
-                .justify(JustifyContent::Center)
-                .align(AlignItems::Center)
-                .text_color(icon_tone)
-                .child(icon(glyph.into()).size(13.0).a11y_hidden()),
-        )
+        .child(leading)
         .child(
             text(caption)
                 .min_w(0.0)
@@ -685,8 +664,8 @@ mod tests {
         ReactiveWorld,
         graph::{delta::Changes, list::ListDelta},
     };
+    use octoii_client::DeviceId;
     use octoii_core::llm::LlmResponse;
-    use octoii_runtime::DeviceId;
 
     use super::*;
 

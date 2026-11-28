@@ -1,13 +1,13 @@
 use std::cell::OnceCell;
 use std::fs;
 use std::io::{self, BufReader, ErrorKind};
-use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use ed25519_dalek::VerifyingKey;
+use octoii_client::{PeerTunnelConfig, reactive::ReactiveStore};
 use octoii_core::catalog::{DeviceProfile, WorkspaceSpec, device_key};
 use octoii_edge::{EdgeSyncClient, RemoteExecutor, RosterAuthorizer, keypair, peer_id};
 use octoii_tunnel::{
@@ -18,17 +18,7 @@ use siphon_sandbox::SandboxError;
 use siphon_store::{DeviceId, DeviceRoster, Permission};
 use tokio::{sync::Mutex, task::JoinHandle};
 
-use crate::{
-    Error, LocalProfile, Result,
-    reactive::{PeerPathBindings, ReactiveStore},
-};
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerTunnelConfig {
-    pub relays: Vec<String>,
-    pub direct_addrs: Vec<SocketAddr>,
-}
+use crate::{Error, LocalProfile, Result, remote_paths::PeerPathBindings};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
