@@ -1,13 +1,10 @@
 mod dock;
-mod triage;
 
 pub(crate) use dock::ask_dock;
-pub(crate) use triage::triage;
 
 use std::fmt;
 
 use octara::prelude::*;
-use octoii_client::workspace::{DiffLineKind, WorkspaceDiff};
 use octoii_core::agent::{ApprovalDecision, ApprovalRequest, ApprovalResolution, ToolEffectInput};
 
 use crate::App;
@@ -58,9 +55,15 @@ impl RequestKey {
             answer,
         };
         let thread = self.thread.clone();
+        w.set(app.activity.resolved_approval, Some(thread.clone()));
         w.spawn_in(app.scope, "Resolve approval", move |task| async move {
             if let Err(error) = runtime.resolve_approval(&thread, resolution).await {
                 task.write(move |w| {
+                    if w.with(app.activity.resolved_approval, |id| {
+                        id.as_ref() == Some(&thread)
+                    }) {
+                        w.set(app.activity.resolved_approval, None);
+                    }
                     on_failure(w);
                     app.report(w, error);
                 });
@@ -104,81 +107,4 @@ fn tool_action(input: &ToolEffectInput) -> (&str, Option<&str>) {
 
 fn arguments_json(input: &ToolEffectInput) -> String {
     serde_json::to_string_pretty(&input.call.arguments).expect("tool arguments are JSON")
-}
-
-const DIFF_PREVIEW_LINES: usize = 24;
-
-fn workspace_preview(diff: &WorkspaceDiff, target: Option<&str>) -> Option<String> {
-    let available = || diff.files.iter().filter(|file| !file.lines.is_empty());
-    let file = target
-        .and_then(|path| available().find(|file| file.path == path))
-        .or_else(|| available().next())?;
-    let lines = file
-        .lines
-        .iter()
-        .take(DIFF_PREVIEW_LINES)
-        .enumerate()
-        .take_while(|(index, line)| *index == 0 || line.kind != DiffLineKind::Header);
-    let mut preview = file.path.clone();
-    for (_, line) in lines {
-        let marker = match line.kind {
-            DiffLineKind::Added => "+",
-            DiffLineKind::Removed => "-",
-            DiffLineKind::Context => " ",
-            DiffLineKind::Header => "",
-        };
-        preview.push('\n');
-        preview.push_str(marker);
-        preview.push_str(&line.text);
-    }
-    Some(preview)
-}
-
-fn first_hunk(diff: &str) -> Option<String> {
-    let mut lines = diff.lines();
-    let mut file = None;
-    while let Some(line) = lines.next() {
-        if let Some(name) = line.strip_prefix("+++ ") {
-            file = Some(name);
-        }
-        if line.starts_with("@@ ") {
-            let mut hunk = Vec::new();
-            hunk.extend(file);
-            hunk.push(line);
-            hunk.extend(
-                lines
-                    .take_while(|line| !line.starts_with("@@ ") && !line.starts_with("diff --git "))
-                    .take(DIFF_PREVIEW_LINES),
-            );
-            return Some(hunk.join("\n"));
-        }
-    }
-    None
-}
-
-fn proposed_diff(old: &str, new: &str) -> String {
-    [("-", old), ("+", new)]
-        .into_iter()
-        .flat_map(|(mark, value)| {
-            value
-                .lines()
-                .take(15)
-                .map(move |line| format!("{mark} {line}\n"))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diff_preview_stops_before_the_next_hunk() {
-        let patch = "diff --git a/test b/test\n--- a/test\n+++ b/test\n@@ -1 +1 @@\n-before\n+after\n@@ -30 +30 @@\n-elsewhere";
-        assert_eq!(
-            first_hunk(patch).as_deref(),
-            Some("b/test\n@@ -1 +1 @@\n-before\n+after")
-        );
-        assert_eq!(first_hunk("diff --git a/test b/test"), None);
-    }
 }

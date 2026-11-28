@@ -10,7 +10,7 @@ use octoii_core::{
 };
 use octoii_core::{
     extension::{Context, Registrar, Section, Teller},
-    memory::MemoryEntry,
+    memory::{MemoryEntry, SKILL_SCOPE_TAG},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -156,7 +156,7 @@ pub(crate) async fn skills(host: Option<&dyn MemoryHost>, input: Value) -> Resul
             .await
             .map_err(Error::External)?
             .into_iter()
-            .filter(|m| m.scope_tag == "skill")
+            .filter(|m| m.scope_tag == SKILL_SCOPE_TAG)
             .collect::<Vec<_>>()
     ))
 }

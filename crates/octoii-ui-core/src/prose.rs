@@ -11,7 +11,9 @@ use octara_markdown::{
     LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,
     StreamingEffects, TextRecognizer, default_directive,
 };
-use octoii_core::view::{CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor, ViewKind};
+use octoii_core::view::{
+    CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor, ViewEvidence, ViewKind, ViewRef,
+};
 
 use crate::{
     App,
@@ -26,6 +28,27 @@ use crate::{
 pub enum PeekTarget {
     View(String),
     File { path: String, anchor: ViewAnchor },
+}
+
+pub fn reply_reference(sequence: Option<u64>, snippet: String) -> ViewRef {
+    let source = sequence.map_or_else(|| "live".to_owned(), |seq| seq.to_string());
+    ViewRef {
+        view_id: format!("reply:{source}"),
+        kind: ViewKind::Surface,
+        anchor: ViewAnchor::Whole,
+        evidence: ViewEvidence::Text { snippet },
+        note: Some("Quoted reply".to_owned()),
+    }
+}
+
+pub fn reply_excerpt(reference: &ViewRef) -> Option<&str> {
+    if !reference.view_id.starts_with("reply:") {
+        return None;
+    }
+    match &reference.evidence {
+        ViewEvidence::Text { snippet } => Some(snippet),
+        ViewEvidence::Snapshot { .. } => None,
+    }
 }
 
 pub fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {

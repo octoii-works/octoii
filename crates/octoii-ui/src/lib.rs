@@ -4,6 +4,7 @@ mod approval;
 mod composer;
 mod details;
 mod palette;
+mod selection;
 mod shell;
 mod sidebar;
 mod thread;
@@ -16,9 +17,13 @@ use octoii_client::RuntimeHandle;
 use theme::{ThemeSettings, ThemeVariant};
 
 use octoii_ui_core::{App, Section, bridge, design, prose};
-pub use octoii_ui_core::{BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination, theme};
-use octoii_ui_settings::{automations, integrations, settings};
+pub use octoii_ui_core::{
+    BrowserSnapshotCallback, PlatformBridge, ThreadNotification, ThreadNotificationKind,
+    WorkspaceDestination, theme,
+};
+use octoii_ui_settings::{automations, settings};
 use octoii_ui_views::{cards, panel, views};
+pub use selection::{set_window_active, sync_reply_selection};
 
 /// Builds one native Octara window backed by the supplied runtime connection.
 pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefinition {

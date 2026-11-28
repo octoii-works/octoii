@@ -69,6 +69,8 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
             ));
         }
         RuntimeOp::SaveSkill { title, body } => node.save_skill(title, body).await?,
+        RuntimeOp::EditSkill { id, title, body } => node.edit_skill(id, title, body).await?,
+        RuntimeOp::DeleteSkill(id) => node.delete_skill(id).await?,
         RuntimeOp::Turn {
             thread,
             item,

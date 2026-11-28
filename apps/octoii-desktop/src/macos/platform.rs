@@ -8,19 +8,29 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 use octoii_client::launchd;
 use octoii_ui::{
-    BrowserSnapshotCallback, PlatformBridge, WorkspaceDestination, theme::ThemeSettings,
+    BrowserSnapshotCallback, PlatformBridge, ThreadNotification, WorkspaceDestination,
+    theme::ThemeSettings,
 };
+use tokio::sync::watch;
 
-use super::browser;
+use super::{browser, modifiers::PrimaryModifier, notifications::ThreadNotifications};
 
 pub(super) struct Desktop {
     directory: PathBuf,
     daemon: PathBuf,
+    notifications: Option<ThreadNotifications>,
+    primary_modifier: Option<PrimaryModifier>,
 }
 
 impl Desktop {
     pub(super) fn new(directory: PathBuf, daemon: PathBuf) -> Self {
-        Self { directory, daemon }
+        let notifications = ThreadNotifications::install(&directory);
+        Self {
+            directory,
+            daemon,
+            notifications,
+            primary_modifier: PrimaryModifier::install(),
+        }
     }
 
     fn theme_path(&self) -> PathBuf {
@@ -38,6 +48,25 @@ impl Desktop {
 }
 
 impl PlatformBridge for Desktop {
+    fn notify_thread(&self, notification: ThreadNotification) -> Result<(), String> {
+        if let Some(notifications) = &self.notifications {
+            notifications.notify(notification);
+        }
+        Ok(())
+    }
+
+    fn notification_activations(&self) -> Option<watch::Receiver<Option<String>>> {
+        self.notifications
+            .as_ref()
+            .map(ThreadNotifications::subscribe)
+    }
+
+    fn primary_modifier_changes(&self) -> Option<watch::Receiver<bool>> {
+        self.primary_modifier
+            .as_ref()
+            .map(PrimaryModifier::subscribe)
+    }
+
     fn load_theme(&self) -> Option<ThemeSettings> {
         let path = self.theme_path();
         let result = fs::read(&path)

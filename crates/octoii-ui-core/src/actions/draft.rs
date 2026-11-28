@@ -146,6 +146,7 @@ impl App {
                 AgentPhase::RunningLlm | AgentPhase::RunningTools
             )
         });
+        let waiting_for_route = w.read(|r| self.remote_workspace_has_no_path(r, &thread));
         let model = w.get(self.composer.model);
         let mode = w.get(self.composer.mode);
         let changed = current
@@ -176,28 +177,38 @@ impl App {
         w.spawn_in(self.scope, "Send message", move |task| async move {
             let result = async {
                 if matches!(kind, SendKind::Queue) {
-                    runtime
-                        .queue(&thread, InboxItem::SubmitMessage(message))
-                        .await
+                    return runtime.queue_message(&thread, message).await.map(|_| ());
+                }
+                if !active && changed {
+                    runtime.configure_thread(&thread, model, mode).await?;
+                    task.write(|w| app.mark_sending(w, &runtime, &thread, id, &message));
+                }
+                if waiting_for_route {
+                    let input = if active {
+                        InboxItem::Steer(message)
+                    } else {
+                        InboxItem::SubmitMessage(message)
+                    };
+                    runtime.queue(&thread, input).await
                 } else if active {
                     runtime.steer(&thread, message).await.map(|_| ())
                 } else {
-                    if changed {
-                        runtime.configure_thread(&thread, model, mode).await?;
-                        task.write(|w| app.mark_sending(w, &runtime, &thread, id, &message));
-                    }
                     runtime.submit(&thread, message).await.map(|_| ())
                 }
             }
             .await;
-            if let Err(error) = result {
-                task.write(move |w| {
+            task.write(move |w| match result {
+                Err(error) => {
                     app.report(w, error);
                     if app.rollback_message(w, &runtime, &thread, id) {
                         app.restore_draft(w, thread, draft, references, files);
                     }
-                });
-            }
+                }
+                Ok(()) if matches!(kind, SendKind::Queue) => {
+                    app.remove_pending(w, &thread, id);
+                }
+                Ok(()) => {}
+            });
         });
     }
 
@@ -290,19 +301,26 @@ impl App {
         id: u64,
     ) -> bool {
         let snapshot = runtime.reactive().snapshot();
+        let already_delivered = w.with(self.composer.pending, |pending| {
+            let Some(entries) = pending.get(thread) else {
+                return true;
+            };
+            // The runtime may already have the durable event while the UI bridge is catching up.
+            // Leave the optimistic row in place until the transcript receives that event.
+            snapshot.threads.get(thread).is_some_and(|state| {
+                let mut remaining = entries.clone();
+                reconcile(&mut remaining, &state.events);
+                !remaining.iter().any(|entry| entry.preview.id == id)
+            })
+        });
+        !already_delivered && self.remove_pending(w, thread, id)
+    }
+
+    fn remove_pending(&self, w: &mut WriteCx<'_>, thread: &str, id: u64) -> bool {
         w.mutate(self.composer.pending, |pending| {
             let Some(entries) = pending.get_mut(thread) else {
                 return false;
             };
-            // The runtime may already have the durable event while the UI bridge is catching up.
-            // Leave the optimistic row in place until the transcript receives that event.
-            if let Some(state) = snapshot.threads.get(thread) {
-                let mut remaining = entries.clone();
-                reconcile(&mut remaining, &state.events);
-                if !remaining.iter().any(|entry| entry.preview.id == id) {
-                    return false;
-                }
-            }
             let count = entries.len();
             entries.retain(|entry| entry.preview.id != id);
             let changed = entries.len() != count;
@@ -437,7 +455,19 @@ impl App {
             if !files.is_empty() {
                 task.write(|w| app.mark_sending(w, &runtime, &thread, id, &message));
             }
-            if let Err(error) = runtime.submit(&thread, message).await {
+            let Some(waiting_for_route) =
+                task.write(|w| w.read(|r| app.remote_workspace_has_no_path(r, &thread)))
+            else {
+                return;
+            };
+            let result = if waiting_for_route {
+                runtime
+                    .queue(&thread, InboxItem::SubmitMessage(message))
+                    .await
+            } else {
+                runtime.submit(&thread, message).await.map(|_| ())
+            };
+            if let Err(error) = result {
                 task.write(|w| {
                     app.report(w, error);
                     if app.rollback_message(w, &runtime, &thread, id) {

@@ -1,6 +1,7 @@
 //! Shared UI state, design primitives, and platform-neutral presentation.
 
 mod actions;
+pub mod activity;
 pub mod bridge;
 pub mod design;
 pub mod live;
@@ -22,8 +23,33 @@ pub enum WorkspaceDestination {
 
 pub type BrowserSnapshotCallback = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadNotification {
+    pub thread_id: String,
+    pub title: String,
+    pub kind: ThreadNotificationKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadNotificationKind {
+    Completed,
+    Approval,
+}
+
 /// Services provided by a platform shell. The runtime still owns all product data.
 pub trait PlatformBridge: Send + Sync + 'static {
+    fn notify_thread(&self, _notification: ThreadNotification) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn notification_activations(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        None
+    }
+
+    fn primary_modifier_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
     fn load_theme(&self) -> Option<ThemeSettings> {
         None
     }

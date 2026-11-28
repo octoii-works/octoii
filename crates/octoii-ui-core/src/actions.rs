@@ -1,9 +1,14 @@
 mod draft;
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use octara::prelude::*;
-use octoii_core::{llm::ReasoningEffort, permissions::Mode};
+use octoii_client::TurnOutcome;
+use octoii_core::{
+    agent::{AgentPhase, ThreadEvent},
+    llm::ReasoningEffort,
+    permissions::Mode,
+};
 
 use crate::theme::AppearanceMode;
 use crate::{App, LaunchAgentAction, Section};
@@ -70,6 +75,7 @@ impl App {
             w.set(self.composer.new_thread.mode, Mode::Default);
         }
         w.set_if_changed(self.layout.peek, None);
+        w.set_if_changed(self.activity.resolved_approval, None);
         w.set(self.layout.current, None);
         w.set(self.layout.panel_open, false);
         w.set(self.layout.panel_filled, false);
@@ -77,6 +83,9 @@ impl App {
     }
 
     pub fn select(&self, w: &mut WriteCx<'_>, id: &str) {
+        if w.read(|r| self.is_removing(r, id)) {
+            return;
+        }
         self.navigate(w, Section::Thread);
         if w.get(self.layout.current).as_deref() == Some(id) {
             return;
@@ -89,6 +98,7 @@ impl App {
         });
         w.set(self.composer.text, draft);
         w.set_if_changed(self.layout.peek, None);
+        w.set_if_changed(self.activity.resolved_approval, None);
         w.set(self.layout.current, Some(id.to_owned()));
         self.open_selection(w, id);
     }
@@ -135,10 +145,62 @@ impl App {
     pub fn stop(&self, w: &mut WriteCx<'_>, thread: &str) {
         let runtime = self.runtime(w);
         let thread = thread.to_owned();
+        if w.get_row(self.composer.stopping, &thread).is_some() {
+            return;
+        }
+        w.push_row(self.composer.stopping, thread.clone(), ());
+        let mut updates = runtime.reactive().subscribe();
+        let after = updates
+            .borrow()
+            .threads
+            .get(&thread)
+            .and_then(|thread| thread.events.last_key_value().map(|(seq, _)| *seq));
+        let app = *self;
+        w.spawn_in(self.scope, "Stop thread", move |task| async move {
+            let result = runtime.cancel(&thread).await;
+            if matches!(result, Ok(TurnOutcome::Queued)) {
+                tokio::select! {
+                    _ = task.sleep(Duration::from_secs(8)) => {}
+                    _ = async {
+                        loop {
+                            let settled = updates.borrow_and_update().threads.get(&thread)
+                                .is_none_or(|thread| {
+                                    !matches!(thread.phase, AgentPhase::RunningLlm | AgentPhase::RunningTools)
+                                        || thread.events.iter().rev()
+                                            .take_while(|(seq, _)| after.is_none_or(|after| **seq > after))
+                                            .any(|(_, event)| matches!(event.as_ref(), ThreadEvent::TurnCancelled))
+                                });
+                            if settled || updates.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    } => {}
+                }
+            }
+            task.write(|w| {
+                w.remove_row(app.composer.stopping, &thread);
+                if let Err(error) = result {
+                    app.report(w, error);
+                }
+            });
+        });
+    }
+
+    pub fn compact(&self, w: &mut WriteCx<'_>, thread: &str) {
+        if w.read(|r| {
+            self.data.thread(r, thread).is_some_and(|thread| {
+                !matches!(thread.phase, AgentPhase::Idle | AgentPhase::Dormant)
+            })
+        }) {
+            self.report(w, "Finish the current turn before compacting its context");
+            return;
+        }
+        let runtime = self.runtime(w);
+        let thread = thread.to_owned();
         self.run(
             w,
-            "Stop thread",
-            async move { runtime.cancel(&thread).await },
+            "Compact thread",
+            async move { runtime.compact(&thread).await },
             |_, _| {},
         );
     }

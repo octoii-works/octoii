@@ -325,6 +325,7 @@ impl LocalProfile {
             workspace_id: metadata.workspace_id,
             parent_thread_id: metadata.parent_thread_id,
             active_watch_count: 0,
+            completed_turn: None,
             active_view_id: None,
             updated_hlc: at,
         };
@@ -618,7 +619,12 @@ impl LocalProfile {
         };
         self.update_thread_summary(thread, |summary| {
             summary.status = current;
-            summary.active_watch_count = state.active_watches.len();
+            summary.completed_turn = state.completed_turn;
+            summary.active_watch_count = state
+                .active_watches
+                .values()
+                .filter(|watch| watch.is_armed())
+                .count();
         })
         .await
     }

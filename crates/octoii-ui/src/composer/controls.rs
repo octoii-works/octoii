@@ -1,15 +1,19 @@
+use std::sync::Arc;
+
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, combobox,
+    ButtonVariant, ComboboxOptions, PopupOptions, combobox,
     headless::{Choice, ComboboxState, Selection},
     popover,
 };
+use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
 use crate::{
     App,
     design::{
+        controls::nav_row,
         keyed_by,
         popups::{choice_details, picker_option, picker_popup},
         surface::{hairline_divider, picker_trigger, popover_frame},
@@ -433,13 +437,13 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
             "Local"
         };
         let host = (!local).then(|| details::host_name(r, app, &workspace));
-        Some((environment, branch, host))
+        Some((thread, environment, branch, host))
     });
     el().min_w(0.0).child(keyed_by(
         "workspace-environment",
         move |r| r.get(info),
-        move |_, info| {
-            let Some((environment, branch, host)) = info else {
+        move |b, info| {
+            let Some((thread, environment, branch, host)) = info else {
                 return el();
             };
             row()
@@ -450,20 +454,8 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
                 .min_w(0.0)
                 .text_size(11.5)
                 .text_color(ColorToken::TextMuted.alpha(0.85))
-                .child(icon(icons::MONITOR.into()).size(12.0).a11y_hidden())
-                .child(text(*environment))
-                .children(branch.as_ref().map(|branch| {
-                    row()
-                        .min_w(0.0)
-                        .align(AlignItems::Center)
-                        .gap(4.0)
-                        .child(icon(icons::GIT_BRANCH.into()).size(11.5).a11y_hidden())
-                        .child(
-                            text(branch)
-                                .max_lines(1)
-                                .text_overflow(TextOverflow::Ellipsis),
-                        )
-                }))
+                .child(environment_picker(b, app, environment))
+                .child(branch_picker(b, app, thread, branch.as_deref()))
                 .children(host.as_ref().map(|host| {
                     text(host)
                         .max_lines(1)
@@ -471,4 +463,151 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
                 }))
         },
     ))
+}
+
+fn toolbar_popup() -> PopupOptions {
+    PopupOptions::default()
+        .placement(Placement::ABOVE.align(Align::Start).fit(true))
+        .width(265.0)
+        .max_height(240.0)
+}
+
+fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) -> El {
+    let open = b.signal(false);
+    popover(
+        b,
+        "composer-hosts",
+        open.into(),
+        toolbar_popup(),
+        picker_trigger(
+            Some(icon(icons::MONITOR.into()).size(12.0).a11y_hidden()),
+            environment,
+            ButtonVariant::Ghost,
+        )
+        .text_size(11.5)
+        .label("New thread in workspace"),
+        move |b| {
+            let choices = b.derive_list(move |r| {
+                let local = app.local_device(r);
+                r.with(app.data.catalog, |catalog| {
+                    catalog
+                        .workspaces
+                        .values()
+                        .map(|workspace| {
+                            let location = if workspace.host_device_id == local {
+                                "Local"
+                            } else {
+                                "Remote"
+                            };
+                            (
+                                workspace.id.clone(),
+                                format!("{} · {location}", workspace.name),
+                            )
+                        })
+                        .collect()
+                })
+            });
+            col()
+                .overflow_y(Overflow::Scroll)
+                .child(each(choices, move |_, id, label| {
+                    let id = id.clone();
+                    nav_row(text(move |r: &mut ReadCx<'_>| {
+                        r.try_get(label).unwrap_or_default()
+                    }))
+                    .on_press(move |w| {
+                        w.set(open, false);
+                        app.begin_new_in(w, id.clone());
+                    })
+                }))
+        },
+    )
+}
+
+fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&str>) -> El {
+    let open = b.signal(false);
+    let thread = thread.to_owned();
+    popover(
+        b,
+        "composer-branches",
+        open.into(),
+        toolbar_popup(),
+        picker_trigger(
+            Some(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden()),
+            branch.unwrap_or("Branch").to_owned(),
+            ButtonVariant::Ghost,
+        )
+        .text_size(11.5)
+        .max_w(140.0)
+        .label("Switch branch"),
+        move |b| {
+            let branches = b.signal(None::<Vec<String>>);
+            let id = thread.clone();
+            b.spawn("List git branches", move |task| async move {
+                let Some(fetch) = task.write(|w| app.runtime(w)) else {
+                    return;
+                };
+                let result = fetch.workspace_branches(&id).await;
+                task.write(|w| match result {
+                    Ok(names) => w.set(branches, Some(names)),
+                    Err(error) => {
+                        w.set(branches, Some(Vec::new()));
+                        app.report(w, error);
+                    }
+                });
+            });
+            let rows = b.derive_list(move |r| {
+                r.with(branches, |branches| {
+                    branches
+                        .iter()
+                        .flatten()
+                        .map(|name| (name.clone(), name.clone()))
+                        .collect()
+                })
+            });
+            let target = thread.clone();
+            col()
+                .overflow_y(Overflow::Scroll)
+                .child(show(
+                    move |r| r.len(rows) == 0,
+                    move |_| {
+                        text(move |r: &mut ReadCx<'_>| {
+                            if r.with(branches, Option::is_none) {
+                                "Loading branches…"
+                            } else {
+                                "No local branches"
+                            }
+                        })
+                        .p(SPACE_2)
+                        .text_color(ColorToken::TextMuted)
+                    },
+                ))
+                .child(each(rows, move |_, name, _| {
+                    let target = target.clone();
+                    let name = name.clone();
+                    nav_row(text(&name))
+                        .test_id(format!("composer-branch-option-{name}"))
+                        .on_press(move |w| {
+                            let runtime = app.runtime(w);
+                            let id = target.clone();
+                            let name = name.clone();
+                            w.set(open, false);
+                            app.run(
+                                w,
+                                "Switch branch",
+                                async move {
+                                    runtime.switch_workspace_branch(&id, name).await?;
+                                    let diff =
+                                        runtime.workspace_diff(&id, DiffScope::Uncommitted).await?;
+                                    Ok::<_, octoii_client::Error>((id, diff))
+                                },
+                                move |w, (id, diff)| {
+                                    w.update(app.workspace_info, |known| {
+                                        known.insert(id, Arc::new(diff));
+                                    });
+                                },
+                            );
+                        })
+                }))
+        },
+    )
 }

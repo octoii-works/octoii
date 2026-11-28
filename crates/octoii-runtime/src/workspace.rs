@@ -157,6 +157,19 @@ impl Node {
                 .await?;
                 Ok(WorkspaceReply::Ack)
             }
+            WorkspaceAction::Branches => Ok(WorkspaceReply::Branches(branches(&repo).await?)),
+            WorkspaceAction::SwitchBranch(branch) => {
+                let gate = self.turn_gate(&thread.id);
+                let _guard = gate.try_lock().map_err(|_| {
+                    Error::InvalidService("finish the running turn before switching branches")
+                })?;
+                if !branches(&repo).await?.contains(&branch) {
+                    return Err(Error::InvalidService("choose an existing local branch"));
+                }
+                repo.run(&["-c", "core.hooksPath=/dev/null", "switch", "--", &branch])
+                    .await?;
+                Ok(WorkspaceReply::Ack)
+            }
         }
     }
 
@@ -266,6 +279,17 @@ impl Node {
             }
         }
     }
+}
+
+async fn branches(repo: &Repository<'_>) -> Result<Vec<String>> {
+    let output = repo
+        .run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .await?;
+    Ok(output
+        .lines()
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 impl LocalProfile {

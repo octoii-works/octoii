@@ -11,7 +11,7 @@ use octoii_client::reactive::CatalogProjection;
 use octoii_core::catalog::ThreadSummary;
 
 use crate::{
-    App, Section,
+    App,
     bridge::thread_title_text,
     design::{
         controls::{nav_row, quiet_text},
@@ -25,7 +25,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     let filter = b.signal(ProjectFilter::All);
     let projects = project_names(b, app.data.catalog);
     let threads = list::threads(b, app, query, filter, projects);
-    let pending = b.memo(move |r| app.data.pending_approval_count(r));
+    let pending = b.memo(move |r| app.waiting_approval_count(r));
 
     col()
         .test_id("sidebar")
@@ -46,9 +46,9 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         })
         .text_color(ColorToken::Text)
         .child(brand(app))
+        .child(waiting_chip(app, pending))
         .child(toolbar(b, app, query, filter, projects))
         .child(active_filter(filter, projects))
-        .child(navigation(app, pending))
         .child(threads)
         .child(footer::footer(b, app))
 }
@@ -318,44 +318,30 @@ fn brand_mark() -> Icon {
     )
 }
 
-fn navigation(app: App, pending: ReadSignal<usize>) -> El {
-    col()
-        .test_id("sidebar-actions")
-        .gap(1.0)
-        .shrink(0.0)
-        .child(show(
-            move |r| r.get(pending) > 0,
-            move |_| {
-                nav_row(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .w(15.0)
-                                .shrink(0.0)
-                                .align(AlignItems::Center)
-                                .justify(JustifyContent::Center)
-                                .child(dot(ColorToken::Warning)),
-                        )
-                        .child(text("Needs you").grow(1.0))
-                        .child(quiet_text(move |r: &mut ReadCx<'_>| {
-                            r.get(pending).to_string()
-                        })),
-                )
-                .test_id("sidebar-needs-you")
-                .label("Needs you")
-                .a11y_value(move |r: &mut ReadCx<'_>| r.get(pending).to_string())
-                .selected(move |r: &mut ReadCx<'_>| r.get(app.layout.section) == Section::Triage)
-                .style_with(move |r, style| {
-                    if r.get(app.layout.section) == Section::Triage {
-                        style.bg(ColorToken::SurfaceSelected)
-                    } else {
-                        style
-                    }
-                })
-                .on_press(move |w| app.navigate(w, Section::Triage))
-            },
-        ))
+fn waiting_chip(app: App, pending: ReadSignal<usize>) -> View {
+    show(
+        move |r| r.get(pending) > 0,
+        move |_| {
+            nav_row(
+                row()
+                    .align(AlignItems::Center)
+                    .gap(SPACE_2)
+                    .child(dot(ColorToken::Warning))
+                    .child(text(move |r: &mut ReadCx<'_>| {
+                        format!("{} waiting", r.get(pending))
+                    }))
+                    .child(icon(icons::ARROW_RIGHT.into()).size(13.0).a11y_hidden()),
+            )
+            .test_id("sidebar-needs-you")
+            .label("Next waiting approval")
+            .a11y_value(move |r: &mut ReadCx<'_>| r.get(pending).to_string())
+            .align_self(AlignItems::Start)
+            .mb(4.0)
+            .shrink(0.0)
+            .text_color(ColorToken::Warning)
+            .on_press(move |w| app.next_approval(w))
+        },
+    )
 }
 
 fn thread_title(thread: Option<&ThreadSummary>) -> String {

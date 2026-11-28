@@ -249,6 +249,7 @@ async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> 
             InboxItem::SubmitMessage(message) => runtime.submit(thread, message).await,
             InboxItem::Steer(message) => runtime.steer(thread, message).await,
             InboxItem::Cancel => runtime.cancel(thread).await,
+            InboxItem::CompactContext => runtime.compact(thread).await,
             InboxItem::ResolveApproval(resolution) => {
                 runtime.resolve_approval(thread, resolution).await
             }
@@ -256,11 +257,13 @@ async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> 
                 runtime.set_view_visibility(thread, id, visibility).await
             }
             InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
-            InboxItem::Signal(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "signals cannot be submitted from chat",
-            )
-            .into()),
+            InboxItem::Signal(_) | InboxItem::QueuedMessage(_) | InboxItem::DiscardThread => {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this control is not accepted by chat",
+                )
+                .into())
+            }
         }
     });
     let mut output = StreamingOutput::default();

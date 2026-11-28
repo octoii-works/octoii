@@ -1,10 +1,10 @@
 use bytes::Bytes;
-use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, WorkPool};
+use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, ScopeTx, WorkPool};
 use siphon_durable::{
     Clock, DurableEngine, EffectRunner, RoutedSignal, SignalId, SignalReceipt, enqueue_signal,
 };
 use siphon_store::{
-    AuthVerifier, ChunkStore, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
+    AuthVerifier, ChunkStore, DeviceId, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
 };
 
 use super::{
@@ -27,19 +27,9 @@ where
     W: WorkPool,
 {
     loop {
-        let tx = scope.begin_non_fenced().await?;
-        if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= at) {
-            at.observe(head.hlc, at.physical_ms)?;
-        }
-        let key = inbox_key(at, scope.writer());
-        let mut tx = tx;
-        tx.put(key.clone(), encode(item)?);
-        let published = if tx
-            .snapshot()
-            .head()
-            .and_then(|head| head.lease)
-            .is_some_and(|lease| lease.owner != scope.writer())
-        {
+        let mut tx = scope.begin_non_fenced().await?;
+        let key = stage_inbox(&mut tx, &mut at, scope.writer(), item)?;
+        let published = if has_foreign_lease(&tx, scope.writer()) {
             scope
                 .commit_non_fenced(
                     tx,
@@ -57,6 +47,62 @@ where
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+/// Write a detached inbox proposal using a cached foreign lease, without a canonical write.
+pub async fn propose_inbox<C, R, A, K, W>(
+    mirror: &Scope<C, R, A, K, W>,
+    mut at: HlcTimestamp,
+    item: &InboxItem,
+) -> Result<Option<Bytes>, AgentError>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+    W: WorkPool,
+{
+    loop {
+        let mut tx = mirror.begin_non_fenced().await?;
+        if !has_foreign_lease(&tx, mirror.writer()) {
+            return Ok(None);
+        }
+        let key = stage_inbox(&mut tx, &mut at, mirror.writer(), item)?;
+        match mirror
+            .commit_non_fenced(
+                tx,
+                at,
+                &crate::schema::thread_policies(),
+                Durability::FullSync,
+            )
+            .await
+        {
+            Ok(_) => return Ok(Some(key)),
+            Err(siphon_db::DbError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn has_foreign_lease(tx: &ScopeTx, device: DeviceId) -> bool {
+    tx.snapshot()
+        .head()
+        .and_then(|head| head.lease)
+        .is_some_and(|lease| lease.owner != device)
+}
+
+fn stage_inbox(
+    tx: &mut ScopeTx,
+    at: &mut HlcTimestamp,
+    device: DeviceId,
+    item: &InboxItem,
+) -> Result<Bytes, AgentError> {
+    if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= *at) {
+        at.observe(head.hlc, at.physical_ms)?;
+    }
+    let key = inbox_key(*at, device);
+    tx.put(key.clone(), encode(item)?);
+    Ok(key)
 }
 
 /// Forward the inbox in HLC order using Siphon's durable signal receipts.

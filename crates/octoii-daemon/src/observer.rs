@@ -80,6 +80,9 @@ impl GitHubObserver {
         let token = token.as_ref().map(|record| record.value.as_str());
         let mut ready = Vec::new();
         for (id, watch) in state.active_watches {
+            if !watch.is_armed() {
+                continue;
+            }
             let WatchTrigger::External { filter } = watch.trigger else {
                 continue;
             };

@@ -48,6 +48,8 @@ pub struct ThreadSummary {
     pub parent_thread_id: Option<ThreadId>,
     #[serde(default)]
     pub active_watch_count: usize,
+    #[serde(default)]
+    pub completed_turn: Option<u64>,
     pub active_view_id: Option<ViewId>,
     #[serde(with = "hlc")]
     pub updated_hlc: HlcTimestamp,

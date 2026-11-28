@@ -198,6 +198,7 @@ mod tests {
             workspace_id: None,
             parent_thread_id: None,
             active_watch_count: 0,
+            completed_turn: None,
             active_view_id: None,
             updated_hlc: Default::default(),
         };

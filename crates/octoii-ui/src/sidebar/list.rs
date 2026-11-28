@@ -45,7 +45,13 @@ pub(super) fn threads(
             }
         },
     );
-    let summaries = app.data.summaries.read_only();
+    let summaries =
+        app.data
+            .summaries
+            .read_only()
+            .filter_with(b, app.activity.removing, |thread, removing| {
+                !removing.contains_key(&thread.id)
+            });
     let matches = summaries.filter_with(b, search, ThreadSearch::includes);
     let threads = sorted_shelves(b, matches);
     let active = threads.filter(b, |shelf| matches!(shelf, Shelf::Active));
@@ -254,7 +260,7 @@ fn settled_shelf(
                             icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
                         },
                     ))
-                    .child(text("Settled").grow(1.0))
+                    .child(text("Archived").grow(1.0))
                     .child(quiet_text(move |r: &mut ReadCx<'_>| {
                         r.len(threads).to_string()
                     })),

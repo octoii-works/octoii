@@ -45,6 +45,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                         shortcut: None,
                     },
                     menu("Focus Composer", "octoii.focus", "mod+l"),
+                    menu("Next Approval", "octoii.next-approval", "mod+shift+a"),
                     MenuItem::Action {
                         id: "octoii.stop".into(),
                         label: "Stop Work".into(),
@@ -63,6 +64,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         ("mod+b", "octoii.sidebar"),
         ("mod+\\", "octoii.panel"),
         ("mod+l", "octoii.focus"),
+        ("mod+shift+a", "octoii.next-approval"),
         ("mod+.", "octoii.stop"),
         ("mod+w", "octoii.close"),
     ] {
@@ -84,6 +86,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
             w.update(app.layout.panel_open, |open| *open = !*open)
         })
         .on_command("octoii.focus", move |w| w.focus("composer"))
+        .on_command("octoii.next-approval", move |w| app.next_approval(w))
         .on_command("octoii.changes", move |w| {
             if w.get(app.layout.section) == Section::Thread {
                 crate::panel::open_changes(w, &app, panel, None);

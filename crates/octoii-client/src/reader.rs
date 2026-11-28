@@ -1,32 +1,37 @@
 //! Concurrent, authenticated read-only access to a daemon-owned local pack.
 #[cfg(unix)]
 use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
-use crate::reactive::{ReactiveStore, Source};
+use crate::reactive::{MessageInput, ReactiveStore, Source};
 use crate::{
     Error, Result,
     profile::{CODEC, Identity, PADDING, ProfileMembership, SUITE, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
-use octoii_core::schema::{EVENTS, event_key};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use octoii_core::schema::{EVENTS, INBOX, STATE, event_key, inbox_key};
 use octoii_core::{
-    agent::{ThreadEvent, read_timeline},
+    agent::{AgentState, ThreadEvent, WatchRecord, read_timeline},
     catalog::{
         DEVICES, DeviceProfile, McpConfig, PREFS, Preferences, SECRETS, THREADS, ThreadSummary,
         WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
     },
     index::{SearchIndex, SearchScope},
+    memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_scope_id},
     schema::decode,
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
-use siphon_db::ScopeSnapshot;
+use siphon_db::{Commit, ScopeSnapshot};
 use siphon_db::{GcsParams, KeyDiff, KeyRange, NodeCache, ScopeConfig, ScopeReader};
-use siphon_store::{DeviceId, DeviceRoster, EncryptedChunkAccess, PersonalMembership, ScopeId};
+use siphon_store::{
+    ChunkKind, ChunkStore, DeviceId, DeviceRoster, EncryptedChunkAccess, PersonalMembership,
+    RefHash, RefStore, ScopeId,
+};
 use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
-use std::ops::Bound::Included;
+use std::ops::Bound::{Excluded, Included};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::Arc,
@@ -42,6 +47,7 @@ pub(crate) struct ProjectedScope {
     snapshot: Option<ScopeSnapshot>,
     watermark: WatermarkTracker,
     validation: ProjectionValidation,
+    integrated_inbox_proposal: Option<RefHash>,
 }
 
 #[derive(Default)]
@@ -179,6 +185,12 @@ impl ReadMembership {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThreadWatches {
+    pub thread: ThreadSummary,
+    pub watches: Vec<WatchRecord>,
+}
+
 pub struct ReadProfile {
     store: TokioPackReader,
     identity: Identity,
@@ -251,13 +263,50 @@ impl ReadProfile {
     pub async fn threads(&self) -> Result<Vec<ThreadSummary>> {
         self.catalog_values(THREADS).await
     }
+    pub async fn watched_threads(&self) -> Result<Vec<ThreadWatches>> {
+        let mut threads: Vec<_> = stream::iter(self.threads().await?)
+            .map(|thread| async move {
+                let scope = match self.scope(thread.scope_id) {
+                    Ok(scope) => scope,
+                    Err(Error::MissingScopeRoster | Error::DeviceNotAuthorized) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                let Some(bytes) = scope.get(&scope.snapshot().await?, STATE).await? else {
+                    return Ok(None);
+                };
+                let state: AgentState = decode(bytes.as_ref())?;
+                Ok((!state.active_watches.is_empty()).then(|| ThreadWatches {
+                    thread,
+                    watches: state.active_watches.into_values().collect(),
+                }))
+            })
+            .buffer_unordered(8)
+            .try_filter_map(|thread| async { Ok(thread) })
+            .try_collect()
+            .await?;
+        threads.sort_unstable_by(|left, right| {
+            left.thread
+                .title
+                .cmp(&right.thread.title)
+                .then(left.thread.id.cmp(&right.thread.id))
+        });
+        Ok(threads)
+    }
+
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
         let mut devices = self.catalog_values::<DeviceProfile>(DEVICES).await?;
-        let roster = self
-            .membership
-            .read(|membership| membership.current(self.catalog_id))?;
-        devices.retain(|device| roster.devices.contains_key(&device.id));
+        let paired = self.paired_device_ids()?;
+        devices.retain(|device| paired.contains(&device.id));
         Ok(devices)
+    }
+
+    pub(crate) fn paired_device_ids(&self) -> Result<BTreeSet<DeviceId>> {
+        Ok(self
+            .membership
+            .read(|membership| membership.current(self.catalog_id))?
+            .devices
+            .into_keys()
+            .collect())
     }
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceSpec>> {
         self.catalog_values(WORKSPACES).await
@@ -290,12 +339,12 @@ impl ReadProfile {
         Ok(self.catalog_value(PREFS.into()).await?.unwrap_or_default())
     }
 
-    pub(crate) async fn skills(&self) -> Result<Vec<octoii_core::memory::MemoryEntry>> {
-        let scope = self.scope(octoii_core::memory::memory_scope_id(self.authority_id()))?;
+    pub(crate) async fn skills(&self) -> Result<Vec<MemoryEntry>> {
+        let scope = self.scope(memory_scope_id(self.authority_id()))?;
         Ok(crate::records::memory_entries(&scope)
             .await?
             .into_iter()
-            .filter(|entry| entry.scope_tag == "skill")
+            .filter(|entry| entry.scope_tag == SKILL_SCOPE_TAG)
             .collect())
     }
     pub async fn thread(&self, id: &str) -> Result<ThreadSummary> {
@@ -375,13 +424,67 @@ impl ReadProfile {
                     .collect(),
             ),
         };
-        if let Some(diffs) = diffs {
-            store.durable(source, &diffs)?;
-        }
+        let proposals = match source {
+            Source::Catalog => None,
+            Source::Thread(_) => Some(
+                self.proposed_message_inputs(
+                    &scope,
+                    &next,
+                    &mut previous.integrated_inbox_proposal,
+                )
+                .await?,
+            ),
+        };
+        store.durable_with_proposals(source, diffs.as_deref().unwrap_or_default(), proposals)?;
         previous.snapshot = Some(next);
         previous.validation = ProjectionValidation::Verified;
         Ok(())
     }
+
+    async fn proposed_message_inputs(
+        &self,
+        scope: &LocalReader,
+        canonical: &ScopeSnapshot,
+        integrated: &mut Option<RefHash>,
+    ) -> Result<BTreeMap<Bytes, MessageInput>> {
+        let device = self.device_id();
+        let Some(head) = scope.refs().get_branch_ref(scope.id(), device).await? else {
+            return Ok(BTreeMap::new());
+        };
+        let hash = head.hash()?;
+        if *integrated == Some(hash) {
+            return Ok(BTreeMap::new());
+        }
+        let proposal = scope.snapshot_non_fenced(device).await?;
+        if !proposal.head().is_some_and(|head| head.is_detached()) {
+            *integrated = Some(hash);
+            return Ok(BTreeMap::new());
+        }
+        let base = scope
+            .lowest_common_ancestor(canonical, &proposal)
+            .await?
+            .ok_or(Error::Projection("inbox proposal has no common base"))?;
+        // Detached writes retain their base's key epoch. Only inbox keys newer than
+        // the base belong to the proposal. Inherited rows may already be consumed.
+        let raw = scope
+            .chunks()
+            .get_batch(&[base.id])
+            .await?
+            .pop()
+            .flatten()
+            .ok_or(StoreError::MissingChunk(base.id))?;
+        let base = Commit::decode(&proposal.crypto().open(ChunkKind::Commit, &base, &raw)?)?;
+        let mut range = KeyRange::prefix(INBOX);
+        range.lower = Excluded(inbox_key(base.hlc, DeviceId([u8::MAX; 32])));
+        let mut inputs = BTreeMap::new();
+        for (key, bytes) in scope.range(&proposal, range).await? {
+            if let Some(input) = MessageInput::from_inbox(decode(&bytes)?) {
+                inputs.insert(key, input);
+            }
+        }
+        Ok(inputs)
+    }
+
     pub async fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
         self.refresh().await?;
         let scope = self.scope(self.catalog_id)?;

@@ -60,6 +60,8 @@ pub enum WorkspaceAction {
     Read(String),
     Revert(String),
     Commit(String),
+    Branches,
+    SwitchBranch(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +70,7 @@ pub enum WorkspaceReply {
     Diff(WorkspaceDiff),
     Files(Vec<String>),
     Bytes(Vec<u8>),
+    Branches(Vec<String>),
 }
 
 #[derive(Deserialize, Serialize)]

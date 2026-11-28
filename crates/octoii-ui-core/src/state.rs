@@ -15,6 +15,7 @@ use octoii_core::{
 
 use crate::{
     PlatformBridge,
+    activity::Activity,
     bridge::{Bridge, SharedEvents},
     theme::{AppearanceMode, CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
 };
@@ -22,10 +23,17 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Thread,
-    Triage,
     Settings,
     Automations,
-    Integrations,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PalettePage {
+    #[default]
+    Main,
+    Models,
+    Modes,
+    Workspaces,
 }
 
 #[derive(Clone, Copy)]
@@ -89,19 +97,6 @@ impl PendingMessage {
     pub fn is_queued(&self) -> bool {
         matches!(self.delivery, Delivery::Queued(_))
     }
-
-    pub fn summary(&self) -> String {
-        self.preview
-            .parts
-            .iter()
-            .find_map(|part| match part {
-                MessagePart::Content(InputContent::InputText { text }) if !text.is_empty() => {
-                    Some(text.trim().to_owned())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| "Attachments".into())
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -157,6 +152,7 @@ pub struct LayoutState {
     pub details_float: Signal<bool>,
     pub peek: Signal<Option<crate::prose::PeekTarget>>,
     pub commands_open: Signal<bool>,
+    pub palette_page: Signal<PalettePage>,
     pub settings_open: Signal<bool>,
 }
 
@@ -173,6 +169,7 @@ impl LayoutState {
             details_float: b.persisted("octoii.details-float", || true),
             peek: b.signal(None),
             commands_open: b.signal(false),
+            palette_page: b.signal(PalettePage::Main),
             settings_open: b.signal(false),
         }
     }
@@ -200,6 +197,8 @@ pub struct ComposerState {
     pub mode: Signal<Mode>,
     pub workspace: Signal<Option<String>>,
     pub saving_effort: Signal<bool>,
+    pub primary_modifier: Signal<bool>,
+    pub stopping: StateList<String, ()>,
     pub new_thread: NewThreadDraft,
 }
 
@@ -224,6 +223,8 @@ impl ComposerState {
                 sending: b.signal(false),
             },
             saving_effort: b.signal(false),
+            primary_modifier: b.signal(false),
+            stopping: b.list(),
         }
     }
 
@@ -307,6 +308,7 @@ pub struct App {
     runtime: Signal<RuntimeHandle>,
     platform: Signal<Arc<dyn PlatformBridge>>,
     pub data: Bridge,
+    pub activity: Activity,
     pub scope: ScopeId,
     pub layout: LayoutState,
     pub composer: ComposerState,
@@ -335,6 +337,7 @@ impl App {
             .to_owned();
         let app = Self {
             data,
+            activity: Activity::new(b),
             scope: b.scope(),
             runtime: b.signal(runtime.clone()),
             platform: b.signal(platform.clone()),
@@ -348,6 +351,21 @@ impl App {
                 error: b.signal(None),
             },
         };
+        app.activity.bind(b, app, &*platform);
+        if let Some(mut changes) = platform.primary_modifier_changes() {
+            b.spawn("Composer modifier", move |task| async move {
+                loop {
+                    let pressed = *changes.borrow_and_update();
+                    if task
+                        .write(|w| w.set_if_changed(app.composer.primary_modifier, pressed))
+                        .is_none()
+                        || changes.changed().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
         b.watch(
             move |r| r.get(compact),
             move |w, compact, previous| {
@@ -357,7 +375,7 @@ impl App {
             },
         );
         b.watch(
-            move |r| app.data.pending_approval_count(r),
+            move |r| app.waiting_approval_count(r),
             move |w, &count, previous| {
                 w.set_app_badge((count > 0).then(|| Arc::from(count.to_string())));
                 if previous == Some(&0) && count > 0 {
@@ -470,6 +488,18 @@ impl App {
 
     pub fn local_device(&self, r: &mut ReadCx<'_>) -> DeviceId {
         r.with(self.runtime, RuntimeHandle::device_id)
+    }
+
+    pub fn remote_workspace_has_no_path(&self, r: &mut ReadCx<'_>, thread: &str) -> bool {
+        let Some(workspace) = self.data.workspace(r, thread) else {
+            return false;
+        };
+        workspace.host_device_id != self.local_device(r)
+            && r.with(self.data.catalog, |catalog| {
+                !catalog.devices.iter().any(|(id, device)| {
+                    device.id == workspace.host_device_id && catalog.peer_paths.contains_key(id)
+                })
+            })
     }
 
     pub fn runtime(&self, w: &mut WriteCx<'_>) -> RuntimeHandle {

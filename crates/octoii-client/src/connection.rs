@@ -10,7 +10,10 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use octoii_core::catalog::{ThreadSummary, WorkspaceSpec};
+use octoii_core::{
+    agent::InboxItem,
+    catalog::{ThreadSummary, WorkspaceSpec},
+};
 use siphon_store::{DeviceId, ScopeId};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
@@ -41,7 +44,7 @@ pub(crate) struct Connection {
 }
 
 struct ReadState {
-    profile: ReadProfile,
+    profile: Rc<ReadProfile>,
     catalog: ProjectedScope,
     threads: BTreeMap<ScopeId, BoundThread>,
 }
@@ -136,7 +139,7 @@ impl ReadState {
             ));
         }
         let mut state = Self {
-            profile,
+            profile: Rc::new(profile),
             catalog: ProjectedScope::default(),
             threads: BTreeMap::new(),
         };
@@ -211,7 +214,10 @@ impl Connection {
     pub(crate) async fn turn(&self, thread: &str, op: RuntimeOp) -> Result<TurnOutcome> {
         let scope = self.open_thread(thread).await?.scope_id;
         match self.backend.execute(op).await? {
-            RuntimeReply::Turn(TurnReceipt::Queued) => Ok(TurnOutcome::Queued),
+            RuntimeReply::Turn(TurnReceipt::Queued) => {
+                self.refresh_committed_inbox(scope).await;
+                Ok(TurnOutcome::Queued)
+            }
             RuntimeReply::Turn(TurnReceipt::Complete(None)) => {
                 Ok(TurnOutcome::Complete(Vec::new()))
             }
@@ -227,6 +233,34 @@ impl Connection {
             }
             _ => Err(Error::DaemonProtocol("expected turn receipt")),
         }
+    }
+
+    pub(crate) async fn queue(&self, thread: String, item: InboxItem) -> Result<()> {
+        let scope = self.open_thread(&thread).await?.scope_id;
+        self.backend
+            .execute(RuntimeOp::Queue { thread, item })
+            .await?
+            .ack()?;
+        self.refresh_committed_inbox(scope).await;
+        Ok(())
+    }
+
+    async fn refresh_committed_inbox(&self, scope: ScopeId) {
+        // Detached proposals do not emit Siphon ref-watch events.
+        if let Err(error) = self
+            .state
+            .lock()
+            .await
+            .update_thread(scope, &self.store)
+            .await
+        {
+            tracing::warn!(%error, "could not refresh the committed inbox");
+        }
+    }
+
+    pub(crate) async fn watched_threads(&self) -> Result<Vec<crate::ThreadWatches>> {
+        let profile = Rc::clone(&self.state.lock().await.profile);
+        profile.watched_threads().await
     }
 
     pub(crate) async fn skills(&self) -> Result<Vec<octoii_core::memory::MemoryEntry>> {
@@ -304,6 +338,7 @@ impl ReadState {
     async fn update_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
         self.catalog.invalidate();
         self.profile.refresh().await?;
+        let paired = self.profile.paired_device_ids()?;
         self.profile
             .project_scope(
                 self.profile.catalog_id(),
@@ -312,6 +347,7 @@ impl ReadState {
                 store,
             )
             .await?;
+        store.set_paired_devices(paired);
         let projection = store.snapshot();
         self.threads.retain(|id, bound| {
             projection

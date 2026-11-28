@@ -1,19 +1,24 @@
 //! Persistent scope projections and device-local UI focus.
 use crate::{Error, Result};
+use bytes::Bytes;
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
-    agent::{AgentPhase, AgentState, ApprovalRequest, ThreadEvent, WatchRecord},
+    agent::{
+        AgentPhase, AgentState, ApprovalRequest, InboxItem, QueuedMessage, QueuedMessageAction,
+        ThreadEvent, UserMessage, WatchRecord,
+    },
     catalog::{
-        DEVICES, DeviceProfile, MCP, McpConfig, McpTransport, PREFS, Preferences, SECRETS, THREADS,
+        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, SECRETS, THREADS,
         ThreadSummary, WORKSPACES, WorkspaceSpec,
     },
-    schema::{EVENTS, META, STATE, ThreadMeta, WatchId, decode},
+    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, WatchId, decode},
     view::{ArtifactManifest, DurableView},
 };
 use serde::{Deserialize, Serialize};
 use siphon_db::{DerivedIndex, GcsParams, KeyDiff};
+use siphon_store::DeviceId;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -26,10 +31,12 @@ pub struct CatalogProjection {
     pub preferences: Preferences,
     pub threads: BTreeMap<String, ThreadSummary>,
     pub devices: BTreeMap<String, DeviceProfile>,
+    /// Devices currently authorized by the catalog's Siphon roster.
+    pub paired_devices: BTreeSet<DeviceId>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
     pub peer_paths: BTreeMap<String, PeerPath>,
     pub secret_names: BTreeSet<String>,
-    pub mcp_servers: BTreeMap<String, String>,
+    pub mcp_servers: BTreeMap<String, McpConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +57,9 @@ pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
     pub phase: AgentPhase,
     pub pending_approval: Option<ApprovalRequest>,
+    pub queued_messages: Arc<Vec<QueuedMessage>>,
+    /// User envelopes still in the canonical inbox or this device's detached proposal.
+    pub pending_inbox_messages: Arc<Vec<PendingInboxMessage>>,
     pub active_watches: Arc<BTreeMap<WatchId, WatchRecord>>,
     pub active_window_start: u64,
     pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
@@ -60,6 +70,59 @@ pub struct ThreadProjection {
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
+    message_inputs: Arc<MessageInputProjection>,
+}
+
+#[derive(Clone, Default)]
+struct MessageInputProjection {
+    queued: VecDeque<QueuedMessage>,
+    inbox: BTreeMap<Bytes, MessageInput>,
+    proposals: BTreeMap<Bytes, MessageInput>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInboxMessage {
+    pub key: Bytes,
+    pub message: UserMessage,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MessageInput {
+    Waiting(UserMessage),
+    Queued(QueuedMessageAction),
+}
+
+impl MessageInput {
+    pub(crate) fn from_inbox(item: InboxItem) -> Option<Self> {
+        match item {
+            InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => {
+                Some(Self::Waiting(message))
+            }
+            InboxItem::QueuedMessage(action) => Some(Self::Queued(action)),
+            _ => None,
+        }
+    }
+}
+
+impl MessageInputProjection {
+    fn messages(&self) -> (Vec<QueuedMessage>, Vec<PendingInboxMessage>) {
+        let mut queued = self.queued.clone();
+        let mut pending = Vec::new();
+        let mut actions: BTreeMap<_, _> = self.proposals.iter().collect();
+        actions.extend(&self.inbox);
+        for (key, action) in actions {
+            match action {
+                MessageInput::Waiting(message) => pending.push(PendingInboxMessage {
+                    key: key.clone(),
+                    message: message.clone(),
+                }),
+                MessageInput::Queued(action) => {
+                    action.clone().apply(&mut queued);
+                }
+            }
+        }
+        (queued.into(), pending)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -99,6 +162,16 @@ impl ReactiveStore {
 
     pub fn snapshot(&self) -> Arc<Projection> {
         Arc::clone(&self.updates.borrow())
+    }
+
+    pub(crate) fn set_paired_devices(&self, paired: BTreeSet<DeviceId>) {
+        self.updates.send_if_modified(|projection| {
+            if projection.catalog.paired_devices == paired {
+                return false;
+            }
+            Arc::make_mut(&mut Arc::make_mut(projection).catalog).paired_devices = paired;
+            true
+        });
     }
 
     pub fn set_peer_path(&self, peer: &str, path: Option<PeerPath>) {
@@ -164,6 +237,15 @@ impl ReactiveStore {
     }
 
     pub fn durable(&self, source: &Source, diffs: &[KeyDiff]) -> Result<()> {
+        self.durable_with_proposals(source, diffs, None)
+    }
+
+    pub(crate) fn durable_with_proposals(
+        &self,
+        source: &Source,
+        diffs: &[KeyDiff],
+        proposals: Option<BTreeMap<Bytes, MessageInput>>,
+    ) -> Result<()> {
         self.change(|projection| match source {
             Source::Catalog => {
                 if !diffs.iter().any(|diff| is_catalog_key(diff.key())) {
@@ -198,12 +280,21 @@ impl ReactiveStore {
             }
             Source::Thread(id) => {
                 let mut records = thread_records(diffs).peekable();
-                if records.peek().is_none() {
+                if records.peek().is_none()
+                    && proposals.as_ref().is_none_or(|proposed| {
+                        projection
+                            .threads
+                            .get(id)
+                            .map_or(proposed.is_empty(), |thread| {
+                                thread.message_inputs.proposals == *proposed
+                            })
+                    })
+                {
                     return Ok(false);
                 }
 
                 let mut thread = projection.threads.get(id).cloned().unwrap_or_default();
-                Arc::make_mut(&mut thread).apply(records)?;
+                Arc::make_mut(&mut thread).apply(records, proposals)?;
                 Arc::make_mut(projection).threads.insert(id.clone(), thread);
                 Ok(true)
             }
@@ -276,12 +367,7 @@ impl CatalogProjection {
                 let name = str::from_utf8(name)
                     .map_err(|_| Error::InvalidService("MCP name is not UTF-8"))?;
                 if let Some(value) = value {
-                    let config: McpConfig = decode(value)?;
-                    let transport = match config.transport {
-                        McpTransport::Stdio { program, .. } => program,
-                        McpTransport::Http { endpoint, .. } => endpoint,
-                    };
-                    self.mcp_servers.insert(name.into(), transport);
+                    self.mcp_servers.insert(name.into(), decode(value)?);
                 } else {
                     self.mcp_servers.remove(name);
                 }
@@ -308,6 +394,7 @@ fn change_record<T: serde::de::DeserializeOwned>(
 enum ThreadKey<'a> {
     Meta,
     State,
+    Inbox(&'a [u8]),
     Event(u64),
     View(&'a [u8]),
     Artifact(&'a [u8]),
@@ -319,6 +406,7 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
         let key = match key {
             META => ThreadKey::Meta,
             STATE => ThreadKey::State,
+            _ if key.starts_with(INBOX) => ThreadKey::Inbox(key),
             _ if key.starts_with(VIEWS) => ThreadKey::View(&key[VIEWS.len()..]),
             _ if key.starts_with(ARTIFACTS) => ThreadKey::Artifact(&key[ARTIFACTS.len()..]),
             _ => ThreadKey::Event(u64::from_be_bytes(
@@ -333,17 +421,42 @@ impl ThreadProjection {
     fn apply<'a>(
         &mut self,
         records: impl Iterator<Item = (ThreadKey<'a>, Option<&'a [u8]>)>,
+        proposals: Option<BTreeMap<Bytes, MessageInput>>,
     ) -> Result<()> {
+        let mut inputs_changed = false;
+        if let Some(proposals) = proposals
+            && self.message_inputs.proposals != proposals
+        {
+            Arc::make_mut(&mut self.message_inputs).proposals = proposals;
+            inputs_changed = true;
+        }
         for (key, value) in records {
             match key {
                 ThreadKey::Meta => self.meta = value.map(decode).transpose()?,
                 ThreadKey::State => {
                     let state: AgentState = value.map(decode).transpose()?.unwrap_or_default();
+                    if self.message_inputs.queued != *state.queued_messages() {
+                        Arc::make_mut(&mut self.message_inputs).queued =
+                            state.queued_messages().clone();
+                        inputs_changed = true;
+                    }
                     self.phase = state.phase;
                     self.pending_approval = state.pending_approval;
                     self.active_watches = Arc::new(state.active_watches);
                     self.active_window_start = state.active_window_start;
                     self.committed_watermark = self.committed_watermark.max(state.live_watermark);
+                }
+                ThreadKey::Inbox(key) => {
+                    let item: Option<InboxItem> = value.map(decode).transpose()?;
+                    if let Some(input) = item.and_then(MessageInput::from_inbox) {
+                        Arc::make_mut(&mut self.message_inputs)
+                            .inbox
+                            .insert(Bytes::copy_from_slice(key), input);
+                        inputs_changed = true;
+                    } else if self.message_inputs.inbox.contains_key(key) {
+                        Arc::make_mut(&mut self.message_inputs).inbox.remove(key);
+                        inputs_changed = true;
+                    }
                 }
                 ThreadKey::Event(seq) => {
                     if let Some(value) = value {
@@ -385,6 +498,15 @@ impl ThreadProjection {
                 }
             }
         }
+        if inputs_changed {
+            let (queued, pending) = self.message_inputs.messages();
+            if *self.queued_messages != queued {
+                self.queued_messages = Arc::new(queued);
+            }
+            if *self.pending_inbox_messages != pending {
+                self.pending_inbox_messages = Arc::new(pending);
+            }
+        }
         Ok(())
     }
 }
@@ -394,8 +516,8 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use octoii_core::{
-        agent::{ApprovalKind, WatchTrigger},
-        llm::LlmResponse,
+        agent::{ApprovalKind, MessagePart, QueuedMessageId, UserMessage, WatchTrigger},
+        llm::{InputContent, LlmResponse},
         permissions::Mode,
         schema::{Audience, encode, event_key, view_key},
         view::{ViewPayload, ViewTarget},
@@ -406,6 +528,103 @@ mod tests {
             key: key.into(),
             value: encode(record).unwrap(),
         }
+    }
+
+    #[test]
+    fn queue_projection_keeps_its_rows_when_pending_actions_are_committed() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let id = QueuedMessageId([3; 16]);
+        let message = |text| UserMessage {
+            parts: vec![MessagePart::Content(InputContent::text(text))],
+            active_view: None,
+            sender_device: siphon_store::DeviceId([1; 32]),
+        };
+        let add = Bytes::from_static(b"inbox/a");
+        let edit = Bytes::from_static(b"inbox/b");
+        let pending = InboxItem::QueuedMessage(QueuedMessageAction::Add(QueuedMessage {
+            id,
+            message: message("initial"),
+        }));
+        let amended = QueuedMessage {
+            id,
+            message: message("amended"),
+        };
+        store
+            .durable_with_proposals(
+                &source,
+                &[put(add.clone(), &pending)],
+                Some(
+                    [(
+                        edit,
+                        MessageInput::Queued(QueuedMessageAction::Edit {
+                            id,
+                            text: "amended".into(),
+                        }),
+                    )]
+                    .into(),
+                ),
+            )
+            .unwrap();
+        let queued = Arc::clone(&store.snapshot().threads["thread"].queued_messages);
+        assert_eq!(queued.as_slice(), std::slice::from_ref(&amended));
+
+        let mut state = serde_json::to_value(AgentState::default()).unwrap();
+        state["queued_messages"] = serde_json::to_value([amended]).unwrap();
+        store
+            .durable_with_proposals(
+                &source,
+                &[KeyDiff::Delete { key: add }, put(STATE, &state)],
+                Some(BTreeMap::new()),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &queued,
+            &store.snapshot().threads["thread"].queued_messages,
+        ));
+    }
+
+    #[test]
+    fn inbox_message_keeps_its_identity_through_proposal_merge_and_consumption() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let key = Bytes::from_static(b"inbox/a");
+        let message = UserMessage {
+            parts: vec![MessagePart::Content(InputContent::text(
+                "waiting for my host",
+            ))],
+            active_view: None,
+            sender_device: siphon_store::DeviceId([1; 32]),
+        };
+        let proposals = || [(key.clone(), MessageInput::Waiting(message.clone()))].into();
+        store
+            .durable_with_proposals(&source, &[], Some(proposals()))
+            .unwrap();
+        let pending = Arc::clone(&store.snapshot().threads["thread"].pending_inbox_messages);
+        assert_eq!(
+            pending.as_slice(),
+            [PendingInboxMessage {
+                key: key.clone(),
+                message: message.clone()
+            }]
+        );
+        let canonical = put(key.clone(), &InboxItem::Steer(message.clone()));
+        store
+            .durable_with_proposals(&source, &[canonical], Some(proposals()))
+            .unwrap();
+        store
+            .durable_with_proposals(&source, &[], Some(BTreeMap::new()))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &pending,
+            &store.snapshot().threads["thread"].pending_inbox_messages
+        ));
+        store.durable(&source, &[KeyDiff::Delete { key }]).unwrap();
+        assert!(
+            store.snapshot().threads["thread"]
+                .pending_inbox_messages
+                .is_empty()
+        );
     }
 
     #[test]
@@ -443,11 +662,11 @@ mod tests {
         state.active_window_start = 7;
         state.active_watches.insert(
             "timer".into(),
-            WatchRecord {
-                id: "timer".into(),
-                trigger: WatchTrigger::Timer { at: 100 },
-                reason: "Check status".into(),
-            },
+            WatchRecord::new(
+                "timer".into(),
+                WatchTrigger::Timer { at: 100 },
+                "Check status".into(),
+            ),
         );
         state.pending_approval = Some(ApprovalRequest {
             id: "ask-1".into(),
@@ -590,6 +809,7 @@ mod tests {
             workspace_id: None,
             parent_thread_id: None,
             active_watch_count: 0,
+            completed_turn: None,
             active_view_id: None,
             updated_hlc: HlcTimestamp {
                 physical_ms: 1,

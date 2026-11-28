@@ -123,6 +123,57 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[tokio::test]
+    async fn embedded_queue_starts_a_follow_up_without_an_active_request() {
+        let fixture = Arc::new(MockTransport::default());
+        fixture
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(vec![response(words("answered"))]);
+        let (models, references) = model_fixture(fixture);
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let device = profile.device_id();
+        drop(profile);
+        let mut config = RuntimeConfig::new(directory.path().to_owned());
+        config.models = Some(models);
+        let runtime = start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let thread = runtime
+            .create_thread(NewThread {
+                title: "Queued turn".into(),
+                model: references[0].clone(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let mut projection = runtime.reactive().subscribe();
+        runtime
+            .queue_message(&thread.id, user_message(device, "queued input"))
+            .await
+            .unwrap();
+        let projected = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            projection.wait_for(|projection| {
+                projection.threads.get(&thread.id).is_some_and(|thread| {
+                    thread.phase == AgentPhase::Idle && thread.events.values().any(|event| {
+                        matches!(event.as_ref(), ThreadEvent::AssistantTurn(reply) if reply.text == "answered")
+                    })
+                })
+            }),
+        ).await.unwrap().unwrap();
+        assert!(projected.threads[&thread.id].queued_messages.is_empty());
+        drop(projected);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_closes_a_configured_mcp_session_with_no_tools() {
         use octoii_core::catalog::{McpConfig, McpTransport};
         use std::time::Duration;

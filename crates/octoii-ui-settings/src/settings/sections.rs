@@ -12,7 +12,8 @@ use octara_kit::{
     text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
-use octoii_client::PeerTunnelConfig;
+use octoii_client::{DeviceRequest, PeerTunnelConfig};
+use octoii_core::catalog::DeviceProfile;
 
 use octoii_ui_core::{
     App, LaunchAgentAction,
@@ -294,14 +295,15 @@ fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: impl AsRef<Path>
 
 pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
     let devices = b.derive_list(move |r| {
-        r.get(app.data.catalog)
-            .devices
-            .iter()
-            .map(|(id, device)| (id.clone(), device.clone()))
-            .collect()
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .devices
+                .iter()
+                .filter(|(_, device)| catalog.paired_devices.contains(&device.id))
+                .map(|(id, device)| (id.clone(), device.clone()))
+                .collect()
+        })
     });
-    let request = b.signal(String::new());
-    let grant = b.signal(None::<String>);
     col()
         .gap(SPACE_3)
         .child(section_heading("Paired devices"))
@@ -346,59 +348,92 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                                 }
                             }))
                             .child(secondary_action("Revoke", move |w| {
-                                let Some(device) = w.get(device) else {
-                                    return;
-                                };
-                                w.ask(
-                                    Ask::Prompt {
-                                        level: PromptLevel::Warning,
-                                        message: format!("Revoke {}?", device.name),
-                                        detail: None,
-                                        answers: vec!["Revoke".into(), "Cancel".into()],
-                                    },
-                                    move |w, answer| {
-                                        if matches!(answer, Answer::Prompt(Some(0))) {
-                                            let runtime = app.runtime(w);
-                                            app.run(
-                                                w,
-                                                "Revoke device",
-                                                async move {
-                                                    runtime.revoke_device(device.id).await
-                                                },
-                                                |_, ()| {},
-                                            );
-                                        }
-                                    },
-                                );
+                                if let Some(device) = w.get(device) {
+                                    revoke_device(w, app, device);
+                                }
                             }))
                     },
                 ))
         }))
+        .child(device_enrollment(b, app))
+}
+
+pub fn revoke_device(w: &mut WriteCx<'_>, app: App, device: DeviceProfile) {
+    w.ask(
+        Ask::Prompt {
+            level: PromptLevel::Warning,
+            message: format!("Revoke {}?", device.name),
+            detail: None,
+            answers: vec!["Revoke".into(), "Cancel".into()],
+        },
+        move |w, answer| {
+            if matches!(answer, Answer::Prompt(Some(0))) {
+                let runtime = app.runtime(w);
+                app.run(
+                    w,
+                    "Revoke device",
+                    async move { runtime.revoke_device(device.id).await },
+                    |_, ()| {},
+                );
+            }
+        },
+    );
+}
+
+pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
+    let request = b.signal(String::new());
+    let grant = b.signal(None::<String>);
+    let submitting = b.signal(false);
+    col()
+        .gap(SPACE_2)
         .child(
             surface_control(text_area(request.into()))
+                .test_id("device-enrollment-request")
                 .rows(2, 3)
+                .disabled_when(submitting)
                 .label("Device enrollment request")
                 .placeholder("Paste a device enrollment request"),
         )
         .child(
             row()
                 .gap(SPACE_2)
-                .child(secondary_action("Add device", move |w| {
-                    let request = match serde_json::from_str(&w.get(request)) {
-                        Ok(request) => request,
-                        Err(_) => {
-                            app.report(w, "Enter a valid device enrollment request");
+                .child(
+                    secondary_action("Add device", move |w| {
+                        if w.get(submitting) {
                             return;
                         }
-                    };
-                    let runtime = app.runtime(w);
-                    app.run(
-                        w,
-                        "Add device",
-                        async move { runtime.add_device(request).await },
-                        move |w, value| w.set(grant, serde_json::to_string(&value).ok()),
-                    );
-                }))
+                        let request = match serde_json::from_str::<DeviceRequest>(&w.get(request)) {
+                            Ok(request) => request,
+                            Err(_) => {
+                                app.report(w, "Enter a valid device enrollment request");
+                                return;
+                            }
+                        };
+                        w.set(submitting, true);
+                        w.set(grant, None);
+                        let runtime = app.runtime(w);
+                        w.spawn_in(app.scope, "Add device", move |task| async move {
+                            let result = runtime.add_device(request).await;
+                            task.write(move |w| {
+                                if w.try_get(submitting).is_some() {
+                                    w.set(submitting, false);
+                                }
+                                match result {
+                                    Ok(value) if w.try_get(grant).is_some() => {
+                                        match serde_json::to_string(&value) {
+                                            Ok(value) => w.set(grant, Some(value)),
+                                            Err(error) => app.report(w, error),
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => app.report(w, error),
+                                }
+                            });
+                        });
+                    })
+                    .test_id("device-enrollment-add")
+                    .disabled_when(submitting),
+                )
                 .child(show(
                     move |r| r.get(grant).is_some(),
                     move |_| {
@@ -406,10 +441,15 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                             if let Some(text) = w.get(grant) {
                                 w.request_service(
                                     ServiceRequest::WriteClipboardText { text },
-                                    |_, _| {},
+                                    move |w, result| {
+                                        if result != ServiceOutcome::ClipboardWritten {
+                                            app.report(w, "Could not copy the device grant");
+                                        }
+                                    },
                                 );
                             }
                         })
+                        .test_id("device-enrollment-copy-grant")
                     },
                 )),
         )

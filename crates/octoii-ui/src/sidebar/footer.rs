@@ -1,133 +1,111 @@
+use std::sync::Arc;
+
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, icon_button, popover};
-use octoii_client::reactive::PeerPath;
+use octara_kit::{ButtonVariant, PopupOptions, Size, button, icon_button, popover};
+use octoii_client::reactive::{PeerPath, PeerRoute};
+use octoii_core::catalog::DeviceProfile;
+use octoii_ui_settings::settings::{device_enrollment, revoke_device};
 
 use crate::{
     App, Section,
     design::{
-        controls::{nav_row, quiet_text},
-        surface::popover_style,
+        controls::quiet_text,
+        surface::{hairline_divider, popover_style},
         tokens::{SPACE_2, SPACE_3},
     },
 };
 
+use super::dot;
+
 pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
-    row()
+    col()
         .test_id("sidebar-footer")
-        .align(AlignItems::Center)
         .shrink(0.0)
-        .gap(4.0)
+        .gap(SPACE_2)
         .pt(7.0)
         .pb(8.0)
+        .child(undo(app))
         .child(
-            icon_button(icons::SETTINGS, "Settings")
-                .test_id("sidebar-settings")
-                .on_press(move |w| app.navigate(w, Section::Settings)),
+            row()
+                .align(AlignItems::Center)
+                .gap(4.0)
+                .child(
+                    icon_button(icons::SETTINGS, "Settings")
+                        .test_id("sidebar-settings")
+                        .on_press(move |w| app.navigate(w, Section::Settings)),
+                )
+                .child(automations(app))
+                .child(peers(b, app)),
         )
-        .child(peers(b, app))
-        .child(spacer().grow(1.0))
-        .child(quick_navigation(b, app))
 }
 
-fn quick_navigation(b: &mut BuildCx<'_>, app: App) -> El {
-    let open = b.signal(false);
-    popover(
-        b,
-        "sidebar-tools",
-        open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
-        icon_button(icons::ELLIPSIS, "More sidebar tools")
-            .size(24.0)
-            .text_color(ColorToken::TextMuted),
+fn undo(app: App) -> View {
+    show(
+        move |r| r.with(app.activity.undo, Option::is_some),
         move |_| {
-            col().min_w(150.0).children(
-                [
-                    (
-                        icons::ALARM_CLOCK,
-                        "Automations",
-                        "sidebar-automations",
-                        Section::Automations,
-                    ),
-                    (
-                        icons::PLUG,
-                        "Skills & MCP",
-                        "sidebar-integrations",
-                        Section::Integrations,
-                    ),
-                ]
-                .map(|(glyph, title, id, section)| {
-                    action(glyph, title)
-                        .test_id(id)
-                        .text_weight(400)
-                        .on_press(move |w| {
-                            w.set(open, false);
-                            app.navigate(w, section);
+            row()
+                .test_id("sidebar-undo")
+                .role(Role::Status)
+                .align(AlignItems::Center)
+                .gap(SPACE_2)
+                .px(SPACE_2)
+                .rounded(RadiusToken::Md)
+                .bg(ColorToken::SurfaceSelected)
+                .child(
+                    quiet_text(move |r: &mut ReadCx<'_>| {
+                        r.with(app.activity.undo, |undo| {
+                            undo.as_ref().map_or("", |undo| undo.label())
                         })
-                }),
-            )
+                    })
+                    .grow(1.0),
+                )
+                .child(
+                    button("Undo", Size::Sm, ButtonVariant::Ghost)
+                        .test_id("sidebar-undo-action")
+                        .on_press(move |w| app.undo(w)),
+                )
         },
     )
 }
 
-fn action(glyph: icons::LucideIcon, label: &'static str) -> El {
-    nav_row(
-        row()
-            .gap(8.0)
-            .child(
-                icon(glyph.into())
-                    .size(15.0)
-                    .shrink(0.0)
-                    .text_color(ColorToken::TextMuted)
-                    .a11y_hidden(),
-            )
-            .child(text(label).grow(1.0)),
-    )
-    .label(label)
+fn automations(app: App) -> El {
+    let active = move |r: &mut ReadCx<'_>| {
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .threads
+                .values()
+                .any(|thread| !thread.archived && thread.active_watch_count > 0)
+        })
+    };
+    icon_button(icons::ALARM_CLOCK, "Automations")
+        .test_id("sidebar-automations")
+        .position(Position::Relative)
+        .a11y_value(move |r: &mut ReadCx<'_>| {
+            Arc::<str>::from(if active(r) { "Active automations" } else { "" })
+        })
+        .on_press(move |w| app.navigate(w, Section::Automations))
+        .child(show(active, |_| {
+            dot(ColorToken::Accent)
+                .test_id("sidebar-automation-active")
+                .position(Position::Absolute)
+                .top(3.0)
+                .right(3.0)
+        }))
 }
 
 fn peers(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
-    let trigger = nav_row(
-        row()
-            .min_w(0.0)
-            .gap(6.0)
-            .child(el().size(6.0).shrink(0.0).rounded(3.0).a11y_hidden().bg(
-                move |r: &mut ReadCx<'_>| {
-                    if r.with(app.data.daemon, Option::is_some) {
-                        ColorToken::Success
-                    } else {
-                        ColorToken::TextMuted
-                    }
-                },
-            ))
-            .child(
-                quiet_text(move |r: &mut ReadCx<'_>| {
-                    let daemon = if r.with(app.data.daemon, Option::is_some) {
-                        "Daemon"
-                    } else {
-                        "Runtime"
-                    };
-                    let peers = r.with(app.data.catalog, |catalog| catalog.peer_paths.len());
-                    let noun = if peers == 1 { "peer" } else { "peers" };
-                    format!("{daemon} · {peers} {noun}")
-                })
-                .text_overflow(TextOverflow::Ellipsis),
-            ),
-    )
-    .min_w(0.0)
-    .grow(1.0)
-    .label("Daemon and peers");
     popover(
         b,
         "sidebar-peers",
         open.into(),
         PopupOptions::default()
             .placement(Placement::ABOVE.align(Align::Start).fit(true))
-            .width(260.0)
-            .max_height(300.0)
+            .width(290.0)
+            .max_height(370.0)
             .surface_style(popover_style().p(SPACE_3)),
-        trigger,
+        icon_button(icons::SERVER, "Daemon and peers"),
         move |b| peer_panel(b, app),
     )
 }
@@ -136,30 +114,25 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
     let peers = b.derive_list(move |r| {
         let local = app.local_device(r);
         r.with(app.data.catalog, |catalog| {
-            let mut entries = catalog
+            catalog
                 .devices
                 .iter()
-                .filter(|(_, device)| device.id != local)
+                .filter(|(_, device)| {
+                    device.id != local && catalog.paired_devices.contains(&device.id)
+                })
                 .map(|(key, device)| {
                     (
                         key.clone(),
-                        (device.name.clone(), catalog.peer_paths.get(key).copied()),
+                        (device.clone(), catalog.peer_paths.get(key).copied()),
                     )
                 })
-                .collect::<std::collections::BTreeMap<_, _>>();
-            for (key, path) in &catalog.peer_paths {
-                entries.entry(key.clone()).or_insert_with(|| {
-                    (
-                        format!("Peer {}", key.chars().take(8).collect::<String>()),
-                        Some(*path),
-                    )
-                });
-            }
-            entries.into_iter().collect()
+                .collect()
         })
     });
+    let pairing = b.signal(false);
     col()
-        .shrink(0.0)
+        .min_h(0.0)
+        .overflow_y(Overflow::Scroll)
         .gap(SPACE_2)
         .child(
             text("Daemon & peers")
@@ -194,30 +167,12 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                 .test_id("sidebar-daemon-build")
             },
         ))
+        .child(hairline_divider())
         .child(show(
             move |r| r.len(peers) == 0,
-            |_| quiet_text("No other devices enrolled"),
+            |_| quiet_text("No other devices paired"),
         ))
-        .child(each(peers, move |_, key, entry| {
-            row()
-                .test_id(format!("sidebar-peer-{key}"))
-                .gap(8.0)
-                .child(
-                    text(move |r: &mut ReadCx<'_>| {
-                        r.try_with(entry, |(name, _)| name.clone())
-                            .unwrap_or_default()
-                    })
-                    .text_size(12.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .text_overflow(TextOverflow::Ellipsis),
-                )
-                .child(quiet_text(move |r: &mut ReadCx<'_>| {
-                    r.try_with(entry, |(_, path)| path.as_ref().map(path_label))
-                        .flatten()
-                        .unwrap_or_else(|| "No active path".into())
-                }))
-        }))
+        .child(each(peers, move |_, key, entry| peer_row(app, key, entry)))
         .child(show(
             move |r| r.with(app.status.last_sync, Option::is_some),
             move |_| {
@@ -227,14 +182,67 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             },
         ))
         .child(
-            action(icons::REFRESH_CW, "Sync now")
-                .test_id("sidebar-sync")
-                .on_press(move |w| app.sync(w)),
+            row()
+                .gap(SPACE_2)
+                .child(
+                    button("Sync now", Size::Sm, ButtonVariant::Ghost)
+                        .test_id("sidebar-sync")
+                        .on_press(move |w| app.sync(w)),
+                )
+                .child(
+                    button("Pair a device", Size::Sm, ButtonVariant::Secondary)
+                        .test_id("sidebar-pair")
+                        .expanded(pairing)
+                        .on_press(move |w| w.update(pairing, |open| *open = !*open)),
+                ),
+        )
+        .child(show(
+            move |r| r.get(pairing),
+            move |b| device_enrollment(b, app),
+        ))
+}
+
+fn peer_row(app: App, key: &str, entry: RowSignal<(DeviceProfile, Option<PeerPath>)>) -> El {
+    row()
+        .test_id(format!("sidebar-peer-{key}"))
+        .align(AlignItems::Center)
+        .gap(SPACE_2)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.try_with(entry, |(device, _)| device.name.clone())
+                            .unwrap_or_default()
+                    })
+                    .text_size(12.0)
+                    .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(quiet_text(move |r: &mut ReadCx<'_>| {
+                    r.try_with(entry, |(_, path)| peer_status(*path))
+                        .unwrap_or_default()
+                })),
+        )
+        .child(
+            icon_button(icons::USER_MINUS, "Revoke device")
+                .test_id(format!("sidebar-peer-revoke-{key}"))
+                .on_press(move |w| {
+                    if let Some((device, _)) = w.try_get(entry) {
+                        revoke_device(w, app, device);
+                    }
+                }),
         )
 }
 
-fn path_label(path: &PeerPath) -> String {
-    let via = format!("{:?}", path.via);
-    let via = if via == "Ice" { "ICE" } else { via.as_str() };
-    format!("{via} {} ms", path.rtt_ms)
+fn peer_status(path: Option<PeerPath>) -> String {
+    let Some(path) = path else {
+        return "Offline".into();
+    };
+    let route = match path.via {
+        PeerRoute::Direct => "Direct",
+        PeerRoute::Ice => "ICE",
+        PeerRoute::Relay => "Relay",
+    };
+    format!("Online · {route} · {} ms", path.rtt_ms)
 }

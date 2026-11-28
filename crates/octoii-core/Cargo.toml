@@ -7,6 +7,7 @@ license.workspace = true
 description = "Octoii v2 core: Scope schemas, AgentMachine (DurableHandler), View/ViewRef, LLM providers, and Capability routing."
 
 [dependencies]
+jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 crossbeam-queue = "0.3"
 blake3.workspace = true
 bytes.workspace = true

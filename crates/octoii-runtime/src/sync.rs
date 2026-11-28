@@ -1,8 +1,11 @@
 use bytes::Bytes;
-use octoii_core::agent::{MessagePart, ScriptCheckpoint, ThreadEvent, read_timeline};
+use octoii_core::agent::{
+    AgentState, InboxItem, MessagePart, QueuedMessageAction, ScriptCheckpoint, ThreadEvent,
+    read_timeline,
+};
 use octoii_core::catalog::catalog_policies;
 use octoii_core::memory::{memory_policies, memory_scope_id};
-use octoii_core::schema::{artifact_key, decode, thread_policies};
+use octoii_core::schema::{INBOX, STATE, artifact_key, decode, thread_policies};
 use octoii_core::view::{ArtifactManifest, ViewEvidence};
 use octoii_edge::{EdgeError, EdgeSyncClient, HubCredential};
 use siphon_db::{BlobCap, BlobStore, DbError, KeyRange, MergePolicies, ScopeSnapshot};
@@ -275,17 +278,30 @@ async fn blob_references(
             parts.extend(message);
         }
     }
+    if let Some(raw) = scope.reader().get(snapshot, STATE).await? {
+        let state: AgentState =
+            decode(raw.as_ref()).map_err(|_| EdgeError::Protocol("invalid agent state"))?;
+        parts.extend(
+            state
+                .pending_messages()
+                .flat_map(|message| message.parts.iter().cloned()),
+        );
+    }
     for bytes in scope
         .reader()
-        .range(snapshot, KeyRange::prefix(octoii_core::schema::INBOX))
+        .range(snapshot, KeyRange::prefix(INBOX))
         .await?
         .into_values()
     {
         let item = decode(&bytes).map_err(|_| EdgeError::Protocol("invalid inbox item"))?;
-        if let octoii_core::agent::InboxItem::SubmitMessage(message)
-        | octoii_core::agent::InboxItem::Steer(message) = item
-        {
-            parts.extend(message.parts);
+        match item {
+            InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => {
+                parts.extend(message.parts)
+            }
+            InboxItem::QueuedMessage(QueuedMessageAction::Add(entry)) => {
+                parts.extend(entry.message.parts)
+            }
+            _ => {}
         }
     }
     for part in parts {
@@ -500,10 +516,13 @@ mod tests {
             failure = Box::pin(serve_sync_tcp(listener, &hub)) => panic!("hub stopped: {failure:?}"),
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn hub_relays_foreign_leased_offline_inbox_and_three_profiles_converge() {
-        use octoii_core::agent::{AgentMachine, InboxItem, UserMessage, drain_inbox};
+        use crate::{RuntimeConfig, node::tests::TestHost};
+        use octoii_core::agent::{AgentMachine, UserMessage, drain_inbox};
         use octoii_core::llm::{FileRef, InputContent};
+        use octoii_core::permissions::Sandbox;
         use octoii_core::schema::{INBOX, STATE, thread_policies};
         use octoii_edge::HubRosterVerifier;
         use siphon_durable::{DurableEngine, EffectId, EffectRunner, Step};
@@ -603,28 +622,69 @@ mod tests {
                 .await
                 .unwrap();
             let cap = attached.cap().clone();
-            phone
-                .enqueue(
-                    &thread.id,
-                    &InboxItem::SubmitMessage(UserMessage {
-                        parts: vec![
-                            MessagePart::Content(octoii_core::llm::InputContent::text(
-                                "offline message",
-                            )),
-                            MessagePart::Content(InputContent::InputFile {
-                                file: FileRef {
-                                    reference: format!("blob:{}", hex::encode(cap.encode())),
-                                    media_type: "text/plain".into(),
-                                    filename: Some("offline.txt".into()),
-                                },
-                            }),
-                        ],
-                        active_view: None,
-                        sender_device: phone.device_id(),
+            let message = UserMessage {
+                parts: vec![
+                    MessagePart::Content(InputContent::text("offline message")),
+                    MessagePart::Content(InputContent::InputFile {
+                        file: FileRef {
+                            reference: format!("blob:{}", hex::encode(cap.encode())),
+                            media_type: "text/plain".into(),
+                            filename: Some("offline.txt".into()),
+                        },
                     }),
-                )
+                ],
+                active_view: None,
+                sender_device: phone.device_id(),
+            };
+            drop(attached);
+            drop(phone_scope);
+            drop(phone);
+            let start = || {
+                let mut config = RuntimeConfig::new(phone_dir.path().into());
+                config.hub = Some(EdgeSyncClient::tcp("127.0.0.1:0".parse().unwrap()));
+                crate::start(config, || {
+                    Box::new(TestHost {
+                        sandbox: Sandbox::Confined,
+                    })
+                })
+            };
+            let runtime = start().await.unwrap();
+            runtime
+                .queue(&thread.id, InboxItem::SubmitMessage(message.clone()))
                 .await
                 .unwrap();
+            let queued_id = runtime
+                .queue_message(&thread.id, message.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                runtime.reactive().snapshot().threads[&thread.id].queued_messages[0].id,
+                queued_id
+            );
+            runtime
+                .cancel_queued_message(&thread.id, queued_id)
+                .await
+                .unwrap();
+            let first_projection = runtime.reactive().snapshot();
+            assert!(
+                first_projection.threads[&thread.id]
+                    .queued_messages
+                    .is_empty()
+            );
+            let pending = &first_projection.threads[&thread.id].pending_inbox_messages;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].message, message);
+            runtime.shutdown().await.unwrap();
+            let runtime = start().await.unwrap();
+            runtime.open_thread(&thread.id).await.unwrap();
+            assert_eq!(
+                &runtime.reactive().snapshot().threads[&thread.id].pending_inbox_messages,
+                pending
+            );
+            runtime.shutdown().await.unwrap();
+
+            let phone = LocalProfile::open(phone_dir.path()).await.unwrap();
+            let phone_scope = phone.scope(thread.scope_id).unwrap();
             assert_eq!(
                 phone_scope.reader().snapshot().await.unwrap().ref_hash(),
                 cached.ref_hash()
@@ -651,13 +711,13 @@ mod tests {
                     .await
                     .unwrap()
                     .len(),
-                1
+                3
             );
             assert_eq!(
                 drain_inbox(&scope, &mut engine, &mac.clock())
                     .await
                     .unwrap(),
-                1
+                3
             );
             assert_eq!(engine.step().await.unwrap(), Step::Signal);
             phone.sync(&client).await.unwrap();

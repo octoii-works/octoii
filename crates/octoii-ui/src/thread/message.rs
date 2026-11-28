@@ -1,5 +1,7 @@
 //! Message timeline rows: user bubbles, assistant turns, notices, and live streaming.
 
+use std::sync::Arc;
+
 use octoii_ui_core::MessagePreview;
 
 use octara::prelude::*;
@@ -90,6 +92,10 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                 ));
             }
             if !reply.text.is_empty() {
+                b.provide(crate::selection::ReplySource {
+                    thread: Arc::from(thread),
+                    sequence: Some(seq),
+                });
                 body = body.child(markdown(b, &reply.text));
             }
             body
@@ -168,10 +174,36 @@ fn user_content(b: &mut BuildCx<'_>, content: &InputContent) -> El {
 
 pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
     let id = preview.id;
+    provisional(
+        b,
+        &preview.parts,
+        &preview.files,
+        format!("optimistic-user-message-{id}"),
+        text("Sending…").test_id(format!("message-sending-{id}")),
+    )
+}
+
+pub(super) fn inbox(b: &mut BuildCx<'_>, parts: &[MessagePart], status: &str) -> El {
+    provisional(
+        b,
+        parts,
+        &[],
+        "inbox-user-message".to_owned(),
+        text(status).test_id("message-waiting-for-host"),
+    )
+}
+
+fn provisional(
+    b: &mut BuildCx<'_>,
+    parts: &[MessagePart],
+    files: &[String],
+    id: String,
+    status: El,
+) -> El {
     col().min_w(0.0).pb(SPACE_4).child(
         user_message()
-            .test_id(format!("optimistic-user-message-{id}"))
-            .children(preview.parts.iter().map(|part| {
+            .test_id(id)
+            .children(parts.iter().map(|part| {
                 match part {
                     MessagePart::Content(content) => user_content(b, content),
                     MessagePart::ViewRef(reference) => chip(
@@ -184,14 +216,12 @@ pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
                 }
             }))
             .children(
-                preview
-                    .files
+                files
                     .iter()
                     .map(|name| chip(name.as_str()).align_self(AlignItems::End)),
             )
             .child(
-                text("Sending…")
-                    .test_id(format!("message-sending-{id}"))
+                status
                     .align_self(AlignItems::End)
                     .role(Role::Status)
                     .live(Live::Polite)
@@ -246,9 +276,10 @@ fn markdown_copy(source: &str) -> String {
     document.row_text().text
 }
 
-pub(super) fn live(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
+pub(super) fn live(b: &mut BuildCx<'_>, live: ThreadLiveHub, thread: &str) -> El {
     crate::prose::provide_live(b);
     let options = StreamingOptions::default();
+    let thread: Arc<str> = Arc::from(thread);
     col()
         .test_id("thread-live")
         .w(rel(1.0))
@@ -301,8 +332,12 @@ pub(super) fn live(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
                         .text_color(ColorToken::TextMuted),
                 )
         }))
-        .child(
+        .child(scope("Streaming assistant reply", move |b| {
+            b.provide(crate::selection::ReplySource {
+                thread: thread.clone(),
+                sequence: None,
+            });
             markdown_stream(b, live.text_buffer, live.text_finished.read_only(), options)
-                .test_id("live-text"),
-        )
+                .test_id("live-text")
+        }))
 }

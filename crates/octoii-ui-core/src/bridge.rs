@@ -6,7 +6,7 @@ use std::{
 
 use octara::prelude::*;
 use octoii_core::{
-    agent::{ApprovalRequest, ThreadEvent, WatchRecord},
+    agent::{ThreadEvent, WatchRecord},
     catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
     schema::WatchId,
 };
@@ -103,7 +103,13 @@ pub struct Bridge {
     pub threads: StateList<String, Arc<ThreadProjection>>,
     pub daemon: Signal<Option<DaemonStatus>>,
     pub focused_views: Signal<BTreeMap<String, String>>,
-    approvals: Signal<Vec<(String, ApprovalRequest)>>,
+    approvals: Signal<Vec<WaitingApproval>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WaitingApproval {
+    pub thread: String,
+    pub request: Option<String>,
 }
 
 impl Bridge {
@@ -127,11 +133,10 @@ impl Bridge {
             }
         });
         let active = bridge.summaries.read_only().filter(b, |summary| {
-            summary.active_watch_count > 0
-                || matches!(
-                    summary.status,
-                    ThreadStatus::Running | ThreadStatus::WaitingApproval
-                )
+            matches!(
+                summary.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            )
         });
         b.watch(
             move |r| r.keys(active).into_iter().collect::<BTreeSet<_>>(),
@@ -211,16 +216,17 @@ impl Bridge {
                 .as_ref()
                 .map(|request| request.id.clone())
         };
-        if next.threads.iter().any(|(id, thread)| {
-            let previous = old.threads.get(id);
-            previous.is_none_or(|p| !Arc::ptr_eq(p, thread))
-                && previous.and_then(approval_id) != approval_id(thread)
-        }) || old
-            .threads
-            .iter()
-            .any(|(id, thread)| thread.pending_approval.is_some() && !next.threads.contains_key(id))
+        if !Arc::ptr_eq(&old.catalog, &next.catalog)
+            || next.threads.iter().any(|(id, thread)| {
+                let previous = old.threads.get(id);
+                previous.is_none_or(|p| !Arc::ptr_eq(p, thread))
+                    && previous.and_then(approval_id) != approval_id(thread)
+            })
+            || old.threads.iter().any(|(id, thread)| {
+                thread.pending_approval.is_some() && !next.threads.contains_key(id)
+            })
         {
-            w.set(self.approvals, approvals(next));
+            w.set_if_changed(self.approvals, approvals(next));
         }
     }
 
@@ -291,12 +297,18 @@ impl Bridge {
         })
     }
 
-    pub fn approvals(&self, r: &mut ReadCx<'_>) -> Vec<(String, ApprovalRequest)> {
-        r.get(self.approvals)
+    pub fn pending_approvals(&self, r: &mut ReadCx<'_>) -> Vec<String> {
+        r.with(self.approvals, |rows| {
+            rows.iter().map(|row| row.thread.clone()).collect()
+        })
     }
 
     pub fn pending_approval_count(&self, r: &mut ReadCx<'_>) -> usize {
         r.with(self.approvals, Vec::len)
+    }
+
+    pub(crate) fn waiting_approvals(&self, r: &mut ReadCx<'_>) -> Vec<WaitingApproval> {
+        r.get(self.approvals)
     }
 }
 
@@ -307,15 +319,28 @@ pub fn thread_title_text(thread: Option<&ThreadSummary>) -> &str {
         .unwrap_or("Untitled thread")
 }
 
-fn approvals(projection: &Projection) -> Vec<(String, ApprovalRequest)> {
+fn approvals(projection: &Projection) -> Vec<WaitingApproval> {
     projection
+        .catalog
         .threads
         .iter()
-        .filter_map(|(id, thread)| {
-            thread
-                .pending_approval
-                .clone()
-                .map(|request| (id.clone(), request))
+        .filter(|(id, summary)| {
+            !summary.archived
+                && projection
+                    .threads
+                    .get(*id)
+                    .map_or(summary.status == ThreadStatus::WaitingApproval, |thread| {
+                        thread.pending_approval.is_some()
+                    })
+        })
+        .map(|(id, _)| WaitingApproval {
+            thread: id.clone(),
+            request: projection.threads.get(id).and_then(|thread| {
+                thread
+                    .pending_approval
+                    .as_ref()
+                    .map(|request| request.id.clone())
+            }),
         })
         .collect()
 }

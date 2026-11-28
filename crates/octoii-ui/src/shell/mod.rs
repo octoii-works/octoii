@@ -24,6 +24,8 @@ pub(crate) fn root(
     theme: ThemeSettings,
 ) -> View {
     let app = App::new(b, runtime.clone(), platform, theme);
+    b.provide(app);
+    let selection = crate::selection::Selection::bind(b);
     let panel = PanelState::bind(b);
     let hub = ThreadLiveHub::bind(b, app, runtime);
     b.provide(hub);
@@ -61,7 +63,7 @@ pub(crate) fn root(
                 WindowMaterial::Vibrancy(_) => Color::TRANSPARENT.into(),
             }
         });
-    actions::register_commands(b, app, panel, root)
+    actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
         .child(
             row()
                 .grow(1.0)
@@ -90,9 +92,7 @@ pub(crate) fn root(
                             .child(keyed(
                                 move |r| format!("{:?}", r.get(app.layout.section)),
                                 move |b, section| match section.as_str() {
-                                    "Triage" => crate::approval::triage(b, app),
                                     "Automations" => crate::automations::automations(b, app),
-                                    "Integrations" => crate::integrations::integrations(b, app),
                                     _ => crate::thread::conversation(b, app),
                                 },
                             ))

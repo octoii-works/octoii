@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +109,12 @@ pub enum RuntimeOp {
         title: String,
         body: String,
     },
+    EditSkill {
+        id: String,
+        title: String,
+        body: String,
+    },
+    DeleteSkill(String),
     SetModelDefaults {
         model: String,
         reasoning: Option<ReasoningEffort>,
@@ -255,7 +261,10 @@ mod tests {
     use super::*;
     use crate::reactive::PeerRoute;
     use octoii_core::{
-        agent::{InboxSignal, MessagePart, UserMessage},
+        agent::{
+            InboxSignal, MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId,
+            UserMessage,
+        },
         catalog::McpTransport,
         llm::{FileRef, InputContent},
         stream::TerminalTail,
@@ -331,6 +340,41 @@ mod tests {
             panic!("expected queued signal");
         };
         assert_eq!(signal.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn roundtrips_queued_message_actions() {
+        let id = QueuedMessageId([17; 16]);
+        for action in [
+            QueuedMessageAction::Add(QueuedMessage {
+                id,
+                message: UserMessage {
+                    parts: vec![MessagePart::Content(InputContent::text("follow up"))],
+                    active_view: None,
+                    sender_device: DeviceId([1; 32]),
+                },
+            }),
+            QueuedMessageAction::Edit {
+                id,
+                text: "amended".into(),
+            },
+            QueuedMessageAction::Promote(id),
+            QueuedMessageAction::Cancel(id),
+        ] {
+            let RuntimeOp::Queue {
+                thread,
+                item: InboxItem::QueuedMessage(decoded),
+            } = roundtrip(RuntimeOp::Queue {
+                thread: "thread".into(),
+                item: InboxItem::QueuedMessage(action.clone()),
+            })
+            .await
+            else {
+                panic!("expected queued message action");
+            };
+            assert_eq!(thread, "thread");
+            assert_eq!(decoded, action);
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,301 @@
+use super::*;
+use octara::model::semantics::TextPosition;
+use octoii_core::schema::{STATE, decode};
+
+#[tokio::test]
+async fn branch_toolbar_switches_the_workspace_without_discarding_edits() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let workspace = git_workspace(profile.parent().unwrap());
+        fixture_git(&workspace, &["branch", "other-branch"]);
+        let runtime = connect(&profile).await;
+        let thread = create_thread(
+            &runtime,
+            &model,
+            "Workspace branches",
+            Some(workspace.clone()),
+        )
+        .await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_node("composer-branches").await;
+        ui.press("composer-branches");
+        ui.wait_for_node("composer-branch-option-other-branch")
+            .await;
+        ui.press("composer-branch-option-other-branch");
+        ui.wait_for("the branch toolbar is refreshed", |tree| {
+            has_text(tree, "other-branch") && node(tree, "composer-branches-popover").is_none()
+        })
+        .await;
+        assert_eq!(
+            runtime
+                .workspace_diff(&thread, DiffScope::Uncommitted)
+                .await
+                .unwrap()
+                .branch
+                .as_deref(),
+            Some("other-branch")
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+            "updated notes\n"
+        );
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn background_completion_marks_a_thread_unread_and_notification_routes_back() {
+    let (release, gate) = oneshot::channel();
+    let transport = Arc::new(GatedTransport {
+        transport: MockTransport::default(),
+        gate: Mutex::new(Some(gate)),
+        gate_on_remaining: 0,
+    });
+    transport
+        .transport
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(assistant_reply("Background result"));
+    let (models, model) = fixture_models(transport);
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Background job", None).await;
+        let other = create_thread(&runtime, &model, "Other view", None).await;
+        let (routes, _) = tokio::sync::watch::channel(None);
+        let platform = Arc::new(FixturePlatform {
+            routes: Some(routes.clone()),
+            ..FixturePlatform::default()
+        });
+        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform.clone());
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_model(&model).await;
+        ui.send("Run in the background").await;
+        let sidebar = sidebar_id(&thread);
+        ui.wait_for("the catalog shows the working thread", |tree| {
+            node(tree, &sidebar).is_some_and(|row| {
+                row.label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("Working"))
+            })
+        })
+        .await;
+        octoii_ui::set_window_active(ui.driver.app_mut(), ui.window, false).unwrap();
+        ui.press(&sidebar_id(&other));
+        release.send(()).unwrap();
+        ui.wait_for_node("sidebar-thread-unread").await;
+        assert!(
+            platform
+                .notifications
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|notification| {
+                    notification.thread_id == thread
+                        && notification.kind == octoii_ui::ThreadNotificationKind::Completed
+                })
+        );
+        octoii_ui::set_window_active(ui.driver.app_mut(), ui.window, true).unwrap();
+        routes.send_replace(Some(thread.clone()));
+        ui.wait_for_title("Background job").await;
+        assert!(!ui.has("sidebar-thread-unread"));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn running_composer_switches_actions_and_handles_promote_cancel_and_steer() {
+    let (release, gate) = oneshot::channel();
+    let transport = Arc::new(GatedTransport {
+        transport: MockTransport::default(),
+        gate: Mutex::new(Some(gate)),
+        gate_on_remaining: 1,
+    });
+    transport.transport.responses.lock().unwrap().extend([
+        assistant_reply("While the turn is active"),
+        assistant_reply("Steering applied"),
+    ]);
+    let (models, model) = fixture_models(transport);
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Steer and queue", None).await;
+        let (mods, _) = tokio::sync::watch::channel(false);
+        let platform = Arc::new(FixturePlatform {
+            modifiers: Some(mods.clone()),
+            ..FixturePlatform::default()
+        });
+        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_model(&model).await;
+        ui.send("Begin the gated turn").await;
+        ui.wait_for_node("live-text").await;
+        assert_eq!(ui.node("composer-stop").label.as_deref(), Some("Stop"));
+
+        ui.replace_text("composer", "Never submit this");
+        assert_eq!(ui.node("composer-send").label.as_deref(), Some("Steer"));
+        mods.send_replace(true);
+        ui.wait_for(
+            "the modifier switches the primary action to Queue",
+            |tree| {
+                node(tree, "composer-send")
+                    .is_some_and(|button| button.label.as_deref() == Some("Queue"))
+            },
+        )
+        .await;
+        ui.key(Key::Enter, Modifiers::META);
+        ui.wait_for_node("queue-cancel").await;
+        ui.press("queue-cancel");
+        ui.wait_for("the queued follow-up is cancelled", |tree| {
+            node(tree, "composer-queued").is_none()
+        })
+        .await;
+
+        ui.replace_text("composer", "Promote this guidance");
+        ui.key(Key::Enter, Modifiers::CTRL);
+        ui.wait_for_node("queue-promote").await;
+        ui.press("queue-promote");
+        ui.wait_for("promotion removes the queued row", |tree| {
+            node(tree, "composer-queued").is_none()
+        })
+        .await;
+        mods.send_replace(false);
+        ui.replace_text("composer", "Steer with Enter");
+        ui.key(Key::Enter, Modifiers::empty());
+        assert!(!ui.has("composer-queued"));
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let scope = reader
+            .scope(reader.thread(&thread).await.unwrap().scope_id)
+            .unwrap();
+        timeout(UPDATE_TIMEOUT, async {
+            loop {
+                ui.advance_frame();
+                let pending = runtime.reactive().snapshot().threads.get(&thread).is_some_and(|thread| {
+                    thread.pending_inbox_messages.iter().any(|input| input.message.parts.iter().any(|part| {
+                        matches!(part, MessagePart::Content(InputContent::InputText { text }) if text == "Steer with Enter")
+                    }))
+                });
+                if pending {
+                    break;
+                }
+                let snapshot = scope.snapshot().await.unwrap();
+                if let Some(bytes) = scope.get(&snapshot, STATE).await.unwrap() {
+                    let state: Value = decode(bytes.as_ref()).unwrap();
+                    if state["queued_inputs"]
+                        .to_string()
+                        .contains("Steer with Enter")
+                    {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Enter admits a steer while the first model call is still gated");
+        release.send(()).unwrap();
+        ui.wait_for("the next model cycle incorporates the steers", |tree| {
+            has_text(tree, "Steering applied")
+        })
+        .await;
+
+        let turns = reader.history(&thread).await.unwrap();
+        let inputs = turns
+            .iter()
+            .flat_map(|(_, event)| match event {
+                ThreadEvent::UserMessage { parts, .. } => parts.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|part| match part {
+                MessagePart::Content(InputContent::InputText { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inputs,
+            [
+                "Begin the gated turn",
+                "Promote this guidance",
+                "Steer with Enter"
+            ]
+        );
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn selecting_reply_text_attaches_a_frozen_quote() {
+    let (models, model) = fixture_models(mock([
+        assistant_reply("The exact evidence remains in this response."),
+        assistant_reply("I received the citation."),
+    ]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Quote a reply", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_model(&model).await;
+        ui.send("Give me evidence").await;
+        let answer = "The exact evidence remains in this response.";
+        ui.wait_for("assistant text is committed", |tree| {
+            has_text(tree, answer) && node(tree, "live-text").is_none()
+        })
+        .await;
+        let snapshot = ui.snapshot();
+        let text_node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.shown && node.text.as_deref() == Some(answer))
+            .unwrap()
+            .target
+            .node()
+            .unwrap();
+        let region = ui.node("thread-transcript").target;
+        let excerpt = "exact evidence";
+        let offset = answer.find(excerpt).unwrap();
+        ui.dispatch(Input::Host(HostReply::DocumentSelection {
+            selection: Some((
+                region,
+                [
+                    TextPosition {
+                        node: text_node,
+                        offset,
+                    },
+                    TextPosition {
+                        node: text_node,
+                        offset: offset + excerpt.len(),
+                    },
+                ],
+            )),
+        }));
+        octoii_ui::sync_reply_selection(ui.driver.app_mut(), ui.window).unwrap();
+        ui.press("quote-assistant-selection");
+        ui.press("composer-reply-quote-0");
+        assert!(has_text(&ui.snapshot(), excerpt));
+        ui.key(Key::Escape, Modifiers::empty());
+        assert!(!ui.has("quote-assistant-selection"));
+        ui.send("Explain this selection").await;
+        ui.wait_for("the cited reply is accepted", |tree| {
+            has_text(tree, "I received the citation.")
+        })
+        .await;
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let history = reader.history(&thread).await.unwrap();
+        assert!(history.iter().any(|(_, event)| {
+            matches!(event, ThreadEvent::UserMessage { parts, .. } if parts.iter().any(|part| {
+                matches!(part, MessagePart::ViewRef(reference)
+                    if reference.view_id.starts_with("reply:")
+                    && reference.evidence == ViewEvidence::Text { snippet: excerpt.into() })
+            }))
+        }));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}

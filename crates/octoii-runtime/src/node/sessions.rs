@@ -10,7 +10,7 @@ use std::{
 
 use octoii_client::{PeerTunnelConfig, TurnOutcome};
 use octoii_core::{
-    agent::{InboxItem, submit_inbox},
+    agent::{InboxItem, propose_inbox, submit_inbox},
     catalog::{McpConfig, ThreadSummary},
     permissions::Mode,
 };
@@ -248,30 +248,36 @@ impl Node {
     pub async fn queue(self: &Rc<Self>, thread: &str, item: &InboxItem) -> Result<()> {
         let busy = self.turn_gate(thread).try_lock().is_err();
         let summary = self.profile.thread(thread).await?;
+        let mirror = self.profile.scope(summary.scope_id)?;
+        if propose_inbox(&mirror, self.profile.timestamp(), item)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         if let Some(hub) = &self.hub {
             let scope = self.profile.execution_scope(summary.scope_id, Some(hub))?;
             self.publish_input(thread, &scope, item).await?;
         } else {
-            let scope = self.profile.scope(summary.scope_id)?;
-            self.publish_input(thread, &scope, item).await?;
+            self.publish_input(thread, &mirror, item).await?;
         }
-        if busy {
+        if busy || matches!(item, InboxItem::QueuedMessage(_)) {
             self.wake_after_turn(thread);
         }
         Ok(())
     }
 
     fn wake_after_turn(self: &Rc<Self>, thread: &str) {
-        let Some(status) = self
+        let status = self
             .sessions
             .active
             .borrow()
             .get(thread)
-            .map(|entry| entry.status.clone())
-        else {
-            return;
-        };
-        if status.wake_pending.replace(true) {
+            .map(|entry| entry.status.clone());
+        if status
+            .as_ref()
+            .is_some_and(|status| status.wake_pending.replace(true))
+        {
             return;
         }
         let gate = self.turn_gate(thread);
@@ -279,7 +285,9 @@ impl Node {
         let node = Rc::downgrade(self);
         tokio::task::spawn_local(async move {
             let turn = gate.lock_owned().await;
-            status.wake_pending.set(false);
+            if let Some(status) = status {
+                status.wake_pending.set(false);
+            }
             if let Some(node) = node.upgrade()
                 && let Err(error) = node.request(&thread, turn, Operation::Drive).await
                 && !matches!(error, Error::RuntimeStopped | Error::UnknownThread(_))
@@ -370,7 +378,7 @@ impl Node {
         let turn = match Arc::clone(&gate).try_lock_owned() {
             Ok(turn) => turn,
             Err(_) => {
-                self.queue(thread, &InboxItem::Cancel).await?;
+                self.queue(thread, &InboxItem::DiscardThread).await?;
                 gate.lock_owned().await
             }
         };

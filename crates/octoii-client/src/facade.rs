@@ -7,8 +7,8 @@ use std::{future::Future, path::PathBuf, pin::Pin, rc::Rc, sync::Arc};
 use futures_util::Stream;
 use octoii_core::{
     agent::{
-        ApprovalResolution, InboxItem, UserMessage, ViewVisibility, WatchControl, WatchDirective,
-        WatchRecord, WatchTrigger,
+        ApprovalResolution, InboxItem, QueuedMessage, QueuedMessageAction, QueuedMessageId,
+        UserMessage, ViewVisibility, WatchControl, WatchDirective, WatchRecord, WatchTrigger,
     },
     catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
     llm::{InputContent, ReasoningEffort},
@@ -303,6 +303,23 @@ impl RuntimeHandle {
         }
     }
 
+    pub async fn workspace_branches(&self, thread: &str) -> Result<Vec<String>> {
+        match self.workspace(thread, WorkspaceAction::Branches).await? {
+            WorkspaceReply::Branches(branches) => Ok(branches),
+            _ => Err(Error::DaemonProtocol("expected workspace branches")),
+        }
+    }
+
+    pub async fn switch_workspace_branch(&self, thread: &str, branch: String) -> Result<()> {
+        match self
+            .workspace(thread, WorkspaceAction::SwitchBranch(branch))
+            .await?
+        {
+            WorkspaceReply::Ack => Ok(()),
+            _ => Err(Error::DaemonProtocol("expected acknowledgment")),
+        }
+    }
+
     pub async fn artifact_file(&self, thread: &str, artifact: &str, path: &str) -> Result<Vec<u8>> {
         self.artifact_range(thread, artifact, path, (0, ARTIFACT_LIMIT), None)
             .await
@@ -420,8 +437,50 @@ impl RuntimeHandle {
         self.turn(thread, InboxItem::Steer(message)).await
     }
 
+    pub async fn queue_message(
+        &self,
+        thread: &str,
+        message: UserMessage,
+    ) -> Result<QueuedMessageId> {
+        let id = QueuedMessageId(rand::random());
+        self.queued_message_action(
+            thread,
+            QueuedMessageAction::Add(QueuedMessage { id, message }),
+        )
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn edit_queued_message(
+        &self,
+        thread: &str,
+        id: QueuedMessageId,
+        text: String,
+    ) -> Result<()> {
+        self.queued_message_action(thread, QueuedMessageAction::Edit { id, text })
+            .await
+    }
+
+    pub async fn promote_queued_message(&self, thread: &str, id: QueuedMessageId) -> Result<()> {
+        self.queued_message_action(thread, QueuedMessageAction::Promote(id))
+            .await
+    }
+
+    pub async fn cancel_queued_message(&self, thread: &str, id: QueuedMessageId) -> Result<()> {
+        self.queued_message_action(thread, QueuedMessageAction::Cancel(id))
+            .await
+    }
+
+    async fn queued_message_action(&self, thread: &str, action: QueuedMessageAction) -> Result<()> {
+        self.queue(thread, InboxItem::QueuedMessage(action)).await
+    }
+
     pub async fn cancel(&self, thread: &str) -> Result<TurnOutcome> {
         self.turn(thread, InboxItem::Cancel).await
+    }
+
+    pub async fn compact(&self, thread: &str) -> Result<TurnOutcome> {
+        self.turn(thread, InboxItem::CompactContext).await
     }
 
     pub async fn resolve_approval(
@@ -464,13 +523,49 @@ impl RuntimeHandle {
         let id: [u8; 16] = rand::random();
         self.control_watch(
             thread,
-            WatchControl::Update(WatchDirective::Register(WatchRecord {
-                id: hex::encode(id),
-                trigger: WatchTrigger::Timer { at },
+            WatchControl::Update(WatchDirective::Register(WatchRecord::new(
+                hex::encode(id),
+                WatchTrigger::Timer { at },
                 reason,
-            })),
+            ))),
         )
         .await
+    }
+
+    pub async fn schedule_automation(
+        &self,
+        thread: &str,
+        name: String,
+        instructions: String,
+        trigger: WatchTrigger,
+    ) -> Result<TurnOutcome> {
+        let name = name.trim();
+        let instructions = instructions.trim();
+        if name.is_empty()
+            || name.len() > 200
+            || instructions.is_empty()
+            || instructions.len() > 64 * 1024
+        {
+            return Err(Error::Rejected(
+                "Provide a name and up to 64 KiB of instructions".into(),
+            ));
+        }
+        let id: [u8; 16] = rand::random();
+        self.control_watch(
+            thread,
+            WatchControl::Update(WatchDirective::Register(WatchRecord::automation(
+                hex::encode(id),
+                trigger,
+                name.to_owned(),
+                instructions.to_owned(),
+            ))),
+        )
+        .await
+    }
+
+    pub async fn watched_threads(&self) -> Result<Vec<crate::ThreadWatches>> {
+        self.invoke(|connection| async move { connection.watched_threads().await })
+            .await
     }
 
     async fn turn(&self, thread: &str, item: InboxItem) -> Result<TurnOutcome> {
@@ -485,11 +580,9 @@ impl RuntimeHandle {
     }
 
     pub async fn queue(&self, thread: &str, item: InboxItem) -> Result<()> {
-        self.ack(RuntimeOp::Queue {
-            thread: thread.into(),
-            item,
-        })
-        .await
+        let thread = thread.to_owned();
+        self.invoke(move |connection| async move { connection.queue(thread, item).await })
+            .await
     }
 
     pub async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
@@ -596,6 +689,19 @@ impl RuntimeHandle {
             body: instructions,
         })
         .await
+    }
+
+    pub async fn edit_skill(&self, id: String, title: String, instructions: String) -> Result<()> {
+        self.ack(RuntimeOp::EditSkill {
+            id,
+            title,
+            body: instructions,
+        })
+        .await
+    }
+
+    pub async fn delete_skill(&self, id: String) -> Result<()> {
+        self.ack(RuntimeOp::DeleteSkill(id)).await
     }
 
     pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {

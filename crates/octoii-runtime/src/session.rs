@@ -314,7 +314,7 @@ impl<'a> ThreadSession<'a> {
 
     pub(crate) async fn delete(&mut self, node: &Rc<Node>) -> Result<()> {
         if matches!(
-            self.submit(node, InboxItem::Cancel).await?,
+            self.submit(node, InboxItem::DiscardThread).await?,
             TurnOutcome::Queued
         ) {
             return Err(DurableError::LeaseUnavailable.into());
@@ -339,11 +339,12 @@ impl<'a> ThreadSession<'a> {
         }
         let clock = self.clock;
         let next_seq = state(scope).await?.next_seq;
+        let mut watch = scope.reader().watch_range(KeyRange::prefix(INBOX)).await?;
+        forward_inbox(scope, &clock).await?;
         let forwarding = async {
-            let mut watch = scope.reader().watch_range(KeyRange::prefix(INBOX)).await?;
             loop {
-                forward_inbox(scope, &clock).await?;
                 watch.recv().await?.ok_or(Error::UnsupportedTarget)?;
+                forward_inbox(scope, &clock).await?;
             }
         };
         tokio::select! {

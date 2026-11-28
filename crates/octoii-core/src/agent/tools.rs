@@ -252,7 +252,9 @@ impl Transition<'_> {
             && self.state.queued_inputs.is_empty()
         {
             self.state.phase = AgentPhase::Dormant;
+            self.mark_turn_completed(super::AutomationRunOutcome::Succeeded);
             self.state.dormancy_requested = false;
+            self.start_pending_turn()?;
         } else {
             self.schedule_llm()?;
         }

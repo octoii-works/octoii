@@ -463,11 +463,11 @@ mod tests {
                 })
                 .unwrap(),
                 b"tool.watch" => encode(&ToolEffectOutput {
-                    watches: vec![WatchDirective::Register(WatchRecord {
-                        id: "wake".into(),
-                        trigger: WatchTrigger::Timer { at: self.0 },
-                        reason: "scheduled continuation".into(),
-                    })],
+                    watches: vec![WatchDirective::Register(WatchRecord::new(
+                        "wake".into(),
+                        WatchTrigger::Timer { at: self.0 },
+                        "scheduled continuation".into(),
+                    ))],
                     wait: Some(ToolWait::Dormant),
                     ..ToolEffectOutput::default()
                 })

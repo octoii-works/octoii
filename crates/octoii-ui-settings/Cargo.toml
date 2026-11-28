@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff = "0.2"
 octara.workspace = true
 octara-icons.workspace = true
 octara-kit.workspace = true

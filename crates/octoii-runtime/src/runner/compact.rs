@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use octoii_core::{
-    agent::{LlmTurnInput, read_timeline},
-    compaction::{self, Compaction, Window},
+    agent::read_timeline,
+    compaction::{self, Compaction, CompactionInput, Retention, Window},
     llm::{LlmMessage, LlmProvider, LlmRequest},
     schema::{decode, encode},
     stream::LiveEventBus,
@@ -15,12 +15,20 @@ use super::ThreadRunner;
 
 impl ThreadRunner {
     pub(super) async fn compact(&self, payload: &[u8]) -> Result<Bytes> {
-        let input: LlmTurnInput = decode(payload)?;
+        let input: CompactionInput = decode(payload)?;
         let snapshot = self.scope.reader().snapshot().await?;
         let timeline = read_timeline(self.scope.reader(), &snapshot).await?;
-        let window =
-            Window::new(&timeline, input.active_window_start).with_initiating_user(input.turn_id);
-        let cut = compaction::cut(&window).ok_or(Error::InvalidService(
+        let mut window = Window::new(&timeline, input.window_start);
+        let cut = match input.retention {
+            Retention::TokenBudget { initiating_user } => {
+                if let Some(user) = initiating_user {
+                    window = window.with_initiating_user(user);
+                }
+                compaction::cut(&window)
+            }
+            Retention::LatestTurn => compaction::requested_cut(&window),
+        }
+        .ok_or(Error::InvalidService(
             "context has no compactable completed step",
         ))?;
         let provider = self.provider(&input.model).await?;
@@ -59,12 +67,70 @@ mod tests {
     };
     use octoii_client::{NewThread, TurnOutcome};
     use octoii_core::{
-        agent::{AgentPhase, ThreadEvent},
+        agent::{AgentPhase, InboxItem, ThreadEvent},
         permissions::{Mode, Sandbox},
     };
     use serde_json::json;
     use siphon_db::KeyRange;
     use std::{num::NonZeroU64, rc::Rc};
+
+    #[tokio::test]
+    async fn requested_compaction_writes_a_recap_without_starting_an_assistant_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let (models, transport, references) = models(vec![
+            response(words(&"older response ".repeat(2200))),
+            response(words(&"recent response ".repeat(2200))),
+            response(words("manual summary")),
+        ]);
+        let profile = LocalProfile::init(root.path()).await.unwrap();
+        let device = profile.device_id();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Manual compaction".to_owned(),
+                model: references[0].clone(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let node = Rc::new(
+            Node::new(
+                profile,
+                NodeConfig::default(),
+                Rc::new(TestHost {
+                    sandbox: Sandbox::Confined,
+                }),
+            )
+            .with_models(models),
+        );
+        let open = node.open_thread(&thread.id).await.unwrap();
+        let mut session = node.thread_session(&open).await.unwrap();
+        session
+            .submit(&node, message(device, "Old step"))
+            .await
+            .unwrap();
+        session
+            .submit(&node, message(device, "Recent step"))
+            .await
+            .unwrap();
+        let TurnOutcome::Complete(events) = session
+            .submit(&node, InboxItem::CompactContext)
+            .await
+            .unwrap()
+        else {
+            panic!("manual compaction should finish while this client owns the lease");
+        };
+        assert!(events.iter().any(|(_, event)| {
+            matches!(event, ThreadEvent::CompactionRecap { summary, .. } if summary == "manual summary")
+        }), "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|(_, event)| matches!(event, ThreadEvent::AssistantTurn(_)))
+        );
+        assert_eq!(state(&open.scope).await.unwrap().phase, AgentPhase::Idle);
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+    }
 
     #[tokio::test]
     async fn repeated_compaction_only_summarizes_the_latest_window_slice() {

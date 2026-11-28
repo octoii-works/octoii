@@ -449,6 +449,7 @@ fn activities(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread
             watches
                 .iter()
                 .flat_map(|watches| watches.0.values())
+                .filter(|watch| watch.is_armed())
                 .map(|watch| (watch.id.clone(), watch.reason.clone()))
                 .collect::<Arc<[_]>>()
         })

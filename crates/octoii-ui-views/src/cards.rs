@@ -359,6 +359,12 @@ pub fn reference_chip(
         PopupOptions::default().placement(Placement::ABOVE.fit(true)),
         button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
         move |b| {
+            if let Some(excerpt) = octoii_ui_core::prose::reply_excerpt(&reference) {
+                return preview_body(text(excerpt).text_wrap(TextWrap::Words))
+                    .w(320.0)
+                    .max_w(rel(1.0))
+                    .max_h(200.0);
+            }
             let view_id = reference.view_id.clone();
             let anchor = reference.anchor.clone();
             let file = reference

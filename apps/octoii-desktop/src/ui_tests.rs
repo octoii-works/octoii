@@ -1,5 +1,9 @@
 //! Product interactions through Octara Inspect and the resident daemon socket.
 
+mod composer_sessions;
+mod navigation;
+mod settings_automation;
+
 use std::{
     fs,
     future::Future,
@@ -381,6 +385,12 @@ async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive(
         ui.wheel_transcript(-10_000.0);
         assert!(ui.has("thread-row-5"));
         assert!(!ui.has("thread-row-4"));
+        assert!(ui.has("thread-back-to-bottom"));
+        ui.press("thread-back-to-bottom");
+        ui.wait_for("the reader returns to the bottom", |tree| {
+            node(tree, "thread-back-to-bottom").is_none() && node(tree, "thread-row-29").is_some()
+        })
+        .await;
         ui.press(&sidebar_id(&other));
         ui.wait_for_title("Other transcript").await;
         assert!(!ui.has("thread-load-earlier"));
@@ -1299,6 +1309,23 @@ async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
         ui.key(Key::Enter, Modifiers::META);
         ui.wait_for_node("composer-queued").await;
         assert!(has_text(&ui.snapshot(), "Remember the follow-up"));
+        ui.press("queue-edit");
+        let editor = ui
+            .snapshot()
+            .nodes
+            .into_iter()
+            .find_map(|node| node.test_id.filter(|id| id.starts_with("queued-editor-")))
+            .unwrap();
+        ui.replace_text(&editor, "Discard this edit");
+        ui.key(Key::Escape, Modifiers::empty());
+        assert!(has_text(&ui.snapshot(), "Remember the follow-up"));
+        ui.press("queue-edit");
+        ui.replace_text(&editor, "Keep the edited follow-up");
+        ui.press("queue-edit-save");
+        ui.wait_for("the queued message updates in place", |tree| {
+            has_text(tree, "Keep the edited follow-up")
+        })
+        .await;
         release.send(()).unwrap();
         ui.wait_for("the first turn settles", |tree| {
             node(tree, "live-text").is_none() && has_text(tree, STREAMED)
@@ -1330,7 +1357,7 @@ async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
         ui.key(Key::Up, Modifiers::empty());
         assert_eq!(
             ui.snapshot().editor.unwrap().value.as_deref(),
-            Some("Remember the follow-up")
+            Some("Keep the edited follow-up")
         );
         ui.key(Key::Up, Modifiers::empty());
         assert_eq!(
@@ -1498,17 +1525,17 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         ui.press("ask-effect-0-details-toggle");
         assert!(!ui.has("ask-effect-0-details"));
         ui.press("sidebar-needs-you");
-        ui.node(&format!("triage-request-{thread}"));
-        ui.node("triage-evidence");
-        ui.press("triage-allow");
+        ui.wait_for_title("Resident turn").await;
+        assert!(ui.has("ask-dock"));
+        assert!(!ui.has("triage"));
+        ui.press("ask-allow");
         ui.wait_for_within(
             turn_handoff_timeout(),
             "tool approval clears the inbox",
-            |tree| node(tree, "triage-empty").is_some(),
+            |tree| node(tree, "ask-dock").is_none(),
         )
         .await;
         assert!(!ui.has("sidebar-needs-you"));
-        ui.press("triage-close");
 
         ui.wait_for("the first SSE chunk reaches the transcript", |tree| {
             node(tree, "live-text").is_some() && has_text(tree, STREAMED)
@@ -1585,9 +1612,29 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
 struct FixturePlatform {
     native_browser: bool,
     saved_theme: Mutex<Option<octoii_ui::theme::ThemeSettings>>,
+    modifiers: Option<tokio::sync::watch::Sender<bool>>,
+    routes: Option<tokio::sync::watch::Sender<Option<String>>>,
+    notifications: Mutex<Vec<octoii_ui::ThreadNotification>>,
 }
 
 impl octoii_ui::PlatformBridge for FixturePlatform {
+    fn notify_thread(&self, notification: octoii_ui::ThreadNotification) -> Result<(), String> {
+        self.notifications.lock().unwrap().push(notification);
+        Ok(())
+    }
+
+    fn notification_activations(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.routes
+            .as_ref()
+            .map(tokio::sync::watch::Sender::subscribe)
+    }
+
+    fn primary_modifier_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.modifiers
+            .as_ref()
+            .map(tokio::sync::watch::Sender::subscribe)
+    }
+
     fn load_theme(&self) -> Option<octoii_ui::theme::ThemeSettings> {
         self.saved_theme.lock().unwrap().clone()
     }

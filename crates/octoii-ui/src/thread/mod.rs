@@ -3,6 +3,7 @@
 use crate::cards;
 use octoii_ui_core::live;
 use octoii_ui_views::panel::PanelState;
+mod inbox;
 mod message;
 mod work;
 
@@ -200,11 +201,29 @@ fn header(
                     "header-workspace",
                     move |r| {
                         let id = r.get(app.layout.current)?;
-                        app.data.workspace(r, &id).map(|workspace| workspace.name)
+                        let workspace = app.data.workspace(r, &id)?;
+                        let host = (workspace.host_device_id != app.local_device(r))
+                            .then(|| details::host_name(r, app, &workspace));
+                        Some((workspace.name, host))
                     },
-                    move |_, name| {
-                        name.as_deref()
-                            .map_or_else(el, |name| project_crumb(wide, name))
+                    move |_, workspace| {
+                        workspace.as_ref().map_or_else(el, |(name, host)| {
+                            let crumb = project_crumb(wide, name);
+                            if let Some(host) = host {
+                                crumb
+                                    .child(icon(icons::MONITOR.into()).size(12.0).a11y_hidden())
+                                    .child(
+                                        text(host)
+                                            .max_lines(1)
+                                            .text_overflow(TextOverflow::Ellipsis)
+                                            .max_w(90.0)
+                                            .test_id("thread-remote-host")
+                                            .tooltip(host.clone()),
+                                    )
+                            } else {
+                                crumb
+                            }
+                        })
                     },
                 ))
                 .child(header_title(app, projection))
@@ -215,6 +234,28 @@ fn header(
                         })
                     },
                     move |_| waiting_pill(),
+                ))
+                .child(show(
+                    move |r| {
+                        r.get(app.activity.resolved_approval).is_some_and(|id| {
+                            r.with(app.layout.current, |current| {
+                                current.as_deref() == Some(&id)
+                            }) && app
+                                .data
+                                .pending_approvals(r)
+                                .iter()
+                                .any(|waiting| waiting != &id)
+                                && r.with(projection, |p| {
+                                    p.0.as_ref().is_some_and(|t| t.pending_approval.is_none())
+                                })
+                        })
+                    },
+                    move |_| {
+                        button("Next waiting", Size::Sm, ButtonVariant::Ghost)
+                            .test_id("thread-next-approval")
+                            .text_color(ColorToken::Warning)
+                            .on_press(move |w| app.next_approval(w))
+                    },
                 )),
         )
         .child(show(
@@ -439,7 +480,7 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
     )
 }
 
-const TRANSCRIPT: &str = "thread-transcript";
+pub(crate) const TRANSCRIPT: &str = "thread-transcript";
 const REVEAL_EARLIER: &str = "transcript.reveal-earlier";
 
 fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<SharedThread>) -> El {
@@ -449,6 +490,26 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     let history = Rc::new(RefCell::new(work::HistoryCache::default()));
     let cache = Rc::clone(&history);
     let live = b.context::<live::ThreadLiveHub>().expect("thread live hub");
+    let selection = b
+        .context::<crate::selection::Selection>()
+        .expect("reply selection");
+    let scroll = b.signal(Vec2::default());
+    let viewport = b.signal(None::<LayoutBox>);
+    let tail = b.signal(None::<LayoutBox>);
+    let away = b.memo(move |r| {
+        let (Some(viewport), Some(tail)) = (r.get(viewport), r.get(tail)) else {
+            return false;
+        };
+        tail.rect.bottom() - r.get(scroll).y - viewport.rect.h > 32.0
+    });
+    b.watch(
+        move |r| r.get(scroll),
+        move |w, _, previous| {
+            if previous.is_some() {
+                selection.clear(w);
+            }
+        },
+    );
     b.watch(
         move |r| {
             r.with(projection, |state| {
@@ -465,10 +526,14 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     );
     let id = id.to_owned();
     let pending_id = id.clone();
+    let inbox_id = id.clone();
     let live_id = id.clone();
+    let reply_thread = id.clone();
+    let streaming = b.memo(move |r| live.owns(r, &live_id) && r.get(live.has_live));
     let now = details::now(b, app, &id);
     let summary = turn_changes(b, app, &id, projection);
-    col()
+    let inbox = b.memo(move |r| inbox::HostInbox::read(r, app, &inbox_id, projection));
+    let transcript = col()
         .test_id(TRANSCRIPT)
         .id(TRANSCRIPT)
         .label("Transcript")
@@ -481,6 +546,9 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .overflow_y(Overflow::Scroll)
         .follow_tail()
         .maintain_scroll_anchor(true)
+        .scroll_dismisses_keyboard(ScrollDismissesKeyboard::Interactively)
+        .observe_scroll(scroll)
+        .observe_geometry(viewport)
         .selectable(true)
         .on_command(REVEAL_EARLIER, move |w| {
             if let Some(key) = w.get(anchor) {
@@ -530,18 +598,34 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
             |_, row| message::copy_text(row),
         ))
         .child(show(
-            move |r| live.owns(r, &live_id) && r.get(live.has_live),
-            move |b| transcript_width(message::live(b, live), app),
+            move |r| r.get(streaming),
+            move |b| transcript_width(message::live(b, live, &reply_thread), app),
         ))
         .child(keyed_by(
             "optimistic-user-messages",
             move |r| {
+                let received = r.get(inbox);
+                let mut represented = received
+                    .iter()
+                    .flat_map(|inbox| inbox.own_messages())
+                    .map(|item| item.message.parts.as_slice())
+                    .collect::<Vec<_>>();
                 r.with(app.composer.pending, |pending| {
                     pending
                         .get(&pending_id)
                         .into_iter()
                         .flatten()
                         .filter(|entry| !entry.is_queued())
+                        .filter(|entry| {
+                            if let Some(index) = represented
+                                .iter()
+                                .position(|parts| *parts == entry.preview.parts.as_ref())
+                            {
+                                represented.remove(index);
+                                return false;
+                            }
+                            true
+                        })
                         .map(|entry| entry.preview.clone())
                         .collect::<Vec<_>>()
                 })
@@ -554,8 +638,91 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
                 )
             },
         ))
+        .child(keyed_by(
+            "host-inbox",
+            move |r| r.get(inbox),
+            move |b, inbox| {
+                col().min_w(0.0).children(
+                    inbox
+                        .iter()
+                        .flat_map(|inbox| inbox.render(b))
+                        .map(|bubble| transcript_width(bubble, app)),
+                )
+            },
+        ))
         .child(transcript_width(summary, app))
         .child(transcript_width(now, app))
+        .child(el().h(1.0).shrink(0.0).observe_geometry(tail).a11y_hidden());
+    col()
+        .position(Position::Relative)
+        .grow(1.0)
+        .basis(0.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(transcript)
+        .child(show(
+            move |r| r.get(away),
+            move |_| bottom_pill(app, streaming),
+        ))
+}
+
+fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
+    row()
+        .position(Position::Absolute)
+        .bottom(11.0)
+        .w(rel(1.0))
+        .justify(JustifyContent::Center)
+        .pointer_events_none()
+        .child(
+            button_part(
+                row()
+                    .align(AlignItems::Center)
+                    .gap(6.0)
+                    .child(icon(icons::ARROW_DOWN.into()).size(13.0).a11y_hidden())
+                    .child(text("Back to bottom").text_size(11.5))
+                    .child(show(move |r| r.get(streaming), move |b| pulse_dot(b, app))),
+                Size::Sm,
+                ButtonVariant::Secondary,
+            )
+            .test_id("thread-back-to-bottom")
+            .pointer_events(true)
+            .rounded(Radius::Full)
+            .on_press(|w| w.scroll_to_end(TRANSCRIPT)),
+        )
+}
+
+fn pulse_dot(b: &mut BuildCx<'_>, app: App) -> El {
+    let pulse = b.signal(false);
+    let mut animation = None;
+    b.watch(
+        move |r| r.get(app.appearance.reduce_motion),
+        move |w, reduced, _| {
+            if let Some(task) = animation.take() {
+                w.cancel_task(task);
+            }
+            w.set(pulse, false);
+            if !reduced {
+                animation = Some(w.spawn("New response pulse", move |task| async move {
+                    loop {
+                        task.sleep(std::time::Duration::from_millis(520)).await;
+                        if task
+                            .write(|w| w.update(pulse, |phase| *phase = !*phase))
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
+        },
+    );
+    el().size(5.0)
+        .rounded(Radius::Full)
+        .a11y_hidden()
+        .style(StyleProp::ColorMotion(Spring::SNAP.into()))
+        .bg(move |r: &mut ReadCx<'_>| {
+            ColorToken::Accent.alpha(if r.get(pulse) { 0.44 } else { 0.9 })
+        })
 }
 
 fn turn_changes(

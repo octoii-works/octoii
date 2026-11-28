@@ -17,14 +17,14 @@ use crate::{
     bridge::thread_title_text,
     design::{
         keyed_by,
-        tokens::{RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3},
+        tokens::{RADIUS_SM, SPACE_2, SPACE_3},
     },
     panel::{PanelState, TabKey, open_tab},
-    prose::view_kind_glyph,
-    theme::WELL,
+    prose::{reply_excerpt, view_kind_glyph},
 };
 
 use octoii_ui_core::DraftFile;
+use octoii_ui_core::state::PalettePage;
 
 use super::{Draft, Target};
 
@@ -38,58 +38,6 @@ impl Target {
             Self::Thread(thread) => app.attach(w, thread, file),
         }
     }
-}
-
-pub(super) fn queued_strip(b: &mut BuildCx<'_>, app: App) -> El {
-    let messages = b.memo(move |r| {
-        let thread = r.get(app.layout.current)?;
-        r.with(app.composer.pending, |pending| {
-            let mut queued = pending
-                .get(&thread)?
-                .iter()
-                .filter(|message| message.is_queued());
-            let preview = queued
-                .by_ref()
-                .take(3)
-                .map(|message| message.summary())
-                .collect::<Vec<_>>();
-            let count = preview.len() + queued.count();
-            (count > 0).then_some((count, preview))
-        })
-    });
-    el().child(keyed_by(
-        "queued-messages",
-        move |r| r.get(messages),
-        move |_, messages| {
-            let Some((count, preview)) = messages else {
-                return el();
-            };
-            col()
-                .test_id("composer-queued")
-                .px(SPACE_3)
-                .py(7.0)
-                .gap(3.0)
-                .rounded(RADIUS_MD)
-                .border(1.0)
-                .border_color(ColorToken::Border.alpha(0.45))
-                .bg(ColorToken::Background.mix(WELL, 0.72).with_alpha(1.0))
-                .text_color(ColorToken::TextMuted)
-                .text_size(12.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .align(AlignItems::Center)
-                        .child(icon(icons::CLOCK.into()).size(12.5).a11y_hidden())
-                        .child(text(format!("Queued · {count}")).text_weight(500)),
-                )
-                .children(preview.iter().map(|message| {
-                    text(message)
-                        .pl(18.5)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                }))
-        },
-    ))
 }
 
 pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
@@ -131,8 +79,9 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                         .note
                         .clone()
                         .unwrap_or_else(|| format!("View {}", reference.view_id));
+                    let excerpt = reply_excerpt(reference).map(str::to_owned);
                     let reference = reference.clone();
-                    removable_chip(b, &label, |remove| {
+                    let chip = removable_chip(b, &label, |remove| {
                         remove
                             .test_id(format!("composer-remove-view-ref-{index}"))
                             .on_press(move |w| {
@@ -151,7 +100,29 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                             })
                     })
                     .test_id(format!("composer-view-ref-{index}"))
-                    .max_w(rel(1.0))
+                    .max_w(rel(1.0));
+                    if let Some(excerpt) = excerpt {
+                        let open = b.signal(false);
+                        popover(
+                            b,
+                            &format!("composer-reply-quote-{index}"),
+                            open.into(),
+                            PopupOptions::default().placement(Placement::ABOVE.fit(true)),
+                            chip.label("Quoted reply"),
+                            move |_| {
+                                col()
+                                    .w(320.0)
+                                    .max_h(180.0)
+                                    .overflow_y(Overflow::Scroll)
+                                    .p(SPACE_3)
+                                    .child(
+                                        text(&excerpt).text_wrap(TextWrap::Words).text_size(12.0),
+                                    )
+                            },
+                        )
+                    } else {
+                        chip
+                    }
                 }))
                 .children(files.iter().enumerate().map(|(index, (name, content))| {
                     let content = content.clone();
@@ -659,6 +630,7 @@ fn command_suggestions(
         [
             ("changes", icons::FILE_DIFF, "Review workspace changes"),
             ("files", icons::FOLDER_OPEN, "Browse workspace files"),
+            ("compact", icons::LAYERS, "Compact the conversation context"),
         ]
     });
     let mut suggestions = thread_commands
@@ -666,6 +638,8 @@ fn command_suggestions(
             ("new", icons::SQUARE_PEN, "Start a new thread"),
             ("settings", icons::SETTINGS, "Open settings"),
             ("clear", icons::ERASER, "Clear message text"),
+            ("model", icons::CPU, "Switch model"),
+            ("mode", icons::SHIELD, "Switch approval mode"),
         ])
         .filter(|(name, _, _)| name.contains(filter))
         .map(|(name, glyph, description)| {
@@ -716,6 +690,20 @@ fn apply_command(
         }
         "new" => w.request_command_after_commit("octoii.new"),
         "settings" => app.navigate(w, Section::Settings),
+        "model" | "mode" => {
+            let page = if key == "model" {
+                PalettePage::Models
+            } else {
+                PalettePage::Modes
+            };
+            w.set(app.layout.palette_page, page);
+            w.set(app.layout.commands_open, true);
+        }
+        "compact" => {
+            if let Some(thread) = thread {
+                app.compact(w, thread);
+            }
+        }
         "clear" => composer.set_markdown(w, String::new()),
         key => {
             let Some(id) = key.strip_prefix("skill/") else {

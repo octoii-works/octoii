@@ -159,11 +159,9 @@ pub(crate) fn directive(id: String, now: u64, arguments: Value) -> Result<WatchD
         }
         Input::Cancel { id } => return Ok(WatchDirective::Cancel(id)),
     };
-    Ok(WatchDirective::Register(WatchRecord {
-        id,
-        trigger,
-        reason,
-    }))
+    Ok(WatchDirective::Register(WatchRecord::new(
+        id, trigger, reason,
+    )))
 }
 
 fn valid_repository(repository: &str) -> bool {

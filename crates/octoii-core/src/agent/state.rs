@@ -6,6 +6,8 @@ use siphon_db::BlobCap;
 use siphon_durable::EffectId;
 use siphon_store::{DeviceId, ScopeId};
 
+use super::{WatchControl, WatchDirective, WatchRecord};
+
 use crate::llm::{LlmResponse, ToolCall};
 use crate::routing::DeviceSelector;
 use crate::schema::{Audience, ViewId, WatchId, WorkspaceId};
@@ -31,6 +33,8 @@ pub struct AgentState {
     pub live_watermark: u64,
     pub active_scripts: BTreeMap<String, ScriptSlot>,
     pub active_turn_id: Option<u64>,
+    #[serde(default)]
+    pub completed_turn: Option<u64>,
     #[serde(with = "effect_map")]
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
     pub active_watches: BTreeMap<WatchId, WatchRecord>,
@@ -38,10 +42,25 @@ pub struct AgentState {
     #[serde(default)]
     pub(super) thread_grants: crate::permissions::Grants,
     pub(super) active_alarms: BTreeMap<String, WatchId>,
+    /// Inputs for the next model request within the current turn.
     pub(super) queued_inputs: VecDeque<UserMessage>,
+    #[serde(default)]
+    pub(super) queued_messages: VecDeque<QueuedMessage>,
     pub(super) queued_approvals: VecDeque<ApprovalRequest>,
     pub(super) wake_pending: bool,
     pub(super) dormancy_requested: bool,
+}
+
+impl AgentState {
+    pub fn queued_messages(&self) -> &VecDeque<QueuedMessage> {
+        &self.queued_messages
+    }
+
+    pub fn pending_messages(&self) -> impl Iterator<Item = &UserMessage> {
+        self.queued_inputs
+            .iter()
+            .chain(self.queued_messages.iter().map(|entry| &entry.message))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -49,20 +68,21 @@ pub struct AgentState {
 pub enum PendingEffectMeta {
     Llm,
     Compact,
+    ManualCompact,
     Grant { calls: Vec<ToolEffectInput> },
     Review { calls: Vec<ToolEffectInput> },
     // The durable effect payload owns the arguments. This is its routing metadata.
     Tool { input: ToolEffectInput },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePart {
     Content(crate::llm::InputContent),
     ViewRef(ViewRef),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UserMessage {
     pub parts: Vec<MessagePart>,
     pub active_view: Option<ActiveViewContext>,
@@ -70,12 +90,90 @@ pub struct UserMessage {
     pub sender_device: DeviceId,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct QueuedMessageId(pub [u8; 16]);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct QueuedMessage {
+    pub id: QueuedMessageId,
+    pub message: UserMessage,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedMessageAction {
+    Add(QueuedMessage),
+    Edit { id: QueuedMessageId, text: String },
+    Promote(QueuedMessageId),
+    Cancel(QueuedMessageId),
+}
+
+impl QueuedMessageAction {
+    /// Updates the waiting queue and returns any message moved to the next model request.
+    pub fn apply(self, queue: &mut VecDeque<QueuedMessage>) -> Option<UserMessage> {
+        match self {
+            Self::Add(entry) => {
+                if !queue.iter().any(|queued| queued.id == entry.id) {
+                    queue.push_back(entry);
+                }
+            }
+            Self::Edit { id, text } => {
+                if let Some(entry) = queue.iter_mut().find(|entry| entry.id == id) {
+                    entry.message.replace_text(text);
+                }
+            }
+            Self::Promote(id) => {
+                let index = queue.iter().position(|entry| entry.id == id)?;
+                return queue.remove(index).map(|entry| entry.message);
+            }
+            Self::Cancel(id) => queue.retain(|entry| entry.id != id),
+        }
+        None
+    }
+}
+
+impl UserMessage {
+    fn replace_text(&mut self, mut text: String) {
+        use crate::llm::InputContent::InputText;
+
+        let mut has_text = false;
+        let text_is_empty = text.trim().is_empty();
+        if text_is_empty
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, MessagePart::Content(InputText { .. })))
+        {
+            return;
+        }
+        self.parts.retain_mut(|part| {
+            let MessagePart::Content(InputText { text: current }) = part else {
+                return true;
+            };
+            if has_text || text_is_empty {
+                return false;
+            }
+            *current = std::mem::take(&mut text);
+            has_text = true;
+            true
+        });
+        if !has_text && !text_is_empty {
+            self.parts
+                .insert(0, MessagePart::Content(InputText { text }));
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxItem {
     SubmitMessage(UserMessage),
     Steer(UserMessage),
+    QueuedMessage(QueuedMessageAction),
     Cancel,
+    DiscardThread,
+    CompactContext,
     ResolveApproval(ApprovalResolution),
     Signal(InboxSignal),
     SetViewVisibility {
@@ -372,40 +470,6 @@ impl ViewMutation {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactMutation {
     Put(ArtifactManifest),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WatchDirective {
-    Register(WatchRecord),
-    Cancel(WatchId),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WatchControl {
-    Update(WatchDirective),
-    Trigger(WatchId),
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct WatchRecord {
-    pub id: WatchId,
-    pub trigger: WatchTrigger,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WatchTrigger {
-    Timer { at: u64 },
-    External { filter: Value },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct WatchWake {
-    pub id: WatchId,
-    pub payload: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

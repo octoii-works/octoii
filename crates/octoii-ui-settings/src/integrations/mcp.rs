@@ -1,0 +1,376 @@
+use std::collections::BTreeMap;
+
+use octara::prelude::*;
+use octara_kit::{text_area, text_field};
+use octoii_core::catalog::{McpConfig, McpTransport};
+use octoii_ui_core::{
+    App,
+    design::{
+        controls::{segmented_control, surface_control},
+        disclosure::disclosure_row,
+        keyed_by,
+        surface::{hairline_divider, section_heading},
+        tokens::{SPACE_2, SPACE_3},
+    },
+};
+
+use crate::action_button;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Transport {
+    Stdio,
+    Http,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum Target {
+    New,
+    Existing(String),
+}
+
+#[derive(Clone, Copy)]
+struct Editor {
+    target: Signal<Option<Target>>,
+    name: Signal<String>,
+    transport: Signal<Transport>,
+    address: Signal<String>,
+    args: Signal<String>,
+    env: Signal<BTreeMap<String, String>>,
+    bearer: Signal<String>,
+}
+
+impl Editor {
+    fn new(b: &mut BuildCx<'_>) -> Self {
+        Self {
+            target: b.signal(None),
+            name: b.signal(String::new()),
+            transport: b.signal(Transport::Stdio),
+            address: b.signal(String::new()),
+            args: b.signal(String::new()),
+            env: b.signal(BTreeMap::new()),
+            bearer: b.signal(String::new()),
+        }
+    }
+
+    fn open_new(self, w: &mut WriteCx<'_>) {
+        w.set(self.target, Some(Target::New));
+        w.set(self.name, String::new());
+        w.set(self.transport, Transport::Stdio);
+        w.set(self.address, String::new());
+        w.set(self.args, String::new());
+        w.set(self.env, BTreeMap::new());
+        w.set(self.bearer, String::new());
+    }
+
+    fn open_existing(self, w: &mut WriteCx<'_>, name: String, config: McpConfig) {
+        self.open_new(w);
+        w.set(self.target, Some(Target::Existing(name)));
+        match config.transport {
+            McpTransport::Stdio { program, args, env } => {
+                w.set(self.address, program);
+                w.set(
+                    self.args,
+                    serde_json::to_string(&args).expect("strings serialize as JSON"),
+                );
+                w.set(self.env, env);
+            }
+            McpTransport::Http {
+                endpoint,
+                bearer_secret,
+            } => {
+                w.set(self.transport, Transport::Http);
+                w.set(self.address, endpoint);
+                w.set(self.bearer, bearer_secret.unwrap_or_default());
+            }
+        }
+    }
+
+    fn config(self, w: &mut WriteCx<'_>) -> Result<McpConfig, &'static str> {
+        let address = w.get(self.address).trim().to_owned();
+        let transport = match w.get(self.transport) {
+            Transport::Stdio => {
+                let arguments = w.get(self.args);
+                let args = if arguments.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&arguments)
+                        .map_err(|_| "Enter program arguments as a JSON array of strings")?
+                };
+                McpTransport::Stdio {
+                    program: address,
+                    args,
+                    env: w.get(self.env),
+                }
+            }
+            Transport::Http => {
+                let bearer = w.get(self.bearer).trim().to_owned();
+                McpTransport::Http {
+                    endpoint: address,
+                    bearer_secret: (!bearer.is_empty()).then_some(bearer),
+                }
+            }
+        };
+        Ok(McpConfig { transport })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum Health {
+    Unchecked,
+    Checking,
+    Healthy(Vec<String>),
+    Error(String),
+}
+
+impl Health {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Unchecked => "Not checked",
+            Self::Checking => "Checking…",
+            Self::Healthy(_) => "Healthy",
+            Self::Error(_) => "Error",
+        }
+    }
+}
+
+pub(super) fn mcp(b: &mut BuildCx<'_>, app: App) -> El {
+    let editor = Editor::new(b);
+    let list = b.derive_list(move |r| {
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .mcp_servers
+                .iter()
+                .map(|(name, config)| (name.clone(), config.clone()))
+                .collect()
+        })
+    });
+    col()
+        .min_w(0.0)
+        .gap(SPACE_3)
+        .child(
+            row()
+                .align(AlignItems::Center)
+                .gap(SPACE_2)
+                .child(section_heading("MCP servers").grow(1.0))
+                .child(action_button("Add server", move |w| editor.open_new(w))),
+        )
+        .child(show(
+            move |r| r.len(list) == 0,
+            move |_| muted("No servers configured"),
+        ))
+        .child(each(list, move |_, key, entry| {
+            let name = key.clone();
+            col().child(keyed_by(
+                "mcp-server",
+                move |r| r.try_get(entry),
+                move |b, config| {
+                    config
+                        .as_ref()
+                        .map(|config| server_row(b, app, editor, &name, config))
+                        .unwrap_or_else(col)
+                },
+            ))
+        }))
+        .child(show(
+            move |r| r.get(editor.target).is_some(),
+            move |b| editor_form(b, app, editor),
+        ))
+}
+
+fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config: &McpConfig) -> El {
+    let open = b.signal(false);
+    let health = b.signal(Health::Unchecked);
+    let (transport, address) = match &config.transport {
+        McpTransport::Stdio { program, .. } => ("Stdio", program),
+        McpTransport::Http { endpoint, .. } => ("HTTP", endpoint),
+    };
+    let details = format!("{transport}  ·  {address}");
+    let edit_name = name.to_owned();
+    let edit_config = config.clone();
+    let probe_name = name.to_owned();
+    b.watch(
+        move |r| r.get(open),
+        move |w, expanded, _| {
+            if *expanded && w.get(health) == Health::Unchecked {
+                probe(w, app, &probe_name, health);
+            }
+        },
+    );
+    let refresh_name = name.to_owned();
+    let remove_name = name.to_owned();
+    col()
+        .gap(SPACE_2)
+        .child(hairline_divider())
+        .child(disclosure_row(
+            b,
+            &format!("mcp-{name}"),
+            open.into(),
+            row()
+                .align(AlignItems::Center)
+                .gap(SPACE_2)
+                .child(text(name.to_owned()).text_weight(550))
+                .child(muted(bind(move |r| {
+                    r.with(health, |health| health.label())
+                }))),
+            move |_| {
+                col()
+                    .min_w(0.0)
+                    .gap(SPACE_2)
+                    .child(muted(details.clone()))
+                    .child(keyed_by(
+                        "mcp-health",
+                        move |r| r.get(health),
+                        move |_, current| match current {
+                            Health::Healthy(tools) if tools.is_empty() => {
+                                muted("No tools published")
+                            }
+                            Health::Healthy(tools) => col()
+                                .min_w(0.0)
+                                .gap(SPACE_2)
+                                .children(tools.iter().cloned().map(muted)),
+                            Health::Error(error) => muted(error.clone()),
+                            _ => col(),
+                        },
+                    ))
+                    .child(
+                        row()
+                            .wrap(FlexWrap::Wrap)
+                            .gap(SPACE_2)
+                            .child(
+                                action_button("Refresh", {
+                                    let name = refresh_name.clone();
+                                    move |w| probe(w, app, &name, health)
+                                })
+                                .disabled(
+                                    move |r: &mut ReadCx<'_>| r.get(health) == Health::Checking,
+                                ),
+                            )
+                            .child(action_button("Edit", {
+                                let name = edit_name.clone();
+                                let config = edit_config.clone();
+                                move |w| editor.open_existing(w, name.clone(), config.clone())
+                            }))
+                            .child(action_button("Remove", {
+                                let name = remove_name.clone();
+                                move |w| {
+                                    let name = name.clone();
+                                    let runtime = app.runtime(w);
+                                    app.run(
+                                        w,
+                                        "Remove MCP server",
+                                        async move { runtime.remove_mcp(&name).await },
+                                        |_, ()| {},
+                                    );
+                                }
+                            })),
+                    )
+            },
+        ))
+}
+
+fn probe(w: &mut WriteCx<'_>, app: App, name: &str, health: Signal<Health>) {
+    w.set(health, Health::Checking);
+    let name = name.to_owned();
+    let runtime = app.runtime(w);
+    app.run(
+        w,
+        "Check MCP connection",
+        async move {
+            let result = runtime.mcp_tool_names(&name).await;
+            Ok::<_, std::convert::Infallible>(match result {
+                Ok(tools) => Health::Healthy(tools),
+                Err(error) => Health::Error(error.to_string()),
+            })
+        },
+        move |w, result| {
+            if w.try_get(health).is_some() {
+                w.set(health, result);
+            }
+        },
+    );
+}
+
+fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
+    let transport = segmented_control(
+        b,
+        "Transport",
+        editor.transport.into(),
+        [
+            (Transport::Stdio, "Stdio", "mcp-stdio"),
+            (Transport::Http, "HTTP", "mcp-http"),
+        ],
+    );
+    col()
+        .gap(SPACE_2)
+        .child(hairline_divider())
+        .child(show(
+            move |r| r.get(editor.target) == Some(Target::New),
+            move |_| field(editor.name, "Server name", "Server name"),
+        ))
+        .child(transport)
+        .child(keyed_by(
+            "mcp-transport-details",
+            move |r| r.get(editor.transport),
+            move |_, transport| match transport {
+                Transport::Stdio => col()
+                    .gap(SPACE_2)
+                    .child(field(editor.address, "Program", "/path/to/program"))
+                    .child(
+                        surface_control(text_area(editor.args.into()))
+                            .rows(2, 4)
+                            .label("Program arguments")
+                            .placeholder(r#"["--stdio"]"#),
+                    ),
+                Transport::Http => col()
+                    .gap(SPACE_2)
+                    .child(field(editor.address, "Endpoint", "https://example.org/mcp"))
+                    .child(field(editor.bearer, "Bearer vault key", "Optional")),
+            },
+        ))
+        .child(
+            row()
+                .gap(SPACE_2)
+                .child(action_button("Save server", move |w| {
+                    let Some(target) = w.get(editor.target) else {
+                        return;
+                    };
+                    let name = match &target {
+                        Target::New => w.get(editor.name).trim().to_owned(),
+                        Target::Existing(name) => name.clone(),
+                    };
+                    let config = match editor.config(w) {
+                        Ok(config) => config,
+                        Err(message) => {
+                            app.report(w, message);
+                            return;
+                        }
+                    };
+                    let runtime = app.runtime(w);
+                    app.run(
+                        w,
+                        "Save MCP server",
+                        async move { runtime.set_mcp(&name, &config).await },
+                        move |w, ()| {
+                            if w.try_get(editor.target).flatten() == Some(target) {
+                                w.set(editor.target, None);
+                            }
+                        },
+                    );
+                }))
+                .child(action_button("Cancel", move |w| w.set(editor.target, None))),
+        )
+}
+
+fn field(signal: Signal<String>, label: &'static str, placeholder: &'static str) -> El {
+    col().child(
+        surface_control(text_field(signal.into()))
+            .label(label)
+            .placeholder(placeholder),
+    )
+}
+
+fn muted(value: impl IntoText) -> El {
+    text(value)
+        .text_size(13.0)
+        .text_color(ColorToken::TextMuted)
+}

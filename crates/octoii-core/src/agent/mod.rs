@@ -3,6 +3,7 @@ mod script;
 mod state;
 mod tools;
 mod transition;
+mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,9 +15,12 @@ use siphon_durable::{
 use siphon_store::StoreError;
 use thiserror::Error;
 
-pub use io::{drain_inbox, forward_inbox, inbox_signal, read_timeline, submit_inbox};
+pub use io::{
+    drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline, submit_inbox,
+};
 pub use script::script_key;
 pub use state::*;
+pub use watch::*;
 
 use script::SCRIPT_RESUME_TOPIC;
 use transition::Transition;
@@ -26,6 +30,7 @@ use crate::schema::{ARTIFACT_INDEX, INBOX, META, STATE, VIEW_INDEX, decode, view
 
 pub const INBOX_TOPIC: &[u8] = b"octoii.inbox";
 const VIEW_INBOX_TOPIC: &[u8] = b"octoii.inbox.view";
+const START_QUEUED_TURN_TOPIC: &[u8] = b"octoii.queue.start";
 pub const USER_MESSAGE_TOPIC: &[u8] = b"octoii.user.message";
 pub const USER_STEER_TOPIC: &[u8] = b"octoii.user.steer";
 pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";

@@ -19,7 +19,7 @@ pub use facade::{Backend, BackendConnection, RuntimeHandle};
 pub use ipc::{RuntimeEvent, RuntimeOp, RuntimeReply};
 pub use models::{ModelInfo, NewThread, PeerTunnelConfig, TurnOutcome};
 pub use profile::{DeviceGrant, DeviceRequest};
-pub use reader::{LocalReader, ReadProfile};
+pub use reader::{LocalReader, ReadProfile, ThreadWatches};
 pub use siphon_store::DeviceId;
 
 #[derive(Debug, thiserror::Error)]

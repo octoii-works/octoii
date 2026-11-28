@@ -2,22 +2,31 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::json;
 use siphon_db::ScopeTx;
-use siphon_durable::{AlarmId, Directive, EffectId, EffectOutcome};
+use siphon_durable::{Directive, EffectId, EffectOutcome};
 
 use super::script::{SCRIPT_RESUME_TOPIC, script_parent};
 use super::state::*;
 use super::tools::authorize;
 use super::{
-    APPROVAL_TOPIC, AgentError, INBOX_TOPIC, LLM_EFFECT_KIND, THREAD_SIGNAL_TOPIC,
-    USER_CANCEL_TOPIC, USER_MESSAGE_TOPIC, USER_STEER_TOPIC, VIEW_INBOX_TOPIC, WATCH_TOPIC,
+    APPROVAL_TOPIC, AgentError, AutomationRunOutcome, INBOX_TOPIC, LLM_EFFECT_KIND,
+    START_QUEUED_TURN_TOPIC, THREAD_SIGNAL_TOPIC, USER_CANCEL_TOPIC, USER_MESSAGE_TOPIC,
+    USER_STEER_TOPIC, VIEW_INBOX_TOPIC, WATCH_TOPIC,
 };
-use crate::compaction::{COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction};
+use crate::compaction::{
+    COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction, CompactionInput, Retention,
+};
 use crate::llm::LlmResponse;
 use crate::permissions::{Bounds, Grants};
 use crate::schema::{INBOX, META, STATE, ThreadMeta, decode, encode, event_key, view_key};
 use crate::view::DurableView;
+
+#[derive(Clone, Copy)]
+enum CompactionRequest {
+    Overflow,
+    User,
+}
 
 pub(super) struct Transition<'a> {
     pub(super) tx: &'a mut ScopeTx,
@@ -84,8 +93,9 @@ impl<'a> Transition<'a> {
                     self.tx.delete(Bytes::from(notice.key));
                 }
             }
-            USER_MESSAGE_TOPIC | USER_STEER_TOPIC => self.message(decode(&payload)?)?,
+            USER_MESSAGE_TOPIC | USER_STEER_TOPIC => self.steer(decode(&payload)?)?,
             USER_CANCEL_TOPIC => self.cancel()?,
+            START_QUEUED_TURN_TOPIC => self.start_queued_turn()?,
             APPROVAL_TOPIC => self.resolve_approval(decode(&payload)?, policies)?,
             SCRIPT_RESUME_TOPIC => {
                 if let Ok(outer_id) = std::str::from_utf8(&payload) {
@@ -108,37 +118,76 @@ impl<'a> Transition<'a> {
         policies: &BTreeMap<String, AgentToolPolicy>,
     ) -> Result<(), AgentError> {
         match item {
-            InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => self.message(message),
-            InboxItem::Cancel => self.cancel(),
-            InboxItem::ResolveApproval(resolution) => self.resolve_approval(resolution, policies),
-            InboxItem::Watch(WatchControl::Update(directive)) => self.apply_watch(directive),
-            InboxItem::Watch(WatchControl::Trigger(id)) => {
-                if let Some(watch) = self.state.active_watches.get(&id).cloned() {
-                    self.cancel_alarm(watch_alarm(&id));
-                    self.trigger_watch(watch, Some(json!({"manual": true})))?;
+            InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => self.steer(message),
+            InboxItem::QueuedMessage(action) => {
+                let was_empty = self.state.queued_messages.is_empty();
+                if let Some(message) = action.apply(&mut self.state.queued_messages) {
+                    return self.steer(message);
+                }
+                if was_empty {
+                    self.start_pending_turn()?;
                 }
                 Ok(())
             }
+            InboxItem::Cancel => self.cancel(),
+            InboxItem::DiscardThread => {
+                self.state.queued_messages.clear();
+                self.cancel()
+            }
+            InboxItem::CompactContext => {
+                if matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
+                    self.schedule_compaction(CompactionRequest::User)?;
+                }
+                Ok(())
+            }
+            InboxItem::ResolveApproval(resolution) => self.resolve_approval(resolution, policies),
+            InboxItem::Watch(control) => self.control_watch(control),
             InboxItem::Signal(_) | InboxItem::SetViewVisibility { .. } => Err(AgentError::Invalid(
                 "relay envelopes must be forwarded as native signals",
             )),
         }
     }
 
-    fn message(&mut self, message: UserMessage) -> Result<(), AgentError> {
+    fn steer(&mut self, message: UserMessage) -> Result<(), AgentError> {
         self.state.queued_inputs.push_back(message);
-        match self.state.phase {
-            AgentPhase::Idle | AgentPhase::Dormant => self.schedule_llm(),
-            _ => Ok(()),
-        }
+        self.start_pending_turn()
     }
 
-    fn wake(&mut self) -> Result<(), AgentError> {
+    pub(super) fn wake(&mut self) -> Result<(), AgentError> {
         self.state.wake_pending = true;
-        match self.state.phase {
-            AgentPhase::Idle | AgentPhase::Dormant => self.schedule_llm(),
-            _ => Ok(()),
+        self.start_pending_turn()
+    }
+
+    pub(super) fn start_pending_turn(&mut self) -> Result<(), AgentError> {
+        if !matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
+            return Ok(());
         }
+        if self.state.wake_pending || !self.state.queued_inputs.is_empty() {
+            self.schedule_llm()?;
+        } else if !self.state.queued_messages.is_empty() {
+            let head = self
+                .tx
+                .snapshot()
+                .head()
+                .ok_or(AgentError::Invalid("queued turn requires a thread head"))?;
+            // Queue controls already accepted by Siphon run before a waiting message is sent.
+            self.directives.push(Directive::SendSignal {
+                target: head.scope_id,
+                topic: Bytes::from_static(START_QUEUED_TURN_TOPIC),
+                payload: Bytes::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn start_queued_turn(&mut self) -> Result<(), AgentError> {
+        if matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+            && let Some(entry) = self.state.queued_messages.pop_front()
+        {
+            self.state.active_turn_id = Some(self.append(entry.message.into())?);
+            self.schedule_llm()?;
+        }
+        Ok(())
     }
 
     fn cancel(&mut self) -> Result<(), AgentError> {
@@ -186,13 +235,14 @@ impl<'a> Transition<'a> {
                 self.cancelled_tool(outer_id, slot.outer.call.name)?;
             }
         }
+        self.stop_watch_runs();
         self.state.queued_inputs.clear();
         self.state.wake_pending = false;
         self.state.dormancy_requested = false;
         self.state.phase = AgentPhase::Idle;
         self.state.active_turn_id = None;
         self.append(ThreadEvent::TurnCancelled)?;
-        Ok(())
+        self.start_pending_turn()
     }
 
     fn cancelled_tool(&mut self, call_id: String, tool_name: String) -> Result<(), AgentError> {
@@ -221,6 +271,7 @@ impl<'a> Transition<'a> {
             .state
             .active_turn_id
             .get_or_insert(first_input.min(through_seq));
+        self.start_watch_runs(turn_id);
         let input = LlmTurnInput {
             turn_id,
             through_seq,
@@ -272,7 +323,7 @@ impl<'a> Transition<'a> {
         };
         match effect {
             PendingEffectMeta::Llm => self.finish_llm(id, outcome, policies, bounds, grants),
-            PendingEffectMeta::Compact => match outcome {
+            PendingEffectMeta::Compact | PendingEffectMeta::ManualCompact => match outcome {
                 EffectOutcome::Completed(bytes) => {
                     let recap: Compaction = decode(&bytes)?;
                     if recap.cut.from <= self.state.active_window_start
@@ -285,11 +336,14 @@ impl<'a> Transition<'a> {
                         cut: recap.cut,
                         summary: recap.summary,
                     })?;
-                    self.schedule_llm()
+                    match effect {
+                        PendingEffectMeta::Compact => self.schedule_llm(),
+                        _ => self.finish_turn(AutomationRunOutcome::Succeeded),
+                    }
                 }
                 EffectOutcome::Interrupted { started_epoch } => {
                     self.interrupt(id, started_epoch, "Compaction interrupted")?;
-                    self.finish_turn()
+                    self.finish_turn(AutomationRunOutcome::Interrupted)
                 }
                 EffectOutcome::Failed(bytes) => {
                     self.llm_failed(String::from_utf8_lossy(&bytes).into_owned())
@@ -336,6 +390,40 @@ impl<'a> Transition<'a> {
         }
     }
 
+    fn schedule_compaction(&mut self, request: CompactionRequest) -> Result<(), AgentError> {
+        if self.state.next_seq == 0 {
+            return self.llm_failed("context has no compactable completed step".into());
+        }
+        let (domain, meta, retention) = match request {
+            CompactionRequest::Overflow => (
+                "octoii/v2/compact",
+                PendingEffectMeta::Compact,
+                Retention::TokenBudget {
+                    initiating_user: self.state.active_turn_id,
+                },
+            ),
+            CompactionRequest::User => (
+                "octoii/v2/requested-compact",
+                PendingEffectMeta::ManualCompact,
+                Retention::LatestTurn,
+            ),
+        };
+        let input = CompactionInput {
+            model: self.meta.model.clone(),
+            window_start: self.state.active_window_start,
+            retention,
+        };
+        let id = self.effect_id(domain, COMPACT_EFFECT_KIND);
+        self.state.pending_effects.insert(id, meta);
+        self.state.phase = AgentPhase::RunningLlm;
+        self.directives.push(Directive::ScheduleEffect {
+            id,
+            kind: Bytes::from_static(COMPACT_EFFECT_KIND),
+            payload: encode(&input)?,
+        });
+        Ok(())
+    }
+
     fn finish_llm(
         &mut self,
         id: EffectId,
@@ -350,31 +438,14 @@ impl<'a> Transition<'a> {
                 Err(error) => return self.llm_failed(format!("invalid LLM response: {error}")),
             },
             EffectOutcome::Failed(error) if error.as_ref() == CONTEXT_OVERFLOW => {
-                let input = LlmTurnInput {
-                    turn_id: self.state.active_turn_id.unwrap_or(0),
-                    through_seq: self.state.next_seq.saturating_sub(1),
-                    active_window_start: self.state.active_window_start,
-                    model: self.meta.model.clone(),
-                    workspace_id: self.meta.workspace_id.clone(),
-                    audience: self.meta.audience,
-                };
-                let id = self.effect_id("octoii/v2/compact", COMPACT_EFFECT_KIND);
-                self.state
-                    .pending_effects
-                    .insert(id, PendingEffectMeta::Compact);
-                self.directives.push(Directive::ScheduleEffect {
-                    id,
-                    kind: Bytes::from_static(COMPACT_EFFECT_KIND),
-                    payload: encode(&input)?,
-                });
-                return Ok(());
+                return self.schedule_compaction(CompactionRequest::Overflow);
             }
             EffectOutcome::Failed(error) => {
                 return self.llm_failed(String::from_utf8_lossy(&error).into_owned());
             }
             EffectOutcome::Interrupted { started_epoch } => {
                 self.interrupt(id, started_epoch, "LLM generation interrupted")?;
-                return self.finish_turn();
+                return self.finish_turn(AutomationRunOutcome::Interrupted);
             }
         };
         let mut ids = BTreeSet::new();
@@ -399,7 +470,10 @@ impl<'a> Transition<'a> {
         let calls = response.tool_calls.clone();
         self.append(ThreadEvent::AssistantTurn(response))?;
         if calls.is_empty() {
-            return self.finish_turn();
+            if !self.state.queued_inputs.is_empty() {
+                return self.schedule_llm();
+            }
+            return self.finish_turn(AutomationRunOutcome::Succeeded);
         }
 
         for call in &calls {
@@ -410,98 +484,20 @@ impl<'a> Transition<'a> {
 
     fn llm_failed(&mut self, summary: String) -> Result<(), AgentError> {
         self.append(ThreadEvent::TurnFailed { summary })?;
-        self.finish_turn()
+        self.finish_turn(AutomationRunOutcome::Failed)
     }
 
-    fn finish_turn(&mut self) -> Result<(), AgentError> {
+    fn finish_turn(&mut self, outcome: AutomationRunOutcome) -> Result<(), AgentError> {
         self.state.phase = AgentPhase::Idle;
-        self.state.active_turn_id = None;
-        if self.state.wake_pending || !self.state.queued_inputs.is_empty() {
-            self.schedule_llm()?;
-        }
-        Ok(())
+        self.mark_turn_completed(outcome);
+        self.start_pending_turn()
     }
 
-    pub(super) fn apply_watch(&mut self, directive: WatchDirective) -> Result<(), AgentError> {
-        match directive {
-            WatchDirective::Register(watch) => {
-                let alarm = watch_alarm(&watch.id);
-                match watch.trigger {
-                    WatchTrigger::Timer { at } => {
-                        self.state
-                            .active_alarms
-                            .insert(hex::encode(alarm.0), watch.id.clone());
-                        self.directives.push(Directive::SetAlarm { id: alarm, at });
-                    }
-                    WatchTrigger::External { .. } => self.cancel_alarm(alarm),
-                }
-                self.state
-                    .active_watches
-                    .insert(watch.id.clone(), watch.clone());
-                self.append(ThreadEvent::WatchRegistered(watch))?;
-            }
-            WatchDirective::Cancel(id) => {
-                if self.state.active_watches.remove(&id).is_some() {
-                    self.cancel_alarm(watch_alarm(&id));
-                    self.append(ThreadEvent::WatchCancelled { id })?;
-                }
-            }
+    pub(super) fn mark_turn_completed(&mut self, outcome: AutomationRunOutcome) {
+        if let Some(turn_id) = self.state.active_turn_id.take() {
+            self.settle_watch_runs(turn_id, outcome);
+            self.state.completed_turn = self.state.next_seq.checked_sub(1);
         }
-        Ok(())
-    }
-
-    fn cancel_alarm(&mut self, alarm: AlarmId) {
-        if self
-            .state
-            .active_alarms
-            .remove(&hex::encode(alarm.0))
-            .is_some()
-        {
-            self.directives.push(Directive::CancelAlarm { id: alarm });
-        }
-    }
-
-    pub(super) fn alarm(&mut self, id: AlarmId, at: u64) -> Result<(), AgentError> {
-        let key = hex::encode(id.0);
-        let watch = self
-            .state
-            .active_alarms
-            .get(&key)
-            .and_then(|id| self.state.active_watches.get(id))
-            .filter(
-                |watch| matches!(watch.trigger, WatchTrigger::Timer { at: timer } if at == timer),
-            );
-        if let Some(watch) = watch.cloned() {
-            self.state.active_alarms.remove(&key);
-            self.trigger_watch(watch, None)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn trigger_external(&mut self, wake: WatchWake) -> Result<(), AgentError> {
-        let watch = self
-            .state
-            .active_watches
-            .get(&wake.id)
-            .filter(|watch| matches!(watch.trigger, WatchTrigger::External { .. }));
-        if let Some(watch) = watch.cloned() {
-            self.trigger_watch(watch, Some(wake.payload))?;
-        }
-        Ok(())
-    }
-
-    fn trigger_watch(
-        &mut self,
-        watch: WatchRecord,
-        payload: Option<Value>,
-    ) -> Result<(), AgentError> {
-        self.state.active_watches.remove(&watch.id);
-        self.append(ThreadEvent::WatchTriggered {
-            id: watch.id,
-            reason: watch.reason,
-            payload,
-        })?;
-        self.wake()
     }
 
     pub(super) fn interrupt(
@@ -521,14 +517,4 @@ impl<'a> Transition<'a> {
 
 pub(super) fn get<T: DeserializeOwned>(tx: &ScopeTx, key: &[u8]) -> Result<Option<T>, AgentError> {
     tx.get(key)?.map(decode).transpose().map_err(Into::into)
-}
-
-fn watch_alarm(id: &str) -> AlarmId {
-    AlarmId(identifier("octoii/v2/watch-alarm", id.as_bytes()))
-}
-
-fn identifier(domain: &'static str, input: &[u8]) -> [u8; 16] {
-    *blake3::derive_key(domain, input)
-        .first_chunk()
-        .expect("ID fits in a BLAKE3 hash")
 }

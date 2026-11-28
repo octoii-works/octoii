@@ -19,7 +19,7 @@ use crate::{
         tokens::{CONTROL_SM, SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
     },
     details::change_counts,
-    sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
+    sidebar::{ProjectFilter, ProjectNames, dot, metadata_icon, project_badge, thread_title},
     theme::{DIFF_ADDED, DIFF_REMOVED},
 };
 
@@ -38,6 +38,7 @@ pub(super) fn thread_row(
     let press = id.to_owned();
     let selected = id.to_owned();
     let status_id = id.to_owned();
+    let unread_id = id.to_owned();
     let visual_id = id.to_owned();
     let focused = b.signal(false);
     let status = b.memo(move |r| {
@@ -76,19 +77,24 @@ pub(super) fn thread_row(
         })
         .label(move |r: &mut ReadCx<'_>| {
             let phase = r.get(status);
+            let unread = app.is_unread(r, &unread_id);
             r.try_with(summary, |thread| {
                 let title = thread_title(Some(thread));
                 let state = if thread.archived {
-                    "Settled"
+                    "Archived"
                 } else {
                     match phase {
                         ThreadStatus::Idle => "Idle",
                         ThreadStatus::Running => "Working",
-                        ThreadStatus::WaitingApproval => "Needs you",
+                        ThreadStatus::WaitingApproval => "Waiting for approval",
                         ThreadStatus::Dormant => "Dormant",
                     }
                 };
-                format!("{title}, {state}")
+                if unread {
+                    format!("{title}, Unread, {state}")
+                } else {
+                    format!("{title}, {state}")
+                }
             })
             .unwrap_or_else(|| thread_title(None))
         })
@@ -141,6 +147,8 @@ fn thread_content(
         )
     });
     let count = b.row_signal(app.data.child_counts, id.to_owned());
+    let unread_id = id.to_owned();
+    let unread = b.memo(move |r| app.is_unread(r, &unread_id));
     let model_id = id.to_owned();
     let model = b.memo(move |r| {
         r.with_row(app.data.threads, &model_id, |thread| {
@@ -156,6 +164,10 @@ fn thread_content(
         .align(AlignItems::Center)
         .min_w(0.0)
         .gap(SPACE_2)
+        .child(show(
+            move |r| r.get(unread),
+            move |_| dot(ColorToken::Accent).test_id("sidebar-thread-unread"),
+        ))
         .child(show(
             move |r| {
                 r.try_with(summary, |thread| thread.parent_thread_id.is_some())
@@ -174,7 +186,7 @@ fn thread_content(
             .min_w(0.0)
             .max_lines(1)
             .text_size(13.0)
-            .text_weight(450)
+            .style_with(move |r, style| style.text_weight(if r.get(unread) { 600 } else { 450 }))
             .text_color(ColorToken::Text)
             .text_overflow(TextOverflow::Ellipsis),
         )
@@ -337,7 +349,7 @@ fn model_label(model: ReadSignal<Option<String>>) -> El {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Settlement {
-    Settle,
+    Archive,
     Restore,
     InProgress,
 }
@@ -348,7 +360,7 @@ impl Settlement {
             if thread.archived {
                 Self::Restore
             } else if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) {
-                Self::Settle
+                Self::Archive
             } else {
                 Self::InProgress
             }
@@ -358,21 +370,21 @@ impl Settlement {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Settle | Self::InProgress => "Settle thread",
+            Self::Archive | Self::InProgress => "Archive thread",
             Self::Restore => "Restore thread",
         }
     }
 
     fn action_id(self, id: &str) -> String {
         match self {
-            Self::Settle | Self::InProgress => format!("sidebar-settle-{id}"),
+            Self::Archive | Self::InProgress => format!("sidebar-settle-{id}"),
             Self::Restore => format!("sidebar-restore-{id}"),
         }
     }
 
     fn apply(self, w: &mut WriteCx<'_>, app: App, id: &str) {
         match self {
-            Self::Settle => app.set_archived(w, id, true),
+            Self::Archive => app.archive_thread(w, id),
             Self::Restore => app.set_archived(w, id, false),
             Self::InProgress => {}
         }
@@ -444,9 +456,7 @@ fn thread_actions(
         .child(trigger)
         .child(show(
             move |r| {
-                r.get(visible)
-                    && (cfg!(target_os = "ios") || r.get(hovered) || r.get(focused))
-                    && Settlement::read(r, summary) != Settlement::InProgress
+                r.get(visible) && (cfg!(target_os = "ios") || r.get(hovered) || r.get(focused))
             },
             move |_| {
                 // The row's context menu provides keyboard and assistive-technology access.
@@ -497,13 +507,17 @@ fn thread_action_menu(
     panel_id: &str,
 ) -> El {
     const ITEM: &str = "settlement";
+    const DELETE: &str = "delete";
     let settlement = b.memo(move |r| Settlement::read(r, summary));
     let choices = b.derive_list(move |r| {
         let action = r.get(settlement);
-        vec![(
-            ITEM,
-            Choice::new(action.label()).disabled(action == Settlement::InProgress),
-        )]
+        vec![
+            (
+                ITEM,
+                Choice::new(action.label()).disabled(action == Settlement::InProgress),
+            ),
+            (DELETE, Choice::new("Delete thread")),
+        ]
     });
     let open = b.binding(
         move |r| r.with(anchor, Option::is_some),
@@ -516,6 +530,7 @@ fn thread_action_menu(
     let menu = MenuState::new(b, open, choices);
     b.provide_close(move |w| menu.set_open(w, false));
     let action_id = id.to_owned();
+    let delete = id.to_owned();
     let id = id.to_owned();
     menu.items(
         popup_surface(col())
@@ -528,6 +543,15 @@ fn thread_action_menu(
                         .test_id(move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id))
                         .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
                     &ITEM,
+                ),
+            )
+            .child(
+                menu.item(
+                    nav_row(text("Delete thread"))
+                        .test_id(format!("sidebar-delete-{delete}"))
+                        .text_color(ColorToken::Danger)
+                        .on_press(move |w| app.remove_later(w, &delete)),
+                    &DELETE,
                 ),
             ),
     )

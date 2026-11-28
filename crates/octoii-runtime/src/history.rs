@@ -103,6 +103,15 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
             ThreadEvent::ThreadSignal(payload) => LlmMessage::Content(vec![InputContent::text(
                 format!("Message from another thread:\n{payload}"),
             )]),
+            ThreadEvent::WatchTriggered {
+                reason, payload, ..
+            } => {
+                let mut input = vec![InputContent::text(format!("Watch triggered: {reason}"))];
+                if let Some(payload) = payload {
+                    input.push(InputContent::text(format!("Watch event data:\n{payload}")));
+                }
+                LlmMessage::Content(input)
+            }
             ThreadEvent::AssistantTurn(reply) => LlmMessage::Assistant {
                 text: reply.text.clone(),
                 tool_calls: reply.tool_calls.clone(),

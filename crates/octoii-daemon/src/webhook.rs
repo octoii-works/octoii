@@ -112,6 +112,7 @@ pub(crate) async fn matched_signals(
     event: Value,
 ) -> Result<Vec<RoutedSignal>> {
     let mut signals = Vec::new();
+    let delivery: [u8; 16] = rand::random();
     for thread in profile
         .threads()
         .await?
@@ -125,13 +126,23 @@ pub(crate) async fn matched_signals(
         };
         let state: AgentState = decode(value.as_ref())?;
         for (id, watch) in state.active_watches {
+            if !watch.is_armed() {
+                continue;
+            }
             let WatchTrigger::External { filter } = watch.trigger else {
                 continue;
             };
             if filter["type"] != "webhook" || !matches_filter(&filter["filter"], &event) {
                 continue;
             }
-            let hash = blake3::derive_key("octoii/v2/webhook-wake", id.as_bytes());
+            let hash = if watch.automation.is_some() {
+                blake3::derive_key(
+                    "octoii/v2/webhook-delivery",
+                    &[delivery.as_slice(), id.as_bytes()].concat(),
+                )
+            } else {
+                blake3::derive_key("octoii/v2/webhook-wake", id.as_bytes())
+            };
             signals.push(RoutedSignal {
                 id: SignalId(*hash.first_chunk().expect("signal ID fits in BLAKE3 hash")),
                 target: scope.id(),

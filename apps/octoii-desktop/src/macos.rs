@@ -8,14 +8,16 @@ use std::{
 
 use clap::Parser;
 use octara::{
-    App, AppDefinition,
-    model::capture::FrameReceipt,
-    runtime::{RestartState, WindowId},
+    App, AppDefinition, HostReply,
+    model::{capture::FrameReceipt, input::InteractionEvent},
+    runtime::{Input, RestartState, WindowId},
 };
 use octara_host_native::{ShellError, ShellHook};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
 mod browser;
+mod modifiers;
+mod notifications;
 mod platform;
 
 use platform::Desktop;
@@ -45,19 +47,28 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         runtime,
         executor,
     } = connect(Options::parse())?;
-    let result = if env::var_os("OCTARA_RESTART_STATE").is_some() {
-        octara_host_native::run_app(application)
-    } else {
-        let memory = WindowMemory::open(directory);
+    let memory = env::var_os("OCTARA_RESTART_STATE")
+        .is_none()
+        .then(|| WindowMemory::open(directory));
+    let application = if let Some(memory) = &memory {
         let state = memory.last_state.clone();
-        let application = application.startup(move |app| {
+        application.startup(move |app| {
             if let Some(state) = state {
                 app.import_persisted(state);
             }
             Ok(())
-        });
-        octara_host_native::run_app_with_hook(application, memory)
+        })
+    } else {
+        application
     };
+    let result = octara_host_native::run_app_with_hook(
+        application,
+        WindowHooks {
+            memory,
+            selection: None,
+            activation: None,
+        },
+    );
     let shutdown = executor.block_on(runtime.shutdown());
     result?;
     shutdown.map_err(Into::into)
@@ -171,6 +182,45 @@ impl WindowMemory {
 impl Drop for WindowMemory {
     fn drop(&mut self) {
         self.flush_pending();
+    }
+}
+
+struct WindowHooks {
+    memory: Option<WindowMemory>,
+    selection: Option<WindowId>,
+    activation: Option<(WindowId, bool)>,
+}
+
+impl ShellHook for WindowHooks {
+    fn before_input(&mut self, _app: &App, window: WindowId, input: &Input) {
+        match input {
+            Input::Interaction(InteractionEvent::PointerUp { .. } | InteractionEvent::Key(_))
+            | Input::Host(HostReply::DocumentSelection { .. }) => {
+                self.selection = Some(window);
+            }
+            Input::Interaction(InteractionEvent::WindowActive(active)) => {
+                self.activation = Some((window, *active));
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(
+        &mut self,
+        app: &mut App,
+        presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+    ) -> Result<Option<Duration>, ShellError> {
+        if let Some((window, active)) = self.activation.take() {
+            octoii_ui::set_window_active(app, window, active)
+                .map_err(|error| ShellError(error.to_string()))?;
+        }
+        if let Some(window) = self.selection.take() {
+            octoii_ui::sync_reply_selection(app, window)
+                .map_err(|error| ShellError(error.to_string()))?;
+        }
+        self.memory
+            .as_mut()
+            .map_or(Ok(None), |memory| memory.tick(app, presented))
     }
 }
 

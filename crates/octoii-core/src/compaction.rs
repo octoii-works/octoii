@@ -20,6 +20,20 @@ pub struct Compaction {
     pub summary: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactionInput {
+    pub model: String,
+    pub window_start: u64,
+    pub retention: Retention,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retention {
+    TokenBudget { initiating_user: Option<u64> },
+    LatestTurn,
+}
+
 pub struct Window<'a> {
     events: &'a [(u64, ThreadEvent)],
     pub start: u64,
@@ -107,9 +121,34 @@ pub fn is_full(window: &Window<'_>, context_length: Option<u64>) -> bool {
 }
 
 pub fn cut(window: &Window<'_>) -> Option<Cut> {
+    let steps = complete_steps(window);
+    let mut chosen = steps.last()?.0;
+    for (step, _) in steps.into_iter().rev() {
+        let size = window
+            .entries()
+            .filter(|(seq, _)| seq >= step)
+            .map(|(_, event)| estimate(event))
+            .sum::<u64>();
+        if size > KEPT_TOKENS {
+            break;
+        }
+        chosen = *step;
+    }
+    cut_at(window, chosen)
+}
+
+pub fn requested_cut(window: &Window<'_>) -> Option<Cut> {
+    let (start, _) = complete_steps(window)
+        .into_iter()
+        .rev()
+        .find(|(_, event)| matches!(event, ThreadEvent::UserMessage { .. }))?;
+    cut_at(window, *start)
+}
+
+fn complete_steps<'a>(window: &Window<'a>) -> Vec<&'a (u64, ThreadEvent)> {
     let mut pending = BTreeSet::new();
     let mut steps = Vec::new();
-    for (seq, event) in window.entries() {
+    for entry @ (seq, event) in window.entries() {
         if *seq < window.start {
             continue;
         }
@@ -119,7 +158,7 @@ pub fn cut(window: &Window<'_>) -> Option<Cut> {
                 ThreadEvent::UserMessage { .. } | ThreadEvent::AssistantTurn(_)
             )
         {
-            steps.push(*seq);
+            steps.push(entry);
         }
         match event {
             ThreadEvent::AssistantTurn(reply) => {
@@ -134,18 +173,10 @@ pub fn cut(window: &Window<'_>) -> Option<Cut> {
             _ => {}
         }
     }
-    let mut chosen = *steps.last()?;
-    for step in steps.into_iter().rev() {
-        let size = window
-            .entries()
-            .filter(|(seq, _)| *seq >= step)
-            .map(|(_, e)| estimate(e))
-            .sum::<u64>();
-        if size > KEPT_TOKENS {
-            break;
-        }
-        chosen = step;
-    }
+    steps
+}
+
+fn cut_at(window: &Window<'_>, chosen: u64) -> Option<Cut> {
     let first = window.entries().find(|(seq, _)| *seq == chosen)?;
     let kept_user = if matches!(first.1, ThreadEvent::UserMessage { .. }) {
         None

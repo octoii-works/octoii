@@ -2,6 +2,7 @@
 
 mod attachments;
 mod controls;
+mod queue;
 
 use octara::prelude::*;
 use octara_icons as icons;
@@ -32,7 +33,7 @@ use crate::{
 use self::{
     attachments::{
         attach_button, attach_dropped, attach_pasted, completion_editor, draft_chips,
-        new_file_chips, queued_strip,
+        new_file_chips,
     },
     controls::{effort_picker, environment, mode_picker, model_picker, project_picker},
 };
@@ -175,7 +176,7 @@ fn composer(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>)
     let mode = mode_picker(b, app.composer.mode);
     col()
         .gap(SPACE_1 + 2.0)
-        .child(queued_strip(b, app))
+        .child(queue::strip(b, app, projection))
         .child(compose_box(b, app, Draft::Selected(projection)))
         .child(
             row()
@@ -320,36 +321,49 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                 .child(keyed_by(
                     "send-action",
                     move |r| {
-                        let running = r.get(running);
-                        (running, running && !r.get(has_content))
+                        if !r.get(running) {
+                            return PrimaryAction::Send;
+                        }
+                        if !r.get(has_content) {
+                            let stopping = r.get(app.layout.current).is_some_and(|thread| {
+                                r.with_row(app.composer.stopping, &thread, |row| row.is_some())
+                            });
+                            return if stopping {
+                                PrimaryAction::Stopping
+                            } else {
+                                PrimaryAction::Stop
+                            };
+                        }
+                        if r.get(app.composer.primary_modifier) {
+                            PrimaryAction::Queue
+                        } else {
+                            PrimaryAction::Steer
+                        }
                     },
-                    move |_, (running, stop)| {
-                        if *stop {
-                            return icon_button(icons::SQUARE, "Stop")
+                    move |_, action| {
+                        let (glyph, label, hint) = action.presentation();
+                        let mut button = icon_button(glyph, label)
+                            .tooltip(hint)
+                            .size(CONTROL_SM)
+                            .shrink(0.0)
+                            .rounded(Radius::Full)
+                            .style_with(color_motion)
+                            .preserve_focus_on_press();
+                        if matches!(action, PrimaryAction::Stop | PrimaryAction::Stopping) {
+                            return button
                                 .test_id("composer-stop")
-                                .tooltip("Stop work (⌘.)")
-                                .size(CONTROL_SM)
-                                .shrink(0.0)
-                                .rounded(Radius::Full)
                                 .bg(ColorToken::Text)
                                 .text_color(ColorToken::Surface)
-                                .style_with(color_motion)
+                                .disabled(*action == PrimaryAction::Stopping)
                                 .on_press(move |w| {
                                     if let Some(thread) = w.get(app.layout.current) {
                                         app.stop(w, &thread);
                                     }
                                 });
                         }
-                        icon_button(icons::ARROW_UP, if *running { "Steer" } else { "Send" })
+                        let action = *action;
+                        button = button
                             .test_id("composer-send")
-                            .tooltip(if *running {
-                                "Steer now · ⌘↵ queues the next turn"
-                            } else {
-                                "Send message"
-                            })
-                            .size(CONTROL_SM)
-                            .shrink(0.0)
-                            .rounded(Radius::Full)
                             .bg(ColorToken::Accent)
                             .text_color(ColorToken::AccentText)
                             .disabled_style(|style| {
@@ -357,17 +371,48 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                                     .bg(WELL.mix(ColorToken::Text, 0.055))
                                     .text_color(ColorToken::TextMuted.alpha(0.6))
                             })
-                            .style_with(color_motion)
-                            .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send))
-                            .on_press(move |w| {
-                                if let Some(target) = draft.target(w, app) {
-                                    w.set_if_changed(recall, None);
-                                    target.send(w, app, panel);
+                            .disabled(move |r: &mut ReadCx<'_>| !r.get(can_send));
+                        button.on_press(move |w| {
+                            if let Some(target) = draft.target(w, app) {
+                                w.set_if_changed(recall, None);
+                                match target {
+                                    Target::Thread(thread) if action == PrimaryAction::Queue => {
+                                        let view =
+                                            w.read(|r| active_context(r, &app, panel, &thread));
+                                        app.queue(w, &thread, view);
+                                    }
+                                    target => target.send(w, app, panel),
                                 }
-                            })
+                            }
+                        })
                     },
                 )),
         )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimaryAction {
+    Send,
+    Steer,
+    Queue,
+    Stop,
+    Stopping,
+}
+
+impl PrimaryAction {
+    fn presentation(self) -> (icons::LucideIcon, &'static str, &'static str) {
+        match self {
+            Self::Send => (icons::ARROW_UP, "Send", "Send message"),
+            Self::Steer => (
+                icons::CORNER_UP_RIGHT,
+                "Steer",
+                "Steer now · ⌘↵ queues the next turn",
+            ),
+            Self::Queue => (icons::LIST_PLUS, "Queue", "Queue for the next turn"),
+            Self::Stop => (icons::SQUARE, "Stop", "Stop work (⌘.)"),
+            Self::Stopping => (icons::SQUARE, "Stopping", "Stopping…"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

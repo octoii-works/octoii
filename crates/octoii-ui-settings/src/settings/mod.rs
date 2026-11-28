@@ -23,20 +23,23 @@ use octoii_ui_core::{
 };
 
 pub use appearance::apply_preset;
+pub use sections::{device_enrollment, revoke_device};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SettingsPage {
     General,
     Models,
+    Integrations,
     Workspaces,
     Daemon,
     Keybindings,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Models,
+        Self::Integrations,
         Self::Workspaces,
         Self::Daemon,
         Self::Keybindings,
@@ -46,6 +49,7 @@ impl SettingsPage {
         match self {
             Self::General => "General",
             Self::Models => "Models",
+            Self::Integrations => "Skills & MCP",
             Self::Workspaces => "Workspaces & Devices",
             Self::Daemon => "Daemon",
             Self::Keybindings => "Keybindings",
@@ -56,6 +60,7 @@ impl SettingsPage {
         match self {
             Self::General => "settings-general",
             Self::Models => "settings-models",
+            Self::Integrations => "settings-integrations",
             Self::Workspaces => "settings-workspaces",
             Self::Daemon => "settings-daemon",
             Self::Keybindings => "settings-keybindings",
@@ -66,6 +71,7 @@ impl SettingsPage {
         match self {
             Self::General => icons::SLIDERS_HORIZONTAL,
             Self::Models => icons::SPARKLES,
+            Self::Integrations => icons::PUZZLE,
             Self::Workspaces => icons::FOLDER,
             Self::Daemon => icons::SERVER,
             Self::Keybindings => icons::KEYBOARD,
@@ -78,6 +84,9 @@ impl SettingsPage {
                 "appearance theme system light dark colors surface ink accent palette preset contrast opaque windows transparency opacity font typography size import export copy advanced reset reduce motion separate full width diff markers"
             }
             Self::Models => "default model provider credentials api key vault secret",
+            Self::Integrations => {
+                "saved skills instructions memory mcp model context protocol tools server http stdio"
+            }
             Self::Workspaces => {
                 "register workspace project directory path paired device enrollment grant peer remote relay address sync revoke"
             }
@@ -323,6 +332,7 @@ fn page_body(b: &mut BuildCx<'_>, app: App, page: SettingsPage, compact: ReadSig
     let body = match page {
         SettingsPage::General => body.child(appearance::appearance(b, app)),
         SettingsPage::Models => body.child(sections::models(b, app)),
+        SettingsPage::Integrations => body.child(crate::integrations::integrations(b, app)),
         SettingsPage::Workspaces => body
             .child(sections::workspaces(b, app))
             .child(hairline_divider())

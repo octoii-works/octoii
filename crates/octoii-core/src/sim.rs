@@ -35,13 +35,16 @@ mod tests {
     use crate::{
         agent::{
             AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
-            ApprovalResolution, ArtifactMutation, InboxItem, LLM_EFFECT_KIND, LlmTurnInput,
-            MessagePart, REVIEW_EFFECT_KIND, ScriptCall, ScriptCheckpoint, ScriptYield,
-            SettledBatch, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait, UserMessage,
-            ViewMutation, WatchDirective, WatchRecord, WatchTrigger, drain_inbox, read_timeline,
-            script_key, submit_inbox,
+            ApprovalResolution, ArtifactMutation, AutomationRun, AutomationRunOutcome,
+            AutomationRunStatus, AutomationState, InboxItem, LLM_EFFECT_KIND, LlmTurnInput,
+            MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId, REVIEW_EFFECT_KIND,
+            ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
+            ToolEffectOutput, ToolWait, UserMessage, ViewMutation, WatchControl, WatchDirective,
+            WatchRecord, WatchTrigger, drain_inbox, read_timeline, script_key, submit_inbox,
         },
-        llm::{LlmProvider, LlmRequest, LlmResponse, MockLlmProvider, ToolCall},
+        llm::{
+            FileRef, InputContent, LlmProvider, LlmRequest, LlmResponse, MockLlmProvider, ToolCall,
+        },
         permissions::{Effect, Mode},
         routing::DeviceSelector,
         schema::{
@@ -850,11 +853,11 @@ mod tests {
                 ..LlmResponse::default()
             },
             ToolEffectOutput {
-                watches: vec![WatchDirective::Register(WatchRecord {
-                    id: "timer".into(),
-                    trigger: WatchTrigger::Timer { at: 1_090 },
-                    reason: "Check again".into(),
-                })],
+                watches: vec![WatchDirective::Register(WatchRecord::new(
+                    "timer".into(),
+                    WatchTrigger::Timer { at: 1_090 },
+                    "Check again".into(),
+                ))],
                 wait: Some(ToolWait::Dormant),
                 ..ToolEffectOutput::default()
             },
@@ -937,6 +940,107 @@ mod tests {
         assert_eq!(*trace.borrow(), ["llm.turn", "tool.watch", "llm.turn"]);
     }
 
+    #[tokio::test]
+    async fn paused_interval_survives_takeover_and_rearms_after_resuming() {
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let mac_scope = &cluster.mac_executor;
+        let mut mac = DurableEngine::new(
+            mac_scope,
+            AgentMachine::default(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        assert_eq!(mac.acquire().await.unwrap(), Some(1));
+        for (at, control) in [
+            (
+                1_002,
+                WatchControl::Update(WatchDirective::Register(WatchRecord::automation(
+                    "interval".into(),
+                    WatchTrigger::Interval {
+                        at: 1_090,
+                        every_ms: NonZeroU64::new(25).unwrap(),
+                    },
+                    "Status".into(),
+                    "Check status".into(),
+                ))),
+            ),
+            (1_003, WatchControl::Pause("interval".into())),
+        ] {
+            submit_inbox(mac_scope, cluster.at(at), &InboxItem::Watch(control))
+                .await
+                .unwrap();
+            drain_inbox(mac_scope, &mut mac, &cluster.clock)
+                .await
+                .unwrap();
+            assert_eq!(mac.step().await.unwrap(), Step::Signal);
+        }
+        drop(mac);
+
+        let vps_scope = &cluster.vps_executor;
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let runner = ScriptedRunner::new(
+            LlmResponse {
+                text: "Checked the status".into(),
+                ..LlmResponse::default()
+            },
+            ToolEffectOutput::default(),
+            &trace,
+        );
+        let mut vps = DurableEngine::new(
+            vps_scope,
+            AgentMachine::default(),
+            cluster.clock.clone(),
+            &runner,
+            LEASE_MS,
+        );
+        cluster.at(1_100);
+        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(vps.step().await.unwrap(), Step::Idle);
+        let state: AgentState = read_record(vps_scope, STATE).await;
+        assert_eq!(
+            state.active_watches["interval"].state,
+            AutomationState::Paused
+        );
+
+        submit_inbox(
+            vps_scope,
+            cluster.at(1_105),
+            &InboxItem::Watch(WatchControl::Resume("interval".into())),
+        )
+        .await
+        .unwrap();
+        drain_inbox(vps_scope, &mut vps, &cluster.clock)
+            .await
+            .unwrap();
+        assert_eq!(vps.step().await.unwrap(), Step::Signal);
+        assert_eq!(vps.step().await.unwrap(), Step::Idle);
+        cluster.at(1_115);
+        assert_eq!(vps.step().await.unwrap(), Step::Alarm);
+        assert!(matches!(
+            latest_automation_run(vps_scope, "interval").await.status,
+            AutomationRunStatus::Running { .. }
+        ));
+        for expected in [Step::Effect, Step::Idle] {
+            assert_eq!(vps.step().await.unwrap(), expected);
+        }
+
+        let state: AgentState = read_record(vps_scope, STATE).await;
+        let watch = &state.active_watches["interval"];
+        assert_eq!(watch.state, AutomationState::Scheduled);
+        assert_eq!(watch.trigger.deadline(), Some(1_140));
+        assert_eq!(
+            watch.automation.as_ref().unwrap().last_run,
+            Some(AutomationRun {
+                triggered_at: 1_115,
+                status: AutomationRunStatus::Finished(AutomationRunOutcome::Succeeded),
+            })
+        );
+        assert_eq!(*trace.borrow(), ["llm.turn"]);
+    }
+
     struct ManualRunner;
 
     impl EffectRunner for ManualRunner {
@@ -953,6 +1057,267 @@ mod tests {
 
     type ManualEngine<'a> =
         DurableEngine<'a, Replica<Authority>, AgentMachine, SimClock, ManualRunner>;
+
+    async fn latest_automation_run(scope: &Replica<Authority>, id: &str) -> AutomationRun {
+        let state: AgentState = read_record(scope, STATE).await;
+        state.active_watches[id]
+            .automation
+            .as_ref()
+            .unwrap()
+            .last_run
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn latest_automation_outcome_tracks_its_own_turn_across_repeats_and_takeover() {
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            AgentMachine::default(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        engine.acquire().await.unwrap();
+        let register = WatchDirective::Register(WatchRecord::automation(
+            "status".into(),
+            WatchTrigger::webhook(json!({"event": "ready"})).unwrap(),
+            "Status".into(),
+            "Check the status".into(),
+        ));
+        send_input(
+            &cluster,
+            &mut engine,
+            InboxItem::Watch(WatchControl::Update(register)),
+        )
+        .await;
+        let trigger = || InboxItem::Watch(WatchControl::Trigger("status".into()));
+        send_input(&cluster, &mut engine, trigger()).await;
+
+        let first = engine.start_next_effect().await.unwrap().unwrap();
+        let first_input: LlmTurnInput = decode(first.payload()).unwrap();
+        assert_eq!(
+            latest_automation_run(scope, "status").await.status,
+            AutomationRunStatus::Running {
+                turn_id: first_input.turn_id
+            }
+        );
+
+        send_input(&cluster, &mut engine, trigger()).await;
+        assert_eq!(
+            latest_automation_run(scope, "status").await.status,
+            AutomationRunStatus::Queued
+        );
+        engine
+            .finish_effect(first, Ok(encode(&LlmResponse::default()).unwrap()))
+            .await
+            .unwrap();
+        let second = engine.start_next_effect().await.unwrap().unwrap();
+        let second_input: LlmTurnInput = decode(second.payload()).unwrap();
+        assert_ne!(first_input.turn_id, second_input.turn_id);
+        assert_eq!(
+            latest_automation_run(scope, "status").await.status,
+            AutomationRunStatus::Running {
+                turn_id: second_input.turn_id
+            }
+        );
+
+        engine
+            .finish_effect(second, Err(Bytes::from_static(b"model failed")))
+            .await
+            .unwrap();
+        assert_eq!(
+            latest_automation_run(scope, "status").await.status,
+            AutomationRunStatus::Finished(AutomationRunOutcome::Failed)
+        );
+        send_input(&cluster, &mut engine, trigger()).await;
+        send_input(&cluster, &mut engine, trigger()).await;
+        send_input(&cluster, &mut engine, InboxItem::Cancel).await;
+        assert_eq!(
+            latest_automation_run(scope, "status").await.status,
+            AutomationRunStatus::Finished(AutomationRunOutcome::Stopped)
+        );
+
+        send_input(&cluster, &mut engine, trigger()).await;
+        engine.start_next_effect().await.unwrap().unwrap();
+        drop(engine);
+        let vps_scope = &cluster.vps_executor;
+        let mut vps = DurableEngine::new(
+            vps_scope,
+            AgentMachine::default(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_060);
+        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(
+            latest_automation_run(vps_scope, "status").await.status,
+            AutomationRunStatus::Finished(AutomationRunOutcome::Interrupted)
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_follow_up_controls_are_applied_before_the_next_model_opportunity() {
+        use QueuedMessageAction::{Add, Cancel, Edit, Promote};
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            AgentMachine::default(),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        engine.acquire().await.unwrap();
+        send_input(
+            &cluster,
+            &mut engine,
+            InboxItem::SubmitMessage(user_message(scope.writer(), "first")),
+        )
+        .await;
+        let first = engine.start_next_effect().await.unwrap().unwrap();
+        cluster.pull(scope, &cluster.iphone).await;
+
+        let phone = &cluster.iphone;
+        let entry = |id, text| QueuedMessage {
+            id: QueuedMessageId([id; 16]),
+            message: user_message(phone.writer(), text),
+        };
+        let mut promoted = entry(2, "promote me");
+        let attachment = MessagePart::Content(InputContent::ResourceLink {
+            file: FileRef {
+                reference: "sha256:resource".into(),
+                media_type: "text/plain".into(),
+                filename: Some("attachment.txt".into()),
+            },
+            size: 20,
+        });
+        promoted.message.parts.push(attachment.clone());
+        let promoted_id = promoted.id;
+        let canceled = entry(3, "discard me");
+        let canceled_id = canceled.id;
+        let actions = [
+            Add(entry(1, "wait first")),
+            Add(promoted),
+            Add(canceled),
+            Add(entry(4, "wait second")),
+            Edit {
+                id: promoted_id,
+                text: "edited before promotion".into(),
+            },
+            Promote(promoted_id),
+            Promote(promoted_id),
+            Edit {
+                id: promoted_id,
+                text: "stale edit".into(),
+            },
+            Cancel(canceled_id),
+        ];
+        let count = actions.len();
+        for action in actions {
+            submit_inbox(phone, cluster.at(1_003), &InboxItem::QueuedMessage(action))
+                .await
+                .unwrap();
+        }
+        assert!(
+            phone
+                .reader()
+                .snapshot_non_fenced(phone.writer())
+                .await
+                .unwrap()
+                .head()
+                .unwrap()
+                .is_detached()
+        );
+        cluster.pull(phone, scope).await;
+        assert_eq!(
+            drain_inbox(scope, &mut engine, &cluster.clock)
+                .await
+                .unwrap(),
+            count
+        );
+        for _ in 0..count {
+            assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        }
+        let state: AgentState = read_record(scope, STATE).await;
+        assert_eq!(
+            state
+                .queued_messages()
+                .iter()
+                .map(|entry| entry.id.0[0])
+                .collect::<Vec<_>>(),
+            [1, 4]
+        );
+
+        let outcome = encode(&LlmResponse::default()).unwrap();
+        let first_input: LlmTurnInput = decode(first.payload()).unwrap();
+        engine
+            .finish_effect(first, Ok(outcome.clone()))
+            .await
+            .unwrap();
+        let steer = engine.start_next_effect().await.unwrap().unwrap();
+        let steer_input: LlmTurnInput = decode(steer.payload()).unwrap();
+        assert_eq!(first_input.turn_id, steer_input.turn_id);
+        let event: ThreadEvent = read_record(scope, &event_key(steer_input.through_seq)).await;
+        assert!(
+            matches!(event, ThreadEvent::UserMessage { parts, sender_device, .. }
+            if parts == [MessagePart::Content(InputContent::text("edited before promotion")), attachment]
+                && sender_device == phone.writer())
+        );
+        engine
+            .finish_effect(steer, Ok(outcome.clone()))
+            .await
+            .unwrap();
+
+        for expected in ["wait first", "wait second"] {
+            assert_eq!(engine.step().await.unwrap(), Step::Signal);
+            let queued = engine.start_next_effect().await.unwrap().unwrap();
+            let input: LlmTurnInput = decode(queued.payload()).unwrap();
+            assert_eq!(input.turn_id, input.through_seq);
+            let event: ThreadEvent = read_record(scope, &event_key(input.turn_id)).await;
+            assert!(matches!(event, ThreadEvent::UserMessage { parts, .. }
+                if parts == [MessagePart::Content(InputContent::text(expected))]));
+            engine
+                .finish_effect(queued, Ok(outcome.clone()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(engine.step().await.unwrap(), Step::Idle);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_turn_keeps_follow_ups_and_deleting_discards_them() {
+        for (command, expected) in [
+            (InboxItem::Cancel, Step::Signal),
+            (InboxItem::DiscardThread, Step::Idle),
+        ] {
+            let cluster = SimCluster::new();
+            let mut engine = begin_turn(&cluster, Mode::Default, &[("running", "read")]).await;
+            let scope = &cluster.mac_executor;
+            send_input(
+                &cluster,
+                &mut engine,
+                InboxItem::QueuedMessage(QueuedMessageAction::Add(QueuedMessage {
+                    id: QueuedMessageId([1; 16]),
+                    message: user_message(scope.writer(), "follow up"),
+                })),
+            )
+            .await;
+            send_input(&cluster, &mut engine, command).await;
+            assert_eq!(engine.step().await.unwrap(), expected);
+            assert_eq!(
+                engine.start_next_effect().await.unwrap().is_some(),
+                expected == Step::Signal
+            );
+        }
+    }
 
     fn script_machine() -> AgentMachine {
         AgentMachine::new(BTreeMap::from([

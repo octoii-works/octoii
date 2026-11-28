@@ -7,6 +7,7 @@ use crate::catalog::personal_scope_id;
 use crate::schema::{hlc, named_key};
 
 pub const MEMORY_ENTRIES: &[u8] = b"mem/";
+pub const SKILL_SCOPE_TAG: &str = "skill";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {

@@ -10,11 +10,14 @@ description = "Octoii's native macOS desktop app."
 entry = "octoii_desktop::startup"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 clap.workspace = true
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSKeyValueCoding", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSKeyValueCoding", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSUUID", "NSValue"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 octara.workspace = true
 octara-host-native.workspace = true
 octara-picker = { workspace = true, features = ["platform"] }
