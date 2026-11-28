@@ -552,24 +552,24 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
                     };
                     let body = result_text(output);
                     let lang = output_language(output, &body);
-                    col()
-                        .w(rel(1.0))
-                        .min_w(0.0)
-                        .gap(SPACE_2)
-                        .child(tool_payload_card(
-                            b,
-                            app,
-                            label,
-                            body,
-                            lang,
-                            tone,
-                            format!("call-result-{seq}"),
-                        ))
-                        .children(
-                            view_id
-                                .as_ref()
-                                .map(|view| inline_view_card(b, app, &result_thread, view)),
-                        )
+                    let card = tool_payload_card(
+                        b,
+                        app,
+                        label,
+                        body,
+                        lang,
+                        tone,
+                        format!("call-result-{seq}"),
+                    );
+                    match view_id {
+                        Some(view) => col()
+                            .w(rel(1.0))
+                            .min_w(0.0)
+                            .gap(SPACE_2)
+                            .child(card)
+                            .child(inline_view_card(b, app, &result_thread, view)),
+                        None => card,
+                    }
                 }
                 Some(ThreadEvent::ScriptToolResult {
                     output, is_error, ..
@@ -613,7 +613,7 @@ fn result_text(value: &serde_json::Value) -> String {
 fn dynamic_work_label(
     indicator: impl Fn(&mut ReadCx<'_>) -> (icons::LucideIcon, ColorToken) + 'static,
     caption: impl IntoText,
-) -> El {
+) -> impl IntoView {
     work_header(
         keyed_by("work-icon", indicator, |_, &(glyph, tone)| {
             work_icon(glyph, tone)
@@ -626,7 +626,7 @@ pub(super) fn work_label(
     glyph: icons::LucideIcon,
     icon_tone: ColorToken,
     caption: impl IntoText,
-) -> El {
+) -> impl IntoView {
     work_header(work_icon(glyph, icon_tone), caption)
 }
 
@@ -634,37 +634,36 @@ fn work_icon(glyph: icons::LucideIcon, tone: ColorToken) -> El {
     icon(glyph.into())
         .w(14.0)
         .h(13.0)
+        .me(SPACE_2)
         .shrink(0.0)
         .text_color(tone)
         .a11y_hidden()
 }
 
-fn work_header(leading: impl IntoView, caption: impl IntoText) -> El {
-    row()
+fn work_header(leading: impl IntoView, caption: impl IntoText) -> impl IntoView {
+    let caption = text(caption)
         .min_h(20.0)
         .min_w(0.0)
         .align(AlignItems::Center)
-        .justify(JustifyContent::Start)
-        .gap(SPACE_2)
-        .child(leading)
-        .child(
-            text(caption)
-                .min_w(0.0)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .text_size(12.5)
-                .text_color(ColorToken::TextMuted),
-        )
+        .max_lines(1)
+        .text_overflow(TextOverflow::Ellipsis)
+        .text_size(12.5)
+        .text_color(ColorToken::TextMuted);
+    (leading, caption)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
-    use octara::runtime::{
-        ReactiveWorld,
-        graph::{delta::Changes, list::ListDelta},
+    use octara::{
+        model::input::HostReply,
+        runtime::{
+            Input, ReactiveWorld,
+            graph::{delta::Changes, list::ListDelta},
+        },
     };
+    use octara_inspect::HeadlessDriver;
     use octoii_client::DeviceId;
     use octoii_core::llm::LlmResponse;
 
@@ -684,6 +683,75 @@ mod tests {
             active_view: None,
             sender_device: DeviceId([0; 32]),
         })
+    }
+
+    #[test]
+    fn work_disclosure_retains_click_target_and_caption_through_updates() {
+        let mut driver = HeadlessDriver::default();
+        let app = driver.app_mut();
+        let failed = app.build(|b| b.signal(false)).unwrap();
+        let window = app
+            .open_window(WindowOptions::default(), move |b| {
+                let open = b.signal(false);
+                disclosure_row(
+                    b,
+                    "work-1",
+                    open.into(),
+                    dynamic_work_label(
+                        move |r| {
+                            let tone = if r.get(failed) {
+                                ColorToken::Danger
+                            } else {
+                                ColorToken::TextMuted
+                            };
+                            (icons::FILE_TEXT, tone)
+                        },
+                        move |r: &mut ReadCx<'_>| {
+                            if r.get(failed) {
+                                "read · notes.txt · Failed"
+                            } else {
+                                "read · notes.txt"
+                            }
+                        },
+                    ),
+                    |_| text("Tool result"),
+                )
+            })
+            .unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        let trigger = tree.test_ids("work-1-trigger")[0];
+        let target = tree.guard(trigger);
+        let &[_, caption, _] = tree.children(trigger) else {
+            panic!("work header should mount directly in the trigger");
+        };
+        assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(false));
+        assert!(tree.test_ids("work-1-content").is_empty());
+
+        for expanded in [true, false] {
+            app.dispatch(
+                window,
+                Input::Host(HostReply::AccessibilityAction {
+                    target,
+                    action: A11yAction::Press,
+                }),
+            )
+            .unwrap();
+            app.update(|w| w.set(failed, expanded)).unwrap();
+
+            let tree = app.runtime().window(window).unwrap().tree();
+            assert_eq!(tree.test_ids("work-1-trigger"), &[trigger]);
+            assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(expanded));
+            assert_eq!(tree.test_ids("work-1-content").len(), usize::from(expanded));
+            assert_eq!(tree.children(trigger)[1], caption);
+            assert_eq!(
+                tree.text(caption).unwrap().text.as_ref(),
+                if expanded {
+                    "read · notes.txt · Failed"
+                } else {
+                    "read · notes.txt"
+                }
+            );
+        }
     }
 
     #[test]

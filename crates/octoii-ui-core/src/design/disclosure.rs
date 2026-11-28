@@ -25,7 +25,6 @@ pub fn disclosure_row<V: IntoView + 'static>(
             .min_w(0.0)
             .align(AlignItems::Center)
             .justify(JustifyContent::Start)
-            .gap(SPACE_1 + 2.0)
             .child(header)
             .child(keyed(
                 move |r| disclosure.is_open(r),
@@ -37,6 +36,7 @@ pub fn disclosure_row<V: IntoView + 'static>(
                     };
                     icon(glyph.into())
                         .size(11.0)
+                        .ms(SPACE_1 + 2.0)
                         .shrink(0.0)
                         .text_color(ColorToken::TextMuted.alpha(0.75))
                         .a11y_hidden()

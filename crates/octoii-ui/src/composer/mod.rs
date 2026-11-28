@@ -4,6 +4,8 @@ mod attachments;
 mod controls;
 mod queue;
 
+use std::sync::Arc;
+
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::icon_button;
@@ -28,6 +30,7 @@ use crate::{
         },
     },
     theme::WELL,
+    thread::{ThreadSessions, thread_selected},
 };
 
 use self::{
@@ -38,7 +41,7 @@ use self::{
     controls::{effort_picker, environment, mode_picker, model_picker, project_picker},
 };
 
-pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>) -> El {
+pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>, sessions: ThreadSessions) -> El {
     col()
         .test_id("thread-dock")
         .w(rel(1.0))
@@ -48,6 +51,17 @@ pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>) -> El {
         .px(SPACE_6)
         .pt(SPACE_1)
         .pb(SPACE_4)
+        .child(scoped(move |b| {
+            composer(b, app, projection, sessions).style_with(move |r, style| {
+                let asking = r.with(projection, |thread| {
+                    thread
+                        .0
+                        .as_ref()
+                        .is_some_and(|thread| thread.pending_approval.is_some())
+                });
+                style.display(if asking { Display::None } else { Display::Flex })
+            })
+        }))
         .child(keyed_by(
             "approval-dock",
             move |r| {
@@ -76,7 +90,7 @@ pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>) -> El {
                     });
                     return request.map_or_else(el, |request| ask_dock(b, app, thread, request));
                 }
-                composer(b, app, projection)
+                el()
             },
         ))
 }
@@ -102,14 +116,17 @@ impl Target {
 #[derive(Clone, Copy)]
 enum Draft {
     New,
-    Selected(ReadSignal<SharedThread>),
+    Selected {
+        projection: ReadSignal<SharedThread>,
+        sessions: ThreadSessions,
+    },
 }
 
 impl Draft {
     fn target(self, w: &mut WriteCx<'_>, app: App) -> Option<Target> {
         match self {
             Self::New => Some(Target::New),
-            Self::Selected(_) => w.get(app.layout.current).map(Target::Thread),
+            Self::Selected { .. } => w.get(app.layout.current).map(Target::Thread),
         }
     }
 }
@@ -172,12 +189,24 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         )
 }
 
-fn composer(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
+fn composer(
+    b: &mut BuildCx<'_>,
+    app: App,
+    projection: ReadSignal<SharedThread>,
+    sessions: ThreadSessions,
+) -> El {
     let mode = mode_picker(b, app.composer.mode);
     col()
         .gap(SPACE_1 + 2.0)
         .child(queue::strip(b, app, projection))
-        .child(compose_box(b, app, Draft::Selected(projection)))
+        .child(compose_box(
+            b,
+            app,
+            Draft::Selected {
+                projection,
+                sessions,
+            },
+        ))
         .child(
             row()
                 .align(AlignItems::Center)
@@ -195,10 +224,10 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     let panel = PanelState::from_context(b);
     let (text, model) = match draft {
         Draft::New => (app.composer.new_thread.text, app.composer.new_thread.model),
-        Draft::Selected(_) => (app.composer.text, app.composer.model),
+        Draft::Selected { .. } => (app.composer.text, app.composer.model),
     };
     let running = b.memo(move |r| {
-        let Draft::Selected(projection) = draft else {
+        let Draft::Selected { projection, .. } = draft else {
             return false;
         };
         r.with(projection, |projection| {
@@ -215,7 +244,7 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
             r.with(text, |draft| !draft.trim().is_empty())
                 || r.with(app.composer.new_thread.files, |files| !files.is_empty())
         }
-        Draft::Selected(_) => r
+        Draft::Selected { .. } => r
             .get(app.layout.current)
             .is_some_and(|thread| has_draft(r, app, &thread)),
     });
@@ -225,7 +254,7 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
             && !r.get(app.composer.saving_effort)
             && match draft {
                 Draft::New => !r.get(app.composer.new_thread.sending),
-                Draft::Selected(projection) => {
+                Draft::Selected { projection, .. } => {
                     r.get(app.layout.current)
                         .is_some_and(|thread| !app.composer.preparing(r, &thread))
                         && r.with(projection, |projection| {
@@ -239,10 +268,10 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     });
     let chips = match draft {
         Draft::New => new_file_chips(app),
-        Draft::Selected(_) => draft_chips(b, app),
+        Draft::Selected { .. } => draft_chips(b, app),
     };
     let recall = b.signal(None::<usize>);
-    if let Draft::Selected(_) = draft {
+    if let Draft::Selected { .. } = draft {
         b.watch(
             move |r| r.get(app.layout.current),
             move |w, _, _| {
@@ -251,27 +280,46 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
         );
     }
     let controls = EditorControls {
-        draft: text,
+        draft: text.into(),
         recall,
         running,
         can_send,
     };
     let editor = match draft {
         Draft::New => editor(b, app, Target::New, None, controls).into_view(),
-        // Each draft owns its native undo, composition and completion session, even when
-        // its contents happen to match the previous draft.
-        Draft::Selected(projection) => keyed(
-            move |r| r.get(app.layout.current).unwrap_or_default(),
-            move |b, thread| {
-                editor(
-                    b,
-                    app,
-                    Target::Thread(thread.clone()),
-                    Some(projection),
-                    controls,
+        Draft::Selected {
+            projection,
+            sessions,
+        } => each(sessions.threads, move |b, thread, _| {
+            let selected = thread_selected(b, app, thread);
+            let draft = app.bind_thread_draft(b, thread);
+            let inactive_id: Arc<str> = format!("composer/{thread}").into();
+            col()
+                .min_w(0.0)
+                .style_with(move |r, style| {
+                    style.display(if r.get(selected) {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    })
+                })
+                .child(
+                    editor(
+                        b,
+                        app,
+                        Target::Thread(thread.clone()),
+                        Some(projection),
+                        EditorControls { draft, ..controls },
+                    )
+                    .test_id(move |r: &mut ReadCx<'_>| {
+                        if r.get(selected) {
+                            "composer".into()
+                        } else {
+                            Arc::clone(&inactive_id)
+                        }
+                    }),
                 )
-            },
-        ),
+        }),
     };
     let attach = attach_button(b, app, draft);
     let model_picker = model_picker(b, app, model);
@@ -417,7 +465,7 @@ impl PrimaryAction {
 
 #[derive(Clone, Copy)]
 struct EditorControls {
-    draft: Signal<String>,
+    draft: Binding<String>,
     recall: Signal<Option<usize>>,
     running: ReadSignal<bool>,
     can_send: ReadSignal<bool>,
@@ -503,7 +551,7 @@ fn editor(
 fn recall_message(
     w: &mut WriteCx<'_>,
     projection: ReadSignal<SharedThread>,
-    draft: Signal<String>,
+    draft: Binding<String>,
     recalled: Signal<Option<usize>>,
     key: Key,
 ) -> bool {

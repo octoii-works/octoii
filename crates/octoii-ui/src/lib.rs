@@ -29,8 +29,9 @@ pub use selection::{set_window_active, sync_reply_selection};
 pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefinition {
     let settings = platform.load_theme().unwrap_or_default();
     let window = window_options(&settings, ThemeVariant::Light);
+    let splitter_width = if window.touch { 44.0 } else { 7.0 };
     AppDefinition::new().window(WindowDefinition::new(window, move |b| {
-        shell::root(b, runtime, platform, settings)
+        shell::root(b, runtime, platform, settings, splitter_width)
     }))
 }
 

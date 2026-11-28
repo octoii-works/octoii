@@ -357,6 +357,7 @@ async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive(
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Long transcript", None).await;
         let other = create_thread(&runtime, &model, "Other transcript", None).await;
+        let third = create_thread(&runtime, &model, "Third transcript", None).await;
         runtime.open_thread(&thread).await.unwrap();
         let store = runtime.reactive();
         let source = Source::Thread(thread.clone());
@@ -415,13 +416,23 @@ async fn transcript_pages_by_turn_and_keeps_its_position_as_new_messages_arrive(
             node(tree, "thread-back-to-bottom").is_none() && node(tree, "thread-row-29").is_some()
         })
         .await;
+        ui.wheel_transcript(-300.0);
+        let transcript = ui.node("thread-transcript");
+        assert!(ui.has("thread-back-to-bottom"));
         ui.press(&sidebar_id(&other));
         ui.wait_for_title("Other transcript").await;
         assert!(!ui.has("thread-load-earlier"));
+        ui.press(&sidebar_id(&third));
+        ui.wait_for_title("Third transcript").await;
         ui.press(&sidebar_id(&thread));
-        ui.wait_for_node("thread-row-29").await;
-        assert!(has_text(&ui.snapshot(), "Load earlier turns · 17 earlier"));
-        assert!(!ui.has("thread-row-17"));
+        ui.wait_for_title("Long transcript").await;
+        assert_eq!(ui.node("thread-transcript").target, transcript.target);
+        assert_eq!(
+            ui.node("thread-transcript").scroll_offset,
+            transcript.scroll_offset
+        );
+        assert!(has_text(&ui.snapshot(), "Load earlier turns · 4 earlier"));
+        assert!(ui.has("thread-back-to-bottom"));
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -851,6 +862,18 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.expect_browser_command("panel-browser-find-close", WebViewCommand::ClearFind);
         assert!(!ui.has("panel-browser-find-query"));
 
+        let split_width = ui.width("panel-browser-native");
+        ui.press("panel-fill");
+        assert_eq!(ui.node("panel-browser-native").target.node(), Some(native));
+        assert!(ui.width("panel-browser-native") > split_width);
+        ui.press("panel-fill");
+        assert_eq!(ui.width("panel-browser-native"), split_width);
+
+        ui.press("panel-hide");
+        assert!(!ui.runtime_window().tree().is_live(native));
+        ui.press("thread-panel-toggle");
+        assert_ne!(ui.node("panel-browser-native").target.node(), Some(native));
+
         ui.close();
         runtime.shutdown().await.unwrap();
     })
@@ -1140,13 +1163,31 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(ui.has("panel-tab-files"));
         assert!(ui.has("panel-changes"));
 
+        let sidebar_width = ui.width("sidebar");
+        let conversation = ui.node("conversation").target.node().unwrap();
+        let splitter = ui.node("panel-splitter").target;
         let split_width = ui.width("right-panel");
-        assert!(ui.has("conversation"));
+        assert_eq!(ui.width("panel-splitter"), 7.0);
+        assert_eq!(
+            ui.width("conversation"),
+            SCREEN_WIDE.width - sidebar_width - 7.0 - split_width
+        );
+        ui.act(
+            splitter,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
+        ui.key(Key::Left, Modifiers::empty());
+        assert_eq!(ui.width("right-panel"), split_width + 8.0);
+        ui.key(Key::Right, Modifiers::empty());
+        assert_eq!(ui.width("right-panel"), split_width);
         ui.press("panel-fill");
         assert!(!ui.has("conversation"));
-        assert!(ui.width("right-panel") > split_width);
+        assert!(!ui.has("panel-splitter"));
+        assert_eq!(ui.width("right-panel"), SCREEN_WIDE.width - sidebar_width);
         ui.press("panel-fill");
-        assert!(ui.has("conversation"));
+        assert_eq!(ui.node("conversation").target.node(), Some(conversation));
         assert_eq!(ui.width("right-panel"), split_width);
 
         ui.press("panel-tab-files");
@@ -1763,6 +1804,10 @@ impl Ui {
         let mut failures = Vec::new();
         let mut clipped = Vec::new();
         let mut blocked_by_modal = 0;
+        let mut parked = 0;
+        let visible = |name| tree.test_ids(name).iter().any(|&node| tree.is_shown(node));
+        let draft_covered = visible("ask-dock") || visible("new-thread-page");
+        let workspace_covered = visible("right-panel") && !visible("conversation");
         for finding in findings {
             let id = finding.node.node().unwrap();
             let source = tree
@@ -1787,10 +1832,28 @@ impl Ui {
                 blocked_by_modal += 1;
                 continue;
             }
+            // A retained conversation keeps its authored tab stops. Octara reports them even
+            // while their branch is parked; the runtime must still exclude them from focus.
+            if finding.code == codes::DEAD_FOCUS_TARGET.id
+                && !tree.is_shown(id)
+                && !tree.is_focusable(id)
+                && tree.focus() != Some(id)
+                && std::iter::successors(Some(id), |&node| tree.physical_parent(node))
+                    .filter_map(|node| tree.provenance(node)?.test_id.as_deref())
+                    .any(|name| {
+                        name.starts_with("composer/")
+                            || name.starts_with("thread-transcript/")
+                            || (draft_covered && name == "thread-dock")
+                            || (workspace_covered && name == "conversation")
+                    })
+            {
+                parked += 1;
+                continue;
+            }
             failures.push((source, finding));
         }
         println!(
-            "Octara audit {scene}: {} clipped, {blocked_by_modal} outside modal",
+            "Octara audit {scene}: {} clipped, {blocked_by_modal} outside modal, {parked} parked",
             clipped.len()
         );
         if !clipped.is_empty() {

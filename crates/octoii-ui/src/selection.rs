@@ -38,6 +38,32 @@ impl Selection {
         w.set_if_changed(self.0, None);
     }
 
+    pub(crate) fn clear_on_scroll(
+        self,
+        b: &mut BuildCx<'_>,
+        thread: &str,
+        selected: ReadSignal<bool>,
+        offset: Signal<Vec2>,
+    ) {
+        let thread = thread.to_owned();
+        b.watch(
+            move |r| {
+                (r.get(selected)
+                    && r.with(self.0, |quote| {
+                        quote
+                            .as_ref()
+                            .is_some_and(|quote| quote.thread.as_ref() == thread)
+                    }))
+                .then(|| r.get(offset))
+            },
+            move |w, position, previous| {
+                if position.is_some() && previous.is_some_and(Option::is_some) {
+                    self.clear(w);
+                }
+            },
+        );
+    }
+
     pub(crate) fn toolbar(self, app: App) -> View {
         let quote = self.0;
         show(

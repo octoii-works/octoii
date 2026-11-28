@@ -192,7 +192,7 @@ pub(super) fn new_file_chips(app: App) -> El {
 
 pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     let open = b.signal(false);
-    if let Draft::Selected(_) = draft {
+    if let Draft::Selected { .. } = draft {
         b.watch(
             move |r| r.get(app.layout.current),
             move |w, _, _| {

@@ -5,7 +5,10 @@ use octoii_ui_core::live;
 use octoii_ui_views::panel::PanelState;
 mod inbox;
 mod message;
+mod sessions;
 mod work;
+
+pub(crate) use sessions::{ThreadSessions, thread_selected};
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -31,10 +34,10 @@ use crate::{
     details, panel, views,
 };
 
-pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
+pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>) -> El {
     let panel = PanelState::from_context(b);
-    let geometry = b.signal(None::<LayoutBox>);
-    let wide = b.memo(move |r| r.get(geometry).is_some_and(|layout| layout.rect.w >= 832.0));
+    let sessions = ThreadSessions::bind(b, app);
+    let wide = b.memo(move |r| r.get(width) >= 832.0);
     let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
     let projection = b.memo(move |r| {
         SharedThread(
@@ -60,7 +63,6 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
     );
     col()
         .test_id("conversation")
-        .observe_geometry(geometry)
         .min_w(0.0)
         .min_h(0.0)
         .grow(1.0)
@@ -80,12 +82,25 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App) -> El {
             move |b| composer::new_thread(b, app),
         ))
         .child(show(
-            move |r| r.get(selected),
-            move |_| thread_body(app, projection, can_float),
+            move |r| r.len(sessions.threads) > 0,
+            move |_| {
+                thread_body(app, projection, can_float, sessions).style_with(move |r, style| {
+                    style.display(if r.get(selected) {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    })
+                })
+            },
         ))
 }
 
-fn thread_body(app: App, projection: ReadSignal<SharedThread>, can_float: ReadSignal<bool>) -> El {
+fn thread_body(
+    app: App,
+    projection: ReadSignal<SharedThread>,
+    can_float: ReadSignal<bool>,
+    sessions: ThreadSessions,
+) -> El {
     row()
         .grow(1.0)
         .basis(0.0)
@@ -97,23 +112,40 @@ fn thread_body(app: App, projection: ReadSignal<SharedThread>, can_float: ReadSi
                 .basis(0.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .child(keyed(
-                    move |r| r.get(app.layout.current).unwrap_or_default(),
-                    move |b, id| {
-                        let thread = b.row_signal(app.data.threads, id.clone());
-                        let projection =
-                            b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
-                        octoii_ui_views::provide_prose(b, app, id);
-                        View::fragment([
-                            transcript(b, app, id, projection),
-                            transcript_width(
-                                col().min_h(0.0).child(cards::inline_peek(b, app, id)),
-                                app,
-                            ),
-                        ])
-                    },
-                ))
-                .child(composer::dock(app, projection)),
+                .child(each(sessions.threads, move |b, id, _| {
+                    let selected = thread_selected(b, app, id);
+                    let thread = b.row_signal(app.data.threads, id.clone());
+                    let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
+                    octoii_ui_views::provide_prose(b, app, id);
+                    let peek_thread = id.clone();
+                    col()
+                        .grow(1.0)
+                        .basis(0.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .style_with(move |r, style| {
+                            style.display(if r.get(selected) {
+                                Display::Flex
+                            } else {
+                                Display::None
+                            })
+                        })
+                        .child(transcript(b, app, id, projection, selected, sessions))
+                        .child(show(
+                            move |r| r.get(selected),
+                            move |b| {
+                                transcript_width(
+                                    col().min_h(0.0).child(cards::inline_peek(
+                                        b,
+                                        app,
+                                        &peek_thread,
+                                    )),
+                                    app,
+                                )
+                            },
+                        ))
+                }))
+                .child(composer::dock(app, projection, sessions)),
         )
         .child(show(
             move |r| r.get(can_float) && r.get(app.layout.details_float),
@@ -481,9 +513,22 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 pub(crate) const TRANSCRIPT: &str = "thread-transcript";
-const REVEAL_EARLIER: &str = "transcript.reveal-earlier";
 
-fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<SharedThread>) -> El {
+#[derive(Clone, Copy, PartialEq)]
+enum ReadingPosition {
+    Tail,
+    NearTail,
+    History,
+}
+
+fn transcript(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    projection: ReadSignal<SharedThread>,
+    selected: ReadSignal<bool>,
+    sessions: ThreadSessions,
+) -> El {
     let list = b.list::<u64, work::TimelineRow>();
     let hidden = b.signal(0usize);
     let anchor = b.signal(None::<u64>);
@@ -496,27 +541,42 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     let scroll = b.signal(Vec2::default());
     let viewport = b.signal(None::<LayoutBox>);
     let tail = b.signal(None::<LayoutBox>);
-    let away = b.memo(move |r| {
-        let (Some(viewport), Some(tail)) = (r.get(viewport), r.get(tail)) else {
-            return false;
-        };
-        tail.rect.bottom() - r.get(scroll).y - viewport.rect.h > 32.0
+    let paged = b.signal(false);
+    let position = b.memo(move |r| {
+        if !r.get(selected) {
+            return None;
+        }
+        let viewport = r.get(viewport)?;
+        let tail = r.get(tail)?;
+        let distance = tail.rect.bottom() - r.get(scroll).y - viewport.rect.h;
+        Some(if distance > 32.0 {
+            ReadingPosition::History
+        } else if distance + SPACE_4 > 0.0 {
+            ReadingPosition::NearTail
+        } else {
+            ReadingPosition::Tail
+        })
     });
+    let reading_thread = id.to_owned();
     b.watch(
-        move |r| r.get(scroll),
-        move |w, _, previous| {
-            if previous.is_some() {
-                selection.clear(w);
-            }
+        move |r| Some(r.get(position)? != ReadingPosition::Tail || r.get(paged)),
+        move |w, keep, _| match keep {
+            Some(true) => sessions.keep_reading(w, &reading_thread),
+            Some(false) => sessions.release_reading(w, &reading_thread),
+            None => {}
         },
     );
+    selection.clear_on_scroll(b, id, selected, scroll);
     b.watch(
         move |r| {
-            r.with(projection, |state| {
-                state.0.as_deref().map(SharedEvents::from)
+            r.get(selected).then(|| {
+                r.with(projection, |state| {
+                    state.0.as_deref().map(SharedEvents::from)
+                })
             })
         },
         move |w, state, _| {
+            let Some(state) = state else { return };
             let mut history = cache.borrow_mut();
             let events = state.as_ref().map(|state| &state.events);
             let revision = state.as_ref().map_or(0, |state| state.revision);
@@ -533,9 +593,19 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
     let now = details::now(b, app, &id);
     let summary = turn_changes(b, app, &id, projection);
     let inbox = b.memo(move |r| inbox::HostInbox::read(r, app, &inbox_id, projection));
+    let port: Arc<str> = format!("{TRANSCRIPT}/{id}").into();
+    let inactive_test_id = Arc::clone(&port);
+    let reveal_port = Arc::clone(&port);
+    let reveal: Arc<str> = format!("transcript.reveal/{id}").into();
     let transcript = col()
-        .test_id(TRANSCRIPT)
-        .id(TRANSCRIPT)
+        .test_id(move |r: &mut ReadCx<'_>| {
+            if r.get(selected) {
+                TRANSCRIPT.into()
+            } else {
+                Arc::clone(&inactive_test_id)
+            }
+        })
+        .id(Arc::clone(&port))
         .label("Transcript")
         .grow(1.0)
         .basis(0.0)
@@ -549,18 +619,18 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .maintain_scroll_anchor(true)
         .scroll_dismisses_keyboard(ScrollDismissesKeyboard::Interactively)
         .observe_scroll(scroll)
-        .observe_geometry(viewport)
         .selectable(true)
-        .on_command(REVEAL_EARLIER, move |w| {
+        .on_command(Arc::clone(&reveal), move |w| {
             if let Some(key) = w.get(anchor) {
                 w.set(anchor, None);
-                w.reveal_row(TRANSCRIPT, key);
+                w.reveal_row(&reveal_port, key);
             }
         })
         .child(show(
             move |r| r.get(hidden) > 0,
             move |_| {
                 let history = Rc::clone(&history);
+                let reveal = Arc::clone(&reveal);
                 button_part(
                     row()
                         .gap(SPACE_2)
@@ -580,10 +650,11 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
                 .on_press(move |w| {
                     let mut history = history.borrow_mut();
                     if let Some(key) = history.load_earlier(|edit| edit.apply(w, list)) {
+                        w.set_if_changed(paged, true);
                         w.set(hidden, history.hidden_turns());
                         w.set(anchor, Some(key));
                         // Reveal the newly loaded preceding turn right above the reader's position.
-                        w.request_command_after_commit(REVEAL_EARLIER);
+                        w.request_command_after_commit(&reveal);
                     }
                 })
             },
@@ -656,18 +727,19 @@ fn transcript(b: &mut BuildCx<'_>, app: App, id: &str, projection: ReadSignal<Sh
         .child(el().h(1.0).shrink(0.0).observe_geometry(tail).a11y_hidden());
     col()
         .position(Position::Relative)
+        .observe_geometry(viewport)
         .grow(1.0)
         .basis(0.0)
         .min_h(0.0)
         .min_w(0.0)
         .child(transcript)
         .child(show(
-            move |r| r.get(away),
-            move |_| bottom_pill(app, streaming),
+            move |r| r.get(position) == Some(ReadingPosition::History),
+            move |_| bottom_pill(app, streaming, Arc::clone(&port)),
         ))
 }
 
-fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
+fn bottom_pill(app: App, streaming: Memo<bool>, port: Arc<str>) -> El {
     row()
         .position(Position::Absolute)
         .bottom(11.0)
@@ -688,7 +760,7 @@ fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
             .test_id("thread-back-to-bottom")
             .pointer_events(true)
             .rounded(Radius::Full)
-            .on_press(|w| w.scroll_to_end(TRANSCRIPT)),
+            .on_press(move |w| w.scroll_to_end(&port)),
         )
 }
 

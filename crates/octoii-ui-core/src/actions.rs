@@ -41,7 +41,7 @@ impl App {
             return;
         }
         w.set_if_changed(self.layout.settings_open, false);
-        w.set(self.layout.section, section);
+        w.set_if_changed(self.layout.section, section);
         if section != Section::Thread {
             w.set(self.layout.panel_open, false);
         }
@@ -54,6 +54,9 @@ impl App {
         if let Some(thread) = w.get(self.layout.current) {
             let draft = w.get(self.composer.text);
             w.mutate(self.composer.saved, |drafts| {
+                if draft.is_empty() {
+                    return drafts.remove(&thread).is_some();
+                }
                 if drafts.get(&thread) == Some(&draft) {
                     return false;
                 }
@@ -61,6 +64,37 @@ impl App {
                 true
             });
         }
+    }
+
+    pub fn with_thread_draft<R>(
+        &self,
+        r: &mut ReadCx<'_>,
+        thread: &str,
+        read: impl FnOnce(&str) -> R,
+    ) -> R {
+        if r.with(self.layout.current, |id| id.as_deref() == Some(thread)) {
+            r.with(self.composer.text, |draft| read(draft))
+        } else {
+            r.with(self.composer.saved, |drafts| {
+                read(drafts.get(thread).map_or("", String::as_str))
+            })
+        }
+    }
+
+    pub fn bind_thread_draft(&self, b: &mut BuildCx<'_>, thread: &str) -> Binding<String> {
+        let app = *self;
+        let read_thread = thread.to_owned();
+        let write_thread = thread.to_owned();
+        b.binding(
+            move |r| app.with_thread_draft(r, &read_thread, str::to_owned),
+            move |w, draft| {
+                if w.with(app.layout.current, |id| {
+                    id.as_deref() == Some(&write_thread)
+                }) {
+                    w.set_if_changed(app.composer.text, draft);
+                }
+            },
+        )
     }
 
     pub fn begin_new(&self, w: &mut WriteCx<'_>) {
@@ -96,7 +130,7 @@ impl App {
                 drafts.get(id).cloned().unwrap_or_default()
             })
         });
-        w.set(self.composer.text, draft);
+        w.set_if_changed(self.composer.text, draft);
         w.set_if_changed(self.layout.peek, None);
         w.set_if_changed(self.activity.resolved_approval, None);
         w.set(self.layout.current, Some(id.to_owned()));
@@ -123,9 +157,9 @@ impl App {
                 if w.get(app.layout.current).as_deref() == Some(&id)
                     && let Some(meta) = meta
                 {
-                    w.set(app.composer.model, meta.model);
-                    w.set(app.composer.mode, meta.mode);
-                    w.set(app.composer.workspace, meta.workspace_id);
+                    w.set_if_changed(app.composer.model, meta.model);
+                    w.set_if_changed(app.composer.mode, meta.mode);
+                    w.set_if_changed(app.composer.workspace, meta.workspace_id);
                 }
             },
         );

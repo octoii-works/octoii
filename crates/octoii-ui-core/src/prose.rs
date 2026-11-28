@@ -7,9 +7,9 @@ use std::{
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_markdown::{
-    CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
+    Block, CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
     LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,
-    StreamingEffects, TextRecognizer, default_directive,
+    StreamingEffects, TextRecognizer, default_directive, default_paragraph,
 };
 use octoii_core::view::{
     CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor, ViewEvidence, ViewKind, ViewRef,
@@ -245,6 +245,18 @@ impl MarkdownRenderer for ProseRenderer {
         }
     }
 
+    fn render_paragraph(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        if matches!(self.source, ProseSource::Static)
+            && let Some(ast) = b.read(|r| block.read(r))
+            && let Some(plain) = plain_paragraph(&ast)
+        {
+            // Committed source is immutable within this document. Keep its block keys for
+            // selection and source copy while the paragraph inherits the document's theme.
+            return text(plain).role(Role::Paragraph);
+        }
+        default_paragraph(b, block)
+    }
+
     fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
         let app = self.presentation.app;
         match self.source {
@@ -283,6 +295,14 @@ impl MarkdownRenderer for ProseRenderer {
             }
         }
     }
+}
+
+fn plain_paragraph(block: &Block) -> Option<&str> {
+    let Kind::Paragraph(inline) = &block.kind else {
+        return None;
+    };
+    (inline.styles.is_empty() && WORKSPACE_PATHS.recognize(&inline.text).is_empty())
+        .then_some(&inline.text)
 }
 
 fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<CardRef> {
@@ -480,6 +500,25 @@ fn decode_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_paragraph_keeps_formatting_and_link_actions_on_the_markdown_path() {
+        let mut document = octara_markdown::DocumentStore::new(false, parse_options());
+        for (source, expected) in [
+            ("Review the result.\n\n", Some("Review the result.")),
+            ("See src/lib.rs:42.", None),
+            ("[Review](octoii-view://review)", None),
+            ("Review **all** results.", None),
+            ("Formula $x^2$.", None),
+            ("Read ||spoiler|| first.", None),
+        ] {
+            document.update(source);
+            let [block] = document.blocks() else {
+                panic!("expected a paragraph for {source:?}");
+            };
+            assert_eq!(plain_paragraph(block), expected, "{source}");
+        }
+    }
 
     #[test]
     fn workspace_file_links_decode_paths_and_select_lines() {

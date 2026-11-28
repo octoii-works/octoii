@@ -3,6 +3,59 @@ use octara::model::semantics::TextPosition;
 use octoii_core::schema::{STATE, decode};
 
 #[tokio::test]
+async fn returning_to_a_thread_keeps_its_editor_cursor_and_draft() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let first = create_thread(&runtime, &model, "First draft", None).await;
+        let second = create_thread(&runtime, &model, "Second draft", None).await;
+        let third = create_thread(&runtime, &model, "Third draft", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+
+        ui.press(&sidebar_id(&first));
+        ui.wait_for_title("First draft").await;
+        ui.replace_text("composer", "alpha beta");
+        ui.select_editor(9);
+        let first_editor = ui.snapshot().editor.unwrap();
+        assert_eq!(first_editor.selection, Some((9, 9)));
+
+        ui.press(&sidebar_id(&second));
+        ui.wait_for_title("Second draft").await;
+        ui.replace_text("composer", "second draft");
+        ui.press(&sidebar_id(&third));
+        ui.wait_for_title("Third draft").await;
+        ui.key(Key::Char('l'), Modifiers::META);
+        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some(""));
+        ui.audit("retained thread editors");
+
+        ui.press(&sidebar_id(&first));
+        ui.wait_for_title("First draft").await;
+        ui.key(Key::Char('l'), Modifiers::META);
+        let restored = ui.snapshot().editor.unwrap();
+        assert_eq!(restored.session.node, first_editor.session.node);
+        assert_eq!(restored.selection, first_editor.selection);
+        assert_eq!(restored.value.as_deref(), Some("alpha beta"));
+        ui.text("!");
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("alpha bet!a")
+        );
+
+        ui.press(&sidebar_id(&second));
+        ui.wait_for_title("Second draft").await;
+        ui.key(Key::Char('l'), Modifiers::META);
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("second draft")
+        );
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn branch_toolbar_switches_the_workspace_without_discarding_edits() {
     let (models, model) = fixture_models(mock([]));
     with_daemon(models, move |profile| async move {

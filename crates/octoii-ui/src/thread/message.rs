@@ -35,7 +35,7 @@ pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<Timeline
         Work,
     }
 
-    let thread = thread.to_owned();
+    let thread: Arc<str> = Arc::from(thread);
     col()
         .test_id(format!("thread-row-{seq}"))
         .w(rel(1.0))
@@ -50,15 +50,15 @@ pub(super) fn entry(app: App, thread: &str, seq: u64, source: RowSignal<Timeline
                 })
             },
             move |b, content| match content {
-                Some(Content::Event(event)) => event_view(b, app, &thread, seq, event.0.as_ref()),
+                Some(Content::Event(event)) => event_view(b, app, &thread, seq, event),
                 Some(Content::Work) => work::work(b, app, &thread, seq, source),
                 _ => el(),
             },
         ))
 }
 
-fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &ThreadEvent) -> El {
-    match event {
+fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event: &EventRow) -> El {
+    match event.0.as_ref() {
         ThreadEvent::UserMessage { parts, .. } => user_message()
             .test_id(format!("user-message-{seq}"))
             .children(parts.iter().enumerate().map(|(index, part)| match part {
@@ -73,32 +73,40 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
                 }
             })),
         ThreadEvent::AssistantTurn(reply) => {
-            let mut body = col()
+            let id = format!("assistant-message-{seq}");
+            if reply.reasoning.as_ref().is_none_or(String::is_empty) {
+                return assistant_reply(b, thread, seq, &reply.text)
+                    .w(rel(1.0))
+                    .test_id(id);
+            }
+
+            let event = event.0.clone();
+            let open = b.signal(false);
+            let body = col()
                 .w(rel(1.0))
                 .gap(SPACE_2)
                 .min_w(0.0)
-                .test_id(format!("assistant-message-{seq}"));
-            if let Some(reasoning) = reply.reasoning.as_ref().filter(|text| !text.is_empty()) {
-                let reasoning = reasoning.clone();
-                let open = b.signal(false);
-                body = body.child(disclosure_row(
+                .test_id(id)
+                .child(disclosure_row(
                     b,
                     &format!("reasoning-{seq}"),
                     open.into(),
                     work_label(icons::BRAIN, ColorToken::TextMuted, "Thought"),
                     move |b| {
-                        disclosure_branch(markdown(b, &reasoning).text_color(ColorToken::TextMuted))
+                        let ThreadEvent::AssistantTurn(reply) = event.as_ref() else {
+                            unreachable!("reasoning belongs to an assistant turn");
+                        };
+                        disclosure_branch(
+                            markdown(b, reply.reasoning.as_deref().unwrap_or_default())
+                                .text_color(ColorToken::TextMuted),
+                        )
                     },
                 ));
+            if reply.text.is_empty() {
+                body
+            } else {
+                body.child(assistant_reply(b, thread, seq, &reply.text))
             }
-            if !reply.text.is_empty() {
-                b.provide(crate::selection::ReplySource {
-                    thread: Arc::from(thread),
-                    sequence: Some(seq),
-                });
-                body = body.child(markdown(b, &reply.text));
-            }
-            body
         }
         ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => row()
             .w(rel(1.0))
@@ -150,6 +158,14 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, event: &Thr
         }
         _ => el(),
     }
+}
+
+fn assistant_reply(b: &mut BuildCx<'_>, thread: &Arc<str>, seq: u64, source: &str) -> El {
+    b.provide(crate::selection::ReplySource {
+        thread: thread.clone(),
+        sequence: Some(seq),
+    });
+    markdown(b, source)
 }
 
 fn user_message() -> El {
