@@ -33,14 +33,12 @@ pub(super) fn thread_row(
     id: &str,
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
-    visible: ReadSignal<bool>,
 ) -> El {
     let summary = b.row_signal(app.data.summaries, id.to_owned());
     let press = id.to_owned();
     let selected = id.to_owned();
     let status_id = id.to_owned();
     let unread_id = id.to_owned();
-    let visual_id = id.to_owned();
     let status = b.memo(move |r| {
         if r.try_with(summary, |thread| thread.archived)
             .unwrap_or_default()
@@ -115,11 +113,8 @@ pub(super) fn thread_row(
         .text_size(13.0)
         .text_weight(400)
         .text_color(ColorToken::TextMuted)
-        .child(show(
-            move |r| r.get(visible),
-            move |b| thread_content(b, app, &visual_id, summary, status, now, projects),
-        ));
-    thread_actions(b, app, id, summary, trigger, visible)
+        .child(thread_content(b, app, id, summary, status, now, projects));
+    thread_actions(b, app, id, summary, trigger)
 }
 
 fn thread_content(
@@ -397,7 +392,6 @@ fn thread_actions(
     id: &str,
     summary: RowSignal<ThreadSummary>,
     trigger: El,
-    visible: ReadSignal<bool>,
 ) -> El {
     let actions_id = format!("sidebar-thread-actions-{id}");
     let trigger_id = format!("sidebar-thread-{id}");
@@ -451,10 +445,7 @@ fn thread_actions(
         .align(AlignItems::Center)
         .min_w(0.0)
         .child(trigger)
-        .child(show(
-            move |r| r.get(visible),
-            move |_| thread_action_slot(actions_id.clone(), focused, anchor),
-        ))
+        .child(thread_action_slot(actions_id, focused, anchor))
 }
 
 fn thread_action_slot(id: String, focused: Signal<bool>, anchor: Signal<Option<MenuAnchor>>) -> El {

@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use clap::Parser;
@@ -65,6 +65,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         application,
         WindowHooks {
             memory,
+            carets: octoii_ui::DraftCarets::default(),
             selection: None,
             activation: None,
         },
@@ -130,7 +131,8 @@ const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 struct WindowMemory {
     directory: PathBuf,
     last_state: Option<RestartState>,
-    pending: Option<(RestartState, Instant)>,
+    pending: Option<(RestartState, Duration)>,
+    wake_at: Option<Duration>,
 }
 
 impl WindowMemory {
@@ -139,6 +141,7 @@ impl WindowMemory {
             directory,
             last_state: None,
             pending: None,
+            wake_at: None,
         };
         let path = memory.path();
         match fs::read(&path).and_then(|bytes| {
@@ -177,6 +180,44 @@ impl WindowMemory {
         }
         self.last_state = Some(state);
     }
+
+    fn observe(&mut self, app: &mut App) -> Result<(), ShellError> {
+        let now = app.runtime().now();
+        let has_position = app
+            .runtime()
+            .windows()
+            .next()
+            .is_some_and(|(_, window)| window.window_geometry().position.is_some());
+        if has_position {
+            let state = app.export_persisted();
+            let current = self
+                .pending
+                .as_ref()
+                .map(|(state, _)| state)
+                .or(self.last_state.as_ref());
+            if !state.window_geometry.is_empty() && current != Some(&state) {
+                self.pending = Some((state, now + WINDOW_SAVE_DEBOUNCE));
+            }
+        }
+        let Some((_, deadline)) = self.pending.as_ref() else {
+            return Ok(());
+        };
+        let deadline = *deadline;
+        if deadline <= now {
+            self.flush_pending();
+        } else if self.wake_at.is_none_or(|wake| wake <= now) {
+            // Use the Octara clock so geometry writes can wait while input hooks stay responsive.
+            app.runtime_mut()
+                .build(|build| {
+                    build.spawn("Save window state", move |task| async move {
+                        task.sleep_until(deadline).await;
+                    });
+                })
+                .map_err(|error| ShellError(error.to_string()))?;
+            self.wake_at = Some(deadline);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for WindowMemory {
@@ -187,12 +228,14 @@ impl Drop for WindowMemory {
 
 struct WindowHooks {
     memory: Option<WindowMemory>,
+    carets: octoii_ui::DraftCarets,
     selection: Option<WindowId>,
     activation: Option<(WindowId, bool)>,
 }
 
 impl ShellHook for WindowHooks {
-    fn before_input(&mut self, _app: &App, window: WindowId, input: &Input) {
+    fn before_input(&mut self, app: &App, window: WindowId, input: &Input) {
+        self.carets.before_input(app, window, input);
         match input {
             Input::Interaction(InteractionEvent::PointerUp { .. } | InteractionEvent::Key(_))
             | Input::Host(HostReply::DocumentSelection { .. }) => {
@@ -208,7 +251,7 @@ impl ShellHook for WindowHooks {
     fn tick(
         &mut self,
         app: &mut App,
-        presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+        _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
     ) -> Result<Option<Duration>, ShellError> {
         if let Some((window, active)) = self.activation.take() {
             octoii_ui::set_window_active(app, window, active)
@@ -218,43 +261,14 @@ impl ShellHook for WindowHooks {
             octoii_ui::sync_reply_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
-        self.memory
-            .as_mut()
-            .map_or(Ok(None), |memory| memory.tick(app, presented))
-    }
-}
-
-impl ShellHook for WindowMemory {
-    fn tick(
-        &mut self,
-        app: &mut App,
-        _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
-    ) -> Result<Option<Duration>, ShellError> {
-        let now = Instant::now();
-        let has_position = app
-            .runtime()
-            .windows()
-            .next()
-            .is_some_and(|(_, window)| window.window_geometry().position.is_some());
-        if has_position {
-            let state = app.export_persisted();
-            let current = self
-                .pending
-                .as_ref()
-                .map(|(state, _)| state)
-                .or(self.last_state.as_ref());
-            if !state.window_geometry.is_empty() && current != Some(&state) {
-                self.pending = Some((state, now));
-                return Ok(Some(WINDOW_SAVE_DEBOUNCE));
-            }
+        let windows: Vec<_> = app.runtime().windows().map(|(&id, _)| id).collect();
+        for window in windows {
+            self.carets
+                .sync(app, window)
+                .map_err(|error| ShellError(error.to_string()))?;
         }
-        if let Some((_, updated_at)) = &self.pending {
-            let elapsed = now.saturating_duration_since(*updated_at);
-            if elapsed >= WINDOW_SAVE_DEBOUNCE {
-                self.flush_pending();
-            } else {
-                return Ok(Some(WINDOW_SAVE_DEBOUNCE - elapsed));
-            }
+        if let Some(memory) = &mut self.memory {
+            memory.observe(app)?;
         }
         Ok(None)
     }
@@ -334,6 +348,77 @@ fn daemon_executable(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    use octara::{
+        WindowDefinition,
+        prelude::{WindowOptions, el, point},
+    };
+    use octara_inspect::driver::HeadlessDriver;
+
+    #[test]
+    fn window_memory_saves_the_latest_geometry_after_the_debounce() {
+        const KEY: &str = "window-memory";
+        let directory = tempfile::tempdir().unwrap();
+        let mut memory = WindowMemory::open(directory.path().to_owned());
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(AppDefinition::new().window(WindowDefinition::new(
+                WindowOptions {
+                    persistence_key: Some(KEY.into()),
+                    ..WindowOptions::default()
+                },
+                |_| el(),
+            )))
+            .unwrap()[0];
+        let initial = driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .window_geometry();
+        let start = driver.app().runtime().now();
+        driver
+            .dispatch(
+                window,
+                Input::Host(HostReply::GeometryChanged(octara::WindowGeometry {
+                    position: Some(point(16.0, 32.0)),
+                    ..initial
+                })),
+            )
+            .unwrap();
+        memory.observe(driver.app_mut()).unwrap();
+        assert_eq!(
+            driver.app().runtime().next_deadline(),
+            Some(start + WINDOW_SAVE_DEBOUNCE)
+        );
+
+        let second = start + Duration::from_millis(100);
+        driver.advance_to(second).unwrap();
+        let position = point(48.0, 64.0);
+        driver
+            .dispatch(
+                window,
+                Input::Host(HostReply::GeometryChanged(octara::WindowGeometry {
+                    position: Some(position),
+                    ..initial
+                })),
+            )
+            .unwrap();
+        memory.observe(driver.app_mut()).unwrap();
+        driver.advance_to(start + WINDOW_SAVE_DEBOUNCE).unwrap();
+        memory.observe(driver.app_mut()).unwrap();
+        assert!(!memory.path().exists());
+        assert_eq!(
+            driver.app().runtime().next_deadline(),
+            Some(second + WINDOW_SAVE_DEBOUNCE)
+        );
+
+        driver.advance_to(second + WINDOW_SAVE_DEBOUNCE).unwrap();
+        memory.observe(driver.app_mut()).unwrap();
+        let state: RestartState =
+            serde_json::from_slice(&fs::read(memory.path()).unwrap()).unwrap();
+        assert_eq!(state.window_geometry[KEY].position, Some(position));
+    }
 
     #[test]
     fn explicit_daemon_accepts_executables_with_spaces() {

@@ -7,11 +7,20 @@ mod files;
 mod surface;
 mod terminal;
 
-use std::{collections::BTreeMap, fmt, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    future::Future,
+    hash::Hash,
+    sync::Arc,
+};
 
 use octara::{
     prelude::*,
-    runtime::task::{AsyncMemo, AsyncState},
+    runtime::{
+        ScopedState,
+        task::{AsyncMemo, AsyncState},
+    },
 };
 use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button};
 use octara_markdown::{MarkdownConfig, markdown_with};
@@ -279,6 +288,94 @@ pub(super) fn viewport() -> El {
         .min_w(0)
         .min_h(0)
         .overflow_y(Overflow::Scroll)
+}
+
+fn source_viewport(body: El) -> El {
+    body.contain_strict()
+        .scroll_policy(ScrollPolicy {
+            axes: ScrollAxes::Both,
+            anchor: ScrollAnchorPolicy::MaintainFirstVisible,
+            ..ScrollPolicy::default()
+        })
+        .selectable(true)
+}
+
+fn code_rows<K, T>(cache: ExtentCache<K>) -> VirtualOptions<K, T> {
+    VirtualOptions {
+        estimated_row_height: 23.0,
+        ..VirtualOptions::default()
+    }
+    .extent_cache(cache)
+}
+
+fn source_row_text(plain: impl Into<String>) -> VirtualRowText {
+    VirtualRowText {
+        plain: plain.into(),
+        markdown: None,
+    }
+}
+
+struct ScrollBookmark<K, D = ()>(ScopedState<HashMap<D, ExtentPosition<K>>>);
+
+impl<K, D> Clone for ScrollBookmark<K, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, D> Copy for ScrollBookmark<K, D> {}
+
+impl<K: Clone + Eq + Hash + 'static, D: Clone + Eq + Hash + 'static> ScrollBookmark<K, D> {
+    fn new(b: &mut BuildCx<'_>) -> Self {
+        Self(b.alloc_scoped_state(HashMap::new()))
+    }
+
+    fn position(self, b: &mut BuildCx<'_>, document: &D) -> Option<ExtentPosition<K>> {
+        b.read(|r| r.scoped_state(self.0)?.get(document).cloned())
+    }
+
+    // The cache belongs to one content/metrics scope. Only its anchor and offset
+    // survive disposal, so old row measurements cannot affect the next snapshot.
+    fn track(
+        self,
+        b: &mut BuildCx<'_>,
+        document: D,
+        cache: ExtentCache<K>,
+        project: impl Fn(ExtentPosition<K>) -> ExtentPosition<K> + 'static,
+    ) {
+        let restore = document.clone();
+        // The replaced branch saves its position during commit. The new branch's
+        // initial watch runs after that cleanup and before its first slot layout.
+        b.watch(
+            |_| (),
+            move |w, _, _| {
+                w.read(|r| {
+                    if let Some(position) = r
+                        .scoped_state(self.0)
+                        .and_then(|saved| saved.get(&restore))
+                        .cloned()
+                    {
+                        cache.save_position(r, project(position));
+                    }
+                });
+            },
+        );
+        b.on_cleanup(move |cx| {
+            cx.read(|r| {
+                if let Some(position) = cache.position(r)
+                    && let Some(bookmark) = r.scoped_state_mut(self.0)
+                {
+                    bookmark.insert(document, position);
+                }
+            });
+        });
+    }
+
+    fn cache(self, b: &mut BuildCx<'_>, document: D) -> ExtentCache<K> {
+        let cache = ExtentCache::new(b);
+        self.track(b, document, cache, std::convert::identity);
+        cache
+    }
 }
 
 pub(super) fn toolbar() -> El {
@@ -557,6 +654,56 @@ pub(super) fn excerpt<'a>(lines: impl IntoIterator<Item = &'a str>, limit: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_refresh_preserves_anchor_and_discards_old_horizontal_extent() {
+        use octara_inspect::driver::HeadlessDriver;
+
+        let mut driver = HeadlessDriver::default();
+        let app = driver.app_mut();
+        let (long, bookmark) = app
+            .build(|b| (b.signal(true), ScrollBookmark::new(b)))
+            .unwrap();
+        let window = app
+            .open_window(WindowOptions::default(), move |_| {
+                col().child(keyed(
+                    move |r| r.get(long),
+                    move |b, long| {
+                        let rows = b.list_from((0..100).map(|row| (row, ())));
+                        let cache = bookmark.cache(b, ());
+                        let long = *long;
+                        source_viewport(col().w(160).h(75))
+                            .test_id("source-port")
+                            .child(virtual_each(
+                                rows,
+                                code_rows(cache),
+                                move |_, &row_id, _| {
+                                    let line = if row_id == 0 && long {
+                                        "long line ".repeat(10)
+                                    } else {
+                                        format!("short line {row_id}")
+                                    };
+                                    row().min_w(rel(1.0)).h(23).child(code(line).shrink(0.))
+                                },
+                            ))
+                    },
+                ))
+            })
+            .unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        let port = tree.test_ids("source-port")[0];
+        assert!(tree.virtual_extent(port).unwrap().content_size.width > 160.0);
+        app.update_window(window, |w| w.scroll_to(port, Vec2::new(45.0, 412.0)))
+            .unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        assert_eq!(tree.scroll(port).unwrap().offset, Vec2::new(45.0, 412.0));
+
+        app.update(|w| w.set(long, false)).unwrap();
+        let tree = app.runtime().window(window).unwrap().tree();
+        let port = tree.test_ids("source-port")[0];
+        assert_eq!(tree.virtual_extent(port).unwrap().content_size.width, 160.0);
+        assert_eq!(tree.scroll(port).unwrap().offset, Vec2::new(0.0, 412.0));
+    }
 
     #[test]
     fn durable_index_visits_rows_only_when_the_shared_map_changes() {

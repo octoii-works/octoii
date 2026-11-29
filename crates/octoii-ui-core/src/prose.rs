@@ -1,15 +1,14 @@
 use std::{
     path::{Component, Path},
-    rc::Rc,
     sync::{Arc, LazyLock},
 };
 
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_markdown::{
-    Block, CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
+    CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
     LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,
-    StreamingEffects, TextRecognizer, default_directive, default_paragraph,
+    StreamingEffects, TextRecognizer, default_directive,
 };
 use octoii_core::view::{
     CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor, ViewEvidence, ViewKind, ViewRef,
@@ -18,8 +17,9 @@ use octoii_core::view::{
 use crate::{
     App,
     design::{
-        code::{live_fence, static_fence},
+        code::provide_fence_highlighter,
         keyed_by,
+        tokens::{RADIUS_MD, SPACE_3},
     },
     theme::{ThemeSettings, WELL},
 };
@@ -63,7 +63,6 @@ pub fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
 }
 
 type ViewRenderer = fn(&mut BuildCx<'_>, App, &str, &str) -> El;
-type Promote = dyn Fn(&mut WriteCx<'_>, &str, &PeekTarget);
 
 /// Shared Markdown presentation computed once on `App` so mounted message rows
 /// read one `O(1)` memo and update in place without tearing down Markdown blocks.
@@ -116,6 +115,8 @@ pub fn compute_theme(theme: Store<ThemeSettings>) -> impl Fn(&mut ReadCx<'_>) ->
                 background: WELL.into(),
                 header_background: WELL.into(),
                 border_color: Color::TRANSPARENT.into(),
+                radius: RADIUS_MD.into(),
+                padding: px(SPACE_3),
                 font_size: code_size.into(),
                 ..CodeBlockStyle::default()
             },
@@ -140,28 +141,19 @@ pub fn provide(
     app: App,
     thread: &str,
     render_view: ViewRenderer,
-    promote: impl Fn(&mut WriteCx<'_>, &str, &PeekTarget) + 'static,
+    promote: impl Fn(&mut WriteCx<'_>, &str, &PeekTarget) + Send + Sync + 'static,
 ) {
     let thread: Arc<str> = thread.into();
     let link_thread = Arc::clone(&thread);
-    let presentation = Rc::new(ThreadProse {
+    b.provide::<Arc<dyn MarkdownRenderer>>(Arc::new(ProseRenderer {
         app,
         thread,
-        link: Box::new(move |w, event| activate_link(w, app, &link_thread, &promote, event)),
+        link: move |w: &mut WriteCx<'_>, event: &LinkEvent| {
+            activate_link(w, app, &link_thread, &promote, event)
+        },
         render_view,
-    });
-    #[allow(clippy::arc_with_non_send_sync)]
-    let static_prose = Arc::new(ProseRenderer {
-        presentation: Rc::clone(&presentation),
-        source: ProseSource::Static,
-    });
-    #[allow(clippy::arc_with_non_send_sync)]
-    let live = Arc::new(ProseRenderer {
-        presentation,
-        source: ProseSource::Live,
-    });
-    b.provide::<Arc<dyn MarkdownRenderer>>(static_prose);
-    b.provide(LiveProse(live));
+    }));
+    provide_fence_highlighter(b);
 }
 
 static PILL_RULES: LazyLock<LinkVariantRules> = LazyLock::new(|| {
@@ -183,36 +175,16 @@ static PILL_RULES: LazyLock<LinkVariantRules> = LazyLock::new(|| {
 static WORKSPACE_PATHS: LazyLock<TextRecognizer> =
     LazyLock::new(|| TextRecognizer::new().file_paths(recognize_workspace_path));
 
-pub fn provide_live(b: &mut BuildCx<'_>) {
-    let live = b.context::<LiveProse>().expect("thread prose");
-    b.provide(live.0);
-}
-
-#[derive(Clone)]
-struct LiveProse(Arc<dyn MarkdownRenderer>);
-
-struct ThreadProse {
+struct ProseRenderer<F> {
     app: App,
     thread: Arc<str>,
-    link: Box<LinkHandler>,
+    link: F,
     render_view: ViewRenderer,
 }
 
-enum ProseSource {
-    Static,
-    Live,
-}
-
-struct ProseRenderer {
-    presentation: Rc<ThreadProse>,
-    source: ProseSource,
-}
-
-impl MarkdownRenderer for ProseRenderer {
+impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for ProseRenderer<F> {
     fn theme(&self, r: &mut ReadCx<'_>) -> MarkdownTheme {
-        r.with(self.presentation.app.appearance.prose_theme, |prose| {
-            prose.theme
-        })
+        r.with(self.app.appearance.prose_theme, |prose| prose.theme)
     }
 
     fn parse_options(&self) -> ParseOptions {
@@ -228,15 +200,15 @@ impl MarkdownRenderer for ProseRenderer {
     }
 
     fn link_pill_content(&self, r: &mut ReadCx<'_>, url: &str) -> Option<LinkPillContent> {
-        link_pill_content(r, self.presentation.app, &self.presentation.thread, url)
+        link_pill_content(r, self.app, &self.thread, url)
     }
 
     fn on_link(&self) -> Option<&LinkHandler> {
-        Some(&*self.presentation.link)
+        Some(&self.link)
     }
 
     fn streaming_effects(&self, r: &mut ReadCx<'_>) -> StreamingEffects {
-        if r.get(self.presentation.app.appearance.reduce_motion) {
+        if r.get(self.app.appearance.reduce_motion) {
             StreamingEffects::None
         } else {
             StreamingEffects::Fade {
@@ -245,64 +217,21 @@ impl MarkdownRenderer for ProseRenderer {
         }
     }
 
-    fn render_paragraph(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        if matches!(self.source, ProseSource::Static)
-            && let Some(ast) = b.read(|r| block.read(r))
-            && let Some(plain) = plain_paragraph(&ast)
-        {
-            // Committed source is immutable within this document. Keep its block keys for
-            // selection and source copy while the paragraph inherits the document's theme.
-            return text(plain).role(Role::Paragraph);
-        }
-        default_paragraph(b, block)
+    fn render_directive(&self, _: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        let app = self.app;
+        let render_view = self.render_view;
+        let thread = Arc::clone(&self.thread);
+        let reference = block.clone();
+        let fallback = block.clone();
+        col().min_w(0).child(keyed_by(
+            "view-directive",
+            move |r| directive_ref(r, &reference),
+            move |b, card| match card {
+                Some(CardRef::BlockView(id)) => render_view(b, app, &thread, id),
+                _ => default_directive(&fallback),
+            },
+        ))
     }
-
-    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        let app = self.presentation.app;
-        match self.source {
-            ProseSource::Static => {
-                let Some(ast) = b.read(|r| block.read(r)) else {
-                    return el();
-                };
-                static_fence(b, app, ast)
-            }
-            ProseSource::Live => live_fence(b, app, block),
-        }
-    }
-
-    fn render_directive(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-        let app = self.presentation.app;
-        let render_view = self.presentation.render_view;
-        match self.source {
-            ProseSource::Static => {
-                if let Some(CardRef::BlockView(id)) = b.read(|r| directive_ref(r, block)) {
-                    return render_view(b, app, &self.presentation.thread, &id);
-                }
-                default_directive(block)
-            }
-            ProseSource::Live => {
-                let thread = Arc::clone(&self.presentation.thread);
-                let reference = block.clone();
-                let fallback = block.clone();
-                col().min_w(0).child(keyed_by(
-                    "view-directive",
-                    move |r| directive_ref(r, &reference),
-                    move |b, card| match card {
-                        Some(CardRef::BlockView(id)) => render_view(b, app, &thread, id),
-                        _ => default_directive(&fallback),
-                    },
-                ))
-            }
-        }
-    }
-}
-
-fn plain_paragraph(block: &Block) -> Option<&str> {
-    let Kind::Paragraph(inline) = &block.kind else {
-        return None;
-    };
-    (inline.styles.is_empty() && WORKSPACE_PATHS.recognize(&inline.text).is_empty())
-        .then_some(&inline.text)
 }
 
 fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<CardRef> {
@@ -359,7 +288,7 @@ fn activate_link(
     w: &mut WriteCx<'_>,
     app: App,
     thread: &str,
-    promote: &Promote,
+    promote: &impl Fn(&mut WriteCx<'_>, &str, &PeekTarget),
     event: &LinkEvent,
 ) -> bool {
     if event.kind != LinkEventKind::Press {
@@ -500,25 +429,6 @@ fn decode_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plain_paragraph_keeps_formatting_and_link_actions_on_the_markdown_path() {
-        let mut document = octara_markdown::DocumentStore::new(false, parse_options());
-        for (source, expected) in [
-            ("Review the result.\n\n", Some("Review the result.")),
-            ("See src/lib.rs:42.", None),
-            ("[Review](octoii-view://review)", None),
-            ("Review **all** results.", None),
-            ("Formula $x^2$.", None),
-            ("Read ||spoiler|| first.", None),
-        ] {
-            document.update(source);
-            let [block] = document.blocks() else {
-                panic!("expected a paragraph for {source:?}");
-            };
-            assert_eq!(plain_paragraph(block), expected, "{source}");
-        }
-    }
 
     #[test]
     fn workspace_file_links_decode_paths_and_select_lines() {

@@ -66,37 +66,6 @@ impl App {
         }
     }
 
-    pub fn with_thread_draft<R>(
-        &self,
-        r: &mut ReadCx<'_>,
-        thread: &str,
-        read: impl FnOnce(&str) -> R,
-    ) -> R {
-        if r.with(self.layout.current, |id| id.as_deref() == Some(thread)) {
-            r.with(self.composer.text, |draft| read(draft))
-        } else {
-            r.with(self.composer.saved, |drafts| {
-                read(drafts.get(thread).map_or("", String::as_str))
-            })
-        }
-    }
-
-    pub fn bind_thread_draft(&self, b: &mut BuildCx<'_>, thread: &str) -> Binding<String> {
-        let app = *self;
-        let read_thread = thread.to_owned();
-        let write_thread = thread.to_owned();
-        b.binding(
-            move |r| app.with_thread_draft(r, &read_thread, str::to_owned),
-            move |w, draft| {
-                if w.with(app.layout.current, |id| {
-                    id.as_deref() == Some(&write_thread)
-                }) {
-                    w.set_if_changed(app.composer.text, draft);
-                }
-            },
-        )
-    }
-
     pub fn begin_new(&self, w: &mut WriteCx<'_>) {
         self.stash_draft(w);
         self.navigate(w, Section::Thread);
@@ -107,6 +76,13 @@ impl App {
                 catalog.preferences.model().to_owned(),
             );
             w.set(self.composer.new_thread.mode, Mode::Default);
+            let runtime = self.runtime(w);
+            self.run(
+                w,
+                "Leave thread",
+                async move { runtime.focus_thread(None).await },
+                |_, ()| {},
+            );
         }
         w.set_if_changed(self.layout.peek, None);
         w.set_if_changed(self.activity.resolved_approval, None);

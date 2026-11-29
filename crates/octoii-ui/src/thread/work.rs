@@ -13,7 +13,7 @@ use octoii_core::{agent::ThreadEvent, llm::ToolCall};
 use super::cards::inline_view_card;
 use crate::{
     App,
-    bridge::{EventChanges, Events, SharedEvents},
+    bridge::{EventChanges, SharedEvents},
     design::{
         code::{CodeTone, tool_payload_card},
         disclosure::{disclosure_branch, disclosure_row},
@@ -38,7 +38,7 @@ pub(super) struct SharedCalls(pub(super) Arc<Vec<Call>>);
 
 impl PartialEq for SharedCalls {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
     }
 }
 
@@ -46,6 +46,32 @@ impl PartialEq for SharedCalls {
 pub(super) enum TimelineRow {
     Event(EventRow),
     Work(SharedCalls),
+    Markdown(octara_markdown::CachedBlock),
+    LiveStatus,
+    Footer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Entry {
+    History(u64),
+    LiveStatus,
+    Live(usize),
+    Footer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct EntryKey {
+    thread: Arc<str>,
+    pub(super) entry: Entry,
+}
+
+impl EntryKey {
+    pub(super) fn new(thread: &Arc<str>, entry: Entry) -> Self {
+        Self {
+            thread: thread.clone(),
+            entry,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -65,138 +91,77 @@ impl Call {
     }
 }
 
-pub(super) const INITIAL_VISIBLE_TURNS: usize = 12;
-const TURN_PAGE_SIZE: usize = 12;
-
 type Row = (u64, TimelineRow);
 
-pub(super) enum HistoryEdit<'a> {
-    Push(&'a [Row]),
-    Prepend(&'a [Row]),
-    Update(&'a Row),
-    Reset(&'a [Row]),
-}
-
-impl HistoryEdit<'_> {
-    pub(super) fn apply(self, w: &mut WriteCx<'_>, list: StateList<u64, TimelineRow>) {
-        let new_rows = match self {
-            Self::Reset(rows) => {
-                for key in w.keys(list) {
-                    w.remove_row(list, &key);
-                }
-                rows
-            }
-            Self::Push(rows) => rows,
-            Self::Prepend(rows) => {
-                for (index, (seq, row)) in rows.iter().enumerate() {
-                    w.insert_row(list, index, *seq, row.clone());
-                }
-                return;
-            }
-            Self::Update((seq, row)) => {
-                w.update_row(list, seq, |current| *current = row.clone());
-                return;
-            }
-        };
-        for (seq, row) in new_rows {
-            w.push_row(list, *seq, row.clone());
-        }
-    }
-}
-
-/// Indexes committed events once. The first visible turn stays fixed as events arrive.
+/// Builds the work groups for the projected history. The watcher owns this state.
 #[derive(Default)]
-pub(super) struct HistoryCache {
+pub(super) struct History {
     source: Option<SharedEvents>,
     stretch: Option<usize>,
     positions: BTreeMap<String, (usize, usize, Option<usize>)>,
     rows: Vec<Row>,
-    turn_starts: Vec<usize>,
-    first_visible: usize,
 }
 
-impl HistoryCache {
-    pub(super) fn hidden_turns(&self) -> usize {
-        self.first_visible
-    }
-
-    fn visible_start(&self) -> usize {
-        self.turn_starts
-            .get(self.first_visible)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub(super) fn load_earlier(&mut self, apply: impl FnOnce(HistoryEdit<'_>)) -> Option<u64> {
-        let previous = self.first_visible.checked_sub(1)?;
-        let end = self.visible_start();
-        self.first_visible = self.first_visible.saturating_sub(TURN_PAGE_SIZE);
-        apply(HistoryEdit::Prepend(&self.rows[self.visible_start()..end]));
-        // Show the preceding turn alongside the part of the transcript we just left.
-        Some(self.rows[self.turn_starts[previous]].0)
-    }
-
-    pub(super) fn update(
+impl History {
+    pub(super) fn sync(
         &mut self,
-        events: Option<&Events>,
-        revision: u64,
-        mut apply: impl FnMut(HistoryEdit<'_>),
+        w: &mut WriteCx<'_>,
+        list: StateList<EntryKey, TimelineRow>,
+        thread: &Arc<str>,
+        current: Option<&SharedEvents>,
     ) {
-        let Some(events) = events else {
+        let Some(current) = current else {
             if self.source.is_some() {
                 *self = Self::default();
-                apply(HistoryEdit::Reset(&[]));
+                replace_history(w, list, thread, &[]);
             }
             return;
-        };
-        let current = SharedEvents {
-            events: events.clone(),
-            revision,
         };
         let Some(changes) = current.changes_since(self.source.as_ref()) else {
             return;
         };
-        let (range, reset_window) = match changes {
-            EventChanges::Append(range) => (range, None),
+        let (range, reset) = match changes {
+            EventChanges::Append(range) => (range, false),
             EventChanges::Reset(range) => {
-                let visible_turns = self.turn_starts.len() - self.first_visible;
                 *self = Self::default();
-                (range, Some(INITIAL_VISIBLE_TURNS.max(visible_turns)))
+                (range, true)
             }
         };
-        let visible_start = self.visible_start();
         let old_len = self.rows.len();
         let mut changed = BTreeSet::new();
         for (&seq, event) in range {
-            let index = self.push_event(seq, event);
-            if let Some(index) = index
-                && (visible_start..old_len).contains(&index)
+            if let Some(index) = self.push_event(seq, event)
+                && index < old_len
             {
                 changed.insert(index);
             }
         }
-        self.source = Some(current);
+        self.source = Some(current.clone());
 
-        if let Some(window) = reset_window {
-            self.first_visible = self.turn_starts.len().saturating_sub(window);
-            apply(HistoryEdit::Reset(&self.rows[self.visible_start()..]));
+        if reset {
+            replace_history(w, list, thread, &self.rows);
             return;
         }
-        if old_len < self.rows.len() {
-            apply(HistoryEdit::Push(&self.rows[old_len..]));
+        for (index, (seq, row)) in self.rows.iter().enumerate().skip(old_len) {
+            w.insert_row(
+                list,
+                index,
+                EntryKey::new(thread, Entry::History(*seq)),
+                row.clone(),
+            );
         }
         for index in changed {
-            apply(HistoryEdit::Update(&self.rows[index]));
+            let (seq, row) = &self.rows[index];
+            w.update_row(
+                list,
+                &EntryKey::new(thread, Entry::History(*seq)),
+                |current| *current = row.clone(),
+            );
         }
     }
 
     fn add_row(&mut self, seq: u64, row: TimelineRow) -> usize {
         let index = self.rows.len();
-        if self.turn_starts.is_empty()
-            || matches!(&row, TimelineRow::Event(event) if matches!(event.0.as_ref(), ThreadEvent::UserMessage { .. }))
-        {
-            self.turn_starts.push(index);
-        }
         self.rows.push((seq, row));
         index
     }
@@ -286,6 +251,27 @@ impl HistoryCache {
         };
         Arc::make_mut(&mut calls.0)
     }
+}
+
+fn replace_history(
+    w: &mut WriteCx<'_>,
+    list: StateList<EntryKey, TimelineRow>,
+    thread: &Arc<str>,
+    rows: &[Row],
+) {
+    let remaining = w.keys(list).into_iter().filter_map(|key| {
+        if matches!(key.entry, Entry::History(_)) {
+            None
+        } else {
+            w.get_row(list, &key).map(|row| (key, row))
+        }
+    });
+    let next = rows
+        .iter()
+        .map(|(seq, row)| (EntryKey::new(thread, Entry::History(*seq)), row.clone()))
+        .chain(remaining)
+        .collect();
+    w.reconcile_list(list, next);
 }
 
 pub(super) fn work(
@@ -654,12 +640,11 @@ fn work_header(leading: impl IntoView, caption: impl IntoText) -> impl IntoView 
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use octara::{
+        Input,
         model::input::HostReply,
         runtime::{
-            Input, ReactiveWorld,
+            ReactiveWorld,
             graph::{delta::Changes, list::ListDelta},
         },
     };
@@ -756,30 +741,38 @@ mod tests {
 
     #[test]
     fn script_results_update_the_original_collapsible_batch_without_topology_changes() {
-        let mut cache = HistoryCache::default();
-        let mut events = Arc::new(BTreeMap::from([
-            (
-                3,
-                Arc::new(ThreadEvent::ToolCall(tool("script", "execute"))),
-            ),
-            (
-                4,
-                Arc::new(ThreadEvent::ScriptToolCall {
-                    outer_call_id: "script".into(),
-                    call: tool("child", "read"),
-                }),
-            ),
-            (5, Arc::new(ThreadEvent::ToolCall(tool("next", "read")))),
-        ]));
+        let mut history = History::default();
+        let mut events = SharedEvents {
+            events: Arc::new(BTreeMap::from([
+                (
+                    3,
+                    Arc::new(ThreadEvent::ToolCall(tool("script", "execute"))),
+                ),
+                (
+                    4,
+                    Arc::new(ThreadEvent::ScriptToolCall {
+                        outer_call_id: "script".into(),
+                        call: tool("child", "read"),
+                    }),
+                ),
+                (5, Arc::new(ThreadEvent::ToolCall(tool("next", "read")))),
+            ])),
+            revision: 0,
+        };
+        let thread = Arc::from("thread");
+        let batch = EntryKey::new(&thread, Entry::History(3));
         let mut world = ReactiveWorld::new();
         let scope = world.root_scope();
         let list = world.build(scope, None).list();
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| edit.apply(&mut write, list));
-        assert_eq!(world.read().keys(list), [3]);
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        assert_eq!(
+            world.read().keys(list).as_slice(),
+            std::slice::from_ref(&batch)
+        );
+
         let mut topology = world.read().list_topology_cursor(list);
         let mut values = world.read().list_cursor(list);
-        Arc::make_mut(&mut events).insert(
+        Arc::make_mut(&mut events.events).insert(
             6,
             Arc::new(ThreadEvent::ScriptToolResult {
                 outer_call_id: "script".into(),
@@ -788,17 +781,16 @@ mod tests {
                 is_error: true,
             }),
         );
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| edit.apply(&mut write, list));
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
         assert!(matches!(
             world.read().list_topology_changes(list, &mut topology),
             Changes::Delta(changes) if changes.is_empty()
         ));
         assert!(matches!(
             world.read().list_changes(list, &mut values),
-            Changes::Delta(changes) if matches!(changes.as_slice(), [ListDelta::Update(3)])
+            Changes::Delta(changes) if changes == [ListDelta::Update(batch.clone())]
         ));
-        let Some(TimelineRow::Work(calls)) = world.read().get_row(list, &3) else {
+        let Some(TimelineRow::Work(calls)) = world.read().get_row(list, &batch) else {
             panic!("expected work row");
         };
         assert_eq!(calls.0.len(), 2);
@@ -809,102 +801,70 @@ mod tests {
 
     #[test]
     fn incremental_history_preserves_pointer_identity_for_earlier_work_batches() {
-        let mut cache = HistoryCache::default();
-        let mut events = Arc::new(BTreeMap::from([
-            (1, Arc::new(ThreadEvent::ToolCall(tool("t1", "read")))),
-            (2, Arc::new(ThreadEvent::TurnCancelled)),
-        ]));
-        cache.update(Some(&events), 0, |_| {});
-        let TimelineRow::Work(calls) = &cache.rows[0].1 else {
-            panic!("expected first work row");
+        let mut history = History::default();
+        let mut events = SharedEvents {
+            events: Arc::new(BTreeMap::from([
+                (1, Arc::new(ThreadEvent::ToolCall(tool("t1", "read")))),
+                (2, Arc::new(ThreadEvent::TurnCancelled)),
+            ])),
+            revision: 0,
         };
-        let first_batch = calls.0.clone();
-
-        Arc::make_mut(&mut events).insert(3, Arc::new(ThreadEvent::ToolCall(tool("t2", "shell"))));
-        cache.update(Some(&events), 0, |edit| {
-            assert!(matches!(
-                edit,
-                HistoryEdit::Push([(3, TimelineRow::Work(_))])
-            ));
-        });
-        assert_eq!(cache.rows.len(), 3);
-        let TimelineRow::Work(still_first) = &cache.rows[0].1 else {
-            panic!("expected first work row");
-        };
-        assert!(Arc::ptr_eq(&first_batch, &still_first.0));
-    }
-
-    #[test]
-    fn windows_group_prelude_and_load_older_turns_without_trimming_on_append() {
-        let mut history = (2..=27)
-            .map(|seq| (seq, user()))
-            .collect::<BTreeMap<_, _>>();
-        history.insert(0, Arc::new(ThreadEvent::TurnCancelled));
-        history.insert(
-            1,
-            Arc::new(ThreadEvent::TurnFailed {
-                summary: "Prelude".into(),
-            }),
-        );
-        let mut events = Arc::new(history);
-        let mut cache = HistoryCache::default();
+        let thread = Arc::from("thread");
+        let first = EntryKey::new(&thread, Entry::History(1));
+        let next = EntryKey::new(&thread, Entry::History(3));
         let mut world = ReactiveWorld::new();
         let scope = world.root_scope();
         let list = world.build(scope, None).list();
-
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| edit.apply(&mut write, list));
-        assert_eq!(cache.turn_starts[..2], [0, 2]);
-        assert_eq!(cache.hidden_turns(), 15);
-        assert_eq!(world.read().keys(list), (16..=27).collect::<Vec<_>>());
-        let mut topology = world.read().list_topology_cursor(list);
-        {
-            let mut write = world.write(scope, None);
-            let anchor = cache.load_earlier(|edit| edit.apply(&mut write, list));
-            assert_eq!(anchor, Some(15));
-        }
-        let Changes::Delta(changes) = world.read().list_topology_changes(list, &mut topology)
-        else {
-            panic!("paging must emit incremental insertions");
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        let Some(TimelineRow::Work(first_batch)) = world.read().get_row(list, &first) else {
+            panic!("expected first work row");
         };
-        assert_eq!(changes, (4..16).map(ListDelta::Insert).collect::<Vec<_>>());
-        assert_eq!(cache.hidden_turns(), 3);
 
-        Arc::make_mut(&mut events).insert(28, user());
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| edit.apply(&mut write, list));
-        assert_eq!(cache.hidden_turns(), 3);
-        assert_eq!(world.read().keys(list), (4..=28).collect::<Vec<_>>());
-        let mut write = world.write(scope, None);
-        assert_eq!(
-            cache.load_earlier(|edit| edit.apply(&mut write, list)),
-            Some(3)
-        );
-        assert_eq!(cache.hidden_turns(), 0);
-        assert_eq!(world.read().keys(list), (0..=28).collect::<Vec<_>>());
-        assert_eq!(
-            cache.load_earlier(|_| panic!("history is fully loaded")),
-            None
-        );
+        let mut values = world.read().list_cursor(list);
+        Arc::make_mut(&mut events.events)
+            .insert(3, Arc::new(ThreadEvent::ToolCall(tool("t2", "shell"))));
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        assert!(matches!(
+            world.read().list_changes(list, &mut values),
+            Changes::Delta(changes) if changes == [ListDelta::Insert(next)]
+        ));
+        let Some(TimelineRow::Work(still_first)) = world.read().get_row(list, &first) else {
+            panic!("expected retained work row");
+        };
+        assert!(Arc::ptr_eq(&first_batch.0, &still_first.0));
     }
 
     #[test]
     fn a_backfill_or_rewrite_reindexes_even_with_a_coalesced_append() {
-        let mut cache = HistoryCache::default();
-        let mut events = Arc::new(BTreeMap::from([(2, user()), (4, user())]));
-        cache.update(Some(&events), 0, |_| {});
-        let next = Arc::make_mut(&mut events);
+        let mut history = History::default();
+        let mut events = SharedEvents {
+            events: Arc::new(BTreeMap::from([(2, user()), (4, user())])),
+            revision: 0,
+        };
+        let thread = Arc::from("thread");
+        let key = |seq| EntryKey::new(&thread, Entry::History(seq));
+        let footer = EntryKey::new(&thread, Entry::Footer);
+        let mut world = ReactiveWorld::new();
+        let scope = world.root_scope();
+        let list = world
+            .build(scope, None)
+            .list_from([(footer.clone(), TimelineRow::Footer)]);
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+
+        let next = Arc::make_mut(&mut events.events);
         next.insert(1, Arc::new(ThreadEvent::TurnCancelled));
+        next.insert(4, Arc::new(ThreadEvent::TurnCancelled));
         next.insert(5, user());
-        cache.update(Some(&events), 1, |edit| {
-            let HistoryEdit::Reset(rows) = edit else {
-                panic!("a new history revision must reset the window");
-            };
-            assert_eq!(
-                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-                [1, 2, 4, 5]
-            );
-        });
+        events.revision += 1;
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        assert_eq!(
+            world.read().keys(list),
+            [key(1), key(2), key(4), key(5), footer]
+        );
+        assert!(matches!(
+            world.read().get_row(list, &key(4)),
+            Some(TimelineRow::Event(EventRow(event))) if matches!(event.as_ref(), ThreadEvent::TurnCancelled)
+        ));
     }
 
     #[test]
@@ -936,38 +896,43 @@ mod tests {
             );
             rows.insert(seq + 4, Arc::new(ThreadEvent::TurnCancelled));
         }
-        let mut events = Arc::new(rows);
-        let mut cache = HistoryCache::default();
+        let mut events = SharedEvents {
+            events: Arc::new(rows),
+            revision: 0,
+        };
+        let mut history = History::default();
+        let thread = Arc::from("thread");
         let mut world = ReactiveWorld::new();
         let scope = world.root_scope();
         let list = world.build(scope, None).list();
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| edit.apply(&mut write, list));
-        assert_eq!(world.read().len(list), INITIAL_VISIBLE_TURNS * 4);
-        assert_eq!(cache.hidden_turns(), turns as usize - INITIAL_VISIBLE_TURNS);
-        let old_list = world
-            .build(scope, None)
-            .list_from(cache.rows.iter().cloned());
-        Arc::make_mut(&mut events).insert(5 * turns, user());
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        assert_eq!(world.read().len(list), turns as usize * 4);
 
-        let start = Instant::now();
-        let mut write = world.write(scope, None);
-        cache.update(Some(&events), 0, |edit| {
-            assert!(matches!(edit, HistoryEdit::Push([_])));
-            edit.apply(&mut write, list);
+        let next_seq = 5 * turns;
+        let mut values = world.read().list_cursor(list);
+        Arc::make_mut(&mut events.events).insert(next_seq, user());
+        history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
+        assert_eq!(world.read().len(list), turns as usize * 4 + 1);
+        assert!(matches!(
+            world.read().list_changes(list, &mut values),
+            Changes::Delta(changes)
+                if changes == [ListDelta::Insert(EntryKey::new(&thread, Entry::History(next_seq)))]
+        ));
+    }
+
+    #[test]
+    fn a_user_boundary_closes_the_current_work_group() {
+        let mut history = History::default();
+        let failed = Arc::new(ThreadEvent::TurnFailed {
+            summary: "Failed".into(),
         });
-        let delta_elapsed = start.elapsed();
-        let start = Instant::now();
-        world
-            .write(scope, None)
-            .reconcile_list(old_list, cache.rows.clone());
-        let reconcile_elapsed = start.elapsed();
-        assert_eq!(world.read().len(list), INITIAL_VISIBLE_TURNS * 4 + 1);
-        assert_eq!(cache.hidden_turns(), turns as usize - INITIAL_VISIBLE_TURNS);
-        eprintln!(
-            "{} committed events: push 1 row in {delta_elapsed:?}, full reconcile of {} rows in {reconcile_elapsed:?}",
-            events.len(),
-            cache.rows.len()
+        history.push_event(4, &failed);
+        let stopped = Arc::new(ThreadEvent::TurnCancelled);
+        history.push_event(5, &stopped);
+        assert_eq!(
+            history.rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [4, 5]
         );
+        assert!(history.stretch.is_none());
     }
 }

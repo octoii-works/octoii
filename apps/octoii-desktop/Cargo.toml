@@ -39,6 +39,7 @@ octoii-core.workspace = true
 octoii-daemon.workspace = true
 octoii-runtime.workspace = true
 siphon-db.workspace = true
+siphon-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

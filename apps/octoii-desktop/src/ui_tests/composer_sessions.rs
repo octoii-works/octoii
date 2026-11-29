@@ -32,7 +32,7 @@ async fn returning_to_a_thread_keeps_its_editor_cursor_and_draft() {
         ui.wait_for_title("First draft").await;
         ui.key(Key::Char('l'), Modifiers::META);
         let restored = ui.snapshot().editor.unwrap();
-        assert_eq!(restored.session.node, first_editor.session.node);
+        assert_ne!(restored.session.node, first_editor.session.node);
         assert_eq!(restored.selection, first_editor.selection);
         assert_eq!(restored.value.as_deref(), Some("alpha beta"));
         ui.text("!");

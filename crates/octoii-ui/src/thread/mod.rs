@@ -1,16 +1,15 @@
 //! Thread conversation page: header, virtualized transcript, floating details card, and dock.
 
 use crate::cards;
-use octoii_ui_core::live;
 use octoii_ui_views::panel::PanelState;
 mod inbox;
 mod message;
-mod sessions;
+mod viewport;
 mod work;
 
-pub(crate) use sessions::{ThreadSessions, thread_selected};
+pub(crate) use viewport::ViewportMemory;
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use octara::prelude::*;
 use octara_icons as icons;
@@ -23,20 +22,20 @@ use octoii_core::agent::AgentPhase;
 
 use crate::{
     App, WorkspaceDestination,
-    bridge::{SharedEvents, SharedThread},
+    bridge::SharedThread,
     composer,
     design::{
         controls::status_pill,
         disclosure::disclosure_branch,
         keyed_by,
-        tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
+        tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_6},
     },
     details, panel, views,
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>) -> El {
     let panel = PanelState::from_context(b);
-    let sessions = ThreadSessions::bind(b, app);
+    let memory = b.context::<ViewportMemory>().expect("transcript cache");
     let wide = b.memo(move |r| r.get(width) >= 832.0);
     let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
     let projection = b.memo(move |r| {
@@ -82,16 +81,8 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
             move |b| composer::new_thread(b, app),
         ))
         .child(show(
-            move |r| r.len(sessions.threads) > 0,
-            move |_| {
-                thread_body(app, projection, can_float, sessions).style_with(move |r, style| {
-                    style.display(if r.get(selected) {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    })
-                })
-            },
+            move |r| r.get(selected),
+            move |_| thread_body(app, projection, can_float, memory),
         ))
 }
 
@@ -99,7 +90,7 @@ fn thread_body(
     app: App,
     projection: ReadSignal<SharedThread>,
     can_float: ReadSignal<bool>,
-    sessions: ThreadSessions,
+    memory: ViewportMemory,
 ) -> El {
     row()
         .grow(1.0)
@@ -112,40 +103,11 @@ fn thread_body(
                 .basis(0.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .child(each(sessions.threads, move |b, id, _| {
-                    let selected = thread_selected(b, app, id);
-                    let thread = b.row_signal(app.data.threads, id.clone());
-                    let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
-                    octoii_ui_views::provide_prose(b, app, id);
-                    let peek_thread = id.clone();
-                    col()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .style_with(move |r, style| {
-                            style.display(if r.get(selected) {
-                                Display::Flex
-                            } else {
-                                Display::None
-                            })
-                        })
-                        .child(transcript(b, app, id, projection, selected, sessions))
-                        .child(show(
-                            move |r| r.get(selected),
-                            move |b| {
-                                transcript_width(
-                                    col().min_h(0.0).child(cards::inline_peek(
-                                        b,
-                                        app,
-                                        &peek_thread,
-                                    )),
-                                    app,
-                                )
-                            },
-                        ))
-                }))
-                .child(composer::dock(app, projection, sessions)),
+                .child(keyed(
+                    move |r| r.get(app.layout.current).unwrap_or_default(),
+                    move |b, id| active_transcript(b, app, id, memory),
+                ))
+                .child(composer::dock(app, projection)),
         )
         .child(show(
             move |r| r.get(can_float) && r.get(app.layout.details_float),
@@ -514,232 +476,58 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
 
 pub(crate) const TRANSCRIPT: &str = "thread-transcript";
 
-#[derive(Clone, Copy, PartialEq)]
-enum ReadingPosition {
-    Tail,
-    NearTail,
-    History,
-}
-
-fn transcript(
-    b: &mut BuildCx<'_>,
-    app: App,
-    id: &str,
-    projection: ReadSignal<SharedThread>,
-    selected: ReadSignal<bool>,
-    sessions: ThreadSessions,
-) -> El {
-    let list = b.list::<u64, work::TimelineRow>();
-    let hidden = b.signal(0usize);
-    let anchor = b.signal(None::<u64>);
-    let history = Rc::new(RefCell::new(work::HistoryCache::default()));
-    let cache = Rc::clone(&history);
-    let live = b.context::<live::ThreadLiveHub>().expect("thread live hub");
-    let selection = b
-        .context::<crate::selection::Selection>()
-        .expect("reply selection");
-    let scroll = b.signal(Vec2::default());
-    let viewport = b.signal(None::<LayoutBox>);
-    let tail = b.signal(None::<LayoutBox>);
-    let paged = b.signal(false);
-    let position = b.memo(move |r| {
-        if !r.get(selected) {
-            return None;
-        }
-        let viewport = r.get(viewport)?;
-        let tail = r.get(tail)?;
-        let distance = tail.rect.bottom() - r.get(scroll).y - viewport.rect.h;
-        Some(if distance > 32.0 {
-            ReadingPosition::History
-        } else if distance + SPACE_4 > 0.0 {
-            ReadingPosition::NearTail
-        } else {
-            ReadingPosition::Tail
+fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMemory) -> El {
+    let thread = b.row_signal(app.data.threads, id.to_owned());
+    let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
+    let bookmark = b.read(|r| memory.bookmark(r, id));
+    let restoring = b.signal(bookmark);
+    let loaded = b.memo(move |r| r.with(projection, |thread| thread.0.is_some()));
+    let missing_page = b.memo(move |r| {
+        let saved = r.get(restoring)?;
+        r.with(projection, |state| {
+            let thread = state.0.as_ref()?;
+            (thread.events.first_key_value()?.0 > &saved)
+                .then_some(thread.history_before)
+                .flatten()
         })
     });
-    let reading_thread = id.to_owned();
+    let loading_thread = id.to_owned();
     b.watch(
-        move |r| Some(r.get(position)? != ReadingPosition::Tail || r.get(paged)),
-        move |w, keep, _| match keep {
-            Some(true) => sessions.keep_reading(w, &reading_thread),
-            Some(false) => sessions.release_reading(w, &reading_thread),
-            None => {}
+        move |r| (r.get(missing_page), r.get(loaded)),
+        move |w, &(before, ready), _| {
+            if let Some(before) = before {
+                let runtime = app.runtime(w);
+                let id = loading_thread.clone();
+                app.run(
+                    w,
+                    "Restore transcript anchor",
+                    async move { runtime.load_older_history(&id, before).await },
+                    |_, ()| {},
+                );
+            } else if ready {
+                w.set_if_changed(restoring, None);
+            }
         },
     );
-    selection.clear_on_scroll(b, id, selected, scroll);
-    b.watch(
-        move |r| {
-            r.get(selected).then(|| {
-                r.with(projection, |state| {
-                    state.0.as_deref().map(SharedEvents::from)
-                })
-            })
-        },
-        move |w, state, _| {
-            let Some(state) = state else { return };
-            let mut history = cache.borrow_mut();
-            let events = state.as_ref().map(|state| &state.events);
-            let revision = state.as_ref().map_or(0, |state| state.revision);
-            history.update(events, revision, |edit| edit.apply(w, list));
-            w.set_if_changed(hidden, history.hidden_turns());
-        },
-    );
-    let id = id.to_owned();
-    let pending_id = id.clone();
-    let inbox_id = id.clone();
-    let live_id = id.clone();
-    let reply_thread = id.clone();
-    let streaming = b.memo(move |r| live.owns(r, &live_id) && r.get(live.has_live));
-    let now = details::now(b, app, &id);
-    let summary = turn_changes(b, app, &id, projection);
-    let inbox = b.memo(move |r| inbox::HostInbox::read(r, app, &inbox_id, projection));
-    let port: Arc<str> = format!("{TRANSCRIPT}/{id}").into();
-    let inactive_test_id = Arc::clone(&port);
-    let reveal_port = Arc::clone(&port);
-    let reveal: Arc<str> = format!("transcript.reveal/{id}").into();
-    let transcript = col()
-        .test_id(move |r: &mut ReadCx<'_>| {
-            if r.get(selected) {
-                TRANSCRIPT.into()
-            } else {
-                Arc::clone(&inactive_test_id)
-            }
-        })
-        .id(Arc::clone(&port))
-        .label("Transcript")
-        .grow(1.0)
-        .basis(0.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .pt(SPACE_2)
-        .pb(SPACE_4)
-        .overflow_y(Overflow::Scroll)
-        .contain_content()
-        .follow_tail()
-        .maintain_scroll_anchor(true)
-        .scroll_dismisses_keyboard(ScrollDismissesKeyboard::Interactively)
-        .observe_scroll(scroll)
-        .selectable(true)
-        .on_command(Arc::clone(&reveal), move |w| {
-            if let Some(key) = w.get(anchor) {
-                w.set(anchor, None);
-                w.reveal_row(&reveal_port, key);
-            }
-        })
-        .child(show(
-            move |r| r.get(hidden) > 0,
-            move |_| {
-                let history = Rc::clone(&history);
-                let reveal = Arc::clone(&reveal);
-                button_part(
-                    row()
-                        .gap(SPACE_2)
-                        .align(AlignItems::Center)
-                        .child(icon(icons::CHEVRON_UP.into()).size(12.0).a11y_hidden())
-                        .child(text(bind(move |r| {
-                            format!("Load earlier turns · {} earlier", r.get(hidden))
-                        }))),
-                    Size::Sm,
-                    ButtonVariant::Ghost,
-                )
-                .test_id("thread-load-earlier")
-                .text_size(12.0)
-                .text_color(ColorToken::TextMuted)
-                .align_self(AlignItems::Center)
-                .select_none()
-                .on_press(move |w| {
-                    let mut history = history.borrow_mut();
-                    if let Some(key) = history.load_earlier(|edit| edit.apply(w, list)) {
-                        w.set_if_changed(paged, true);
-                        w.set(hidden, history.hidden_turns());
-                        w.set(anchor, Some(key));
-                        // Reveal the newly loaded preceding turn right above the reader's position.
-                        w.request_command_after_commit(&reveal);
-                    }
-                })
-            },
-        ))
-        .child(virtual_each_with_copy(
-            list,
-            VirtualOptions {
-                estimated_row_height: 88.0,
-                overscan: 6,
-                maintain_scroll_anchor: true,
-            },
-            move |_, seq, row| transcript_width(message::entry(app, &id, *seq, row), app),
-            |_, row| message::copy_text(row),
-        ))
-        .child(show(
-            move |r| r.get(streaming),
-            move |b| transcript_width(message::live(b, live, &reply_thread), app),
-        ))
-        .child(keyed_by(
-            "optimistic-user-messages",
-            move |r| {
-                let received = r.get(inbox);
-                let mut represented = received
-                    .iter()
-                    .flat_map(|inbox| inbox.own_messages())
-                    .map(|item| item.message.parts.as_slice())
-                    .collect::<Vec<_>>();
-                r.with(app.composer.pending, |pending| {
-                    pending
-                        .get(&pending_id)
-                        .into_iter()
-                        .flatten()
-                        .filter(|entry| !entry.is_queued())
-                        .filter(|entry| {
-                            if let Some(index) = represented
-                                .iter()
-                                .position(|parts| *parts == entry.preview.parts.as_ref())
-                            {
-                                represented.remove(index);
-                                return false;
-                            }
-                            true
-                        })
-                        .map(|entry| entry.preview.clone())
-                        .collect::<Vec<_>>()
-                })
-            },
-            move |b, previews| {
-                col().min_w(0.0).children(
-                    previews
-                        .iter()
-                        .map(|preview| transcript_width(message::optimistic(b, preview), app)),
-                )
-            },
-        ))
-        .child(keyed_by(
-            "host-inbox",
-            move |r| r.get(inbox),
-            move |b, inbox| {
-                col().min_w(0.0).children(
-                    inbox
-                        .iter()
-                        .flat_map(|inbox| inbox.render(b))
-                        .map(|bubble| transcript_width(bubble, app)),
-                )
-            },
-        ))
-        .child(transcript_width(summary, app))
-        .child(transcript_width(now, app))
-        .child(el().h(1.0).shrink(0.0).observe_geometry(tail).a11y_hidden());
+
+    octoii_ui_views::provide_prose(b, app, id);
+    let transcript_thread = id.to_owned();
     col()
-        .position(Position::Relative)
-        .observe_geometry(viewport)
         .grow(1.0)
         .basis(0.0)
-        .min_h(0.0)
         .min_w(0.0)
-        .child(transcript)
+        .min_h(0.0)
         .child(show(
-            move |r| r.get(position) == Some(ReadingPosition::History),
-            move |_| bottom_pill(app, streaming, Arc::clone(&port)),
+            move |r| r.get(loaded) && r.get(missing_page).is_none(),
+            move |b| viewport::build(b, app, &transcript_thread, projection, memory),
+        ))
+        .child(transcript_width(
+            col().min_h(0.0).child(cards::inline_peek(b, app, id)),
+            app,
         ))
 }
 
-fn bottom_pill(app: App, streaming: Memo<bool>, port: Arc<str>) -> El {
+fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
     row()
         .position(Position::Absolute)
         .bottom(11.0)
@@ -760,7 +548,7 @@ fn bottom_pill(app: App, streaming: Memo<bool>, port: Arc<str>) -> El {
             .test_id("thread-back-to-bottom")
             .pointer_events(true)
             .rounded(Radius::Full)
-            .on_press(move |w| w.scroll_to_end(&port)),
+            .on_press(|w| w.scroll_to_end(TRANSCRIPT)),
         )
 }
 

@@ -114,7 +114,6 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                     list,
                     VirtualOptions {
                         estimated_row_height: 32.0,
-                        overscan: 6,
                         ..VirtualOptions::default()
                     },
                     move |_, key, choice| {
@@ -195,6 +194,7 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
                 popover_frame()
                     .test_id("composer-model-popover")
                     .w(320.0)
+                    .max_h(310.0)
                     .child(
                         row()
                             .h(38.0)

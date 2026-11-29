@@ -15,8 +15,9 @@ use octoii_ui_core::{
 };
 
 use super::{
-    ViewOwner, basename, code, committed_generation, excerpt, file_id, loaded, query, quiet,
-    selectable_row, source_code, status, toolbar, viewport,
+    ScrollBookmark, ViewOwner, basename, code, code_rows, committed_generation, excerpt, file_id,
+    loaded, query, quiet, selectable_row, source_code, source_row_text, source_viewport, status,
+    toolbar, viewport,
 };
 use crate::panel::{PanelState, TabKey};
 
@@ -37,6 +38,7 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         },
     );
     let expanded = b.signal(true);
+    let tree_scroll = ScrollBookmark::new(b);
     col()
         .test_id("panel-files")
         .size(rel(1.0))
@@ -67,7 +69,7 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                     .child(loaded(
                         tree,
                         "Loading workspace files…",
-                        move |b, paths| file_tree(b, panel, &thread, paths),
+                        move |b, paths| file_tree(b, panel, &thread, paths, tree_scroll),
                     ))
                     .child(separator())
             },
@@ -84,7 +86,13 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         ))
 }
 
-fn file_tree(b: &mut BuildCx<'_>, panel: PanelState, thread: &str, paths: &[String]) -> El {
+fn file_tree(
+    b: &mut BuildCx<'_>,
+    panel: PanelState,
+    thread: &str,
+    paths: &[String],
+    scroll: ScrollBookmark<String>,
+) -> El {
     use octara_kit::headless::{Selection, TreeViewState, tree_view::TreeItem};
 
     if paths.is_empty() {
@@ -136,95 +144,106 @@ fn file_tree(b: &mut BuildCx<'_>, panel: PanelState, thread: &str, paths: &[Stri
         Binding::from(expanded),
         Selection::Single(selected),
     );
+    let cache = scroll.cache(b, ());
     tree.root(
         viewport()
+            .contain_content()
+            .scroll_policy(ScrollPolicy {
+                axes: ScrollAxes::Y,
+                anchor: ScrollAnchorPolicy::MaintainFirstVisible,
+                ..ScrollPolicy::default()
+            })
             .test_id("panel-file-tree")
             .label("Workspace file tree")
             .p(4)
             .min_h(120)
             .max_h(170),
     )
-    .child(tree.virtual_rows(
-        VirtualOptions {
-            estimated_row_height: 24.0,
-            ..VirtualOptions::default()
-        },
-        move |b, path, row_details| {
-            let is_branch = directories.contains(path);
-            let Some(details) = b.read(|r| r.try_get(row_details)) else {
-                return el();
-            };
-            let label = details.item.label;
-            let row_path = path.clone();
-            let active = path.clone();
-            let thread = thread.clone();
-            let content = selectable_row(
-                row()
-                    .align(AlignItems::Center)
-                    .gap(6)
-                    .children(
-                        (details.depth > 0)
-                            .then(|| el().w((details.depth * 14) as f32).shrink(0.).a11y_hidden()),
-                    )
-                    .child(keyed(
-                        move |r| {
-                            if !is_branch {
-                                "file"
-                            } else if r.with(expanded, |keys| keys.contains(&row_path)) {
-                                "open"
-                            } else {
-                                "folder"
-                            }
-                        },
-                        move |_, glyph| {
-                            icon(
-                                match *glyph {
-                                    "open" => icons::FOLDER_OPEN,
-                                    "folder" => icons::FOLDER,
-                                    _ => icons::FILE_CODE,
-                                }
-                                .into(),
-                            )
-                            .size(13)
-                            .text_color(ColorToken::TextMuted)
-                            .a11y_hidden()
-                        },
-                    ))
-                    .child(
-                        text(label)
-                            .text_size(FontSizeToken::Sm)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .min_w(0),
-                    ),
-            )
-            .w(rel(1.0))
-            .px(6)
-            .py(0)
-            .min_h(24)
-            .test_id(format!("panel-file-tree-{path}"))
-            .style_with(move |r, style| {
-                if panel.file(r, &thread).as_ref() == Some(&active) {
-                    style.bg(ColorToken::SurfaceSelected)
-                } else {
-                    style
-                }
-            });
-            if is_branch {
-                let path = path.clone();
-                content.on_press(move |w| {
-                    let open = w.with(expanded, |keys| keys.contains(&path));
-                    tree.set_expanded(w, &path, !open);
-                })
-            } else {
-                content
+    .child(
+        tree.virtual_rows(
+            VirtualOptions {
+                estimated_row_height: 24.0,
+                ..VirtualOptions::default()
             }
-        },
-    ))
+            .extent_cache(cache),
+            move |b, path, row_details| {
+                let is_branch = directories.contains(path);
+                let Some(details) = b.read(|r| r.try_get(row_details)) else {
+                    return el();
+                };
+                let label = details.item.label;
+                let row_path = path.clone();
+                let active = path.clone();
+                let thread = thread.clone();
+                let content =
+                    selectable_row(
+                        row()
+                            .align(AlignItems::Center)
+                            .gap(6)
+                            .children((details.depth > 0).then(|| {
+                                el().w((details.depth * 14) as f32).shrink(0.).a11y_hidden()
+                            }))
+                            .child(keyed(
+                                move |r| {
+                                    if !is_branch {
+                                        "file"
+                                    } else if r.with(expanded, |keys| keys.contains(&row_path)) {
+                                        "open"
+                                    } else {
+                                        "folder"
+                                    }
+                                },
+                                move |_, glyph| {
+                                    icon(
+                                        match *glyph {
+                                            "open" => icons::FOLDER_OPEN,
+                                            "folder" => icons::FOLDER,
+                                            _ => icons::FILE_CODE,
+                                        }
+                                        .into(),
+                                    )
+                                    .size(13)
+                                    .text_color(ColorToken::TextMuted)
+                                    .a11y_hidden()
+                                },
+                            ))
+                            .child(
+                                text(label)
+                                    .text_size(FontSizeToken::Sm)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .min_w(0),
+                            ),
+                    )
+                    .w(rel(1.0))
+                    .px(6)
+                    .py(0)
+                    .min_h(24)
+                    .test_id(format!("panel-file-tree-{path}"))
+                    .style_with(move |r, style| {
+                        if panel.file(r, &thread).as_ref() == Some(&active) {
+                            style.bg(ColorToken::SurfaceSelected)
+                        } else {
+                            style
+                        }
+                    });
+                if is_branch {
+                    let path = path.clone();
+                    content.on_press(move |w| {
+                        let open = w.with(expanded, |keys| keys.contains(&path));
+                        tree.set_expanded(w, &path, !open);
+                    })
+                } else {
+                    content
+                }
+            },
+        ),
+    )
 }
 
 pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial: ViewAnchor) -> El {
     let app = owner.app;
     let bytes = file_query(b, app, &owner.thread, &path);
+    let scroll = ScrollBookmark::new(b);
     col()
         .test_id("panel-file")
         .grow(1.)
@@ -251,7 +270,7 @@ pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial:
             bytes,
             "Loading file…",
             move |b, value| match file_text(value) {
-                Ok(text) => file_lines(b, owner.clone(), path.clone(), text, &initial),
+                Ok(text) => file_lines(b, owner.clone(), path.clone(), text, &initial, scroll),
                 Err(message) => status(message),
             },
         ))
@@ -295,6 +314,7 @@ pub(super) fn file_inline(
 ) -> El {
     let bytes = file_query(b, app, thread, path);
     let path = path.to_owned();
+    let scroll = ScrollBookmark::new(b);
     col()
         .min_w(0)
         .test_id("inline-file")
@@ -327,50 +347,58 @@ pub(super) fn file_inline(
             let painted = source_lines(&snippet, source_language(&path));
             let rows = b.list_from((first..=last).zip(painted));
             let highlighted = anchor.clone();
-            col()
-                .test_id("inline-file-content")
-                .h(((last - first + 1) as f32 * 23.).min(336.))
-                .min_w(0)
-                .overflow_y(Overflow::Scroll)
-                .selectable(true)
-                .child(virtual_each(
-                    rows,
-                    VirtualOptions {
-                        estimated_row_height: 23.0,
-                        ..VirtualOptions::default()
-                    },
-                    move |b, line, value| {
-                        let line = *line;
-                        let value = b.read(|r| r.try_get(value)).unwrap_or_default();
-                        let visual = numbered_line(app, line, value)
-                            .min_h(23)
-                            .px(8)
-                            .test_id(format!("inline-file-line-{line}"));
-                        match highlighted {
-                            ViewAnchor::Lines { start, end } if (start..=end).contains(&line) => {
-                                visual.bg(ColorToken::SurfaceSelected)
+            col().min_w(0).child(keyed(
+                move |r| r.get(app.appearance.theme.code_font_size()),
+                move |b, _| {
+                    let cache = scroll.cache(b, ());
+                    let highlighted = highlighted.clone();
+                    source_viewport(
+                        col()
+                            .test_id("inline-file-content")
+                            .h(((last - first + 1) as f32 * 23.).min(336.))
+                            .min_w(0),
+                    )
+                    .child(virtual_each_with_copy(
+                        rows,
+                        code_rows(cache).row_label(u64::to_string),
+                        move |b, line, value| {
+                            let line = *line;
+                            let value = b.read(|r| r.get(value));
+                            let visual = numbered_line(app, line, value)
+                                .min_w(rel(1.0))
+                                .min_h(23)
+                                .px(8)
+                                .test_id(format!("inline-file-line-{line}"));
+                            match highlighted {
+                                ViewAnchor::Lines { start, end }
+                                    if (start..=end).contains(&line) =>
+                                {
+                                    visual.bg(ColorToken::SurfaceSelected)
+                                }
+                                _ => visual,
                             }
-                            _ => visual,
-                        }
-                    },
-                ))
+                        },
+                        |_, line| source_row_text(line.as_str()),
+                    ))
+                },
+            ))
         }))
 }
 
 fn numbered_line(app: App, line: u64, label: impl IntoText) -> El {
     row()
-        .min_w(0)
         .gap(8)
         .align(AlignItems::Center)
-        .overflow_x(Overflow::Hidden)
         .child(
             code(line.to_string())
                 .w(36)
+                .shrink(0.)
                 .text_color(ColorToken::TextMuted)
                 .text_align(TextAlign::End)
+                .select_none()
                 .a11y_hidden(),
         )
-        .child(source_code(label, app).min_w(0).grow(1.))
+        .child(source_code(label, app).shrink(0.))
 }
 
 fn file_lines(
@@ -379,6 +407,7 @@ fn file_lines(
     path: String,
     text: &str,
     initial: &ViewAnchor,
+    scroll: ScrollBookmark<u64>,
 ) -> El {
     let max = text.lines().count() as u64;
     let app = owner.app;
@@ -400,10 +429,13 @@ fn file_lines(
     let content = b.list_from((1..=max).map(|line| (line, ())));
     let evidence = painted.clone();
     let scroll_id = "panel-file-content";
+    let restoring = scroll.position(b, &()).is_some();
     b.watch(
         move |r| r.get(range).map(|(start, _)| start),
         move |w, start, previous| {
-            if let Some(start) = start.filter(|start| *start > 1 || previous.is_some()) {
+            if let Some(start) =
+                start.filter(|start| previous.is_some() || (!restoring && *start > 1))
+            {
                 w.reveal_row(scroll_id, start);
             }
         },
@@ -447,44 +479,52 @@ fn file_lines(
                         }),
                 ),
         )
-        .child(viewport().test_id(scroll_id).child(virtual_each(
-            content,
-            VirtualOptions {
-                estimated_row_height: 23.0,
-                ..VirtualOptions::default()
+        .child(keyed(
+            move |r| r.get(app.appearance.theme.code_font_size()),
+            move |b, _| {
+                let cache = scroll.cache(b, ());
+                let row_owner = row_owner.clone();
+                let painted = painted.clone();
+                let copy = painted.clone();
+                source_viewport(viewport())
+                    .test_id(scroll_id)
+                    .child(virtual_each_with_copy(
+                        content,
+                        code_rows(cache).row_label(u64::to_string),
+                        move |_, line, _| {
+                            let line = *line;
+                            let owner = row_owner.clone();
+                            button_part(
+                                numbered_line(app, line, painted[(line - 1) as usize].clone()),
+                                ControlSize::Sm,
+                                Variant::Ghost,
+                            )
+                            .min_w(rel(1.0))
+                            .min_h(23)
+                            .py(0)
+                            .justify(JustifyContent::Start)
+                            .test_id(format!("panel-file-line-{line}"))
+                            .style_with(move |r, style| {
+                                if r.get(range)
+                                    .is_some_and(|(start, end)| (start..=end).contains(&line))
+                                {
+                                    style.bg(ColorToken::SurfaceSelected)
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_press(move |w| {
+                                let (start, end) = match w.get(range) {
+                                    Some((current, end)) if current == end => {
+                                        (current.min(line), current.max(line))
+                                    }
+                                    _ => (line, line),
+                                };
+                                owner.select(w, ViewAnchor::Lines { start, end });
+                            })
+                        },
+                        move |line, _| source_row_text(copy[(*line - 1) as usize].as_str()),
+                    ))
             },
-            move |_, line, _| {
-                let line = *line;
-                let owner = row_owner.clone();
-                button_part(
-                    numbered_line(app, line, painted[(line - 1) as usize].clone()),
-                    ControlSize::Sm,
-                    Variant::Ghost,
-                )
-                .min_w(0)
-                .min_h(23)
-                .py(0)
-                .justify(JustifyContent::Start)
-                .overflow_x(Overflow::Hidden)
-                .test_id(format!("panel-file-line-{line}"))
-                .style_with(move |r, style| {
-                    if r.get(range)
-                        .is_some_and(|(start, end)| (start..=end).contains(&line))
-                    {
-                        style.bg(ColorToken::SurfaceSelected)
-                    } else {
-                        style
-                    }
-                })
-                .on_press(move |w| {
-                    let (start, end) = match w.get(range) {
-                        Some((current, end)) if current == end => {
-                            (current.min(line), current.max(line))
-                        }
-                        _ => (line, line),
-                    };
-                    owner.select(w, ViewAnchor::Lines { start, end });
-                })
-            },
-        )))
+        ))
 }

@@ -1,7 +1,7 @@
 //! Changes / Diff view with Unified & Split layouts, memoized syntax highlighting,
 //! inline line comments, and revert/commit actions.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
 use octara_icons as icons;
@@ -24,8 +24,9 @@ use octoii_ui_core::{
 };
 
 use super::{
-    ViewOwner, committed_generation, diff_id, loaded, prefix, preview_viewport, query,
-    selectable_row, source_code, status, toolbar, viewport,
+    ScrollBookmark, ViewOwner, code_rows, committed_generation, diff_id, loaded, prefix,
+    preview_viewport, query, selectable_row, source_code, source_row_text, source_viewport, status,
+    toolbar, viewport,
 };
 use crate::panel::{PanelState, TabKey};
 
@@ -63,6 +64,11 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
     let thread = Arc::<str>::from(thread);
     let read_thread = thread.clone();
     let layout = b.signal(DiffLayout::Unified);
+    let selection = b.signal(None::<String>);
+    let positioning = DiffPositioning {
+        lines: ScrollBookmark::new(b),
+        files: ScrollBookmark::new(b),
+    };
     let workspace = matches!(source, DiffSource::Workspace);
     let revisions = match &source {
         DiffSource::View(target) => Some((target.old.clone(), target.new.clone())),
@@ -113,7 +119,19 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
         )
         .child(separator())
         .child(loaded(queried, "Loading changes…", move |b, diff| {
-            diff_body(b, app, &thread, &source, layout, diff.clone(), queried)
+            diff_body(
+                b,
+                app,
+                &thread,
+                &source,
+                DiffControls {
+                    layout,
+                    selection,
+                    positioning,
+                    request: queried,
+                },
+                diff.clone(),
+            )
         }))
 }
 
@@ -153,10 +171,11 @@ pub(super) fn target_inline(
     path: Option<String>,
 ) -> El {
     let request = diff_query(b, app, thread, Some((old, new)), |_| DiffScope::Uncommitted);
+    let scroll = ScrollBookmark::new(b);
     col()
         .min_w(0)
         .child(loaded(request, "Loading changes…", move |b, diff| {
-            changes_inline(b, app, diff.clone(), path.as_deref())
+            inline_files(b, app, diff.clone(), path.as_deref(), scroll)
         }))
 }
 
@@ -165,6 +184,17 @@ pub(super) fn changes_inline(
     app: App,
     diff: Arc<WorkspaceDiff>,
     path: Option<&str>,
+) -> El {
+    let scroll = ScrollBookmark::new(b);
+    inline_files(b, app, diff, path, scroll)
+}
+
+fn inline_files(
+    b: &mut BuildCx<'_>,
+    app: App,
+    diff: Arc<WorkspaceDiff>,
+    path: Option<&str>,
+    scroll: ScrollBookmark<DiffSlotKey, String>,
 ) -> El {
     let visible = visible_files(&diff, path);
     let body = preview_viewport().test_id("inline-changes").p(4);
@@ -182,14 +212,16 @@ pub(super) fn changes_inline(
                     .min_h(26)
                     .test_id(format!("inline-change-file-{}", file.path)),
             )
-            .child(diff_file_inline(b, app, diff, index))
+            .child(diff_file_inline(app, diff, index, scroll))
         }
         _ => {
-            let opened = b.signal(None::<usize>);
+            let opened = b.signal(None::<String>);
             body.children(visible.into_iter().map(|index| {
+                let path = diff.files[index].path.clone();
+                let read_path = path.clone();
                 let open = b.binding(
-                    move |r| r.get(opened) == Some(index),
-                    move |w, open| w.set(opened, open.then_some(index)),
+                    move |r| r.with(opened, |opened| opened.as_ref() == Some(&read_path)),
+                    move |w, open| w.set(opened, open.then(|| path.clone())),
                 );
                 let disclosure = DisclosureState::new(b, open);
                 let file = &diff.files[index];
@@ -214,7 +246,10 @@ pub(super) fn changes_inline(
                 col()
                     .min_w(0)
                     .child(disclosure.button(selectable_row(label).px(6).py(0).test_id(file_id)))
-                    .child(disclosure.panel(move |b| diff_file_inline(b, app, diff.clone(), index)))
+                    .child(
+                        disclosure
+                            .panel(move |_| diff_file_inline(app, diff.clone(), index, scroll)),
+                    )
             }))
         }
     }
@@ -299,15 +334,35 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
     )
 }
 
+type DiffDocument = (&'static str, String);
+
+#[derive(Clone, Copy)]
+struct DiffPositioning {
+    lines: ScrollBookmark<DiffSlotKey, DiffDocument>,
+    files: ScrollBookmark<String, &'static str>,
+}
+
+struct DiffControls {
+    layout: Signal<DiffLayout>,
+    selection: Signal<Option<String>>,
+    positioning: DiffPositioning,
+    request: AsyncMemo<Arc<WorkspaceDiff>>,
+}
+
 fn diff_body(
     b: &mut BuildCx<'_>,
     app: App,
     thread: &str,
     source: &DiffSource,
-    layout: Signal<DiffLayout>,
+    controls: DiffControls,
     diff: Arc<WorkspaceDiff>,
-    request: AsyncMemo<Arc<WorkspaceDiff>>,
 ) -> El {
+    let DiffControls {
+        layout,
+        selection,
+        positioning,
+        request,
+    } = controls;
     if diff.files.is_empty() {
         return status("No changes in this scope").test_id("panel-diff-empty");
     }
@@ -324,20 +379,23 @@ fn diff_body(
     let Some(first) = visible.first().copied() else {
         return status("This file is outside the current comparison.");
     };
-    let selection = b.signal(first);
+    let scope = match &source {
+        DiffSource::Workspace => b.read(|r| scope_label(panel.change_scope(r, &thread))),
+        DiffSource::View(_) => "",
+    };
     let read_diff = diff.clone();
     let read_visible = visible.clone();
     let change_path = b.memo(move |r| panel.change_path(r, &read_thread));
-    let picked = b.memo(move |r| match &read_source {
-        DiffSource::Workspace => {
-            let path = r.get(change_path);
-            read_visible
-                .iter()
-                .copied()
-                .find(|index| Some(&read_diff.files[*index].path) == path.as_ref())
-                .unwrap_or(first)
-        }
-        DiffSource::View(_) => r.get(selection),
+    let picked = b.memo(move |r| {
+        let path = match &read_source {
+            DiffSource::Workspace => r.get(change_path),
+            DiffSource::View(_) => r.get(selection),
+        };
+        read_visible
+            .iter()
+            .copied()
+            .find(|index| Some(&read_diff.files[*index].path) == path.as_ref())
+            .unwrap_or(first)
     });
     let paths = diff.clone();
     let row_thread = thread.clone();
@@ -346,6 +404,12 @@ fn diff_body(
     let actions_thread = thread.clone();
     let actions_diff = diff.clone();
     let selectable = matches!(source, DiffSource::Workspace);
+    let files = b.list_from(
+        visible
+            .into_iter()
+            .map(|index| (diff.files[index].path.clone(), index)),
+    );
+    let file_cache = positioning.files.cache(b, scope);
     if selectable {
         let watch_diff = diff.clone();
         let watch_thread = thread.clone();
@@ -369,31 +433,46 @@ fn diff_body(
             col()
                 .test_id("panel-diff-files")
                 .max_h(134)
-                .p(4)
-                .overflow_y(Overflow::Scroll)
-                .children(visible.into_iter().map(|index| {
-                    let file = &paths.files[index];
-                    let path = file.path.clone();
-                    let thread = row_thread.clone();
-                    let source = row_source.clone();
-                    selectable_row(diff_file_label(file))
-                        .px(6)
-                        .py(0)
-                        .test_id(format!("panel-diff-file-{}", file.path))
-                        .style_with(move |r, style| {
-                            if r.get(picked) == index {
-                                style.bg(ColorToken::SurfaceSelected)
-                            } else {
-                                style
-                            }
-                        })
-                        .on_press(move |w| match source {
-                            DiffSource::Workspace => {
-                                panel.set_change_path(w, &thread, path.clone())
-                            }
-                            DiffSource::View(_) => w.set(selection, index),
-                        })
-                })),
+                .contain_content()
+                .scroll_policy(ScrollPolicy {
+                    axes: ScrollAxes::Y,
+                    anchor: ScrollAnchorPolicy::MaintainFirstVisible,
+                    ..ScrollPolicy::default()
+                })
+                .child(virtual_each(
+                    files,
+                    VirtualOptions {
+                        estimated_row_height: 26.0,
+                        ..VirtualOptions::default()
+                    }
+                    .extent_cache(file_cache)
+                    .row_label(String::clone),
+                    move |b, _, index| {
+                        let index = b.sample(index);
+                        let file = &paths.files[index];
+                        let path = file.path.clone();
+                        let thread = row_thread.clone();
+                        let source = row_source.clone();
+                        selectable_row(diff_file_label(file))
+                            .px(6)
+                            .py(0)
+                            .min_h(26)
+                            .test_id(format!("panel-diff-file-{}", file.path))
+                            .style_with(move |r, style| {
+                                if r.get(picked) == index {
+                                    style.bg(ColorToken::SurfaceSelected)
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_press(move |w| match source {
+                                DiffSource::Workspace => {
+                                    panel.set_change_path(w, &thread, path.clone())
+                                }
+                                DiffSource::View(_) => w.set(selection, Some(path.clone())),
+                            })
+                    },
+                )),
         )
         .child(separator())
         .child(keyed(
@@ -410,7 +489,15 @@ fn diff_body(
                     ),
                     DiffSource::View(target) => target.owner.clone(),
                 };
-                diff_file(b, owner, selected_file.clone(), *index, layout)
+                diff_file(
+                    b,
+                    owner,
+                    selected_file.clone(),
+                    *index,
+                    layout,
+                    positioning.lines,
+                    (scope, file.path.clone()),
+                )
             },
         ))
         .children(
@@ -422,7 +509,7 @@ fn diff_body(
 
 #[derive(Clone)]
 struct LineComment {
-    row: usize,
+    line: usize,
     owner: ViewOwner,
     anchor: ViewAnchor,
     evidence: String,
@@ -451,6 +538,8 @@ fn diff_file(
     diff: Arc<WorkspaceDiff>,
     file_index: usize,
     layout: Signal<DiffLayout>,
+    scroll: ScrollBookmark<DiffSlotKey, DiffDocument>,
+    document: DiffDocument,
 ) -> El {
     let file = &diff.files[file_index];
     if file.lines.is_empty() {
@@ -474,37 +563,74 @@ fn diff_file(
         diff,
         file_index,
     });
-    viewport()
-        .test_id("panel-diff-lines")
-        .on_command("panel.diff.comment", |w| {
-            w.focus("panel-diff-comment-input")
-        })
-        .child(keyed(
-            move |r| r.get(layout),
-            move |b, layout| {
-                let rows = match layout {
-                    DiffLayout::Unified => {
-                        (0..reader.lines().len()).map(DiffRow::Unified).collect()
-                    }
-                    DiffLayout::Split => side_by_side_indexed(reader.lines()),
-                };
-                let rows = b.list_from(rows.into_iter().enumerate());
-                let reader = reader.clone();
-                virtual_each(
-                    rows,
-                    VirtualOptions {
-                        estimated_row_height: 23.0,
-                        ..VirtualOptions::default()
-                    },
-                    move |b, index, value| {
-                        let Some(value) = b.read(|r| r.try_get(value)) else {
-                            return el();
-                        };
-                        diff_row(value, *index, &reader)
-                    },
-                )
-            },
-        ))
+    let app = reader.owner.app;
+    col().grow(1.).basis(0).min_h(0).min_w(0).child(keyed(
+        move |r| r.get(app.appearance.theme.code_font_size()),
+        move |b, _| {
+            let unified = ExtentCache::new(b);
+            let split = ExtentCache::new(b);
+            let reader = reader.clone();
+            let document = document.clone();
+            keyed(
+                move |r| r.get(layout),
+                move |b, layout| {
+                    let cache = match layout {
+                        DiffLayout::Unified => unified,
+                        DiffLayout::Split => split,
+                    };
+                    let entries = Arc::new(diff_rows(reader.lines(), *layout));
+                    let restore = entries.clone();
+                    scroll.track(b, document.clone(), cache, move |position| {
+                        project_position(position, &restore)
+                    });
+                    let slots =
+                        b.list_from(entries.iter().enumerate().map(|(rank, (key, row))| {
+                            (DiffSlotKey::Line(key.clone()), DiffSlot::Line(rank, *row))
+                        }));
+                    let comment = reader.comment;
+                    b.watch(
+                        move |r| {
+                            r.with(comment, |comment| comment.as_ref().map(|value| value.line))
+                        },
+                        move |w, line, previous| {
+                            if let Some(Some(previous)) = previous {
+                                w.remove_row(slots, &DiffSlotKey::Editor(*previous));
+                            }
+                            if let Some(line) = line
+                                && let Some(rank) =
+                                    entries.iter().position(|(_, row)| row.contains(*line))
+                            {
+                                w.insert_row(
+                                    slots,
+                                    rank + 1,
+                                    DiffSlotKey::Editor(*line),
+                                    DiffSlot::Editor,
+                                );
+                            }
+                        },
+                    );
+                    let render = reader.clone();
+                    let copy = reader.clone();
+                    source_viewport(viewport())
+                        .test_id("panel-diff-lines")
+                        .child(virtual_each_with_copy(
+                            slots,
+                            diff_options(cache),
+                            move |b, _, slot| match b.sample(slot) {
+                                DiffSlot::Line(rank, row) => diff_row(row, rank, &render),
+                                DiffSlot::Editor => {
+                                    comment_editor(b, &render).min_w(rel(1.0)).select_none()
+                                }
+                            },
+                            move |_, slot| match slot {
+                                DiffSlot::Line(_, row) => diff_copy(*row, copy.lines()),
+                                DiffSlot::Editor => source_row_text(""),
+                            },
+                        ))
+                },
+            )
+        },
+    ))
 }
 
 fn paint_diff(file: &DiffFile) -> Vec<Rich> {
@@ -528,39 +654,165 @@ fn paint_diff(file: &DiffFile) -> Vec<Rich> {
         .collect()
 }
 
-fn diff_file_inline(b: &mut BuildCx<'_>, app: App, diff: Arc<WorkspaceDiff>, index: usize) -> El {
+fn diff_file_inline(
+    app: App,
+    diff: Arc<WorkspaceDiff>,
+    index: usize,
+    scroll: ScrollBookmark<DiffSlotKey, String>,
+) -> El {
     let file = &diff.files[index];
     if file.lines.is_empty() {
         return status("No textual differences for this file.");
     }
-    let rows = b.list_from(paint_diff(file).into_iter().enumerate());
-    col()
-        .test_id("inline-diff-lines")
-        .h((file.lines.len() as f32 * 23.).min(300.))
-        .min_w(0)
-        .overflow_y(Overflow::Scroll)
-        .selectable(true)
-        .child(virtual_each(
-            rows,
-            VirtualOptions {
-                estimated_row_height: 23.0,
-                ..VirtualOptions::default()
-            },
-            move |b, line_index, row| {
-                let Some(painted) = b.read(|r| r.try_get(row)) else {
-                    return el();
-                };
-                let line = &diff.files[index].lines[*line_index];
-                diff_line(app, line, DiffColumn::Unified, painted)
+    let painted = Arc::new(paint_diff(file));
+    col().min_w(0).child(keyed(
+        move |r| r.get(app.appearance.theme.code_font_size()),
+        move |b, _| {
+            let file = &diff.files[index];
+            let cache = scroll.cache(b, file.path.clone());
+            let rows = b.list_from(
+                diff_rows(&file.lines, DiffLayout::Unified)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (key, _))| (DiffSlotKey::Line(key), index)),
+            );
+            let render = diff.clone();
+            let copy = diff.clone();
+            let painted = painted.clone();
+            source_viewport(
+                col()
+                    .test_id("inline-diff-lines")
+                    .h((file.lines.len() as f32 * 23.).min(300.))
+                    .min_w(0),
+            )
+            .child(virtual_each_with_copy(
+                rows,
+                diff_options(cache),
+                move |b, _, line| {
+                    let line_index = b.sample(line);
+                    diff_line(
+                        app,
+                        &render.files[index].lines[line_index],
+                        DiffColumn::Unified,
+                        painted[line_index].clone(),
+                    )
+                    .min_w(rel(1.0))
                     .test_id(format!("inline-diff-line-{line_index}"))
-            },
-        ))
+                },
+                move |_, line| source_row_text(copy.files[index].lines[*line].text.as_str()),
+            ))
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]
 enum DiffRow {
     Unified(usize),
     Split(Option<usize>, Option<usize>),
+}
+
+impl DiffRow {
+    fn contains(self, line: usize) -> bool {
+        match self {
+            Self::Unified(index) => line == index,
+            Self::Split(old, new) => old == Some(line) || new == Some(line),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum DiffRowKey {
+    Hunk(Arc<str>, usize),
+    Numbered { old: Option<u64>, new: Option<u64> },
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum DiffSlotKey {
+    Line(DiffRowKey),
+    Editor(usize),
+}
+
+#[derive(Clone, Copy)]
+enum DiffSlot {
+    Line(usize, DiffRow),
+    Editor,
+}
+
+fn diff_rows(lines: &[DiffLine], layout: DiffLayout) -> Vec<(DiffRowKey, DiffRow)> {
+    let rows = match layout {
+        DiffLayout::Unified => (0..lines.len()).map(DiffRow::Unified).collect(),
+        DiffLayout::Split => side_by_side_indexed(lines),
+    };
+    let mut hunks = HashMap::new();
+    rows.into_iter()
+        .map(|row| {
+            let key = match row {
+                DiffRow::Unified(index) => {
+                    let line = &lines[index];
+                    if line.kind == DiffLineKind::Header {
+                        let occurrence = hunks.entry(line.text.as_str()).or_insert(0);
+                        let key = DiffRowKey::Hunk(Arc::from(line.text.as_str()), *occurrence);
+                        *occurrence += 1;
+                        key
+                    } else {
+                        DiffRowKey::Numbered {
+                            old: line.old,
+                            new: line.new,
+                        }
+                    }
+                }
+                DiffRow::Split(old, new) => DiffRowKey::Numbered {
+                    old: old.and_then(|index| lines[index].old),
+                    new: new.and_then(|index| lines[index].new),
+                },
+            };
+            (key, row)
+        })
+        .collect()
+}
+
+fn project_position(
+    mut position: ExtentPosition<DiffSlotKey>,
+    rows: &[(DiffRowKey, DiffRow)],
+) -> ExtentPosition<DiffSlotKey> {
+    let Some((DiffSlotKey::Line(anchor), within)) = position.anchor.take() else {
+        return position;
+    };
+    let exact = rows.iter().find(|(key, _)| key == &anchor);
+    let matched = exact.or_else(|| {
+        let DiffRowKey::Numbered { old, new } = anchor else {
+            return None;
+        };
+        rows.iter().find(|(key, _)| match key {
+            DiffRowKey::Numbered {
+                old: row_old,
+                new: row_new,
+            } => (old.is_some() && old == *row_old) || (new.is_some() && new == *row_new),
+            DiffRowKey::Hunk(..) => false,
+        })
+    });
+    position.anchor = matched.map(|(key, _)| (DiffSlotKey::Line(key.clone()), within));
+    position
+}
+
+fn diff_options<T>(cache: ExtentCache<DiffSlotKey>) -> VirtualOptions<DiffSlotKey, T> {
+    code_rows(cache).row_label(|key| match key {
+        DiffSlotKey::Line(key) => format!("{key:?}"),
+        DiffSlotKey::Editor(line) => format!("comment-{line}"),
+    })
+}
+
+fn diff_copy(row: DiffRow, lines: &[DiffLine]) -> VirtualRowText {
+    match row {
+        DiffRow::Unified(index) => source_row_text(lines[index].text.as_str()),
+        DiffRow::Split(Some(old), Some(new)) => {
+            source_row_text(format!("{}\n{}", lines[old].text, lines[new].text))
+        }
+        DiffRow::Split(Some(index), _) | DiffRow::Split(_, Some(index)) => {
+            source_row_text(lines[index].text.as_str())
+        }
+        DiffRow::Split(None, None) => source_row_text(""),
+    }
 }
 
 fn side_by_side_indexed(lines: &[DiffLine]) -> Vec<DiffRow> {
@@ -615,16 +867,7 @@ fn diff_row(line: DiffRow, index: usize, reader: &Arc<DiffReader>) -> El {
                     .basis(0),
             ),
     };
-    let comment = reader.comment;
-    let reader = reader.clone();
-    col().w(rel(1.0)).min_w(0).child(visual).child(show(
-        move |r| {
-            r.with(comment, |comment| {
-                comment.as_ref().is_some_and(|comment| comment.row == index)
-            })
-        },
-        move |_| comment_editor(&reader),
-    ))
+    visual.min_w(rel(1.0))
 }
 
 fn diff_cell(
@@ -678,16 +921,22 @@ fn diff_cell(
             );
             reader.owner.select(w, anchor.clone());
             w.set(reader.draft, String::new());
+            if w.with(reader.comment, |comment| {
+                comment
+                    .as_ref()
+                    .is_some_and(|comment| comment.line == line_idx)
+            }) {
+                w.focus("panel-diff-comment-input");
+            }
             w.set(
                 reader.comment,
                 Some(LineComment {
-                    row: index,
+                    line: line_idx,
                     owner: reader.owner.clone(),
                     anchor,
                     evidence,
                 }),
             );
-            w.request_command_after_commit("panel.diff.comment");
         })
 }
 
@@ -702,7 +951,6 @@ fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
 fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El {
     if line.kind == DiffLineKind::Header {
         return source_code(line.text.as_str(), app)
-            .min_w(0)
             .min_h(23)
             .py(3)
             .px(10)
@@ -725,16 +973,15 @@ fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El
                     .shrink(0.)
                     .text_align(TextAlign::End)
                     .text_color(ColorToken::TextMuted)
+                    .select_none()
                     .a11y_hidden()
             })
         });
-    row()
+    let body = row()
         .align(AlignItems::Center)
         .gap(5)
         .px(6)
         .min_h(23)
-        .min_w(0)
-        .overflow_x(Overflow::Hidden)
         .child(
             row()
                 .min_h(23)
@@ -757,15 +1004,18 @@ fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El
                     )
                     .w(12)
                     .shrink(0.)
+                    .select_none()
                     .a11y_hidden(),
                 ),
-        )
-        .child(
-            source_code(painted, app)
-                .text_color(ColorToken::Text)
-                .grow(1.)
-                .min_w(0),
-        )
+        );
+    let source = source_code(painted, app).text_color(ColorToken::Text);
+    match column {
+        DiffColumn::Unified => body.child(source.shrink(0.)),
+        DiffColumn::Old | DiffColumn::New => body
+            .min_w(0)
+            .overflow_x(Overflow::Hidden)
+            .child(source.grow(1.).min_w(0)),
+    }
 }
 
 fn diff_tint(
@@ -784,7 +1034,8 @@ fn diff_tint(
     }
 }
 
-fn comment_editor(reader: &DiffReader) -> El {
+fn comment_editor(b: &mut BuildCx<'_>, reader: &DiffReader) -> El {
+    b.watch(|_| (), |w, _, _| w.focus("panel-diff-comment-input"));
     let comment = reader.comment;
     let draft = reader.draft;
     let submit = move |w: &mut WriteCx<'_>| {
@@ -1028,5 +1279,23 @@ mod tests {
         assert!(matches!(&rows[1], DiffRow::Split(Some(1), Some(3))));
         assert!(matches!(&rows[2], DiffRow::Split(Some(2), None)));
         assert!(matches!(&rows[3], DiffRow::Split(Some(4), Some(4))));
+    }
+
+    #[test]
+    fn diff_layout_switch_projects_the_top_row_by_line_coordinates() {
+        let lines = [
+            diff_line(None, None, DiffLineKind::Header, "@@"),
+            diff_line(Some(9), None, DiffLineKind::Removed, "old"),
+            diff_line(None, Some(12), DiffLineKind::Added, "new"),
+        ];
+        let unified = diff_rows(&lines, DiffLayout::Unified);
+        let split = diff_rows(&lines, DiffLayout::Split);
+        let before = ExtentPosition {
+            anchor: Some((DiffSlotKey::Line(unified[2].0.clone()), 7.0)),
+            offset: Vec2::new(12.0, 53.0),
+        };
+        let after = project_position(before, &split);
+        assert!(after.anchor == Some((DiffSlotKey::Line(split[1].0.clone()), 7.0)));
+        assert_eq!(after.offset, Vec2::new(12.0, 53.0));
     }
 }

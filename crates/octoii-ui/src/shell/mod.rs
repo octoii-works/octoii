@@ -39,7 +39,15 @@ pub(crate) fn root(
     theme: ThemeSettings,
     splitter_width: f32,
 ) -> View {
+    let (documents, highlights) = if cfg!(target_os = "ios") {
+        (144, 384)
+    } else {
+        (512, 1536)
+    };
+    b.provide(octara_markdown::DocumentCache::new(documents, highlights));
     let app = App::new(b, runtime.clone(), platform, theme);
+    let transcripts = crate::thread::ViewportMemory::new(b);
+    b.provide(transcripts);
     b.provide(app);
     let selection = Selection::bind(b);
     let panel = PanelState::bind(b);

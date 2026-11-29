@@ -414,10 +414,9 @@ pub(super) fn completion_editor(
 
 fn completion_row(_: &mut BuildCx<'_>, item: RowSignal<Completion>, _: ReadSignal<bool>) -> El {
     row()
-        .w(310.0)
         .min_w(0.0)
         .grow(1.0)
-        .align(AlignItems::Center)
+        .align(AlignItems::Start)
         .gap(SPACE_2)
         .child(keyed_by(
             "completion-icon",
@@ -432,40 +431,44 @@ fn completion_row(_: &mut BuildCx<'_>, item: RowSignal<Completion>, _: ReadSigna
             },
         ))
         .child(
-            text(move |r: &mut ReadCx<'_>| {
-                r.try_with(item, |item| item.label.clone())
-                    .unwrap_or_default()
-            })
-            .min_w(0.0)
-            .basis(0.0)
-            .grow(1.0)
-            .max_lines(1)
-            .text_overflow(TextOverflow::Ellipsis)
-            .text_size(13.0),
-        )
-        .child(
-            text(move |r: &mut ReadCx<'_>| {
-                r.try_with(item, |item| item.description.clone())
-                    .flatten()
-                    .unwrap_or_default()
-            })
-            .min_w(0.0)
-            .max_w(116.0)
-            .shrink(0.0)
-            .max_lines(1)
-            .text_overflow(TextOverflow::Ellipsis)
-            .text_color(ColorToken::TextMuted)
-            .text_size(11.5),
-        )
-        .child(
-            text(move |r: &mut ReadCx<'_>| {
-                r.try_with(item, |item| item.category.clone())
-                    .flatten()
-                    .unwrap_or_default()
-            })
-            .shrink(0.0)
-            .text_color(ColorToken::TextMuted)
-            .text_size(10.5),
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.try_with(item, |item| item.label.clone())
+                            .unwrap_or_default()
+                    })
+                    .max_lines(2)
+                    .text_wrap(TextWrap::Words)
+                    .text_size(13.0),
+                )
+                .child(
+                    row()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .text_color(ColorToken::TextMuted)
+                        .text_size(10.5)
+                        .child(
+                            text(move |r: &mut ReadCx<'_>| {
+                                r.try_with(item, |item| item.description.clone())
+                                    .flatten()
+                                    .unwrap_or_default()
+                            })
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis),
+                        )
+                        .child(
+                            text(move |r: &mut ReadCx<'_>| {
+                                r.try_with(item, |item| item.category.clone())
+                                    .flatten()
+                                    .unwrap_or_default()
+                            })
+                            .shrink(0.0),
+                        ),
+                ),
         )
 }
 

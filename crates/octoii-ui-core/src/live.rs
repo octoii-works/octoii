@@ -1,16 +1,10 @@
 //! Live presentation for the selected thread, shared by the transcript and its views.
 
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use octara::{
     prelude::*,
-    runtime::{TextStreamError, TextStreamOp, TextStreamSink},
+    runtime::{ScopedState, TextStreamError, TextStreamOp, TextStreamSink},
 };
 use octoii_client::{Error, RuntimeHandle};
 use octoii_core::stream::{
@@ -64,6 +58,9 @@ impl From<TerminalTail> for TerminalStreamState {
 #[derive(Clone, Copy)]
 pub struct ThreadLiveHub {
     thread: Signal<Option<String>>,
+    active: Signal<Option<Position>>,
+    text_ingress: TextIngress,
+    reasoning_ingress: TextIngress,
     pub text_buffer: TextBuffer,
     pub reasoning_buffer: TextBuffer,
     pub text_finished: Signal<bool>,
@@ -74,25 +71,29 @@ pub struct ThreadLiveHub {
     pub has_live: Memo<bool>,
 }
 
+#[derive(Clone, Copy)]
 struct TextIngress {
     buffer: TextBuffer,
-    sink: TextStreamSink,
+    sink: ScopedState<TextStreamSink>,
 }
 
 impl TextIngress {
-    fn new(b: &mut BuildCx<'_>, buffer: TextBuffer, capacity: usize) -> Self {
+    fn new(b: &mut BuildCx<'_>, capacity: usize) -> Self {
+        let buffer = b.text_buffer("");
+        let sink = b.text_stream(buffer, capacity);
         Self {
             buffer,
-            sink: b.text_stream(buffer, capacity),
+            sink: b.alloc_scoped_state(sink),
         }
     }
 
-    fn edit(&mut self, w: &mut WriteCx<'_>, op: TextStreamOp) -> Result<(), TextStreamError> {
+    fn edit(self, w: &mut WriteCx<'_>, op: TextStreamOp) -> Result<(), TextStreamError> {
         let resets = !matches!(op, TextStreamOp::Append(_));
+        let sink = w.scoped_state_mut(self.sink).expect("thread text ingress");
         let queued = match op {
-            TextStreamOp::Append(text) => self.sink.try_send(text),
-            TextStreamOp::Clear => self.sink.try_clear(),
-            TextStreamOp::Replace(text) => self.sink.try_replace(text),
+            TextStreamOp::Append(text) => sink.try_send(text),
+            TextStreamOp::Clear => sink.try_clear(),
+            TextStreamOp::Replace(text) => sink.try_replace(text),
         };
         match queued {
             Err(TextStreamError::Full(op)) => {
@@ -110,26 +111,21 @@ impl TextIngress {
     }
 }
 
-struct LiveIngress {
-    text: TextIngress,
-    reasoning: TextIngress,
-}
-
-struct SubscriptionState {
-    active: Cell<Option<Position>>,
-    ingress: RefCell<LiveIngress>,
-}
-
 impl ThreadLiveHub {
-    fn new(b: &mut BuildCx<'_>, capacity: usize) -> (Self, LiveIngress) {
-        let text_buffer = b.text_buffer(String::new());
-        let reasoning_buffer = b.text_buffer(String::new());
+    fn new(b: &mut BuildCx<'_>, capacity: usize) -> Self {
+        let text_ingress = TextIngress::new(b, capacity);
+        let reasoning_ingress = TextIngress::new(b, capacity);
+        let text_buffer = text_ingress.buffer;
+        let reasoning_buffer = reasoning_ingress.buffer;
         let text_finished = b.signal(true);
         let reasoning_finished = b.signal(true);
         let has_reasoning = b.memo(move |r| r.with_text(reasoning_buffer, |text| !text.is_empty()));
         let tools = b.list();
-        let hub = Self {
+        Self {
             thread: b.signal(None),
+            active: b.signal(None),
+            text_ingress,
+            reasoning_ingress,
             text_buffer,
             reasoning_buffer,
             text_finished,
@@ -142,20 +138,11 @@ impl ThreadLiveHub {
                     || (!r.get(reasoning_finished) && r.get(has_reasoning))
                     || r.len(tools) != 0
             }),
-        };
-        let ingress = LiveIngress {
-            text: TextIngress::new(b, text_buffer, capacity),
-            reasoning: TextIngress::new(b, reasoning_buffer, capacity),
-        };
-        (hub, ingress)
+        }
     }
 
     pub fn bind(b: &mut BuildCx<'_>, app: App, runtime: RuntimeHandle) -> Self {
-        let (hub, ingress) = Self::new(b, 256);
-        let state = Rc::new(SubscriptionState {
-            active: Cell::new(None),
-            ingress: RefCell::new(ingress),
-        });
+        let hub = Self::new(b, 256);
         let committed = b.memo(move |r| {
             r.get(app.layout.current)
                 .and_then(|id| app.data.thread(r, &id))
@@ -165,10 +152,9 @@ impl ThreadLiveHub {
                 })
                 .unwrap_or_default()
         });
-        let visible = Rc::clone(&state);
         b.watch(
             move |r| r.get(committed),
-            move |w, committed, _| hub.reconcile_turn(w, &visible.active, *committed),
+            move |w, committed, _| hub.reconcile_turn(w, *committed),
         );
         let mut subscription = None;
         b.watch(
@@ -176,16 +162,14 @@ impl ThreadLiveHub {
             move |w, thread, _| {
                 if let Some(task) = subscription.take() {
                     w.cancel_task(task);
-                    state.active.set(None);
                     hub.finish_turn(w);
                     w.reconcile_list(hub.terminals, Vec::new());
                 }
                 w.set_if_changed(hub.thread, thread.clone());
                 let Some(thread) = thread.clone() else { return };
-                let state = Rc::clone(&state);
                 let runtime = runtime.clone();
                 subscription = Some(w.spawn("Thread live stream", move |task| {
-                    hub.receive(task, app, runtime, thread, committed, state)
+                    hub.receive(task, app, runtime, thread, committed)
                 }));
             },
         );
@@ -199,7 +183,6 @@ impl ThreadLiveHub {
         runtime: RuntimeHandle,
         thread: String,
         committed: Memo<Position>,
-        state: Rc<SubscriptionState>,
     ) {
         loop {
             let LiveSubscription {
@@ -225,14 +208,7 @@ impl ThreadLiveHub {
             if !matches!(
                 task.write(|w| {
                     let durable = w.get(committed);
-                    self.seed(
-                        w,
-                        &state.active,
-                        snapshot,
-                        durable,
-                        bus_commit,
-                        &mut state.ingress.borrow_mut(),
-                    )
+                    self.seed(w, snapshot, durable, bus_commit)
                 }),
                 Some(Ok(()))
             ) {
@@ -248,14 +224,7 @@ impl ThreadLiveHub {
                 if !matches!(
                     task.write(|w| {
                         let durable = w.get(committed);
-                        self.apply(
-                            w,
-                            &state.active,
-                            envelope,
-                            durable,
-                            bus_commit,
-                            &mut state.ingress.borrow_mut(),
-                        )
+                        self.apply(w, envelope, durable, bus_commit)
                     }),
                     Some(Ok(()))
                 ) {
@@ -277,11 +246,9 @@ impl ThreadLiveHub {
     fn seed(
         self,
         w: &mut WriteCx<'_>,
-        active: &Cell<Option<Position>>,
         snapshot: LiveSnapshot,
         durable: Position,
         bus_commit: Position,
-        ingress: &mut LiveIngress,
     ) -> Result<(), TextStreamError> {
         w.reconcile_list(
             self.terminals,
@@ -298,23 +265,20 @@ impl ThreadLiveHub {
         let empty =
             snapshot.text.is_empty() && snapshot.reasoning.is_empty() && snapshot.tools.is_empty();
         if durable.covers(position) {
-            active.set(None);
             self.finish_turn(w);
         } else if empty && snapshot.generation.is_none() {
             // A resync can observe the bus commit before its durable transcript row.
-            if active
-                .get()
+            if w.get(self.active)
                 .is_some_and(|prior| bus_commit.covers(prior) && !durable.covers(prior))
             {
                 return Ok(());
             }
-            active.set(None);
             self.finish_turn(w);
         } else {
-            active.set(Some(position));
-            ingress.text.edit(w, TextStreamOp::Replace(snapshot.text))?;
-            ingress
-                .reasoning
+            w.set_if_changed(self.active, Some(position));
+            self.text_ingress
+                .edit(w, TextStreamOp::Replace(snapshot.text))?;
+            self.reasoning_ingress
                 .edit(w, TextStreamOp::Replace(snapshot.reasoning))?;
             w.set_if_changed(self.text_finished, false);
             w.set_if_changed(self.reasoning_finished, false);
@@ -326,13 +290,11 @@ impl ThreadLiveHub {
     fn apply(
         self,
         w: &mut WriteCx<'_>,
-        active: &Cell<Option<Position>>,
         envelope: LiveEnvelope,
         durable: Position,
         bus_commit: Position,
-        ingress: &mut LiveIngress,
     ) -> Result<(), TextStreamError> {
-        self.reconcile_turn(w, active, durable);
+        self.reconcile_turn(w, durable);
         let event = match envelope.event {
             LiveEvent::TerminalChunk { terminal, data } => {
                 if w.with_row(self.terminals, &terminal, |row| row.is_some()) {
@@ -348,7 +310,7 @@ impl ThreadLiveHub {
             LiveEvent::TurnStateChanged { ref phase } if phase != "running_llm" => return Ok(()),
             event => event,
         };
-        let previous = active.get();
+        let previous = w.get(self.active);
         let position = Position {
             sequence: envelope.sequence,
             generation: envelope.generation,
@@ -360,22 +322,26 @@ impl ThreadLiveHub {
         {
             return Ok(());
         }
-        active.set(Some(Position {
-            generation: position
-                .generation
-                .or_else(|| previous.and_then(|prior| prior.generation)),
-            ..position
-        }));
+        w.set(
+            self.active,
+            Some(Position {
+                generation: position
+                    .generation
+                    .or_else(|| previous.and_then(|prior| prior.generation)),
+                ..position
+            }),
+        );
         match event {
             LiveEvent::TokenDelta(delta) => {
                 if !delta.is_empty() {
-                    ingress.text.edit(w, TextStreamOp::Append(delta))?;
+                    self.text_ingress.edit(w, TextStreamOp::Append(delta))?;
                     w.set_if_changed(self.text_finished, false);
                 }
             }
             LiveEvent::ReasoningDelta(delta) => {
                 if !delta.is_empty() {
-                    ingress.reasoning.edit(w, TextStreamOp::Append(delta))?;
+                    self.reasoning_ingress
+                        .edit(w, TextStreamOp::Append(delta))?;
                     w.set_if_changed(self.reasoning_finished, false);
                 }
             }
@@ -391,8 +357,8 @@ impl ThreadLiveHub {
                 }
             }
             LiveEvent::TurnStateChanged { .. } => {
-                ingress.text.edit(w, TextStreamOp::Clear)?;
-                ingress.reasoning.edit(w, TextStreamOp::Clear)?;
+                self.text_ingress.edit(w, TextStreamOp::Clear)?;
+                self.reasoning_ingress.edit(w, TextStreamOp::Clear)?;
                 w.set_if_changed(self.text_finished, false);
                 w.set_if_changed(self.reasoning_finished, false);
             }
@@ -401,19 +367,16 @@ impl ThreadLiveHub {
         Ok(())
     }
 
-    fn reconcile_turn(
-        self,
-        w: &mut WriteCx<'_>,
-        active: &Cell<Option<Position>>,
-        durable: Position,
-    ) {
-        if active.get().is_some_and(|active| durable.covers(active)) {
-            active.set(None);
+    fn reconcile_turn(self, w: &mut WriteCx<'_>, durable: Position) {
+        if w.get(self.active)
+            .is_some_and(|active| durable.covers(active))
+        {
             self.finish_turn(w);
         }
     }
 
     fn finish_turn(self, w: &mut WriteCx<'_>) {
+        w.set_if_changed(self.active, None);
         for buffer in [self.text_buffer, self.reasoning_buffer] {
             w.drain_text_stream(buffer);
             apply_text_op(w, buffer, TextStreamOp::Clear);
@@ -451,12 +414,7 @@ mod tests {
     #[test]
     fn a_full_text_stream_applies_each_operation_once_in_order() {
         let mut app = AppRuntime::new(|_, _| unreachable!());
-        let mut ingress = app
-            .build(|b| {
-                let buffer = b.text_buffer("");
-                TextIngress::new(b, buffer, 1)
-            })
-            .unwrap();
+        let ingress = app.build(|b| TextIngress::new(b, 1)).unwrap();
         let buffer = ingress.buffer;
 
         app.update(None, |w| {
@@ -486,7 +444,7 @@ mod tests {
         use std::num::NonZeroUsize;
 
         let mut app = AppRuntime::new(|_, _| unreachable!());
-        let (hub, mut ingress) = app.build(|b| ThreadLiveHub::new(b, 8)).unwrap();
+        let hub = app.build(|b| ThreadLiveHub::new(b, 8)).unwrap();
         let bus = LiveEventBus::new(NonZeroUsize::new(8).unwrap());
         let current = bus.for_generation(7);
         current.publish(LiveEvent::TokenDelta("live".into()));
@@ -505,46 +463,33 @@ mod tests {
         let committed_snapshot = bus.subscribe_with_snapshot().snapshot;
         current.publish(LiveEvent::TokenDelta(" stale".into()));
 
-        let active = Cell::new(None);
         let uncommitted = Position::default();
         app.update(None, |w| {
-            hub.seed(w, &active, snapshot, uncommitted, uncommitted, &mut ingress)
-                .unwrap();
+            hub.seed(w, snapshot, uncommitted, uncommitted).unwrap();
             for _ in 0..2 {
                 hub.apply(
                     w,
-                    &active,
                     receiver.try_recv_envelope().unwrap(),
                     uncommitted,
                     uncommitted,
-                    &mut ingress,
                 )
                 .unwrap();
             }
-            hub.seed(
-                w,
-                &active,
-                committed_snapshot,
-                uncommitted,
-                covered,
-                &mut ingress,
-            )
-            .unwrap();
-            assert!(active.get().is_some());
+            hub.seed(w, committed_snapshot, uncommitted, covered)
+                .unwrap();
+            assert!(w.get(hub.active).is_some());
             assert_eq!(w.text(hub.text_buffer), "live");
             assert_eq!(w.text(hub.reasoning_buffer), "reasoning");
 
-            hub.reconcile_turn(w, &active, covered);
+            hub.reconcile_turn(w, covered);
             hub.apply(
                 w,
-                &active,
                 receiver.try_recv_envelope().unwrap(),
                 covered,
                 uncommitted,
-                &mut ingress,
             )
             .unwrap();
-            assert!(active.get().is_none());
+            assert!(w.get(hub.active).is_none());
             assert!(w.get(hub.text_finished));
             assert!(w.get(hub.reasoning_finished));
             assert!(!w.drain_text_stream(hub.text_buffer));

@@ -16,6 +16,7 @@ use octoii_client::RuntimeHandle;
 
 use theme::{ThemeSettings, ThemeVariant};
 
+pub use composer::DraftCarets;
 use octoii_ui_core::{App, Section, bridge, design, prose};
 pub use octoii_ui_core::{
     BrowserSnapshotCallback, PlatformBridge, ThreadNotification, ThreadNotificationKind,

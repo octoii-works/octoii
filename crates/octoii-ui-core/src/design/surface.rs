@@ -116,7 +116,10 @@ pub fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .overflow_y(Overflow::Scroll)
+        .scroll_policy(ScrollPolicy {
+            axes: ScrollAxes::Y,
+            ..ScrollPolicy::default()
+        })
         .child(
             row()
                 .window_drag_region(true)

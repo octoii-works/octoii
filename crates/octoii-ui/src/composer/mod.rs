@@ -1,7 +1,10 @@
 //! Conversation dock and new-thread composer.
 
 mod attachments;
+mod carets;
 mod controls;
+
+pub use carets::DraftCarets;
 mod queue;
 
 use std::sync::Arc;
@@ -30,7 +33,6 @@ use crate::{
         },
     },
     theme::WELL,
-    thread::{ThreadSessions, thread_selected},
 };
 
 use self::{
@@ -41,7 +43,7 @@ use self::{
     controls::{effort_picker, environment, mode_picker, model_picker, project_picker},
 };
 
-pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>, sessions: ThreadSessions) -> El {
+pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>) -> El {
     col()
         .test_id("thread-dock")
         .w(rel(1.0))
@@ -51,17 +53,6 @@ pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>, sessions: Thr
         .px(SPACE_6)
         .pt(SPACE_1)
         .pb(SPACE_4)
-        .child(scoped(move |b| {
-            composer(b, app, projection, sessions).style_with(move |r, style| {
-                let asking = r.with(projection, |thread| {
-                    thread
-                        .0
-                        .as_ref()
-                        .is_some_and(|thread| thread.pending_approval.is_some())
-                });
-                style.display(if asking { Display::None } else { Display::Flex })
-            })
-        }))
         .child(keyed_by(
             "approval-dock",
             move |r| {
@@ -90,7 +81,7 @@ pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>, sessions: Thr
                     });
                     return request.map_or_else(el, |request| ask_dock(b, app, thread, request));
                 }
-                el()
+                composer(b, app, projection)
             },
         ))
 }
@@ -118,7 +109,6 @@ enum Draft {
     New,
     Selected {
         projection: ReadSignal<SharedThread>,
-        sessions: ThreadSessions,
     },
 }
 
@@ -189,24 +179,12 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         )
 }
 
-fn composer(
-    b: &mut BuildCx<'_>,
-    app: App,
-    projection: ReadSignal<SharedThread>,
-    sessions: ThreadSessions,
-) -> El {
+fn composer(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
     let mode = mode_picker(b, app.composer.mode);
     col()
         .gap(SPACE_1 + 2.0)
         .child(queue::strip(b, app, projection))
-        .child(compose_box(
-            b,
-            app,
-            Draft::Selected {
-                projection,
-                sessions,
-            },
-        ))
+        .child(compose_box(b, app, Draft::Selected { projection }))
         .child(
             row()
                 .align(AlignItems::Center)
@@ -287,39 +265,19 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     };
     let editor = match draft {
         Draft::New => editor(b, app, Target::New, None, controls).into_view(),
-        Draft::Selected {
-            projection,
-            sessions,
-        } => each(sessions.threads, move |b, thread, _| {
-            let selected = thread_selected(b, app, thread);
-            let draft = app.bind_thread_draft(b, thread);
-            let inactive_id: Arc<str> = format!("composer/{thread}").into();
-            col()
-                .min_w(0.0)
-                .style_with(move |r, style| {
-                    style.display(if r.get(selected) {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    })
-                })
-                .child(
-                    editor(
-                        b,
-                        app,
-                        Target::Thread(thread.clone()),
-                        Some(projection),
-                        EditorControls { draft, ..controls },
-                    )
-                    .test_id(move |r: &mut ReadCx<'_>| {
-                        if r.get(selected) {
-                            "composer".into()
-                        } else {
-                            Arc::clone(&inactive_id)
-                        }
-                    }),
+        Draft::Selected { projection } => keyed(
+            move |r| r.get(app.layout.current).unwrap_or_default(),
+            move |b, thread| {
+                b.provide(carets::DraftThread(Arc::from(thread.as_str())));
+                editor(
+                    b,
+                    app,
+                    Target::Thread(thread.clone()),
+                    Some(projection),
+                    controls,
                 )
-        }),
+            },
+        ),
     };
     let attach = attach_button(b, app, draft);
     let model_picker = model_picker(b, app, model);

@@ -1,0 +1,176 @@
+use octara::{HostCommand, MenuItem, UserAttention};
+use octoii_core::agent::ApprovalDecision;
+
+use super::*;
+
+fn menu_enabled(commands: &[HostCommand], command: &str) -> Option<bool> {
+    let menus = commands.iter().rev().find_map(|item| match item {
+        HostCommand::Menus(menus) => Some(menus),
+        _ => None,
+    })?;
+    menus
+        .iter()
+        .flat_map(|menu| &menu.items)
+        .find_map(|item| match item {
+            MenuItem::Action { id, enabled, .. } if id == command => Some(*enabled),
+            _ => None,
+        })
+}
+
+fn is_finished_reply(event: &ThreadEvent) -> bool {
+    matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == STREAMED)
+}
+
+#[tokio::test]
+async fn approvals_and_streaming_survive_desktop_reconnect() {
+    let (release, gate) = oneshot::channel();
+    let transport = Arc::new(GatedTransport {
+        transport: MockTransport::default(),
+        gate: Mutex::new(Some(gate)),
+        gate_on_remaining: 0,
+    });
+    transport.transport.responses.lock().unwrap().extend([
+        response(tool_call(
+            "question",
+            "question-1",
+            json!({"prompt": "Continue this turn?"}),
+        )),
+        assistant_reply("Question answered."),
+        response(tool_call(
+            "execute",
+            "execute-1",
+            json!({
+                "code": "return await tools.terminal({action:'close', id:'fixture-terminal'})"
+            }),
+        )),
+        assistant_reply(STREAMED),
+    ]);
+    let (models, model) = fixture_models(transport);
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let status = runtime.daemon_status().await.unwrap();
+        let thread = create_thread(&runtime, &model, "Resident turn", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Resident turn").await;
+        ui.wait_for_model(&model).await;
+        assert!(!ui.has("sidebar-needs-you"));
+        assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(false));
+        ui.send("Ask a question").await;
+        ui.wait_for_node("ask-dock").await;
+        let commands = ui.driver.take_host_commands();
+        assert!(commands.iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: Some(badge) } if badge.as_ref() == "1")));
+        assert!(commands.iter().any(|command| matches!(command, HostCommand::RequestUserAttention { attention: UserAttention::Informational, .. })));
+        assert!(!ui.has("composer"));
+        assert!(has_text(&ui.snapshot(), "Continue this turn?"));
+        ui.tap("ask-answer");
+        ui.text("Continue.");
+        ui.press("ask-allow");
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "inline answer is resolved",
+            |tree| {
+                has_text(tree, "Question answered.") && node(tree, "sidebar-needs-you").is_none()
+            },
+        )
+        .await;
+        assert!(!ui.has("ask-dock"));
+        assert!(ui.driver.take_host_commands().iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: None })));
+
+        ui.send("Request permission").await;
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "tool approval is requested",
+            |tree| node(tree, "ask-effect-0").is_some(),
+        )
+        .await;
+        assert!(!ui.has("composer"));
+        assert!(ui.has("thread-waiting"));
+        assert!(!ui.has("ask-effect-0-details"));
+        ui.press("ask-effect-0-details-toggle");
+        assert!(ui.has("ask-effect-0-details"));
+        ui.press("ask-effect-0-details-toggle");
+        assert!(!ui.has("ask-effect-0-details"));
+        ui.press("sidebar-needs-you");
+        ui.wait_for_title("Resident turn").await;
+        assert!(ui.has("ask-dock"));
+        assert!(!ui.has("triage"));
+        ui.press("ask-allow");
+        ui.wait_for_within(
+            turn_handoff_timeout(),
+            "tool approval clears the inbox",
+            |tree| node(tree, "ask-dock").is_none(),
+        )
+        .await;
+        assert!(!ui.has("sidebar-needs-you"));
+
+        ui.wait_for("the first SSE chunk reaches the transcript", |tree| {
+            node(tree, "live-text").is_some() && has_text(tree, STREAMED)
+        })
+        .await;
+        assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(true));
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let history = reader.history(&thread).await.unwrap();
+        assert!(!history.iter().any(|(_, event)| is_finished_reply(event)));
+        let requested: Vec<_> = history
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ApprovalRequested(request) => Some(&request.id),
+                _ => None,
+            })
+            .collect();
+        let resolved: Vec<_> = history
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ApprovalResolved(resolution) => Some(resolution),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requested.len(), 2);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(&resolved[0].id, requested[0]);
+        assert_eq!(resolved[0].decision, ApprovalDecision::Approve);
+        assert_eq!(resolved[0].answer.as_deref(), Some("Continue."));
+        assert_eq!(&resolved[1].id, requested[1]);
+        assert_eq!(resolved[1].decision, ApprovalDecision::Approve);
+        assert_eq!(resolved[1].answer, None);
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+        release.send(()).unwrap();
+        let committed = timeout(UPDATE_TIMEOUT, async {
+            loop {
+                if let Some((sequence, _)) = reader
+                    .history(&thread)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|(_, event)| is_finished_reply(event))
+                {
+                    break sequence;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the daemon commits the reply while the desktop is disconnected");
+
+        let reconnected = connect(&profile).await;
+        let reconnected_status = reconnected.daemon_status().await.unwrap();
+        assert_eq!(reconnected_status.pid, status.pid);
+        assert_eq!(reconnected_status.device, status.device);
+        let mut ui = Ui::launch(reconnected.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        let durable_row = format!("assistant-message-{committed}");
+        ui.wait_for("a durable assistant row renders after reconnect", |tree| {
+            node(tree, &durable_row).is_some() && has_text(tree, STREAMED)
+        })
+        .await;
+        assert!(!ui.has("live-text"));
+        assert!(ui.has("composer"));
+
+        ui.close();
+        reconnected.shutdown().await.unwrap();
+    })
+    .await;
+}

@@ -595,6 +595,7 @@ fn status(status: ThreadStatus) -> &'static str {
 struct Spending {
     context: Option<u64>,
     usage: Usage,
+    partial: bool,
 }
 
 #[derive(Default)]
@@ -642,13 +643,19 @@ impl SpendingCache {
                 .latest_context
                 .and_then(|(seq, context)| (seq >= thread.active_window_start).then_some(context)),
             usage: self.total?,
+            partial: thread.history_before.is_some(),
         })
     }
 }
 
 fn usage_section(b: &mut BuildCx<'_>, spending: &Spending, limit: Option<u64>) -> El {
     let usage = spending.usage;
-    let mut body = section("Context and spending").test_id("thread-details-usage");
+    let title = if spending.partial {
+        "Context and loaded usage"
+    } else {
+        "Context and spending"
+    };
+    let mut body = section(title).test_id("thread-details-usage");
     if let (Some(used), Some(limit)) = (spending.context, limit.filter(|limit| *limit > 0)) {
         let used_signal = b.signal(Some(used as f64));
         body = body

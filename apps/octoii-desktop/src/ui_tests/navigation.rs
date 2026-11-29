@@ -1,4 +1,40 @@
+use octara::prelude::WindowViewport;
+
 use super::*;
+
+#[tokio::test]
+async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
+    let (models, _) = fixture_models(mock([]));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut compact = Ui::launch(runtime.clone(), SCREEN_COMPACT);
+        assert!(!compact.has("sidebar"));
+        assert!(!compact.has("sidebar-drawer"));
+        compact.close();
+
+        let resize = |ui: &mut Ui, size: Size| {
+            let viewport = ui.snapshot().viewport;
+            ui.dispatch(Input::Host(HostReply::ViewportChanged(WindowViewport {
+                size,
+                ..viewport
+            })));
+        };
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        assert!(ui.has("sidebar"));
+        resize(&mut ui, SCREEN_COMPACT);
+        assert!(!ui.has("sidebar"));
+        assert!(!ui.has("sidebar-drawer"));
+        ui.press("show-sidebar");
+        assert!(ui.has("sidebar-drawer"));
+        resize(&mut ui, SCREEN_WIDE);
+        assert!(ui.has("sidebar"));
+        assert!(!ui.has("sidebar-drawer"));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn sidebar_footer_uses_icon_buttons_and_marks_armed_automations() {
@@ -219,7 +255,7 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
             .unwrap()
             .try_into()
             .unwrap();
-        let mut ui = Ui { driver, window };
+        let mut ui = Ui::new(driver, window);
         ui.key(Key::Char('k'), Modifiers::META);
         let tree = ui.snapshot();
         assert!(palette_heading(&tree, "Recent"));

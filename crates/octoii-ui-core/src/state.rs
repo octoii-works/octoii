@@ -146,7 +146,7 @@ pub struct LayoutState {
     pub section: Signal<Section>,
     pub compact: Memo<bool>,
     pub chrome_padding: Memo<ChromePadding>,
-    pub sidebar_open: Signal<bool>,
+    pub sidebar_open: Binding<bool>,
     pub panel_open: Signal<bool>,
     pub panel_filled: Signal<bool>,
     pub details_float: Signal<bool>,
@@ -158,12 +158,32 @@ pub struct LayoutState {
 
 impl LayoutState {
     fn new(b: &mut BuildCx<'_>, compact: Memo<bool>) -> Self {
+        let inline_sidebar = b.persisted("octoii.sidebar-open", || true);
+        let drawer = b.signal(false);
+        let sidebar_open = b.binding(
+            move |r| {
+                let open = if r.get(compact) {
+                    drawer
+                } else {
+                    inline_sidebar
+                };
+                r.get(open)
+            },
+            move |w, value| {
+                let open = if w.get(compact) {
+                    drawer
+                } else {
+                    inline_sidebar
+                };
+                w.set_if_changed(open, value);
+            },
+        );
         Self {
             current: b.persisted("octoii.selected-thread", || None),
             section: b.signal(Section::Thread),
             compact,
             chrome_padding: ChromePadding::memo(b),
-            sidebar_open: b.persisted("octoii.sidebar-open", || true),
+            sidebar_open,
             panel_open: b.persisted("octoii.panel-open", || false),
             panel_filled: b.persisted("octoii.panel-filled", || false),
             details_float: b.persisted("octoii.details-float", || true),
@@ -366,14 +386,6 @@ impl App {
                 }
             });
         }
-        b.watch(
-            move |r| r.get(compact),
-            move |w, compact, previous| {
-                if *compact || previous.is_some() {
-                    w.set_if_changed(app.layout.sidebar_open, !compact);
-                }
-            },
-        );
         b.watch(
             move |r| app.waiting_approval_count(r),
             move |w, &count, previous| {

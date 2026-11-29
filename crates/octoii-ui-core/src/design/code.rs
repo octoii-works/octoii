@@ -1,5 +1,4 @@
-//! Quiet syntax-highlighted code blocks for Markdown fences and expanded tool
-//! payloads, with muted icon-first copy feedback.
+//! Source highlighting and display for file previews, Markdown fences, and tool payloads.
 
 use std::{
     borrow::Cow,
@@ -11,7 +10,7 @@ use std::{
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{ButtonVariant, Size, parts::button_part};
-use octara_markdown::{Block, BuiltinHighlighter, CodeHighlighter, Kind, RenderBlock};
+use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
 
 use crate::{
     App,
@@ -21,6 +20,24 @@ use crate::{
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
 static HIGHLIGHTER: LazyLock<BuiltinHighlighter> = LazyLock::new(BuiltinHighlighter::default);
+static FENCE_HIGHLIGHTER: LazyLock<Arc<dyn CodeHighlighter>> =
+    LazyLock::new(|| Arc::new(FenceHighlighter));
+
+struct FenceHighlighter;
+
+impl CodeHighlighter for FenceHighlighter {
+    fn highlight(&self, language: &str, source: &str) -> Option<Vec<Rich>> {
+        if source.len() > SOURCE_PREVIEW_BYTES {
+            // The Markdown renderer uses its built-in scanner if a highlighter returns None.
+            return Some(source.split('\n').map(Rich::from).collect());
+        }
+        paint_source(source, fence_language(language))
+    }
+}
+
+pub(crate) fn provide_fence_highlighter(b: &mut BuildCx<'_>) {
+    b.provide(Arc::clone(&FENCE_HIGHLIGHTER));
+}
 
 pub fn source_language(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -73,44 +90,6 @@ pub enum CodeTone {
     Error,
 }
 
-fn fence_lines(
-    b: &mut BuildCx<'_>,
-    read: impl FnMut(&mut ReadCx<'_>) -> Option<Arc<Block>> + 'static,
-) -> StateList<usize, Rich> {
-    let lines = b.list();
-    let mut plain_end = None;
-    b.watch(read, move |w, block, previous| {
-        let (language, source) = fence_source(block.as_deref());
-        if let Some(painted) = paint_display_lines(source, language) {
-            // Highlighting uses the whole fence so multiline syntax stays consistent.
-            plain_end = None;
-            write_line_suffix(w, lines, 0, painted);
-            return;
-        }
-        let (_, old_source) = fence_source(previous.and_then(Option::as_deref));
-        // An append can change only the previous unfinished line and new lines.
-        let (offset, first_row) = plain_end
-            .filter(|_| source.starts_with(old_source))
-            .unwrap_or_default();
-        write_line_suffix(
-            w,
-            lines,
-            first_row,
-            source[offset..].lines().map(Rich::from),
-        );
-        let end = source.rfind('\n').map_or(0, |newline| newline + 1);
-        plain_end = Some((end, w.len(lines) - usize::from(end < source.len())));
-    });
-    lines
-}
-
-fn fence_source(block: Option<&Block>) -> (&str, &str) {
-    match block.map(|block| &block.kind) {
-        Some(Kind::Code { lang, text, .. }) => (fence_language(lang), text),
-        _ => ("", ""),
-    }
-}
-
 fn fence_language(label: &str) -> &str {
     match label.trim() {
         "mts" | "cts" => "ts",
@@ -119,103 +98,6 @@ fn fence_language(label: &str) -> &str {
         "fish" | "ksh" | "shellscript" => "sh",
         language => language,
     }
-}
-
-fn write_line_suffix(
-    w: &mut WriteCx<'_>,
-    lines: StateList<usize, Rich>,
-    first_row: usize,
-    suffix: impl IntoIterator<Item = Rich>,
-) {
-    let previous_len = w.len(lines);
-    let mut next_row = first_row;
-    for line in suffix {
-        if next_row >= previous_len {
-            w.push_row(lines, next_row, line);
-        } else if w.with_row(lines, &next_row, |previous| previous != Some(&line)) {
-            w.update_row(lines, &next_row, |previous| *previous = line);
-        }
-        next_row += 1;
-    }
-    for key in (next_row..previous_len).rev() {
-        w.remove_row(lines, &key);
-    }
-}
-
-pub fn static_fence(b: &mut BuildCx<'_>, app: App, block: Arc<Block>) -> El {
-    let Kind::Code {
-        lang, text: source, ..
-    } = &block.kind
-    else {
-        return el();
-    };
-    let rows = source_lines(source, fence_language(lang))
-        .into_iter()
-        .map(text);
-    let body = fence_body(app).children(rows);
-    let header = code_header(b, fence_label(lang), CodeTone::Neutral, 14.0, move |_| {
-        fence_source(Some(&block)).1.to_owned()
-    });
-    fence_card(header, body)
-}
-
-pub fn live_fence(b: &mut BuildCx<'_>, app: App, block: &RenderBlock) -> El {
-    let lines_block = block.clone();
-    let highlighted = fence_lines(b, move |r| lines_block.read(r));
-    let label_block = block.clone();
-    let label = move |r: &mut ReadCx<'_>| {
-        let block = label_block.read(r);
-        match block.as_deref().map(|block| &block.kind) {
-            Some(Kind::Code { lang, .. }) => fence_label(lang),
-            _ => "text".to_owned(),
-        }
-    };
-    let copy_block = block.clone();
-    let header = code_header(b, label, CodeTone::Neutral, 14.0, move |w| {
-        w.read(|r| fence_source(copy_block.read(r).as_deref()).1.to_owned())
-    });
-    let body = fence_body(app).child(each(highlighted, |_, _, line| {
-        text(move |r: &mut ReadCx<'_>| r.try_get(line).unwrap_or_default())
-    }));
-    fence_card(header, body)
-}
-
-fn fence_label(language: &str) -> String {
-    let language = language.trim();
-    if language.is_empty() {
-        "text"
-    } else {
-        language
-    }
-    .to_owned()
-}
-
-fn fence_body(app: App) -> El {
-    col()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .px(14.0)
-        .pt(2.0)
-        .pb(SPACE_3)
-        .overflow_x(Overflow::Scroll)
-        .text_family(FontFamilyToken::Mono)
-        .line_height(LineHeight::Relative(1.55))
-        .style_with(move |r, style| {
-            let code_size = r.with(app.appearance.prose_theme, |prose| prose.code_size);
-            style.text_size(code_size)
-        })
-        .text_wrap(TextWrap::None)
-}
-
-fn fence_card(header: El, body: El) -> El {
-    col()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .rounded(RADIUS_MD)
-        .bg(WELL)
-        .overflow_x(Overflow::Hidden)
-        .child(header.h(30.0).pt(2.0))
-        .child(body)
 }
 
 /// Borderless, lightweight payload section for expanded tool inputs and outputs.
@@ -231,7 +113,7 @@ pub fn tool_payload_card(
     let label = label.into();
     let source = Arc::new(source);
     let copy_source = source.clone();
-    let header = code_header(b, label, tone, 0.0, move |_| (*copy_source).clone()).h(24.0);
+    let header = code_header(b, label, tone, move |_| (*copy_source).clone()).h(24.0);
     let body = col()
         .w(rel(1.0))
         .min_w(0.0)
@@ -240,7 +122,10 @@ pub fn tool_payload_card(
             CodeTone::Neutral => ColorToken::Background.mix(WELL, 0.72),
             CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
         })
-        .overflow_y(Overflow::Scroll)
+        .scroll_policy(ScrollPolicy {
+            axes: ScrollAxes::Y,
+            ..ScrollPolicy::default()
+        })
         .px(10.0)
         .py(SPACE_2)
         .selectable(true)
@@ -283,7 +168,6 @@ fn payload_body(b: &mut BuildCx<'_>, body: El, source: Arc<String>, language: &s
         lines,
         VirtualOptions {
             estimated_row_height: 18.0,
-            overscan: 8,
             ..VirtualOptions::default()
         },
         render_row,
@@ -321,7 +205,6 @@ fn code_header(
     b: &mut BuildCx<'_>,
     label: impl IntoText,
     tone: CodeTone,
-    padding_x: f32,
     read_text: impl Fn(&mut WriteCx<'_>) -> String + 'static,
 ) -> El {
     let copied = b.signal(false);
@@ -330,7 +213,6 @@ fn code_header(
         .select_none()
         .align(AlignItems::Center)
         .justify(JustifyContent::SpaceBetween)
-        .px(padding_x)
         .gap(SPACE_2)
         .child(
             text(label)
@@ -395,90 +277,45 @@ mod tests {
 
     use octara_inspect::driver::HeadlessDriver;
 
-    fn fence_block(text: String) -> Arc<Block> {
-        Arc::new(Block {
-            source: 0..text.len(),
-            kind: Kind::Code {
-                lang: "rust".into(),
-                info: "rust".into(),
-                text,
-                is_complete: false,
-            },
-        })
-    }
+    #[test]
+    fn markdown_uses_prefetched_highlights_for_fences() {
+        use octara_markdown::{
+            DocumentCache, DocumentPrefetch, MarkdownTheme, ParseOptions, markdown_block,
+        };
 
-    fn fence_fixture(
-        app: &mut octara::App,
-        initial: String,
-    ) -> (Signal<Arc<Block>>, StateList<usize, Rich>, Cursor) {
-        let (source, lines) = app
-            .build(move |b| {
-                let source = b.signal(fence_block(initial));
-                let lines = fence_lines(b, move |r| Some(r.get(source)));
-                (source, lines)
+        let mut driver = HeadlessDriver::default();
+        let cache = DocumentCache::default();
+        let scoped_cache = cache.clone();
+        driver
+            .app_mut()
+            .open_window(WindowOptions::default(), move |b| {
+                b.provide(scoped_cache.clone());
+                provide_fence_highlighter(b);
+                let prefetch = DocumentPrefetch::for_build(
+                    b,
+                    MarkdownTheme::document(),
+                    ParseOptions::default(),
+                );
+                let document = prefetch.prepare("```mts\nconst x = '月 🌙';\n```");
+                let block = document.block(0);
+                markdown_block(b, move |_| block.clone())
             })
             .unwrap();
-        let cursor = app.update(|w| w.read(|r| r.list_cursor(lines))).unwrap();
-        (source, lines, cursor)
-    }
 
-    fn assert_fence_lines(app: &mut octara::App, lines: StateList<usize, Rich>, source: &str) {
-        let expected = source_lines(source, "rust");
-        assert!(expected.iter().map(Rich::as_str).eq(source.lines()));
-        app.update(|w| {
-            assert_eq!(w.len(lines), expected.len());
-            for (key, line) in expected.iter().enumerate() {
-                w.with_row(lines, &key, |actual| assert_eq!(actual, Some(line)));
-            }
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn fence_keeps_exact_unicode_and_updates_only_changed_lines() {
-        let mut driver = HeadlessDriver::default();
-        let app = driver.app_mut();
-        let initial = "/* e\u{301} 🌙\r\n/* 内 */\n尾 */\ncall\r\n  ";
-        let (source, lines, mut cursor) = fence_fixture(app, initial.to_owned());
-        assert_fence_lines(app, lines, initial);
-
-        let appended = format!("{initial}(\r\n終🌙\r");
-        app.update(|w| w.set(source, fence_block(appended.clone())))
-            .unwrap();
-        assert_fence_lines(app, lines, &appended);
-        let changes = app
-            .update(|w| w.read(|r| r.list_changes(lines, &mut cursor)))
-            .unwrap();
-        assert_eq!(
-            changes,
-            Changes::Delta(vec![ListDelta::Update(4), ListDelta::Insert(5)])
-        );
-
-        let appended = format!("{appended}\n\n最後");
-        app.update(|w| w.set(source, fence_block(appended.clone())))
-            .unwrap();
-        assert_fence_lines(app, lines, &appended);
-        app.update(|w| w.set(source, fence_block("替換\r\n".to_owned())))
-            .unwrap();
-        assert_fence_lines(app, lines, "替換\r\n");
-        app.update(|w| w.set(source, fence_block(String::new())))
-            .unwrap();
-        assert_fence_lines(app, lines, "");
+        let stats = cache.stats();
+        assert_eq!(stats.highlights, 1);
+        assert!(stats.highlight_hits > 0);
     }
 
     #[test]
     fn markdown_stream_keeps_mounted_fence_rows() {
-        use octara_markdown::{MarkdownRenderer, markdown_with};
+        use octara_markdown::{MarkdownRenderer, RenderBlock, default_code_block, markdown_with};
 
         struct FenceRenderer;
 
         impl MarkdownRenderer for FenceRenderer {
             fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
-                let block = block.clone();
-                let rows = fence_lines(b, move |r| block.read(r));
-                col().test_id("fence").child(each(rows, |_, _, line| {
-                    text(move |r: &mut ReadCx<'_>| r.try_get(line).unwrap_or_default())
-                }))
+                default_code_block(b, block).test_id("fence")
             }
         }
 
@@ -489,26 +326,27 @@ mod tests {
             .unwrap();
         let window = app
             .open_window(WindowOptions::default(), move |b| {
+                provide_fence_highlighter(b);
                 markdown_with(b, buffer, FenceRenderer)
             })
             .unwrap();
-        let tree = app.runtime().window(window).unwrap().tree();
-        let original = tree.children(tree.test_ids("fence")[0]).to_vec();
-        assert_eq!(original.len(), 2);
-        let first_revision = tree.text(original[0]).unwrap().text_rev;
+        let read_line = |app: &octara::App, source: &str| {
+            let tree = app.runtime().window(window).unwrap().tree();
+            tree.subtree(tree.test_ids("fence")[0])
+                .find_map(|node| {
+                    let text = tree.text(node)?;
+                    (text.text.as_ref() == source).then_some((node, text.text_rev))
+                })
+                .expect("streamed code line")
+        };
+        let first = read_line(app, "let α = 1;");
+        let second = read_line(app, "let β = ");
 
         app.update(|w| w.append_text(buffer, "\"月 🌙\";\n終"))
             .unwrap();
-        let tree = app.runtime().window(window).unwrap().tree();
-        let rows = tree.children(tree.test_ids("fence")[0]);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(&rows[..2], original.as_slice());
-        assert_eq!(tree.text(rows[0]).unwrap().text_rev, first_revision);
-        assert_eq!(
-            tree.text(rows[1]).unwrap().text.as_ref(),
-            "let β = \"月 🌙\";"
-        );
-        assert_eq!(tree.text(rows[2]).unwrap().text.as_ref(), "終");
+        assert_eq!(read_line(app, "let α = 1;"), first);
+        assert_eq!(read_line(app, "let β = \"月 🌙\";").0, second.0);
+        read_line(app, "終");
 
         app.update(|w| {
             w.splice_text(
@@ -520,49 +358,24 @@ mod tests {
             )
         })
         .unwrap();
-        let tree = app.runtime().window(window).unwrap().tree();
-        let rows = tree.children(tree.test_ids("fence")[0]);
-        assert_eq!(&rows[..2], original.as_slice());
-        assert_ne!(tree.text(rows[0]).unwrap().text_rev, first_revision);
+        let repainted = read_line(app, "let α = 1;");
+        assert_eq!(repainted.0, first.0);
+        assert_ne!(repainted.1, first.1);
     }
 
     #[test]
-    fn fence_switches_highlighting_at_the_byte_limit() {
-        let mut driver = HeadlessDriver::default();
-        let app = driver.app_mut();
+    fn scoped_fence_highlighter_preserves_aliases_and_the_byte_limit() {
         let mut exact = String::from("let 項目 = 1;\n//");
         exact.push_str(&"x".repeat(SOURCE_PREVIEW_BYTES - exact.len()));
-        let (source, lines, _) = fence_fixture(app, exact.clone());
-        assert_fence_lines(app, lines, &exact);
         let over = format!("{exact}🌙");
-        app.update(|w| w.set(source, fence_block(over.clone())))
-            .unwrap();
-        assert_fence_lines(app, lines, &over);
-        app.update(|w| w.set(source, fence_block(exact.clone())))
-            .unwrap();
-        assert_fence_lines(app, lines, &exact);
-    }
 
-    #[test]
-    fn plain_fence_append_after_5100_lines_writes_only_two_rows() {
-        let mut driver = HeadlessDriver::default();
-        let app = driver.app_mut();
-        let initial = "let 項目 = 42; 🌙\r\n".repeat(5_100) + "未";
-        let appended = initial.clone() + "完\r\n終 🌙";
-        let (source, lines, mut cursor) = fence_fixture(app, initial);
-        let started = Instant::now();
-        app.update(|w| w.set(source, fence_block(appended.clone())))
-            .unwrap();
-        let elapsed = started.elapsed();
-        let changes = app
-            .update(|w| w.read(|r| r.list_changes(lines, &mut cursor)))
-            .unwrap();
-        assert_eq!(
-            changes,
-            Changes::Delta(vec![ListDelta::Update(5_100), ListDelta::Insert(5_101)])
-        );
-        assert_fence_lines(app, lines, &appended);
-        eprintln!("5,102-line fence append: 2 list writes in {elapsed:?}");
+        for (language, source) in [("mts", "const x = 1;"), ("rust", exact.as_str())] {
+            let lines = FENCE_HIGHLIGHTER.highlight(language, source).unwrap();
+            assert!(lines.iter().map(Rich::as_str).eq(source.split('\n')));
+            assert_ne!(lines[0], Rich::from(source.lines().next().unwrap()));
+        }
+        let plain = FENCE_HIGHLIGHTER.highlight("rust", &over).unwrap();
+        assert_eq!(plain, over.split('\n').map(Rich::from).collect::<Vec<_>>());
     }
 
     #[test]
@@ -589,7 +402,10 @@ mod tests {
                     col()
                         .test_id("payload")
                         .w(520.0)
-                        .overflow_y(Overflow::Scroll),
+                        .scroll_policy(ScrollPolicy {
+                            axes: ScrollAxes::Y,
+                            ..ScrollPolicy::default()
+                        }),
                     source,
                     "rust",
                 )

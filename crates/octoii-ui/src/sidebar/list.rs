@@ -3,7 +3,6 @@ mod row;
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
-    ops::Range,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,8 +24,6 @@ use crate::bridge::thread_title_text;
 
 const TOP_PADDING: f32 = 6.0;
 const ROW_GAP: f32 = 2.0;
-const ROW_PITCH: f32 = THREAD_ROW_HEIGHT + ROW_GAP;
-const OVERSCAN: usize = 2;
 
 pub(super) fn threads(
     b: &mut BuildCx<'_>,
@@ -55,104 +52,104 @@ pub(super) fn threads(
     let matches = summaries.filter_with(b, search, ThreadSearch::includes);
     let threads = sorted_shelves(b, matches);
     let active = threads.filter(b, |shelf| matches!(shelf, Shelf::Active));
-    let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled(_)));
-    let visible = visible_settled(b, settled, settled_open, app.layout.current);
+    let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled));
+    let rows = sidebar_rows(b, active, settled, settled_open, app.layout.current);
     let now = clock(b);
-    let geometry = b.signal(None::<LayoutBox>);
-    let scroll = b.signal(Vec2::default());
-    let settled_header = b.signal(None::<LayoutBox>);
-    let viewport = b.viewport();
-    let viewport_span = b.memo(move |r| {
-        let height = r.get(geometry).map_or_else(
-            || r.get(viewport).unobscured_size().height,
-            |layout| layout.rect.h,
-        );
-        (r.get(scroll).y - TOP_PADDING, height)
-    });
-    let active_window = b.memo(move |r| {
-        let (top, height) = r.get(viewport_span);
-        visible_ranks(top, height)
-    });
-    let settled_window = b.memo(move |r| {
-        let (top, height) = r.get(viewport_span);
-        let active_end = r.len(active) as f32 * ROW_PITCH;
-        let header = r
-            .get(settled_header)
-            .map_or(NAV_ROW_HEIGHT, |layout| layout.rect.h);
-        visible_ranks(top - active_end - header, height)
-    });
 
+    thread_viewport(b, rows, move |b, row| match row {
+        SidebarRow::Thread(id) => thread_row(b, app, id, now, projects),
+        SidebarRow::SettledHeader => settled_header(settled, settled_open),
+        SidebarRow::Empty => quiet_text(move |r: &mut ReadCx<'_>| {
+            if r.len(app.data.summaries) == 0 {
+                "No threads yet"
+            } else {
+                "No threads found"
+            }
+        })
+        .test_id("sidebar-empty")
+        .px(8.0)
+        .py(7.0),
+    })
+}
+
+fn thread_viewport(
+    b: &mut BuildCx<'_>,
+    rows: ReadList<SidebarRow, ()>,
+    mut render: impl FnMut(&mut BuildCx<'_>, &SidebarRow) -> El + 'static,
+) -> El {
+    let options = VirtualOptions::default()
+        .estimate_height(|row, _| match row {
+            SidebarRow::Thread(_) => THREAD_ROW_HEIGHT + ROW_GAP,
+            SidebarRow::SettledHeader => NAV_ROW_HEIGHT + ROW_GAP,
+            SidebarRow::Empty => NAV_ROW_HEIGHT,
+        })
+        .extent_cache(ExtentCache::new(b))
+        .row_label(|row| match row {
+            SidebarRow::Thread(id) => format!("thread-{id}"),
+            SidebarRow::SettledHeader => "archived".into(),
+            SidebarRow::Empty => "empty".into(),
+        });
     col()
         .test_id("sidebar-threads")
         .min_h(0.0)
+        .basis(0.0)
         .grow(1.0)
-        .overflow_y(Overflow::Scroll)
-        .observe_geometry(geometry)
-        .observe_scroll(scroll)
-        .pt(TOP_PADDING)
-        .gap(ROW_GAP)
-        .child(show(
-            move |r| r.len(threads) == 0,
-            move |_| {
-                quiet_text(move |r: &mut ReadCx<'_>| {
-                    if r.len(app.data.summaries) == 0 {
-                        "No threads yet"
-                    } else {
-                        "No threads found"
-                    }
-                })
-                .test_id("sidebar-empty")
-                .px(8.0)
-                .py(7.0)
-            },
-        ))
-        .child(thread_rows(active, active_window, app, now, projects))
-        .child(show(
-            move |r| r.len(settled) > 0,
-            move |_| {
-                settled_shelf(
-                    settled,
-                    settled_open,
-                    settled_header,
-                    thread_rows(visible, settled_window, app, now, projects),
-                )
-            },
-        ))
-}
-
-fn visible_ranks(top: f32, height: f32) -> Range<usize> {
-    let bottom = top + height;
-    if bottom <= 0.0 {
-        return 0..0;
-    }
-    let first = (top / ROW_PITCH).floor() as usize;
-    let end = (bottom / ROW_PITCH).ceil() as usize;
-    first.saturating_sub(OVERSCAN)..end.saturating_add(OVERSCAN)
-}
-
-fn thread_rows(
-    rows: ReadList<String, Shelf>,
-    window: ReadSignal<Range<usize>>,
-    app: App,
-    now: Signal<u64>,
-    projects: ReadSignal<ProjectNames>,
-) -> View {
-    each(rows, move |b, id, _| {
-        let key = id.clone();
-        // Retain the navigation button for Tab and assistive technology. Only
-        // the visible rows need their title, badges, status, and metadata.
-        let visible = b.memo(move |r: &mut ReadCx<'_>| {
-            r.rank(rows, &key)
-                .is_some_and(|rank| r.with(window, |window| window.contains(&rank)))
-        });
-        thread_row(b, app, id, now, projects, visible)
-    })
+        .mt(TOP_PADDING)
+        .contain_strict()
+        .scroll_policy(ScrollPolicy {
+            axes: ScrollAxes::Y,
+            ..Default::default()
+        })
+        .child(virtual_each(rows, options, move |b, row, _| {
+            col().pb(ROW_GAP).child(render(b, row))
+        }))
 }
 
 #[derive(PartialEq, Eq)]
 enum Shelf {
     Active,
-    Settled(String),
+    Settled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SidebarRow {
+    Thread(String),
+    SettledHeader,
+    Empty,
+}
+
+fn sidebar_rows(
+    b: &mut BuildCx<'_>,
+    active: ReadList<String, Shelf>,
+    settled: ReadList<String, Shelf>,
+    open: Signal<bool>,
+    current: Signal<Option<String>>,
+) -> ReadList<SidebarRow, ()> {
+    let has_settled = b.memo(move |r| r.len(settled) > 0);
+    let selected_settled =
+        b.memo(move |r| r.get(current).filter(|id| r.rank(settled, id).is_some()));
+    b.derive_list(move |r| {
+        let mut rows: Vec<_> = r
+            .keys(active)
+            .into_iter()
+            .map(|id| (SidebarRow::Thread(id), ()))
+            .collect();
+        if r.get(has_settled) {
+            rows.push((SidebarRow::SettledHeader, ()));
+            if r.get(open) {
+                rows.extend(
+                    r.keys(settled)
+                        .into_iter()
+                        .map(|id| (SidebarRow::Thread(id), ())),
+                );
+            } else if let Some(id) = r.get(selected_settled) {
+                rows.push((SidebarRow::Thread(id), ()));
+            }
+        } else if rows.is_empty() {
+            rows.push((SidebarRow::Empty, ()));
+        }
+        rows
+    })
 }
 
 #[derive(PartialEq)]
@@ -230,79 +227,38 @@ fn sorted_shelves(
         })
         .map(b, |thread| {
             if thread.archived {
-                Shelf::Settled(thread.id.clone())
+                Shelf::Settled
             } else {
                 Shelf::Active
             }
         })
 }
 
-fn settled_shelf(
-    threads: ReadList<String, Shelf>,
-    open: Signal<bool>,
-    header: Signal<Option<LayoutBox>>,
-    rows: View,
-) -> El {
-    col()
-        .test_id("sidebar-settled")
-        .child(
-            nav_row(
-                row()
-                    .gap(5.0)
-                    .child(keyed(
-                        move |r| r.get(open),
-                        |_, open| {
-                            let glyph = if *open {
-                                icons::CHEVRON_DOWN
-                            } else {
-                                icons::CHEVRON_RIGHT
-                            };
-                            icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
-                        },
-                    ))
-                    .child(text("Archived").grow(1.0))
-                    .child(quiet_text(move |r: &mut ReadCx<'_>| {
-                        r.len(threads).to_string()
-                    })),
-            )
-            .test_id("sidebar-settled-toggle")
-            .observe_geometry(header)
-            .controls("sidebar-settled-rows")
-            .expanded(open)
-            .text_color(ColorToken::TextMuted)
-            .text_size(12.0)
-            .on_press(move |w| w.update(open, |open| *open = !*open)),
-        )
-        .child(col().id("sidebar-settled-rows").gap(ROW_GAP).child(rows))
-}
-
-#[derive(PartialEq)]
-enum SettledRows {
-    All,
-    Selected(Option<String>),
-}
-
-fn visible_settled(
-    b: &mut BuildCx<'_>,
-    threads: ReadList<String, Shelf>,
-    open: Signal<bool>,
-    current: Signal<Option<String>>,
-) -> ReadList<String, Shelf> {
-    let visibility = b.memo(move |r| {
-        if r.get(open) {
-            SettledRows::All
-        } else {
-            let selected = r.get(current).filter(|id| r.rank(threads, id).is_some());
-            SettledRows::Selected(selected)
-        }
-    });
-    threads.filter_with(b, visibility, |shelf, visibility| {
-        match (shelf, visibility) {
-            (_, SettledRows::All) => true,
-            (Shelf::Settled(id), SettledRows::Selected(selected)) => selected.as_ref() == Some(id),
-            _ => false,
-        }
-    })
+fn settled_header(threads: ReadList<String, Shelf>, open: Signal<bool>) -> El {
+    nav_row(
+        row()
+            .gap(5.0)
+            .child(keyed(
+                move |r| r.get(open),
+                |_, open| {
+                    let glyph = if *open {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    };
+                    icon(glyph.into()).size(13.0).shrink(0.0).a11y_hidden()
+                },
+            ))
+            .child(text("Archived").grow(1.0))
+            .child(quiet_text(move |r: &mut ReadCx<'_>| {
+                r.len(threads).to_string()
+            })),
+    )
+    .test_id("sidebar-settled-toggle")
+    .expanded(open)
+    .text_color(ColorToken::TextMuted)
+    .text_size(12.0)
+    .on_press(move |w| w.update(open, |open| *open = !*open))
 }
 
 fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {
@@ -331,7 +287,12 @@ fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {
 mod tests {
     use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
 
-    use octara::runtime::ReactiveWorld;
+    use octara::{
+        Input, InteractionEvent, PaintItem, PointerId, PointerKind, WheelPhase, WindowRuntime,
+        model::input::{Button, Modifiers},
+        runtime::ReactiveWorld,
+    };
+    use octara_inspect::HeadlessDriver;
     use octoii_client::reactive::Projection;
     use serde_json::json;
 
@@ -366,11 +327,141 @@ mod tests {
     }
 
     #[test]
-    fn row_window_tracks_partial_rows_and_skips_a_shelf_below_the_viewport() {
-        assert_eq!(visible_ranks(-TOP_PADDING, ROW_PITCH), 0..3);
-        assert_eq!(visible_ranks(3.0 * ROW_PITCH, ROW_PITCH), 1..6);
-        assert_eq!(visible_ranks(3.0 * ROW_PITCH + 1.0, ROW_PITCH), 1..7);
-        assert_eq!(visible_ranks(-2.0 * ROW_PITCH, ROW_PITCH), 0..0);
+    fn wheel_and_scrollbar_reach_the_last_archived_row() {
+        const ARCHIVED: usize = 64;
+        let mut driver = HeadlessDriver::default();
+        let id = driver
+            .app_mut()
+            .open_window(WindowOptions::default(), |b| {
+                let active = b.list_from([("active".to_owned(), Shelf::Active)]);
+                let settled =
+                    b.list_from((0..ARCHIVED).map(|i| (format!("archived-{i}"), Shelf::Settled)));
+                let open = b.signal(true);
+                let current = b.signal(None);
+                let rows = sidebar_rows(b, active.read_only(), settled.read_only(), open, current);
+                col()
+                    .w(220.0)
+                    .h(180.0)
+                    .child(thread_viewport(b, rows, move |_, row| match row {
+                        SidebarRow::Thread(id) => nav_row(text(id.clone()))
+                            .test_id(id.clone())
+                            .label(id.clone())
+                            .h(THREAD_ROW_HEIGHT)
+                            .on_press(|_| {}),
+                        SidebarRow::SettledHeader => settled_header(settled.read_only(), open),
+                        SidebarRow::Empty => unreachable!(),
+                    }))
+            })
+            .unwrap();
+        let last = format!("archived-{}", ARCHIVED - 1);
+        let window = driver.app().runtime().window(id).unwrap();
+        let port = window.tree().test_ids("sidebar-threads")[0];
+        let bounds = window.geometry(port).unwrap().rect;
+        assert!(window.tree().test_ids(&last).is_empty());
+        assert!(window.tree().children(port).len() < ARCHIVED / 2);
+
+        let dispatch = |driver: &mut HeadlessDriver, event| {
+            driver.dispatch(id, Input::Interaction(event)).unwrap();
+        };
+        let mods = Modifiers::empty();
+        let wheel = |driver: &mut HeadlessDriver, y| {
+            dispatch(
+                driver,
+                InteractionEvent::Wheel {
+                    pos: point(bounds.x + bounds.w / 2.0, bounds.y + 5.0),
+                    delta: Vec2::new(0.0, y),
+                    phase: WheelPhase::Discrete,
+                    mods,
+                },
+            );
+        };
+        wheel(&mut driver, 10_000.0);
+        driver.advance_to(Duration::from_secs(1)).unwrap();
+        assert_last_visible(driver.app().runtime().window(id).unwrap(), &last);
+
+        wheel(&mut driver, -10_000.0);
+        driver.advance_to(Duration::from_secs(2)).unwrap();
+        let pointer = PointerId(1);
+        dispatch(
+            &mut driver,
+            InteractionEvent::PointerMove {
+                id: pointer,
+                pos: point(bounds.x + bounds.w - 5.0, bounds.y + 5.0),
+                mods,
+            },
+        );
+        let window = driver.app().runtime().window(id).unwrap();
+        assert_eq!(window.tree().scroll(port).unwrap().offset.y, 0.0);
+        let thumb = window
+            .last_commit()
+            .unwrap()
+            .draw
+            .as_ref()
+            .unwrap()
+            .items()
+            .into_iter()
+            .find_map(|item| match item {
+                PaintItem::Quad(quad) if quad.source == port => Some(quad.rect),
+                _ => None,
+            })
+            .unwrap();
+        let grab = point(thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0);
+        let target = window.hit_test(grab).unwrap();
+        dispatch(
+            &mut driver,
+            InteractionEvent::PointerDown {
+                id: pointer,
+                kind: PointerKind::Mouse,
+                target,
+                pos: grab,
+                button: Button::Primary,
+                mods,
+            },
+        );
+        let end = point(grab.x, bounds.y + bounds.h);
+        dispatch(
+            &mut driver,
+            InteractionEvent::PointerMove {
+                id: pointer,
+                pos: end,
+                mods,
+            },
+        );
+        dispatch(
+            &mut driver,
+            InteractionEvent::PointerUp {
+                id: pointer,
+                pos: end,
+                target: None,
+                mods,
+            },
+        );
+        assert_last_visible(driver.app().runtime().window(id).unwrap(), &last);
+    }
+
+    fn assert_last_visible(window: &WindowRuntime, name: &str) {
+        let tree = window.tree();
+        let port = tree.test_ids("sidebar-threads")[0];
+        let bounds = window.geometry(port).unwrap().rect;
+        let extent = tree.virtual_extent(port).unwrap().content_size.height;
+        let offset = tree.scroll(port).unwrap().offset.y;
+        assert!((offset - (extent - bounds.h)).abs() < 0.5);
+        let last = tree.test_ids(name)[0];
+        assert!(tree.is_focusable(last));
+        assert_eq!(tree.semantics(last).unwrap().label.as_deref(), Some(name));
+        let rect = window.geometry(last).unwrap().rect;
+        let slot = tree
+            .slot_origin(tree.physical_parent(last).unwrap())
+            .unwrap()
+            .0;
+        let center = point(
+            bounds.x + slot.x + rect.x + rect.w / 2.0,
+            bounds.y + slot.y + rect.y + rect.h / 2.0 - offset,
+        );
+        assert_eq!(
+            window.hit_test(center).unwrap().action.unwrap().node(),
+            Some(last)
+        );
     }
 
     #[test]
@@ -394,7 +485,7 @@ mod tests {
         let scope = world.root_scope();
         let predicates = Rc::new(Cell::new(0));
         let subscribers = Rc::new(Cell::new(0));
-        let (bridge, matches, shelves, titles) = {
+        let (bridge, matches, shelves, rows, titles) = {
             let b = &mut world.build(scope, None);
             let bridge = Bridge::new(b, &previous);
             let query = b.signal("  PrOjEcT  ".to_owned());
@@ -409,6 +500,11 @@ mod tests {
                 }
             });
             let shelves = sorted_shelves(b, matches);
+            let active = shelves.filter(b, |shelf| matches!(shelf, Shelf::Active));
+            let settled = shelves.filter(b, |shelf| matches!(shelf, Shelf::Settled));
+            let open = b.signal(false);
+            let current = b.signal(None);
+            let rows = sidebar_rows(b, active, settled, open, current);
             let titles = previous
                 .catalog
                 .threads
@@ -422,14 +518,16 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            (bridge, matches, shelves, titles)
+            (bridge, matches, shelves, rows, titles)
         };
         let r = &mut world.read();
         assert_eq!(r.len(shelves), ROWS);
+        assert_eq!(r.len(rows), ROWS);
         assert!(titles.iter().all(|title| r.get(*title) == "Thread"));
         let mut summaries_cursor = r.list_cursor(bridge.summaries);
         let mut matches_cursor = r.list_cursor(matches);
         let mut shelves_cursor = r.list_cursor(shelves);
+        let mut rows_cursor = r.list_cursor(rows);
         assert_eq!(
             (predicates.replace(0), subscribers.replace(0)),
             (ROWS, ROWS)
@@ -458,6 +556,10 @@ mod tests {
         );
         assert_eq!(
             r.list_changes(shelves, &mut shelves_cursor),
+            Changes::Delta(vec![])
+        );
+        assert_eq!(
+            r.list_changes(rows, &mut rows_cursor),
             Changes::Delta(vec![])
         );
         eprintln!(
@@ -493,6 +595,13 @@ mod tests {
                 to: 0
             }])
         );
+        assert_eq!(
+            r.list_changes(rows, &mut rows_cursor),
+            Changes::Delta(vec![ListDelta::Move {
+                key: SidebarRow::Thread(id.clone()),
+                to: 0,
+            }])
+        );
         eprintln!(
             "{ROWS} summaries, one timestamp change: 1 predicate, 1 subscriber, 1 summary delta, 1 filter delta, 1 shelf move in {elapsed:?}"
         );
@@ -524,6 +633,10 @@ mod tests {
             r.list_changes(shelves, &mut shelves_cursor),
             Changes::Delta(vec![])
         );
+        assert_eq!(
+            r.list_changes(rows, &mut rows_cursor),
+            Changes::Delta(vec![])
+        );
         eprintln!(
             "{ROWS} summaries, unrelated catalog and live updates: 0 predicates, subscribers, or sidebar list deltas in {elapsed:?}"
         );
@@ -544,7 +657,7 @@ mod tests {
 
         let mut world = ReactiveWorld::new();
         let scope = world.root_scope();
-        let (bridge, query, project, active, settled, visible, settled_open, current) = {
+        let (bridge, query, project, rows, settled_open, current) = {
             let b = &mut world.build(scope, None);
             let bridge = Bridge::new(b, &initial);
             let query = b.signal(String::new());
@@ -557,21 +670,21 @@ mod tests {
                     .read_only()
                     .filter_with(b, search, ThreadSearch::includes);
             let threads = sorted_shelves(b, matches);
-            let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled(_)));
+            let active = threads.filter(b, |shelf| matches!(shelf, Shelf::Active));
+            let settled = threads.filter(b, |shelf| matches!(shelf, Shelf::Settled));
             let settled_open = b.signal(false);
             let current = b.signal(None);
             (
                 bridge,
                 query,
                 project,
-                threads.filter(b, |shelf| matches!(shelf, Shelf::Active)),
-                settled,
-                visible_settled(b, settled, settled_open, current),
+                sidebar_rows(b, active, settled, settled_open, current),
                 settled_open,
                 current,
             )
         };
-        assert_eq!(world.read().keys(active), ["b", "c"]);
+        let thread = |id: &str| SidebarRow::Thread(id.into());
+        assert_eq!(world.read().keys(rows), [thread("b"), thread("c")]);
         assert_eq!(
             world.read().get_row(bridge.child_counts, &"b".into()),
             Some(1)
@@ -582,7 +695,10 @@ mod tests {
         catalog.threads.insert("a".into(), summary("a"));
         catalog.threads.get_mut("c").unwrap().parent_thread_id = Some("a".into());
         bridge.apply(&mut world.write(scope, None), &initial, &inserted);
-        assert_eq!(world.read().keys(active), ["a", "b", "c"]);
+        assert_eq!(
+            world.read().keys(rows),
+            [thread("a"), thread("b"), thread("c")]
+        );
         assert_eq!(world.read().get_row(bridge.child_counts, &"b".into()), None);
         assert_eq!(
             world.read().get_row(bridge.child_counts, &"a".into()),
@@ -594,22 +710,28 @@ mod tests {
         catalog.threads.get_mut("c").unwrap().archived = true;
         catalog.threads.get_mut("b").unwrap().status = ThreadStatus::Running;
         world.write(scope, None).set(current, Some("c".into()));
-        assert_eq!(world.read().len(visible), 0);
         bridge.apply(&mut world.write(scope, None), &inserted, &archived);
-        assert_eq!(world.read().keys(active), ["b", "a"]);
-        assert_eq!(world.read().keys(settled), ["c"]);
-        assert_eq!(world.read().keys(visible), ["c"]);
+        let header = SidebarRow::SettledHeader;
+        let a = thread("a");
+        let b = thread("b");
+        let c = thread("c");
+        assert_eq!(
+            world.read().keys(rows),
+            [b.clone(), a.clone(), header.clone(), c.clone()]
+        );
         let mut w = world.write(scope, None);
         w.set(settled_open, true);
         w.set(current, None);
-        assert_eq!(w.keys(visible), ["c"]);
+        assert_eq!(w.keys(rows), [b.clone(), a.clone(), header.clone(), c]);
         w.set(settled_open, false);
-        assert_eq!(w.len(visible), 0);
+        assert_eq!(w.keys(rows), [b.clone(), a.clone(), header.clone()]);
         assert_eq!(world.read().get_row(bridge.child_counts, &"a".into()), None);
 
         world.write(scope, None).set(query, " PROJECT ".into());
-        assert_eq!(world.read().len(active), 0);
-        assert_eq!(world.read().keys(settled), ["c"]);
+        assert_eq!(
+            world.read().keys(rows).as_slice(),
+            std::slice::from_ref(&header)
+        );
         let mut renamed = archived.clone();
         Arc::make_mut(&mut renamed.catalog)
             .workspaces
@@ -617,15 +739,14 @@ mod tests {
             .unwrap()
             .name = "Renamed".into();
         bridge.apply(&mut world.write(scope, None), &archived, &renamed);
-        assert_eq!(world.read().len(settled), 0);
+        assert_eq!(world.read().keys(rows), [SidebarRow::Empty]);
 
         let mut w = world.write(scope, None);
         w.set(query, String::new());
         w.set(project, ProjectFilter::Unassigned);
-        assert_eq!(w.keys(active), ["b", "a"]);
-        assert_eq!(w.len(settled), 0);
+        assert_eq!(w.keys(rows), [b, a]);
         w.set(project, ProjectFilter::Workspace("project".into()));
-        assert_eq!(w.keys(settled), ["c"]);
+        assert_eq!(w.keys(rows), [header]);
 
         let mut removed = renamed.clone();
         let threads = &mut Arc::make_mut(&mut removed.catalog).threads;
@@ -633,6 +754,6 @@ mod tests {
         threads.remove("c");
         bridge.apply(&mut w, &renamed, &removed);
         assert_eq!(w.keys(bridge.summaries), ["b"]);
-        assert_eq!(w.len(settled), 0);
+        assert_eq!(w.keys(rows), [SidebarRow::Empty]);
     }
 }
