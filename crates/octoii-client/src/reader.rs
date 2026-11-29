@@ -1,14 +1,14 @@
 //! Concurrent, authenticated read-only access to a daemon-owned local pack.
 #[cfg(unix)]
 use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
-use crate::reactive::{MessageInput, ReactiveStore, Source};
+use crate::reactive::{ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS};
 use crate::{
     Error, Result,
     profile::{CODEC, Identity, PADDING, ProfileMembership, SUITE, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use octoii_core::schema::{EVENTS, INBOX, STATE, event_key, inbox_key};
+use octoii_core::schema::{EVENTS, INBOX, META, STATE, event_key, inbox_key};
 use octoii_core::{
     agent::{AgentState, ThreadEvent, WatchRecord, read_timeline},
     catalog::{
@@ -42,10 +42,13 @@ use std::{fs, os::unix::fs::MetadataExt, sync::Mutex};
 pub type LocalReader =
     ScopeReader<TokioPackReader, TokioPackReader, ScopeVerifier, PersonalMembership>;
 
+const HISTORY_TURNS: usize = 48;
+const HISTORY_EVENT_BUDGET: u64 = 256;
+const HISTORY_READ_BATCH: u64 = 64;
+
 #[derive(Default)]
 pub(crate) struct ProjectedScope {
     snapshot: Option<ScopeSnapshot>,
-    watermark: WatermarkTracker,
     validation: ProjectionValidation,
     integrated_inbox_proposal: Option<RefHash>,
 }
@@ -356,7 +359,7 @@ impl ReadProfile {
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
         let snapshot = scope.snapshot().await?;
         scope
-            .range(&snapshot, KeyRange::prefix(b"v/"))
+            .range(&snapshot, KeyRange::prefix(VIEWS))
             .await?
             .into_values()
             .map(|bytes| Ok(decode(&bytes)?))
@@ -402,43 +405,79 @@ impl ReadProfile {
         id: ScopeId,
         source: &Source,
         previous: &mut ProjectedScope,
+        watermarks: &mut WatermarkTracker,
         store: &ReactiveStore,
     ) -> Result<()> {
         previous.invalidate();
         let scope = self.scope(id)?;
         let next = scope.snapshot().await?;
         if let Some(head) = next.head() {
-            previous.watermark.observe(head)?;
-        } else if previous.watermark.watermark(id).is_some() {
+            watermarks.observe(head)?;
+        } else if watermarks.watermark(id).is_some() {
             return Err(StoreError::RollbackAttack.into());
         }
-        let diffs = match &previous.snapshot {
-            Some(old) if old.ref_hash() == next.ref_hash() => None,
-            Some(old) => Some(scope.diff(old, &next).await?),
-            None => Some(
-                scope
-                    .range(&next, KeyRange::default())
-                    .await?
-                    .into_iter()
-                    .map(|(key, value)| KeyDiff::Put { key, value })
-                    .collect(),
+        let mut history = None;
+        let diffs = match (&previous.snapshot, source) {
+            (Some(old), _) if old.ref_hash() == next.ref_hash() => Vec::new(),
+            (Some(old), Source::Thread(thread))
+                if old.crypto().cache_domain() != next.crypto().cache_domain() =>
+            {
+                // Siphon's cross-epoch diff scans the entire scope. Read only
+                // the projected records and already-loaded event keys.
+                let first = store
+                    .snapshot()
+                    .threads
+                    .get(thread)
+                    .ok_or(Error::Projection("bound thread projection is unavailable"))?
+                    .history_before
+                    .unwrap_or(0);
+                let before = loaded_thread_rows(&scope, old, first).await?;
+                let after = loaded_thread_rows(&scope, &next, first).await?;
+                row_diffs(before, after)
+            }
+            (Some(old), _) => scope.diff(old, &next).await?,
+            (None, Source::Catalog) => row_diffs(
+                BTreeMap::new(),
+                scope.range(&next, KeyRange::default()).await?,
             ),
+            (None, Source::Thread(_)) => {
+                let rows = thread_rows(&scope, &next).await?;
+                let end = rows
+                    .get(STATE)
+                    .map(|value| decode::<AgentState>(value))
+                    .transpose()?
+                    .map_or(0, |state| state.next_seq);
+                history = Some(history_page(&scope, &next, end).await?);
+                row_diffs(BTreeMap::new(), rows)
+            }
         };
+        let mut integrated = previous.integrated_inbox_proposal;
         let proposals = match source {
             Source::Catalog => None,
             Source::Thread(_) => Some(
-                self.proposed_message_inputs(
-                    &scope,
-                    &next,
-                    &mut previous.integrated_inbox_proposal,
-                )
-                .await?,
+                self.proposed_message_inputs(&scope, &next, &mut integrated)
+                    .await?,
             ),
         };
-        store.durable_with_proposals(source, diffs.as_deref().unwrap_or_default(), proposals)?;
+        store.project_durable(source, &diffs, proposals, history)?;
         previous.snapshot = Some(next);
+        previous.integrated_inbox_proposal = integrated;
         previous.validation = ProjectionValidation::Verified;
         Ok(())
+    }
+
+    pub(crate) async fn older_history(
+        &self,
+        id: ScopeId,
+        projected: &ProjectedScope,
+        before: u64,
+    ) -> Result<HistoryPage> {
+        let snapshot = projected
+            .snapshot
+            .as_ref()
+            .filter(|_| projected.is_verified())
+            .ok_or(Error::Projection("thread snapshot is unavailable"))?;
+        history_page(&self.scope(id)?, snapshot, before).await
     }
 
     async fn proposed_message_inputs(
@@ -568,4 +607,86 @@ impl ReadProfile {
             .map(|bytes: Bytes| Ok(decode(&bytes)?))
             .collect()
     }
+}
+
+async fn thread_rows(
+    scope: &LocalReader,
+    snapshot: &ScopeSnapshot,
+) -> Result<BTreeMap<Bytes, Bytes>> {
+    let mut rows = BTreeMap::new();
+    for key in [META, STATE] {
+        if let Some(value) = scope.get(snapshot, key).await? {
+            rows.insert(
+                Bytes::from_static(key),
+                Bytes::copy_from_slice(value.as_ref()),
+            );
+        }
+    }
+    for prefix in [INBOX, VIEWS, ARTIFACTS] {
+        rows.extend(scope.range(snapshot, KeyRange::prefix(prefix)).await?);
+    }
+    Ok(rows)
+}
+
+async fn loaded_thread_rows(
+    scope: &LocalReader,
+    snapshot: &ScopeSnapshot,
+    first: u64,
+) -> Result<BTreeMap<Bytes, Bytes>> {
+    let mut rows = thread_rows(scope, snapshot).await?;
+    let mut events = KeyRange::prefix(EVENTS);
+    events.lower = Included(event_key(first));
+    rows.extend(scope.range(snapshot, events).await?);
+    Ok(rows)
+}
+
+fn row_diffs(mut before: BTreeMap<Bytes, Bytes>, after: BTreeMap<Bytes, Bytes>) -> Vec<KeyDiff> {
+    let mut diffs = Vec::new();
+    for (key, value) in after {
+        if before.remove(&key).as_ref() != Some(&value) {
+            diffs.push(KeyDiff::Put { key, value });
+        }
+    }
+    diffs.extend(before.into_keys().map(|key| KeyDiff::Delete { key }));
+    diffs
+}
+
+async fn history_page(
+    scope: &LocalReader,
+    snapshot: &ScopeSnapshot,
+    mut before: u64,
+) -> Result<HistoryPage> {
+    // Ordered numeric event keys let every page seek directly into a fixed span.
+    let first = before.saturating_sub(HISTORY_EVENT_BUDGET);
+    let mut events = BTreeMap::new();
+    let mut turns = 0;
+    'page: while before > first {
+        let batch_start = before.saturating_sub(HISTORY_READ_BATCH).max(first);
+        let range = KeyRange {
+            lower: Included(event_key(batch_start)),
+            upper: Excluded(event_key(before)),
+        };
+        let rows = scope.range(snapshot, range).await?;
+        before = batch_start;
+        for (key, value) in rows.into_iter().rev() {
+            let seq = key
+                .strip_prefix(EVENTS)
+                .and_then(|suffix| suffix.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or(Error::Projection("invalid history event key"))?;
+            let event = decode(&value)?;
+            if matches!(event, ThreadEvent::UserMessage { .. }) {
+                turns += 1;
+            }
+            events.insert(seq, Arc::new(event));
+            if turns == HISTORY_TURNS {
+                before = seq;
+                break 'page;
+            }
+        }
+    }
+    Ok(HistoryPage {
+        before: (before > 0).then_some(before),
+        events,
+    })
 }

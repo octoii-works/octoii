@@ -11,12 +11,12 @@ use std::{
 
 use futures_util::StreamExt;
 use octoii_core::{
-    agent::InboxItem,
-    catalog::{ThreadSummary, WorkspaceSpec},
+    agent::{AgentPhase, InboxItem},
+    catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
 };
-use siphon_store::{DeviceId, ScopeId};
+use siphon_store::{DeviceId, ScopeId, WatermarkTracker};
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, MutexGuard, mpsc, oneshot},
     task::JoinSet,
 };
 
@@ -24,7 +24,7 @@ use crate::{
     Backend, BackendConnection, Error, ReadProfile, Result, RuntimeEvent, RuntimeOp, RuntimeReply,
     TurnOutcome,
     ipc::{DaemonStatus, TurnReceipt},
-    reactive::{CatalogProjection, ReactiveStore, Source},
+    reactive::{CatalogProjection, Projection, ReactiveStore, Source},
     reader::ProjectedScope,
 };
 
@@ -41,18 +41,28 @@ pub(crate) struct Connection {
     pub(crate) store: ReactiveStore,
     state: Mutex<ReadState>,
     binding: Mutex<()>,
+    focus: Mutex<()>,
 }
 
 struct ReadState {
     profile: Rc<ReadProfile>,
     catalog: ProjectedScope,
     threads: BTreeMap<ScopeId, BoundThread>,
+    // Keep authenticated ref coordinates after releasing cold snapshots.
+    watermarks: WatermarkTracker,
+    activity: u64,
 }
 
 struct BoundThread {
     thread: String,
     snapshot: ProjectedScope,
+    accessed: u64,
 }
+
+#[cfg(target_os = "ios")]
+const RECENT_IDLE_THREADS: usize = 3;
+#[cfg(not(target_os = "ios"))]
+const RECENT_IDLE_THREADS: usize = 10;
 
 pub(crate) async fn serve(
     directory: PathBuf,
@@ -88,6 +98,7 @@ pub(crate) async fn serve(
         store,
         state: Mutex::new(state),
         binding: Mutex::default(),
+        focus: Mutex::default(),
     });
     if ready.send(Ok(device)).is_err() {
         return;
@@ -142,6 +153,8 @@ impl ReadState {
             profile: Rc::new(profile),
             catalog: ProjectedScope::default(),
             threads: BTreeMap::new(),
+            watermarks: WatermarkTracker::default(),
+            activity: 0,
         };
         state.update_catalog(store).await?;
         Ok(state)
@@ -162,14 +175,38 @@ impl Connection {
     }
 
     pub(crate) async fn open_thread(&self, thread: &str) -> Result<ThreadSummary> {
-        if let Some(summary) = self.bound_summary(thread).await {
-            return Ok(summary);
+        let (mut state, summary) = self.bind_thread(thread).await?;
+        state.evict_cold_threads(&self.store);
+        Ok(summary)
+    }
+
+    pub(crate) async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
+        let _focus = self.focus.lock().await;
+        let mut state = match &thread {
+            Some(id) => self.bind_thread(id).await?.0,
+            None => self.state.lock().await,
+        };
+        self.store.focus_thread(thread)?;
+        state.evict_cold_threads(&self.store);
+        Ok(())
+    }
+
+    async fn bind_thread(
+        &self,
+        thread: &str,
+    ) -> Result<(MutexGuard<'_, ReadState>, ThreadSummary)> {
+        let mut state = self.state.lock().await;
+        if let Some(summary) = state.access_bound_thread(thread, &self.store.snapshot().catalog) {
+            return Ok((state, summary));
         }
+        drop(state);
         // Serialize first opens while allowing the watcher to apply commits.
         let _binding = self.binding.lock().await;
-        if let Some(summary) = self.bound_summary(thread).await {
-            return Ok(summary);
+        let mut state = self.state.lock().await;
+        if let Some(summary) = state.access_bound_thread(thread, &self.store.snapshot().catalog) {
+            return Ok((state, summary));
         }
+        drop(state);
         let response = self
             .backend
             .execute(RuntimeOp::OpenThread(thread.into()))
@@ -179,15 +216,42 @@ impl Connection {
         }
         let mut state = self.state.lock().await;
         state.update_catalog(&self.store).await?;
-        state.bind_thread(thread, &self.store).await
+        let summary = state.bind_thread(thread, &self.store).await?;
+        Ok((state, summary))
     }
 
-    async fn bound_summary(&self, thread: &str) -> Option<ThreadSummary> {
-        self.state
-            .lock()
-            .await
-            .bound_summary(thread, &self.store.snapshot().catalog)
-            .cloned()
+    pub(crate) async fn load_older_history(&self, thread: &str, before: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if self
+            .store
+            .snapshot()
+            .threads
+            .get(thread)
+            .and_then(|row| row.history_before)
+            != Some(before)
+        {
+            return Ok(());
+        }
+        state.update_catalog(&self.store).await?;
+        let projection = self.store.snapshot();
+        let Some(summary) = projection.catalog.threads.get(thread) else {
+            return Ok(());
+        };
+        let id = summary.scope_id;
+        state.update_thread(id, &self.store).await?;
+        let Some(bound) = state
+            .threads
+            .get(&id)
+            .filter(|bound| bound.thread == thread)
+        else {
+            return Ok(());
+        };
+        let page = state
+            .profile
+            .older_history(id, &bound.snapshot, before)
+            .await?;
+        self.store.prepend_history(thread, before, page);
+        Ok(())
     }
 
     pub(crate) async fn delete_thread(&self, thread: &str) -> Result<()> {
@@ -274,10 +338,12 @@ impl Connection {
             RuntimeEvent::ScopeChanged(id) => {
                 let mut state = self.state.lock().await;
                 if id == state.profile.catalog_id() {
-                    state.update_catalog(&self.store).await
+                    state.update_catalog(&self.store).await?;
                 } else {
-                    state.update_thread(id, &self.store).await
+                    state.update_thread(id, &self.store).await?;
                 }
+                state.evict_cold_threads(&self.store);
+                Ok(())
             }
             RuntimeEvent::PeerPath { peer, path } => {
                 self.store.set_peer_path(&peer, path);
@@ -297,17 +363,22 @@ fn thread_id(response: RuntimeReply) -> Result<String> {
     }
 }
 impl ReadState {
-    fn bound_summary<'a>(
-        &self,
+    fn access_bound_thread(
+        &mut self,
         thread: &str,
-        catalog: &'a CatalogProjection,
-    ) -> Option<&'a ThreadSummary> {
+        catalog: &CatalogProjection,
+    ) -> Option<ThreadSummary> {
         if !self.catalog.is_verified() {
             return None;
         }
         let summary = catalog.threads.get(thread)?;
-        let bound = self.threads.get(&summary.scope_id)?;
-        (bound.thread == thread && bound.snapshot.is_verified()).then_some(summary)
+        let bound = self.threads.get_mut(&summary.scope_id)?;
+        if bound.thread != thread || !bound.snapshot.is_verified() {
+            return None;
+        }
+        self.activity += 1;
+        bound.accessed = self.activity;
+        Some(summary.clone())
     }
 
     async fn bind_thread(&mut self, thread: &str, store: &ReactiveStore) -> Result<ThreadSummary> {
@@ -326,13 +397,45 @@ impl ReadState {
             None => &mut initial,
         };
         self.profile
-            .project_scope(id, &Source::Thread(thread.into()), snapshot, store)
+            .project_scope(
+                id,
+                &Source::Thread(thread.into()),
+                snapshot,
+                &mut self.watermarks,
+                store,
+            )
             .await?;
-        self.threads.entry(id).or_insert_with(|| BoundThread {
-            thread: thread.into(),
-            snapshot: initial,
-        });
+        self.activity += 1;
+        self.threads
+            .entry(id)
+            .or_insert_with(|| BoundThread {
+                thread: thread.into(),
+                snapshot: initial,
+                accessed: self.activity,
+            })
+            .accessed = self.activity;
         Ok(summary)
+    }
+
+    fn evict_cold_threads(&mut self, store: &ReactiveStore) {
+        let projection = store.snapshot();
+        let mut idle: Vec<_> = self
+            .threads
+            .iter()
+            .filter(|(_, bound)| !thread_is_pinned(&bound.thread, &projection))
+            .map(|(&id, bound)| (bound.accessed, id))
+            .collect();
+        let overflow = idle.len().saturating_sub(RECENT_IDLE_THREADS);
+        if overflow == 0 {
+            return;
+        }
+        idle.sort_unstable();
+        let evicted: Vec<_> = idle
+            .into_iter()
+            .take(overflow)
+            .filter_map(|(_, id)| self.threads.remove(&id).map(|bound| bound.thread))
+            .collect();
+        store.evict_threads(&evicted);
     }
 
     async fn update_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
@@ -344,6 +447,7 @@ impl ReadState {
                 self.profile.catalog_id(),
                 &Source::Catalog,
                 &mut self.catalog,
+                &mut self.watermarks,
                 store,
             )
             .await?;
@@ -356,11 +460,33 @@ impl ReadState {
                 .get(&bound.thread)
                 .is_some_and(|summary| summary.scope_id == *id)
         });
+        for summary in projection
+            .catalog
+            .threads
+            .values()
+            .filter(|summary| catalog_pins(summary))
+        {
+            if !self.threads.contains_key(&summary.scope_id)
+                && let Err(error) = self.bind_thread(&summary.id, store).await
+            {
+                tracing::debug!(%error, thread = %summary.id, "pinned thread projection is not available yet");
+            }
+        }
         Ok(())
     }
 
     async fn update_thread(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
         let Some(bound) = self.threads.get_mut(&id) else {
+            let projection = store.snapshot();
+            if let Some(summary) = projection
+                .catalog
+                .threads
+                .values()
+                .find(|summary| summary.scope_id == id && catalog_pins(summary))
+            {
+                self.profile.refresh().await?;
+                self.bind_thread(&summary.id, store).await?;
+            }
             return Ok(());
         };
         bound.snapshot.invalidate();
@@ -370,8 +496,27 @@ impl ReadState {
                 id,
                 &Source::Thread(bound.thread.clone()),
                 &mut bound.snapshot,
+                &mut self.watermarks,
                 store,
             )
             .await
     }
+}
+
+fn thread_is_pinned(id: &str, projection: &Projection) -> bool {
+    projection.foreground.as_deref() == Some(id)
+        || projection.catalog.threads.get(id).is_some_and(catalog_pins)
+        || projection.threads.get(id).is_some_and(|thread| {
+            matches!(
+                thread.phase,
+                AgentPhase::RunningLlm | AgentPhase::RunningTools | AgentPhase::WaitingApproval
+            )
+        })
+}
+
+fn catalog_pins(summary: &ThreadSummary) -> bool {
+    matches!(
+        summary.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
 }

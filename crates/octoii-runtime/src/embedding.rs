@@ -668,4 +668,265 @@ mod tests {
         assert!(removed.foreground.is_none());
         runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn embedded_client_pages_recent_history_without_reading_old_pack_leaves() {
+        use octoii_client::ReadProfile;
+        use octoii_core::{
+            agent::AgentState,
+            schema::{STATE, encode, event_key},
+        };
+        use siphon_store::{ChunkStore, Durability};
+
+        let fixture = Arc::new(MockTransport::default());
+        fixture
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(vec![response(words("latest reply"))]);
+        let (models, references) = model_fixture(fixture);
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let device = profile.device_id();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Long transcript".into(),
+                model: references[0].clone(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let end = 2048;
+        let message = encode(&ThreadEvent::from(user_message(device, "Older message"))).unwrap();
+        let signal = encode(&ThreadEvent::ThreadSignal(json!("settled"))).unwrap();
+        let mut tx = scope.begin().await.unwrap();
+        let mut state = AgentState::default();
+        state.next_seq = end;
+        state.active_window_start = end - 16;
+        tx.put(STATE, encode(&state).unwrap());
+        for seq in 0..end {
+            let event = if seq % 2 == 0 { &message } else { &signal };
+            tx.put(event_key(seq), event.clone());
+        }
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        scope.commit(tx, at, Durability::FullSync).await.unwrap();
+        let export = ReadProfile::open(directory.path()).await.unwrap();
+        assert_eq!(
+            export.history(&thread.id).await.unwrap().len(),
+            end as usize
+        );
+        drop(export);
+
+        drop(scope);
+        drop(profile);
+
+        let mut config = RuntimeConfig::new(directory.path().into());
+        config.models = Some(models);
+        let runtime = start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let store = runtime.reactive();
+        runtime.focus_thread(Some(thread.id.clone())).await.unwrap();
+        let recent = Arc::clone(&store.snapshot().threads[&thread.id]);
+        assert_eq!(recent.events.len(), 96);
+        let before = recent.history_before.unwrap();
+        assert_eq!(before, end - 96);
+        let (first, duplicate) = tokio::join!(
+            runtime.load_older_history(&thread.id, before),
+            runtime.load_older_history(&thread.id, before),
+        );
+        first.unwrap();
+        duplicate.unwrap();
+        let loaded = Arc::clone(&store.snapshot().threads[&thread.id]);
+        assert_eq!(loaded.history_before, Some(end - 192));
+        assert_eq!(loaded.events.len(), 192);
+        assert!(Arc::ptr_eq(
+            &recent.events[&before],
+            &loaded.events[&before]
+        ));
+
+        let mut updates = store.subscribe();
+        runtime
+            .submit(&thread.id, user_message(device, "New message"))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            updates.wait_for(|projected| {
+                projected.threads[&thread.id]
+                    .events
+                    .contains_key(&(end + 1))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            store.snapshot().threads[&thread.id].history_before,
+            loaded.history_before
+        );
+        assert!(Arc::ptr_eq(
+            &loaded.events[&before],
+            &store.snapshot().threads[&thread.id].events[&before]
+        ));
+
+        runtime
+            .load_older_history(&thread.id, loaded.history_before.unwrap())
+            .await
+            .unwrap();
+        let before_trim = Arc::clone(&store.snapshot().threads[&thread.id]);
+        assert_eq!(before_trim.events.len(), 290);
+        runtime.focus_thread(None).await.unwrap();
+        let trimmed = Arc::clone(&store.snapshot().threads[&thread.id]);
+        assert_eq!(trimmed.events.len(), 240);
+        assert!(Arc::ptr_eq(
+            &before_trim.events[&(end + 1)],
+            &trimmed.events[&(end + 1)]
+        ));
+        runtime.focus_thread(Some(thread.id.clone())).await.unwrap();
+        runtime.trim_history(&thread.id).await.unwrap();
+        assert!(Arc::ptr_eq(&trimmed, &store.snapshot().threads[&thread.id]));
+        runtime.shutdown().await.unwrap();
+
+        let profile = LocalProfile::open(directory.path()).await.unwrap();
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let writer = scope.reader();
+        let snapshot = writer.snapshot().await.unwrap();
+        let tree = writer.tree(&snapshot);
+        let old_key = event_key(512);
+        let mut cap = snapshot.root().unwrap();
+        let mut key = Vec::new();
+        loop {
+            let node = tree.load_node(cap.clone(), None).await.unwrap();
+            let view = node.view();
+            if view.level() == 0 {
+                assert!(view.get(&old_key).is_some());
+                writer.chunks().delete_batch(&[cap.id]).await.unwrap();
+                break;
+            }
+            let child = (0..view.len())
+                .find(|&index| {
+                    view.entry(index, &mut key).unwrap();
+                    key.as_slice() >= old_key.as_ref()
+                })
+                .unwrap();
+            cap = view.child_cap(child).unwrap();
+        }
+        drop(scope);
+        drop(profile);
+        let export = ReadProfile::open(directory.path()).await.unwrap();
+        assert!(matches!(
+            export.history(&thread.id).await,
+            Err(Error::Agent(octoii_core::agent::AgentError::Db(
+                siphon_db::DbError::Store(siphon_store::StoreError::MissingChunk(_))
+            )))
+        ));
+
+        let runtime = start(RuntimeConfig::new(directory.path().into()), || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        runtime.open_thread(&thread.id).await.unwrap();
+        let store = runtime.reactive();
+        let recent = Arc::clone(&store.snapshot().threads[&thread.id]);
+        assert_eq!(recent.events.len(), 96);
+        let before = recent.history_before.unwrap();
+        assert_eq!(before, end - 94);
+        runtime
+            .load_older_history(&thread.id, before)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.snapshot().threads[&thread.id].history_before,
+            Some(end - 190)
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_client_evicts_old_idle_threads_and_rebinds_current_state() {
+        use octoii_core::catalog::{ThreadStatus, thread_key};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let mut threads = Vec::new();
+        for index in 0..14 {
+            threads.push(
+                profile
+                    .create_thread(NewThread {
+                        title: format!("Thread {index}"),
+                        model: "fixture/first".into(),
+                        mode: Mode::Default,
+                        workspace: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        for (thread, status) in threads[1..3]
+            .iter_mut()
+            .zip([ThreadStatus::Running, ThreadStatus::WaitingApproval])
+        {
+            thread.status = status;
+            profile
+                .set_catalog(thread_key(&thread.id), thread)
+                .await
+                .unwrap();
+        }
+        drop(profile);
+
+        let runtime = start(RuntimeConfig::new(directory.path().into()), || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let foreground = &threads[0].id;
+        let cold = &threads[3].id;
+        runtime
+            .focus_thread(Some(foreground.clone()))
+            .await
+            .unwrap();
+        runtime.focus_view(cold, "saved".into()).await.unwrap();
+        for thread in &threads[1..] {
+            runtime.open_thread(&thread.id).await.unwrap();
+        }
+        let store = runtime.reactive();
+        let projection = store.snapshot();
+        assert_eq!(projection.catalog.threads.len(), 14);
+        assert_eq!(projection.threads.len(), 13);
+        assert!(
+            threads[..3]
+                .iter()
+                .all(|thread| projection.threads.contains_key(&thread.id))
+        );
+        assert!(!projection.threads.contains_key(cold));
+        assert_eq!(projection.focused_views[cold], "saved");
+
+        runtime
+            .configure_thread(cold, "fixture/second".into(), Mode::Default)
+            .await
+            .unwrap();
+        assert!(!store.snapshot().threads.contains_key(cold));
+        runtime.open_thread(cold).await.unwrap();
+        let reopened = store.snapshot();
+        assert_eq!(
+            reopened.threads[cold].meta.as_ref().unwrap().model,
+            "fixture/second"
+        );
+        assert!(!reopened.threads.contains_key(&threads[4].id));
+        assert_eq!(reopened.foreground.as_ref(), Some(foreground));
+        assert_eq!(reopened.focused_views[cold], "saved");
+        runtime.shutdown().await.unwrap();
+    }
 }

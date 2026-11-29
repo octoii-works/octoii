@@ -195,6 +195,21 @@ impl RuntimeHandle {
             .await
     }
 
+    /// Loads a page before the projected history cursor for an open thread.
+    pub async fn load_older_history(&self, thread: &str, before: u64) -> Result<()> {
+        let thread = thread.to_owned();
+        self.invoke(move |connection| async move {
+            connection.load_older_history(&thread, before).await
+        })
+        .await
+    }
+
+    /// Releases older projected events after the reader returns to the live end.
+    pub async fn trim_history(&self, thread: &str) -> Result<()> {
+        self.store.trim_history(thread);
+        Ok(())
+    }
+
     pub async fn delete_thread(&self, thread: &str) -> Result<()> {
         let thread = thread.to_owned();
         self.invoke(move |connection| async move { connection.delete_thread(&thread).await })
@@ -586,13 +601,8 @@ impl RuntimeHandle {
     }
 
     pub async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
-        self.invoke(move |connection| async move {
-            if let Some(id) = &thread {
-                connection.open_thread(id).await?;
-            }
-            connection.store.focus_thread(thread)
-        })
-        .await
+        self.invoke(move |connection| async move { connection.focus_thread(thread).await })
+            .await
     }
 
     pub async fn focus_view(&self, thread: &str, view: String) -> Result<()> {
