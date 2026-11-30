@@ -500,7 +500,8 @@ mod tests {
         tx.put(
             octoii_core::schema::view_key(&view.id),
             octoii_core::schema::encode(&view).unwrap(),
-        );
+        )
+        .unwrap();
         let at = profile.commit_time(tx.snapshot()).unwrap();
         scope
             .commit(tx, at, siphon_store::Durability::FullSync)

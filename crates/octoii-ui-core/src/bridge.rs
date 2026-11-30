@@ -6,7 +6,7 @@ use std::{
 
 use octara::prelude::*;
 use octoii_core::{
-    agent::{ThreadEvent, WatchRecord},
+    agent::{AgentPhase, ThreadEvent, WatchRecord},
     catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
     schema::WatchId,
 };
@@ -26,6 +26,29 @@ use octoii_client::{
 };
 
 pub type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Attention {
+    Running,
+    NeedsYou,
+    Settled,
+}
+
+impl Attention {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::NeedsYou => "Needs You",
+            Self::Settled => "Settled",
+        }
+    }
+}
+
+impl std::fmt::Display for Attention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 #[derive(Clone)]
 pub struct SharedThread(pub Option<Arc<ThreadProjection>>);
@@ -286,6 +309,32 @@ impl Bridge {
 
     pub fn thread(&self, r: &mut ReadCx<'_>, id: &str) -> Option<Arc<ThreadProjection>> {
         r.get_row(self.threads, &id.to_owned())
+    }
+
+    pub fn attention(&self, r: &mut ReadCx<'_>, id: &str) -> Attention {
+        let projected = self.thread(r, id);
+        let status = r.with_row(self.summaries, &id.to_owned(), |row| {
+            row.map(|summary| summary.status)
+        });
+        if status == Some(ThreadStatus::WaitingApproval)
+            || projected.as_ref().is_some_and(|thread| {
+                thread.pending_approval.is_some() || thread.phase == AgentPhase::WaitingApproval
+            })
+        {
+            Attention::NeedsYou
+        } else if status == Some(ThreadStatus::Running)
+            || projected.as_ref().is_some_and(|thread| {
+                matches!(
+                    thread.phase,
+                    AgentPhase::RunningLlm | AgentPhase::RunningTools
+                ) || !thread.queued_messages.is_empty()
+                    || !thread.pending_inbox_messages.is_empty()
+            })
+        {
+            Attention::Running
+        } else {
+            Attention::Settled
+        }
     }
 
     pub fn workspace(&self, r: &mut ReadCx<'_>, id: &str) -> Option<WorkspaceSpec> {

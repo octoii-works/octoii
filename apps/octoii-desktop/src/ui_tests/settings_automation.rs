@@ -4,6 +4,40 @@ use octoii_core::agent::{
 };
 
 #[tokio::test]
+async fn app_launch_at_login_requires_an_explicit_setting_change() {
+    let (models, _) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let platform = Arc::new(FixturePlatform {
+            notification_profile: Some("fixture-profile".into()),
+            ..FixturePlatform::default()
+        });
+        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform);
+        ui.press("sidebar-settings");
+        ui.press("settings-daemon");
+        ui.wait_for("app launch at login is off", |tree| {
+            shows_text(tree, "Launch app at login")
+        })
+        .await;
+
+        ui.press("desktop-launch-at-login");
+        ui.wait_for("app launch at login is on", |tree| {
+            shows_text(tree, "Disable app launch at login")
+        })
+        .await;
+        ui.press("desktop-launch-at-login");
+        ui.wait_for("app launch at login is off again", |tree| {
+            shows_text(tree, "Launch app at login")
+        })
+        .await;
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn desktop_creates_pauses_and_resumes_a_durable_automation() {
     let (models, model) =
         fixture_models(mock([assistant_reply("The release checklist is clear.")]));

@@ -68,7 +68,7 @@ pub async fn revert_thread_checkpoint(
         state.active_window_start = read_state(&checkpoint).await?.active_window_start;
 
         let mut cx = TurnCx::new(scope, &base);
-        cx.put(STATE, encode(&state)?);
+        cx.put(STATE, encode(&state)?)?;
         cx.emit(encode(&ThreadEvent::CheckpointReverted {
             turn_id,
             through,
@@ -87,17 +87,17 @@ pub async fn revert_thread_checkpoint(
                 &mut cx,
                 current.range(range.clone()).await?,
                 checkpoint.range(range).await?,
-            );
+            )?;
         }
         if let Some(index) = checkpoint.get(ARTIFACT_INDEX).await? {
-            cx.put(ARTIFACT_INDEX, Bytes::copy_from_slice(index.as_ref()));
+            cx.put(ARTIFACT_INDEX, Bytes::copy_from_slice(index.as_ref()))?;
         } else {
-            cx.delete(ARTIFACT_INDEX);
+            cx.delete(ARTIFACT_INDEX)?;
         }
 
         let turn = cx.into_commit();
         match commit_turn(scope, base, epoch, clock.now_ms(), turn).await {
-            Err(DurableError::Db(DbError::Conflict)) => continue,
+            Err(DurableError::Db(DbError::Conflict(_))) => continue,
             result => return Ok(result?),
         }
     }
@@ -121,7 +121,7 @@ async fn restore_views(
 ) -> Result<(), AgentError> {
     let mut index = ViewIndex::default();
     for key in current.keys().filter(|key| !retained.contains_key(*key)) {
-        cx.delete(key.clone());
+        cx.delete(key.clone())?;
     }
     for (key, row) in retained {
         let view: DurableView = decode(&row)?;
@@ -133,7 +133,7 @@ async fn restore_views(
             write_view(cx, &mut index, view).await?;
         }
     }
-    cx.put(VIEW_INDEX, encode(&index)?);
+    cx.put(VIEW_INDEX, encode(&index)?)?;
     Ok(())
 }
 
@@ -141,13 +141,14 @@ fn restore_rows(
     cx: &mut TurnCx<'_, impl DurableScope>,
     current: BTreeMap<Bytes, Bytes>,
     retained: BTreeMap<Bytes, Bytes>,
-) {
+) -> Result<(), AgentError> {
     for key in current.keys().filter(|key| !retained.contains_key(*key)) {
-        cx.delete(key.clone());
+        cx.delete(key.clone())?;
     }
     for (key, row) in retained {
         if current.get(&key) != Some(&row) {
-            cx.put(key, row);
+            cx.put(key, row)?;
         }
     }
+    Ok(())
 }

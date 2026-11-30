@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, icon_button, parts::button_part, progress};
+use octara_kit::{button, icon_button, progress};
 use octoii_client::{
     reactive::ThreadProjection,
     workspace::{DiffScope, WorkspaceDiff},
@@ -271,7 +271,9 @@ fn workspace_section(
     open: Signal<bool>,
     path_open: Signal<bool>,
 ) -> El {
-    let close = icon_button(icons::X, "Close thread details")
+    let close = icon_button(icons::X)
+        .label("Close thread details")
+        .build()
         .test_id("thread-details-close")
         .on_press(move |w| w.set(open, false));
     let header = row()
@@ -304,21 +306,23 @@ fn workspace_section(
         .child(
             header
                 .child(
-                    button_part(
-                        detail_row(icons::LAPTOP, info.name.clone(), Some(aside(host)))
-                            .grow(1.0)
-                            .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
-                        Size::Sm,
-                        ButtonVariant::Ghost,
-                    )
-                    .test_id("thread-details-workspace")
-                    .label("Workspace path")
-                    .px(0.0)
-                    .text_weight(400)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .expanded(path_open)
-                    .on_press(move |w| w.update(path_open, |open| *open = !*open)),
+                    button("")
+                        .sm()
+                        .ghost()
+                        .build()
+                        .child(
+                            detail_row(icons::LAPTOP, info.name.clone(), Some(aside(host)))
+                                .grow(1.0)
+                                .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
+                        )
+                        .test_id("thread-details-workspace")
+                        .label("Workspace path")
+                        .px(0.0)
+                        .text_weight(400)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .expanded(path_open)
+                        .on_press(move |w| w.update(path_open, |open| *open = !*open)),
                 )
                 .child(close),
         )
@@ -339,7 +343,9 @@ fn workspace_section(
                             .grow(1.0),
                     )
                     .child(
-                        icon_button(icons::COPY, "Copy workspace path")
+                        icon_button(icons::COPY)
+                            .label("Copy workspace path")
+                            .build()
                             .test_id("thread-details-copy-path")
                             .on_press(move |w| {
                                 w.request_service(
@@ -673,7 +679,8 @@ fn usage_section(b: &mut BuildCx<'_>, spending: &Spending, limit: Option<u64>) -
                 ))),
             ))
             .child(
-                progress(b, used_signal, limit as f64)
+                progress(used_signal)
+                    .max(limit as f64)
                     .test_id("thread-details-context")
                     .label("Context window")
                     .w(rel(1.0))
@@ -768,7 +775,11 @@ fn aside(value: impl IntoText) -> El {
 }
 
 fn detail_button(content: El) -> El {
-    button_part(content, Size::Sm, ButtonVariant::Ghost)
+    button("")
+        .sm()
+        .ghost()
+        .build()
+        .child(content)
         .px(0.0)
         .py(0.0)
         .min_w(0.0)

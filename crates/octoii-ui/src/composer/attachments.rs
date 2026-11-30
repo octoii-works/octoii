@@ -2,7 +2,7 @@ use std::{cmp::Reverse, future::Future, sync::Arc};
 
 use octara::{module::ModuleError, prelude::*};
 use octara_icons as icons;
-use octara_kit::{PopupOptions, file_dropzone, icon_button, popover, removable_chip};
+use octara_kit::{PopupOptions, chip, file_dropzone, icon_button, popover};
 use octara_markdown::{Completion, MarkdownComposer};
 use octara_picker::{PickFiles, PickedFile};
 use octoii_client::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
@@ -81,35 +81,36 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                         .unwrap_or_else(|| format!("View {}", reference.view_id));
                     let excerpt = reply_excerpt(reference).map(str::to_owned);
                     let reference = reference.clone();
-                    let chip = removable_chip(b, &label, |remove| {
-                        remove
-                            .test_id(format!("composer-remove-view-ref-{index}"))
-                            .on_press(move |w| {
-                                let Some(thread) = w.get(app.layout.current) else {
-                                    return;
-                                };
-                                w.update(app.composer.references, |refs| {
-                                    if let Some(refs) = refs.get_mut(&thread)
-                                        && let Some(index) = refs
-                                            .iter()
-                                            .position(|candidate| candidate == &reference)
-                                    {
-                                        refs.remove(index);
-                                    }
-                                });
-                            })
-                    })
-                    .test_id(format!("composer-view-ref-{index}"))
-                    .max_w(rel(1.0));
+                    let chip = chip(&label)
+                        .remove_item(label.clone())
+                        .configure_remove(move |remove| {
+                            remove
+                                .test_id(format!("composer-remove-view-ref-{index}"))
+                                .on_press(move |w| {
+                                    let Some(thread) = w.get(app.layout.current) else {
+                                        return;
+                                    };
+                                    w.update(app.composer.references, |refs| {
+                                        if let Some(refs) = refs.get_mut(&thread)
+                                            && let Some(index) = refs
+                                                .iter()
+                                                .position(|candidate| candidate == &reference)
+                                        {
+                                            refs.remove(index);
+                                        }
+                                    });
+                                })
+                        })
+                        .test_id(format!("composer-view-ref-{index}"))
+                        .max_w(rel(1.0))
+                        .build(b);
                     if let Some(excerpt) = excerpt {
                         let open = b.signal(false);
-                        popover(
-                            b,
-                            &format!("composer-reply-quote-{index}"),
-                            open.into(),
-                            PopupOptions::default().placement(Placement::ABOVE.fit(true)),
-                            chip.label("Quoted reply"),
-                            move |_| {
+                        popover(octara_kit::PopoverState::controlled(open.into()))
+                            .test_id(format!("composer-reply-quote-{index}"))
+                            .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
+                            .trigger(chip.label("Quoted reply"))
+                            .content(move |_| {
                                 col()
                                     .w(320.0)
                                     .max_h(180.0)
@@ -118,34 +119,37 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                                     .child(
                                         text(&excerpt).text_wrap(TextWrap::Words).text_size(12.0),
                                     )
-                            },
-                        )
+                            })
+                            .build(b)
                     } else {
                         chip
                     }
                 }))
                 .children(files.iter().enumerate().map(|(index, (name, content))| {
                     let content = content.clone();
-                    removable_chip(b, name, |remove| {
-                        remove
-                            .test_id(format!("composer-remove-file-{index}"))
-                            .on_press(move |w| {
-                                let Some(thread) = w.get(app.layout.current) else {
-                                    return;
-                                };
-                                w.update(app.composer.attachments, |files| {
-                                    if let Some(files) = files.get_mut(&thread)
-                                        && files
-                                            .get(index)
-                                            .is_some_and(|file| file.content == content)
-                                    {
-                                        files.remove(index);
-                                    }
-                                });
-                            })
-                    })
-                    .test_id(format!("composer-file-{index}"))
-                    .max_w(rel(1.0))
+                    chip(name)
+                        .remove_item(name.clone())
+                        .configure_remove(move |remove| {
+                            remove
+                                .test_id(format!("composer-remove-file-{index}"))
+                                .on_press(move |w| {
+                                    let Some(thread) = w.get(app.layout.current) else {
+                                        return;
+                                    };
+                                    w.update(app.composer.attachments, |files| {
+                                        if let Some(files) = files.get_mut(&thread)
+                                            && files
+                                                .get(index)
+                                                .is_some_and(|file| file.content == content)
+                                        {
+                                            files.remove(index);
+                                        }
+                                    });
+                                })
+                        })
+                        .test_id(format!("composer-file-{index}"))
+                        .max_w(rel(1.0))
+                        .build(b)
                 }))
         },
     ))
@@ -168,23 +172,26 @@ pub(super) fn new_file_chips(app: App) -> El {
                 .gap(4.0)
                 .wrap(FlexWrap::Wrap)
                 .children(files.iter().enumerate().map(|(index, name)| {
-                    removable_chip(b, name, |remove| {
-                        remove
-                            .test_id(format!("composer-remove-file-{index}"))
-                            .on_press(move |w| {
-                                if !w.get(app.composer.new_thread.sending) {
-                                    w.mutate(app.composer.new_thread.files, |files| {
-                                        if index >= files.len() {
-                                            return false;
-                                        }
-                                        files.remove(index);
-                                        true
-                                    });
-                                }
-                            })
-                    })
-                    .test_id(format!("composer-file-{index}"))
-                    .max_w(rel(1.0))
+                    chip(name)
+                        .remove_item(name.clone())
+                        .configure_remove(move |remove| {
+                            remove
+                                .test_id(format!("composer-remove-file-{index}"))
+                                .on_press(move |w| {
+                                    if !w.get(app.composer.new_thread.sending) {
+                                        w.mutate(app.composer.new_thread.files, |files| {
+                                            if index >= files.len() {
+                                                return false;
+                                            }
+                                            files.remove(index);
+                                            true
+                                        });
+                                    }
+                                })
+                        })
+                        .test_id(format!("composer-file-{index}"))
+                        .max_w(rel(1.0))
+                        .build(b)
                 }))
         },
     ))
@@ -200,27 +207,28 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
             },
         );
     }
-    popover(
-        b,
-        "composer-attach",
-        open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
-        icon_button(icons::PAPERCLIP, "Attach files")
-            .size(26.0)
-            .rounded(RADIUS_SM)
-            .shrink(0.0)
-            .text_color(ColorToken::TextMuted),
-        move |_| {
-            file_dropzone(
-                "composer-dropzone",
-                "Choose or drop files",
-                move |w, files| {
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("composer-attach")
+        .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
+        .trigger(
+            icon_button(icons::PAPERCLIP)
+                .label("Attach files")
+                .build()
+                .size(26.0)
+                .rounded(RADIUS_SM)
+                .shrink(0.0)
+                .text_color(ColorToken::TextMuted),
+        )
+        .content(move |_| {
+            file_dropzone("Choose or drop files")
+                .test_id("composer-dropzone")
+                .on_files(move |w, files| {
                     if let Some(target) = draft.target(w, app) {
                         attach_dropped(w, app, &target, files);
                     }
                     w.set(open, false);
-                },
-                move |w| {
+                })
+                .on_choose(move |w| {
                     let Some(target) = draft.target(w, app) else {
                         return;
                     };
@@ -245,11 +253,11 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                             w.set(open, false);
                         },
                     );
-                },
-            )
-            .w(178.0)
-        },
-    )
+                })
+                .build()
+                .w(178.0)
+        })
+        .build(b)
 }
 
 pub(super) fn attach_dropped(

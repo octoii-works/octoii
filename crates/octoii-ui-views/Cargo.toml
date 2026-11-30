@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 octara.workspace = true
+octara-headless.workspace = true
 octara-icons.workspace = true
 octara-kit.workspace = true
 octara-markdown.workspace = true

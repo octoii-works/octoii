@@ -7,24 +7,61 @@ use octoii_client::{
     ipc::{OperationError, TurnReceipt, WireReply},
     workspace::ARTIFACT_LIMIT,
 };
+use octoii_core::agent::{ApprovalIntent, INBOX_TOPIC, InboxItem};
 
-use crate::{Error, Node, Result, sync_client};
+use crate::{
+    Error, Node, Result,
+    approval::{ApprovalSubmission, ResidentApproval},
+    sync_client,
+};
 
 impl From<Error> for OperationError {
     fn from(error: Error) -> Self {
         match error {
             Error::UnknownThread(thread) => Self::UnknownThread(thread),
             Error::InvalidSyncEndpoint => Self::InvalidSyncEndpoint,
+            Error::ApprovalPresence(error) => Self::ApprovalPresence(error),
+            Error::Hub(siphon_hub::HubError::GcPublicationFenced { cutoff_ms }) => {
+                Self::GcPublicationFenced { cutoff_ms }
+            }
             error => Self::Rejected(error.to_string()),
         }
     }
 }
 
 pub async fn execute_op(node: &Rc<Node>, op: RuntimeOp) -> WireReply {
-    dispatch(node, op).await.map_err(OperationError::from)
+    dispatch(node, op, Origin::Embedded)
+        .await
+        .map_err(OperationError::from)
 }
 
-async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
+pub async fn execute_resident_op(
+    node: &Rc<Node>,
+    op: RuntimeOp,
+    approval: Option<ResidentApproval>,
+) -> WireReply {
+    dispatch(node, op, Origin::Resident(approval))
+        .await
+        .map_err(OperationError::from)
+}
+
+enum Origin {
+    Embedded,
+    Resident(Option<ResidentApproval>),
+}
+
+impl Origin {
+    fn approval(self, intent: ApprovalIntent) -> Result<ApprovalSubmission> {
+        match self {
+            Self::Embedded => Ok(intent.into()),
+            Self::Resident(approval) => {
+                ApprovalSubmission::for_resident_operation(intent, approval)
+            }
+        }
+    }
+}
+
+async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<RuntimeReply> {
     let profile = node.profile();
     match op {
         RuntimeOp::CreateThread(new) => {
@@ -56,6 +93,7 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
         RuntimeOp::ArchiveThread { thread, archived } => {
             profile.set_archived(&thread, archived).await?
         }
+        RuntimeOp::KeepCatalogAdvisory { id } => profile.keep_catalog_advisory(&id).await?,
         RuntimeOp::WorkspaceAction { thread, action } => {
             return Ok(RuntimeReply::WorkspaceData(
                 node.workspace_action(&thread, action).await?,
@@ -74,6 +112,12 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
         RuntimeOp::SaveSkill { title, body } => node.save_skill(title, body).await?,
         RuntimeOp::EditSkill { id, title, body } => node.edit_skill(id, title, body).await?,
         RuntimeOp::DeleteSkill(id) => node.delete_skill(id).await?,
+        RuntimeOp::Turn { item, .. } | RuntimeOp::Queue { item, .. }
+            if matches!(&item, InboxItem::ResolveApproval(_))
+                || matches!(&item, InboxItem::Signal(signal) if signal.topic.as_bytes() == INBOX_TOPIC) =>
+        {
+            return Err(Error::InvalidService("use the approval decision operation"));
+        }
         RuntimeOp::Turn {
             thread,
             item,
@@ -96,9 +140,9 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
             options,
         } => {
             let outcome = node
-                .resolve_approval(
+                .resolve_approval_submission(
                     &thread,
-                    intent,
+                    origin.approval(intent)?,
                     options.hub.as_deref(),
                     options.reviewer_model,
                 )
@@ -106,7 +150,8 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
             return Ok(turn_reply(outcome));
         }
         RuntimeOp::QueueApproval { thread, intent } => {
-            node.queue_approval(&thread, intent).await?;
+            node.queue_approval_submission(&thread, origin.approval(intent)?)
+                .await?;
             return Ok(turn_reply(TurnOutcome::Queued));
         }
         RuntimeOp::SyncNow {

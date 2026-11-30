@@ -8,14 +8,16 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_app_kit::{
-    NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification, NSEvent,
-    NSEventMask, NSEventModifierFlags,
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidResignActiveNotification, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use tokio::sync::watch;
 
 pub(super) struct PrimaryModifier {
     receiver: watch::Receiver<bool>,
+    window_activity: watch::Receiver<bool>,
     _monitor: MainThreadBound<Monitor>,
 }
 
@@ -23,9 +25,12 @@ impl PrimaryModifier {
     pub(super) fn install() -> Option<Self> {
         let main = MainThreadMarker::new()?;
         let (sender, receiver) = watch::channel(false);
-        let monitor = Monitor::install(sender, main)?;
+        let (activity, window_activity) =
+            watch::channel(super::desktop_services::window_is_visible());
+        let monitor = Monitor::install(sender, activity, main)?;
         Some(Self {
             receiver,
+            window_activity,
             _monitor: MainThreadBound::new(monitor, main),
         })
     }
@@ -33,16 +38,24 @@ impl PrimaryModifier {
     pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
         self.receiver.clone()
     }
+
+    pub(super) fn window_activity(&self) -> watch::Receiver<bool> {
+        self.window_activity.clone()
+    }
 }
 
 struct Monitor {
     events: Retained<AnyObject>,
     center: Retained<NSNotificationCenter>,
-    activity: [Retained<ProtocolObject<dyn NSObjectProtocol>>; 2],
+    activity: [Retained<ProtocolObject<dyn NSObjectProtocol>>; 4],
 }
 
 impl Monitor {
-    fn install(sender: watch::Sender<bool>, _main: MainThreadMarker) -> Option<Self> {
+    fn install(
+        sender: watch::Sender<bool>,
+        activity: watch::Sender<bool>,
+        _main: MainThreadMarker,
+    ) -> Option<Self> {
         let event_sender = sender.clone();
         let on_flags_changed = RcBlock::new(move |event: NonNull<NSEvent>| {
             // SAFETY: AppKit keeps the supplied event alive while the monitor runs.
@@ -59,12 +72,30 @@ impl Monitor {
         }?;
 
         let inactive_sender = sender.clone();
+        let inactive_activity = activity.clone();
         let on_inactive = RcBlock::new(move |_: NonNull<NSNotification>| {
             publish(&inactive_sender, false);
+            publish(&inactive_activity, false);
         });
+        let active_activity = activity.clone();
         let on_active = RcBlock::new(move |_: NonNull<NSNotification>| {
             let flags = NSEvent::modifierFlags_class();
             publish(&sender, flags.contains(NSEventModifierFlags::Command));
+            publish(
+                &active_activity,
+                super::desktop_services::window_is_visible(),
+            );
+        });
+        let key_activity = activity.clone();
+        let on_key = RcBlock::new(move |_: NonNull<NSNotification>| {
+            publish(
+                &key_activity,
+                MainThreadMarker::new()
+                    .is_some_and(|main| NSApplication::sharedApplication(main).isActive()),
+            );
+        });
+        let on_resign_key = RcBlock::new(move |_: NonNull<NSNotification>| {
+            publish(&activity, false);
         });
         let center = NSNotificationCenter::defaultCenter();
         // SAFETY: Both blocks capture a thread-safe sender. The names are AppKit constants.
@@ -81,6 +112,18 @@ impl Monitor {
                     None,
                     None,
                     &on_active,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWindowDidBecomeKeyNotification),
+                    None,
+                    None,
+                    &on_key,
+                ),
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWindowDidResignKeyNotification),
+                    None,
+                    None,
+                    &on_resign_key,
                 ),
             ]
         };

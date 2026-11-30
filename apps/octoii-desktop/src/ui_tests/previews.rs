@@ -338,9 +338,10 @@ async fn compact_changes_comment_submits_exact_view_reference() {
         let line = "panel-diff-line-unified-2";
         ui.wait_for_node(line).await;
         assert_eq!(ui.node(line).label.as_deref(), Some("Comment on new line 1"));
-        let theme = octoii_ui::theme::ThemeSettings::default();
-        let [r, g, b, _] = theme.light.color(octara::prelude::ColorToken::Surface).components;
-        let [tr, tg, tb, _] = theme.light.color(octoii_ui::theme::DIFF_ADDED).components;
+        let theme = octoii_ui::theme::ThemeSettings::default()
+            .theme(octoii_ui::theme::ThemeVariant::Light);
+        let [r, g, b, _] = theme.get(octara::prelude::ColorToken::Surface).components;
+        let [tr, tg, tb, _] = theme.get(octoii_ui::theme::DIFF_ADDED).components;
         let tint = octara::prelude::Color::new([
             r + (tr - r) * 0.16,
             g + (tg - g) * 0.16,

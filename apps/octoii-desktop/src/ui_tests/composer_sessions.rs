@@ -118,12 +118,18 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Background job", None).await;
         let other = create_thread(&runtime, &model, "Other view", None).await;
-        let (routes, _) = tokio::sync::watch::channel(None);
+        let notifications = octara_notifications::mock();
+        let notification_profile: Arc<str> = "fixture-profile".into();
         let platform = Arc::new(FixturePlatform {
-            routes: Some(routes.clone()),
+            notification_profile: Some(notification_profile.clone()),
             ..FixturePlatform::default()
         });
-        let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform.clone());
+        let mut ui = Ui::launch_with_notifications(
+            runtime.clone(),
+            SCREEN_WIDE,
+            platform,
+            notifications.clone(),
+        );
         ui.press(&sidebar_id(&thread));
         ui.wait_for_model(&model).await;
         ui.send("Run in the background").await;
@@ -140,19 +146,17 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
         ui.press(&sidebar_id(&other));
         release.send(()).unwrap();
         ui.wait_for_node("sidebar-thread-unread").await;
-        assert!(
-            platform
-                .notifications
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|notification| {
-                    notification.thread_id == thread
-                        && notification.kind == octoii_ui::ThreadNotificationKind::Completed
-                })
+        let notification = crate::macos::desktop_services::notification_id(
+            &notification_profile,
+            &thread,
+            octoii_ui::ThreadNotificationKind::Completed,
         );
+        ui.wait_for("the platform delivers the notification", |_| {
+            notifications.delivered(&notification)
+        })
+        .await;
         octoii_ui::set_window_active(ui.driver.app_mut(), ui.window, true).unwrap();
-        routes.send_replace(Some(thread.clone()));
+        assert!(notifications.tap(&notification).unwrap());
         ui.wait_for_title("Background job").await;
         assert!(!ui.has("sidebar-thread-unread"));
         ui.close();

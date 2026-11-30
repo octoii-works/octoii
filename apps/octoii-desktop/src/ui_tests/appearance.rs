@@ -1,6 +1,6 @@
 use octara::{
     ClipboardItem, HostCommand,
-    prelude::{VibrancyMaterial, WindowMaterial},
+    prelude::{Density, VibrancyMaterial, WindowMaterial},
 };
 
 use super::*;
@@ -135,6 +135,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         assert!(has_text(&ui.snapshot(), "Default"));
         assert!(!ui.has("appearance-content-font-size"));
         ui.press("appearance-advanced");
+        ui.press("appearance-density-comfortable");
         ui.replace_text("appearance-ui-font-size", "16");
         ui.replace_text("appearance-content-font-size", "19");
         ui.replace_text("appearance-code-font-size", "14");
@@ -152,6 +153,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
                     theme.ui_font_size == 16
                         && theme.content_font_size == 19
                         && theme.code_font_size == 14
+                        && theme.density == Density::Comfortable
                         && theme.reduce_motion == ReduceMotion::On
                         && theme.separate_modes
                         && theme.full_width_pages
@@ -164,7 +166,9 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         assert_eq!(ui.font_size("Review the change."), 19.0);
         assert_eq!(ui.font_size("let change = true;"), 14.0);
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
-        assert_eq!(tree.visual(tree.test_ids("octoii")[0]).font_size, 16.0);
+        let root = tree.test_ids("octoii")[0];
+        assert_eq!(tree.text_style(root).font_size, 16.0);
+        assert_eq!(tree.theme_at(root).density(), Density::Comfortable);
         assert_eq!(
             tree.visual(tree.test_ids("composer-send")[0]).motion.color,
             octara::prelude::Curve::Instant
@@ -181,7 +185,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
             .subtree(row)
             .find(|&id| tree.text(id).is_some_and(|text| text.text.as_ref() == "+"))
             .expect("the added line has a plus marker");
-        assert_eq!(tree.visual(marker).font_size, 14.0);
+        assert_eq!(tree.text_style(marker).font_size, 14.0);
         assert!(
             tree.visual(row)
                 .background

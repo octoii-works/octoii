@@ -63,9 +63,10 @@ pub async fn start(
             node = node.with_models(models);
         }
         let events = stream::unfold(node.watch_refs(), |mut watch| async move {
-            let event = match watch.recv_update().await? {
+            let event = match watch.recv().await? {
                 RefWatchUpdate::Head(head) => RuntimeEvent::ScopeChanged(head.scope_id),
-                RefWatchUpdate::Reset => RuntimeEvent::ScopesReset,
+                RefWatchUpdate::Resync { scope: Some(scope) } => RuntimeEvent::ScopeChanged(scope),
+                RefWatchUpdate::Resync { scope: None } => RuntimeEvent::ScopesReset,
             };
             Some((Ok(event), watch))
         });

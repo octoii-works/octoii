@@ -353,7 +353,8 @@ mod tests {
             )]
             .into(),
         };
-        tx.put(artifact_key(&artifact.id), encode(&artifact).unwrap());
+        tx.put(artifact_key(&artifact.id), encode(&artifact).unwrap())
+            .unwrap();
         let at = profile.commit_time(tx.snapshot()).unwrap();
         scope.commit(tx, at, Durability::FullSync).await.unwrap();
 

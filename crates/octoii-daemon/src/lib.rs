@@ -1,4 +1,5 @@
 //! Always-on host services over the embeddable runtime.
+mod approval_presence;
 #[cfg(feature = "control-plane")]
 mod control_plane;
 mod host;

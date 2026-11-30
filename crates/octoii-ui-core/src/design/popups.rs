@@ -2,9 +2,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, choice_row, headless::Choice, parts::option_row,
-};
+use octara_kit::{PopupOptions, button, choice_row, headless::Choice, theme::parts::option_row};
 
 use super::{surface::popover_style, tokens::SPACE_2};
 
@@ -13,7 +11,7 @@ pub fn picker_popup() -> PopupOptions {
 }
 
 pub fn picker_option(label: &'static str) -> El {
-    option_row(button(label, Size::Sm, ButtonVariant::Ghost))
+    option_row(button(label).sm().ghost().build())
         .justify(JustifyContent::Start)
         .when(State::SELECTED, |style| {
             style
@@ -69,7 +67,8 @@ mod tests {
     };
     use octara_inspect::HeadlessDriver;
     use octara_kit::{
-        ComboboxOptions, DialogOptions, combobox, dialog, headless::Selection, popover,
+        ComboboxState, DialogState, PopoverState, combobox, dialog, headless::SelectionModel,
+        popover,
     };
 
     #[test]
@@ -96,42 +95,45 @@ mod tests {
                     ("example".to_owned(), Choice::new("Example")),
                     ("another".to_owned(), Choice::new("Another")),
                 ]);
+                let selection = SelectionModel::single(b, selected);
+                let choices = ComboboxState::new(b, choices.read_only(), selection);
                 col()
-                    .child(popover(
-                        b,
-                        "menu",
-                        open.into(),
-                        picker_popup().min_width(160.0),
-                        text("Menu"),
-                        |_| {
-                            picker_option("Choice")
-                                .test_id("menu-choice")
-                                .selected(true)
-                        },
-                    ))
-                    .child(combobox(
-                        "picker",
-                        "Picker",
-                        Selection::Single(selected.into()),
-                        choices.read_only(),
-                        ComboboxOptions::default()
-                            .placeholder("Search")
-                            .popup(picker_popup().width(320.0)),
-                        |caption| text(caption),
-                        choice_details(selected.into()),
-                    ))
                     .child(
-                        button("Open dialog", Size::Sm, ButtonVariant::Ghost)
+                        popover(PopoverState::controlled(open.into()))
+                            .test_id("menu")
+                            .popup(picker_popup().min_width(160.0))
+                            .trigger(text("Menu"))
+                            .content(|_| {
+                                picker_option("Choice")
+                                    .test_id("menu-choice")
+                                    .selected(true)
+                            })
+                            .build(b),
+                    )
+                    .child(
+                        combobox(choices)
+                            .test_id("picker")
+                            .label("Picker")
+                            .placeholder("Search")
+                            .popup(picker_popup().width(320.0))
+                            .trigger(|caption| text(caption))
+                            .render(choice_details(selected.into()))
+                            .build(b),
+                    )
+                    .child(
+                        button("Open dialog")
+                            .sm()
+                            .ghost()
+                            .build()
                             .test_id("dialog-trigger")
                             .on_press(move |w| w.set(modal_open, true)),
                     )
-                    .child(dialog(
-                        "dialog",
-                        "Dialog",
-                        modal_open.into(),
-                        DialogOptions::default(),
-                        |_| text("Dialog content"),
-                    ))
+                    .child(
+                        dialog(DialogState::controlled(modal_open.into()))
+                            .test_id("dialog")
+                            .title("Dialog")
+                            .content(|_| text("Dialog content")),
+                    )
             })
             .unwrap();
 

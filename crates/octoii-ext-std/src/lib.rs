@@ -1,11 +1,6 @@
 //! Standard tools and their per-thread capability composition.
 mod artifact;
 pub mod base;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod capture;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[path = "capture_portable.rs"]
-mod capture;
 mod coding;
 mod delegate;
 pub mod git;
@@ -28,11 +23,13 @@ pub mod web_search;
 mod workspace;
 
 pub use base::BaseExtension;
-pub use capture::ShellCapture;
 pub use git::GitExtension;
 pub use image_input::prepare_image;
 pub use memory::MemoryHost;
-pub use process::managed_shell_command;
+pub use process::{
+    ManagedProcessControl, OUTPUT_CREDIT, managed_process_control, managed_shell_launch,
+    managed_shell_output, managed_status_json, managed_terminal_launch, write_terminal_input,
+};
 pub use services::ToolServices;
 pub use storage::{BlobLoader, BlobStager};
 pub use thread::ThreadHost;
@@ -245,24 +242,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shell_capture_cannot_overlap_the_workspace_policy() {
-        let capture = ShellCapture::new().unwrap();
-        let root = capture.root().to_owned();
-        let paths = PathPolicy::new([root.clone()]).unwrap();
-        let services = ToolServices::new(
-            LocalExecutor::new(paths, PlatformSandbox::None),
-            Some(root),
-            test_scope(),
-            Rc::new(|| 0),
-            None,
-        );
-        assert!(matches!(
-            services.with_shell_capture(capture),
-            Err(Error::Invalid(_))
-        ));
-    }
-
     #[tokio::test]
     async fn artifact_bytes_survive_source_removal_and_scope_publication() {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -299,7 +278,8 @@ mod tests {
                 .all(|file| staged.contains(&file.blob))
         );
         let mut tx = scope.begin().await.unwrap();
-        tx.put(artifact_key(&manifest.id), encode(manifest).unwrap());
+        tx.put(artifact_key(&manifest.id), encode(manifest).unwrap())
+            .unwrap();
         scope
             .commit(
                 tx,
@@ -427,7 +407,8 @@ mod tests {
                 is_error: result.is_error,
             })
             .unwrap(),
-        );
+        )
+        .unwrap();
         checkpoint.batches.push(SettledBatch {
             time_ms,
             settlements: vec![SettledCall {
@@ -435,7 +416,8 @@ mod tests {
                 result_seq,
             }],
         });
-        tx.put(script_key("call"), encode(checkpoint).unwrap());
+        tx.put(script_key("call"), encode(checkpoint).unwrap())
+            .unwrap();
         scope
             .commit(
                 tx,

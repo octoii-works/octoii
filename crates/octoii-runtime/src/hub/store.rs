@@ -75,8 +75,8 @@ impl HubSession {
     async fn commit(&self, operation: HubOperation<'_>, next: &SignedRefHead) -> Result<()> {
         match self.request(operation).await? {
             HubResponse::Cas(CasOutcome::Committed(hash)) if next.hash()? == hash => Ok(()),
-            HubResponse::Cas(CasOutcome::Conflict { .. }) => {
-                Err(siphon_db::DbError::Conflict.into())
+            HubResponse::Cas(CasOutcome::Conflict { current }) => {
+                Err(siphon_db::DbError::conflict(current.as_ref())?.into())
             }
             _ => Err(StoreError::IntegrityMismatch.into()),
         }

@@ -8,7 +8,8 @@ use std::{
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octoii_core::{agent::ThreadEvent, llm::ToolCall};
+use octara_markdown::CachedBlock;
+use octoii_core::{agent::ThreadEvent, llm::ToolCall, stream::AssistantItemId};
 
 use super::cards::inline_view_card;
 use crate::{
@@ -46,16 +47,35 @@ impl PartialEq for SharedCalls {
 pub(super) enum TimelineRow {
     Event(EventRow),
     Work(SharedCalls),
-    Markdown(octara_markdown::CachedBlock),
-    LiveStatus,
+    Assistant {
+        sequence: u64,
+        event: EventRow,
+    },
+    Provisional(ProvisionalReply),
+    Markdown {
+        block: CachedBlock,
+        sequence: Option<u64>,
+    },
+    Thought {
+        text: Arc<str>,
+        sequence: Option<u64>,
+        has_text: bool,
+    },
+    LiveTools,
     Footer,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct ProvisionalReply {
+    pub(super) blocks: Vec<CachedBlock>,
+    pub(super) reasoning: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Entry {
     History(u64),
-    LiveStatus,
-    Live(usize),
+    Assistant(AssistantItemId),
+    LiveTools,
     Footer,
 }
 
@@ -143,20 +163,19 @@ impl History {
             return;
         }
         for (index, (seq, row)) in self.rows.iter().enumerate().skip(old_len) {
-            w.insert_row(
-                list,
-                index,
-                EntryKey::new(thread, Entry::History(*seq)),
-                row.clone(),
-            );
+            let key = history_key(thread, *seq, row);
+            if w.with_row(list, &key, |row| row.is_some()) {
+                w.move_row(list, &key, index);
+                w.update_row(list, &key, |current| *current = row.clone());
+            } else {
+                w.insert_row(list, index, key, row.clone());
+            }
         }
         for index in changed {
             let (seq, row) = &self.rows[index];
-            w.update_row(
-                list,
-                &EntryKey::new(thread, Entry::History(*seq)),
-                |current| *current = row.clone(),
-            );
+            w.update_row(list, &history_key(thread, *seq, row), |current| {
+                *current = row.clone();
+            });
         }
     }
 
@@ -217,13 +236,20 @@ impl History {
             }
             ThreadEvent::AssistantTurn(reply) => {
                 self.stretch = None;
-                if !reply.text.is_empty()
+                if reply.generation.is_some()
+                    || !reply.text.is_empty()
                     || reply
                         .reasoning
                         .as_ref()
                         .is_some_and(|text| !text.is_empty())
                 {
-                    self.add_row(seq, TimelineRow::Event(row()));
+                    self.add_row(
+                        seq,
+                        TimelineRow::Assistant {
+                            sequence: seq,
+                            event: row(),
+                        },
+                    );
                 }
                 None
             }
@@ -254,24 +280,43 @@ impl History {
     }
 }
 
+fn history_key(thread: &Arc<str>, seq: u64, row: &TimelineRow) -> EntryKey {
+    let entry = match row {
+        TimelineRow::Assistant { event, .. } => match event.0.as_ref() {
+            ThreadEvent::AssistantTurn(reply) => {
+                reply.generation.map(AssistantItemId).map(Entry::Assistant)
+            }
+            _ => unreachable!("assistant row has an assistant event"),
+        },
+        _ => None,
+    };
+    EntryKey::new(thread, entry.unwrap_or(Entry::History(seq)))
+}
+
 fn replace_history(
     w: &mut WriteCx<'_>,
     list: StateList<EntryKey, TimelineRow>,
     thread: &Arc<str>,
     rows: &[Row],
 ) {
-    let remaining = w.keys(list).into_iter().filter_map(|key| {
-        if matches!(key.entry, Entry::History(_)) {
-            None
-        } else {
-            w.get_row(list, &key).map(|row| (key, row))
+    let mut next = Vec::with_capacity(rows.len());
+    let mut items = BTreeSet::new();
+    for (seq, row) in rows {
+        let key = history_key(thread, *seq, row);
+        if let Entry::Assistant(id) = &key.entry {
+            items.insert(*id);
         }
+        next.push((key, row.clone()));
+    }
+    let remaining = w.keys(list).into_iter().filter_map(|key| match key.entry {
+        Entry::Footer | Entry::LiveTools => w.get_row(list, &key).map(|row| (key, row)),
+        Entry::Assistant(id) if !items.contains(&id) => match w.get_row(list, &key) {
+            Some(row @ TimelineRow::Provisional(_)) => Some((key, row)),
+            _ => None,
+        },
+        _ => None,
     });
-    let next = rows
-        .iter()
-        .map(|(seq, row)| (EntryKey::new(thread, Entry::History(*seq)), row.clone()))
-        .chain(remaining)
-        .collect();
+    next.extend(remaining);
     w.reconcile_list(list, next);
 }
 
@@ -707,9 +752,13 @@ mod tests {
         let tree = app.runtime().window(window).unwrap().tree();
         let trigger = tree.test_ids("work-1-trigger")[0];
         let target = tree.guard(trigger);
-        let &[_, caption, _] = tree.children(trigger) else {
-            panic!("work header should mount directly in the trigger");
-        };
+        let caption = tree
+            .subtree(trigger)
+            .find(|&node| {
+                tree.text(node)
+                    .is_some_and(|slot| slot.text.as_ref() == "read · notes.txt")
+            })
+            .expect("caption is part of the disclosure button");
         assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(false));
         assert!(tree.test_ids("work-1-content").is_empty());
 
@@ -728,7 +777,7 @@ mod tests {
             assert_eq!(tree.test_ids("work-1-trigger"), &[trigger]);
             assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(expanded));
             assert_eq!(tree.test_ids("work-1-content").len(), usize::from(expanded));
-            assert_eq!(tree.children(trigger)[1], caption);
+            assert!(tree.subtree(trigger).any(|node| node == caption));
             assert_eq!(
                 tree.text(caption).unwrap().text.as_ref(),
                 if expanded {

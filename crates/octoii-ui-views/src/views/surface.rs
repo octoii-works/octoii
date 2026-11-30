@@ -8,7 +8,7 @@ use octara_kit::{
     data_table,
     headless::{
         DataTableState,
-        data_table::{Column, SortMode},
+        data::data_table::{Column, SortMode},
     },
 };
 use octoii_core::view::{
@@ -187,13 +187,9 @@ fn surface_table(
     let rows = b.list_from(rows.iter().cloned().enumerate()).read_only();
     let count = columns.len();
     let targets = Arc::<[TableColumn]>::from(columns);
-    data_table(
-        b,
-        state,
-        rows,
-        None,
-        |column, first, second| first.cells.get(*column).cmp(&second.cells.get(*column)),
-        move |b, column, index, row| {
+    data_table(state, rows)
+        .sort_by(|column, first, second| first.cells.get(*column).cmp(&second.cells.get(*column)))
+        .cell(move |b, column, index, row| {
             let Some(entry) = b.read(|r| r.try_get(row)) else {
                 return el();
             };
@@ -204,9 +200,9 @@ fn surface_table(
                 entry.target.as_ref().or(targets[*column].target.as_ref()),
             )
             .min_h(26.0)
-        },
-    )
-    .min_w((count * 100) as f32)
+        })
+        .min_w((count * 100) as f32)
+        .build(b)
 }
 
 fn pair(label: &str, value: &str) -> El {

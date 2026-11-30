@@ -17,7 +17,8 @@ use crate::{
     PlatformBridge,
     activity::Activity,
     bridge::{Bridge, SharedEvents},
-    theme::{AppearanceMode, CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
+    security::SecurityRequest,
+    theme::{CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,15 +274,10 @@ impl AppearanceState {
     fn new(b: &mut BuildCx<'_>, settings: ThemeSettings) -> Self {
         let theme = b.store(settings);
         let preferences = b.system_preferences();
-        let variant = b.memo(move |r| match r.get(theme.appearance()) {
-            AppearanceMode::Light => ThemeVariant::Light,
-            AppearanceMode::Dark => ThemeVariant::Dark,
-            AppearanceMode::System => match r.get(preferences).color_scheme {
-                ColorScheme::Light => ThemeVariant::Light,
-                ColorScheme::Dark => ThemeVariant::Dark,
-            },
+        let variant = b.memo(move |r| {
+            r.get(theme.appearance())
+                .variant(r.get(preferences).color_scheme.into())
         });
-        let active_theme = b.memo(Self::compute_active_theme(theme, variant));
         let material = b.memo(move |r| {
             let spec = r.get(variant).spec_store(theme);
             window_material(r.get(spec.palette().opaque_windows()))
@@ -290,6 +286,7 @@ impl AppearanceState {
             r.get(theme.reduce_motion())
                 .enabled(r.get(preferences).reduced_motion)
         });
+        let active_theme = b.memo(Self::compute_active_theme(theme, variant, reduce_motion));
         Self {
             theme,
             variant,
@@ -303,11 +300,14 @@ impl AppearanceState {
     fn compute_active_theme(
         theme: Store<ThemeSettings>,
         variant: Memo<ThemeVariant>,
+        reduce_motion: Memo<bool>,
     ) -> impl Fn(&mut ReadCx<'_>) -> Theme {
         move |r| {
             let spec = r.get(variant).spec_store(theme);
             let size = r.get(theme.ui_font_size());
-            r.with(spec, |spec| spec.theme_with_ui_size(size))
+            let density = r.get(theme.density());
+            let reduced = r.get(reduce_motion);
+            r.with(spec, |spec| spec.resolved_theme(size, density, reduced))
         }
     }
 
@@ -319,6 +319,8 @@ impl AppearanceState {
 #[derive(Clone, Copy)]
 pub struct StatusState {
     pub launch_agent: Signal<Option<bool>>,
+    pub launch_at_login: Signal<Option<bool>>,
+    pub network_online: Signal<Option<bool>>,
     pub last_sync: Signal<Option<String>>,
     pub error: Signal<Option<String>>,
 }
@@ -335,6 +337,7 @@ pub struct App {
     pub appearance: AppearanceState,
     pub workspace_info: Signal<BTreeMap<String, Arc<WorkspaceDiff>>>,
     pub status: StatusState,
+    pub security: Signal<Option<SecurityRequest>>,
 }
 
 impl App {
@@ -365,13 +368,17 @@ impl App {
             composer: ComposerState::new(b, model),
             workspace_info: b.signal(BTreeMap::new()),
             appearance: AppearanceState::new(b, theme),
+            security: b.signal(None),
             status: StatusState {
                 launch_agent: b.signal(launch_agent),
+                launch_at_login: b.signal(None),
+                network_online: b.signal(None),
                 last_sync: b.signal(None),
                 error: b.signal(None),
             },
         };
-        app.activity.bind(b, app, &*platform);
+        platform.bind_window(b, app);
+        app.activity.bind(b, app);
         if let Some(mut changes) = platform.primary_modifier_changes() {
             b.spawn("Composer modifier", move |task| async move {
                 loop {
@@ -567,7 +574,11 @@ mod tests {
                 let appearance = AppearanceState::new(b, settings.clone());
                 let active = counted_memo(
                     b,
-                    AppearanceState::compute_active_theme(appearance.theme, appearance.variant),
+                    AppearanceState::compute_active_theme(
+                        appearance.theme,
+                        appearance.variant,
+                        appearance.reduce_motion,
+                    ),
                 );
                 let prose = counted_memo(b, crate::prose::compute_theme(appearance.theme));
                 (appearance.theme, active, prose)
@@ -599,5 +610,14 @@ mod tests {
             .unwrap();
         assert_ne!(updated_theme, initial_theme);
         assert_eq!(evaluations(), (2, 2));
+
+        let density = app
+            .update(|w| {
+                w.set(theme.density(), Density::Compact);
+                w.get(active_theme).density()
+            })
+            .unwrap();
+        assert_eq!(density, Density::Compact);
+        assert_eq!(evaluations(), (3, 2));
     }
 }

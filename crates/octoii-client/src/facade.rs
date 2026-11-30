@@ -63,6 +63,7 @@ pub struct RuntimeHandle {
     closed: watch::Receiver<()>,
     device: DeviceId,
     turn_options: TurnOptions,
+    resident: bool,
 }
 
 impl RuntimeHandle {
@@ -104,6 +105,7 @@ impl RuntimeHandle {
             closed,
             device,
             turn_options: TurnOptions::default(),
+            resident: false,
         })
     }
 
@@ -144,11 +146,16 @@ impl RuntimeHandle {
     ) -> Result<Self> {
         let profile = directory.clone();
         let hub = options.hub.clone();
-        Ok(Self::launch(directory, move |_| async move {
+        let mut handle = Self::launch(directory, move |_| async move {
             crate::ipc::client::connect(&profile, executable.as_deref(), hub.as_deref()).await
         })
-        .await?
-        .with_turn_options(options))
+        .await?;
+        handle.resident = true;
+        Ok(handle.with_turn_options(options))
+    }
+
+    pub fn uses_resident_daemon(&self) -> bool {
+        self.resident
     }
 
     pub fn with_turn_options(mut self, options: TurnOptions) -> Self {
@@ -518,7 +525,7 @@ impl RuntimeHandle {
             intent,
             options: self.turn_options.clone(),
         };
-        self.invoke(move |connection| async move { connection.turn(&thread, op).await })
+        self.invoke_cancellable(move |connection| async move { connection.turn(&thread, op).await })
             .await
     }
 
@@ -528,8 +535,10 @@ impl RuntimeHandle {
             thread: thread.clone(),
             intent,
         };
-        self.invoke(move |connection| async move { connection.turn(&thread, op).await })
-            .await?;
+        self.invoke_cancellable(
+            move |connection| async move { connection.turn(&thread, op).await },
+        )
+        .await?;
         Ok(())
     }
 
@@ -626,6 +635,10 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn keep_catalog_advisory(&self, id: String) -> Result<()> {
+        self.ack(RuntimeOp::KeepCatalogAdvisory { id }).await
+    }
+
     pub async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
         self.invoke(move |connection| async move { connection.focus_thread(thread).await })
             .await
@@ -646,14 +659,10 @@ impl RuntimeHandle {
 
     pub async fn subscribe_live(&self, thread: &str) -> Result<LiveSubscription> {
         let thread = thread.to_owned();
-        let (mut answer, result) = oneshot::channel();
-        self.send(Job::Run(Box::new(move |connection| Box::pin(async move {
-            tokio::select! {
-                _ = answer.closed() => {}
-                result = connection.backend.subscribe_live(&thread) => { let _ = answer.send(result); }
-            }
-        })))).await?;
-        result.await.map_err(|_| Error::RuntimeStopped)?
+        self.invoke_cancellable(move |connection| async move {
+            connection.backend.subscribe_live(&thread).await
+        })
+        .await
     }
 
     pub async fn sync_now(&self) -> Result<()> {
@@ -807,6 +816,28 @@ impl RuntimeHandle {
         self.send(Job::Run(Box::new(move |connection| {
             Box::pin(async move {
                 let _ = answer.send(work(connection).await);
+            })
+        })))
+        .await?;
+        result.await.map_err(|_| Error::RuntimeStopped)?
+    }
+
+    async fn invoke_cancellable<T, F>(
+        &self,
+        work: impl FnOnce(Rc<Connection>) -> F + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + 'static,
+    {
+        let (mut answer, result) = oneshot::channel();
+        self.send(Job::Run(Box::new(move |connection| {
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = answer.closed() => {}
+                    result = work(connection) => { let _ = answer.send(result); }
+                }
             })
         })))
         .await?;

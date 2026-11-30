@@ -66,6 +66,10 @@ pub enum Error {
     DaemonUnavailable(std::path::PathBuf),
     #[error("{0}")]
     Rejected(String),
+    #[error(transparent)]
+    ApprovalPresence(#[from] ipc::ApprovalPresenceError),
+    #[error("Hub publication is fenced through {cutoff_ms} ms. Retry sync after that cutoff.")]
+    GcPublicationFenced { cutoff_ms: u64 },
     #[error("use an HTTP(S), WebSocket, or tcp://IP:PORT sync endpoint")]
     InvalidSyncEndpoint,
     #[error("projection failed: {0}")]
@@ -90,6 +94,10 @@ impl From<ipc::OperationError> for Error {
             ipc::OperationError::UnknownThread(thread) => Self::UnknownThread(thread),
             ipc::OperationError::Rejected(message) => Self::Rejected(message),
             ipc::OperationError::InvalidSyncEndpoint => Self::InvalidSyncEndpoint,
+            ipc::OperationError::ApprovalPresence(error) => Self::ApprovalPresence(error),
+            ipc::OperationError::GcPublicationFenced { cutoff_ms } => {
+                Self::GcPublicationFenced { cutoff_ms }
+            }
         }
     }
 }

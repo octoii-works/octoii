@@ -12,17 +12,13 @@ use std::{
     fmt,
     future::Future,
     hash::Hash,
+    ops::Range,
     sync::Arc,
 };
 
-use octara::{
-    prelude::*,
-    runtime::{
-        ScopedState,
-        task::{AsyncMemo, AsyncState},
-    },
-};
-use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button};
+use octara::{prelude::*, runtime::ScopedState};
+use octara_headless::action::interactive;
+use octara_kit::{button, theme::parts::focus_outline};
 use octara_markdown::{MarkdownConfig, markdown_with};
 use octoii_client::{RuntimeHandle, workspace::WorkspaceDiff};
 use octoii_core::view::{
@@ -34,6 +30,8 @@ use octoii_ui_core::{
 };
 
 use crate::panel::{PanelState, TabKey};
+
+const CODE_ROW_HEIGHT: f32 = 23.0;
 
 pub(super) fn render(b: &mut BuildCx<'_>, app: App, thread: &str, key: &TabKey) -> El {
     let panel = PanelState::from_context(b);
@@ -281,6 +279,7 @@ pub(crate) fn status(message: impl IntoText) -> El {
         .p(12)
 }
 
+#[ui]
 pub(super) fn viewport() -> El {
     col()
         .grow(1.0)
@@ -291,7 +290,8 @@ pub(super) fn viewport() -> El {
 }
 
 fn source_viewport(body: El) -> El {
-    body.contain_strict()
+    body.material(MaterialToken::Surface)
+        .contain_strict()
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Both,
             anchor: ScrollAnchorPolicy::MaintainFirstVisible,
@@ -302,7 +302,7 @@ fn source_viewport(body: El) -> El {
 
 fn code_rows<K, T>(cache: ExtentCache<K>) -> VirtualOptions<K, T> {
     VirtualOptions {
-        estimated_row_height: 23.0,
+        estimated_row_height: CODE_ROW_HEIGHT,
         ..VirtualOptions::default()
     }
     .extent_cache(cache)
@@ -313,6 +313,28 @@ fn source_row_text(plain: impl Into<String>) -> VirtualRowText {
         plain: plain.into(),
         markdown: None,
     }
+}
+
+// Octara borrows a source slice here and owns the text of each mounted node.
+fn source_slice(text: &str, range: Range<usize>) -> &str {
+    let mut chunks = external_text_chunks(text, range);
+    let first = chunks
+        .next()
+        .transpose()
+        .expect("source range has valid UTF-8 boundaries");
+    debug_assert!(
+        chunks.next().is_none(),
+        "a contiguous source has at most one chunk"
+    );
+    first.unwrap_or_default()
+}
+
+fn source_line_action(content: El) -> El {
+    focus_outline(interactive::button(content))
+        .border_color(Color::TRANSPARENT)
+        .when(When::Touch, |style| style.min_h(44).min_w(44))
+        .hover(|style| style.bg(ColorToken::SurfaceHover))
+        .pressed(|style| style.bg(ColorToken::SurfacePressed))
 }
 
 struct ScrollBookmark<K, D = ()>(ScopedState<HashMap<D, ExtentPosition<K>>>);
@@ -388,6 +410,7 @@ pub(super) fn quiet(label: impl IntoText) -> El {
         .text_color(ColorToken::TextMuted)
 }
 
+#[ui]
 pub(super) fn code(label: impl IntoText) -> El {
     text(label)
         .text_family(FontFamilyToken::Mono)
@@ -437,7 +460,7 @@ pub(super) fn query<K, T, E, F, Fut>(
     app: App,
     key: impl Fn(&mut ReadCx<'_>) -> K + 'static,
     fetch: F,
-) -> AsyncMemo<Arc<T>>
+) -> Resource<Arc<T>>
 where
     K: Clone + PartialEq + 'static,
     T: 'static,
@@ -445,7 +468,8 @@ where
     F: Fn(RuntimeHandle, K) -> Fut + 'static,
     Fut: Future<Output = Result<T, E>> + 'static,
 {
-    b.async_memo(key, move |requested, task| {
+    let key = b.memo(key);
+    b.resource(key, move |requested, task| {
         let future = task
             .write(|w| app.runtime(w))
             .map(|runtime| fetch(runtime, requested));
@@ -487,23 +511,25 @@ impl<T> fmt::Display for Load<T> {
 }
 
 pub(super) fn loaded<T: 'static>(
-    query: AsyncMemo<Arc<T>>,
+    query: Resource<Arc<T>>,
     label: &'static str,
     mut render: impl FnMut(&mut BuildCx<'_>, &Arc<T>) -> El + 'static,
 ) -> View {
     keyed(
         move |r| {
             r.with(query.read_only(), |state| match state {
-                AsyncState::Pending { .. } => Load::Pending,
-                AsyncState::Ready(value) => Load::Ready(value.clone()),
-                AsyncState::Failed { error, .. } => Load::Failed(error.clone()),
+                ResourceState::Loading | ResourceState::Refreshing(_) => Load::Pending,
+                ResourceState::Ready(value) => Load::Ready(value.clone()),
+                ResourceState::Error { error, .. } => Load::Failed(error.clone()),
             })
         },
         move |b, state| match state {
             Load::Pending => status(label),
             Load::Ready(value) => render(b, value),
             Load::Failed(error) => col().child(status(error.clone())).child(
-                button("Retry", ControlSize::Sm, Variant::Secondary)
+                button("Retry")
+                    .sm()
+                    .secondary()
                     .test_id("panel-view-retry")
                     .align_self(AlignItems::Start)
                     .on_press(move |w| query.refresh(w)),
@@ -565,14 +591,12 @@ pub(super) fn index_view(
             let key = key.clone();
             let thread = thread.clone();
             let select = select.clone();
-            button(
-                bind(move |r| r.try_get(label).unwrap_or_default()),
-                ControlSize::Md,
-                Variant::Ghost,
-            )
-            .justify(JustifyContent::Start)
-            .test_id(format!("{id}-{key}"))
-            .on_press(move |w| select(w, &thread, &key))
+            button(bind(move |r| r.try_get(label).unwrap_or_default()))
+                .ghost()
+                .justify(JustifyContent::Start)
+                .test_id(format!("{id}-{key}"))
+                .on_press(move |w| select(w, &thread, &key))
+                .build()
         }))
 }
 

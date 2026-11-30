@@ -25,6 +25,7 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 use super::{Node, ScheduleChanges, ThreadWork};
 use crate::{
     Error, ExecutionScope, Result,
+    approval::ApprovalSubmission,
     history::{ArchiveWork, ThreadArchive},
     session::{ThreadSession, expired_local_lease, inspect_work},
 };
@@ -35,8 +36,8 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 
 enum Operation {
     Turn(InboxItem, Option<String>, Reply<TurnOutcome>),
-    ResolveApproval(ApprovalIntent, Option<String>, Reply<TurnOutcome>),
-    QueueApproval(ApprovalIntent, Reply<()>),
+    ResolveApproval(ApprovalSubmission, Option<String>, Reply<TurnOutcome>),
+    QueueApproval(ApprovalSubmission, Reply<()>),
     Queue(InboxItem, Reply<()>),
     Configure(String, Mode, Reply<()>),
     RevertCheckpoint(u64, Reply<()>),
@@ -383,13 +384,24 @@ impl Node {
         hub: Option<&str>,
         reviewer: Option<String>,
     ) -> Result<TurnOutcome> {
+        self.resolve_approval_submission(thread, intent.into(), hub, reviewer)
+            .await
+    }
+
+    pub(crate) async fn resolve_approval_submission(
+        self: &Rc<Self>,
+        thread: &str,
+        approval: ApprovalSubmission,
+        hub: Option<&str>,
+        reviewer: Option<String>,
+    ) -> Result<TurnOutcome> {
         self.require_hub(hub)?;
-        if self.propose_approval(thread, &intent).await? {
+        if self.propose_approval(thread, &approval).await? {
             return Ok(TurnOutcome::Queued);
         }
         let turn = self.turn_gate(thread).lock_owned().await;
         self.request(thread, turn, |reply| {
-            Operation::ResolveApproval(intent, reviewer, reply)
+            Operation::ResolveApproval(approval, reviewer, reply)
         })
         .await
     }
@@ -399,13 +411,21 @@ impl Node {
         thread: &str,
         intent: ApprovalIntent,
     ) -> Result<()> {
-        if self.propose_approval(thread, &intent).await? {
+        self.queue_approval_submission(thread, intent.into()).await
+    }
+
+    pub(crate) async fn queue_approval_submission(
+        self: &Rc<Self>,
+        thread: &str,
+        approval: ApprovalSubmission,
+    ) -> Result<()> {
+        if self.propose_approval(thread, &approval).await? {
             return Ok(());
         }
         let turn = self.turn_gate(thread).lock_owned().await;
         let summary = self.profile.thread(thread).await?;
         self.request_in(&summary, turn, |reply| {
-            Operation::QueueApproval(intent, reply)
+            Operation::QueueApproval(approval, reply)
         })
         .await?;
         self.wake_after_turn(&summary);
@@ -507,7 +527,7 @@ impl Node {
                 let turn = self
                     .turn_gate(&thread)
                     .try_lock_owned()
-                    .map_err(|_| siphon_durable::DurableError::LeaseUnavailable)?;
+                    .map_err(|_| Error::from(error))?;
                 let item =
                     InboxItem::Signal(octoii_core::agent::InboxSignal::from_routed(&signal)?);
                 self.request(&thread, turn, |reply| Operation::Queue(item, reply))

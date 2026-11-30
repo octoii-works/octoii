@@ -23,7 +23,7 @@ pub async fn submit_inbox(
         let published = if has_foreign_lease(&tx, scope.writer()) {
             match post_offline(scope, at, item).await {
                 Ok(()) => return Ok(key),
-                Err(DurableError::Db(siphon_db::DbError::Conflict)) => continue,
+                Err(DurableError::Db(siphon_db::DbError::Conflict(_))) => continue,
                 Err(error) => return Err(error.into()),
             }
         } else {
@@ -31,7 +31,7 @@ pub async fn submit_inbox(
         };
         match published {
             Ok(_) => return Ok(key),
-            Err(siphon_db::DbError::Conflict) => continue,
+            Err(siphon_db::DbError::Conflict(_)) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -51,7 +51,7 @@ pub async fn propose_inbox(
         let key = stage_inbox(&mut tx, &mut at, mirror.writer(), item)?;
         match post_offline(mirror, at, item).await {
             Ok(()) => return Ok(Some(key)),
-            Err(DurableError::Db(siphon_db::DbError::Conflict)) => continue,
+            Err(DurableError::Db(siphon_db::DbError::Conflict(_))) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -106,7 +106,7 @@ fn stage_inbox(
             .map_err(siphon_store::StoreError::from)?;
     }
     let key = inbox_key(*at, device);
-    tx.put(key.clone(), encode(item)?);
+    tx.put(key.clone(), encode(item)?)?;
     Ok(key)
 }
 
@@ -208,7 +208,7 @@ where
         if scope.get_in(&tx, &key).await?.is_none() {
             return Ok(());
         }
-        tx.delete(key.clone());
+        tx.delete(key.clone())?;
         let mut at = HlcTimestamp {
             physical_ms: clock.now_ms(),
             logical: 0,
@@ -220,7 +220,7 @@ where
         }
         match scope.commit(tx, at, Durability::FullSync).await {
             Ok(_) => return Ok(()),
-            Err(siphon_db::DbError::Conflict) => continue,
+            Err(siphon_db::DbError::Conflict(_)) => continue,
             Err(error) => return Err(error.into()),
         }
     }

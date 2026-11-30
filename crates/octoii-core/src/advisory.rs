@@ -11,6 +11,14 @@ use crate::{
 
 pub const ADVISORIES: &[u8] = b"advisory/";
 
+pub fn advisory_key(id: &str) -> Option<Bytes> {
+    (id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+    .then(|| named_key("advisory/", id))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Advisory {
@@ -21,6 +29,13 @@ pub struct Advisory {
 }
 
 impl Advisory {
+    pub fn keep(&mut self) -> bool {
+        if self.status != AdvisoryStatus::Open {
+            return false;
+        }
+        self.status = AdvisoryStatus::Kept;
+        true
+    }
     pub fn open(kind: AdvisoryKind, created_hlc: HlcTimestamp) -> Self {
         Self {
             kind,
@@ -101,7 +116,8 @@ mod tests {
         );
         let key = advisory.key().unwrap();
         assert!(key.starts_with(ADVISORIES));
-        advisory.status = AdvisoryStatus::Kept;
+        assert!(advisory.keep());
+        assert!(!advisory.keep());
         let updated = decode::<Advisory>(&encode(&advisory).unwrap()).unwrap();
         assert_eq!(updated, advisory);
         assert_eq!(updated.key().unwrap(), key);

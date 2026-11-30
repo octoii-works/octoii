@@ -78,7 +78,7 @@ fn thread_viewport(
     mut render: impl FnMut(&mut BuildCx<'_>, &SidebarRow) -> El + 'static,
 ) -> El {
     let options = VirtualOptions::default()
-        .estimate_height(|row, _| match row {
+        .measure_height(|row, _, _| match row {
             SidebarRow::Thread(_) => THREAD_ROW_HEIGHT + ROW_GAP,
             SidebarRow::SettledHeader => NAV_ROW_HEIGHT + ROW_GAP,
             SidebarRow::Empty => NAV_ROW_HEIGHT,

@@ -1,6 +1,7 @@
 //! One control stream and one credit-bounded bulk stream per admitted scope.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     io,
     sync::{Arc, Mutex},
@@ -10,28 +11,32 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use octoii_tunnel::{
-    FramedStream, PeerAddr, ProtocolHandler, RecvStream, RouterBuilder, SendStream, Session,
-    StreamPriority, Tunnel,
+    PeerAddr, ProtocolHandler, RecvStream, RouterBuilder, SendStream, Session, StreamPriority,
+    Tunnel,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use siphon_store::{ChunkId, DeviceId, Permission, ScopeId, StoreError};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::{
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinHandle,
+};
 
 use super::{
     SYNC_ALPN, SYNC_BULK_ALPN,
-    transfer::{Side, exchange_scope},
+    live::{Side, follow_scope},
+    transfer::PeerScope,
 };
-use crate::{Error, LocalProfile, Result};
+use crate::{Error, LocalProfile, Result, membership::Membership};
 
-const DEADLINE: Duration = Duration::from_secs(120);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_ROUTES: usize = 3;
 const MAX_PENDING: usize = 12;
-const FRAGMENT_LEN: usize = 1024 * 1024;
-const CONTROL_LIMIT: usize = 512 * 1024;
+const MAX_ACTIVE_SCOPES: usize = 256;
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+pub(super) const CONTROL_LIMIT: usize = 512 * 1024;
 pub(super) const BULK_CREDIT: usize = 20 * 1024 * 1024;
 // Leave room for the Siphon frame header and per-chunk addresses.
-const BULK_LIMIT: usize = BULK_CREDIT + FRAGMENT_LEN;
+pub(super) const BULK_LIMIT: usize = BULK_CREDIT + MAX_HEADER_BYTES;
 
 type Halves = (SendStream, RecvStream);
 type BulkRegistry = Arc<Mutex<HashMap<(DeviceId, ScopeGrant), oneshot::Sender<Halves>>>>;
@@ -46,22 +51,28 @@ struct ScopeGrant {
 }
 
 impl ScopeGrant {
-    const SIZE: usize = 64;
+    const VERSION: [u8; 3] = *b"OS\x02";
+    const SIZE: usize = 67;
 
     fn new(profile: &LocalProfile, scope: ScopeId, peer: DeviceId) -> Result<Self> {
         let mut nonce = [0; 16];
         OsRng.fill_bytes(&mut nonce);
         Ok(Self {
             scope,
-            roster: grant_roster(profile, scope, peer)?,
+            roster: grant_roster(
+                profile.peer_roster_history(scope)?,
+                profile.device_id(),
+                peer,
+            )?,
             nonce,
         })
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != Self::SIZE {
+        if bytes.len() != Self::SIZE || !bytes.starts_with(&Self::VERSION) {
             return Err(StoreError::InvalidFormat("invalid peer scope grant").into());
         }
+        let bytes = &bytes[Self::VERSION.len()..];
         Ok(Self {
             scope: ScopeId(bytes[..16].try_into().unwrap()),
             roster: ChunkId(bytes[16..48].try_into().unwrap()),
@@ -71,26 +82,38 @@ impl ScopeGrant {
 
     fn encode(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
-        bytes[..16].copy_from_slice(&self.scope.0);
-        bytes[16..48].copy_from_slice(&self.roster.0);
-        bytes[48..].copy_from_slice(&self.nonce);
+        bytes[..3].copy_from_slice(&Self::VERSION);
+        bytes[3..19].copy_from_slice(&self.scope.0);
+        bytes[19..51].copy_from_slice(&self.roster.0);
+        bytes[51..].copy_from_slice(&self.nonce);
         bytes
     }
 
     fn verify(self, profile: &LocalProfile, peer: DeviceId) -> Result<()> {
-        if grant_roster(profile, self.scope, peer)? != self.roster {
+        self.verify_membership(&profile.sync_membership(), profile.device_id(), peer)
+    }
+
+    fn verify_membership(
+        self,
+        membership: &Membership,
+        local: DeviceId,
+        peer: DeviceId,
+    ) -> Result<()> {
+        let history = membership.signed_roster_history_on_disk(self.scope)?;
+        if grant_roster(history, local, peer)? != self.roster {
             return Err(StoreError::Unauthorized.into());
         }
         Ok(())
     }
 }
 
-fn grant_roster(profile: &LocalProfile, scope: ScopeId, peer: DeviceId) -> Result<ChunkId> {
-    let latest = profile
-        .peer_roster_history(scope)?
-        .pop()
-        .ok_or(Error::MissingScopeRoster)?;
-    for device in [profile.device_id(), peer] {
+fn grant_roster(
+    history: Vec<siphon_store::DeviceRoster>,
+    local: DeviceId,
+    peer: DeviceId,
+) -> Result<ChunkId> {
+    let latest = history.last().ok_or(Error::MissingScopeRoster)?;
+    for device in [local, peer] {
         if !latest
             .devices
             .get(&device)
@@ -132,9 +155,9 @@ impl PeerSyncInbox {
         let mut pending = FuturesUnordered::new();
         loop {
             tokio::select! {
-                request = self.requests.recv(), if pending.len() < MAX_PENDING => {
+                request = self.requests.recv(), if pending.len() < MAX_ACTIVE_SCOPES => {
                     let Some(request) = request else { return Ok(()) };
-                    pending.push(bounded(DEADLINE, Box::pin(accept_scope(profile, request, &self.bulk))));
+                    pending.push(Box::pin(accept_scope(profile, request, &self.bulk)));
                 }
                 result = pending.next(), if !pending.is_empty() => {
                     if let Some(Err(error)) = result {
@@ -218,17 +241,40 @@ async fn accept_scope(
     request: IncomingScope,
     registry: &BulkRegistry,
 ) -> Result<()> {
-    let IncomingScope {
-        peer,
-        halves: (send, recv),
-    } = request;
-    let mut control = SyncStream::new(send, recv, StreamPriority::Urgent)?;
-    let grant = ScopeGrant::decode(&control.message().await?)?;
-    grant.verify(profile, peer)?;
-    let _capacity = TRANSFERS
-        .acquire()
-        .await
-        .map_err(|_| Error::RuntimeStopped)?;
+    let (peer, grant, peer_scope, control, bulk) = bounded(CONNECT_DEADLINE, async {
+        let IncomingScope {
+            peer,
+            halves: (send, recv),
+        } = request;
+        let mut control = SyncStream::new(send, recv, StreamPriority::Urgent)?;
+        let grant = ScopeGrant::decode(&control.message().await?)?;
+        grant.verify(profile, peer)?;
+        let _capacity = TRANSFERS
+            .acquire()
+            .await
+            .map_err(|_| Error::RuntimeStopped)?;
+        let (control, bulk) = accept_scope_lanes(profile, peer, grant, control, registry).await?;
+        let peer_scope = PeerScope::new(profile, grant.scope, peer)?;
+        Ok((peer, grant, peer_scope, control, bulk))
+    })
+    .await?;
+    follow_scope(
+        &peer_scope,
+        || grant.verify(profile, peer),
+        control,
+        bulk,
+        Side::Acceptor,
+    )
+    .await
+}
+
+async fn accept_scope_lanes(
+    profile: &LocalProfile,
+    peer: DeviceId,
+    grant: ScopeGrant,
+    mut control: SyncStream,
+    registry: &BulkRegistry,
+) -> Result<(SyncStream, SyncStream)> {
     let (reply, bulk) = oneshot::channel();
     {
         let mut routes = registry.lock().map_err(|_| StoreError::Poisoned)?;
@@ -250,17 +296,30 @@ async fn accept_scope(
     })
     .await?;
     drop(pending);
-    let mut bulk = SyncStream::new(send, recv, StreamPriority::Bulk)?;
+    let bulk = SyncStream::new(send, recv, StreamPriority::Bulk)?;
     grant.verify(profile, peer)?;
-    Box::pin(exchange_scope(
-        profile,
-        grant.scope,
-        || grant.verify(profile, peer),
-        &mut control,
-        &mut bulk,
-        Side::Acceptor,
-    ))
-    .await
+    Ok((control, bulk))
+}
+
+#[derive(Default)]
+pub(crate) struct PeerSyncRoutes(RefCell<HashMap<(DeviceId, ScopeId), JoinHandle<()>>>);
+
+impl PeerSyncRoutes {
+    fn insert(&self, peer: DeviceId, scope: ScopeId, task: JoinHandle<()>) {
+        let mut routes = self.0.borrow_mut();
+        routes.retain(|_, task| !task.is_finished());
+        if let Some(previous) = routes.insert((peer, scope), task) {
+            previous.abort();
+        }
+    }
+}
+
+impl Drop for PeerSyncRoutes {
+    fn drop(&mut self) {
+        for task in self.0.get_mut().values() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,11 +369,9 @@ pub(crate) async fn sync_peer(
             }
             result => result?,
         };
-        bounded(
-            DEADLINE,
+        let (peer_scope, route_control, route_bulk) = bounded(
+            CONNECT_DEADLINE,
             Box::pin(async {
-                // Independent quotas let this host also serve peers while
-                // its outbound task waits for authorization.
                 let _capacity = OUTBOUND_TRANSFERS
                     .acquire()
                     .await
@@ -334,65 +391,106 @@ pub(crate) async fn sync_peer(
                     .await
                     .map_err(io::Error::other)?;
                 tokio::io::AsyncWriteExt::write_all(&mut send, &grant.encode()).await?;
-                let mut bulk = SyncStream::new(send, recv, StreamPriority::Bulk)?;
-                Box::pin(exchange_scope(
-                    profile,
-                    scope,
-                    || grant.verify(profile, peer),
-                    &mut control,
-                    &mut bulk,
-                    Side::Initiator,
-                ))
-                .await
+                let bulk = SyncStream::new(send, recv, StreamPriority::Bulk)?;
+                Ok((PeerScope::new(profile, scope, peer)?, control, bulk))
             }),
         )
         .await?;
+        let membership = profile.sync_membership();
+        let local = profile.device_id();
+        let (ready, mut initialized) = mpsc::channel::<Result<()>>(1);
+        let task = tokio::task::spawn_local(async move {
+            let authorize = || grant.verify_membership(&membership, local, peer);
+            let side = Side::Initiator(ready.clone());
+            if let Err(error) = Box::pin(follow_scope(
+                &peer_scope,
+                authorize,
+                route_control,
+                route_bulk,
+                side,
+            ))
+            .await
+            {
+                tracing::debug!(%error, "peer scope sync ended");
+                let _ = ready.try_send(Err(error));
+            }
+        });
+        profile.tunnel.sync_routes.insert(peer, scope, task);
+        initialized.recv().await.ok_or(Error::RuntimeStopped)??;
     }
     Ok(())
 }
 
 pub(super) struct SyncStream {
-    stream: FramedStream,
-    limit: usize,
-    pending: Option<(usize, BytesMut)>,
+    writer: SyncWriter,
+    reader: SyncReader,
 }
 
 impl SyncStream {
     fn new(send: SendStream, recv: RecvStream, priority: StreamPriority) -> Result<Self> {
         send.set_priority(priority).map_err(io::Error::other)?;
-        let stream =
-            FramedStream::with_max_frame_len(send, recv, FRAGMENT_LEN).map_err(io::Error::other)?;
         let limit = if priority == StreamPriority::Bulk {
             BULK_LIMIT
         } else {
             CONTROL_LIMIT
         };
         Ok(Self {
-            stream,
-            limit,
-            pending: None,
+            writer: SyncWriter { send, limit },
+            reader: SyncReader {
+                recv,
+                limit,
+                header: BytesMut::new(),
+                pending: None,
+            },
         })
     }
 
+    pub(super) fn split(self) -> (SyncWriter, SyncReader) {
+        (self.writer, self.reader)
+    }
+
+    pub(super) async fn send(&mut self, payload: Bytes) -> Result<()> {
+        self.writer.send(payload).await
+    }
+
+    pub(super) async fn message(&mut self) -> Result<Bytes> {
+        self.reader.message().await
+    }
+}
+
+pub(super) struct SyncWriter {
+    send: SendStream,
+    limit: usize,
+}
+
+impl SyncWriter {
     pub(super) async fn send(&mut self, payload: Bytes) -> Result<()> {
         if payload.len() > self.limit {
             return Err(StoreError::Overflow.into());
         }
-        let header = Bytes::copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        self.stream.send(header).await.map_err(io::Error::other)?;
-        for start in (0..payload.len()).step_by(FRAGMENT_LEN) {
-            let end = (start + FRAGMENT_LEN).min(payload.len());
-            self.stream
-                .send(payload.slice(start..end))
-                .await
-                .map_err(io::Error::other)?;
-        }
+        let header = (payload.len() as u32).to_be_bytes();
+        self.send
+            .write_all(&header)
+            .await
+            .map_err(io::Error::other)?;
+        self.send
+            .write_all(&payload)
+            .await
+            .map_err(io::Error::other)?;
         Ok(())
     }
+}
 
-    async fn fragment(&mut self) -> Result<octoii_tunnel::Frame> {
-        self.stream
-            .recv()
+pub(super) struct SyncReader {
+    recv: RecvStream,
+    limit: usize,
+    header: BytesMut,
+    pending: Option<(usize, BytesMut)>,
+}
+
+impl SyncReader {
+    async fn read(recv: &mut RecvStream, remaining: usize) -> Result<Bytes> {
+        recv.read_chunk(remaining)
             .await
             .map_err(io::Error::other)?
             .ok_or_else(|| {
@@ -400,41 +498,30 @@ impl SyncStream {
             })
     }
 
-    /// Retain partial reads when the other lane wins a select.
+    /// Keep partial reads across selects between independent lane traffic.
     pub(super) async fn message(&mut self) -> Result<Bytes> {
         if self.pending.is_none() {
-            let header = self.fragment().await?.into_bytes();
-            let len = u32::from_be_bytes(
-                header
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| StoreError::InvalidFormat("invalid Siphon message header"))?,
-            ) as usize;
+            while self.header.len() < 4 {
+                let bytes = Self::read(&mut self.recv, 4 - self.header.len()).await?;
+                self.header.extend_from_slice(&bytes);
+            }
+            let len = u32::from_be_bytes(self.header[..].try_into().unwrap()) as usize;
+            self.header.clear();
             if len > self.limit {
                 return Err(StoreError::Overflow.into());
             }
-            if len == 0 {
-                return Ok(Bytes::new());
-            }
             self.pending = Some((len, BytesMut::new()));
         }
-        loop {
-            let fragment = self.fragment().await?;
-            let (len, body) = self.pending.as_mut().unwrap();
-            if fragment.len() != (*len - body.len()).min(FRAGMENT_LEN) {
-                return Err(StoreError::InvalidFormat("invalid Siphon message fragment").into());
-            }
-            if body.is_empty() && fragment.len() == *len {
+        let (len, body) = self.pending.as_mut().unwrap();
+        while body.len() < *len {
+            let bytes = Self::read(&mut self.recv, *len - body.len()).await?;
+            if body.is_empty() && bytes.len() == *len {
                 self.pending = None;
-                return Ok(fragment.into_bytes());
+                return Ok(bytes);
             }
-            for bytes in fragment.chunks() {
-                body.extend_from_slice(bytes);
-            }
-            if body.len() == *len {
-                return Ok(self.pending.take().unwrap().1.freeze());
-            }
+            body.extend_from_slice(&bytes);
         }
+        Ok(self.pending.take().unwrap().1.freeze())
     }
 }
 
@@ -447,12 +534,13 @@ async fn bounded<T>(duration: Duration, task: impl Future<Output = Result<T>>) -
 #[cfg(test)]
 mod tests {
     use octoii_tunnel::Router;
+    use siphon_store::{Durability, RefStore, WatchFilter};
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
 
     #[tokio::test]
-    async fn authenticated_bulk_requires_the_exact_live_control_grant() {
+    async fn authorized_scope_survives_a_sibling_fault_and_checks_the_exact_bulk_grant() {
         let authority = tempfile::tempdir().unwrap();
         let peer_dir = tempfile::tempdir().unwrap();
         let owner = LocalProfile::init(authority.path()).await.unwrap();
@@ -495,13 +583,13 @@ mod tests {
             assert!(unbound.message().await.is_err());
 
             let (send, recv) = control.open_bi().await.unwrap();
-            let mut control = SyncStream::new(send, recv, StreamPriority::Urgent).unwrap();
-            control
+            let mut route_control = SyncStream::new(send, recv, StreamPriority::Urgent).unwrap();
+            route_control
                 .send(Bytes::copy_from_slice(&grant.encode()))
                 .await
                 .unwrap();
             assert_eq!(
-                ScopeGrant::decode(&control.message().await.unwrap()).unwrap(),
+                ScopeGrant::decode(&route_control.message().await.unwrap()).unwrap(),
                 grant
             );
             let (mut stale, mut closed) = bulk.open_bi().await.unwrap();
@@ -515,17 +603,52 @@ mod tests {
             // for another stream is rejected.
             let (mut send, recv) = bulk.open_bi().await.unwrap();
             send.write_all(&grant.encode()).await.unwrap();
-            let mut incoming = SyncStream::new(send, recv, StreamPriority::Bulk).unwrap();
-            Box::pin(exchange_scope(
-                &peer,
-                grant.scope,
-                || grant.verify(&peer, owner.device_id()),
-                &mut control,
-                &mut incoming,
-                Side::Initiator,
-            ))
-            .await
-            .unwrap();
+            let incoming = SyncStream::new(send, recv, StreamPriority::Bulk).unwrap();
+            let peer_scope = PeerScope::new(&peer, grant.scope, owner.device_id()).unwrap();
+            let (ready, mut initialized) = mpsc::channel::<Result<()>>(1);
+            let fault = async {
+                initialized.recv().await.unwrap().unwrap();
+                let sibling = octoii_core::memory::memory_scope_id(owner.authority_id());
+                let grant = ScopeGrant::new(&peer, sibling, owner.device_id()).unwrap();
+                let (send, recv) = control.open_bi().await.unwrap();
+                let mut sibling_control =
+                    SyncStream::new(send, recv, StreamPriority::Urgent).unwrap();
+                sibling_control
+                    .send(Bytes::copy_from_slice(&grant.encode()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ScopeGrant::decode(&sibling_control.message().await.unwrap()).unwrap(),
+                    grant
+                );
+                let (mut send, _recv) = bulk.open_bi().await.unwrap();
+                send.write_all(&grant.encode()).await.unwrap();
+                sibling_control
+                    .send(Bytes::from_static(b"invalid sync frame"))
+                    .await
+                    .unwrap();
+                while sibling_control.message().await.is_ok() {}
+
+                let catalog = peer.catalog();
+                let mut watch = catalog
+                    .reader()
+                    .refs()
+                    .watch_refs(WatchFilter::Scope(catalog.id()));
+                let current = owner.catalog();
+                let mut tx = current.begin().await.unwrap();
+                tx.put("test/sibling", Bytes::from_static(b"survived"))
+                    .unwrap();
+                let at = owner.commit_time(tx.snapshot()).unwrap();
+                let published = current.commit(tx, at, Durability::FullSync).await.unwrap();
+                while catalog.reader().snapshot().await.unwrap().ref_hash() != Some(published.hash)
+                {
+                    watch.recv().await.unwrap();
+                }
+            };
+            tokio::select! {
+                () = fault => {},
+                result = Box::pin(follow_scope(&peer_scope, || grant.verify(&peer, owner.device_id()), route_control, incoming, Side::Initiator(ready))) => panic!("authorized scope stopped: {result:?}"),
+            }
         };
         tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(10), Box::pin(exercise)) => result.unwrap(),

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::io::{self, Write as _};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,15 +12,17 @@ use octoii_runtime::remote_exec::{
 };
 use octoii_tunnel::{FramedStream, ProtocolHandler, RecvStream, SendStream, Session};
 use rand::{RngCore as _, rngs::OsRng};
-use siphon_sandbox::remote::RemoteError;
+use siphon_sandbox::remote::{
+    RemoteError, RemoteFrame, RemoteOutputEvent, RemoteRequest, RemoteResponse,
+};
 use siphon_store::DeviceId;
 
 mod managed;
 pub(crate) use managed::LeaseGrant;
-use managed::ManagedExecutions;
+use managed::{ManagedExecutions, OutputConnection};
 use siphon_sandbox::{
-    ChildProcess, Executor, LocalExecutor, LocalProcess, LocalPtyControl, LocalPtyReader,
-    ProcessExit, ProcessIdentity, PtyControl, PtyReader, Result, SandboxError,
+    ChildProcess, Executor, LocalExecutor, LocalPtyControl, LocalPtyReader, ProcessExit,
+    ProcessIdentity, PtyControl, PtyReader, Result, SandboxError,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -27,7 +30,6 @@ use tokio::{runtime::Handle, task::JoinSet};
 
 const MAX_PROCESSES: usize = 64;
 const MAX_WORKSPACE_STREAMS: usize = 64;
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Resolves a registered workspace ID into its local, sandboxed executor.
 pub(crate) trait WorkspaceResolver: Send + Sync + 'static {
@@ -161,9 +163,44 @@ async fn serve_workspace(
         }
     };
 
-    let mut processes = ProcessSession::new(permit);
+    let mut processes = PtySession::new(permit);
+    let mut output = None;
     let mut last_id = HANDSHAKE_ID;
-    while let Some(frame) = read_frame(&mut stream).await? {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = read_frame(&mut stream) => {
+                let Some(frame) = frame? else { return Ok(()); };
+                frame
+            }
+            (key, mut push) = poll_fn(|cx| output.as_mut().map_or(
+                std::task::Poll::Pending, |connection: &mut OutputConnection| connection.poll_output(cx)
+            )) => {
+                let workspace = io_timeout(resolver.resolve(peer, &target)).await?;
+                let Some(lease) = workspace.lease.filter(|_| {
+                    workspace.mode == target.mode()
+                        && workspace.mode != Mode::Plan
+                        && workspace.audience != Audience::Explorer
+                }) else {
+                    return Err(SandboxError::Invalid("managed lease unavailable"));
+                };
+                let connection = output.as_mut().expect("output requires a managed connection");
+                let checkpoint = managed.dispatch(
+                    connection,
+                    target.workspace(),
+                    workspace.executor,
+                    lease,
+                    RemoteFrame::Request { id: 0, request: RemoteRequest::Poll { key } },
+                ).await?;
+                if let RemoteFrame::Response { response: RemoteResponse::Error(error), .. } = checkpoint
+                    && let RemoteFrame::Push { event, .. } = &mut push
+                {
+                    *event = RemoteOutputEvent::Error(error);
+                }
+                send_frame(&mut stream, ExecFrame::ManagedOutput(push.encode()?)).await?;
+                continue;
+            }
+        };
         let authenticated = frame.authenticate(peer, &target, challenge)?;
         let ExecFrame::Request { id, request, .. } = frame else {
             return Err(SandboxError::Invalid("expected RemoteExec request"));
@@ -202,15 +239,18 @@ async fn serve_workspace(
             let lease = workspace
                 .lease
                 .ok_or(SandboxError::Invalid("managed lease unavailable"))?;
+            let connection =
+                output.get_or_insert_with(|| OutputConnection::new(target.scope(), lease.epoch));
             let response = managed
                 .dispatch(
-                    target.scope(),
+                    connection,
                     target.workspace(),
                     workspace.executor,
                     lease,
-                    wire,
+                    RemoteFrame::decode(wire)?,
                 )
                 .await
+                .and_then(|frame| frame.encode())
                 .map(WorkspaceResponse::Managed)
                 .unwrap_or_else(|error| WorkspaceResponse::Error(RemoteError::from(&error)));
             send_response(&mut stream, id, response).await?;
@@ -226,12 +266,11 @@ async fn serve_workspace(
                 }
                 return Ok(());
             }
-            result = processes.execute(Arc::clone(&executor), request) => result?,
+            result = processes.dispatch_on_worker(Arc::clone(&executor), request) => result?,
         };
         processes = next;
         send_response(&mut stream, id, response).await?;
     }
-    Ok(())
 }
 
 async fn send_response(
@@ -250,43 +289,30 @@ async fn send_response(
     io_timeout(async { stream.send(wire).await.map_err(frame_error) }).await
 }
 
+async fn send_frame(stream: &mut FramedStream, frame: ExecFrame) -> Result<()> {
+    let wire = frame.encode()?;
+    io_timeout(async { stream.send(wire).await.map_err(frame_error) }).await
+}
+
 type ProcessKey = (u32, u64);
 
 fn process_key(process: ProcessIdentity) -> ProcessKey {
     (process.pid, process.start_time)
 }
 
-enum Process {
-    Command(LocalProcess),
-    Pty(LocalPtyReader, LocalPtyControl),
+struct Pty {
+    reader: LocalPtyReader,
+    control: LocalPtyControl,
 }
 
-impl Process {
-    fn child(&mut self) -> &mut dyn ChildProcess {
-        match self {
-            Self::Command(child) => child,
-            Self::Pty(_, child) => child,
-        }
-    }
-
-    fn pty(&mut self) -> Result<&mut LocalPtyControl> {
-        match self {
-            Self::Pty(_, pty) => Ok(pty),
-            Self::Command(_) => Err(SandboxError::Unsupported(
-                "piped command I/O is unavailable",
-            )),
-        }
-    }
-}
-
-struct ProcessSession {
-    children: HashMap<ProcessKey, Process>,
+struct PtySession {
+    children: HashMap<ProcessKey, Pty>,
     terminated: VecDeque<(ProcessKey, ProcessExit)>,
     runtime: Handle,
     permit: Option<OwnedSemaphorePermit>,
 }
 
-impl Drop for ProcessSession {
+impl Drop for PtySession {
     fn drop(&mut self) {
         if !self.children.is_empty() {
             let children = std::mem::take(&mut self.children);
@@ -300,36 +326,13 @@ impl Drop for ProcessSession {
     }
 }
 
-impl ProcessSession {
+impl PtySession {
     fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
             children: HashMap::new(),
             terminated: VecDeque::new(),
             runtime: Handle::current(),
             permit: Some(permit),
-        }
-    }
-
-    async fn execute(
-        self,
-        executor: Arc<LocalExecutor>,
-        request: WorkspaceRequest,
-    ) -> Result<(Self, WorkspaceResponse)> {
-        let WorkspaceRequest::Wait(id) = request else {
-            return self.dispatch_on_worker(executor, request).await;
-        };
-        // Poll wait status so a disconnected peer cannot strand a worker
-        // waiting for a child that it no longer has a way to terminate.
-        let mut processes = self;
-        loop {
-            let (next, response) = processes
-                .dispatch_on_worker(Arc::clone(&executor), WorkspaceRequest::TryWait(id))
-                .await?;
-            if !matches!(response, WorkspaceResponse::Running) {
-                return Ok((next, response));
-            }
-            processes = next;
-            tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
         }
     }
 
@@ -359,20 +362,12 @@ impl ProcessSession {
         request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse> {
         match request {
-            WorkspaceRequest::SpawnCmd(command) => {
-                self.reserve_process()?;
-                let child = executor.spawn_cmd(command).await?;
-                let id = child.identity();
-                self.children
-                    .insert(process_key(id), Process::Command(child));
-                Ok(WorkspaceResponse::Started(id))
-            }
             WorkspaceRequest::OpenPty { command, size } => {
                 self.reserve_process()?;
                 let (reader, control) = executor.open_pty(command, size).await?.into_parts();
                 let id = control.identity();
                 self.children
-                    .insert(process_key(id), Process::Pty(reader, control));
+                    .insert(process_key(id), Pty { reader, control });
                 Ok(WorkspaceResponse::Started(id))
             }
             WorkspaceRequest::ReadFile(path) => {
@@ -391,9 +386,7 @@ impl ProcessSession {
                 .await
                 .map(WorkspaceResponse::Matches),
             WorkspaceRequest::ReadOutput { process, max_bytes } => {
-                let Process::Pty(reader, _) = self.process(process)? else {
-                    return Err(SandboxError::Invalid("process is not a terminal"));
-                };
+                let reader = &mut self.process(process)?.reader;
                 if max_bytes == 0 || max_bytes as usize > MAX_PTY_DATA {
                     return Err(SandboxError::Overflow);
                 }
@@ -414,26 +407,26 @@ impl ProcessSession {
                 Ok(WorkspaceResponse::Output(output.into()))
             }
             WorkspaceRequest::WriteInput { process, bytes } => {
-                let count = self.process(process)?.pty()?.write(&bytes)?;
+                let count = self.process(process)?.control.write(&bytes)?;
                 Ok(WorkspaceResponse::InputWritten(
                     count.try_into().map_err(|_| SandboxError::Overflow)?,
                 ))
             }
             WorkspaceRequest::FlushInput(process) => {
-                self.process(process)?.pty()?.flush()?;
+                self.process(process)?.control.flush()?;
                 Ok(WorkspaceResponse::Ack)
             }
-            WorkspaceRequest::Wait(id) | WorkspaceRequest::TryWait(id) => {
+            WorkspaceRequest::TryWait(id) => {
                 if let Some(exit) = self.terminated(id) {
                     return Ok(WorkspaceResponse::Exit(exit));
                 }
-                let exit = self.process(id)?.child().try_wait()?;
+                let exit = self.process(id)?.control.try_wait()?;
                 Ok(exit.map_or(WorkspaceResponse::Running, WorkspaceResponse::Exit))
             }
             WorkspaceRequest::Terminate(id) => {
                 if self.terminated(id).is_none() {
                     let key = process_key(id);
-                    let child = self.process(id)?.child();
+                    let child = &mut self.process(id)?.control;
                     child.terminate()?;
                     let exit = child.wait()?;
                     self.children.remove(&key);
@@ -445,7 +438,7 @@ impl ProcessSession {
                 Ok(WorkspaceResponse::Ack)
             }
             WorkspaceRequest::Resize { process, size } => {
-                self.process(process)?.pty()?.resize(size)?;
+                self.process(process)?.control.resize(size)?;
                 Ok(WorkspaceResponse::Ack)
             }
             WorkspaceRequest::Managed(_) => Err(SandboxError::Unsupported(
@@ -461,7 +454,7 @@ impl ProcessSession {
         Ok(())
     }
 
-    fn process(&mut self, id: ProcessIdentity) -> Result<&mut Process> {
+    fn process(&mut self, id: ProcessIdentity) -> Result<&mut Pty> {
         self.children
             .get_mut(&process_key(id))
             .ok_or(SandboxError::ProcessChanged)
@@ -671,7 +664,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_roster_workspace_runs_files_commands_and_split_pty() {
+    async fn signed_roster_workspace_runs_files_and_split_pty() {
         let fixture = Fixture::new().await;
         let executor = fixture.executor().await;
         assert!(executor.is_connected());
@@ -703,15 +696,6 @@ mod tests {
             executor.read_file(Path::new("/etc/passwd")).await,
             Err(SandboxError::Denied(_))
         ));
-
-        let mut child = executor
-            .spawn_cmd(fixture.shell("test -f status.txt"))
-            .await
-            .unwrap();
-        let exit = tokio::task::spawn_blocking(move || child.wait().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(exit.code, Some(0));
 
         let pty = executor
             .open_pty(fixture.shell("read -r line; printf '<%s>' \"$line\""), SIZE)
@@ -755,93 +739,331 @@ mod tests {
         fixture.close().await;
     }
 
-    #[tokio::test]
-    async fn managed_effect_binds_the_exact_command_and_recovers_after_restart() {
-        use siphon_sandbox::remote::{
-            ManagedStatus, RemoteEffectKey, RemoteExecClientError, RemoteFrame, RemoteRequest,
-            managed_action_digest,
-        };
-        use siphon_store::SignedApproval;
-
-        let mut fixture = Fixture::new().await;
-        let executor = fixture.executor().await;
-        let key = RemoteEffectKey {
+    fn managed_key(fixture: &Fixture, effect: u8) -> siphon_sandbox::remote::RemoteEffectKey {
+        let effect_id = [effect; 16];
+        siphon_sandbox::remote::RemoteEffectKey {
             scope_id: SCOPE.0,
-            effect_id: [7; 16],
+            effect_id,
             idempotency_key: octoii_runtime::managed_idempotency_key(
                 DeviceId(fixture.host.peer_id().to_bytes()),
-                [7; 16],
+                effect_id,
             ),
             fencing_epoch: 1,
-        };
-        let command = fixture.shell("printf x >> managed.txt");
+        }
+    }
+
+    fn sign_launch(
+        fixture: &Fixture,
+        key: siphon_sandbox::remote::RemoteEffectKey,
+        launch: &siphon_sandbox::remote::ManagedLaunch,
+    ) -> Bytes {
+        use siphon_sandbox::remote::managed_action_digest;
+        use siphon_store::SignedApproval;
+
         let mut approval = SignedApproval {
             version: SignedApproval::VERSION,
             scope_id: SCOPE,
             epoch: key.fencing_epoch,
             effect_id: key.effect_id,
-            action_digest: managed_action_digest(&key, &command).unwrap(),
+            action_digest: managed_action_digest(&key, launch).unwrap(),
             expires_at: 1_000,
             writer: DeviceId(fixture.authority.verifying_key().to_bytes()),
             signature: [0; 64],
         };
         approval.sign(&fixture.authority).unwrap();
-        let approval: Bytes = approval.encode().unwrap().into();
-        let start = |command| RemoteFrame::Request {
-            id: 1,
-            request: RemoteRequest::StartManaged {
-                key,
-                command,
-                approval: approval.clone(),
-            },
+        approval.encode().unwrap().into()
+    }
+
+    async fn wait_for_exit(
+        client: &mut impl siphon_sandbox::remote::ManagedExecutor,
+        key: siphon_sandbox::remote::RemoteEffectKey,
+    ) -> siphon_sandbox::remote::ManagedStatus {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let status = client.poll(key).await.unwrap();
+                if !matches!(
+                    status.state,
+                    siphon_sandbox::remote::ManagedState::Running(_)
+                ) {
+                    return status;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_pipes_push_before_exit_and_restore_independent_offsets() {
+        use siphon_sandbox::remote::{
+            ManagedExecError, ManagedExecutor, ManagedLaunch, ManagedState, OutputStream,
         };
-        assert!(matches!(
-            executor
-                .run_managed(
-                    start(fixture.shell("printf unrelated")),
-                    key,
-                    Duration::from_secs(5)
-                )
-                .await,
-            Err(RemoteExecClientError::Remote(RemoteError::Unauthorized))
+
+        let mut fixture = Fixture::new().await;
+        let executor = fixture.executor().await;
+        let mut client = executor.managed().await.unwrap();
+        let key = managed_key(&fixture, 7);
+        let launch = ManagedLaunch::pipes(fixture.shell(
+            "printf before; printf err >&2; while ! test -e go; do /bin/sleep 0.05; done; printf x >> managed.txt; printf after; printf second >&2",
         ));
-        let first = executor
-            .run_managed(start(command.clone()), key, Duration::from_secs(5))
+        let approval = sign_launch(&fixture, key, &launch);
+        let unrelated = ManagedLaunch::pipes(fixture.shell("printf unrelated"));
+        assert!(matches!(
+            client.start(key, unrelated, approval.clone()).await,
+            Err(ManagedExecError::Remote(RemoteError::Unauthorized))
+        ));
+        let running = client
+            .start(key, launch.clone(), approval.clone())
             .await
             .unwrap();
+        assert!(matches!(running.state, ManagedState::Running(_)));
+
+        client
+            .subscribe_output(key, OutputStream::Stdout, 0, 1, 6)
+            .await
+            .unwrap();
+        client
+            .subscribe_output(key, OutputStream::Stderr, 0, 2, 3)
+            .await
+            .unwrap();
+        let mut output = [Vec::new(), Vec::new()];
+        timeout(Duration::from_secs(3), async {
+            while output[0].len() < 6 || output[1].len() < 3 {
+                let push = poll_fn(|cx| client.poll_output(cx)).await.unwrap();
+                let RemoteOutputEvent::Chunk(chunk) = push.event else {
+                    panic!("expected output, got {:?}", push.event);
+                };
+                assert!(!chunk.eof);
+                let index = (push.subscription - 1) as usize;
+                assert_eq!(chunk.offset, output[index].len() as u64);
+                output[index].extend_from_slice(&chunk.data);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(output, [b"before".to_vec(), b"err".to_vec()]);
+        assert!(!fixture.root.join("managed.txt").exists());
+        assert_eq!(client.poll(key).await.unwrap().state, running.state);
+
+        std::fs::write(fixture.root.join("go"), []).unwrap();
+        let finished = wait_for_exit(&mut client, key).await;
         assert!(matches!(
-            first,
-            ManagedStatus::Exited {
+            finished.state,
+            ManagedState::Exited {
                 exit: ProcessExit { code: Some(0), .. },
                 ..
             }
         ));
+        assert_eq!(
+            client
+                .read_output(key, OutputStream::Stdout, 6, 16)
+                .await
+                .unwrap()
+                .data,
+            "after"
+        );
+        assert_eq!(
+            client
+                .read_output(key, OutputStream::Stderr, 3, 16)
+                .await
+                .unwrap()
+                .data,
+            "second"
+        );
         assert_eq!(
             std::fs::read(fixture.root.join("managed.txt")).unwrap(),
             b"x"
         );
 
         fixture.restart().await;
-        let recovered = fixture.executor().await;
+        let reconnected = fixture.executor().await;
+        let mut recovered = reconnected.managed().await.unwrap();
+        assert_eq!(recovered.attach(key).await.unwrap(), finished);
         assert_eq!(
-            recovered
-                .recover_managed(key, Duration::from_secs(5))
-                .await
-                .unwrap(),
-            first
+            recovered.start(key, launch, approval).await.unwrap(),
+            finished
         );
-        // Even a duplicate signed frame must return the original receipt.
-        assert_eq!(
-            recovered
-                .run_managed(start(command), key, Duration::from_secs(5))
+        for (stream, consumed, watermark) in
+            [(OutputStream::Stdout, 6, 11), (OutputStream::Stderr, 3, 9)]
+        {
+            let chunk = recovered
+                .read_output(key, stream, consumed, 16)
                 .await
-                .unwrap(),
-            first
-        );
+                .unwrap();
+            assert_eq!(
+                (chunk.base_offset, chunk.offset, chunk.next_offset),
+                (watermark, watermark, watermark)
+            );
+            assert!(chunk.eof);
+            assert!(chunk.data.is_empty());
+        }
         assert_eq!(
             std::fs::read(fixture.root.join("managed.txt")).unwrap(),
             b"x"
         );
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn signed_pty_binds_size_and_reaps_only_the_recorded_identity() {
+        use siphon_sandbox::remote::{
+            ManagedExecError, ManagedExecutor, ManagedLaunch, ManagedState, OutputStream,
+        };
+
+        let mut fixture = Fixture::new().await;
+        let executor = fixture.executor().await;
+        let mut client = executor.managed().await.unwrap();
+        let key = managed_key(&fixture, 8);
+        let command = fixture
+            .shell(r#"printf ready; IFS= read -r line; printf '<%s>' "$line"; exec /bin/sleep 60"#);
+        let launch = ManagedLaunch::pty(command.clone(), SIZE);
+        let approval = sign_launch(&fixture, key, &launch);
+        for changed in [
+            ManagedLaunch::pty(
+                command.clone(),
+                PtySize {
+                    cols: SIZE.cols + 1,
+                    ..SIZE
+                },
+            ),
+            ManagedLaunch::pipes(command),
+        ] {
+            assert!(matches!(
+                client.start(key, changed, approval.clone()).await,
+                Err(ManagedExecError::Remote(RemoteError::Unauthorized))
+            ));
+        }
+        let started = client.start(key, launch, approval).await.unwrap();
+        let ManagedState::Running(identity) = started.state else {
+            panic!("PTY did not start");
+        };
+        client
+            .subscribe_output(key, OutputStream::Terminal, 0, 1, 1024)
+            .await
+            .unwrap();
+        let mut terminal = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            while !terminal.ends_with(b"ready") {
+                let push = poll_fn(|cx| client.poll_output(cx)).await.unwrap();
+                let RemoteOutputEvent::Chunk(chunk) = push.event else {
+                    panic!("expected PTY output");
+                };
+                terminal.extend_from_slice(&chunk.data);
+            }
+        })
+        .await
+        .unwrap();
+        client
+            .resize(
+                key,
+                PtySize {
+                    rows: 40,
+                    cols: 100,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .write_stdin(key, Bytes::from_static(b"hello\n"))
+                .await
+                .unwrap(),
+            6
+        );
+        let updated = timeout(Duration::from_secs(3), async {
+            loop {
+                let push = poll_fn(|cx| client.poll_output(cx)).await.unwrap();
+                let RemoteOutputEvent::Chunk(chunk) = push.event else {
+                    panic!("expected PTY output");
+                };
+                terminal.extend_from_slice(&chunk.data);
+                if terminal.ends_with(b"<hello>") {
+                    return chunk.next_offset;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(updated > 5);
+
+        let changed = ProcessIdentity {
+            start_time: identity.start_time + 1,
+            ..identity
+        };
+        assert!(matches!(
+            client.reap(key, changed).await,
+            Err(ManagedExecError::Remote(RemoteError::ProcessChanged))
+        ));
+        let receipt = client.reap(key, identity).await.unwrap();
+        assert_eq!(receipt.state, ManagedState::Reaped(identity));
+        assert_eq!(receipt.output.terminal_bytes, updated);
+        fixture.restart().await;
+        let mut recovered = fixture.executor().await.managed().await.unwrap();
+        assert_eq!(recovered.attach(key).await.unwrap(), receipt);
+        assert_eq!(recovered.reap(key, identity).await.unwrap(), receipt);
+        let final_chunk = recovered
+            .read_output(key, OutputStream::Terminal, updated, 16)
+            .await
+            .unwrap();
+        assert_eq!(final_chunk.next_offset, updated);
+        assert!(final_chunk.eof);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_a_running_pty_with_its_recorded_identity_and_cursor() {
+        use siphon_sandbox::remote::{ManagedExecutor, ManagedLaunch, ManagedState, OutputStream};
+
+        let mut fixture = Fixture::new().await;
+        let executor = fixture.executor().await;
+        let mut client = executor.managed().await.unwrap();
+        let key = managed_key(&fixture, 9);
+        let launch = ManagedLaunch::pty(
+            fixture.shell("printf x >> launches; printf ready; exec /bin/sleep 60"),
+            SIZE,
+        );
+        let proof = sign_launch(&fixture, key, &launch);
+        let started = client
+            .start(key, launch.clone(), proof.clone())
+            .await
+            .unwrap();
+        let ManagedState::Running(identity) = started.state else {
+            panic!("PTY did not start");
+        };
+        client
+            .subscribe_output(key, OutputStream::Terminal, 0, 1, 1024)
+            .await
+            .unwrap();
+        let cursor = timeout(Duration::from_secs(5), async {
+            let mut bytes = Vec::new();
+            loop {
+                let output = poll_fn(|cx| client.poll_output(cx)).await.unwrap();
+                let RemoteOutputEvent::Chunk(chunk) = output.event else {
+                    panic!("expected terminal output");
+                };
+                bytes.extend_from_slice(&chunk.data);
+                if bytes.ends_with(b"ready") {
+                    return chunk.next_offset;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The push itself must checkpoint its watermark before it reaches the client.
+        fixture.restart().await;
+        let mut recovered = fixture.executor().await.managed().await.unwrap();
+        let orphan = recovered.attach(key).await.unwrap();
+        assert_eq!(orphan.state, ManagedState::Orphaned(identity));
+        assert_eq!(orphan.output.terminal_bytes, cursor);
+        let resumed = recovered
+            .read_output(key, OutputStream::Terminal, cursor, 16)
+            .await
+            .unwrap();
+        assert_eq!(resumed.next_offset, cursor);
+        assert!(resumed.eof);
+        assert_eq!(recovered.start(key, launch, proof).await.unwrap(), orphan);
+        assert_eq!(std::fs::read(fixture.root.join("launches")).unwrap(), b"x");
         fixture.close().await;
     }
 
@@ -970,7 +1192,7 @@ mod tests {
                 if !exists {
                     return;
                 }
-                sleep(PROCESS_POLL_INTERVAL).await;
+                sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -978,63 +1200,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancels_in_flight_wait_and_reaps_the_workspace() {
-        let fixture = Fixture::new().await;
-        let executor = fixture.executor().await;
-        let session = executor.session();
-        let (send, recv) = session.open_bi().await.unwrap();
-        let mut stream = framed(send, recv).unwrap();
-        stream
-            .send(
-                ExecTarget::new(SCOPE, WORKSPACE.into(), Mode::FullAccess)
-                    .unwrap()
-                    .encode()
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
-            WorkspaceResponse::Ready(_)
-        ));
-        let request = ExecFrame::Request {
-            origin_fence: None,
-            id: 1,
-            request: WorkspaceRequest::SpawnCmd(fixture.shell("exec /bin/sleep 60")),
-        }
-        .encode()
-        .unwrap();
-        stream.send(request).await.unwrap();
-        let WorkspaceResponse::Started(waited) = read_response(&mut stream, 1).await.unwrap()
-        else {
-            panic!("expected a process");
-        };
-        let request = ExecFrame::Request {
-            origin_fence: None,
-            id: 2,
-            request: WorkspaceRequest::Wait(waited),
-        }
-        .encode()
-        .unwrap();
-        stream.send(request).await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(50), read_response(&mut stream, 2))
-                .await
-                .is_err()
-        );
-        drop(stream);
-        assert_reaped(waited.pid).await;
-        fixture.close().await;
-    }
-
-    #[tokio::test]
     async fn revoking_roster_member_disconnects_and_reaps_the_workspace() {
         let mut fixture = Fixture::new().await;
         let executor = fixture.executor().await;
         let child = executor
-            .spawn_cmd(fixture.shell("exec /bin/sleep 60"))
+            .open_pty(fixture.shell("exec /bin/sleep 60"), SIZE)
             .await
-            .unwrap();
+            .unwrap()
+            .into_parts()
+            .1;
 
         fixture.revoke_client();
         timeout(Duration::from_secs(5), executor.session().closed())

@@ -830,7 +830,14 @@ async fn watch_scope(
                         };
                         ScopeUpdate::Changes(next, changes)
                     }
-                    WatchUpdate::Reset { snapshot, .. } => ScopeUpdate::Reset(snapshot),
+                    WatchUpdate::Reset { cursor, snapshot } => {
+                        if cursor.ref_hash() != snapshot.ref_hash() {
+                            return Err(Error::Projection(
+                                "scope reset cursor differs from snapshot",
+                            ));
+                        }
+                        ScopeUpdate::Reset(snapshot)
+                    }
                 };
                 check_head_advance(snapshot.head(), update.snapshot().head())?;
                 snapshot = Arc::clone(update.snapshot());
@@ -893,7 +900,7 @@ async fn watch_snapshot(
     hash: Option<RefHash>,
 ) -> Result<Option<Arc<ScopeSnapshot>>> {
     // RefWatch reads its in-memory journal without performing pack I/O.
-    while let Some(Some(update)) = refs.recv_update().now_or_never() {
+    while let Some(Some(update)) = refs.recv().now_or_never() {
         match update {
             RefWatchUpdate::Head(head) if Some(head.hash().map_err(StoreError::from)?) == hash => {
                 check_head_advance(previous.head(), Some(&head))?;
@@ -908,7 +915,7 @@ async fn watch_snapshot(
                 };
             }
             RefWatchUpdate::Head(_) => {}
-            RefWatchUpdate::Reset => break,
+            RefWatchUpdate::Resync { .. } => break,
         }
     }
     Ok(None)

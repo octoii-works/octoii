@@ -7,9 +7,7 @@ use octoii_ui_core::{MessagePreview, live::ThreadLiveHub};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::chip;
-use octara_markdown::{
-    DocumentStore, ParseOptions, StreamingOptions, markdown, markdown_block, markdown_stream,
-};
+use octara_markdown::{DocumentStore, ParseOptions, markdown, markdown_block};
 use octoii_core::{
     agent::{MessagePart, ThreadEvent},
     llm::InputContent,
@@ -26,6 +24,7 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
+    selection::{ReplyItem, ReplySource},
     theme::WELL,
 };
 
@@ -36,28 +35,23 @@ pub(super) fn entry(
     key: &super::viewport::BlockKey,
     source: RowSignal<TimelineRow>,
 ) -> El {
+    let item = match key.0.entry {
+        Entry::History(seq) => ReplyItem::Event(seq),
+        Entry::Assistant(id) => ReplyItem::Assistant(id),
+        Entry::LiveTools | Entry::Footer => unreachable!("viewport-owned row"),
+    };
+    if key.1 > 0 {
+        return reply_block(b, thread, item, key.1, source);
+    }
+    if matches!(item, ReplyItem::Assistant(_))
+        || b.read(|r| {
+            r.try_with(source, |row| matches!(row, TimelineRow::Thought { .. }))
+                .unwrap_or(false)
+        })
+    {
+        return thought(b, item, source);
+    }
     match &key.0.entry {
-        Entry::History(seq) if key.1 > 0 => {
-            let id = if key.1 == 1 {
-                format!("thread-row-{seq}")
-            } else {
-                format!("thread-block-{seq}-{}", key.1)
-            };
-            let mut block = reply_block(b, thread, Some(*seq), source).pb(SPACE_2);
-            if key.1 == 1 {
-                block = block.test_id(format!("assistant-message-{seq}"));
-            }
-            col().w(rel(1.0)).min_w(0.0).test_id(id).child(block)
-        }
-        Entry::Live(index) => {
-            reply_block(b, thread, None, source)
-                .pb(SPACE_2)
-                .test_id(if *index == 0 {
-                    "live-text".into()
-                } else {
-                    format!("live-block-{index}")
-                })
-        }
         Entry::History(seq) => {
             let thread = Arc::clone(thread);
             let seq = *seq;
@@ -66,17 +60,8 @@ pub(super) fn entry(
                 Event(EventRow),
                 Work,
             }
-            let reasoning = b.read(|r| {
-                r.try_with(source, |row| matches!(row, TimelineRow::Event(event)
-                    if matches!(event.0.as_ref(), ThreadEvent::AssistantTurn(reply) if !reply.text.is_empty())))
-                    .unwrap_or(false)
-            });
             col()
-                .test_id(if reasoning {
-                    format!("thread-thought-{seq}")
-                } else {
-                    format!("thread-row-{seq}")
-                })
+                .test_id(format!("thread-row-{seq}"))
                 .w(rel(1.0))
                 .min_w(0.0)
                 .pb(SPACE_4)
@@ -97,29 +82,121 @@ pub(super) fn entry(
                     },
                 ))
         }
-        Entry::LiveStatus | Entry::Footer => unreachable!("viewport-owned row"),
+        _ => unreachable!("assistant and viewport rows are handled separately"),
     }
 }
 
-fn reply_block(
+pub(super) fn reply_block(
     b: &mut BuildCx<'_>,
     thread: &Arc<str>,
-    sequence: Option<u64>,
+    item: ReplyItem,
+    part: usize,
     source: RowSignal<TimelineRow>,
 ) -> El {
-    b.provide(crate::selection::ReplySource {
+    b.provide(ReplySource {
         thread: thread.clone(),
-        sequence,
+        item,
     });
-    markdown_block(b, move |r| {
-        r.try_with(source, |row| {
-            let TimelineRow::Markdown(block) = row else {
-                return None;
-            };
-            Some(block.clone())
+    let sequence = move |r: &mut ReadCx<'_>| {
+        r.try_with(source, |row| match row {
+            TimelineRow::Markdown { sequence, .. } => *sequence,
+            _ => None,
+        })
+        .flatten()
+    };
+    let mut block = markdown_block(b, move |r| {
+        r.try_with(source, |row| match row {
+            TimelineRow::Markdown { block, .. } => Some(block.clone()),
+            _ => None,
         })
         .flatten()
     })
+    .pb(SPACE_2);
+    if part == 1 {
+        block = block.test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
+            sequence(r).map_or_else(
+                || "live-message".into(),
+                |seq| format!("assistant-message-{seq}").into(),
+            )
+        });
+    }
+    col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
+            match (sequence(r), part) {
+                (Some(seq), 1) => format!("thread-row-{seq}").into(),
+                (Some(seq), _) => format!("thread-block-{seq}-{part}").into(),
+                (None, 1) => "live-text".into(),
+                (None, _) => format!("live-block-{}", part - 1).into(),
+            }
+        })
+        .child(block)
+}
+
+fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>) -> El {
+    let open = b.signal(false);
+    let id = match item {
+        ReplyItem::Event(seq) => format!("reasoning-{seq}"),
+        ReplyItem::Assistant(id) => format!("reasoning-item-{}", id.0),
+    };
+    col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .pb(SPACE_4)
+        .test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
+            r.try_with(source, |row| match row {
+                TimelineRow::Thought {
+                    sequence: Some(seq),
+                    has_text: true,
+                    ..
+                } => format!("thread-thought-{seq}").into(),
+                TimelineRow::Thought {
+                    sequence: Some(seq),
+                    ..
+                } => format!("thread-row-{seq}").into(),
+                _ => "thread-live".into(),
+            })
+            .unwrap_or_else(|| "thread-live".into())
+        })
+        .child(disclosure_row(
+            b,
+            &id,
+            open.into(),
+            work_label(
+                icons::BRAIN,
+                ColorToken::TextMuted,
+                move |r: &mut ReadCx<'_>| {
+                    if r.try_with(source, |row| {
+                        matches!(
+                            row,
+                            TimelineRow::Thought {
+                                sequence: Some(_),
+                                ..
+                            }
+                        )
+                    })
+                    .unwrap_or(false)
+                    {
+                        "Thought"
+                    } else {
+                        "Thinking"
+                    }
+                },
+            ),
+            move |b| {
+                disclosure_branch(
+                    markdown(b, move |r: &mut ReadCx<'_>| {
+                        r.try_with(source, |row| match row {
+                            TimelineRow::Thought { text, .. } => text.to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default()
+                    })
+                    .text_color(ColorToken::TextMuted),
+                )
+            },
+        ))
 }
 
 fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event: &EventRow) -> El {
@@ -137,19 +214,6 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                     cards::reference_chip(b, app, thread, seq, index, reference)
                 }
             })),
-        ThreadEvent::AssistantTurn(reply) => {
-            let reasoning = reply.reasoning.clone().unwrap_or_default();
-            let open = b.signal(false);
-            disclosure_row(
-                b,
-                &format!("reasoning-{seq}"),
-                open.into(),
-                work_label(icons::BRAIN, ColorToken::TextMuted, "Thought"),
-                move |b| {
-                    disclosure_branch(markdown(b, &reasoning).text_color(ColorToken::TextMuted))
-                },
-            )
-        }
         ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => row()
             .w(rel(1.0))
             .min_w(0.0)
@@ -223,7 +287,9 @@ fn user_content(b: &mut BuildCx<'_>, content: &InputContent) -> El {
             .rounded(RADIUS_LG)
             .px(14.0)
             .py(SPACE_2),
-        content => chip(attachment_name(content)).align_self(AlignItems::End),
+        content => chip(attachment_name(content))
+            .align_self(AlignItems::End)
+            .build(b),
     }
 }
 
@@ -267,7 +333,8 @@ fn provisional(
                             .clone()
                             .unwrap_or_else(|| format!("View {}", reference.view_id)),
                     )
-                    .align_self(AlignItems::End),
+                    .align_self(AlignItems::End)
+                    .build(b),
                 }
             }))
             .children(
@@ -299,7 +366,7 @@ pub(crate) fn attachment_name(content: &InputContent) -> String {
 }
 
 pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
-    if let TimelineRow::Markdown(block) = row {
+    if let TimelineRow::Markdown { block, .. } = row {
         let text = block.row_text();
         return VirtualRowText {
             plain: text.text,
@@ -327,7 +394,6 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
-            ThreadEvent::AssistantTurn(_) => "Thought".to_owned(),
             ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => {
                 summary.clone()
             }
@@ -342,7 +408,11 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
             _ => String::new(),
         },
         TimelineRow::Work(calls) => work::stretch_title(&calls.0),
-        TimelineRow::Markdown(_) | TimelineRow::LiveStatus | TimelineRow::Footer => String::new(),
+        TimelineRow::Thought {
+            sequence: Some(_), ..
+        } => "Thought".to_owned(),
+        TimelineRow::Thought { .. } => "Thinking".to_owned(),
+        _ => String::new(),
     };
     VirtualRowText { plain, markdown }
 }
@@ -353,37 +423,13 @@ fn markdown_copy(source: &str) -> String {
     document.row_text().text
 }
 
-pub(super) fn live_status(live: ThreadLiveHub) -> El {
-    let options = StreamingOptions::default();
+pub(super) fn live_tools(live: ThreadLiveHub) -> El {
     col()
-        .test_id("thread-live")
+        .test_id("thread-live-tools")
         .w(rel(1.0))
         .pb(SPACE_4)
         .gap(SPACE_2)
         .min_w(0.0)
-        .child(show(
-            move |r| r.get(live.has_reasoning) && !r.get(live.reasoning_finished),
-            move |b| {
-                let open = b.signal(false);
-                disclosure_row(
-                    b,
-                    "live-reasoning",
-                    open.into(),
-                    work_label(icons::BRAIN, ColorToken::Accent, "Thinking"),
-                    move |b| {
-                        disclosure_branch(
-                            markdown_stream(
-                                b,
-                                live.reasoning_buffer,
-                                live.reasoning_finished.read_only(),
-                                options,
-                            )
-                            .text_color(ColorToken::TextMuted),
-                        )
-                    },
-                )
-            },
-        ))
         .child(each(live.tools, move |_, id, status| {
             row()
                 .test_id(format!("live-call-{id}"))

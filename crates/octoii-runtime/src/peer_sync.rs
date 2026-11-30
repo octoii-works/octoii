@@ -10,10 +10,11 @@ use siphon_store::{DeviceId, DeviceRoster, Permission, PersonalVerifier, ScopeId
 use crate::{EXEC_ALPN, Error, Result};
 pub use siphon_node::transport::{SYNC_ALPN, SYNC_BULK_ALPN};
 
+mod live;
 mod transfer;
 mod wire;
 pub use wire::PeerSyncInbox;
-pub(crate) use wire::{SyncScopes, sync_peer};
+pub(crate) use wire::{PeerSyncRoutes, SyncScopes, sync_peer};
 
 pub fn keypair(key: &SigningKey) -> Keypair {
     Keypair::from_bytes(key.to_bytes())
@@ -156,13 +157,14 @@ impl crate::LocalProfile {
     ) -> Result<std::collections::HashSet<siphon_store::ChunkId>> {
         self.peer_roster_history(id)?;
         let scope = self.scope(id)?;
+        let authority = self.scope_authority(id)?;
         let reader = scope.reader();
         let epoch = reader.chunks().begin_gc()?;
         let mut ids = std::collections::HashSet::new();
         for head in epoch.heads().iter().filter(|head| head.scope_id == id) {
             ids.extend(reader.reachable_retained_head_ids(head, usize::MAX).await?);
             let snapshot = reader.snapshot_at(Some(head.clone())).await?;
-            transfer::mark_blobs(self, &scope, &snapshot, &mut ids).await?;
+            transfer::mark_blobs(&authority, &scope, &snapshot, &mut ids).await?;
         }
         Ok(ids)
     }

@@ -8,6 +8,7 @@ description = "Octoii always-on headless execution node and RemoteExec host."
 
 [features]
 control-plane = ["dep:octoii-durable", "dep:siphon-octoii-bridge"]
+test-support = []
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -48,6 +49,11 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSString"] }
 
 [dev-dependencies]
 http = "1"

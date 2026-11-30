@@ -55,8 +55,8 @@ impl ThreadArchive {
         let archived = match archive_events(scope, through + 1, epoch, clock.now_ms()).await {
             Ok(Some(receipt)) => receipt.segment.end_seq,
             Ok(None) => through,
-            Err(DurableError::Db(DbError::Conflict)) => return Ok(ArchiveWork::Pending),
-            Err(DurableError::EpochFenced) => return Ok(ArchiveWork::Idle),
+            Err(DurableError::Db(DbError::Conflict(_))) => return Ok(ArchiveWork::Pending),
+            Err(DurableError::EpochFenced(_)) => return Ok(ArchiveWork::Idle),
             Err(error) => return Err(error.into()),
         };
         self.archived_through = archived;

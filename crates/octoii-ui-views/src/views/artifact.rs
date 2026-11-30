@@ -2,8 +2,8 @@
 
 use std::{fmt, sync::Arc};
 
-use octara::{prelude::*, runtime::task::AsyncMemo};
-use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button, separator};
+use octara::prelude::*;
+use octara_kit::{button, separator};
 use octoii_core::view::{ArtifactEntry, ArtifactManifest, ViewAnchor, ViewEvidence, ViewKind};
 use octoii_ui_core::{
     App,
@@ -252,7 +252,9 @@ fn artifact_files(
                                     )
                                     .child(spacer())
                                     .child(
-                                        button("Add reference", ControlSize::Sm, Variant::Ghost)
+                                        button("Add reference")
+                                            .sm()
+                                            .ghost()
                                             .test_id("panel-artifact-reference")
                                             .on_press(move |w| {
                                                 owner.stage(
@@ -330,7 +332,7 @@ fn artifact_query(
     thread: &str,
     artifact: &str,
     path: &str,
-) -> AsyncMemo<Arc<Vec<u8>>> {
+) -> Resource<Arc<Vec<u8>>> {
     let thread = Arc::<str>::from(thread);
     let artifact = Arc::<str>::from(artifact);
     let path = Arc::<str>::from(path);

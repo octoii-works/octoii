@@ -73,7 +73,6 @@ pub struct WorkspaceTools {
     pub directory: Option<PathBuf>,
     pub host: DeviceId,
     pub remote_host: Option<DeviceId>,
-    pub shell_capture: Option<octoii_ext_std::ShellCapture>,
     pub sandbox: Sandbox,
 }
 /// An embedder supplies execution capabilities. The runtime has no OS sandbox host.
@@ -306,11 +305,6 @@ impl Node {
         )));
         let tools = if let Some(executor) = workspace.unrestricted_executor {
             tools.with_unrestricted_executor(executor)
-        } else {
-            tools
-        };
-        let tools = if let Some(capture) = workspace.shell_capture {
-            tools.with_shell_capture(capture)?
         } else {
             tools
         };
@@ -584,11 +578,6 @@ pub(crate) mod tests {
                     None => None,
                 };
                 let root = prepared.map(Path::to_path_buf).or(root);
-                let capture = if root.is_some() {
-                    Some(octoii_ext_std::ShellCapture::new().map_err(|e| e.to_string())?)
-                } else {
-                    None
-                };
                 let executor = || {
                     LocalExecutor::new(
                         PathPolicy::new(root.iter().cloned()).unwrap(),
@@ -601,7 +590,6 @@ pub(crate) mod tests {
                     directory: root,
                     host: profile.device_id(),
                     remote_host: None,
-                    shell_capture: capture,
                     sandbox: self.sandbox,
                 })
             })

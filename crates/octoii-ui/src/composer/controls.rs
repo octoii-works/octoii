@@ -3,8 +3,8 @@ use std::sync::Arc;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, PopupOptions, combobox,
-    headless::{Choice, ComboboxState, Selection},
+    ButtonVariant, PopupOptions, combobox,
+    headless::{Choice, ComboboxState, SelectionModel},
     popover,
 };
 use octoii_client::workspace::DiffScope;
@@ -82,7 +82,8 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
         split_model_id(&id).1.to_owned()
     });
     scope("Combobox[composer-model]", move |b| {
-        let state = ComboboxState::new(b, choices, Selection::Single(selected));
+        let selection = SelectionModel::single(b, selected);
+        let state = ComboboxState::new(b, choices, selection);
         let trigger = picker_trigger(None, label, ButtonVariant::Ghost)
             .test_id("composer-model")
             .label("Model")
@@ -263,16 +264,16 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
         .shrink(0.0)
         .text_color(ColorToken::TextMuted)
         .a11y_hidden();
-    popover(
-        b,
-        "composer-effort",
-        open.into(),
-        picker_popup().placement(Placement::ABOVE.fit(true)),
-        picker_trigger(Some(brain), label, ButtonVariant::Ghost)
-            .label(hint)
-            .tooltip(hint)
-            .a11y_value(label),
-        move |_| {
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("composer-effort")
+        .popup(picker_popup().placement(Placement::ABOVE.fit(true)))
+        .trigger(
+            picker_trigger(Some(brain), label, ButtonVariant::Ghost)
+                .label(hint)
+                .tooltip(hint)
+                .a11y_value(label),
+        )
+        .content(move |_| {
             col().children(
                 [
                     ReasoningEffort::Low,
@@ -295,8 +296,8 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
                         })
                 }),
             )
-        },
-    )
+        })
+        .build(b)
 }
 
 fn effort_label(effort: ReasoningEffort) -> &'static str {
@@ -326,13 +327,11 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
         .label("Permission mode")
         .tooltip("Permission mode")
         .a11y_value(label);
-    popover(
-        b,
-        "composer-mode",
-        open.into(),
-        picker_popup().placement(Placement::ABOVE.fit(true)),
-        trigger,
-        move |_| {
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("composer-mode")
+        .popup(picker_popup().placement(Placement::ABOVE.fit(true)))
+        .trigger(trigger)
+        .content(move |_| {
             col().children(
                 [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
                     .into_iter()
@@ -349,8 +348,8 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
                             })
                     }),
             )
-        },
-    )
+        })
+        .build(b)
 }
 
 fn mode_tone(mode: Mode) -> ColorToken {
@@ -392,15 +391,13 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         move |r| Some(r.get(app.composer.workspace).unwrap_or_default()),
         move |w, choice| w.set(app.composer.workspace, choice.filter(|id| !id.is_empty())),
     );
-    combobox(
-        "new-thread-workspace",
-        "Project or workspace",
-        Selection::Single(selected),
-        choices,
-        ComboboxOptions::default()
-            .placeholder("Search workspaces…")
-            .popup(picker_popup().width(320.0)),
-        move |label| {
+    let selection = SelectionModel::single(b, selected);
+    combobox(ComboboxState::new(b, choices, selection))
+        .test_id("new-thread-workspace")
+        .label("Project or workspace")
+        .placeholder("Search workspaces…")
+        .popup(picker_popup().width(320.0))
+        .trigger(move |label| {
             let folder = icon(icons::FOLDER.into())
                 .size(12.5)
                 .shrink(0.0)
@@ -410,9 +407,10 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
                 .max_w(320.0)
                 .px(SPACE_2)
                 .text_size(12.5)
-        },
-        choice_details(selected),
-    )
+        })
+        .render(choice_details(selected))
+        .build(b)
+        .into_view()
 }
 
 pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
@@ -473,19 +471,19 @@ fn toolbar_popup() -> PopupOptions {
 
 fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) -> El {
     let open = b.signal(false);
-    popover(
-        b,
-        "composer-hosts",
-        open.into(),
-        toolbar_popup(),
-        picker_trigger(
-            Some(icon(icons::MONITOR.into()).size(12.0).a11y_hidden()),
-            environment,
-            ButtonVariant::Ghost,
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("composer-hosts")
+        .popup(toolbar_popup())
+        .trigger(
+            picker_trigger(
+                Some(icon(icons::MONITOR.into()).size(12.0).a11y_hidden()),
+                environment,
+                ButtonVariant::Ghost,
+            )
+            .text_size(11.5)
+            .label("New thread in workspace"),
         )
-        .text_size(11.5)
-        .label("New thread in workspace"),
-        move |b| {
+        .content(move |b| {
             let choices = b.derive_list(move |r| {
                 let local = app.local_device(r);
                 r.with(app.data.catalog, |catalog| {
@@ -515,27 +513,27 @@ fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) 
                         app.begin_new_in(w, id.clone());
                     })
                 }))
-        },
-    )
+        })
+        .build(b)
 }
 
 fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&str>) -> El {
     let open = b.signal(false);
     let thread = thread.to_owned();
-    popover(
-        b,
-        "composer-branches",
-        open.into(),
-        toolbar_popup(),
-        picker_trigger(
-            Some(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden()),
-            branch.unwrap_or("Branch").to_owned(),
-            ButtonVariant::Ghost,
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("composer-branches")
+        .popup(toolbar_popup())
+        .trigger(
+            picker_trigger(
+                Some(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden()),
+                branch.unwrap_or("Branch").to_owned(),
+                ButtonVariant::Ghost,
+            )
+            .text_size(11.5)
+            .max_w(140.0)
+            .label("Switch branch"),
         )
-        .text_size(11.5)
-        .max_w(140.0)
-        .label("Switch branch"),
-        move |b| {
+        .content(move |b| {
             let branches = b.signal(None::<Vec<String>>);
             let id = thread.clone();
             b.spawn("List git branches", move |task| async move {
@@ -604,6 +602,6 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
                             );
                         })
                 }))
-        },
-    )
+        })
+        .build(b)
 }

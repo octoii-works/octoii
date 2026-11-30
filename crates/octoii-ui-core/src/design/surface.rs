@@ -2,22 +2,18 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, Size as ControlSize,
-    parts::{button_part, popup_surface},
-    separator,
-};
+use octara_kit::{ButtonVariant, Separator, button, separator, theme::parts::popup_surface};
 
 use crate::{
     App, Section,
     design::tokens::{
-        HEADER_HEIGHT, RADIUS_COMPOSER, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_2, SPACE_3, SPACE_6,
+        HEADER_HEIGHT, RADIUS_COMPOSER, RADIUS_LG, RADIUS_SM, SPACE_2, SPACE_3, SPACE_6,
         SUB_TOOLBAR_HEIGHT,
     },
     theme::WELL,
 };
 
-pub fn hairline_divider() -> El {
+pub fn hairline_divider() -> Separator {
     separator().bg(ColorToken::Border.alpha(0.65))
 }
 
@@ -39,7 +35,7 @@ pub fn floating_card(width: f32) -> El {
         .shadow(ShadowToken::Lg)
         .border(1.0)
         .border_color(ColorToken::Border.alpha(0.75))
-        .bg(ColorToken::SurfaceElevated)
+        .glass_regular()
 }
 
 pub fn popover_frame() -> El {
@@ -52,39 +48,42 @@ pub fn popover_frame() -> El {
 pub fn popover_style() -> StylePatch {
     StylePatch::default()
         .contain_content()
-        .rounded(RADIUS_MD)
+        .glass_regular()
+        .rounded_concentric()
         .border_color(ColorToken::Border.alpha(0.8))
 }
 
 pub fn picker_trigger(leading: Option<El>, caption: impl IntoText, variant: ButtonVariant) -> El {
-    button_part(
-        row()
-            .align(AlignItems::Center)
-            .gap(4.0)
-            .children(leading)
-            .child(
-                text(caption)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
-            )
-            .child(
-                icon(icons::CHEVRON_DOWN.into())
-                    .size(10.0)
-                    .shrink(0.0)
-                    .text_color(ColorToken::TextMuted.alpha(0.55))
-                    .a11y_hidden(),
-            ),
-        ControlSize::Sm,
-        variant,
-    )
-    .min_w(0.0)
-    .h(26.0)
-    .px(6.0)
-    .rounded(RADIUS_SM)
-    .text_weight(450)
-    .text_size(12.0)
-    .text_color(ColorToken::Text)
+    button("")
+        .sm()
+        .variant(variant)
+        .build()
+        .child(
+            row()
+                .align(AlignItems::Center)
+                .gap(4.0)
+                .children(leading)
+                .child(
+                    text(caption)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(
+                    icon(icons::CHEVRON_DOWN.into())
+                        .size(10.0)
+                        .shrink(0.0)
+                        .text_color(ColorToken::TextMuted.alpha(0.55))
+                        .a11y_hidden(),
+                ),
+        )
+        .min_w(0.0)
+        .h(26.0)
+        .px(6.0)
+        .rounded(RADIUS_SM)
+        .text_weight(450)
+        .text_size(12.0)
+        .text_color(ColorToken::Text)
 }
 
 pub fn toolbar_bar() -> El {
@@ -139,17 +138,19 @@ pub fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
                         .pr(SPACE_6 + chrome.right)
                 })
                 .child(
-                    button_part(
-                        row()
-                            .align(AlignItems::Center)
-                            .gap(SPACE_2)
-                            .child(icon(icons::ARROW_LEFT.into()).size(14.0).a11y_hidden())
-                            .child(text("Back").text_size(13.0)),
-                        ControlSize::Sm,
-                        ButtonVariant::Ghost,
-                    )
-                    .text_color(ColorToken::TextMuted)
-                    .on_press(move |w| app.navigate(w, Section::Thread)),
+                    button("")
+                        .sm()
+                        .ghost()
+                        .build()
+                        .child(
+                            row()
+                                .align(AlignItems::Center)
+                                .gap(SPACE_2)
+                                .child(icon(icons::ARROW_LEFT.into()).size(14.0).a11y_hidden())
+                                .child(text("Back").text_size(13.0)),
+                        )
+                        .text_color(ColorToken::TextMuted)
+                        .on_press(move |w| app.navigate(w, Section::Thread)),
                 )
                 .child(
                     text(title)

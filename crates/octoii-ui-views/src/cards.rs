@@ -2,10 +2,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, headless::DisclosureState, icon_button,
-    parts::button_part, popover,
-};
+use octara_kit::{PopoverState, button, headless::DisclosureState, icon_button, popover};
 use octoii_core::view::{
     DurableView, SurfaceContent, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef,
     ViewTarget,
@@ -142,7 +139,7 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                                 .text_color(ColorToken::TextMuted)
                         });
                         disclosure.button(
-                            button_part(
+                            views::selectable_row(
                                 row()
                                     .w(rel(1.0))
                                     .min_w(0.0)
@@ -153,8 +150,6 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                                     .children(subtitle)
                                     .child(spacer())
                                     .child(disclosure_chevron(disclosure)),
-                                Size::Sm,
-                                ButtonVariant::Ghost,
                             )
                             .test_id(trigger_id.clone())
                             .label(header.title.clone())
@@ -166,7 +161,8 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                     },
                 ))
                 .child(
-                    icon_button(icons::PANEL_RIGHT, "Open in panel")
+                    icon_button(icons::PANEL_RIGHT)
+                        .label("Open in panel")
                         .test_id(format!("thread-view-panel-{id}"))
                         .shrink(0.0)
                         .on_press(move |w| {
@@ -209,27 +205,16 @@ pub fn panel_action(
     id: impl Into<String>,
     open: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
-    button_part(
-        row()
-            .align(AlignItems::Center)
-            .gap(SPACE_1)
-            .child(
-                text(caption)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
-            )
-            .child(
-                icon(icons::ARROW_UP_RIGHT.into())
-                    .size(12.0)
-                    .shrink(0.0)
-                    .a11y_hidden(),
-            ),
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .test_id(id.into())
-    .label(caption)
-    .on_press(open)
+    button(caption)
+        .sm()
+        .ghost()
+        .style_content(|style| style.gap(SPACE_1))
+        .style_label(|style| style.max_lines(1).text_overflow(TextOverflow::Ellipsis))
+        .trailing(icon(icons::ARROW_UP_RIGHT.into()).size(12.0).shrink(0.0))
+        .test_id(id.into())
+        .label(caption)
+        .on_press(open)
+        .build()
 }
 
 fn preview_body(content: El) -> El {
@@ -306,7 +291,8 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                             },
                         ))
                         .child(
-                            icon_button(icons::X, "Close preview (Esc)")
+                            icon_button(icons::X)
+                                .label("Close preview (Esc)")
                                 .test_id("thread-inline-peek-close")
                                 .shrink(0.0)
                                 .on_press(move |w| w.set(peek, None)),
@@ -352,13 +338,17 @@ pub fn reference_chip(
         .note
         .clone()
         .unwrap_or_else(|| format!("View {}", reference.view_id));
-    popover(
-        b,
-        &format!("message-view-ref-{seq}-{index}"),
-        open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.fit(true)),
-        button(title, Size::Sm, ButtonVariant::Ghost).align_self(AlignItems::End),
-        move |b| {
+    popover(PopoverState::new(b, open))
+        .test_id(format!("message-view-ref-{seq}-{index}"))
+        .placement(Placement::ABOVE.fit(true))
+        .trigger(
+            button(title)
+                .sm()
+                .ghost()
+                .align_self(AlignItems::End)
+                .build(),
+        )
+        .content(move |b| {
             if let Some(excerpt) = octoii_ui_core::prose::reply_excerpt(&reference) {
                 return preview_body(text(excerpt).text_wrap(TextWrap::Words))
                     .w(320.0)
@@ -399,8 +389,8 @@ pub fn reference_chip(
                     })
                     .align_self(AlignItems::Start),
                 )
-        },
-    )
+        })
+        .build(b)
 }
 
 fn reference_preview(b: &mut BuildCx<'_>, app: App, thread: &str, reference: &ViewRef) -> El {

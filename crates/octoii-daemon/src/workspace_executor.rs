@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use octoii_ext_std::ShellCapture;
 use siphon_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, LocalExecutor, PtyControl, PtyProcess,
     PtyReader, PtySize,
@@ -21,7 +20,6 @@ pub(crate) struct HostWorkspace {
     pub directory: Option<PathBuf>,
     pub host: DeviceId,
     pub remote_host: Option<DeviceId>,
-    pub shell_capture: Option<ShellCapture>,
 }
 
 impl HostWorkspace {
@@ -38,7 +36,6 @@ impl HostWorkspace {
                 directory: None,
                 host: local,
                 remote_host: None,
-                shell_capture: None,
             });
         };
         let workspace = profile.workspace(id).await?;
@@ -50,16 +47,11 @@ impl HostWorkspace {
                 Some(path) => path.to_path_buf(),
                 None => profile.workspace_root(id).await?,
             };
-            let capture = ShellCapture::new()?;
             Ok(Self {
-                executor: WorkspaceExecutor::Local(sandbox::executor_with_capture(
-                    &directory,
-                    capture.root(),
-                )?),
+                executor: WorkspaceExecutor::Local(sandbox::executor(Some(&directory))?),
                 directory: Some(directory),
                 host: local,
                 remote_host: None,
-                shell_capture: Some(capture),
             })
         } else {
             let directory = remote_workspace_root(checkout)?;
@@ -70,11 +62,12 @@ impl HostWorkspace {
                 directory: Some(directory),
                 host,
                 remote_host,
-                shell_capture: None,
             })
         }
     }
 }
+
+use siphon_sandbox::remote::{ManagedLaunch, ProcessOutput};
 
 impl Executor for WorkspaceExecutor {
     type Process = Box<dyn ChildProcess + Send>;
@@ -84,8 +77,21 @@ impl Executor for WorkspaceExecutor {
     async fn spawn_cmd(&self, command: CommandSpec) -> siphon_sandbox::Result<Self::Process> {
         match self {
             Self::Local(executor) => Ok(Box::new(executor.spawn_cmd(command).await?)),
-            Self::Remote(workspace) => Ok(Box::new(
-                workspace.connect().await?.spawn_cmd(command).await?,
+            Self::Remote(_) => Err(siphon_sandbox::SandboxError::Unsupported(
+                "remote commands require managed execution",
+            )),
+        }
+    }
+
+    async fn spawn_managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> siphon_sandbox::Result<Self::Process> {
+        match self {
+            Self::Local(executor) => Ok(Box::new(executor.spawn_managed(launch, output).await?)),
+            Self::Remote(_) => Err(siphon_sandbox::SandboxError::Unsupported(
+                "remote managed launch requires host authorization",
             )),
         }
     }
@@ -154,7 +160,6 @@ mod tests {
     use octoii_ext_std::ToolServices;
     use serde_json::json;
     use siphon_durable::EffectId;
-    use siphon_sandbox::SandboxError;
 
     use super::*;
     use octoii_client::NewThread;
@@ -185,18 +190,8 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(tools.executor, WorkspaceExecutor::Local(_)));
-        let capture = tools.shell_capture.unwrap();
-        assert!(matches!(
-            tools
-                .executor
-                .read_file(&capture.root().join("outside.txt"))
-                .await,
-            Err(SandboxError::Denied(_)),
-        ));
         let scope = Rc::new(profile.scope(thread.scope_id).unwrap());
-        let tools = ToolServices::new(tools.executor, tools.directory, scope, Rc::new(|| 0), None)
-            .with_shell_capture(capture)
-            .unwrap();
+        let tools = ToolServices::new(tools.executor, tools.directory, scope, Rc::new(|| 0), None);
         let mut registrar = Registrar::default();
         tools.register_standard(&mut registrar).unwrap();
         let input = ToolEffectInput {

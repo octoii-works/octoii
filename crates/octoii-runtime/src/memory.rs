@@ -82,13 +82,13 @@ impl ProfileMemory {
                             body: body.clone(),
                             updated_hlc: at,
                         })?,
-                    );
+                    )?;
                 }
-                SkillChange::Delete => tx.delete(key.clone()),
+                SkillChange::Delete => tx.delete(key.clone())?,
             }
             match scope.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -142,10 +142,10 @@ impl MemoryHost for ProfileMemory {
                             body: body.into(),
                             updated_hlc: at,
                         })?,
-                    );
+                    )?;
                     match scope.commit(tx, at, Durability::FullSync).await {
                         Ok(_) => return Ok::<(), crate::Error>(()),
-                        Err(siphon_db::DbError::Conflict) => continue,
+                        Err(siphon_db::DbError::Conflict(_)) => continue,
                         Err(e) => return Err(e.into()),
                     }
                 }

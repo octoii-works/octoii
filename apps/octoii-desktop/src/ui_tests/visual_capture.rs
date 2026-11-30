@@ -15,7 +15,8 @@ impl Ui {
     }
 
     fn capture_png(&mut self, path: &Path) {
-        self.driver.app_mut().runtime_mut().settle().unwrap();
+        let ready = self.driver.app().runtime().now() + Duration::from_millis(300);
+        self.driver.advance_to(ready).unwrap();
         self.audit(path.file_name().unwrap().to_str().unwrap());
         let receipt = self.execute(AgentCommand::Capture {
             source: octara::model::capture::CaptureSource::Painted,
@@ -88,7 +89,7 @@ fn returned_view_id(value: &Value) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "visual parity capture harness; run with OCTOII_CAPTURE_DIR=... -- --ignored"]
+#[ignore = "capture fixtures with RUST_MIN_STACK=16777216 and OCTOII_CAPTURE_DIR set"]
 async fn capture_v2_screens() {
     let out_dir = PathBuf::from(
         std::env::var("OCTOII_CAPTURE_DIR").expect("set OCTOII_CAPTURE_DIR to save PNGs"),
@@ -267,9 +268,12 @@ async fn capture_v2_screens() {
         ui.wait_for_title("Approve LaunchAgent migration").await;
         ui.wait_for_model(&model).await;
         ui.send("Run workspace verification in the fixture").await;
-        ui.wait_for_node("ask-dock").await;
+        ui.wait_for_node("approval-open-security").await;
         assert!(has_text(&ui.snapshot(), "Waiting for you"));
+        ui.press("approval-open-security");
+        assert!(ui.has("ask-dock"));
         ui.capture_png(&out_dir.join("03-v2-ask-dock-dark.png"));
+        ui.press("security-close");
 
         ui.press(&sidebar_id(&main_thread));
         ui.wait_for_title("Resident daemon UDS + TokioPackReader")

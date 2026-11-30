@@ -220,7 +220,7 @@ impl HubSession {
         request.sign(&self.credential.signer)?;
         let message = encode(&request)?;
         let response = connection.exchange(message).await?;
-        Ok(HubReply::decode(&response, nonce)?)
+        HubReply::decode(&response, nonce)
     }
 }
 

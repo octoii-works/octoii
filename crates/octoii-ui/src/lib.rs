@@ -17,11 +17,11 @@ use octoii_client::RuntimeHandle;
 use theme::{ThemeSettings, ThemeVariant};
 
 pub use composer::DraftCarets;
-use octoii_ui_core::{App, Section, bridge, design, prose};
 pub use octoii_ui_core::{
-    BrowserSnapshotCallback, PlatformBridge, ThreadNotification, ThreadNotificationKind,
+    App, BrowserSnapshotCallback, PlatformBridge, ThreadNotification, ThreadNotificationKind,
     WorkspaceDestination, theme,
 };
+use octoii_ui_core::{Section, bridge, design, prose};
 use octoii_ui_settings::{automations, settings};
 use octoii_ui_views::{cards, panel, views};
 pub use selection::{set_window_active, sync_reply_selection};

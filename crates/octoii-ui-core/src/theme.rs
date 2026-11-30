@@ -6,8 +6,9 @@ use std::{
 };
 
 use octara::prelude::{
-    BoxShadow, Breakpoint, Color, ColorToken, FontSizeToken, RadiusToken, ShadowToken, Store,
-    TextScale, Theme, VibrancyMaterial, WindowMaterial, contrast, rgb,
+    BoxShadow, Breakpoint, Color, ColorScheme, ColorToken, Curve, Density, FontSizeToken, Motion,
+    MotionToken, OklchColor, RadiusToken, ShadowToken, Spring, Store, TextScale, Theme, ThemePack,
+    ThemePatch, ThemeTokenOverlay, VibrancyMaterial, WindowMaterial, oklch, rgb,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -21,7 +22,19 @@ pub const MIN_FONT_SIZE: u16 = 8;
 pub const MAX_FONT_SIZE: u16 = 32;
 const DEFAULT_UI_FONT_SIZE: u16 = 13;
 
-const CUSTOM: [ColorToken; 5] = [SIDEBAR, WELL, DIFF_ADDED, DIFF_REMOVED, SKILL];
+static MOTION_TOKENS: ThemeTokenOverlay = ThemeTokenOverlay::new()
+    .with_motion(
+        MotionToken::Tactile,
+        Motion::all(Curve::Spring(Spring::SNAP)),
+    )
+    .with_motion(
+        MotionToken::Snappy,
+        Motion::all(Curve::Spring(Spring::SETTLE)),
+    )
+    .with_motion(
+        MotionToken::Smooth,
+        Motion::all(Curve::Spring(Spring::REFLOW)),
+    );
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +51,24 @@ pub enum ThemeVariant {
     #[default]
     Light,
     Dark,
+}
+
+impl From<ColorScheme> for ThemeVariant {
+    fn from(scheme: ColorScheme) -> Self {
+        match scheme {
+            ColorScheme::Light => Self::Light,
+            ColorScheme::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ThemeVariant> for ColorScheme {
+    fn from(variant: ThemeVariant) -> Self {
+        match variant {
+            ThemeVariant::Light => Self::Light,
+            ThemeVariant::Dark => Self::Dark,
+        }
+    }
 }
 
 impl AppearanceMode {
@@ -75,6 +106,14 @@ pub enum DiffMarkers {
     #[default]
     Color,
     PlusMinus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Density", rename_all = "kebab-case")]
+enum ThemeDensity {
+    Compact,
+    Default,
+    Comfortable,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -139,6 +178,8 @@ pub struct ThemeSettings {
     pub content_font_size: u16,
     #[serde(deserialize_with = "deserialize_font_size")]
     pub code_font_size: u16,
+    #[serde(with = "ThemeDensity")]
+    pub density: Density,
     pub reduce_motion: ReduceMotion,
     pub separate_modes: bool,
     pub full_width_pages: bool,
@@ -154,6 +195,7 @@ impl Default for ThemeSettings {
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             content_font_size: 14,
             code_font_size: 12,
+            density: Density::Default,
             reduce_motion: ReduceMotion::System,
             separate_modes: false,
             full_width_pages: false,
@@ -197,7 +239,17 @@ impl ThemeSettings {
     }
 
     pub fn theme(&self, system: ThemeVariant) -> Theme {
-        self.active(system).theme_with_ui_size(self.ui_font_size)
+        ThemePack::theme(self, self.appearance.variant(system).into())
+    }
+}
+
+impl ThemePack for ThemeSettings {
+    fn theme(&self, scheme: ColorScheme) -> Theme {
+        self.spec(scheme.into()).resolved_theme(
+            self.ui_font_size,
+            self.density,
+            self.reduce_motion.enabled(false),
+        )
     }
 }
 
@@ -398,149 +450,212 @@ fn deserialize_font_size<'de, D: Deserializer<'de>>(input: D) -> Result<u16, D::
 }
 
 impl CodexThemeSpec {
-    /// Customized colors should be committed only after validating them with [hex_rgb].
-    pub fn color(&self, token: ColorToken) -> Color {
-        let color = |value: &str| hex_rgb(value).expect("valid theme color");
-        let palette = &self.palette;
-        let surface = color(&palette.surface);
-        let ink = color(&palette.ink);
-        let accent = color(&palette.accent);
-        let strength = f32::from(palette.contrast.min(100)) / 100.0;
-        let dark = self.variant == ThemeVariant::Dark;
-        match token {
-            ColorToken::Background => {
-                let [red, green, blue, _] = surface.components;
-                Color::new([
-                    red,
-                    green,
-                    blue,
-                    if palette.opaque_windows { 1.0 } else { 0.96 },
-                ])
-            }
-            ColorToken::Surface => surface,
-            ColorToken::SurfaceElevated => {
-                if dark {
-                    mix(surface, ink, 0.065)
-                } else {
-                    surface
-                }
-            }
-            SIDEBAR => mix(surface, rgb(0x000000), if dark { 0.19 } else { 0.029 }),
-            WELL => mix(surface, ink, 0.04 + strength * 0.02),
-            ColorToken::SurfaceHover => mix(surface, ink, 0.055 + strength * 0.03),
-            ColorToken::SurfacePressed | ColorToken::SurfaceSelected => {
-                mix(surface, ink, 0.085 + strength * 0.05)
-            }
-            ColorToken::Border => mix(surface, ink, 0.065 + strength * 0.09),
-            ColorToken::BorderSubtle => mix(surface, ink, 0.04 + strength * 0.06),
-            ColorToken::BorderStrong => mix(surface, ink, 0.13 + strength * 0.14),
-            ColorToken::Text => ink,
-            ColorToken::TextMuted => muted_ink(surface, ink, 0.49 + strength * 0.26),
-            ColorToken::TextSubtle => mix(surface, ink, 0.38 + strength * 0.16),
-            ColorToken::Accent | ColorToken::Focus | ColorToken::Info => accent,
-            ColorToken::Selection => mix(surface, accent, if dark { 0.34 } else { 0.22 }),
-            ColorToken::AccentHover => {
-                let away_from_text = if accent_text(accent) == rgb(0xffffff) {
-                    rgb(0x000000)
-                } else {
-                    rgb(0xffffff)
-                };
-                mix(accent, away_from_text, 0.10)
-            }
-            ColorToken::AccentText => accent_text(accent),
-            ColorToken::Warning => rgb(if dark { 0xe7b969 } else { 0x8a5611 }),
-            ColorToken::Danger | DIFF_REMOVED => color(&palette.semantic_colors.diff_removed),
-            ColorToken::Success | DIFF_ADDED => color(&palette.semantic_colors.diff_added),
-            SKILL => color(&palette.semantic_colors.skill),
-            ColorToken::Custom(_) => octara::model::theme::MISSING,
-        }
-    }
-
     pub fn theme(&self) -> Theme {
-        self.theme_with_ui_size(DEFAULT_UI_FONT_SIZE)
+        self.resolved_theme(DEFAULT_UI_FONT_SIZE, Density::Default, false)
     }
 
-    pub fn theme_with_ui_size(&self, ui_font_size: u16) -> Theme {
-        let mut theme = match self.variant {
-            ThemeVariant::Light => Theme::light(),
-            ThemeVariant::Dark => Theme::dark(),
-        };
-        for token in ColorToken::BUILTIN.into_iter().chain(CUSTOM) {
-            theme = theme.color(token, self.color(token));
-        }
+    pub(crate) fn resolved_theme(
+        &self,
+        ui_font_size: u16,
+        density: Density,
+        reduced_motion: bool,
+    ) -> Theme {
+        let mut theme = self
+            .palette_theme()
+            .with_density(density)
+            .with_token_overlay(&MOTION_TOKENS);
         if let Some(font) = &self.fonts.ui {
             theme = theme.font_sans(intern_font(font));
         }
         if let Some(font) = &self.fonts.code {
             theme = theme.font_mono(intern_font(font));
         }
-        let shadow = BoxShadow::new(
-            0.0,
-            10.0,
-            Color::new([
-                0.0,
-                0.0,
-                0.0,
-                if self.variant == ThemeVariant::Dark {
-                    0.42
-                } else {
-                    0.17
-                },
-            ]),
-        )
-        .blur_radius(28.0)
-        .spread_radius(-9.0);
-        let scale = f32::from(ui_font_size) / f32::from(DEFAULT_UI_FONT_SIZE);
+
+        let shadow_opacity = match self.variant {
+            ThemeVariant::Light => 0.17,
+            ThemeVariant::Dark => 0.42,
+        };
+        let shadow = BoxShadow::new(0.0, 10.0, rgb(0x000000).with_alpha(shadow_opacity))
+            .blur_radius(28.0)
+            .spread_radius(-9.0);
+        let size = f32::from(ui_font_size);
+        let scale = size / f32::from(DEFAULT_UI_FONT_SIZE);
         let text_step = |size: f32| TextScale::new(size, (size * 1.4).round());
-        theme
+        let theme = theme
             .breakpoint(Breakpoint::Medium, 768.0)
             .radius(RadiusToken::Sm, 4.0)
             .radius(RadiusToken::Md, 8.0)
             .radius(RadiusToken::Lg, 12.0)
             .text_scale(FontSizeToken::Xs, text_step(11.0 * scale))
-            .text_scale(FontSizeToken::Sm, text_step(13.0 * scale))
-            .text_scale(FontSizeToken::Base, text_step(f32::from(ui_font_size)))
+            .text_scale(FontSizeToken::Sm, text_step(size))
+            .text_scale(FontSizeToken::Base, text_step(size))
             .line_height(1.4)
-            .shadow(ShadowToken::Lg, vec![shadow])
-    }
-}
-
-fn muted_ink(surface: Color, ink: Color, mut strength: f32) -> Color {
-    let muted = mix(surface, ink, strength);
-    if contrast(surface, muted) >= 4.5 {
-        return muted;
-    }
-    let mut readable = 1.0;
-    for _ in 0..8 {
-        let candidate = f32::midpoint(strength, readable);
-        if contrast(surface, mix(surface, ink, candidate)) >= 4.5 {
-            readable = candidate;
+            .shadow(ShadowToken::Lg, [shadow]);
+        if reduced_motion {
+            ThemePatch::default().motion_scale(0.0).resolve(&theme).0
         } else {
-            strength = candidate;
+            theme
         }
     }
-    mix(surface, ink, readable)
-}
 
-fn accent_text(accent: Color) -> Color {
-    let white = rgb(0xffffff);
-    let black = rgb(0x000000);
-    if contrast(accent, white) >= contrast(accent, black) {
-        white
-    } else {
-        black
+    fn palette_theme(&self) -> Theme {
+        use ColorToken::*;
+
+        let color = |value: &str| hex_rgb(value).expect("valid theme color");
+        let palette = &self.palette;
+        let surface = color(&palette.surface);
+        let raw_ink = color(&palette.ink);
+        let accent = color(&palette.accent);
+        let added = color(&palette.semantic_colors.diff_added);
+        let removed = color(&palette.semantic_colors.diff_removed);
+        let skill = color(&palette.semantic_colors.skill);
+        let strength = f32::from(palette.contrast.min(100)) / 100.0;
+        let ink = readable_ink(surface, raw_ink, 75.0);
+        let tint = |amount| mix(surface, ink, amount);
+        let text_tint = |amount, minimum| ink_at_contrast(surface, surface, ink, amount, minimum);
+        let dark = self.variant == ThemeVariant::Dark;
+        let base = match self.variant {
+            ThemeVariant::Light => Theme::light(),
+            ThemeVariant::Dark => Theme::dark(),
+        };
+        let theme = base
+            .color(Surface, surface)
+            .with_accent(accent.discard_alpha().convert());
+
+        let colors = [
+            (
+                Background,
+                surface.with_alpha(if palette.opaque_windows { 1.0 } else { 0.96 }),
+            ),
+            (SurfaceElevated, if dark { tint(0.065) } else { surface }),
+            (
+                SIDEBAR,
+                mix(surface, rgb(0x000000), if dark { 0.19 } else { 0.029 }),
+            ),
+            (WELL, tint(0.04 + strength * 0.02)),
+            (SurfaceHover, tint(0.055 + strength * 0.03)),
+            (SurfacePressed, tint(0.085 + strength * 0.05)),
+            (SurfaceSelected, tint(0.085 + strength * 0.05)),
+            (Border, tint(0.065 + strength * 0.09)),
+            (BorderSubtle, tint(0.04 + strength * 0.06)),
+            (BorderStrong, tint(0.13 + strength * 0.14)),
+            (Text, ink),
+            (TextMuted, text_tint(0.49 + strength * 0.26, 60.0)),
+            (TextSubtle, text_tint(0.38 + strength * 0.16, 45.0)),
+            (Focus, theme.get(Accent)),
+            (
+                Selection,
+                mix(surface, accent, if dark { 0.34 } else { 0.22 }),
+            ),
+            (Info, readable_ink(surface, accent, 60.0)),
+            (
+                Warning,
+                readable_ink(surface, rgb(if dark { 0xe7b969 } else { 0x8a5611 }), 60.0),
+            ),
+            (Danger, readable_ink(surface, removed, 60.0)),
+            (Success, readable_ink(surface, added, 60.0)),
+            (DIFF_ADDED, added),
+            (DIFF_REMOVED, removed),
+            (SKILL, skill),
+        ];
+        colors
+            .into_iter()
+            .fold(theme, |theme, (token, value)| theme.color(token, value))
     }
 }
 
-fn mix(base: Color, tint: Color, strength: f32) -> Color {
-    let [r, g, b, _] = base.components;
-    let [tr, tg, tb, _] = tint.components;
-    Color::new([
-        r + (tr - r) * strength,
-        g + (tg - g) * strength,
-        b + (tb - b) * strength,
-        1.0,
-    ])
+fn readable_ink(surface: Color, source: Color, minimum: f64) -> Color {
+    if apca_contrast(source, surface) >= minimum {
+        return source;
+    }
+    let black = rgb(0x000000);
+    let white = rgb(0xffffff);
+    let endpoint = if apca_contrast(black, surface) >= apca_contrast(white, surface) {
+        black
+    } else {
+        white
+    };
+    ink_at_contrast(surface, source, endpoint, 0.0, minimum)
+}
+
+fn ink_at_contrast(surface: Color, from: Color, to: Color, mut amount: f32, minimum: f64) -> Color {
+    let candidate = mix(from, to, amount);
+    if apca_contrast(candidate, surface) >= minimum {
+        return candidate;
+    }
+    if apca_contrast(to, surface) < minimum {
+        return to;
+    }
+    let mut passing = 1.0;
+    for _ in 0..12 {
+        let midpoint = amount.midpoint(passing);
+        if apca_contrast(mix(from, to, midpoint), surface) >= minimum {
+            passing = midpoint;
+        } else {
+            amount = midpoint;
+        }
+    }
+    mix(from, to, passing)
+}
+
+// APCA 0.0.98G-4g for sRGB surfaces. Octara uses the same metric in its accent resolver.
+fn apca_contrast(text: Color, background: Color) -> f64 {
+    let luminance = |color: Color| {
+        let weights = [0.212_672_9, 0.715_152_2, 0.072_175_0];
+        let [red, green, blue, _] = color.components;
+        let y: f64 = [red, green, blue]
+            .into_iter()
+            .zip(weights)
+            .map(|(channel, weight)| f64::from(channel).powf(2.4) * weight)
+            .sum();
+        y + (0.022 - y).max(0.0).powf(1.414)
+    };
+    let text = luminance(text);
+    let background = luminance(background);
+    if (background - text).abs() < 0.0005 {
+        return 0.0;
+    }
+    let score = 1.14
+        * if background > text {
+            background.powf(0.56) - text.powf(0.57)
+        } else {
+            text.powf(0.62) - background.powf(0.65)
+        };
+    if score < 0.1 {
+        0.0
+    } else {
+        (score - 0.027) * 100.0
+    }
+}
+
+fn mix(from: Color, to: Color, amount: f32) -> Color {
+    // Preserve exact source bytes at the endpoints of the OKLCH interpolation.
+    if amount == 0.0 {
+        return from;
+    }
+    if amount == 1.0 {
+        return to;
+    }
+    let from: OklchColor = from.discard_alpha().convert();
+    let to: OklchColor = to.discard_alpha().convert();
+    let [lightness, chroma, hue] = from.components;
+    let [target_lightness, target_chroma, target_hue] = to.components;
+    let lerp = |start, end| start + (end - start) * amount;
+    let hue = if chroma < 1e-6 { target_hue } else { hue };
+    let target_hue = if target_chroma < 1e-6 {
+        hue
+    } else {
+        target_hue
+    };
+    let hue_delta = (target_hue - hue + 180.0).rem_euclid(360.0) - 180.0;
+    let rgb: Color = oklch(
+        lerp(lightness, target_lightness),
+        lerp(chroma, target_chroma),
+        hue + hue_delta * amount,
+    )
+    .with_alpha(1.0)
+    .convert();
+    rgb.map(|r, g, b, a| [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a])
 }
 
 fn intern_font(font: &str) -> &'static str {
@@ -627,9 +742,13 @@ mod tests {
 
     #[test]
     fn stored_preferences_keep_their_flat_per_variant_shape() {
-        let settings = ThemeSettings::default();
+        let settings = ThemeSettings {
+            density: Density::Compact,
+            ..ThemeSettings::default()
+        };
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["appearance"], "system");
+        assert_eq!(json["density"], "compact");
         assert_eq!(json["dark"]["surface"], "#181818");
         assert_eq!(json["dark"]["codeThemeId"], "codex");
         assert_eq!(json["dark"]["fonts"], serde_json::json!({}));
@@ -656,6 +775,7 @@ mod tests {
             (13, 14, 12)
         );
         assert_eq!(saved.reduce_motion, ReduceMotion::System);
+        assert_eq!(saved.density, Density::Default);
         assert_eq!(saved.diff_markers, DiffMarkers::Color);
         assert!(!saved.separate_modes);
         assert!(!saved.full_width_pages);
@@ -729,7 +849,85 @@ mod tests {
     }
 
     #[test]
+    fn theme_pack_resolves_the_requested_scheme_density_and_motion() {
+        let mut settings = ThemeSettings {
+            appearance: AppearanceMode::Dark,
+            density: Density::Comfortable,
+            ..ThemeSettings::default()
+        };
+        let light = ThemePack::theme(&settings, ColorScheme::Light);
+        let dark = settings.theme(ThemeVariant::Light);
+        assert_eq!(light.scheme, ColorScheme::Light);
+        assert_eq!(dark.scheme, ColorScheme::Dark);
+        assert_eq!(light.density(), Density::Comfortable);
+        assert_eq!(light.spacing_step(), 5.0);
+        assert_eq!(
+            light.motion_of(MotionToken::Snappy, false, false).layout,
+            Curve::Spring(Spring::SETTLE)
+        );
+        assert_eq!(
+            light.motion_of(MotionToken::Snappy, true, false),
+            Motion::NONE
+        );
+        settings.reduce_motion = ReduceMotion::On;
+        let reduced = settings.theme(ThemeVariant::Light);
+        assert_eq!(
+            reduced.motion_of(MotionToken::Snappy, false, false),
+            Motion::NONE
+        );
+        assert_eq!(
+            reduced.motion_of(MotionToken::Color, false, false),
+            Motion::NONE
+        );
+    }
+
+    #[test]
+    fn themes_resolve_text_and_accent_states_at_perceptual_contrast_targets() {
+        let settings = ThemeSettings::default();
+        for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
+            let mut spec = settings.spec(variant).clone();
+            spec.palette.ink = spec.palette.surface.clone();
+            spec.palette.accent = "#777777".to_owned();
+            let theme = spec.theme();
+            let surface = theme.get(ColorToken::Surface);
+            for (token, minimum) in [
+                (ColorToken::Text, 75.0),
+                (ColorToken::TextMuted, 60.0),
+                (ColorToken::TextSubtle, 45.0),
+            ] {
+                assert!(
+                    apca_contrast(theme.get(token), surface) >= minimum,
+                    "{variant:?} {token:?}"
+                );
+            }
+            let accent_text = theme.get(ColorToken::AccentText);
+            for token in [
+                ColorToken::Accent,
+                ColorToken::AccentHover,
+                ColorToken::AccentPressed,
+            ] {
+                assert!(
+                    apca_contrast(accent_text, theme.get(token)) >= 60.0,
+                    "{variant:?} {token:?}"
+                );
+            }
+            assert_eq!(parse_codex_theme(&export_codex_theme(&spec)).unwrap(), spec);
+        }
+    }
+
+    #[test]
+    fn perceptual_contrast_matches_srgb_reference_endpoints() {
+        let black = rgb(0x000000);
+        let white = rgb(0xffffff);
+        assert!((apca_contrast(black, white) - 106.04).abs() < 0.01);
+        assert!((apca_contrast(white, black) - 107.88).abs() < 0.01);
+        assert_eq!(apca_contrast(white, white), 0.0);
+    }
+
+    #[test]
     fn contrast_changes_chrome_and_preserves_imported_semantic_colors() {
+        use octara::prelude::contrast;
+
         let mut spec = ThemePreset::Default.spec(ThemeVariant::Dark);
         spec.palette.contrast = 0;
         let low = spec.theme();

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use crate::{
-    peer_sync::{RosterAuthorizer, SyncScopes, keypair, peer_id},
+    peer_sync::{PeerSyncRoutes, RosterAuthorizer, SyncScopes, keypair, peer_id},
     remote_exec::{ExecTarget, RemoteExecutor},
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -39,6 +39,7 @@ pub(crate) struct TunnelState {
     authorizer: OnceCell<RosterAuthorizer>,
     bound: tokio::sync::OnceCell<BoundTunnel>,
     paths: Option<Arc<PeerPathBindings>>,
+    pub(crate) sync_routes: PeerSyncRoutes,
 }
 
 struct BoundTunnel {

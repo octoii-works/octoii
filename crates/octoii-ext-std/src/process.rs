@@ -1,86 +1,44 @@
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    future::poll_fn,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
-use octoii_core::stream::{LiveEvent, LiveEventBus};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use octoii_core::{
+    permissions::Writes,
+    stream::{LiveEvent, LiveEventBus},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siphon_durable::EffectId;
 use siphon_sandbox::{
-    ChildProcess, CommandSpec, Executor, ProcessExit, PtyControl, PtyReader, PtySize,
+    CommandSpec, Executor, GrepMatch, ProcessIdentity, PtyProcess, PtySize,
+    remote::{
+        AuthenticatedExecSession, LocalManagedExecutor, ManagedExecConfig, ManagedExecError,
+        ManagedExecServer, ManagedExecutor, ManagedLaunch, ManagedResult, ManagedState,
+        ManagedStatus, OutputChunk, OutputStream, ProcessOutput, RemoteEffectKey, RemoteError,
+        RemoteExecConnection, RemoteFrame, RemoteOutputEvent, RemoteRequest, RemoteResponse,
+        StartAuthorization, VolatileExecJournal,
+    },
 };
-use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, spawn_blocking};
-use tokio::time::{Instant, sleep, timeout_at};
+use siphon_store::ScopeId;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::capture::{Capture, ShellCapture};
-use crate::{Error, Result, args};
+use crate::{Error, Result, args, effect_resource_id, workspace::Workspace};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_HANDLES: usize = 64;
-
-type Handle<P> = Arc<Mutex<P>>;
-
-struct Shell<P> {
-    handle: Handle<P>,
-    capture: Option<Capture>,
-}
-
-struct Terminal<T> {
-    handle: Handle<T>,
-    pump: TerminalPump,
-}
-
-pub(crate) struct Processes<P: ChildProcess + Send + 'static, T: PtyControl + 'static> {
-    shells: RefCell<BTreeMap<String, Rc<Shell<P>>>>,
-    terminals: RefCell<BTreeMap<String, Terminal<T>>>,
-}
-
-impl<P: ChildProcess + Send + 'static, T: PtyControl + 'static> Default for Processes<P, T> {
-    fn default() -> Self {
-        Self {
-            shells: RefCell::default(),
-            terminals: RefCell::default(),
-        }
-    }
-}
-
-impl<P: ChildProcess + Send + 'static, T: PtyControl + 'static> Drop for Processes<P, T> {
-    fn drop(&mut self) {
-        let terminals = std::mem::take(self.terminals.get_mut());
-        let shells = self.shells.get_mut();
-        if terminals.is_empty() && shells.is_empty() {
-            return;
-        }
-        let terminals: Vec<_> = terminals
-            .into_values()
-            .map(|mut terminal| {
-                terminal.pump.stop();
-                terminal.handle
-            })
-            .collect();
-        let shells: Vec<_> = shells
-            .values()
-            .map(|shell| Arc::clone(&shell.handle))
-            .collect();
-        let cleanup = move || {
-            for terminal in terminals {
-                terminate_on_drop(&terminal);
-            }
-            for shell in shells {
-                terminate_on_drop(&shell);
-            }
-        };
-        // Remote process controls do synchronous I/O backed by the runtime.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(cleanup);
-        } else {
-            cleanup();
-        }
-    }
-}
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_RECORDS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+const OUTPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(256 * 1024).unwrap();
+pub const OUTPUT_CREDIT: u32 = 64 * 1024;
+const SHELL_RESULT_BYTES: u32 = 8 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -103,10 +61,10 @@ pub(crate) enum ShellArgs {
 }
 
 /// Build the same shell command used by the native executor for signing.
-pub fn managed_shell_command(
+pub fn managed_shell_launch(
     root: &Path,
     arguments: &Value,
-) -> Result<Option<(CommandSpec, Duration)>> {
+) -> Result<Option<(ManagedLaunch, Duration)>> {
     let ShellArgs::Run {
         command,
         cwd,
@@ -116,7 +74,7 @@ pub fn managed_shell_command(
         return Ok(None);
     };
     Ok(Some((
-        command_spec(root, cwd, Some(command)),
+        ManagedLaunch::pipes(command_spec(root, cwd, Some(command))),
         shell_wait(timeout_ms),
     )))
 }
@@ -152,354 +110,671 @@ pub(crate) enum TerminalArgs {
     },
 }
 
-impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes<P, T> {
-    pub(crate) async fn shell<E: Executor<Process = P, PtyControl = T>>(
-        &self,
-        executor: &E,
-        root: &Path,
-        capture: Option<&ShellCapture>,
-        id: &str,
-        arguments: Value,
-    ) -> Result<Value> {
-        match args(arguments)? {
-            ShellArgs::Run {
-                command,
-                cwd,
-                timeout_ms,
-            } => {
-                let mut spec = command_spec(root, cwd, None);
-                let capture = match capture {
-                    Some(capture) => Some(capture.prepare(&mut spec, command)?),
-                    None => {
-                        spec.args = vec!["-c".to_owned(), command];
-                        None
-                    }
-                };
-                self.start_shell(executor, id, spec, timeout_ms, capture)
-                    .await
-            }
+/// Build the exact PTY launch that the host will authorize and execute.
+pub fn managed_terminal_launch(
+    root: &Path,
+    arguments: &Value,
+) -> Result<Option<(ManagedLaunch, Option<String>)>> {
+    let TerminalArgs::Open {
+        command,
+        cwd,
+        rows,
+        cols,
+        title,
+    } = args(arguments.clone())?
+    else {
+        return Ok(None);
+    };
+    let size = checked_size(PtySize {
+        rows: rows.unwrap_or(24),
+        cols: cols.unwrap_or(80),
+    })?;
+    Ok(Some((
+        ManagedLaunch::pty(command_spec(root, cwd, command), size),
+        title,
+    )))
+}
+
+/// Follow-up operations on a process previously admitted by a managed executor.
+pub enum ManagedProcessControl {
+    ShellStatus { stdout: u64, stderr: u64 },
+    ShellCancel { stdout: u64, stderr: u64 },
+    TerminalStatus,
+    TerminalWrite(String),
+    TerminalResize(PtySize),
+    TerminalClose,
+}
+
+pub fn managed_process_control(
+    tool: &str,
+    arguments: &Value,
+) -> Result<Option<(String, ManagedProcessControl)>> {
+    use ManagedProcessControl::*;
+    let control = match tool {
+        "shell.process" => match args(arguments.clone())? {
+            ShellArgs::Run { .. } => return Ok(None),
             ShellArgs::Status {
                 id,
                 stdout_offset,
                 stderr_offset,
-            } => {
-                let shell = self.find_shell(&id)?;
-                let exit = control(&shell.handle, |child| Ok(child.try_wait()?)).await?;
-                if exit.is_some() {
-                    self.remove_shell(&id, &shell);
-                }
-                shell
-                    .report(
-                        &id,
-                        exit,
-                        stdout_offset.unwrap_or(0),
-                        stderr_offset.unwrap_or(0),
-                    )
-                    .await
-            }
+            } => (
+                id,
+                ShellStatus {
+                    stdout: stdout_offset.unwrap_or(0),
+                    stderr: stderr_offset.unwrap_or(0),
+                },
+            ),
             ShellArgs::Cancel {
                 id,
                 stdout_offset,
                 stderr_offset,
-            } => {
-                let shell = self.find_shell(&id)?;
-                let exit = control(&shell.handle, terminate).await?;
-                self.remove_shell(&id, &shell);
-                let mut result = shell
-                    .report(
-                        &id,
-                        Some(exit),
-                        stdout_offset.unwrap_or(0),
-                        stderr_offset.unwrap_or(0),
-                    )
-                    .await?;
+            } => (
+                id,
+                ShellCancel {
+                    stdout: stdout_offset.unwrap_or(0),
+                    stderr: stderr_offset.unwrap_or(0),
+                },
+            ),
+        },
+        "shell.terminal" => match args(arguments.clone())? {
+            TerminalArgs::Open { .. } => return Ok(None),
+            TerminalArgs::Status { id } => (id, TerminalStatus),
+            TerminalArgs::Write { id, data } if data.len() <= 4096 => (id, TerminalWrite(data)),
+            TerminalArgs::Write { .. } => {
+                return Err(Error::invalid("terminal input exceeds 4 KiB"));
+            }
+            TerminalArgs::Resize { id, rows, cols } => {
+                (id, TerminalResize(checked_size(PtySize { rows, cols })?))
+            }
+            TerminalArgs::Close { id } => (id, TerminalClose),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(control))
+}
+
+/// Report the retained output and its independent cursor, preserving non-UTF-8 data.
+fn managed_output_json(chunk: &OutputChunk, requested: u64) -> Value {
+    let text = String::from_utf8_lossy(&chunk.data);
+    let mut output = json!({
+        "text": text,
+        "offset": chunk.offset,
+        "next_offset": chunk.next_offset,
+        "dropped_bytes": chunk.base_offset.saturating_sub(requested),
+    });
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        output["base64"] = json!(STANDARD.encode(&chunk.data));
+    }
+    output
+}
+
+type Server<E> = ManagedExecServer<LocalProcessExecutor<E>, LocalAdmission, VolatileExecJournal>;
+
+/// The local durable runner already applies ToolAccess before calling a tool.
+/// This server is private to that trusted dispatch path.
+struct LocalAdmission;
+
+impl StartAuthorization for LocalAdmission {
+    fn authorize(
+        &mut self,
+        _: &RemoteEffectKey,
+        _: [u8; 32],
+        _: &[u8],
+        _: u64,
+    ) -> std::result::Result<(), RemoteError> {
+        Ok(())
+    }
+}
+
+/// Selects the execution capability only when launching under the server lock.
+struct LocalProcessExecutor<E> {
+    workspace: Rc<Workspace<E>>,
+    writes: Rc<Cell<Writes>>,
+}
+
+impl<E: Executor> Executor for LocalProcessExecutor<E> {
+    type Process = E::Process;
+    type PtyReader = E::PtyReader;
+    type PtyControl = E::PtyControl;
+
+    async fn spawn_managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> siphon_sandbox::Result<Self::Process> {
+        self.workspace
+            .executor(self.writes.get())
+            .map_err(std::io::Error::other)?
+            .spawn_managed(launch, output)
+            .await
+    }
+
+    async fn spawn_cmd(&self, command: CommandSpec) -> siphon_sandbox::Result<Self::Process> {
+        self.workspace.confined.executor.spawn_cmd(command).await
+    }
+
+    async fn open_pty(
+        &self,
+        command: CommandSpec,
+        size: PtySize,
+    ) -> siphon_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
+        self.workspace
+            .confined
+            .executor
+            .open_pty(command, size)
+            .await
+    }
+
+    async fn read_file(&self, path: &Path) -> siphon_sandbox::Result<Bytes> {
+        self.workspace.confined.executor.read_file(path).await
+    }
+
+    async fn write_file(&self, path: &Path, bytes: &[u8]) -> siphon_sandbox::Result<()> {
+        self.workspace
+            .confined
+            .executor
+            .write_file(path, bytes)
+            .await
+    }
+
+    async fn glob(&self, root: &Path, pattern: &str) -> siphon_sandbox::Result<Vec<PathBuf>> {
+        self.workspace.confined.executor.glob(root, pattern).await
+    }
+
+    async fn grep(&self, root: &Path, needle: &[u8]) -> siphon_sandbox::Result<Vec<GrepMatch>> {
+        self.workspace.confined.executor.grep(root, needle).await
+    }
+}
+
+struct LocalProcess {
+    key: RemoteEffectKey,
+    output: Option<JoinHandle<()>>,
+}
+
+impl Drop for LocalProcess {
+    fn drop(&mut self) {
+        if let Some(task) = &self.output {
+            task.abort();
+        }
+    }
+}
+
+struct LocalState<E: Executor> {
+    server: Server<E>,
+    processes: BTreeMap<String, LocalProcess>,
+}
+
+pub(crate) struct Processes<E: Executor> {
+    session: AuthenticatedExecSession,
+    state: Rc<Mutex<LocalState<E>>>,
+    writes: Rc<Cell<Writes>>,
+    clock: Rc<dyn Fn() -> u64>,
+    live: LiveEventBus,
+}
+
+impl<E: Executor + 'static> Processes<E> {
+    pub(crate) fn new(
+        scope: ScopeId,
+        workspace: Rc<Workspace<E>>,
+        clock: Rc<dyn Fn() -> u64>,
+        live: LiveEventBus,
+    ) -> Self {
+        // This epoch is private to one supervisor session. The runtime fences
+        // durable effect dispatch under the verified scope lease before entry.
+        let session = AuthenticatedExecSession {
+            scope_id: scope.0,
+            fencing_epoch: 1,
+        };
+        let writes = Rc::new(Cell::new(Writes::Workspace));
+        let server = ManagedExecServer::new(
+            ManagedExecConfig {
+                scope_id: session.scope_id,
+                fencing_epoch: session.fencing_epoch,
+                max_records: MAX_RECORDS,
+                output_capacity: OUTPUT_CAPACITY,
+            },
+            LocalProcessExecutor {
+                workspace,
+                writes: writes.clone(),
+            },
+            LocalAdmission,
+            VolatileExecJournal,
+        );
+        Self {
+            session,
+            state: Rc::new(Mutex::new(LocalState {
+                server,
+                processes: BTreeMap::new(),
+            })),
+            writes,
+            clock,
+            live,
+        }
+    }
+
+    fn client<'a>(
+        &self,
+        server: &'a mut Server<E>,
+    ) -> LocalManagedExecutor<
+        'a,
+        LocalProcessExecutor<E>,
+        LocalAdmission,
+        VolatileExecJournal,
+        impl Fn() -> u64 + use<E>,
+    > {
+        let clock = self.clock.clone();
+        LocalManagedExecutor::new(server, self.session, move || clock())
+    }
+
+    fn key(&self, id: EffectId) -> RemoteEffectKey {
+        RemoteEffectKey {
+            scope_id: self.session.scope_id,
+            effect_id: id.0,
+            idempotency_key: id.0,
+            fencing_epoch: self.session.fencing_epoch,
+        }
+    }
+
+    async fn start(
+        &self,
+        id: &str,
+        key: RemoteEffectKey,
+        launch: ManagedLaunch,
+        writes: Writes,
+    ) -> Result<ManagedStatus> {
+        let mut state = self.state.lock().await;
+        self.writes.set(writes);
+        let status = self
+            .client(&mut state.server)
+            .start(key, launch, Bytes::new())
+            .await
+            .map_err(Error::external)?;
+        state
+            .processes
+            .entry(id.into())
+            .or_insert(LocalProcess { key, output: None });
+        Ok(status)
+    }
+
+    pub(crate) async fn shell(
+        &self,
+        root: &Path,
+        id: EffectId,
+        call_id: &str,
+        writes: Writes,
+        arguments: Value,
+    ) -> Result<Value> {
+        if let Some((launch, wait)) = managed_shell_launch(root, &arguments)? {
+            let id_string = effect_resource_id("shell", id);
+            let key = self.key(id);
+            let status = self.start(&id_string, key, launch, writes).await?;
+            let status = self.wait_for_shell(key, status, wait, call_id).await?;
+            return self.shell_result(&id_string, key, status, 0, 0).await;
+        }
+
+        let Some((id, operation)) = managed_process_control("shell.process", &arguments)? else {
+            return Err(Error::invalid("invalid shell operation"));
+        };
+        let key = self.lookup(&id, "shell-").await?;
+        match operation {
+            ManagedProcessControl::ShellStatus { stdout, stderr } => {
+                let status = self.poll(key).await?;
+                self.shell_result(&id, key, status, stdout, stderr).await
+            }
+            ManagedProcessControl::ShellCancel { stdout, stderr } => {
+                let status = self.reap(key).await?;
+                let mut result = self.shell_result(&id, key, status, stdout, stderr).await?;
                 result["status"] = json!("closed");
                 Ok(result)
             }
+            _ => Err(Error::invalid("invalid shell operation")),
         }
     }
 
-    async fn start_shell<E: Executor<Process = P, PtyControl = T>>(
-        &self,
-        executor: &E,
-        id: &str,
-        spec: CommandSpec,
-        timeout_ms: Option<u64>,
-        capture: Option<Capture>,
-    ) -> Result<Value> {
-        if self.shells.borrow().len() >= MAX_HANDLES {
-            return Err(Error::invalid("too many retained shell processes"));
+    async fn lookup(&self, id: &str, prefix: &str) -> Result<RemoteEffectKey> {
+        if !id.starts_with(prefix) {
+            return Err(Error::Missing("managed process"));
         }
-        let child = executor.spawn_cmd(spec).await?;
-        let shell = Rc::new(Shell {
-            handle: Arc::new(Mutex::new(child)),
-            capture,
-        });
-        let deadline = Instant::now() + shell_wait(timeout_ms);
-        while Instant::now() < deadline {
-            match timeout_at(
-                deadline,
-                control(&shell.handle, |child| Ok(child.try_wait()?)),
-            )
+        self.state
+            .lock()
             .await
-            {
-                Ok(Ok(Some(exit))) => return shell.report(id, Some(exit), 0, 0).await,
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => break,
-            }
-            sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))).await;
+            .processes
+            .get(id)
+            .map(|process| process.key)
+            .ok_or(Error::Missing("managed process"))
+    }
+
+    async fn poll(&self, key: RemoteEffectKey) -> Result<ManagedStatus> {
+        let mut state = self.state.lock().await;
+        self.client(&mut state.server)
+            .poll(key)
+            .await
+            .map_err(Error::external)
+    }
+
+    async fn reap(&self, key: RemoteEffectKey) -> Result<ManagedStatus> {
+        let mut state = self.state.lock().await;
+        let mut client = self.client(&mut state.server);
+        let status = client.attach(key).await.map_err(Error::external)?;
+        if let ManagedState::Running(process) | ManagedState::Orphaned(process) = status.state {
+            return client.reap(key, process).await.map_err(Error::external);
         }
-        let result = shell.report(id, None, 0, 0).await?;
-        self.shells.borrow_mut().insert(id.to_owned(), shell);
+        Ok(status)
+    }
+
+    async fn shell_result(
+        &self,
+        id: &str,
+        key: RemoteEffectKey,
+        status: ManagedStatus,
+        stdout: u64,
+        stderr: u64,
+    ) -> Result<Value> {
+        let mut state = self.state.lock().await;
+        let mut client = self.client(&mut state.server);
+        managed_shell_output(&mut client, key, id, status, (stdout, stderr))
+            .await
+            .map_err(Error::external)
+    }
+
+    async fn wait_for_shell(
+        &self,
+        key: RemoteEffectKey,
+        mut status: ManagedStatus,
+        wait: Duration,
+        call_id: &str,
+    ) -> Result<ManagedStatus> {
+        if wait.is_zero() || !matches!(status.state, ManagedState::Running(_)) {
+            return Ok(status);
+        }
+        let mut connection = RemoteExecConnection::new(self.session);
+        for (subscription, stream) in [(1, OutputStream::Stdout), (2, OutputStream::Stderr)] {
+            self.subscribe(&mut connection, key, stream, subscription)
+                .await?;
+        }
+        let deadline = Instant::now() + wait;
+        let mut interval = tokio::time::interval_at(Instant::now() + POLL_INTERVAL, POLL_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Ok(status),
+                _ = interval.tick() => {
+                    status = self.poll(key).await?;
+                    if !matches!(status.state, ManagedState::Running(_)) {
+                        return Ok(status);
+                    }
+                }
+                output = poll_fn(|cx| connection.poll_output(cx)) => {
+                    let (subscription, chunk) = output_chunk(output)?;
+                    if !chunk.data.is_empty() {
+                        self.live.publish(LiveEvent::ToolProgress {
+                            call_id: call_id.into(),
+                            message: String::from_utf8_lossy(&chunk.data).into_owned(),
+                        });
+                    }
+                    top_up(&self.state, &mut connection, subscription, &chunk).await?;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn open_terminal(
+        &self,
+        launch: ManagedLaunch,
+        writes: Writes,
+        effect: EffectId,
+    ) -> Result<Value> {
+        let id = effect_resource_id("terminal", effect);
+        let key = self.key(effect);
+        let status = self.start(&id, key, launch, writes).await?;
+        let process = match status.state {
+            ManagedState::Running(process) | ManagedState::Exited { process, .. } => process,
+            _ => return Err(Error::external("managed terminal did not start")),
+        };
+        let mut state = self.state.lock().await;
+        if state
+            .processes
+            .get(&id)
+            .is_some_and(|process| process.output.is_none())
+        {
+            let mut connection = RemoteExecConnection::new(self.session);
+            request(
+                &mut state.server,
+                &mut connection,
+                RemoteRequest::SubscribeOutput {
+                    key,
+                    stream: OutputStream::Terminal,
+                    offset: 0,
+                    subscription: 1,
+                    credit: OUTPUT_CREDIT,
+                },
+            )
+            .await?;
+            let server = Rc::downgrade(&self.state);
+            let terminal = id.clone();
+            let live = self.live.clone();
+            let task = tokio::task::spawn_local(async move {
+                let result: Result<()> = async {
+                    loop {
+                        let frame = poll_fn(|cx| connection.poll_output(cx)).await;
+                        let (subscription, chunk) = output_chunk(frame)?;
+                        if !chunk.data.is_empty() {
+                            live.publish(LiveEvent::TerminalChunk {
+                                terminal: terminal.clone(),
+                                data: chunk.data.to_vec(),
+                            });
+                        }
+                        if chunk.eof {
+                            return Ok(());
+                        }
+                        let Some(server) = server.upgrade() else {
+                            return Ok(());
+                        };
+                        top_up(&server, &mut connection, subscription, &chunk).await?;
+                    }
+                }
+                .await;
+                if let Err(error) = result {
+                    live.publish(LiveEvent::ToolProgress {
+                        call_id: terminal,
+                        message: error.to_string(),
+                    });
+                }
+            });
+            state
+                .processes
+                .get_mut(&id)
+                .expect("terminal was admitted")
+                .output = Some(task);
+        }
+        let mut result = managed_status_json(&id, status);
+        result["pid"] = json!(process.pid);
         Ok(result)
     }
 
-    fn find_shell(&self, id: &str) -> Result<Rc<Shell<P>>> {
-        self.shells
-            .borrow()
-            .get(id)
-            .cloned()
-            .ok_or(Error::Missing("shell process"))
-    }
-
-    fn remove_shell(&self, id: &str, shell: &Rc<Shell<P>>) {
-        let mut shells = self.shells.borrow_mut();
-        if shells.get(id).is_some_and(|entry| Rc::ptr_eq(entry, shell)) {
-            shells.remove(id);
-        }
-    }
-
-    pub(crate) async fn open_terminal<E: Executor<Process = P, PtyControl = T>>(
+    async fn subscribe(
         &self,
-        executor: &E,
-        spec: CommandSpec,
-        id: &str,
-        size: PtySize,
-        live: &LiveEventBus,
-    ) -> Result<Value> {
-        if self.terminals.borrow().len() >= MAX_HANDLES {
-            return Err(Error::invalid("too many open terminals"));
-        }
-        let (reader, terminal) = executor
-            .open_pty(spec, checked_size(size)?)
-            .await?
-            .into_parts();
-        let pid = terminal.identity().pid;
-        let terminal = Terminal {
-            handle: Arc::new(Mutex::new(terminal)),
-            pump: TerminalPump::start(reader, id.to_owned(), live.clone()),
-        };
-        self.terminals.borrow_mut().insert(id.to_owned(), terminal);
-        Ok(json!({ "id": id, "pid": pid, "status": "running" }))
-    }
-
-    fn find_terminal(&self, id: &str) -> Result<Handle<T>> {
-        self.terminals
-            .borrow()
-            .get(id)
-            .map(|terminal| Arc::clone(&terminal.handle))
-            .ok_or(Error::Missing("terminal"))
-    }
-
-    pub(crate) async fn close_all(&self) -> Result<()> {
-        let mut terminals = self.terminals.take();
-        for terminal in terminals.values_mut() {
-            terminal.pump.stop();
-        }
-        let mut result = Ok(());
-        for terminal in terminals.into_values() {
-            let closed = control(&terminal.handle, terminate).await.map(|_| ());
-            let drained = terminal.pump.finish().await;
-            result = result.and(closed).and(drained);
-        }
-        for shell in self.shells.take().into_values() {
-            let closed = control(&shell.handle, |child| {
-                if child.try_wait()?.is_none() {
-                    terminate(child)?;
-                }
-                Ok(())
-            })
-            .await;
-            result = result.and(closed);
-            if let Some(capture) = &shell.capture {
-                result = result.and(capture.finish().await);
-            }
-        }
-        result
+        connection: &mut RemoteExecConnection,
+        key: RemoteEffectKey,
+        stream: OutputStream,
+        subscription: u64,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        request(
+            &mut state.server,
+            connection,
+            RemoteRequest::SubscribeOutput {
+                key,
+                stream,
+                offset: 0,
+                subscription,
+                credit: OUTPUT_CREDIT,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn terminal_status(&self, id: &str) -> Result<Value> {
-        let terminal = self.find_terminal(id)?;
-        let exit = control(&terminal, |child| Ok(child.try_wait()?)).await?;
-        Ok(status(id, exit))
+        Ok(managed_status_json(
+            id,
+            self.poll(self.lookup(id, "terminal-").await?).await?,
+        ))
     }
 
     pub(crate) async fn terminal_write(&self, id: &str, data: String) -> Result<Value> {
-        if data.len() > 4_096 {
+        if data.len() > 4096 {
             return Err(Error::invalid("terminal input exceeds 4 KiB"));
         }
-        let size = data.len();
-        let terminal = self.find_terminal(id)?;
-        control(&terminal, move |terminal| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            let mut remaining = data.as_bytes();
-            while !remaining.is_empty() {
-                match terminal.write(remaining) {
-                    Ok(0) => return Err(Error::external(std::io::ErrorKind::WriteZero)),
-                    Ok(count) => remaining = &remaining[count..],
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(error) => return Err(Error::external(error)),
-                }
-            }
-            Ok(())
-        })
-        .await?;
-        Ok(json!({ "id": id, "bytes": size }))
+        let key = self.lookup(id, "terminal-").await?;
+        let mut state = self.state.lock().await;
+        let mut client = self.client(&mut state.server);
+        let written = write_terminal_input(&mut client, key, data.into())
+            .await
+            .map_err(Error::external)?;
+        Ok(json!({ "id": id, "bytes": written }))
     }
 
     pub(crate) async fn terminal_resize(&self, id: &str, size: PtySize) -> Result<Value> {
         let size = checked_size(size)?;
-        let terminal = self.find_terminal(id)?;
-        control(&terminal, move |terminal| Ok(terminal.resize(size)?)).await?;
+        let key = self.lookup(id, "terminal-").await?;
+        let mut state = self.state.lock().await;
+        self.client(&mut state.server)
+            .resize(key, size)
+            .await
+            .map_err(Error::external)?;
         Ok(json!({ "id": id, "rows": size.rows, "cols": size.cols }))
     }
 
     pub(crate) async fn terminal_close(&self, id: &str) -> Result<Value> {
-        let handle = self.find_terminal(id)?;
-        let exit = control(&handle, terminate).await?;
-        let terminal = {
-            let mut terminals = self.terminals.borrow_mut();
-            if terminals
-                .get(id)
-                .is_some_and(|terminal| Arc::ptr_eq(&terminal.handle, &handle))
-            {
-                terminals.remove(id)
-            } else {
-                None
-            }
-        };
-        if let Some(terminal) = terminal {
-            terminal.pump.finish().await?;
-        }
-        let mut result = status(id, Some(exit));
+        let key = self.lookup(id, "terminal-").await?;
+        let status = self.reap(key).await?;
+        self.state.lock().await.processes.remove(id);
+        let mut result = managed_status_json(id, status);
         result["status"] = json!("closed");
         Ok(result)
     }
-}
 
-struct TerminalPump {
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl TerminalPump {
-    fn start(mut reader: impl PtyReader + 'static, id: String, live: LiveEventBus) -> Self {
-        let (stop, mut stopping) = oneshot::channel();
-        let task = spawn_blocking(move || {
-            let mut bytes = [0; 8192];
-            while matches!(
-                stopping.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ) {
-                match reader.read_timeout(&mut bytes, Duration::from_millis(50)) {
-                    Ok(0) => break,
-                    Ok(count) => live.publish(LiveEvent::TerminalChunk {
-                        terminal: id.clone(),
-                        data: bytes[..count].to_vec(),
-                    }),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(error) => {
-                        live.publish(LiveEvent::ToolProgress {
-                            call_id: id.clone(),
-                            message: error.to_string(),
-                        });
-                        break;
-                    }
-                }
-            }
-        });
-        Self {
-            stop: Some(stop),
-            task,
+    pub(crate) async fn close_all(&self) -> Result<()> {
+        let mut result = Ok(());
+        let processes = std::mem::take(&mut self.state.lock().await.processes);
+        for process in processes.into_values() {
+            result = result.and(self.reap(process.key).await.map(|_| ()));
         }
-    }
-
-    fn stop(&mut self) {
-        // Closing the channel stops a running reader after its current read.
-        drop(self.stop.take());
-    }
-
-    async fn finish(mut self) -> Result<()> {
-        self.stop();
-        (&mut self.task).await.map_err(Error::external)
+        result
     }
 }
 
-impl Drop for TerminalPump {
-    fn drop(&mut self) {
-        self.stop();
-        self.task.abort();
+async fn request<E: Executor>(
+    server: &mut Server<E>,
+    connection: &mut RemoteExecConnection,
+    request: RemoteRequest,
+) -> Result<()> {
+    let reply = server
+        .handle(connection, RemoteFrame::Request { id: 0, request }, 0)
+        .await?;
+    match reply {
+        RemoteFrame::Response {
+            response: RemoteResponse::Ack,
+            ..
+        } => Ok(()),
+        RemoteFrame::Response {
+            response: RemoteResponse::Error(error),
+            ..
+        } => Err(Error::external(ManagedExecError::Remote(error))),
+        _ => Err(Error::external(ManagedExecError::UnexpectedResponse)),
     }
 }
 
-impl<P> Shell<P> {
-    async fn report(
-        &self,
-        id: &str,
-        exit: Option<ProcessExit>,
-        stdout: u64,
-        stderr: u64,
-    ) -> Result<Value> {
-        let mut result = status(id, exit);
-        if let Some(capture) = &self.capture {
-            if exit.is_some() {
-                capture.finish().await?;
-            }
-            capture.report(&mut result, stdout, stderr)?;
-        } else {
-            result["capture"] = json!("unavailable");
-        }
-        Ok(result)
+async fn top_up<E: Executor>(
+    server: &Mutex<LocalState<E>>,
+    connection: &mut RemoteExecConnection,
+    subscription: u64,
+    chunk: &OutputChunk,
+) -> Result<()> {
+    if chunk.eof || chunk.data.is_empty() {
+        return Ok(());
     }
-}
-
-async fn control<P, T, U>(handle: &Handle<P>, operation: T) -> Result<U>
-where
-    P: Send + 'static,
-    T: FnOnce(&mut P) -> Result<U> + Send + 'static,
-    U: Send + 'static,
-{
-    let handle = Arc::clone(handle);
-    spawn_blocking(move || {
-        let mut child = handle.lock().map_err(Error::external)?;
-        operation(&mut *child)
-    })
+    let mut state = server.lock().await;
+    request(
+        &mut state.server,
+        connection,
+        RemoteRequest::GrantOutput {
+            subscription,
+            credit: chunk.data.len() as u64,
+        },
+    )
     .await
-    .map_err(Error::external)?
 }
 
-fn terminate(child: &mut impl ChildProcess) -> Result<ProcessExit> {
-    child.terminate()?;
-    Ok(child.wait()?)
+fn output_chunk(frame: RemoteFrame) -> Result<(u64, OutputChunk)> {
+    match frame {
+        RemoteFrame::Push {
+            subscription,
+            event: RemoteOutputEvent::Chunk(chunk),
+        } => Ok((subscription, chunk)),
+        RemoteFrame::Push {
+            event: RemoteOutputEvent::Error(error),
+            ..
+        } => Err(Error::external(ManagedExecError::Remote(error))),
+        _ => Err(Error::external(ManagedExecError::UnexpectedResponse)),
+    }
 }
 
-fn terminate_on_drop(handle: &Handle<impl ChildProcess>) {
-    let mut child = handle
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = terminate(&mut *child);
+pub async fn managed_shell_output(
+    client: &mut impl ManagedExecutor,
+    key: RemoteEffectKey,
+    id: &str,
+    status: ManagedStatus,
+    (stdout, stderr): (u64, u64),
+) -> ManagedResult<Value> {
+    let mut result = managed_status_json(id, status);
+    for (name, stream, requested) in [
+        ("stdout", OutputStream::Stdout, stdout),
+        ("stderr", OutputStream::Stderr, stderr),
+    ] {
+        let chunk = client
+            .read_output(key, stream, requested, SHELL_RESULT_BYTES)
+            .await?;
+        result[name] = managed_output_json(&chunk, requested);
+    }
+    Ok(result)
+}
+
+/// Advance the cursor after each acknowledged write. Return an ambiguous
+/// transport error to the caller before attempting further input.
+pub async fn write_terminal_input(
+    client: &mut impl ManagedExecutor,
+    key: RemoteEffectKey,
+    mut data: Bytes,
+) -> ManagedResult<usize> {
+    let total = data.len();
+    while !data.is_empty() {
+        let written = client.write_stdin(key, data.clone()).await? as usize;
+        if written == 0 || written > data.len() {
+            return Err(ManagedExecError::UnexpectedResponse);
+        }
+        data = data.slice(written..);
+    }
+    Ok(total)
+}
+
+pub fn managed_status_json(id: &str, status: ManagedStatus) -> Value {
+    let (label, exit_code, signal, process): (_, _, _, Option<ProcessIdentity>) = match status.state
+    {
+        ManagedState::Exited { process, exit } => ("exited", exit.code, exit.signal, Some(process)),
+        ManagedState::Reaped(process) => ("cancelled", None, None, Some(process)),
+        ManagedState::Running(process) => ("running", None, None, Some(process)),
+        ManagedState::Abandoned => ("abandoned", None, None, None),
+        ManagedState::Interrupted | ManagedState::Orphaned(_) => ("unknown", None, None, None),
+    };
+    let mut result = json!({
+        "id": id, "status": label, "exit_code": exit_code, "code": exit_code, "signal": signal
+    });
+    if let Some(process) = process {
+        result["pid"] = json!(process.pid);
+    }
+    result
 }
 
 pub(crate) fn command_spec(
@@ -529,439 +804,118 @@ fn checked_size(size: PtySize) -> Result<PtySize> {
     ))
 }
 
-fn status(id: &str, exit: Option<ProcessExit>) -> Value {
-    match exit {
-        Some(exit) => {
-            json!({ "id": id, "status": "exited", "code": exit.code, "signal": exit.signal })
-        }
-        None => json!({ "id": id, "status": "running" }),
-    }
-}
-
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError, reap_orphan};
-    use std::num::NonZeroUsize;
+    use crate::workspace::ConfinedWorkspace;
+    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+    use tempfile::TempDir;
+    use tokio::time::{sleep, timeout};
 
-    fn fixture() -> (tempfile::TempDir, PathBuf, LocalExecutor) {
+    fn fixture() -> (TempDir, PathBuf, Processes<LocalExecutor>, LiveEventBus) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let executor = LocalExecutor::new(
-            PathPolicy::new([root.clone()]).unwrap(),
-            PlatformSandbox::None,
-        );
-        (temp, root, executor)
+        let workspace = Rc::new(Workspace {
+            confined: Rc::new(ConfinedWorkspace {
+                executor: LocalExecutor::new(
+                    PathPolicy::new([root.clone()]).unwrap(),
+                    PlatformSandbox::None,
+                ),
+                root: Some(root.clone()),
+            }),
+            unrestricted: None,
+        });
+        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
+        let processes = Processes::new(ScopeId([1; 16]), workspace, Rc::new(|| 0), live.clone());
+        (temp, root, processes, live)
     }
 
     #[tokio::test]
-    async fn captures_separate_streams_before_normal_exit() {
-        let (_temp, root, executor) = fixture();
-        let capture = ShellCapture::new().unwrap();
-        let processes = Processes::default();
-        let input = json!({
+    async fn local_pipes_deliver_live_output_and_keep_independent_cursors() {
+        let (_temp, root, processes, live) = fixture();
+        let mut events = live.subscribe();
+        let args = json!({
             "action": "run",
-            "command": "printf '%s' 'shell out'; printf '%s' 'shell err' >&2; exit 7"
+            "command": "printf before; printf err >&2; while ! test -e go; do /bin/sleep 0.05; done; printf after; printf second >&2; exit 7",
         });
-        let result = processes
-            .shell(&executor, &root, Some(&capture), "job", input)
-            .await
-            .unwrap();
+        let effect = EffectId([2; 16]);
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                processes.shell(&root, effect, "shell-call", Writes::Workspace, args),
+                async {
+                    let mut early = Vec::new();
+                    while early.len() < 2 {
+                        let LiveEvent::ToolProgress { call_id, message } =
+                            events.recv().await.unwrap()
+                        else {
+                            continue;
+                        };
+                        assert_eq!(call_id, "shell-call");
+                        early.push(message);
+                    }
+                    early.sort();
+                    assert_eq!(early, ["before", "err"]);
+                    std::fs::write(root.join("go"), []).unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
         assert_eq!(result["status"], "exited");
         assert_eq!(result["code"], 7);
-        assert_eq!(result["stdout"]["text"], "shell out");
-        assert_eq!(result["stderr"]["text"], "shell err");
-        assert!(processes.shells.borrow().is_empty());
-    }
+        assert_eq!(result["stdout"]["text"], "beforeafter");
+        assert_eq!(result["stderr"]["text"], "errsecond");
 
-    #[tokio::test]
-    async fn timeout_continues_capturing_both_streams_with_independent_cursors() {
-        let (_temp, root, executor) = fixture();
-        let capture = ShellCapture::new().unwrap();
-        let processes = Processes::default();
-        let input = json!({
-            "action": "run",
-            "command": "printf before; printf first >&2; while ! test -e go; do /bin/sleep 0.01; done; printf after; printf second >&2",
-            "timeout_ms": 0,
+        let query = json!({
+            "action": "status", "id": result["id"], "stdout_offset": 6, "stderr_offset": 3,
         });
-        let result = processes
-            .shell(&executor, &root, Some(&capture), "job", input)
+        let tail = processes
+            .shell(&root, effect, "status-call", Writes::Workspace, query)
             .await
             .unwrap();
-        assert_eq!(result["status"], "running");
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let query = json!({ "action": "status", "id": "job" });
-                let result = processes
-                    .shell(&executor, &root, Some(&capture), "unused", query)
-                    .await
-                    .unwrap();
-                if result["stdout"]["text"] == "before" && result["stderr"]["text"] == "first" {
-                    return result;
-                }
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        let query = json!({
-            "action": "status", "id": "job",
-            "stdout_offset": result["stdout"]["next_offset"],
-            "stderr_offset": result["stderr"]["next_offset"],
-        });
-        executor.write_file(&root.join("go"), b"").await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let result = processes
-                    .shell(&executor, &root, Some(&capture), "unused", query.clone())
-                    .await
-                    .unwrap();
-                if result["status"] == "exited" {
-                    return result;
-                }
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(result["stdout"]["text"], "after");
-        assert_eq!(result["stdout"]["offset"], 6);
-        assert_eq!(result["stderr"]["text"], "second");
-        assert_eq!(result["stderr"]["offset"], 5);
+        assert_eq!(tail["stdout"]["text"], "after");
+        assert_eq!(tail["stderr"]["text"], "second");
     }
 
     #[tokio::test]
-    async fn status_reclaims_sequential_timed_out_shells_past_the_handle_limit() {
-        let (_temp, root, executor) = fixture();
-        let processes = Processes::default();
-        for index in 0..MAX_HANDLES + 5 {
-            let id = format!("job-{index}");
-            let result = processes
-                .shell(
-                    &executor,
-                    &root,
-                    None,
-                    &id,
-                    json!({ "action": "run", "command": "exit 7", "timeout_ms": 0 }),
-                )
-                .await
-                .unwrap();
-            assert_eq!(result["status"], "running");
+    async fn local_pty_keeps_controls_responsive_and_reaps_on_cleanup() {
+        tokio::task::LocalSet::new().run_until(async {
+            let (_temp, root, processes, live) = fixture();
+            let mut events = live.subscribe();
+            let args = json!({
+                "action": "open",
+                "command": "/bin/stty -echo; printf ready; IFS= read -r line; /bin/stty size > size; printf '%s' \"$line\" > input; exec /bin/sleep 30",
+            });
+            let (launch, _) = managed_terminal_launch(&root, &args).unwrap().unwrap();
+            let effect = EffectId([3; 16]);
+            let opened = processes.open_terminal(launch, Writes::Workspace, effect).await.unwrap();
+            let terminal = opened["id"].as_str().unwrap();
+            let ManagedState::Running(process) = processes.poll(processes.key(effect)).await.unwrap().state else {
+                panic!("terminal did not start");
+            };
+            timeout(Duration::from_secs(5), async {
+                let mut output = Vec::new();
+                while !output.ends_with(b"ready") {
+                    let LiveEvent::TerminalChunk { terminal: id, data } = events.recv().await.unwrap() else {
+                        continue;
+                    };
+                    assert_eq!(id, terminal);
+                    output.extend(data);
+                }
+            }).await.unwrap();
 
-            let query = json!({ "action": "status", "id": id });
-            let result = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let result = processes
-                        .shell(&executor, &root, None, "unused", query.clone())
-                        .await
-                        .unwrap();
-                    if result["status"] == "exited" {
-                        break result;
-                    }
+            processes.terminal_resize(terminal, PtySize { rows: 37, cols: 114 }).await.unwrap();
+            assert_eq!(processes.terminal_write(terminal, "test input\n".into()).await.unwrap()["bytes"], 11);
+            timeout(Duration::from_secs(5), async {
+                while !root.join("input").exists() {
                     sleep(POLL_INTERVAL).await;
                 }
-            })
-            .await
-            .unwrap();
-            assert_eq!(result["code"], 7);
-        }
-        assert!(processes.shells.borrow().is_empty());
-    }
-
-    #[tokio::test]
-    async fn drop_terminates_retained_children_and_releases_their_pumps() {
-        let (_temp, root, executor) = fixture();
-        let capture = ShellCapture::new().unwrap();
-        let processes = Processes::default();
-        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
-        let mut events = live.subscribe();
-        let command = "printf ready; exec /bin/sleep 30";
-        let result = processes
-            .shell(
-                &executor,
-                &root,
-                Some(&capture),
-                "job",
-                json!({ "action": "run", "command": command, "timeout_ms": 0 }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result["status"], "running");
-        processes
-            .open_terminal(
-                &executor,
-                command_spec(&root, None, Some(command.into())),
-                "terminal",
-                PtySize { rows: 24, cols: 80 },
-                &live,
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(matches!(
-                events.recv().await,
-                Ok(LiveEvent::TerminalChunk { .. })
-            ));
-            loop {
-                let result = processes
-                    .shell(
-                        &executor,
-                        &root,
-                        Some(&capture),
-                        "unused",
-                        json!({ "action": "status", "id": "job" }),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(result["status"], "running");
-                if result["stdout"]["text"] == "ready" {
-                    break;
-                }
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        // In-flight controls can still hold a reference to each child.
-        let child = Arc::clone(&processes.shells.borrow()["job"].handle);
-        let terminal = processes.find_terminal("terminal").unwrap();
-        let pump = processes.terminals.borrow()["terminal"]
-            .pump
-            .task
-            .abort_handle();
-        drop(processes);
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !child
-                .try_lock()
-                .is_ok_and(|mut process| process.try_wait().unwrap().is_some())
-                || !terminal
-                    .try_lock()
-                    .is_ok_and(|mut process| process.try_wait().unwrap().is_some())
-                || !pump.is_finished()
-                || capture.root().read_dir().unwrap().next().is_some()
-            {
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_a_running_terminal_pump_does_not_need_eof() {
-        let (_temp, root, executor) = fixture();
-        let spec = command_spec(&root, None, Some("printf ready; exec /bin/sleep 30".into()));
-        let (reader, mut terminal) = executor
-            .open_pty(spec, PtySize { rows: 24, cols: 80 })
-            .await
-            .unwrap()
-            .into_parts();
-        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
-        let mut events = live.subscribe();
-        let pump = TerminalPump::start(reader, "terminal".into(), live);
-        let task = pump.task.abort_handle();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(matches!(
-                events.recv().await,
-                Ok(LiveEvent::TerminalChunk { .. })
-            ));
-            drop(pump);
-            while !task.is_finished() {
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(terminal.try_wait().unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_terminal_supports_input_resize_status_and_close() {
-        let (_temp, root, executor) = fixture();
-        let processes = Processes::default();
-        let command = String::from(
-            "/bin/stty -echo; printf ready > ready; IFS= read -r line; /bin/stty size > size; printf '%s' \"$line\" > input; /bin/sleep 30",
-        );
-        let spec = command_spec(&root, None, Some(command));
-        let terminal = "terminal";
-        processes
-            .open_terminal(
-                &executor,
-                spec,
-                terminal,
-                PtySize { rows: 24, cols: 80 },
-                &octoii_core::stream::LiveEventBus::new(std::num::NonZeroUsize::new(256).unwrap()),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !root.join("ready").exists() {
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        processes
-            .terminal_resize(
-                terminal,
-                PtySize {
-                    rows: 37,
-                    cols: 114,
-                },
-            )
-            .await
-            .unwrap();
-        processes
-            .terminal_write(terminal, "test input\n".into())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !root.join("input").exists() {
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            executor.read_file(&root.join("size")).await.unwrap(),
-            "37 114\n"
-        );
-        assert_eq!(
-            executor.read_file(&root.join("input")).await.unwrap(),
-            "test input"
-        );
-        assert_eq!(
-            processes.terminal_status(terminal).await.unwrap()["status"],
-            "running"
-        );
-        assert_eq!(
-            processes.terminal_close(terminal).await.unwrap()["status"],
-            "closed"
-        );
-    }
-
-    #[tokio::test]
-    async fn shell_timeout_retains_a_continuable_and_reapable_handle() {
-        let (_temp, root, executor) = fixture();
-        let processes = Processes::default();
-        let command = json!({
-            "action": "run",
-            "command": "(/bin/sleep 1; printf escaped > escaped) & printf ready > started; wait",
-            "timeout_ms": 0
-        });
-        let result = processes
-            .shell(&executor, &root, None, "job", command)
-            .await
-            .unwrap();
-        assert_eq!(result["status"], "running");
-        let identity = processes.shells.borrow()["job"]
-            .handle
-            .lock()
-            .unwrap()
-            .identity();
-        tokio::time::timeout(Duration::from_millis(750), async {
-            while !root.join("started").exists() {
-                sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .unwrap();
-        let result = processes
-            .shell(
-                &executor,
-                &root,
-                None,
-                "unused",
-                json!({ "action": "status", "id": "job" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result["status"], "running");
-        let result = processes
-            .shell(
-                &executor,
-                &root,
-                None,
-                "unused",
-                json!({ "action": "cancel", "id": "job" }),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result["status"], "closed");
-        assert!(matches!(
-            reap_orphan(identity),
-            Err(SandboxError::ProcessChanged) | Err(SandboxError::Io(_))
-        ));
-        sleep(Duration::from_secs(1)).await;
-        assert!(!root.join("escaped").exists());
-    }
-
-    #[tokio::test]
-    async fn split_pty_streams_heavy_output_while_controls_and_cleanup_stay_live() {
-        let (_temp, root, executor) = fixture();
-        let processes = Processes::default();
-        let live = octoii_core::stream::LiveEventBus::new(std::num::NonZeroUsize::new(32).unwrap());
-        let mut events = live.subscribe();
-        let command = "/bin/stty -echo; (while :; do printf '0123456789012345678901234567890123456789012345678901234567890123456789'; done) & IFS= read -r line; printf '%s' \"$line\" > input; wait";
-        let work = async {
-            processes
-                .open_terminal(
-                    &executor,
-                    command_spec(&root, None, Some(command.into())),
-                    "busy",
-                    PtySize { rows: 24, cols: 80 },
-                    &live,
-                )
-                .await
-                .unwrap();
-            let identity = processes
-                .find_terminal("busy")
-                .unwrap()
-                .lock()
-                .unwrap()
-                .identity();
-            processes
-                .terminal_resize(
-                    "busy",
-                    PtySize {
-                        rows: 41,
-                        cols: 120,
-                    },
-                )
-                .await
-                .unwrap();
-            processes
-                .terminal_write("busy", "input remains live\n".into())
-                .await
-                .unwrap();
-            let mut received = 0;
-            while received < 128 * 1024 {
-                match events.recv().await {
-                    Ok(octoii_core::stream::LiveEvent::TerminalChunk { terminal, data }) => {
-                        assert_eq!(terminal, "busy");
-                        received += data.len();
-                    }
-                    Err(octoii_core::stream::LiveRecvError::Lagged(_)) => {}
-                    event => panic!("unexpected terminal event: {event:?}"),
-                }
-            }
-            while !root.join("input").exists() {
-                sleep(POLL_INTERVAL).await;
-            }
-            assert_eq!(
-                std::fs::read_to_string(root.join("input")).unwrap(),
-                "input remains live"
-            );
+            }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("size")).unwrap(), "37 114\n");
+            assert_eq!(std::fs::read_to_string(root.join("input")).unwrap(), "test input");
             processes.close_all().await.unwrap();
-            assert!(processes.terminals.borrow().is_empty());
-            assert!(reap_orphan(identity).is_err());
-        };
-        tokio::time::timeout(Duration::from_secs(5), work)
-            .await
-            .unwrap();
+            assert!(siphon_sandbox::reap_orphan(process).is_err());
+        }).await;
     }
 }

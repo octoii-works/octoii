@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 8;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +132,9 @@ pub enum RuntimeOp {
         thread: String,
         turn_id: u64,
     },
+    KeepCatalogAdvisory {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,6 +168,24 @@ pub enum OperationError {
     InvalidSyncEndpoint,
     #[error("{0}")]
     Rejected(String),
+    #[error(transparent)]
+    ApprovalPresence(#[from] ApprovalPresenceError),
+    #[error("Hub publication is fenced through {cutoff_ms} ms. Retry sync after that cutoff.")]
+    GcPublicationFenced { cutoff_ms: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+pub enum ApprovalPresenceError {
+    #[error("Device biometrics are unavailable on the resident host.")]
+    Unavailable,
+    #[error("Device authentication was cancelled.")]
+    Cancelled,
+    #[error("Device authentication did not verify this approval.")]
+    Rejected,
+    #[error("Another approval is awaiting device authentication.")]
+    Busy,
+    #[error("Device authentication expired. Review the request and try again.")]
+    Expired,
 }
 
 pub type WireReply = std::result::Result<RuntimeReply, OperationError>;

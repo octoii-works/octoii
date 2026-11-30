@@ -57,11 +57,13 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         assert!(!ui.has("sidebar-needs-you"));
         assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(false));
         ui.send("Ask a question").await;
-        ui.wait_for_node("ask-dock").await;
+        ui.wait_for_node("approval-open-security").await;
         let commands = ui.driver.take_host_commands();
         assert!(commands.iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: Some(badge) } if badge.as_ref() == "1")));
         assert!(commands.iter().any(|command| matches!(command, HostCommand::RequestUserAttention { attention: UserAttention::Informational, .. })));
         assert!(!ui.has("composer"));
+        ui.press("approval-open-security");
+        assert!(ui.has("security-surface"));
         assert!(has_text(&ui.snapshot(), "Continue this turn?"));
         ui.tap("ask-answer");
         ui.text("Continue.");
@@ -81,20 +83,36 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         ui.wait_for_within(
             turn_handoff_timeout(),
             "tool approval is requested",
-            |tree| node(tree, "ask-effect-0").is_some(),
+            |tree| node(tree, "approval-open-security").is_some(),
         )
         .await;
         assert!(!ui.has("composer"));
         assert!(ui.has("thread-waiting"));
+        ui.press("sidebar-needs-you");
+        ui.wait_for_title("Resident turn").await;
+        ui.press("approval-open-security");
+        assert!(ui.has("ask-effect-0"));
+        assert!(!ui.has("sidebar-needs-you"));
         assert!(!ui.has("ask-effect-0-details"));
         ui.press("ask-effect-0-details-toggle");
         assert!(ui.has("ask-effect-0-details"));
         ui.press("ask-effect-0-details-toggle");
         assert!(!ui.has("ask-effect-0-details"));
-        ui.press("sidebar-needs-you");
-        ui.wait_for_title("Resident turn").await;
         assert!(ui.has("ask-dock"));
         assert!(!ui.has("triage"));
+        let mut attempts = 0;
+        ui.driver.app_mut().runtime_mut().stub_module_call::<octara_biometrics::GetBiometricCapability>(move |_| {
+            attempts += 1;
+            Ok(if attempts == 1 {
+                octara_biometrics::BiometricCapability::Unavailable
+            } else {
+                octara_biometrics::BiometricCapability::Available(octara_biometrics::BiometricKind::Fingerprint)
+            })
+        });
+        ui.press("ask-allow");
+        ui.wait_for_node("ask-feedback").await;
+        assert_eq!(text_of(&ui.snapshot(), "ask-feedback"), Some("Device biometrics are unavailable on this host."));
+        assert!(ui.has("ask-dock"));
         ui.press("ask-allow");
         ui.wait_for_within(
             turn_handoff_timeout(),

@@ -6,9 +6,8 @@ use octara::module::ModuleError;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
-    headless::{Choice, Selection},
-    parts::button_part,
+    button, combobox,
+    headless::{Choice, ComboboxState, SelectionModel},
     text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
@@ -19,14 +18,16 @@ use octoii_ui_core::{
     App, LaunchAgentAction,
     design::{
         controls::{compact_setting_row, setting_list, surface_control},
+        keyed_by,
         popups::{choice_details, picker_popup},
         surface::section_heading,
         tokens::{RADIUS_SM, SPACE_2, SPACE_3},
     },
+    security::SecurityRequest,
 };
 
 fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    surface_control(button(label, ControlSize::Sm, ButtonVariant::Secondary)).on_press(click)
+    surface_control(button(label).sm().secondary().build()).on_press(click)
 }
 
 pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
@@ -34,8 +35,6 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
         move |r| r.get(app.composer.model),
         move |w, model| w.set(app.composer.model, model),
     );
-    let name = b.signal(String::new());
-    let secret = b.signal(String::new());
     let names = b.derive_list(move |r| {
         r.get(app.data.catalog)
             .secret_names
@@ -47,7 +46,7 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
         .gap(SPACE_3)
         .child(section_heading("Models & credentials"))
         .child(
-            surface_control(text_field(model))
+            surface_control(text_field(model).build())
                 .label("Model identifier")
                 .placeholder("provider/model"),
         )
@@ -57,32 +56,12 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
                 .text_color(ColorToken::TextMuted)
         }))
         .child(
-            surface_control(text_field(name.into()))
-                .label("Vault key")
-                .placeholder("Secret name"),
-        )
-        .child(
-            surface_control(text_field(secret.into()))
-                .label("Secret value")
-                .placeholder("Secret value")
-                .secure(true),
-        )
-        .child(
-            secondary_action("Save credential", move |w| {
-                let name = w.get(name).trim().to_owned();
-                let value = w.get(secret);
-                if name.is_empty() || value.is_empty() {
-                    return;
+            secondary_action("Add credential…", move |w| {
+                if w.with(app.security, Option::is_none) {
+                    w.set(app.security, Some(SecurityRequest::SaveCredential));
                 }
-                w.set(secret, String::new());
-                let runtime = app.runtime(w);
-                app.run(
-                    w,
-                    "Save credential",
-                    async move { runtime.set_secret(&name, value).await },
-                    |_, ()| {},
-                );
             })
+            .test_id("credential-open-security")
             .align_self(AlignItems::Start),
         )
 }
@@ -109,17 +88,16 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         );
         choices
     });
-    combobox(
-        "workspace-picker",
-        "Workspace",
-        Selection::Single(choice),
-        options,
-        ComboboxOptions::default()
-            .placeholder("Search workspaces…")
-            .popup(picker_popup().width(260.0)),
-        |label| button("Workspace", ControlSize::Md, ButtonVariant::Secondary).label(label),
-        choice_details(choice),
-    )
+    let selection = SelectionModel::single(b, choice);
+    combobox(ComboboxState::new(b, options, selection))
+        .test_id("workspace-picker")
+        .label("Workspace")
+        .placeholder("Search workspaces…")
+        .popup(picker_popup().width(260.0))
+        .trigger(|label| button("Workspace").md().secondary().build().label(label))
+        .render(choice_details(choice))
+        .build(b)
+        .into_view()
 }
 
 pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
@@ -155,7 +133,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 .gap(SPACE_2)
                 .align(AlignItems::Center)
                 .child(
-                    surface_control(text_field(path.into()))
+                    surface_control(text_field(path.into()).build())
                         .test_id("settings-workspace-path")
                         .label("Workspace directory")
                         .placeholder("/path/to/project")
@@ -192,13 +170,13 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 col()
                     .gap(SPACE_2)
                     .child(
-                        surface_control(text_area(direct.into()))
+                        surface_control(text_area(direct.into()).build())
                             .rows(1, 3)
                             .label("Direct addresses")
                             .placeholder("Direct socket addresses, one per line"),
                     )
                     .child(
-                        surface_control(text_area(relays.into()))
+                        surface_control(text_area(relays.into()).build())
                             .rows(1, 3)
                             .label("Relay URLs")
                             .placeholder("Relay URLs, one per line"),
@@ -250,15 +228,15 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 fn browse_workspace(app: App, path: Signal<String>) -> El {
-    surface_control(button_part(
-        row()
-            .gap(SPACE_2)
-            .align(AlignItems::Center)
-            .child(icon(icons::FOLDER_OPEN.into()).size(14.0).a11y_hidden())
-            .child(text("Browse…")),
-        ControlSize::Sm,
-        ButtonVariant::Secondary,
-    ))
+    surface_control(
+        button("").sm().secondary().build().child(
+            row()
+                .gap(SPACE_2)
+                .align(AlignItems::Center)
+                .child(icon(icons::FOLDER_OPEN.into()).size(14.0).a11y_hidden())
+                .child(text("Browse…")),
+        ),
+    )
     .test_id("settings-browse-workspace")
     .label("Browse for a workspace folder")
     .shrink(0.0)
@@ -396,7 +374,7 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .gap(SPACE_2)
         .child(
-            surface_control(text_area(request.into()))
+            surface_control(text_area(request.into()).build())
                 .test_id("device-enrollment-request")
                 .rows(2, 3)
                 .disabled_when(submitting)
@@ -469,6 +447,28 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
 pub(super) fn daemon(app: App) -> El {
     col()
         .gap(SPACE_3)
+        .child(keyed_by(
+            "launch-at-login",
+            move |r| r.get(app.status.launch_at_login),
+            move |_, launch_at_login| {
+                launch_at_login.map_or_else(el, |enabled| {
+                    col()
+                        .gap(SPACE_2)
+                        .child(section_heading("Desktop app"))
+                        .child(
+                            secondary_action(
+                                if enabled {
+                                    "Disable app launch at login"
+                                } else {
+                                    "Launch app at login"
+                                },
+                                move |w| app.set_launch_at_login(w, !enabled),
+                            )
+                            .test_id("desktop-launch-at-login"),
+                        )
+                })
+            },
+        ))
         .child(section_heading("Background service"))
         .child(
             text(bind(move |r| {
@@ -509,7 +509,7 @@ pub(super) fn daemon(app: App) -> El {
                                         app.launch_agent(w, LaunchAgentAction::Uninstall)
                                     })
                                 } else {
-                                    secondary_action("Enable at login", move |w| {
+                                    secondary_action("Start daemon at login", move |w| {
                                         app.launch_agent(w, LaunchAgentAction::Install)
                                     })
                                 }

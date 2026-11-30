@@ -3,12 +3,11 @@
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use octara::{prelude::*, runtime::task::AsyncMemo, view::Rich};
+use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, DialogOptions, Size as ControlSize, button, dialog,
-    headless::DisclosureState, icon_button, parts::button_part, popover, separator, text_area,
-    text_field,
+    ButtonVariant as Variant, DialogState, PopoverState, button, dialog, headless::DisclosureState,
+    icon_button, popover, separator, text_area, text_field,
 };
 use octoii_client::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
 use octoii_core::view::{ViewAnchor, ViewKind};
@@ -24,9 +23,9 @@ use octoii_ui_core::{
 };
 
 use super::{
-    ScrollBookmark, ViewOwner, code_rows, committed_generation, diff_id, loaded, prefix,
-    preview_viewport, query, selectable_row, source_code, source_row_text, source_viewport, status,
-    toolbar, viewport,
+    CODE_ROW_HEIGHT, ScrollBookmark, ViewOwner, code_rows, committed_generation, diff_id, loaded,
+    prefix, preview_viewport, query, selectable_row, source_code, source_line_action,
+    source_row_text, source_slice, source_viewport, status, toolbar, viewport,
 };
 use crate::panel::{PanelState, TabKey};
 
@@ -106,13 +105,15 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                                 (icons::LAYOUT_LIST, "Unified", DiffLayout::Unified)
                             }
                         };
-                        icon_button(glyph, label)
+                        icon_button(glyph)
+                            .label(label)
                             .test_id("panel-diff-layout")
                             .on_press(move |w| w.set(layout, next))
                     },
                 ))
                 .child(
-                    icon_button(icons::REFRESH_CW, "Refresh changes")
+                    icon_button(icons::REFRESH_CW)
+                        .label("Refresh changes")
                         .test_id("panel-diff-refresh")
                         .on_press(move |w| queried.refresh(w)),
                 ),
@@ -141,7 +142,7 @@ fn diff_query(
     thread: &str,
     revisions: Option<(Option<String>, Option<String>)>,
     scope: impl Fn(&mut ReadCx<'_>) -> DiffScope + 'static,
-) -> AsyncMemo<Arc<WorkspaceDiff>> {
+) -> Resource<Arc<WorkspaceDiff>> {
     let thread = Arc::<str>::from(thread);
     let read_thread = thread.clone();
     let revisions = revisions.filter(|(old, new)| old.is_some() || new.is_some());
@@ -303,15 +304,15 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
     let trigger = picker_trigger(None, label, Variant::Ghost)
         .label("Change scope")
         .a11y_value(label);
-    popover(
-        b,
-        "panel-diff-scope",
-        open.into(),
-        picker_popup()
-            .placement(Placement::BELOW.fit(true))
-            .min_width(160.0),
-        trigger,
-        move |_| {
+    popover(PopoverState::new(b, open))
+        .test_id("panel-diff-scope")
+        .popup(
+            picker_popup()
+                .placement(Placement::BELOW.fit(true))
+                .min_width(160.0),
+        )
+        .trigger(trigger)
+        .content(move |_| {
             col().children(
                 [
                     (DiffScope::LastTurn, "last-turn"),
@@ -330,8 +331,8 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
                         })
                 }),
             )
-        },
-    )
+        })
+        .build(b)
 }
 
 type DiffDocument = (&'static str, String);
@@ -346,7 +347,7 @@ struct DiffControls {
     layout: Signal<DiffLayout>,
     selection: Signal<Option<String>>,
     positioning: DiffPositioning,
-    request: AsyncMemo<Arc<WorkspaceDiff>>,
+    request: Resource<Arc<WorkspaceDiff>>,
 }
 
 fn diff_body(
@@ -521,7 +522,7 @@ struct DiffReader {
     comparison: String,
     comment: Signal<Option<LineComment>>,
     draft: Signal<String>,
-    painted: Vec<Rich>,
+    painted: Option<Vec<Rich>>,
     diff: Arc<WorkspaceDiff>,
     file_index: usize,
 }
@@ -633,25 +634,40 @@ fn diff_file(
     ))
 }
 
-fn paint_diff(file: &DiffFile) -> Vec<Rich> {
+fn paint_diff(file: &DiffFile) -> Option<Vec<Rich>> {
     let size = file
         .lines
         .iter()
         .map(|line| line.text.len() + 1)
         .sum::<usize>();
     let language = source_language(&file.path);
-    file.lines
-        .iter()
-        .map(|line| {
-            if size <= SOURCE_PREVIEW_BYTES
-                && let Some(mut painted) = paint_source(&line.text, language)
-                && painted.len() == 1
-            {
-                return painted.remove(0);
-            }
-            Rich::from(line.text.as_str())
-        })
-        .collect()
+    if size > SOURCE_PREVIEW_BYTES || language.is_empty() {
+        return None;
+    }
+    Some(
+        file.lines
+            .iter()
+            .map(|line| {
+                if let Some(mut painted) = paint_source(diff_text(line), language)
+                    && painted.len() == 1
+                {
+                    return painted.remove(0);
+                }
+                Rich::from(diff_text(line))
+            })
+            .collect(),
+    )
+}
+
+fn diff_text(line: &DiffLine) -> &str {
+    source_slice(&line.text, 0..line.text.len())
+}
+
+fn diff_label(lines: &[DiffLine], painted: Option<&[Rich]>, index: usize) -> Rich {
+    painted.map_or_else(
+        || Rich::from(diff_text(&lines[index])),
+        |painted| painted[index].clone(),
+    )
 }
 
 fn diff_file_inline(
@@ -664,7 +680,7 @@ fn diff_file_inline(
     if file.lines.is_empty() {
         return status("No textual differences for this file.");
     }
-    let painted = Arc::new(paint_diff(file));
+    let painted = paint_diff(file).map(Arc::new);
     col().min_w(0).child(keyed(
         move |r| r.get(app.appearance.theme.code_font_size()),
         move |b, _| {
@@ -682,7 +698,7 @@ fn diff_file_inline(
             source_viewport(
                 col()
                     .test_id("inline-diff-lines")
-                    .h((file.lines.len() as f32 * 23.).min(300.))
+                    .h((file.lines.len() as f32 * CODE_ROW_HEIGHT).min(300.))
                     .min_w(0),
             )
             .child(virtual_each_with_copy(
@@ -694,12 +710,16 @@ fn diff_file_inline(
                         app,
                         &render.files[index].lines[line_index],
                         DiffColumn::Unified,
-                        painted[line_index].clone(),
+                        diff_label(
+                            &render.files[index].lines,
+                            painted.as_deref().map(Vec::as_slice),
+                            line_index,
+                        ),
                     )
                     .min_w(rel(1.0))
                     .test_id(format!("inline-diff-line-{line_index}"))
                 },
-                move |_, line| source_row_text(copy.files[index].lines[*line].text.as_str()),
+                move |_, line| source_row_text(diff_text(&copy.files[index].lines[*line])),
             ))
         },
     ))
@@ -775,7 +795,14 @@ fn project_position(
     mut position: ExtentPosition<DiffSlotKey>,
     rows: &[(DiffRowKey, DiffRow)],
 ) -> ExtentPosition<DiffSlotKey> {
-    let Some((DiffSlotKey::Line(anchor), within)) = position.anchor.take() else {
+    if position.anchor == Some(AnchorState::End) {
+        return position;
+    }
+    let Some(AnchorState::Row {
+        key: DiffSlotKey::Line(anchor),
+        offset,
+    }) = position.anchor.take()
+    else {
         return position;
     };
     let exact = rows.iter().find(|(key, _)| key == &anchor);
@@ -791,7 +818,10 @@ fn project_position(
             DiffRowKey::Hunk(..) => false,
         })
     });
-    position.anchor = matched.map(|(key, _)| (DiffSlotKey::Line(key.clone()), within));
+    position.anchor = matched.map(|(key, _)| AnchorState::Row {
+        key: DiffSlotKey::Line(key.clone()),
+        offset,
+    });
     position
 }
 
@@ -804,12 +834,14 @@ fn diff_options<T>(cache: ExtentCache<DiffSlotKey>) -> VirtualOptions<DiffSlotKe
 
 fn diff_copy(row: DiffRow, lines: &[DiffLine]) -> VirtualRowText {
     match row {
-        DiffRow::Unified(index) => source_row_text(lines[index].text.as_str()),
-        DiffRow::Split(Some(old), Some(new)) => {
-            source_row_text(format!("{}\n{}", lines[old].text, lines[new].text))
-        }
+        DiffRow::Unified(index) => source_row_text(diff_text(&lines[index])),
+        DiffRow::Split(Some(old), Some(new)) => source_row_text(format!(
+            "{}\n{}",
+            diff_text(&lines[old]),
+            diff_text(&lines[new])
+        )),
         DiffRow::Split(Some(index), _) | DiffRow::Split(_, Some(index)) => {
-            source_row_text(lines[index].text.as_str())
+            source_row_text(diff_text(&lines[index]))
         }
         DiffRow::Split(None, None) => source_row_text(""),
     }
@@ -877,11 +909,16 @@ fn diff_cell(
     reader: &Arc<DiffReader>,
 ) -> El {
     let Some(line_idx) = entry else {
-        return el().min_w(0).min_h(23).bg(ColorToken::Surface);
+        return el().min_w(0).min_h(CODE_ROW_HEIGHT).bg(ColorToken::Surface);
     };
     let app = reader.owner.app;
     let line = &reader.lines()[line_idx];
-    let visual = diff_line(app, line, column, reader.painted[line_idx].clone());
+    let visual = diff_line(
+        app,
+        line,
+        column,
+        diff_label(reader.lines(), reader.painted.as_deref(), line_idx),
+    );
     if line.kind == DiffLineKind::Header {
         return visual.test_id(format!("panel-diff-hunk-{index}"));
     }
@@ -898,10 +935,10 @@ fn diff_cell(
         "new"
     };
     let reader = reader.clone();
-    button_part(visual, ControlSize::Sm, Variant::Ghost)
+    source_line_action(visual)
         .px(6)
         .py(0)
-        .min_h(23)
+        .min_h(CODE_ROW_HEIGHT)
         .rounded(0)
         .justify(JustifyContent::Start)
         .test_id(format!("panel-diff-line-{side}-{index}"))
@@ -917,7 +954,7 @@ fn diff_cell(
                 reader.path,
                 number,
                 reader.comparison,
-                prefix(&reader.lines()[line_idx].text, 12 * 1024)
+                prefix(diff_text(&reader.lines()[line_idx]), 12 * 1024)
             );
             reader.owner.select(w, anchor.clone());
             w.set(reader.draft, String::new());
@@ -950,8 +987,8 @@ fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
 
 fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El {
     if line.kind == DiffLineKind::Header {
-        return source_code(line.text.as_str(), app)
-            .min_h(23)
+        return source_code(diff_text(line), app)
+            .min_h(CODE_ROW_HEIGHT)
             .py(3)
             .px(10)
             .text_color(ColorToken::TextMuted)
@@ -981,10 +1018,10 @@ fn diff_line(app: App, line: &DiffLine, column: DiffColumn, painted: Rich) -> El
         .align(AlignItems::Center)
         .gap(5)
         .px(6)
-        .min_h(23)
+        .min_h(CODE_ROW_HEIGHT)
         .child(
             row()
-                .min_h(23)
+                .min_h(CODE_ROW_HEIGHT)
                 .shrink(0.)
                 .align(AlignItems::Center)
                 .gap(5)
@@ -1074,12 +1111,16 @@ fn comment_editor(b: &mut BuildCx<'_>, reader: &DiffReader) -> El {
                 .justify(JustifyContent::End)
                 .gap(6)
                 .child(
-                    button("Cancel", ControlSize::Sm, Variant::Ghost)
+                    button("Cancel")
+                        .sm()
+                        .ghost()
                         .test_id("panel-diff-comment-cancel")
                         .on_press(move |w| w.set(comment, None)),
                 )
                 .child(
-                    button("Add to Composer", ControlSize::Sm, Variant::Primary)
+                    button("Add to Composer")
+                        .sm()
+                        .primary()
                         .test_id("panel-diff-comment-add")
                         .disabled(bind(move |r| {
                             r.with(draft, |draft| draft.trim().is_empty())
@@ -1096,7 +1137,7 @@ fn diff_actions(
     thread: Arc<str>,
     diff: Arc<WorkspaceDiff>,
     selected: ReadSignal<usize>,
-    query: AsyncMemo<Arc<WorkspaceDiff>>,
+    query: Resource<Arc<WorkspaceDiff>>,
 ) -> El {
     let revert_confirmation = b.signal(false);
     let commit_editor = b.signal(false);
@@ -1117,13 +1158,17 @@ fn diff_actions(
                 .test_id("panel-diff-actions")
                 .child(spacer())
                 .child(
-                    button("Revert", ControlSize::Sm, Variant::Ghost)
+                    button("Revert")
+                        .sm()
+                        .ghost()
                         .test_id("panel-diff-revert")
                         .disabled(bind(running.clone()))
                         .on_press(move |w| w.set(revert_confirmation, true)),
                 )
                 .child(
-                    button("Commit", ControlSize::Sm, Variant::Secondary)
+                    button("Commit")
+                        .sm()
+                        .secondary()
                         .test_id("panel-diff-commit")
                         .disabled(bind(running))
                         .on_press(move |w| {
@@ -1132,78 +1177,80 @@ fn diff_actions(
                         }),
                 ),
         )
-        .child(dialog(
-            "panel-revert-dialog",
-            "Revert changes?",
-            revert_confirmation.into(),
-            DialogOptions::default(),
-            move |b| {
-                let path = revert_path.files[b.sample(selected)].path.clone();
-                let thread = revert_thread.clone();
-                col()
-                    .gap(8)
-                    .child(text(format!("Discard the uncommitted changes in {path}?")))
-                    .child(
-                        button("Revert file", ControlSize::Sm, Variant::Destructive)
-                            .test_id("panel-diff-revert-confirm")
-                            .on_press(move |w| {
-                                w.set(revert_confirmation, false);
-                                run_mutation(
-                                    w,
-                                    app,
-                                    action_scope,
-                                    busy,
-                                    query,
-                                    thread.clone(),
-                                    WorkspaceMutation::Revert(path.clone()),
-                                );
-                            }),
-                    )
-            },
-        ))
-        .child(dialog(
-            "panel-commit-dialog",
-            "Commit uncommitted changes",
-            commit_editor.into(),
-            DialogOptions::default(),
-            move |_| {
-                let thread = commit_thread.clone();
-                let submit = move |w: &mut WriteCx<'_>| {
-                    let message = w.get(message);
-                    let message = message.trim().to_owned();
-                    if message.is_empty() {
-                        return;
-                    }
-                    w.set(commit_editor, false);
-                    run_mutation(
-                        w,
-                        app,
-                        action_scope,
-                        busy,
-                        query,
-                        thread.clone(),
-                        WorkspaceMutation::Commit(message),
-                    );
-                };
-                col()
-                    .gap(8)
-                    .child(
-                        text_field(message.into())
-                            .test_id("panel-diff-commit-message")
-                            .label("Commit message")
-                            .placeholder("Commit message")
-                            .on_submit(submit.clone()),
-                    )
-                    .child(
-                        button("Commit", ControlSize::Sm, Variant::Primary)
-                            .test_id("panel-diff-commit-confirm")
-                            .disabled(bind(move |r| {
-                                r.with(message, |message| message.trim().is_empty())
-                            }))
-                            .on_press(submit),
-                    )
-            },
-        ))
+        .child(
+            dialog(DialogState::new(b, revert_confirmation))
+                .test_id("panel-revert-dialog")
+                .title("Revert changes?")
+                .content(move |b| {
+                    let path = revert_path.files[b.sample(selected)].path.clone();
+                    let thread = revert_thread.clone();
+                    col()
+                        .gap(8)
+                        .child(text(format!("Discard the uncommitted changes in {path}?")))
+                        .child(
+                            button("Revert file")
+                                .sm()
+                                .destructive()
+                                .test_id("panel-diff-revert-confirm")
+                                .on_press(move |w| {
+                                    w.set(revert_confirmation, false);
+                                    run_mutation(
+                                        w,
+                                        app,
+                                        action_scope,
+                                        busy,
+                                        query,
+                                        thread.clone(),
+                                        WorkspaceMutation::Revert(path.clone()),
+                                    );
+                                }),
+                        )
+                }),
+        )
+        .child(
+            dialog(DialogState::new(b, commit_editor))
+                .test_id("panel-commit-dialog")
+                .title("Commit uncommitted changes")
+                .content(move |_| {
+                    let thread = commit_thread.clone();
+                    let submit = move |w: &mut WriteCx<'_>| {
+                        let message = w.get(message);
+                        let message = message.trim().to_owned();
+                        if message.is_empty() {
+                            return;
+                        }
+                        w.set(commit_editor, false);
+                        run_mutation(
+                            w,
+                            app,
+                            action_scope,
+                            busy,
+                            query,
+                            thread.clone(),
+                            WorkspaceMutation::Commit(message),
+                        );
+                    };
+                    col()
+                        .gap(8)
+                        .child(
+                            text_field(message.into())
+                                .test_id("panel-diff-commit-message")
+                                .label("Commit message")
+                                .placeholder("Commit message")
+                                .on_submit(submit.clone()),
+                        )
+                        .child(
+                            button("Commit")
+                                .sm()
+                                .primary()
+                                .test_id("panel-diff-commit-confirm")
+                                .disabled(bind(move |r| {
+                                    r.with(message, |message| message.trim().is_empty())
+                                }))
+                                .on_press(submit),
+                        )
+                }),
+        )
 }
 
 enum WorkspaceMutation {
@@ -1216,7 +1263,7 @@ fn run_mutation(
     app: App,
     owner: ScopeId,
     busy: Signal<bool>,
-    request: AsyncMemo<Arc<WorkspaceDiff>>,
+    request: Resource<Arc<WorkspaceDiff>>,
     thread: Arc<str>,
     mutation: WorkspaceMutation,
 ) {
@@ -1291,11 +1338,20 @@ mod tests {
         let unified = diff_rows(&lines, DiffLayout::Unified);
         let split = diff_rows(&lines, DiffLayout::Split);
         let before = ExtentPosition {
-            anchor: Some((DiffSlotKey::Line(unified[2].0.clone()), 7.0)),
+            anchor: Some(AnchorState::Row {
+                key: DiffSlotKey::Line(unified[2].0.clone()),
+                offset: 7.0,
+            }),
             offset: Vec2::new(12.0, 53.0),
         };
         let after = project_position(before, &split);
-        assert!(after.anchor == Some((DiffSlotKey::Line(split[1].0.clone()), 7.0)));
+        assert!(
+            after.anchor
+                == Some(AnchorState::Row {
+                    key: DiffSlotKey::Line(split[1].0.clone()),
+                    offset: 7.0
+                })
+        );
         assert_eq!(after.offset, Vec2::new(12.0, 53.0));
     }
 }

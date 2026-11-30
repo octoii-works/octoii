@@ -17,6 +17,11 @@ use crate::schema::ViewId;
 
 pub const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
 
+/// The `through_seq` shared by a Reason effect's live stream and durable reply.
+/// Item IDs are scoped to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AssistantItemId(pub u64);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LiveEvent {

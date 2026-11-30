@@ -5,7 +5,7 @@ use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use siphon_durable::{
-    CheckpointRetention, Directive, DurableScope, EffectId, EffectOutcome, MAX_CHECKPOINTS, TurnCx,
+    CheckpointRetention, Directive, DurableLimits, DurableScope, EffectId, EffectOutcome, TurnCx,
 };
 use siphon_store::{DeviceId, ScopeId};
 
@@ -70,7 +70,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     pub(super) fn commit(self) -> Result<(), AgentError> {
-        self.cx.put(STATE, encode(&self.state)?);
+        self.cx.put(STATE, encode(&self.state)?)?;
         Ok(())
     }
 
@@ -89,7 +89,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             LOCAL_INBOX_TOPIC if payload.starts_with(INBOX) => {
                 if let Some(item) = get::<InboxItem>(self.cx, &payload).await? {
                     self.input(item, policies).await?;
-                    self.cx.delete(payload);
+                    self.cx.delete(payload)?;
                 }
             }
             USER_MESSAGE_TOPIC | USER_STEER_TOPIC => self.steer(decode(&payload)?).await?,
@@ -156,6 +156,16 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 self.resolve_approval(resolution, policies).await
             }
             InboxItem::Watch(control) => self.control_watch(control).await,
+            InboxItem::KeepAdvisory { id } => {
+                let key = crate::advisory::advisory_key(&id)
+                    .ok_or(AgentError::Invalid("invalid advisory identity"))?;
+                if let Some(mut advisory) = get::<crate::advisory::Advisory>(self.cx, &key).await?
+                    && advisory.keep()
+                {
+                    self.cx.put(key, encode(&advisory)?)?;
+                }
+                Ok(())
+            }
             InboxItem::SetViewVisibility { id, visibility } => {
                 if let Some(mut view) = get::<DurableView>(self.cx, &view_key(&id)).await? {
                     let open = visibility == ViewVisibility::Open;
@@ -265,7 +275,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             }
         }
         for (outer_id, slot) in std::mem::take(&mut self.state.active_scripts) {
-            self.cx.delete(super::script_key(&outer_id));
+            self.cx.delete(super::script_key(&outer_id))?;
             if !cancelled.contains(&outer_id) {
                 self.cancelled_tool(outer_id, slot.outer.call.name).await?;
             }
@@ -318,7 +328,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 ))?;
             self.cx
                 .checkpoint_retention(CheckpointRetention::keep_latest(
-                    NonZeroUsize::new(MAX_CHECKPOINTS).expect("nonzero checkpoint cap"),
+                    NonZeroUsize::new(DurableLimits::DEFAULT.max_checkpoints)
+                        .expect("nonzero checkpoint cap"),
                 )?);
             self.cx.checkpoint(turn_checkpoint(turn_id)?);
             self.state.active_turn_id = Some(turn_id);

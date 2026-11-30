@@ -6,9 +6,9 @@ use siphon_hub::{
     HubCoordinatedRefStore, HubOperation, HubRefTransport, HubResponse, VerifiedRefSink,
 };
 use siphon_store::{
-    CasOutcome, ChunkStore, DeviceId, Durability, DynRefStore, PackStore, Permission,
-    PersonalMembership, RefHash, RefStore, RefWatch, ScopeId, SignedRefHead, StoreError,
-    WatchFilter,
+    CasOutcome, ChunkId, ChunkStore, DeviceId, Durability, DynRefStore, JournalIdentity, PackStore,
+    Permission, PersonalMembership, RefHash, RefStore, RefWatch, ScopeId, SignedRefHead,
+    StoreError, WatchFilter,
 };
 use siphon_tokio::TokioWorkPool;
 
@@ -20,11 +20,35 @@ use crate::{
 pub(crate) type ExecutionScope<R = DynRefStore> =
     Scope<Arc<PackStore>, R, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
+#[derive(Clone, Copy)]
+enum BranchPublication {
+    Local,
+    Replay(RefHash),
+}
+
 impl LocalProfile {
     pub(crate) fn execution_scope(
         &self,
         id: ScopeId,
         hub: Option<&HubClient>,
+    ) -> Result<ExecutionScope> {
+        self.execution_refs(id, hub, BranchPublication::Local)
+    }
+
+    pub(crate) fn detached_rebase_scope(
+        &self,
+        id: ScopeId,
+        hub: &HubClient,
+        original: RefHash,
+    ) -> Result<ExecutionScope> {
+        self.execution_refs(id, Some(hub), BranchPublication::Replay(original))
+    }
+
+    fn execution_refs(
+        &self,
+        id: ScopeId,
+        hub: Option<&HubClient>,
+        branch: BranchPublication,
     ) -> Result<ExecutionScope> {
         let authority = self.scope_authority(id)?;
         let signing_key = self.sync_signer();
@@ -55,6 +79,7 @@ impl LocalProfile {
                     local: store.clone(),
                     scope: id,
                     writer: self.device_id(),
+                    branch,
                 })
             }
             None => {
@@ -219,6 +244,27 @@ struct ExecutionRefs {
     local: Arc<PackStore>,
     scope: ScopeId,
     writer: DeviceId,
+    branch: BranchPublication,
+}
+
+impl ExecutionRefs {
+    async fn check_branch_replay(
+        &self,
+        expected: Option<RefHash>,
+        next: &SignedRefHead,
+    ) -> siphon_store::Result<Option<CasOutcome>> {
+        if next.scope_id != self.scope || next.writer != self.writer {
+            return Err(StoreError::Unauthorized);
+        }
+        // Never replace concurrent edits with intents from an older branch.
+        if let BranchPublication::Replay(original) = self.branch
+            && expected != Some(original)
+        {
+            let current = self.local.get_branch_ref(self.scope, self.writer).await?;
+            return Ok(Some(CasOutcome::Conflict { current }));
+        }
+        Ok(None)
+    }
 }
 
 impl RefStore for ExecutionRefs {
@@ -274,8 +320,30 @@ impl RefStore for ExecutionRefs {
         next: SignedRefHead,
         durability: Durability,
     ) -> siphon_store::Result<CasOutcome> {
+        if let Some(conflict) = self.check_branch_replay(expected, &next).await? {
+            return Ok(conflict);
+        }
         self.local
             .cas_branch_ref(scope, expected, next, durability)
+            .await
+    }
+
+    async fn publish_in_journal(
+        &self,
+        journal: &JournalIdentity,
+        chunks: &[(ChunkId, bytes::Bytes)],
+        expected: Option<RefHash>,
+        next: &SignedRefHead,
+        durability: Durability,
+    ) -> siphon_store::Result<Option<CasOutcome>> {
+        if !next.is_detached() {
+            return Ok(None);
+        }
+        if let Some(conflict) = self.check_branch_replay(expected, next).await? {
+            return Ok(Some(conflict));
+        }
+        self.local
+            .publish_in_journal(journal, chunks, expected, next, durability)
             .await
     }
 }
@@ -304,7 +372,7 @@ async fn before_expiry<T>(
     }
     tokio::time::timeout(Duration::from_millis(remaining), operation)
         .await
-        .map_err(|_| StoreError::EpochFenced)?
+        .map_err(|_| StoreError::fenced(None))?
 }
 
 fn as_store_error(error: impl Into<Error>) -> StoreError {

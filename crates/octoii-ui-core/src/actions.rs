@@ -3,6 +3,7 @@ mod draft;
 use std::{future::Future, time::Duration};
 
 use octara::prelude::*;
+use octara_desktop_shell::{GetLaunchAtLogin, SetLaunchAtLogin};
 use octoii_client::TurnOutcome;
 use octoii_core::{
     agent::{AgentPhase, ThreadEvent},
@@ -14,6 +15,28 @@ use crate::theme::AppearanceMode;
 use crate::{App, LaunchAgentAction, Section};
 
 impl App {
+    pub fn has_workbench(&self, r: &mut ReadCx<'_>) -> bool {
+        let Some(thread) = r.get(self.layout.current) else {
+            return r.get(self.composer.workspace).is_some();
+        };
+        if r.with_row(self.data.summaries, &thread, |row| {
+            row.is_some_and(|summary| summary.workspace_id.is_some())
+        }) {
+            return true;
+        }
+        self.data
+            .thread(r, &thread)
+            .and_then(|view| {
+                view.meta.as_ref().map(|meta| {
+                    matches!(
+                        meta.driver_binding,
+                        octoii_core::driver::DriverBinding::External { .. }
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn report(&self, w: &mut WriteCx<'_>, error: impl ToString) {
         w.set(self.status.error, Some(error.to_string()));
     }
@@ -244,6 +267,18 @@ impl App {
             task.write(|w| match result {
                 Ok(status) => w.set(app.status.launch_agent, status),
                 Err(error) => app.report(w, error),
+            });
+        });
+    }
+
+    pub fn set_launch_at_login(&self, w: &mut WriteCx<'_>, enabled: bool) {
+        let app = *self;
+        w.call_module(SetLaunchAtLogin { enabled }, move |w, result| {
+            if let Err(error) = result {
+                app.report(w, format!("Cannot change launch at login: {error}"));
+            }
+            w.call_module(GetLaunchAtLogin, move |w, result| {
+                w.set_if_changed(app.status.launch_at_login, result.ok());
             });
         });
     }

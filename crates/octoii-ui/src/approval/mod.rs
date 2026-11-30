@@ -1,27 +1,31 @@
 mod dock;
+mod surface;
 
-pub(crate) use dock::ask_dock;
-
-use std::fmt;
+pub(crate) use surface::{mount_security_surface, review_request};
 
 use octara::prelude::*;
-use octoii_core::agent::{ApprovalDecision, ApprovalIntent, ApprovalRequest, ToolEffectInput};
+use octoii_client::Error;
+use octoii_core::agent::{
+    ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ToolEffectInput,
+};
+use octoii_ui_core::security::SecurityRequest;
 
 use crate::App;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct RequestKey {
     thread: String,
     request: String,
 }
 
-impl fmt::Display for RequestKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.thread, self.request)
-    }
-}
-
 impl RequestKey {
+    fn is_presented(&self, r: &mut ReadCx<'_>, app: App) -> bool {
+        r.with(app.security, |surface| {
+            matches!(surface, Some(SecurityRequest::Approval { thread, request })
+                if *thread == self.thread && *request == self.request)
+        })
+    }
+
     fn with_current<T>(
         &self,
         r: &mut ReadCx<'_>,
@@ -45,12 +49,24 @@ impl RequestKey {
         w: &mut WriteCx<'_>,
         app: App,
         intent: ApprovalIntent,
-        on_failure: impl FnOnce(&mut WriteCx<'_>) + 'static,
+        on_failure: impl FnOnce(&mut WriteCx<'_>, Error) + 'static,
     ) {
         let runtime = app.runtime(w);
         let thread = self.thread.clone();
+        let owner = if runtime.uses_resident_daemon()
+            && intent.decision().approves()
+            && w.read(|r| {
+                self.with_current(r, app, |request| {
+                    matches!(request.kind, ApprovalKind::ToolCalls(_))
+                })
+                .unwrap_or(false)
+            }) {
+            w.scope()
+        } else {
+            app.scope
+        };
         w.set(app.activity.resolved_approval, Some(thread.clone()));
-        w.spawn_in(app.scope, "Resolve approval", move |task| async move {
+        w.spawn_in(owner, "Resolve approval", move |task| async move {
             if let Err(error) = runtime.resolve_approval(&thread, intent).await {
                 task.write(move |w| {
                     if w.with(app.activity.resolved_approval, |id| {
@@ -58,8 +74,7 @@ impl RequestKey {
                     }) {
                         w.set(app.activity.resolved_approval, None);
                     }
-                    on_failure(w);
-                    app.report(w, error);
+                    on_failure(w, error);
                 });
             }
         });

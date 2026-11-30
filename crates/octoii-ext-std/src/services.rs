@@ -6,7 +6,7 @@ use siphon_sandbox::Executor;
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
 use crate::{
-    BaseExtension, Error, MemoryHost, Result, ShellCapture, ThreadHost,
+    BaseExtension, MemoryHost, Result, ThreadHost,
     artifact::ArtifactTool,
     coding::{EditTool, GlobTool, GrepTool, ReadTool, WriteTool},
     delegate::DelegateTool,
@@ -33,7 +33,6 @@ pub struct ToolServices<E> {
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
     live: LiveEventBus,
-    capture: Option<Rc<ShellCapture>>,
     memory: Option<Rc<dyn MemoryHost>>,
     thread_host: Option<Rc<dyn ThreadHost>>,
     web_search: Option<Rc<dyn WebSearchProvider>>,
@@ -68,7 +67,6 @@ impl<E> ToolServices<E> {
             storage,
             clock,
             live: LiveEventBus::new(NonZeroUsize::new(256).unwrap()),
-            capture: None,
             memory: None,
             thread_host: None,
             web_search: None,
@@ -79,21 +77,6 @@ impl<E> ToolServices<E> {
     pub fn with_unrestricted_executor(mut self, executor: E) -> Self {
         self.workspace.unrestricted = Some(Rc::new(executor));
         self
-    }
-
-    pub fn with_shell_capture(mut self, capture: ShellCapture) -> Result<Self> {
-        let workspace = self
-            .workspace
-            .root()?
-            .canonicalize()
-            .map_err(Error::external)?;
-        if capture.root().starts_with(&workspace) || workspace.starts_with(capture.root()) {
-            return Err(Error::invalid(
-                "shell capture and workspace paths must be disjoint",
-            ));
-        }
-        self.capture = Some(Rc::new(capture));
-        Ok(self)
     }
 
     pub fn with_live(mut self, live: LiveEventBus) -> Self {
@@ -145,7 +128,12 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             confined: self.workspace.confined.clone(),
             unrestricted: self.workspace.unrestricted.clone(),
         });
-        let processes = Rc::new(Processes::default());
+        let processes = Rc::new(Processes::new(
+            self.storage.scope_id(),
+            workspace.clone(),
+            self.clock.clone(),
+            self.live.clone(),
+        ));
         registrar.extension(Box::new(BaseExtension))?;
         registrar.system_tool(Rc::new(ReadTool {
             workspace: workspace.clone(),
@@ -166,7 +154,6 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
         registrar.system_tool(Rc::new(ShellTool {
             workspace: workspace.clone(),
             processes: processes.clone(),
-            capture: self.capture.clone(),
         }))?;
         registrar.system_tool(Rc::new(ArtifactTool {
             workspace: workspace.confined.clone(),
@@ -195,7 +182,6 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
         TerminalTool {
             workspace,
             processes,
-            live: self.live.clone(),
         }
         .register(registrar)?;
         crate::memory::register(registrar, self.memory.clone())?;

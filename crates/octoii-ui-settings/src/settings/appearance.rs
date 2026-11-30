@@ -6,11 +6,10 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
-    headless::{Choice, Selection},
-    icon_button, number_field,
-    parts::button_part,
-    text_area, text_field,
+    ButtonVariant, ComboboxState, button, combobox,
+    headless::{Choice, SelectionModel, action::interactive},
+    icon_button, number_field, text_area, text_field,
+    theme::parts::{concentric, focus_outline},
 };
 
 use octoii_ui_core::{
@@ -22,7 +21,6 @@ use octoii_ui_core::{
         },
         popups::{choice_details, picker_popup},
         surface::{hairline_divider, picker_trigger},
-        tokens::{CONTROL_SM, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
     },
     theme::{
         AppearanceMode, CodexThemeSpec, DiffMarkers, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion,
@@ -49,8 +47,8 @@ pub fn apply_preset(w: &mut WriteCx<'_>, app: App, preset: ThemePreset) {
 }
 
 pub(super) fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
-    let mode_picker = col().gap(SPACE_2).pb(SPACE_2).child(
-        row().min_w(0.0).gap(SPACE_3).child(View::fragment(
+    let mode_picker = col().gap(sp(2.0)).pb(sp(2.0)).child(
+        row().min_w(0.0).gap(sp(3.0)).child(View::fragment(
             [
                 ("System", "appearance-system", AppearanceMode::System),
                 ("Light", "appearance-light", AppearanceMode::Light),
@@ -115,7 +113,7 @@ pub(super) fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
     ]);
 
     col()
-        .gap(SPACE_4)
+        .gap(sp(4.0))
         .child(mode_picker)
         .child(hairline_divider())
         .child(core_rows)
@@ -125,8 +123,8 @@ pub(super) fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
 fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
     col()
-        .pt(SPACE_2)
-        .gap(SPACE_2)
+        .pt(sp(2.0))
+        .gap(sp(2.0))
         .child(
             row()
                 .align(AlignItems::Center)
@@ -135,10 +133,10 @@ fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
                     nav_row(
                         row()
                             .align(AlignItems::Center)
-                            .gap(SPACE_1)
+                            .gap(sp(1.0))
                             .child(
                                 text("Advanced")
-                                    .text_size(13.0)
+                                    .text_size(FontSizeToken::Sm)
                                     .text_color(ColorToken::TextMuted),
                             )
                             .child(keyed(
@@ -159,17 +157,17 @@ fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
                     .px(0.0)
                     .label("Advanced")
                     .test_id("appearance-advanced")
-                    .controls("appearance-advanced-rows")
+                    .controls(Some("appearance-advanced-rows".to_owned()))
                     .expanded(open)
                     .on_press(move |w| w.update(open, |open| *open = !*open)),
                 )
                 .child(
                     nav_row(
                         text("Reset to default")
-                            .text_size(13.0)
+                            .text_size(FontSizeToken::Sm)
                             .text_color(ColorToken::TextMuted),
                     )
-                    .px(SPACE_2)
+                    .px(sp(2.0))
                     .label("Reset to default")
                     .test_id("appearance-reset")
                     .on_press(move |w| {
@@ -185,6 +183,7 @@ fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
 
 fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
     let preferences = app.appearance.theme;
+    let density = field_binding(b, preferences.density());
     let motion = field_binding(b, preferences.reduce_motion());
     let separate = field_binding(b, preferences.separate_modes());
     let full_width = field_binding(b, preferences.full_width_pages());
@@ -206,6 +205,24 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
     );
 
     setting_list([
+        setting_row(
+            "Density",
+            "Adjust the spacing and height of controls",
+            segmented_control(
+                b,
+                "Density",
+                density,
+                [
+                    (Density::Compact, "Compact", "appearance-density-compact"),
+                    (Density::Default, "Default", "appearance-density-default"),
+                    (
+                        Density::Comfortable,
+                        "Comfortable",
+                        "appearance-density-comfortable",
+                    ),
+                ],
+            ),
+        ),
         setting_row(
             "UI font size",
             "Adjust the base size for menus and controls",
@@ -285,15 +302,15 @@ fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
             "Adjust how strongly text and controls stand out from the background",
             row()
                 .align(AlignItems::Center)
-                .gap(SPACE_3)
+                .gap(sp(3.0))
                 .child(slider_control(b, "theme-contrast", "Contrast", contrast))
                 .child(
                     text(bind(move |r| {
                         active(r, app, |spec| spec.palette.contrast).to_string()
                     }))
-                    .min_w(SPACE_6)
+                    .min_w(sp(6.0))
                     .text_align(TextAlign::End)
-                    .text_size(13.0)
+                    .text_size(FontSizeToken::Sm)
                     .text_color(ColorToken::TextMuted)
                     .a11y_hidden(),
                 ),
@@ -353,27 +370,23 @@ fn font_size(b: &mut BuildCx<'_>, label: &'static str, id: &'static str, size: F
     };
     row()
         .align(AlignItems::Center)
-        .gap(SPACE_2)
-        .child(
-            surface_control(number_field(
-                b,
-                binding,
-                f64::from(MIN_FONT_SIZE),
-                f64::from(MAX_FONT_SIZE),
-                1.0,
-            ))
-            .test_id(id)
-            .label(label)
-            .rounded(8.0)
-            .w(56.0)
-            .px(SPACE_2)
-            .min_h(CONTROL_SM)
-            .on_submit(restore)
-            .on_blur(restore),
-        )
+        .gap(sp(2.0))
+        .child(surface_control(
+            number_field(binding)
+                .range(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE))
+                .test_id(id)
+                .label(label)
+                .rounded_concentric()
+                .w(56.0)
+                .px(sp(2.0))
+                .min_h(sp(7.0))
+                .on_submit(restore)
+                .on_blur(restore)
+                .build(b),
+        ))
         .child(
             text("px")
-                .text_size(12.0)
+                .text_size(FontSizeToken::Xs)
                 .text_color(ColorToken::TextMuted)
                 .a11y_hidden(),
         )
@@ -404,15 +417,15 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
             .into_iter()
             .map(|preset| (preset.label().to_owned(), Choice::new(preset.label()))),
     );
-    combobox(
-        "theme-preset",
-        "Theme preset",
-        Selection::Single(preset),
-        presets.read_only(),
-        ComboboxOptions::default()
-            .placeholder("Search presets…")
-            .popup(picker_popup()),
-        |label| {
+    let selection = SelectionModel::single(b, preset);
+    let presets = presets.read_only();
+    combobox(ComboboxState::new(b, presets, selection))
+        .test_id("theme-preset")
+        .label("Theme preset")
+        .options(presets)
+        .placeholder("Search presets…")
+        .popup(picker_popup())
+        .trigger(|label| {
             let badge = el()
                 .size(20.0)
                 .shrink(0.0)
@@ -428,84 +441,95 @@ fn preset_picker(b: &mut BuildCx<'_>, app: App) -> View {
                         .text_weight(600),
                 )
                 .a11y_hidden();
-            picker_trigger(Some(badge), label, ButtonVariant::Secondary)
-                .min_w(136.0)
-                .h(Length::Auto)
-                .min_h(CONTROL_SM)
-                .text_size(13.0)
-                .px(10.0)
-        },
-        choice_details(preset),
-    )
+            picker_trigger(
+                Some(badge),
+                move |r: &mut ReadCx<'_>| r.get(label),
+                ButtonVariant::Secondary,
+            )
+            .min_w(136.0)
+            .h(Length::Auto)
+            .min_h(sp(7.0))
+            .text_size(FontSizeToken::Sm)
+            .px(10.0)
+        })
+        .render(choice_details(preset))
+        .into_view()
 }
 
 fn appearance_card(app: App, label: &'static str, id: &'static str, mode: AppearanceMode) -> El {
     let chosen = move |r: &mut ReadCx<'_>| r.get(app.appearance.theme.appearance()) == mode;
-    surface_control(button_part(
+    let content = concentric(
         col()
-            .gap(SPACE_2)
+            .gap(sp(2.0))
             .child(appearance_preview(app, mode))
             .child(
                 text(label)
-                    .text_size(12.5)
+                    .text_size(FontSizeToken::Sm)
                     .text_weight(500)
                     .select_none()
                     .a11y_hidden(),
             ),
-        ControlSize::Sm,
-        ButtonVariant::Secondary,
-    ))
-    .test_id(id)
-    .label(label)
-    .selected(chosen)
-    .align(AlignItems::Stretch)
-    .rounded(RADIUS_MD)
-    .p(SPACE_2)
-    .grow(1.0)
-    .basis(0.0)
-    .min_w(0.0)
-    .border_color(move |r: &mut ReadCx<'_>| {
-        if chosen(r) {
-            ColorToken::Accent
-        } else {
-            ColorToken::Border
-        }
-    })
-    .on_press(move |w| app.set_appearance(w, mode))
+        RadiusToken::Lg,
+        2.0,
+    );
+    focus_outline(surface_control(interactive::button(content)))
+        .motion(MotionToken::Tactile)
+        .test_id(id)
+        .label(label)
+        .selected(chosen)
+        .align(AlignItems::Stretch)
+        .grow(1.0)
+        .basis(0.0)
+        .min_w(0.0)
+        .border_color(move |r: &mut ReadCx<'_>| {
+            if chosen(r) {
+                ColorToken::Accent
+            } else {
+                ColorToken::Border
+            }
+        })
+        .on_press(move |w| app.set_appearance(w, mode))
 }
 
 fn appearance_preview(app: App, mode: AppearanceMode) -> El {
-    canvas(move |r, canvas| {
+    let thumbnail = canvas(move |r, canvas| {
         let size = canvas.size();
-        let bounds = Rect::new(0.0, 0.0, size.width, size.height);
         let theme = app.appearance.theme;
-        canvas.clip(bounds, 6.0, |canvas| match mode {
+        let mut draw_variant = |canvas: &mut Canvas, variant: ThemeVariant| {
+            let spec = variant.spec_store(theme);
+            let colors = r.with(spec, CodexThemeSpec::theme);
+            draw_preview(canvas, &colors);
+        };
+        match mode {
             AppearanceMode::System => {
                 let half = size.width / 2.0;
                 canvas.clip(Rect::new(0.0, 0.0, half, size.height), 0.0, |canvas| {
-                    r.with(theme.light(), |spec| draw_preview(canvas, spec));
+                    draw_variant(canvas, ThemeVariant::Light);
                 });
                 canvas.clip(Rect::new(half, 0.0, half, size.height), 0.0, |canvas| {
-                    r.with(theme.dark(), |spec| draw_preview(canvas, spec));
+                    draw_variant(canvas, ThemeVariant::Dark);
                 });
             }
-            AppearanceMode::Light => r.with(theme.light(), |spec| draw_preview(canvas, spec)),
-            AppearanceMode::Dark => r.with(theme.dark(), |spec| draw_preview(canvas, spec)),
-        });
-    })
-    .w(rel(1.0))
-    .h(52.0)
-    .a11y_hidden()
+            AppearanceMode::Light => draw_variant(canvas, ThemeVariant::Light),
+            AppearanceMode::Dark => draw_variant(canvas, ThemeVariant::Dark),
+        }
+    });
+    el().w_full()
+        .h(52.0)
+        .rounded_concentric()
+        .contain_content()
+        .child(thumbnail.w_full().h_full())
+        .a11y_hidden()
 }
 
-fn draw_preview(canvas: &mut Canvas, spec: &CodexThemeSpec) {
+fn draw_preview(canvas: &mut Canvas, theme: &Theme) {
     let size = canvas.size();
     let sidebar = size.width * 0.24;
     let inset = (size.width * 0.07).min(10.0);
     let content = sidebar + inset;
     let composer_width = (size.width - content - inset).max(0.0);
     let composer_y = size.height - 16.0;
-    let color = |token| spec.color(token);
+    let color = |token| theme.get(token);
     canvas.rect(
         Rect::new(0.0, 0.0, size.width, size.height),
         color(ColorToken::Surface),
@@ -570,7 +594,7 @@ fn theme_color(
     };
     row()
         .align(AlignItems::Center)
-        .gap(SPACE_2)
+        .gap(sp(2.0))
         .child(
             el().size(14.0)
                 .shrink(0.0)
@@ -581,7 +605,7 @@ fn theme_color(
                 .a11y_hidden(),
         )
         .child(
-            surface_control(text_field(binding))
+            surface_control(text_field(binding).build())
                 .label(label)
                 .placeholder("#RRGGBB")
                 .invalid_when(move |r| r.with(draft, |text| hex_rgb(text.trim()).is_none()))
@@ -589,11 +613,11 @@ fn theme_color(
                 .on_blur(restore)
                 .rounded(Radius::Full)
                 .px(10.0)
-                .py(SPACE_1)
+                .py(sp(1.0))
                 .w(96.0)
                 .min_w(0.0)
-                .min_h(CONTROL_SM)
-                .text_size(12.5),
+                .min_h(sp(7.0))
+                .text_size(FontSizeToken::Sm),
         )
 }
 
@@ -615,7 +639,7 @@ fn theme_font(
         let saved = w.read(|r| active(r, app, read));
         w.set_if_changed(draft, saved);
     };
-    surface_control(text_field(draft.into()))
+    surface_control(text_field(draft.into()).build())
         .label(label)
         .placeholder("System")
         .on_submit(save)
@@ -623,9 +647,9 @@ fn theme_font(
         .rounded(Radius::Full)
         .w(148.0)
         .min_w(0.0)
-        .min_h(CONTROL_SM)
-        .px(SPACE_3)
-        .py(SPACE_1)
+        .min_h(sp(7.0))
+        .px(sp(3.0))
+        .py(sp(1.0))
         .into_view()
 }
 
@@ -651,12 +675,14 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
     let status = b.signal(None::<Result<&'static str, String>>);
     let actions = row()
         .align(AlignItems::Center)
-        .gap(SPACE_1)
+        .gap(sp(1.0))
         .wrap(FlexWrap::Wrap)
         .child(
-            icon_button(icons::DOWNLOAD, "Import theme")
+            icon_button(icons::DOWNLOAD)
+                .label("Import theme")
+                .build()
                 .test_id("theme-import-open")
-                .controls("theme-import-form")
+                .controls(Some("theme-import-form".to_owned()))
                 .expanded(import_open)
                 .text_color(ColorToken::TextMuted)
                 .on_press(move |w| {
@@ -665,7 +691,8 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                 }),
         )
         .child(
-            icon_button(icons::COPY, "Copy theme")
+            icon_button(icons::COPY)
+                .label("Copy theme")
                 .test_id("theme-copy")
                 .text_color(ColorToken::TextMuted)
                 .on_press(move |w| {
@@ -678,7 +705,7 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                             let result = match outcome {
                                 ServiceOutcome::ClipboardWritten => Ok("Theme copied"),
                                 ServiceOutcome::Error(error) => Err(error.to_string()),
-                                ServiceOutcome::Clipboard(_) => {
+                                ServiceOutcome::Clipboard(_) | ServiceOutcome::Print(_) => {
                                     Err("The clipboard write did not complete".into())
                                 }
                             };
@@ -700,10 +727,10 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
             move |_| {
                 col()
                     .id("theme-import-form")
-                    .gap(SPACE_2)
-                    .pb(SPACE_3)
+                    .gap(sp(2.0))
+                    .pb(sp(3.0))
                     .child(
-                        surface_control(text_area(import.into()))
+                        surface_control(text_area(import.into()).build())
                             .rows(2, 3)
                             .label("Theme to import")
                             .placeholder("codex-theme-v1:{…}")
@@ -714,33 +741,29 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                             }),
                     )
                     .child(
-                        surface_control(button(
-                            "Import theme",
-                            ControlSize::Sm,
-                            ButtonVariant::Secondary,
-                        ))
-                        .on_press(move |w| match parse_codex_theme(&w.get(import)) {
-                            Ok(spec) => {
-                                w.set(
-                                    app.appearance.theme.appearance(),
-                                    match spec.variant {
-                                        ThemeVariant::Light => AppearanceMode::Light,
-                                        ThemeVariant::Dark => AppearanceMode::Dark,
-                                    },
-                                );
-                                w.set(spec.variant.spec_store(app.appearance.theme), spec);
-                                w.set(import, String::new());
-                                w.set(import_open, false);
-                                w.set(status, Some(Ok("Theme imported")));
-                                w.focus("theme-import-open");
-                            }
-                            Err(error) => w.set(status, Some(Err(error.to_string()))),
-                        })
-                        .disabled(move |r: &mut ReadCx<'_>| {
-                            r.with(import, |text| text.trim().is_empty())
-                        })
-                        .test_id("theme-import")
-                        .align_self(AlignItems::End),
+                        surface_control(button("Import theme").sm().build())
+                            .on_press(move |w| match parse_codex_theme(&w.get(import)) {
+                                Ok(spec) => {
+                                    w.set(
+                                        app.appearance.theme.appearance(),
+                                        match spec.variant {
+                                            ThemeVariant::Light => AppearanceMode::Light,
+                                            ThemeVariant::Dark => AppearanceMode::Dark,
+                                        },
+                                    );
+                                    w.set(spec.variant.spec_store(app.appearance.theme), spec);
+                                    w.set(import, String::new());
+                                    w.set(import_open, false);
+                                    w.set(status, Some(Ok("Theme imported")));
+                                    w.focus("theme-import-open");
+                                }
+                                Err(error) => w.set(status, Some(Err(error.to_string()))),
+                            })
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                r.with(import, |text| text.trim().is_empty())
+                            })
+                            .test_id("theme-import")
+                            .align_self(AlignItems::End),
                     )
             },
         ))
@@ -753,8 +776,8 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
                     })
                 }))
                 .live(Live::Polite)
-                .text_size(12.0)
-                .pb(SPACE_3)
+                .text_size(FontSizeToken::Xs)
+                .pb(sp(3.0))
                 .text_color(move |r: &mut ReadCx<'_>| {
                     if r.with(status, |state| state.as_ref().is_some_and(Result::is_err)) {
                         ColorToken::Danger

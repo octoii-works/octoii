@@ -3,7 +3,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, headless::DisclosureState, parts::button_part};
+use octara_kit::{button, headless::DisclosureState};
 
 use crate::design::tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3};
 
@@ -19,42 +19,44 @@ pub fn disclosure_row<V: IntoView + 'static>(
 ) -> El {
     let disclosure = DisclosureState::new(b, open);
     let content_id = format!("{id}-content");
-    let trigger = button_part(
-        row()
-            .test_id(format!("{id}-trigger"))
-            .min_w(0.0)
-            .align(AlignItems::Center)
-            .justify(JustifyContent::Start)
-            .child(header)
-            .child(keyed(
-                move |r| disclosure.is_open(r),
-                move |_, expanded| {
-                    let glyph = if *expanded {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    };
-                    icon(glyph.into())
-                        .size(11.0)
-                        .ms(SPACE_1 + 2.0)
-                        .shrink(0.0)
-                        .text_color(ColorToken::TextMuted.alpha(0.75))
-                        .a11y_hidden()
-                },
-            )),
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .align_self(AlignItems::Start)
-    .min_w(0.0)
-    .max_w(rel(1.0))
-    .min_h(26.0)
-    .pl(0.0)
-    .pr(SPACE_2)
-    .py(2.0)
-    .rounded(RADIUS_SM)
-    .text_weight(450)
-    .text_color(ColorToken::TextMuted);
+    let trigger = button("")
+        .sm()
+        .ghost()
+        .test_id(format!("{id}-trigger"))
+        .build()
+        .child(
+            row()
+                .min_w(0.0)
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Start)
+                .child(header)
+                .child(keyed(
+                    move |r| disclosure.is_open(r),
+                    move |_, expanded| {
+                        let glyph = if *expanded {
+                            icons::CHEVRON_DOWN
+                        } else {
+                            icons::CHEVRON_RIGHT
+                        };
+                        icon(glyph.into())
+                            .size(11.0)
+                            .ms(SPACE_1 + 2.0)
+                            .shrink(0.0)
+                            .text_color(ColorToken::TextMuted.alpha(0.75))
+                            .a11y_hidden()
+                    },
+                )),
+        )
+        .align_self(AlignItems::Start)
+        .min_w(0.0)
+        .max_w(rel(1.0))
+        .min_h(26.0)
+        .pl(0.0)
+        .pr(SPACE_2)
+        .py(2.0)
+        .rounded(RADIUS_SM)
+        .text_weight(450)
+        .text_color(ColorToken::TextMuted);
 
     col()
         .test_id(id.to_owned())

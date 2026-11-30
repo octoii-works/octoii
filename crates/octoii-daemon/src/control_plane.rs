@@ -34,7 +34,8 @@ use siphon_store::{
 use siphon_tokio::TokioClock;
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
+    task::LocalSet,
 };
 
 use crate::{Error, LocalProfile, Result as DaemonResult};
@@ -54,6 +55,7 @@ pub struct ControlPlaneService {
     router: Router,
     reader: Arc<ReadProfile>,
     refs: RefWatch,
+    reads: mpsc::Receiver<ProjectionRead>,
 }
 
 struct ControlPlane {
@@ -61,6 +63,7 @@ struct ControlPlane {
     router: DurableRouter<ThreadProjection>,
     clock: TokioClock,
     replay: Mutex<RequestReplayGuard>,
+    reads: mpsc::Sender<ProjectionRead>,
 }
 
 struct ThreadProjection {
@@ -69,6 +72,18 @@ struct ThreadProjection {
     scope: LocalReader,
     roster: ChunkId,
     closing: watch::Receiver<()>,
+    reads: mpsc::Sender<ProjectionRead>,
+}
+
+struct ProjectionRead {
+    projection: Arc<ThreadProjection>,
+    since: Cursor,
+    reply: ProjectionReply,
+}
+
+enum ProjectionReply {
+    Batch(oneshot::Sender<Result<EventBatch, ContractError>>),
+    Stream(oneshot::Sender<Result<EventReceiver<ThreadEvent>, ContractError>>),
 }
 
 #[derive(Deserialize)]
@@ -146,6 +161,7 @@ impl ControlPlaneService {
             .refs()
             .watch_refs(WatchFilter::All);
         let reader = Arc::new(ReadProfile::open(profile.directory()).await?);
+        let (send, reads) = mpsc::channel(32);
         let router = Router::new()
             .route(MANIFEST_PATH, get(manifest))
             .route(Thread::PATH, get(dispatch))
@@ -153,12 +169,13 @@ impl ControlPlaneService {
             .route(ThreadEvents::PATH, get(dispatch))
             .route(MCP_PATH, post(dispatch))
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
-            .with_state(Arc::new(ControlPlane::new(Arc::clone(&reader))));
+            .with_state(Arc::new(ControlPlane::new(Arc::clone(&reader), send)));
         Ok(Self {
             listener,
             router,
             reader,
             refs,
+            reads,
         })
     }
 
@@ -168,34 +185,45 @@ impl ControlPlaneService {
             router,
             reader,
             mut refs,
+            reads,
         } = self;
         tracing::info!(address = %listener.local_addr()?, "control plane listening");
-        tokio::select! {
-            result = axum::serve(listener, router) => Ok(result?),
-            result = async {
-                while refs.recv_update().await.is_some() {
-                    reader.refresh().await?;
+        // Siphon reads may be !Send. Keep projection and stream tasks local while
+        // Axum's connection tasks exchange owned requests with this service.
+        LocalSet::new()
+            .run_until(async {
+                tokio::select! {
+                    result = axum::serve(listener, router) => Ok(result?),
+                    () = project_reads(reads) => Err(Error::RuntimeStopped),
+                    result = async {
+                        while refs.recv().await.is_some() {
+                            reader.refresh().await?;
+                        }
+                        Err(Error::Io(io::Error::other("control plane ref watch closed")))
+                    } => result,
                 }
-                Err(Error::Io(io::Error::other("control plane ref watch closed")))
-            } => result,
-        }
+            })
+            .await
     }
 }
 
 impl ControlPlane {
-    fn new(reader: Arc<ReadProfile>) -> Self {
+    fn new(reader: Arc<ReadProfile>, reads: mpsc::Sender<ProjectionRead>) -> Self {
         let router = DurableRouter::<ThreadProjection>::new()
             .with_guard(Arc::new(CapabilityBridge::new(read_policy)))
             .query::<Thread, _, _>(|projection, _| async move { Ok(projection.thread.clone()) })
-            .query::<Events, _, _>(|projection, input| async move {
-                projection.events(input.since).await
+            .query::<Events, _, _>(|projection, input| {
+                projection.read(input.since, ProjectionReply::Batch)
             })
-            .stream::<ThreadEvents, _, _>(|projection, _, since| subscribe(projection, since));
+            .stream::<ThreadEvents, _, _>(|projection, _, since| {
+                projection.read(since, ProjectionReply::Stream)
+            });
         Self {
             reader,
             router,
             clock: TokioClock::new(),
             replay: Mutex::new(RequestReplayGuard::new(REQUEST_SKEW_MS, REPLAY_CAPACITY)),
+            reads,
         }
     }
 
@@ -251,6 +279,7 @@ impl ControlPlane {
             scope,
             roster: roster_id,
             closing,
+            reads: self.reads.clone(),
         });
         projection.check_roster()?;
         Ok((projection, auth))
@@ -265,6 +294,25 @@ fn read_policy(_: VerifiedActor) -> Option<CapabilityPolicy> {
 }
 
 impl ThreadProjection {
+    async fn read<T>(
+        self: Arc<Self>,
+        since: Cursor,
+        reply: impl FnOnce(oneshot::Sender<Result<T, ContractError>>) -> ProjectionReply,
+    ) -> Result<T, ContractError> {
+        let (sender, result) = oneshot::channel();
+        let reads = self.reads.clone();
+        let request = ProjectionRead {
+            projection: self,
+            since,
+            reply: reply(sender),
+        };
+        reads
+            .send(request)
+            .await
+            .map_err(|_| storage("control plane projection stopped"))?;
+        result.await.map_err(storage)?
+    }
+
     fn check_roster(&self) -> Result<(), ContractError> {
         let current = self.reader.roster(self.thread.scope_id).map_err(storage)?;
         if current.id().map_err(storage)? != self.roster {
@@ -306,13 +354,32 @@ impl ThreadProjection {
     }
 }
 
+async fn project_reads(mut reads: mpsc::Receiver<ProjectionRead>) {
+    while let Some(ProjectionRead {
+        projection,
+        since,
+        reply,
+    }) = reads.recv().await
+    {
+        match reply {
+            ProjectionReply::Batch(reply) if !reply.is_closed() => {
+                let _ = reply.send(projection.events(since).await);
+            }
+            ProjectionReply::Stream(reply) if !reply.is_closed() => {
+                let _ = reply.send(subscribe(projection, since).await);
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn subscribe(
     projection: Arc<ThreadProjection>,
     since: Cursor,
 ) -> Result<EventReceiver<ThreadEvent>, ContractError> {
     let first = projection.events(since).await?;
     let (sender, receiver) = event_channel(1);
-    tokio::spawn(async move {
+    tokio::task::spawn_local(async move {
         let mut closing = projection.closing.clone();
         tokio::select! {
             _ = closing.changed() => {}
@@ -522,6 +589,10 @@ mod tests {
 
     #[tokio::test]
     async fn signed_http_mcp_and_sse_share_native_thread_cursors() {
+        LocalSet::new().run_until(exercise_control_plane()).await;
+    }
+
+    async fn exercise_control_plane() {
         let temp = tempfile::tempdir().unwrap();
         let profile = LocalProfile::init(temp.path()).await.unwrap();
         let identity = Identity::load(temp.path()).unwrap();
@@ -570,7 +641,7 @@ mod tests {
             .await
             .unwrap();
         let base = format!("http://{}", service.listener.local_addr().unwrap());
-        let task = tokio::spawn(service.serve());
+        let task = tokio::task::spawn_local(service.serve());
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()

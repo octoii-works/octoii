@@ -3,10 +3,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    DialogOptions, KitLocale, choice_row, dialog,
-    headless::{Choice, Collection, ComboboxState, Selection},
+    DialogState, KitLocale, choice_row, dialog,
+    headless::{Choice, Collection, ComboboxState, SelectionModel},
     icon_button,
-    parts::{editor_style, option_list, option_row},
+    theme::parts::{editor_style, option_list, option_row},
 };
 use octoii_core::{catalog::ThreadStatus, permissions::Mode, view::CardRef};
 use octoii_ui_core::state::PalettePage;
@@ -136,12 +136,11 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
             }
         },
     );
-    dialog(
-        "command-palette",
-        "Command palette",
-        app.layout.commands_open.into(),
-        DialogOptions::default(),
-        move |b| {
+    dialog(DialogState::controlled(app.layout.commands_open.into()))
+        .test_id("command-palette")
+        .title("Command palette")
+        .style_panel(|style| style.glass_regular().rounded_concentric())
+        .content(move |b| {
             let locale = KitLocale::get(b);
             let query = b.signal(String::new());
             let choices = b.derive_list(move |r| {
@@ -175,14 +174,9 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
             );
             let collection = Collection::choices(b, choices);
             let available = b.memo(|_| true);
-            let picker = ComboboxState::with_collection(
-                b,
-                collection,
-                Selection::Single(selected),
-                query,
-                available,
-            )
-            .within_layer();
+            let selection = SelectionModel::single(b, selected);
+            let picker = ComboboxState::with_collection(b, collection, selection, query, available)
+                .within_layer();
             b.watch(
                 move |r| r.get(page),
                 move |w, _, previous| {
@@ -201,7 +195,9 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                         .child(show(
                             move |r| r.get(page) != PalettePage::Main,
                             move |_| {
-                                icon_button(icons::ARROW_LEFT, "Back to commands")
+                                icon_button(icons::ARROW_LEFT)
+                                    .label("Back to commands")
+                                    .build()
                                     .test_id("command-palette-back")
                                     .preserve_focus_on_press()
                                     .on_press(move |w| {
@@ -229,8 +225,8 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                     move |r| picker.is_open(r),
                     move |b| palette_options(b, picker, locale),
                 ))
-        },
-    )
+        })
+        .into_view()
 }
 
 fn root_choices(

@@ -1,11 +1,16 @@
 //! Window layout and application shell.
 
 mod actions;
+mod advisories;
 
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_kit::{ButtonVariant, Size as ControlSize, button, headless::DialogState, splitter};
+use octara_kit::{
+    button,
+    headless::{DialogState, SwipeDirection, Swipeable},
+    splitter,
+};
 use octoii_client::RuntimeHandle;
 
 use crate::design::tokens::SIDEBAR_WIDTH;
@@ -19,17 +24,13 @@ use crate::{App, Section};
 
 const FILL: Length = rel(1.0);
 const PANEL_MIN_WIDTH: f32 = 300.0;
-const NON_PANEL_WIDTH: f32 = 540.0;
+const CONVERSATION_MIN_WIDTH: f32 = 284.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelPlacement {
     Closed,
     Split,
     Full,
-}
-
-fn max_panel_width(viewport: f32) -> f32 {
-    (viewport - NON_PANEL_WIDTH).max(PANEL_MIN_WIDTH)
 }
 
 pub(crate) fn root(
@@ -54,8 +55,17 @@ pub(crate) fn root(
     let hub = ThreadLiveHub::bind(b, app, runtime);
     b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
-    b.bind_window_material(move |r| r.get(app.appearance.material));
+    b.bind_window_material(move |r| {
+        if r.with(app.security, Option::is_some) {
+            WindowMaterial::Opaque
+        } else {
+            r.get(app.appearance.material)
+        }
+    });
     b.bind_window_title(move |r| {
+        if r.with(app.security, Option::is_some) {
+            return "Octoii Security".to_owned();
+        }
         if r.get(app.layout.section) == Section::Thread
             && let Some(id) = r.get(app.layout.current)
         {
@@ -75,7 +85,7 @@ pub(crate) fn root(
                 WindowMaterial::Vibrancy(_) => Color::TRANSPARENT.into(),
             }
         });
-    actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
+    let ordinary = actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
         .child(workspace(b, app, selection, splitter_width))
         .child(show(
             move |r| r.get(app.status.error).is_some(),
@@ -90,50 +100,57 @@ pub(crate) fn root(
                         text(bind(move |r| r.get(app.status.error).unwrap_or_default())).grow(1.0),
                     )
                     .child(
-                        button("Dismiss", ControlSize::Sm, ButtonVariant::Ghost)
+                        button("Dismiss")
+                            .sm()
+                            .ghost()
+                            .build()
                             .on_press(move |w| w.set(app.status.error, None)),
                     )
             },
         ))
         .child(compact_sidebar(b, app))
-        .child(show(
-            move |r| {
-                r.get(app.layout.compact)
-                    && !r.get(app.layout.sidebar_open)
-                    && !r.get(app.layout.panel_open)
-            },
-            move |_| {
-                el().test_id("sidebar-edge")
-                    .position(Position::Absolute)
-                    .left(0.0)
-                    .top(64.0)
-                    .bottom(104.0)
-                    .w(12.0)
-                    .a11y_hidden()
-                    .on_drag(move |w, event| {
-                        if event.displacement.x > 42.0 {
-                            w.set_if_changed(app.layout.sidebar_open, true);
-                        }
-                    })
-            },
-        ))
+        .child(sidebar_edge(b, app))
         .child(crate::settings::settings_modal(b, app))
-        .child(crate::palette::palette(b, app))
-        .into()
+        .child(crate::palette::palette(b, app));
+    crate::approval::mount_security_surface(b, app, ordinary)
 }
 
+#[ui]
 fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width: f32) -> El {
     let saved_panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
+    let sidebar_width = b.persisted("octoii.sidebar-width", || SIDEBAR_WIDTH);
+    let sidebar_size = b.binding(
+        move |r| r.get(sidebar_width),
+        move |w, width: f32| {
+            w.set_if_changed(sidebar_width, width.clamp(228.0, 380.0));
+        },
+    );
     let viewport = b.viewport();
     let viewport_width = b.memo(move |r| r.get(viewport).size.width);
+    let inline_sidebar =
+        b.memo(move |r| r.get(app.layout.sidebar_open) && !r.get(app.layout.compact));
+    let resize_sidebar = b.memo(move |r| r.get(inline_sidebar) && app.has_workbench(r));
+    let sidebar_extent = b.memo(move |r| {
+        if !r.get(inline_sidebar) {
+            0.0
+        } else if r.get(resize_sidebar) {
+            r.get(sidebar_size) + splitter_width
+        } else {
+            r.get(sidebar_size)
+        }
+    });
+    let panel_limit = b.memo(move |r| {
+        (r.get(viewport_width) - r.get(sidebar_extent) - CONVERSATION_MIN_WIDTH - splitter_width)
+            .max(PANEL_MIN_WIDTH)
+    });
     let split_width = b.memo(move |r| {
         r.get(saved_panel_width)
-            .clamp(PANEL_MIN_WIDTH, max_panel_width(r.get(viewport_width)))
+            .clamp(PANEL_MIN_WIDTH, r.get(panel_limit))
     });
     let splitter_value = b.binding(
         move |r| -r.get(split_width),
         move |w, value: f32| {
-            let max = max_panel_width(w.get(viewport_width));
+            let max = w.get(panel_limit);
             w.set_if_changed(saved_panel_width, (-value).clamp(PANEL_MIN_WIDTH, max));
         },
     );
@@ -154,21 +171,14 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
             }
         },
     );
-    let inline_sidebar =
-        b.memo(move |r| r.get(app.layout.sidebar_open) && !r.get(app.layout.compact));
     // Resolve responsiveness in the same transaction that assigns the pane widths.
     let center_width = b.memo(move |r| {
-        let sidebar = if r.get(inline_sidebar) {
-            SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
         let right = if r.get(placement) == PanelPlacement::Split {
             splitter_width + r.get(split_width)
         } else {
             0.0
         };
-        (r.get(viewport_width) - sidebar - right).max(0.0)
+        (r.get(viewport_width) - r.get(sidebar_extent) - right).max(0.0)
     });
     row()
         .grow(1.0)
@@ -178,9 +188,18 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
             move |r| r.get(inline_sidebar),
             move |b| {
                 crate::sidebar::sidebar(b, app)
-                    .w(SIDEBAR_WIDTH)
+                    .style_with(move |r, style| style.w(r.get(sidebar_size)))
                     .shrink(0.0)
                     .h(FILL)
+            },
+        ))
+        .child(show(
+            move |r| r.get(resize_sidebar),
+            move |b| {
+                splitter(sidebar_size)
+                    .test_id("sidebar-splitter")
+                    .build(b)
+                    .w(splitter_width)
             },
         ))
         .child(
@@ -189,7 +208,7 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
                 .min_w(0.0)
                 .min_h(0.0)
                 .contain_strict()
-                .bg(ColorToken::Surface)
+                .material(MaterialToken::Surface)
                 // A full panel covers the workspace without resetting its conversation state.
                 .style_with(move |r, style| {
                     if r.get(placement) == PanelPlacement::Full {
@@ -198,6 +217,7 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
                         style.w(r.get(center_width))
                     }
                 })
+                .child(advisories::notices(b, app))
                 .child(keyed(
                     move |r| format!("{:?}", r.get(app.layout.section)),
                     move |b, section| match section.as_str() {
@@ -209,7 +229,9 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
         .child(show(
             move |r| r.get(placement) == PanelPlacement::Split,
             move |b| {
-                splitter(b, "panel-splitter", splitter_value)
+                splitter(splitter_value)
+                    .test_id("panel-splitter")
+                    .build(b)
                     .w(splitter_width)
                     .bg(ColorToken::Surface)
             },
@@ -225,6 +247,37 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
                     })
             },
         ))
+}
+
+fn sidebar_edge(b: &mut BuildCx<'_>, app: App) -> View {
+    let swipe = Swipeable::new(b, SwipeDirection::Right, [0.0, 84.0], 0);
+    b.watch(
+        move |r| swipe.detent(r),
+        move |w, detent, _| {
+            if *detent == 1 {
+                w.set(app.layout.sidebar_open, true);
+                swipe.snap_to(w, 0);
+            }
+        },
+    );
+    show(
+        move |r| {
+            r.get(app.layout.compact)
+                && !r.get(app.layout.sidebar_open)
+                && !r.get(app.layout.panel_open)
+        },
+        move |_| {
+            swipe.handle(
+                el().test_id("sidebar-edge")
+                    .absolute()
+                    .left(0.0)
+                    .top(64.0)
+                    .bottom(104.0)
+                    .w(12.0)
+                    .a11y_hidden(),
+            )
+        },
+    )
 }
 
 fn compact_sidebar(b: &mut BuildCx<'_>, app: App) -> View {

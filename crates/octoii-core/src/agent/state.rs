@@ -181,6 +181,9 @@ pub enum InboxItem {
         visibility: ViewVisibility,
     },
     Watch(WatchControl),
+    KeepAdvisory {
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -254,7 +257,7 @@ impl ApprovalDecision {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApprovalResolution {
     pub id: String,
     pub decision: ApprovalDecision,

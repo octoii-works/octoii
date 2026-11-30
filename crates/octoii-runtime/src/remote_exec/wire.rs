@@ -13,7 +13,7 @@ use siphon_store::{DeviceId, ScopeId};
 pub const MAX_PTY_DATA: usize = 64 * 1024;
 pub const MAX_WORKSPACE_ID_LEN: usize = 128;
 pub const MAX_TARGET_LEN: usize = 1 + 16 + 2 + MAX_WORKSPACE_ID_LEN + 1;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecTarget {
@@ -73,6 +73,7 @@ pub enum ExecFrame {
         id: u64,
         response: WorkspaceResponse,
     },
+    ManagedOutput(Bytes),
 }
 
 impl ExecFrame {
@@ -83,7 +84,9 @@ impl ExecFrame {
         request: WorkspaceRequest,
         signer: &SigningKey,
     ) -> Result<Self> {
-        let origin_fence = if target.mode == Mode::FullAccess {
+        let origin_fence = if target.mode == Mode::FullAccess
+            && !matches!(request, WorkspaceRequest::Managed(_))
+        {
             None
         } else {
             let digest = operation_digest(target, challenge, id, &request)?;
@@ -111,7 +114,9 @@ impl ExecFrame {
             return Ok(false);
         };
         let Some(signature) = origin_fence else {
-            return Ok(target.mode == Mode::FullAccess);
+            return Ok(
+                target.mode == Mode::FullAccess && !matches!(request, WorkspaceRequest::Managed(_))
+            );
         };
         let Ok(signature) = Signature::from_slice(signature) else {
             return Ok(false);
@@ -183,7 +188,6 @@ pub enum WorkspaceRequest {
         root: PathBuf,
         needle: Bytes,
     },
-    SpawnCmd(#[serde(with = "Command")] CommandSpec),
     OpenPty {
         #[serde(with = "Command")]
         command: CommandSpec,
@@ -207,7 +211,6 @@ pub enum WorkspaceRequest {
         #[serde(with = "TerminalSize")]
         size: PtySize,
     },
-    Wait(#[serde(with = "Process")] ProcessIdentity),
     TryWait(#[serde(with = "Process")] ProcessIdentity),
     Terminate(#[serde(with = "Process")] ProcessIdentity),
     Managed(Bytes),
@@ -274,7 +277,9 @@ enum WireError {
     ProcessChanged,
     Overflow,
     Unauthorized,
-    Fenced,
+    Fenced {
+        current_epoch: u64,
+    },
     IdentityConflict,
     UnknownEffect,
     Capacity,

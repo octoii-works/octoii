@@ -53,7 +53,7 @@ pub struct LocalProfile {
     store: Arc<PackStore>,
     cache: Arc<NodeCache>,
     identity: Identity,
-    membership: Membership,
+    membership: Rc<Membership>,
     catalog: RefCell<Rc<LocalScope>>,
     roster_changes: Mutex<()>,
     clock: TokioClock,
@@ -93,7 +93,7 @@ impl LocalProfile {
             store,
             cache,
             identity,
-            membership,
+            membership: Rc::new(membership),
             catalog: RefCell::new(Rc::new(catalog)),
             roster_changes: Mutex::new(()),
             clock: TokioClock::new(),
@@ -153,6 +153,10 @@ impl LocalProfile {
         self.peer_roster_history(self.catalog().id())?
             .pop()
             .ok_or(Error::MissingScopeRoster)
+    }
+
+    pub(crate) fn sync_membership(&self) -> Rc<Membership> {
+        Rc::clone(&self.membership)
     }
 
     pub fn peer_roster_history(&self, id: ScopeId) -> Result<Vec<DeviceRoster>> {
@@ -326,13 +330,13 @@ impl LocalProfile {
         let at = self.commit_time(tx.snapshot())?;
         metadata.thread_id.clone_from(&id);
         metadata.created_hlc = at;
-        tx.put(META, encode(&metadata)?);
+        tx.put(META, encode(&metadata)?)?;
         tx.put(
             PROVIDER_HANDLE_CHAIN,
             encode(&ProviderHandleChain::new(scope_id))?,
-        );
+        )?;
         if let Some(handoff) = handoff {
-            tx.put(HANDOFF, encode(handoff)?);
+            tx.put(HANDOFF, encode(handoff)?)?;
         }
         scope.commit(tx, at, Durability::FullSync).await?;
         let summary = ThreadSummary {
@@ -402,10 +406,10 @@ impl LocalProfile {
                 .host_bindings
                 .insert(self.device_id(), checkout.clone());
             let at = self.commit_time(tx.snapshot())?;
-            tx.put(key.clone(), encode(&workspace)?);
+            tx.put(key.clone(), encode(&workspace)?)?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(workspace),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -503,12 +507,12 @@ impl LocalProfile {
             if catalog.get_in(&tx, &key).await?.is_none() {
                 return Err(Error::UnknownThread(thread.into()));
             }
-            tx.delete(key.clone());
-            tx.delete(crate::workspace::baseline_key(thread));
+            tx.delete(key.clone())?;
+            tx.delete(crate::workspace::baseline_key(thread))?;
             let at = self.commit_time(tx.snapshot())?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -536,11 +540,11 @@ impl LocalProfile {
                 .transpose()?
                 .unwrap_or_default();
             grants.add(more.clone());
-            tx.put(key.clone(), encode(&grants)?);
+            tx.put(key.clone(), encode(&grants)?)?;
             let at = self.commit_time(tx.snapshot())?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(e) => return Err(e.into()),
             }
         }
@@ -597,11 +601,11 @@ impl LocalProfile {
                 .unwrap_or_default();
             preferences.default_model = Some(model.clone());
             preferences.default_reasoning = reasoning;
-            tx.put(PREFS, encode(&preferences)?);
+            tx.put(PREFS, encode(&preferences)?)?;
             let at = self.commit_time(tx.snapshot())?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -617,10 +621,10 @@ impl LocalProfile {
             let scope = self.secrets()?;
             let mut tx = scope.begin().await?;
             let at = self.commit_time(tx.snapshot())?;
-            tx.put(key.clone(), stored.clone());
+            tx.put(key.clone(), stored.clone())?;
             match scope.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -699,10 +703,10 @@ impl LocalProfile {
             }
             let at = self.commit_time(tx.snapshot())?;
             next.updated_hlc = at;
-            tx.put(key.clone(), encode(&next)?);
+            tx.put(key.clone(), encode(&next)?)?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -724,16 +728,39 @@ impl LocalProfile {
             .collect()
     }
 
+    pub(crate) async fn keep_catalog_advisory(&self, id: &str) -> Result<()> {
+        let key = octoii_core::advisory::advisory_key(id)
+            .ok_or(Error::InvalidService("invalid advisory identity"))?;
+        loop {
+            let catalog = self.catalog();
+            let mut tx = catalog.begin().await?;
+            let Some(value) = catalog.get_in(&tx, &key).await? else {
+                return Ok(());
+            };
+            let mut advisory: octoii_core::advisory::Advisory = decode(value.as_ref())?;
+            if !advisory.keep() {
+                return Ok(());
+            }
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(key.clone(), encode(&advisory)?)?;
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub async fn set_catalog(&self, key: Bytes, value: &impl Serialize) -> Result<()> {
         let value = encode(value)?;
         loop {
             let catalog = self.catalog();
             let mut tx = catalog.begin().await?;
             let at = self.commit_time(tx.snapshot())?;
-            tx.put(key.clone(), value.clone());
+            tx.put(key.clone(), value.clone())?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -743,11 +770,11 @@ impl LocalProfile {
         loop {
             let catalog = self.catalog();
             let mut tx = catalog.begin().await?;
-            tx.delete(key.clone());
+            tx.delete(key.clone())?;
             let at = self.commit_time(tx.snapshot())?;
             match catalog.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
-                Err(siphon_db::DbError::Conflict) => continue,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -818,6 +845,113 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_catalog_key_leaves_the_verified_head_unchanged() {
+        use siphon_db::{DbError, DbLimits};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let catalog = profile.catalog();
+        let before = catalog.reader().snapshot().await.unwrap();
+        let key = Bytes::from(vec![b'k'; DbLimits::DEFAULT.max_key_bytes + 1]);
+        assert!(matches!(
+            profile.set_catalog(key, &"value").await,
+            Err(Error::Db(DbError::KeyTooLarge))
+        ));
+        let after = catalog.reader().snapshot().await.unwrap();
+        assert_eq!(after.ref_hash(), before.ref_hash());
+    }
+
+    #[tokio::test]
+    async fn overflow_event_survives_journal_advance_and_rollup_on_the_profile_pack() {
+        use std::num::NonZeroU64;
+
+        use octoii_core::schema::event_key;
+        use rand::{SeedableRng, rngs::StdRng};
+        use siphon_db::{DbLimits, Value};
+        use siphon_durable::{TurnCx, claim_and_commit_turn};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Tool output".into(),
+                model: "model".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let profile_reader = ReadProfile::open(directory.path()).await.unwrap();
+        let reader = profile_reader.scope(thread.scope_id).unwrap();
+        let previous = reader.snapshot().await.unwrap();
+        let base = scope.begin().await.unwrap();
+        let mut turn = TurnCx::new(&scope, &base);
+        let mut output = vec![0; 96 * 1024];
+        StdRng::seed_from_u64(18).fill_bytes(&mut output);
+        let event = ThreadEvent::ToolResult {
+            call_id: "large-result".into(),
+            tool_name: "read-report".into(),
+            output: serde_json::Value::String(hex::encode(output)),
+            is_error: false,
+            interrupted: false,
+            view_id: None,
+        };
+        let encoded = encode(&event).unwrap();
+        assert!(encoded.len() > 128 * 1024);
+        assert!(encoded.len() > DbLimits::DEFAULT.inline_value_threshold);
+        let seq = turn.emit(encoded.clone()).await.unwrap();
+        let turn = turn.into_commit();
+        let receipt = claim_and_commit_turn(
+            &scope,
+            base,
+            profile.timestamp().physical_ms,
+            NonZeroU64::new(60_000).unwrap(),
+            turn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_cursor_range, Some(seq..=seq));
+
+        profile_reader.refresh().await.unwrap();
+        let head = reader
+            .refs()
+            .get_ref(thread.scope_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let journal = reader.snapshot_advance(&previous, head).await.unwrap();
+        assert_eq!(journal.root(), previous.root());
+        assert_eq!(journal.ref_hash(), Some(receipt.ref_hash));
+        let key = event_key(seq);
+        assert!(matches!(
+            reader.get(&journal, &key).await.unwrap(),
+            Some(Value::Blob(value)) if value == encoded
+        ));
+
+        let at = profile.commit_time(&journal).unwrap();
+        let rollup = scope
+            .rollup(at, Durability::FullSync)
+            .await
+            .unwrap()
+            .unwrap();
+        profile_reader.refresh().await.unwrap();
+        let materialized = reader
+            .snapshot_advance(&journal, rollup.head)
+            .await
+            .unwrap();
+        assert_ne!(materialized.root(), journal.root());
+        assert!(matches!(
+            reader.get(&materialized, &key).await.unwrap(),
+            Some(Value::Blob(value)) if value == encoded
+        ));
+        let history = profile_reader.history(&thread.id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, seq);
+        assert_eq!(encode(&history[0].1).unwrap(), encoded);
+    }
 
     #[tokio::test]
     async fn secret_records_use_their_own_uncompressed_padded_scope() {
@@ -1016,7 +1150,8 @@ mod tests {
             )]
             .into(),
         };
-        tx.put(artifact_key("archive"), encode(&artifact).unwrap());
+        tx.put(artifact_key("archive"), encode(&artifact).unwrap())
+            .unwrap();
         let at = owner.commit_time(tx.snapshot()).unwrap();
         scope.commit(tx, at, Durability::FullSync).await.unwrap();
 
@@ -1222,5 +1357,30 @@ mod tests {
             reader.roster(catalog),
             Err(octoii_client::Error::Json(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn keeping_an_advisory_persists_one_decision_in_the_catalog() {
+        use octoii_core::advisory::{Advisory, AdvisoryKind, AdvisoryStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(dir.path()).await.unwrap();
+        let advisory = Advisory::open(
+            AdvisoryKind::MigratedSourceRetained {
+                workspace_id: "old-workspace".into(),
+                migration_id: "local-migration".into(),
+                host: profile.device_id(),
+                root_path: "/recorded-path".into(),
+            },
+            profile.timestamp(),
+        );
+        let key = advisory.key().unwrap();
+        let id = std::str::from_utf8(key.strip_prefix(b"advisory/").unwrap()).unwrap();
+        profile.set_catalog(key.clone(), &advisory).await.unwrap();
+        profile.keep_catalog_advisory(id).await.unwrap();
+        profile.keep_catalog_advisory(id).await.unwrap();
+        let saved: Advisory = profile.catalog_value(key.clone()).await.unwrap().unwrap();
+        assert_eq!(saved.status, AdvisoryStatus::Kept);
+        assert_eq!(saved.key().unwrap(), key);
     }
 }

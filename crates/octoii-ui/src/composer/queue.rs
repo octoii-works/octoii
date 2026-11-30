@@ -168,7 +168,7 @@ fn queued_row(
         .child(show(
             move |r| r.get(is_editing),
             move |_| {
-                surface_control(text_field(draft.into()))
+                surface_control(text_field(draft.into()).build())
                     .id(id.clone())
                     .test_id(id.clone())
                     .label("Edit queued message")
@@ -188,7 +188,9 @@ fn queued_row(
         .child(show(
             move |r| r.get(is_editing),
             move |_| {
-                icon_button(icons::CHECK, "Save queued message")
+                icon_button(icons::CHECK)
+                    .label("Save queued message")
+                    .build()
                     .test_id("queue-edit-save")
                     .size(23.0)
                     .disabled(busy)
@@ -203,7 +205,9 @@ fn queued_row(
                 row()
                     .shrink(0.0)
                     .child(
-                        icon_button(icons::CORNER_UP_RIGHT, "Steer with this message")
+                        icon_button(icons::CORNER_UP_RIGHT)
+                            .label("Steer with this message")
+                            .build()
                             .test_id("queue-promote")
                             .size(23.0)
                             .disabled(busy)
@@ -221,7 +225,9 @@ fn queued_row(
                             }),
                     )
                     .child(
-                        icon_button(icons::PENCIL, "Edit queued message")
+                        icon_button(icons::PENCIL)
+                            .label("Edit queued message")
+                            .build()
                             .test_id("queue-edit")
                             .size(23.0)
                             .disabled(busy)
@@ -233,7 +239,9 @@ fn queued_row(
                             }),
                     )
                     .child(
-                        icon_button(icons::X, "Cancel queued message")
+                        icon_button(icons::X)
+                            .label("Cancel queued message")
+                            .build()
                             .test_id("queue-cancel")
                             .size(23.0)
                             .disabled(busy)

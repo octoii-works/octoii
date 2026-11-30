@@ -14,15 +14,14 @@ use std::sync::Arc;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, headless::DisclosureState, icon_button,
-    parts::button_part, popover,
+    PopoverState, PopupOptions, button, headless::DisclosureState, icon_button, popover,
 };
 use octoii_client::workspace::{DiffScope, WorkspaceDiff};
 use octoii_core::agent::AgentPhase;
 
 use crate::{
     App, WorkspaceDestination,
-    bridge::SharedThread,
+    bridge::{Attention, SharedThread},
     composer,
     design::{
         controls::status_pill,
@@ -144,7 +143,8 @@ fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
         .child(show(
             move |r| r.get(app.layout.compact) || !r.get(app.layout.sidebar_open),
             move |_| {
-                icon_button(icons::PANEL_LEFT, "Show sidebar")
+                icon_button(icons::PANEL_LEFT)
+                    .label("Show sidebar")
                     .test_id("show-sidebar")
                     .on_press(move |w| w.set(app.layout.sidebar_open, true))
             },
@@ -224,12 +224,8 @@ fn header(
                 ))
                 .child(header_title(app, projection))
                 .child(show(
-                    move |r| {
-                        r.with(projection, |p| {
-                            p.0.as_ref().is_some_and(|t| t.pending_approval.is_some())
-                        })
-                    },
-                    move |_| waiting_pill(),
+                    move |r| r.get(selected),
+                    move |_| thread_attention(app),
                 ))
                 .child(show(
                     move |r| {
@@ -247,7 +243,9 @@ fn header(
                         })
                     },
                     move |_| {
-                        button("Next waiting", Size::Sm, ButtonVariant::Ghost)
+                        button("Next waiting")
+                            .sm()
+                            .ghost()
                             .test_id("thread-next-approval")
                             .text_color(ColorToken::Warning)
                             .on_press(move |w| app.next_approval(w))
@@ -275,52 +273,23 @@ fn header_controls(
         .align(AlignItems::Center)
         .child(show(
             move |r| {
-                !r.get(app.layout.compact)
+                app.has_workbench(r)
+                    && !r.get(app.layout.compact)
                     && r.get(app.layout.current)
                         .is_some_and(|id| details::local_workspace_path(r, app, &id).is_some())
             },
             move |b| open_menu(b, app),
         ))
-        .child(
-            button_part(
-                row()
-                    .align(AlignItems::Center)
-                    .child(show(
-                        move |r| r.get(app.layout.compact),
-                        |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
-                    ))
-                    .child(show(
-                        move |r| !r.get(app.layout.compact),
-                        move |_| {
-                            text(move |r: &mut ReadCx<'_>| {
-                                let id = r.get(app.layout.current);
-                                r.with(app.workspace_info, |workspaces| {
-                                    id.as_ref()
-                                        .and_then(|id| workspaces.get(id))
-                                        .filter(|diff| !diff.files.is_empty())
-                                        .map_or_else(
-                                            || "Changes".to_owned(),
-                                            |diff| {
-                                                let (_, added, removed) =
-                                                    details::change_counts(diff);
-                                                format!("+{added} −{removed}")
-                                            },
-                                        )
-                                })
-                            })
-                        },
-                    )),
-                Size::Sm,
-                ButtonVariant::Ghost,
-            )
-            .test_id("thread-changes")
-            .label("Changes")
-            .on_press(move |w| toggle_changes(w, app, panel)),
-        )
+        .child(show(
+            move |r| app.has_workbench(r),
+            move |_| changes_button(app, panel),
+        ))
         .child(keyed(
             move |r| r.get(can_float),
             move |b, room| {
-                let trigger = icon_button(icons::SQUARE_MENU, "Thread details");
+                let trigger = icon_button(icons::SQUARE_MENU)
+                    .label("Thread details")
+                    .build();
                 if *room {
                     trigger
                         .test_id("thread-details")
@@ -338,19 +307,20 @@ fn header_controls(
                             w.update(app.layout.details_float, |open| *open = !*open)
                         })
                 } else {
-                    popover(
-                        b,
-                        "thread-details",
-                        compact_details.into(),
-                        PopupOptions::default().placement(Placement::BELOW.fit(true)),
-                        trigger,
-                        move |b| details::content(b, app, projection, compact_details),
-                    )
+                    popover(PopoverState::controlled(compact_details.into()))
+                        .test_id("thread-details")
+                        .placement(Placement::BELOW.fit(true))
+                        .trigger(trigger)
+                        .style_panel(|style| style.glass_regular().rounded_concentric())
+                        .content(move |b| details::content(b, app, projection, compact_details))
+                        .build(b)
                 }
             },
         ))
         .child(
-            icon_button(icons::PANEL_RIGHT, "Toggle right panel")
+            icon_button(icons::PANEL_RIGHT)
+                .label("Toggle right panel")
+                .build()
                 .test_id("thread-panel-toggle")
                 .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.layout.panel_open)))
                 .on_press(move |w| {
@@ -394,16 +364,62 @@ fn project_crumb(wide: ReadSignal<bool>, name: &str) -> El {
         ))
 }
 
-fn waiting_pill() -> El {
-    status_pill(
-        ColorToken::Warning,
-        icons::SHIELD_QUESTION_MARK,
-        "Waiting for you",
-    )
-    .test_id("thread-waiting")
-    .role(Role::Status)
-    .label("Waiting for you")
-    .live(Live::Polite)
+fn thread_attention(app: App) -> El {
+    let attention = move |r: &mut ReadCx<'_>| {
+        r.get(app.layout.current)
+            .map_or(Attention::Settled, |id| app.data.attention(r, &id))
+    };
+    row()
+        .shrink(0.0)
+        .test_id("thread-attention")
+        .role(Role::Status)
+        .live(Live::Polite)
+        .label(move |r: &mut ReadCx<'_>| attention(r).label())
+        .child(keyed_by(
+            "thread-attention",
+            attention,
+            move |_, state| match state {
+                Attention::Running => status_pill(ColorToken::Accent, icons::CIRCLE_DOT, "Running"),
+                Attention::NeedsYou => status_pill(
+                    ColorToken::Warning,
+                    icons::SHIELD_QUESTION_MARK,
+                    "Waiting for you",
+                )
+                .test_id("thread-waiting"),
+                Attention::Settled => status_pill(ColorToken::TextMuted, icons::CHECK, "Settled"),
+            },
+        ))
+}
+
+fn changes_button(app: App, panel: PanelState) -> El {
+    button(move |r: &mut ReadCx<'_>| {
+        if r.get(app.layout.compact) {
+            return String::new();
+        }
+        let id = r.get(app.layout.current);
+        r.with(app.workspace_info, |workspaces| {
+            id.as_ref()
+                .and_then(|id| workspaces.get(id))
+                .filter(|diff| !diff.files.is_empty())
+                .map_or_else(
+                    || "Changes".to_owned(),
+                    |diff| {
+                        let (_, added, removed) = details::change_counts(diff);
+                        format!("+{added} −{removed}")
+                    },
+                )
+        })
+    })
+    .sm()
+    .ghost()
+    .leading(show(
+        move |r| r.get(app.layout.compact),
+        |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
+    ))
+    .test_id("thread-changes")
+    .label("Changes")
+    .on_press(move |w| toggle_changes(w, app, panel))
+    .build()
 }
 
 fn toggle_changes(w: &mut WriteCx<'_>, app: App, panel: PanelState) {
@@ -432,21 +448,18 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
             w.set_if_changed(open, false);
         },
     );
-    popover(
-        b,
-        "thread-open-workspace",
-        open.into(),
-        PopupOptions::default().placement(Placement::BELOW.fit(true)),
-        button_part(
-            row()
-                .align(AlignItems::Center)
-                .gap(4.0)
-                .child(text("Open"))
-                .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
-            Size::Sm,
-            ButtonVariant::Ghost,
-        ),
-        move |_| {
+    popover(PopoverState::controlled(open.into()))
+        .test_id("thread-open-workspace")
+        .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
+        .style_panel(|style| style.glass_regular().rounded_concentric())
+        .trigger(
+            button("Open")
+                .sm()
+                .ghost()
+                .trailing(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden())
+                .build(),
+        )
+        .content(move |_| {
             col().children(
                 [
                     ("Finder", "finder", WorkspaceDestination::Folder),
@@ -455,7 +468,9 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
                 ]
                 .into_iter()
                 .map(|(label, key, destination)| {
-                    button(label, Size::Sm, ButtonVariant::Ghost)
+                    button(label)
+                        .sm()
+                        .ghost()
                         .test_id(format!("thread-open-{key}"))
                         .on_press(move |w| {
                             let path = w.read(|r| {
@@ -472,8 +487,8 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
                         })
                 }),
             )
-        },
-    )
+        })
+        .build(b)
 }
 
 pub(crate) const TRANSCRIPT: &str = "thread-transcript";
@@ -481,7 +496,7 @@ pub(crate) const TRANSCRIPT: &str = "thread-transcript";
 fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMemory) -> El {
     let thread = b.row_signal(app.data.threads, id.to_owned());
     let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
-    let bookmark = b.read(|r| memory.bookmark(r, id));
+    let bookmark = b.read(|r| memory.bookmark(r, id, projection));
     let restoring = b.signal(bookmark);
     let loaded = b.memo(move |r| r.with(projection, |thread| thread.0.is_some()));
     let missing_page = b.memo(move |r| {
@@ -529,7 +544,7 @@ fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMe
         ))
 }
 
-fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
+fn bottom_pill(app: App, streaming: Memo<bool>, trim_enabled: Signal<bool>) -> El {
     row()
         .position(Position::Absolute)
         .bottom(11.0)
@@ -537,20 +552,20 @@ fn bottom_pill(app: App, streaming: Memo<bool>) -> El {
         .justify(JustifyContent::Center)
         .pointer_events_none()
         .child(
-            button_part(
-                row()
-                    .align(AlignItems::Center)
-                    .gap(6.0)
-                    .child(icon(icons::ARROW_DOWN.into()).size(13.0).a11y_hidden())
-                    .child(text("Back to bottom").text_size(11.5))
-                    .child(show(move |r| r.get(streaming), move |b| pulse_dot(b, app))),
-                Size::Sm,
-                ButtonVariant::Secondary,
-            )
-            .test_id("thread-back-to-bottom")
-            .pointer_events(true)
-            .rounded(Radius::Full)
-            .on_press(|w| w.scroll_to_end(TRANSCRIPT)),
+            button("Back to bottom")
+                .sm()
+                .secondary()
+                .leading(icon(icons::ARROW_DOWN.into()).size(13.0).a11y_hidden())
+                .trailing(show(move |r| r.get(streaming), move |b| pulse_dot(b, app)))
+                .text_size(11.5)
+                .build()
+                .test_id("thread-back-to-bottom")
+                .pointer_events(true)
+                .rounded(Radius::Full)
+                .on_press(move |w| {
+                    w.set_if_changed(trim_enabled, true);
+                    w.scroll_to_end(TRANSCRIPT);
+                }),
         )
 }
 
@@ -582,7 +597,7 @@ fn pulse_dot(b: &mut BuildCx<'_>, app: App) -> El {
     el().size(5.0)
         .rounded(Radius::Full)
         .a11y_hidden()
-        .style(StyleProp::ColorMotion(Spring::SNAP.into()))
+        .motion_color()
         .bg(move |r: &mut ReadCx<'_>| {
             ColorToken::Accent.alpha(if r.get(pulse) { 0.44 } else { 0.9 })
         })
@@ -643,25 +658,24 @@ fn turn_changes(
             let expanded = b.signal(false);
             let disclosure = DisclosureState::new(b, expanded);
             let trigger = disclosure.button(
-                button_part(
-                    row()
-                        .gap(SPACE_2)
-                        .align(AlignItems::Center)
-                        .text_color(ColorToken::TextMuted)
-                        .child(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
-                        .child(text(&title).text_size(12.5))
-                        .child(details::diff_counts(added, removed))
-                        .child(cards::disclosure_chevron(disclosure)),
-                    Size::Sm,
-                    ButtonVariant::Ghost,
-                )
-                .test_id("turn-change-summary")
-                .pl(0.0)
-                .pr(SPACE_2)
-                .label(format!(
-                    "Review {title} from the last turn, +{added} −{removed}"
-                ))
-                .align_self(AlignItems::Start),
+                button(title.clone())
+                    .sm()
+                    .ghost()
+                    .leading(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
+                    .trailing((
+                        details::diff_counts(added, removed),
+                        cards::disclosure_chevron(disclosure),
+                    ))
+                    .text_size(12.5)
+                    .text_color(ColorToken::TextMuted)
+                    .build()
+                    .test_id("turn-change-summary")
+                    .pl(0.0)
+                    .pr(SPACE_2)
+                    .label(format!(
+                        "Review {title} from the last turn, +{added} −{removed}"
+                    ))
+                    .align_self(AlignItems::Start),
             );
             let diff = diff.clone();
             let inline_thread = thread.clone();

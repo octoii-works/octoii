@@ -412,7 +412,7 @@ mod tests {
         let result = handler
             .cas(&request, expected, next, Durability::FullSync, now)
             .await;
-        assert!(matches!(result, Err(HubError::GcPublicationFenced)));
+        assert!(matches!(result, Err(HubError::GcPublicationFenced { .. })));
     }
 
     async fn reopen(disk: &Path, authority: VerifyingKey, grace: Option<NonZeroU64>) -> NativeHub {

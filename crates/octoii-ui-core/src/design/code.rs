@@ -9,7 +9,7 @@ use std::{
 
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, Size, parts::button_part};
+use octara_kit::button;
 use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
 
 use crate::{
@@ -224,8 +224,11 @@ fn code_header(
                 }),
         )
         .child(
-            button_part(
-                el().child(keyed(
+            button("")
+                .sm()
+                .ghost()
+                .build()
+                .child(el().child(keyed(
                     move |r| r.get(copied),
                     move |_, is_copied| {
                         let (glyph, color) = if *is_copied {
@@ -238,35 +241,32 @@ fn code_header(
                             .text_color(color)
                             .a11y_hidden()
                     },
-                )),
-                Size::Sm,
-                ButtonVariant::Ghost,
-            )
-            .label("Copy code")
-            .tooltip("Copy code")
-            .size(24.0)
-            .p(0.0)
-            .justify(JustifyContent::Center)
-            .align(AlignItems::Center)
-            .rounded(6.0)
-            .on_press(move |w| {
-                let text = read_text(w);
-                w.request_service(
-                    ServiceRequest::WriteClipboard {
-                        items: vec![ClipboardItem::Text(text)],
-                    },
-                    |_, _| {},
-                );
-                w.set(copied, true);
-                w.spawn_in(scope, "Reset copy indicator", move |task| async move {
-                    task.sleep(Duration::from_millis(1400)).await;
-                    task.write(|w| {
-                        if w.is_scope_alive(scope) {
-                            w.set(copied, false);
-                        }
+                )))
+                .label("Copy code")
+                .tooltip("Copy code")
+                .size(24.0)
+                .p(0.0)
+                .justify(JustifyContent::Center)
+                .align(AlignItems::Center)
+                .rounded(6.0)
+                .on_press(move |w| {
+                    let text = read_text(w);
+                    w.request_service(
+                        ServiceRequest::WriteClipboard {
+                            items: vec![ClipboardItem::Text(text)],
+                        },
+                        |_, _| {},
+                    );
+                    w.set(copied, true);
+                    w.spawn_in(scope, "Reset copy indicator", move |task| async move {
+                        task.sleep(Duration::from_millis(1400)).await;
+                        task.write(|w| {
+                            if w.is_scope_alive(scope) {
+                                w.set(copied, false);
+                            }
+                        });
                     });
-                });
-            }),
+                }),
         )
 }
 

@@ -11,7 +11,8 @@ use octoii_core::schema::{artifact_key, decode, thread_policies};
 use octoii_core::secrets::secrets_policies;
 use octoii_core::view::ArtifactManifest;
 use siphon_db::{BlobCap, BlobStore, DbError, MergePolicies, ScopeSnapshot};
-use siphon_hub::{HubOperation, HubResponse};
+use siphon_durable::{DetachedPost, read_detached_inbox, rebase_detached_inbox};
+use siphon_hub::{HubError, HubOperation, HubResponse};
 use siphon_store::{
     ChunkStore, Durability, E2eeError, HlcTimestamp, Permission, SignedRefHead, StoreError,
 };
@@ -126,7 +127,7 @@ impl LocalProfile {
                     authority.roster.key_epoch,
                 );
                 client
-                    .publish_proposal(&local, &credential, &authority)
+                    .publish_proposal(self, &local, &credential, &authority)
                     .await?;
             }
             None => {
@@ -159,7 +160,7 @@ impl LocalProfile {
                 )
                 .await?;
             client
-                .publish_proposal(scope, &credential, &authority)
+                .publish_proposal(self, scope, &credential, &authority)
                 .await?;
             let snapshot = scope.reader().snapshot().await?;
             if snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
@@ -285,7 +286,7 @@ impl HubClient {
         scope: &LocalScope,
         credential: &HubCredential,
         authority: &ScopeAuthority,
-        mut merge_at: HlcTimestamp,
+        merge_at: HlcTimestamp,
         policies: &MergePolicies,
     ) -> Result<()> {
         let hub = self.hub(scope.id(), credential).await?;
@@ -296,43 +297,7 @@ impl HubClient {
             return Ok(());
         }
         if let Some(head) = remote {
-            if let Some(local) = local.head()
-                && merge_at <= local.hlc
-            {
-                merge_at.observe(local.hlc, merge_at.physical_ms)?;
-            }
-            if merge_at <= head.hlc {
-                merge_at.observe(head.hlc, merge_at.physical_ms)?;
-            }
-            let (verified, _pin) = hub
-                .receive(
-                    scope.id(),
-                    scope.reader().chunks(),
-                    (&authority.verifier, &authority.membership),
-                    head,
-                )
-                .await?;
-            if let Err(error) = scope
-                .merge_head(verified.clone(), merge_at, policies, Durability::FullSync)
-                .await
-            {
-                if !matches!(error, DbError::Store(StoreError::EpochFenced))
-                    || local.head().is_none()
-                {
-                    return Err(error.into());
-                }
-                let candidate = scope.reader().snapshot_at(Some(verified.clone())).await?;
-                if scope
-                    .reader()
-                    .lowest_common_ancestor(&local, &candidate)
-                    .await?
-                    != local.commit_cap()
-                {
-                    return Err(error.into());
-                }
-                crate::coordination::persist_authoritative_ref(scope.reader().chunks(), verified)
-                    .await?;
-            }
+            import_hub_head(&hub, scope, authority, head, merge_at, policies).await?;
         }
         let local = scope.reader().snapshot().await?;
         if local.ref_hash() == remote_hash {
@@ -361,6 +326,7 @@ impl HubClient {
     /// Upload the local signer's detached proposal without modifying the hub lease.
     async fn publish_proposal(
         &self,
+        profile: &LocalProfile,
         scope: &LocalScope,
         credential: &HubCredential,
         authority: &ScopeAuthority,
@@ -370,27 +336,25 @@ impl HubClient {
             return Ok(());
         };
         let hub = self.hub(scope.id(), credential).await?;
-        let previous = hub.branch(scope.writer()).await?;
-        if previous.as_ref().map(SignedRefHead::hash).transpose()? == Some(head.hash()?) {
-            return Ok(());
+        match upload_proposal(&hub, scope, authority, &proposal, head).await {
+            Err(Error::Hub(HubError::GcPublicationFenced { cutoff_ms })) => {
+                let now = crate::hub::unix_millis()?;
+                if now <= cutoff_ms {
+                    return Err(HubError::GcPublicationFenced { cutoff_ms }.into());
+                }
+                let reader = scope.reader();
+                let intents = read_detached_inbox(reader, &proposal).await?;
+                let guarded = profile.detached_rebase_scope(scope.id(), self, head.hash()?)?;
+                if let DetachedPost::Queued(rebased) =
+                    rebase_detached_inbox(&guarded, &intents, now).await?
+                {
+                    let proposal = reader.snapshot_at(Some(rebased.head.clone())).await?;
+                    upload_proposal(&hub, scope, authority, &proposal, &rebased.head).await?;
+                }
+                Ok(())
+            }
+            result => result,
         }
-        let ids = scope
-            .reader()
-            .reachable_ids(&proposal, usize::MAX)
-            .await?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let _pin = scope.reader().chunks().pin_batch(&ids).await?;
-        let access = HubBlobAccess::new(scope.reader().chunks(), &hub);
-        for cap in blob_references(scope, &proposal).await? {
-            upload_retained_blob(&access, &cap, &proposal, authority).await?;
-        }
-        hub.upload(scope.reader().chunks(), &ids).await?;
-        hub.publish_branch(
-            previous.as_ref().map(SignedRefHead::hash).transpose()?,
-            head,
-        )
-        .await
     }
 
     /// Only a current lease holder can incorporate authenticated branch proposals.
@@ -422,7 +386,10 @@ impl HubClient {
                     head,
                 )
                 .await?;
-            let epoch = current.head().ok_or(StoreError::EpochFenced)?.epoch;
+            let epoch = current
+                .head()
+                .ok_or_else(|| StoreError::fenced(None))?
+                .epoch;
             let now = crate::hub::unix_millis()?;
             siphon_durable::drain_detached_inbox(scope, verified, epoch, now).await?;
         }
@@ -470,6 +437,78 @@ impl HubClient {
         }
         Ok(false)
     }
+}
+
+async fn import_hub_head(
+    hub: &crate::hub::HubSession,
+    scope: &LocalScope,
+    authority: &ScopeAuthority,
+    head: SignedRefHead,
+    mut at: HlcTimestamp,
+    policies: &MergePolicies,
+) -> Result<()> {
+    let reader = scope.reader();
+    let local = reader.snapshot().await?;
+    if local.ref_hash() == Some(head.hash()?) {
+        return Ok(());
+    }
+    if let Some(local) = local.head()
+        && at <= local.hlc
+    {
+        at.observe(local.hlc, at.physical_ms)?;
+    }
+    if at <= head.hlc {
+        at.observe(head.hlc, at.physical_ms)?;
+    }
+    let (verified, _pin) = hub
+        .receive(
+            scope.id(),
+            reader.chunks(),
+            (&authority.verifier, &authority.membership),
+            head,
+        )
+        .await?;
+    if let Err(error) = scope
+        .merge_head(verified.clone(), at, policies, Durability::FullSync)
+        .await
+    {
+        if !matches!(error, DbError::Store(StoreError::EpochFenced(_))) || local.head().is_none() {
+            return Err(error.into());
+        }
+        let candidate = reader.snapshot_at(Some(verified.clone())).await?;
+        if reader.lowest_common_ancestor(&local, &candidate).await? != local.commit_cap() {
+            return Err(error.into());
+        }
+        crate::coordination::persist_authoritative_ref(reader.chunks(), verified).await?;
+    }
+    Ok(())
+}
+
+async fn upload_proposal(
+    hub: &crate::hub::HubSession,
+    scope: &LocalScope,
+    authority: &ScopeAuthority,
+    proposal: &ScopeSnapshot,
+    head: &SignedRefHead,
+) -> Result<()> {
+    let previous = hub.branch(scope.writer()).await?;
+    let expected = previous.as_ref().map(SignedRefHead::hash).transpose()?;
+    if expected == Some(head.hash()?) {
+        return Ok(());
+    }
+    let reader = scope.reader();
+    let ids = reader
+        .reachable_ids(proposal, usize::MAX)
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let _pin = reader.chunks().pin_batch(&ids).await?;
+    let access = HubBlobAccess::new(reader.chunks(), hub);
+    for cap in blob_references(scope, proposal).await? {
+        upload_retained_blob(&access, &cap, proposal, authority).await?;
+    }
+    hub.upload(reader.chunks(), &ids).await?;
+    hub.publish_branch(expected, head).await
 }
 
 async fn upload_retained_blob<S: ChunkStore + Clone>(
@@ -552,7 +591,8 @@ mod tests {
                 .into(),
             })
             .unwrap(),
-        );
+        )
+        .unwrap();
         let at = profile.commit_time(base.snapshot()).unwrap();
         scope.commit(base, at, Durability::FullSync).await.unwrap();
         claim_and_commit_turn(
@@ -615,7 +655,8 @@ mod tests {
             )]
             .into(),
         };
-        tx.put(artifact_key("artifact"), encode(&manifest).unwrap());
+        tx.put(artifact_key("artifact"), encode(&manifest).unwrap())
+            .unwrap();
         let at = profile.commit_time(tx.snapshot()).unwrap();
         scope.commit(tx, at, Durability::FullSync).await.unwrap();
         let secret = "private-key-only-in-encrypted-vault";
@@ -783,7 +824,7 @@ mod tests {
                 NoEffects,
                 NonZeroU64::new(60_000).unwrap(),
             );
-            assert_eq!(Box::pin(engine.acquire()).await.unwrap(), Some(1));
+            assert_eq!(Box::pin(engine.acquire()).await.unwrap(), 1);
             phone.sync(&client).await.unwrap();
             vps.sync(&client).await.unwrap();
             let phone_scope = phone.scope(thread.scope_id).unwrap();
@@ -791,7 +832,7 @@ mod tests {
             assert_eq!(cached.head().unwrap().lease.unwrap().owner, mac.device_id());
             for key in [STATE, b"e/forbidden"] {
                 let mut tx = phone_scope.begin_non_fenced().await.unwrap();
-                tx.put(key, b"forbidden" as &[u8]);
+                tx.put(key, b"forbidden" as &[u8]).unwrap();
                 assert!(
                     phone_scope
                         .commit_non_fenced(
@@ -914,6 +955,119 @@ mod tests {
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(20), Box::pin(exercise)) => result.unwrap(),
+            result = serve_sync_tcp(listener, &hub) => panic!("hub stopped: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_cutoff_rebases_detached_intents_onto_its_latest_verified_parent() {
+        use crate::hub::unix_millis;
+        use siphon_durable::{
+            RoutedSignal, SignalId, TurnCommit, claim_and_commit_turn, post_detached_signal,
+        };
+        use std::num::NonZeroU64;
+
+        let owner_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
+        let thread = owner
+            .create_thread(NewThread {
+                title: "Offline Hub intents".into(),
+                model: "fixture/unused".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        let request = LocalProfile::device_request(peer_dir.path(), "Peer".into()).unwrap();
+        let grant = owner.add_device(&request).await.unwrap();
+        let peer = LocalProfile::join(peer_dir.path(), grant, owner.authority_id())
+            .await
+            .unwrap();
+        let scope_id = thread.scope_id;
+        let hub = TestHub::provision(&owner).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = HubClient::tcp(listener.local_addr().unwrap());
+        let exercise = async {
+            owner.sync(&client).await.unwrap();
+            let owner_scope = owner.execution_scope(scope_id, Some(&client)).unwrap();
+            claim_and_commit_turn(
+                &owner_scope,
+                owner_scope.begin().await.unwrap(),
+                owner.timestamp().physical_ms,
+                NonZeroU64::new(60_000).unwrap(),
+                TurnCommit::default(),
+            )
+            .await
+            .unwrap();
+            peer.sync(&client).await.unwrap();
+            let peer_scope = peer.scope(scope_id).unwrap();
+            let intents = [7, 8].map(|number| RoutedSignal {
+                id: SignalId([number; 16]),
+                target: scope_id,
+                topic: Bytes::from_static(b"fixture"),
+                payload: Bytes::from(vec![number]),
+            });
+            for signal in &intents {
+                assert!(matches!(
+                    post_detached_signal(&peer_scope, signal, peer.timestamp().physical_ms)
+                        .await
+                        .unwrap(),
+                    DetachedPost::Queued(_)
+                ));
+            }
+            let old = peer_scope
+                .reader()
+                .snapshot_non_fenced(peer.device_id())
+                .await
+                .unwrap();
+            let old = old.head().unwrap();
+            let cutoff_ms = old.hlc.physical_ms;
+            let tx = owner_scope.begin().await.unwrap();
+            let at = owner.commit_time(tx.snapshot()).unwrap();
+            let canonical = owner_scope
+                .commit(tx, at, Durability::FullSync)
+                .await
+                .unwrap();
+            assert_eq!(canonical.head.lease.unwrap().owner, owner.device_id());
+            while unix_millis().unwrap() <= cutoff_ms {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            hub.restore_gc_cutoff(&owner, scope_id, cutoff_ms)
+                .await
+                .unwrap();
+            let roster = peer.roster(scope_id).unwrap();
+            let credential = HubCredential::new(
+                peer.sync_signer(),
+                Some(roster.id().unwrap()),
+                roster.key_epoch,
+            );
+            let session = client.hub(scope_id, &credential).await.unwrap();
+            assert!(
+                matches!(session.publish_branch(None, old).await, Err(Error::Hub(HubError::GcPublicationFenced { cutoff_ms: observed })) if observed == cutoff_ms)
+            );
+            assert!(session.branch(peer.device_id()).await.unwrap().is_none());
+            peer.sync(&client).await.unwrap();
+            let rebuilt = session.branch(peer.device_id()).await.unwrap().unwrap();
+            assert!(rebuilt.hlc.physical_ms > cutoff_ms);
+            assert_eq!(rebuilt.parents.as_slice(), &[canonical.hash]);
+            assert_eq!(rebuilt.lease, canonical.head.lease);
+            assert_eq!(rebuilt.key_epoch, canonical.head.key_epoch);
+            let reader = peer_scope.reader();
+            let snapshot = reader.snapshot_at(Some(rebuilt.clone())).await.unwrap();
+            let recovered = read_detached_inbox(reader, &snapshot).await.unwrap();
+            assert_eq!(
+                recovered.iter().map(|signal| signal.id).collect::<Vec<_>>(),
+                intents.iter().map(|signal| signal.id).collect::<Vec<_>>()
+            );
+            peer.sync(&client).await.unwrap();
+            assert_eq!(
+                session.branch(peer.device_id()).await.unwrap(),
+                Some(rebuilt)
+            );
+        };
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), Box::pin(exercise)) => result.unwrap(),
             result = serve_sync_tcp(listener, &hub) => panic!("hub stopped: {result:?}"),
         }
     }

@@ -9,8 +9,8 @@ use jiff::{
 };
 use octara::prelude::*;
 use octara_kit::{
-    ButtonVariant, ComboboxOptions, Size as ControlSize, button, combobox,
-    headless::{Choice, Selection},
+    button, combobox,
+    headless::{Choice, ComboboxState, SelectionModel},
     text_area, text_field,
 };
 use octoii_client::ThreadWatches;
@@ -364,17 +364,16 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
             })
             .collect()
     });
-    let thread_picker = combobox(
-        "automation-target",
-        "Target thread",
-        Selection::Single(target.into()),
-        options,
-        ComboboxOptions::default()
-            .placeholder("Search threads…")
-            .popup(picker_popup().width(300.0)),
-        move |label| {
-            surface_control(button(
-                bind(move |r| {
+    let selection = SelectionModel::single(b, target);
+    let thread_picker = combobox(ComboboxState::new(b, options, selection))
+        .test_id("automation-target")
+        .label("Target thread")
+        .options(options)
+        .placeholder("Search threads…")
+        .popup(picker_popup().width(300.0))
+        .trigger(move |_| {
+            surface_control(
+                button(bind(move |r| {
                     let thread = r.get(target);
                     r.with(app.data.catalog, |catalog| {
                         thread
@@ -382,14 +381,12 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
                             .map(|thread| thread.title.clone())
                     })
                     .unwrap_or_else(|| "Select thread".into())
-                }),
-                ControlSize::Sm,
-                ButtonVariant::Secondary,
-            ))
-            .label(label)
-        },
-        choice_details(target.into()),
-    );
+                }))
+                .sm()
+                .build(),
+            )
+        })
+        .render(choice_details(target.into()));
     let schedule = segmented_control(
         b,
         "Trigger",
@@ -408,7 +405,7 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
         .child(thread_picker)
         .child(field(name, "automation-name", "Name", "Automation name"))
         .child(
-            surface_control(text_area(instructions.into()))
+            surface_control(text_area(instructions.into()).build())
                 .rows(2, 4)
                 .label("Instructions")
                 .test_id("automation-instructions")
@@ -518,7 +515,7 @@ fn field(
     placeholder: &'static str,
 ) -> El {
     col().child(
-        surface_control(text_field(signal.into()))
+        surface_control(text_field(signal.into()).build())
             .label(label)
             .placeholder(placeholder)
             .test_id(id),

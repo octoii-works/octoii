@@ -5,10 +5,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use octara::prelude::*;
 use octoii_client::reactive::CatalogProjection;
 
-use crate::{
-    App, PlatformBridge, Section, ThreadNotification, ThreadNotificationKind,
-    bridge::thread_title_text,
-};
+use crate::{App, Section, ThreadNotification, ThreadNotificationKind, bridge::thread_title_text};
 
 const UNDO_DURATION: Duration = Duration::from_secs(5);
 
@@ -56,7 +53,7 @@ impl Activity {
         }
     }
 
-    pub(crate) fn bind(self, b: &mut BuildCx<'_>, app: App, platform: &dyn PlatformBridge) {
+    pub(crate) fn bind(self, b: &mut BuildCx<'_>, app: App) {
         b.watch(
             move |r| SharedCatalog(r.get(app.data.catalog)),
             move |w, SharedCatalog(catalog), previous| {
@@ -121,30 +118,6 @@ impl Activity {
                 }
             },
         );
-        if let Some(mut activations) = platform.notification_activations() {
-            b.spawn("Notification navigation", move |task| async move {
-                loop {
-                    let thread = activations.borrow_and_update().clone();
-                    if let Some(thread) = thread
-                        && task
-                            .write(|w| {
-                                let exists = w.with(app.data.catalog, |catalog| {
-                                    catalog.threads.contains_key(&thread)
-                                });
-                                if exists {
-                                    app.select(w, &thread);
-                                }
-                            })
-                            .is_none()
-                    {
-                        break;
-                    }
-                    if activations.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
     }
 
     fn notice(self, w: &mut WriteCx<'_>, thread: String, action: Mutation) -> ThreadUndo {
@@ -184,13 +157,14 @@ fn notify(w: &mut WriteCx<'_>, app: App, thread: &str, kind: ThreadNotificationK
         });
         (app.platform(r), title)
     });
-    if let Err(error) = platform.notify_thread(ThreadNotification {
-        thread_id: thread.to_owned(),
-        title,
-        kind,
-    }) {
-        app.report(w, error);
-    }
+    platform.notify_thread(
+        w,
+        ThreadNotification {
+            thread_id: thread.to_owned(),
+            title,
+            kind,
+        },
+    );
 }
 
 impl App {

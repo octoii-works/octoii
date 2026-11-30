@@ -3,9 +3,9 @@ use std::fmt;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size as KitSize,
+    button,
     headless::{Choice, MenuState},
-    parts::{button_part, popup_surface},
+    theme::parts::popup_surface,
 };
 use octoii_core::{
     agent::AgentPhase,
@@ -63,7 +63,11 @@ pub(super) fn thread_row(
                 .unwrap_or(ThreadStatus::Idle)
         })
     });
-    let trigger = button_part(col(), KitSize::Sm, ButtonVariant::Ghost)
+    let trigger = button("")
+        .sm()
+        .ghost()
+        .build()
+        .child(col())
         .test_id(format!("sidebar-thread-{id}"))
         .style_with(move |r, style| {
             let curve = if r.get(app.appearance.reduce_motion) {

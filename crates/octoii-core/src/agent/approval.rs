@@ -30,7 +30,7 @@ pub enum ApprovalError {
 }
 
 /// A local user decision bound to the request presented for approval.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApprovalIntent {
     resolution: ApprovalResolution,
     request_digest: [u8; 32],
@@ -56,6 +56,13 @@ impl ApprovalIntent {
 
     pub fn decision(&self) -> ApprovalDecision {
         self.resolution.decision
+    }
+
+    pub fn validate_request(&self, pending: &ApprovalRequest) -> Result<(), ApprovalError> {
+        if self.resolution.id != pending.id || self.request_digest != request_digest(pending)? {
+            return Err(ApprovalError::RequestChanged);
+        }
+        Ok(())
     }
 }
 
@@ -101,14 +108,11 @@ impl SignedApprovalResolution {
         signer: &SigningKey,
         managed_approvals: BTreeMap<String, ManagedToolApproval>,
     ) -> Result<Self, ApprovalError> {
-        let pending_digest = request_digest(pending)?;
-        if intent.request_digest != pending_digest {
-            return Err(ApprovalError::RequestChanged);
-        }
+        intent.validate_request(pending)?;
         let writer = DeviceId(signer.verifying_key().to_bytes());
         let context = context(
             pending,
-            pending_digest,
+            intent.request_digest,
             &intent.resolution,
             &managed_approvals,
             scope_id,

@@ -2,9 +2,7 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant as Variant, Size as ControlSize, button, icon_button, separator, text_field,
-};
+use octara_kit::{button, icon_button, separator, text_field};
 use octara_webview::{
     NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProps,
 };
@@ -166,7 +164,9 @@ pub(super) fn browser_tab(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                         .on_submit(submit.clone()),
                 )
                 .child(
-                    button("Go", ControlSize::Sm, Variant::Secondary)
+                    button("Go")
+                        .sm()
+                        .secondary()
                         .test_id("panel-browser-go")
                         .on_press(submit),
                 ),
@@ -279,12 +279,14 @@ fn browser_content(
             .grow(1.),
         )
         .children(find.map(|find| {
-            icon_button(icons::SEARCH, "Find in page")
+            icon_button(icons::SEARCH)
+                .label("Find in page")
                 .test_id(BROWSER_FIND)
                 .on_press(move |w| find.open(w, app))
         }))
         .child(
-            icon_button(icons::EXTERNAL_LINK, "Open in browser")
+            icon_button(icons::EXTERNAL_LINK)
+                .label("Open in browser")
                 .test_id("panel-browser-external")
                 .disabled(bind(move |r| r.with(actual_url, |url| !is_web_url(url))))
                 .on_press(move |w| {
@@ -294,7 +296,8 @@ fn browser_content(
                 }),
         )
         .child(
-            icon_button(icons::PAPERCLIP, "Add page reference")
+            icon_button(icons::PAPERCLIP)
+                .label("Add page reference")
                 .test_id("panel-browser-reference")
                 .disabled(bind(move |r| {
                     r.with(actual_url, |url| !is_web_url(url))
@@ -393,9 +396,13 @@ fn browser_navigation(page: Signal<NavigationState>) -> El {
 }
 
 fn browser_button(icon: icons::LucideIcon, label: &str, id: &str, command: WebViewCommand) -> El {
-    icon_button(icon, label).test_id(id).on_press(move |w| {
-        octara_webview::send(w, BROWSER_NATIVE, command.clone());
-    })
+    icon_button(icon)
+        .label(label)
+        .test_id(id)
+        .on_press(move |w| {
+            octara_webview::send(w, BROWSER_NATIVE, command.clone());
+        })
+        .build()
 }
 
 fn capture_browser(
@@ -526,22 +533,27 @@ impl BrowserFind {
                             .placeholder("Find in page")
                             .grow(1.)
                             .min_w(0)
-                            .on_key(move |w, event| self.escape(w, event))
+                            .configure_editor(|editor| {
+                                editor.on_key(move |w, event| self.escape(w, event))
+                            })
                             .on_input(move |w, _| self.search(w, FindDirection::Next))
                             .on_submit(move |w| self.search(w, FindDirection::Next)),
                     )
                     .child(
-                        icon_button(icons::CHEVRON_UP, "Previous match")
+                        icon_button(icons::CHEVRON_UP)
+                            .label("Previous match")
                             .test_id("panel-browser-find-previous")
                             .on_press(move |w| self.search(w, FindDirection::Previous)),
                     )
                     .child(
-                        icon_button(icons::CHEVRON_DOWN, "Next match")
+                        icon_button(icons::CHEVRON_DOWN)
+                            .label("Next match")
                             .test_id("panel-browser-find-next")
                             .on_press(move |w| self.search(w, FindDirection::Next)),
                     )
                     .child(
-                        icon_button(icons::X, "Close find")
+                        icon_button(icons::X)
+                            .label("Close find")
                             .test_id("panel-browser-find-close")
                             .on_press(move |w| self.close(w)),
                     )

@@ -7,6 +7,8 @@ mod composer_sessions;
 mod navigation;
 mod previews;
 mod reconnect;
+mod replay;
+mod security;
 mod settings_automation;
 mod transcript;
 mod visual_capture;
@@ -76,20 +78,24 @@ struct FixturePlatform {
     native_browser: bool,
     saved_theme: Mutex<Option<octoii_ui::theme::ThemeSettings>>,
     modifiers: Option<tokio::sync::watch::Sender<bool>>,
-    routes: Option<tokio::sync::watch::Sender<Option<String>>>,
-    notifications: Mutex<Vec<octoii_ui::ThreadNotification>>,
+    notification_profile: Option<Arc<str>>,
 }
 
 impl octoii_ui::PlatformBridge for FixturePlatform {
-    fn notify_thread(&self, notification: octoii_ui::ThreadNotification) -> Result<(), String> {
-        self.notifications.lock().unwrap().push(notification);
-        Ok(())
+    fn bind_window(&self, b: &mut octara::prelude::BuildCx<'_>, app: octoii_ui::App) {
+        if let Some(profile) = &self.notification_profile {
+            crate::macos::desktop_services::bind(b, app, profile.clone());
+        }
     }
 
-    fn notification_activations(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
-        self.routes
-            .as_ref()
-            .map(tokio::sync::watch::Sender::subscribe)
+    fn notify_thread(
+        &self,
+        w: &mut octara::prelude::WriteCx<'_>,
+        notification: octoii_ui::ThreadNotification,
+    ) {
+        if let Some(profile) = &self.notification_profile {
+            crate::macos::desktop_services::post(w, profile, notification);
+        }
     }
 
     fn primary_modifier_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
@@ -112,8 +118,22 @@ impl octoii_ui::PlatformBridge for FixturePlatform {
     }
 }
 
+fn fixture_app(
+    runtime: RuntimeHandle,
+    platform: Arc<dyn octoii_ui::PlatformBridge>,
+    notifications: octara_notifications::MockNotifications,
+) -> octara::AppDefinition {
+    octoii_ui::app(runtime, platform)
+        .with_module(octara_biometrics::mock())
+        .with_module(octara_desktop_shell::mock())
+        .with_module(octara_network::mock())
+        .with_module(notifications)
+        .with_module(octara_picker::mock())
+        .with_module(octara_webview::mock())
+}
+
 struct Ui {
-    driver: HeadlessDriver,
+    driver: Box<HeadlessDriver>,
     window: WindowId,
     carets: octoii_ui::DraftCarets,
 }
@@ -121,7 +141,7 @@ struct Ui {
 impl Ui {
     fn new(driver: HeadlessDriver, window: WindowId) -> Self {
         Self {
-            driver,
+            driver: Box::new(driver),
             window,
             carets: octoii_ui::DraftCarets::default(),
         }
@@ -151,10 +171,17 @@ impl Ui {
         size: Size,
         platform: Arc<dyn octoii_ui::PlatformBridge>,
     ) -> Self {
+        Self::launch_with_notifications(runtime, size, platform, octara_notifications::mock())
+    }
+
+    fn launch_with_notifications(
+        runtime: RuntimeHandle,
+        size: Size,
+        platform: Arc<dyn octoii_ui::PlatformBridge>,
+        notifications: octara_notifications::MockNotifications,
+    ) -> Self {
         let mut driver = HeadlessDriver::default();
-        let app = octoii_ui::app(runtime, platform)
-            .with_module(octara_picker::mock())
-            .with_module(octara_webview::mock());
+        let app = fixture_app(runtime, platform, notifications);
         let windows = app
             .launch_with_window_options(driver.app_mut(), None, |options| {
                 options.viewport.size = size;
@@ -309,7 +336,7 @@ impl Ui {
             .window(self.window)
             .unwrap()
             .tree()
-            .visual(node.target.node().unwrap())
+            .text_style(node.target.node().unwrap())
             .font_size
     }
 
@@ -660,9 +687,12 @@ async fn with_daemon<F: Future<Output = ()>>(models: Arc<Models>, test: impl FnO
         .tempdir_in("/tmp")
         .unwrap();
     let profile = directory.path().join("profile");
-    let daemon = Daemon::new(LocalProfile::init(&profile).await.unwrap(), None).with_models(models);
+    let daemon = Daemon::new(LocalProfile::init(&profile).await.unwrap(), None)
+        .with_models(models)
+        .with_mock_approval_presence();
     let (stop, stopping) = oneshot::channel();
-    let run = daemon.run_until(
+    // Keep the daemon and headless UI futures off each other's debug stack frames.
+    let run = Box::pin(daemon.run_until(
         TunnelServeConfig {
             relays: vec![],
             stun: vec![],
@@ -671,9 +701,10 @@ async fn with_daemon<F: Future<Output = ()>>(models: Arc<Models>, test: impl FnO
         async {
             let _ = stopping.await;
         },
-    );
+    ));
+    let test = Box::pin(test(profile.clone()));
     let clients = async {
-        test(profile.clone()).await;
+        test.await;
         stop.send(()).unwrap();
     };
     timeout(Duration::from_secs(90), async {

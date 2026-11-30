@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use siphon_hub::{ChunkResponse, HubOperation, HubResponse, ReachabilityDigest};
+use siphon_hub::{ChunkResponse, HubError, HubOperation, HubResponse, ReachabilityDigest};
 use siphon_store::{
     CasOutcome, ChunkId, DeviceId, DeviceRoster, Durability, RefHash, SignedRefHead, SignedRequest,
     StoreError,
@@ -8,7 +8,7 @@ use siphon_store::{
 
 pub const MAX_HUB_MESSAGE: usize = 34 * 1024 * 1024;
 pub const AUDIENCE_REQUEST: &[u8] = &[0];
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -203,15 +203,18 @@ impl HubReply {
             Ok(HubResponse::Chunks(chunks)) => WireReply::Chunks(chunks.chunks),
             Ok(HubResponse::Stored) => WireReply::Stored,
             Ok(HubResponse::Roster(id)) => WireReply::Roster(id.0),
-            Err(error) => WireReply::Error(StoreError::from(error).into()),
+            Err(error) => match error.encode_recovery() {
+                Some(recovery) => WireReply::Recovery(recovery),
+                None => WireReply::Error(StoreError::from(error).into()),
+            },
         };
         encode(&(nonce, response))
     }
 
-    pub(super) fn decode(bytes: &[u8], nonce: [u8; 16]) -> Result<HubResponse> {
+    pub(super) fn decode(bytes: &[u8], nonce: [u8; 16]) -> siphon_hub::Result<HubResponse> {
         let (echo, response) = decode::<([u8; 16], WireReply)>(bytes)?;
         if echo != nonce {
-            return Err(StoreError::IntegrityMismatch);
+            return Err(StoreError::IntegrityMismatch.into());
         }
         Ok(match response {
             WireReply::Head(head) => HubResponse::Head(decode_head(head)?),
@@ -225,7 +228,8 @@ impl HubReply {
             }),
             WireReply::Stored => HubResponse::Stored,
             WireReply::Roster(id) => HubResponse::Roster(ChunkId(id)),
-            WireReply::Error(error) => return Err(error.into()),
+            WireReply::Error(error) => return Err(StoreError::from(error).into()),
+            WireReply::Recovery(recovery) => return Err(HubError::decode_recovery(&recovery)?),
         })
     }
 }
@@ -239,12 +243,12 @@ enum WireReply {
     Stored,
     Roster([u8; 32]),
     Error(WireError),
+    Recovery(Bytes),
 }
 
 #[derive(Deserialize, Serialize)]
 enum WireError {
     Unauthorized,
-    EpochFenced,
     Rollback,
     Integrity,
     MissingChunk([u8; 32]),
@@ -258,7 +262,6 @@ impl From<StoreError> for WireError {
     fn from(value: StoreError) -> Self {
         match value {
             StoreError::Unauthorized | StoreError::Auth(_) => Self::Unauthorized,
-            StoreError::EpochFenced => Self::EpochFenced,
             StoreError::RollbackAttack => Self::Rollback,
             StoreError::IntegrityMismatch => Self::Integrity,
             StoreError::MissingChunk(id) => Self::MissingChunk(id.0),
@@ -277,7 +280,6 @@ impl From<WireError> for StoreError {
     fn from(value: WireError) -> Self {
         match value {
             WireError::Unauthorized => Self::Unauthorized,
-            WireError::EpochFenced => Self::EpochFenced,
             WireError::Rollback => Self::RollbackAttack,
             WireError::Integrity => Self::IntegrityMismatch,
             WireError::MissingChunk(id) => Self::MissingChunk(ChunkId(id)),

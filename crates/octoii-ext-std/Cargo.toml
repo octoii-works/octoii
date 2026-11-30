@@ -39,6 +39,3 @@ siphon-sandbox = { workspace = true, features = ["local"] }
 
 [lints]
 workspace = true
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["fs"] }

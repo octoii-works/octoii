@@ -2,14 +2,14 @@ mod state;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use octara::{prelude::*, tw};
+use octara::prelude::*;
+use octara_headless::{
+    Sortable, TabsState,
+    nav::tabs::{Activation, Orientation},
+};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PopupOptions, Size,
-    headless::{TabsState, tabs::Activation, tabs::Orientation},
-    icon_button,
-    parts::button_part,
-    popover, separator,
+    Button, ButtonVariant, PopoverState, Size, button, icon_button, popover, separator,
 };
 use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
@@ -28,6 +28,8 @@ use state::{Tab, TerminalPresentation, close_tab, focus, selected};
 #[derive(Default, Deserialize, Serialize)]
 struct ThreadTabs {
     tabs: Vec<TabKey>,
+    #[serde(default)]
+    tab_order: Vec<TabKey>,
     dismissed: BTreeMap<String, u64>,
     targets: Vec<ViewTarget>,
     change_scope: Option<DiffScope>,
@@ -82,7 +84,10 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
-        .bg(ColorToken::Surface)
+        .style_with(move |r, style| match r.get(app.appearance.material) {
+            WindowMaterial::Opaque => style.material(MaterialToken::Surface),
+            WindowMaterial::Vibrancy(_) => style.glass_regular(),
+        })
         .on_command("navigation.back", move |w| {
             if w.get(app.layout.compact) {
                 w.set(app.layout.panel_open, false);
@@ -107,6 +112,35 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
         ))
 }
 
+fn sortable_tabs(
+    b: &mut BuildCx<'_>,
+    panel: PanelState,
+    thread: String,
+    tabs: impl FnMut(&mut ReadCx<'_>) -> Vec<Tab> + 'static,
+) -> (StateList<TabKey, Tab>, Sortable<TabKey, Tab>) {
+    let rows = b.list_from([]);
+    b.watch(tabs, move |w, tabs, _| {
+        w.reconcile_list(
+            rows,
+            tabs.iter()
+                .cloned()
+                .map(|tab| (tab.key.clone(), tab))
+                .collect(),
+        );
+    });
+    b.watch(
+        move |r| r.keys(rows),
+        move |w, keys, previous| {
+            if previous.is_some_and(|previous| {
+                previous.len() == keys.len() && keys.iter().all(|key| previous.contains(key))
+            }) {
+                panel.set_tab_order(w, &thread, keys.clone());
+            }
+        },
+    );
+    (rows, Sortable::new(b, rows, DropAxis::Horizontal))
+}
+
 fn thread_panel(
     b: &mut BuildCx<'_>,
     app: App,
@@ -124,17 +158,13 @@ fn thread_panel(
         })
     });
     let list_thread = thread.clone();
-    let choices = b.derive_list(move |r| {
+    let (choices, sortable) = sortable_tabs(b, panel, thread.clone(), move |r| {
         let durable = r.get(durable);
         let (views, artifacts) = match &durable {
             Some((views, artifacts)) => (Some(views.0.as_ref()), Some(artifacts.0.as_ref())),
             None => (None, None),
         };
-        panel
-            .visible_tabs(r, &list_thread, views, artifacts)
-            .into_iter()
-            .map(|tab| (tab.key.clone(), tab))
-            .collect()
+        panel.visible_tabs(r, &list_thread, views, artifacts)
     });
     let read_thread = thread.clone();
     let write_thread = thread.clone();
@@ -148,6 +178,7 @@ fn thread_panel(
     );
     let control = TabsState::new(b, selection, Activation::Automatic, Orientation::Horizontal);
     let open = b.signal(false);
+    let popup = PopoverState::new(b, open);
     let compact = app.layout.compact;
     let strip_thread = thread.clone();
     let menu_thread = thread.clone();
@@ -174,7 +205,8 @@ fn thread_panel(
                 .child(show(
                     move |r| r.get(compact),
                     move |_| {
-                        icon_button(icons::ARROW_LEFT, "Back")
+                        icon_button(icons::ARROW_LEFT)
+                            .label("Back")
                             .test_id("panel-back")
                             .on_press(move |w| w.set(app.layout.panel_open, false))
                     },
@@ -190,18 +222,17 @@ fn thread_panel(
                                 .overflow_x(Overflow::Scroll)
                                 .gap(4),
                         )
-                        .child(each(choices, move |_, key, tab| {
-                            panel_tab(app, panel, &strip_thread, control, key, tab)
+                        .child(each(choices, move |b, key, tab| {
+                            panel_tab(b, app, &strip_thread, control, sortable, key, tab)
                         })),
                 )
-                .child(popover(
-                    b,
-                    "panel-new-tab",
-                    open.into(),
-                    PopupOptions::default().placement(Placement::BELOW.fit(true)),
-                    icon_button(icons::PLUS, "New tab"),
-                    move |_| opening_menu(app, panel, &menu_thread, open),
-                ))
+                .child(
+                    popover(popup)
+                        .test_id("panel-new-tab")
+                        .placement(Placement::BELOW.fit(true))
+                        .trigger(icon_button(icons::PLUS).label("New tab").build())
+                        .content(move |_| opening_menu(app, panel, &menu_thread, open)),
+                )
                 .child(spacer())
                 .child(keyed(
                     move |r| {
@@ -215,18 +246,23 @@ fn thread_panel(
                     },
                     move |_, state| match *state {
                         "compact" => el(),
-                        "filled" => icon_button(icons::MINIMIZE_2, "Restore panel")
+                        "filled" => icon_button(icons::MINIMIZE_2)
+                            .label("Restore panel")
                             .test_id("panel-fill")
-                            .on_press(move |w| w.set(app.layout.panel_filled, false)),
-                        _ => icon_button(icons::MAXIMIZE_2, "Fill panel")
+                            .on_press(move |w| w.set(app.layout.panel_filled, false))
+                            .build(),
+                        _ => icon_button(icons::MAXIMIZE_2)
+                            .label("Fill panel")
                             .test_id("panel-fill")
-                            .on_press(move |w| w.set(app.layout.panel_filled, true)),
+                            .on_press(move |w| w.set(app.layout.panel_filled, true))
+                            .build(),
                     },
                 ))
                 .child(show(
                     move |r| !r.get(compact),
                     move |_| {
-                        icon_button(icons::PANEL_RIGHT_CLOSE, "Hide panel")
+                        icon_button(icons::PANEL_RIGHT_CLOSE)
+                            .label("Hide panel")
                             .test_id("panel-hide")
                             .tooltip("Hide panel (⌘\\)")
                             .on_press(move |w| w.set(app.layout.panel_open, false))
@@ -286,62 +322,56 @@ fn empty_panel(app: App, panel: PanelState, thread: &Arc<str>) -> El {
 }
 
 fn panel_tab(
+    b: &mut BuildCx<'_>,
     app: App,
-    panel: PanelState,
     thread: &str,
     control: TabsState<TabKey>,
+    sortable: Sortable<TabKey, Tab>,
     key: &TabKey,
     tab: RowSignal<Tab>,
 ) -> El {
+    let panel = PanelState::from_context(b);
     let current = key.clone();
     let close_visible = key.clone();
     let close = key.clone();
     let close_key = key.clone();
     let owner = thread.to_owned();
     let close_owner = owner.clone();
-    let tab_button = button_part(
-        row()
-            .gap(5)
-            .child(keyed(
-                move |r| {
-                    r.try_with(tab, |tab| kind_name(tab.kind))
-                        .unwrap_or("surface")
-                },
-                move |_, name| icon(kind_icon(name)).size(13).shrink(0.).a11y_hidden(),
-            ))
-            .child(
-                text(bind(move |r| {
-                    r.try_with(tab, |tab| tab.label.clone()).unwrap_or_default()
-                }))
+    let label =
+        move |r: &mut ReadCx<'_>| r.try_with(tab, |tab| tab.label.clone()).unwrap_or_default();
+    let content = row()
+        .align(AlignItems::Center)
+        .gap(5)
+        .px(6)
+        .min_w(42)
+        .max_w(132)
+        .text_size(FontSizeToken::Xs)
+        .text_weight(500)
+        .a11y_hidden()
+        .select_none()
+        .child(keyed(
+            move |r| {
+                r.try_with(tab, |tab| kind_name(tab.kind))
+                    .unwrap_or("surface")
+            },
+            move |_, name| icon(kind_icon(name)).size(13).shrink(0.),
+        ))
+        .child(
+            text(bind(label))
                 .min_w(0)
                 .text_overflow(TextOverflow::Ellipsis),
-            ),
-        Size::Sm,
-        ButtonVariant::Ghost,
-    )
-    .min_w(42)
-    .max_w(132)
-    .test_id(format!("panel-tab-{key}"))
-    .style_with(move |r, style| {
-        let curve = if r.get(app.appearance.reduce_motion) {
-            Curve::Instant
-        } else {
-            Spring::SNAP.into()
-        };
-        style.style(StyleProp::ColorMotion(curve))
-    })
-    .on_key(move |w, key| {
-        if key.key == Key::Delete {
-            close_tab(w, app, panel, &close_owner, &close_key);
-            return true;
-        }
-        false
-    });
-    row()
+        );
+    let tab_root = octara_kit::theme::parts::focus_outline(row())
+        .border_color(Color::TRANSPARENT)
         .align(AlignItems::Center)
         .shrink(0.)
-        .rounded(RadiusToken::Md)
+        .min_h(26)
+        .when(When::Touch, |style| style.min_h(44).min_w(44))
+        .rounded_concentric()
         .group("tab")
+        .label(bind(label))
+        .test_id(format!("panel-tab-{key}"))
+        .hover(|style| style.bg(ColorToken::SurfaceHover))
         .style_with(move |r, style| {
             if control.is_selected(r, &current) {
                 style.bg(ColorToken::SurfacePressed)
@@ -349,12 +379,22 @@ fn panel_tab(
                 style
             }
         })
-        .child(control.tab(tab_button, key.clone()))
+        .on_key(move |w, key| {
+            if key.key == Key::Delete {
+                close_tab(w, app, panel, &close_owner, &close_key);
+                return true;
+            }
+            false
+        })
+        .child(content)
         .child(
-            icon_button(icons::X, "Close tab")
-                .tab_index(-1)
+            icon_button(icons::X)
+                .label("Close tab")
                 .size(22)
-                .tw(tw!("opacity-0 group-hover/tab:opacity-100"))
+                .opacity(0.0)
+                .build()
+                .tab_index(-1)
+                .group_hover("tab", |style| style.opacity(1.0))
                 .style_with(move |r, style| {
                     if control.is_selected(r, &close_visible) {
                         style.opacity(1.0)
@@ -369,7 +409,8 @@ fn panel_tab(
                         .unwrap_or_default()
                 }))
                 .on_press(move |w| close_tab(w, app, panel, &owner, &close)),
-        )
+        );
+    sortable.item(b, control.tab(tab_root, key.clone()), key)
 }
 
 fn opening_menu(app: App, panel: PanelState, thread: &str, open: Signal<bool>) -> El {
@@ -411,15 +452,12 @@ fn opening_menu(app: App, panel: PanelState, thread: &str, open: Signal<bool>) -
         }))
 }
 
-fn tab_action(label: &str, kind: ViewKind, size: Size, appearance: ButtonVariant) -> El {
-    button_part(
-        row()
-            .gap(7)
-            .child(icon(kind_icon(kind_name(kind))).size(14).a11y_hidden())
-            .child(text(label)),
-        size,
-        appearance,
-    )
+fn tab_action(label: &str, kind: ViewKind, size: Size, appearance: ButtonVariant) -> Button {
+    button(label)
+        .control_size(size)
+        .variant(appearance)
+        .style_content(|style| style.gap(7))
+        .leading(icon(kind_icon(kind_name(kind))).size(14))
 }
 
 fn kind_name(kind: ViewKind) -> &'static str {
@@ -453,6 +491,51 @@ mod tests {
     use octoii_core::view::{SurfaceContent, ViewPayload};
 
     use super::*;
+
+    #[test]
+    fn sorting_panel_rows_updates_only_the_owning_thread_order() {
+        let mut runtime = AppRuntime::new(|_, _| unreachable!());
+        let views = Arc::new(BTreeMap::from(["a", "b"].map(|id| {
+            (
+                id.to_owned(),
+                Arc::new(DurableView {
+                    id: id.into(),
+                    title: id.into(),
+                    revision: 1,
+                    open: true,
+                    content: ViewPayload::Surface(SurfaceContent::Checklist { items: Vec::new() }),
+                }),
+            )
+        })));
+        let first = TabKey::View("a".into());
+        let second = TabKey::View("b".into());
+        let (panel, rows, sorter) = runtime
+            .build(|b| {
+                let panel = PanelState::bind(b);
+                let views = views.clone();
+                let (rows, sorter) = sortable_tabs(b, panel, "owner".into(), move |r| {
+                    panel.visible_tabs(r, "owner", Some(&views), None)
+                });
+                (panel, rows, sorter)
+            })
+            .unwrap();
+        runtime
+            .update(None, |w| {
+                assert_eq!(w.keys(rows), [first.clone(), second.clone()]);
+                assert!(sorter.move_item(w, &first, &second, DropPosition::After));
+            })
+            .unwrap();
+        runtime
+            .update(None, |w| {
+                for (thread, expected) in
+                    [("owner", [&second, &first]), ("other", [&first, &second])]
+                {
+                    let tabs = w.read(|r| panel.visible_tabs(r, thread, Some(&views), None));
+                    assert!(tabs.iter().map(|tab| &tab.key).eq(expected));
+                }
+            })
+            .unwrap();
+    }
 
     #[test]
     fn durable_views_keep_collectors_idle_during_live_updates() {

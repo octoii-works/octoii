@@ -220,7 +220,7 @@ mod tests {
     };
     use siphon_db::KeyRange;
     use siphon_sandbox::Executor;
-    use siphon_store::{DeviceId, ScopeId};
+    use siphon_store::{DeviceId, RefHash, RefStore, ScopeId, WatchFilter};
 
     use super::*;
 
@@ -249,6 +249,15 @@ mod tests {
                 .await
                 .unwrap(),
         );
+    }
+
+    async fn wait_for_head(profile: &LocalProfile, scope: ScopeId, hash: RefHash) {
+        let scope = profile.scope(scope).unwrap();
+        let reader = scope.reader();
+        let mut refs = reader.refs().watch_refs(WatchFilter::Scope(scope.id()));
+        while reader.snapshot().await.unwrap().ref_hash() != Some(hash) {
+            refs.recv().await.expect("live sync ref watch closed");
+        }
     }
 
     #[tokio::test]
@@ -295,38 +304,6 @@ mod tests {
         use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
         let mut content = vec![0; 2 * 1024 * 1024];
         StdRng::seed_from_u64(22).fill_bytes(&mut content);
-        let scope = owner.scope(thread.scope_id).unwrap();
-        let mut transaction = scope.begin().await.unwrap();
-        let blob_store =
-            siphon_db::BlobStore::new(scope.reader().chunks(), transaction.snapshot().crypto());
-        let (blob, pin) = blob_store
-            .write(content.as_slice(), siphon_store::Durability::FullSync)
-            .await
-            .unwrap()
-            .into_parts();
-        transaction.retain(pin);
-        transaction.put(
-            artifact_key("bulk"),
-            encode(&ArtifactManifest {
-                id: "bulk".into(),
-                title: "Bulk".into(),
-                files: [(
-                    "data".into(),
-                    ArtifactEntry {
-                        media_type: "application/octet-stream".into(),
-                        size: content.len() as u64,
-                        blob,
-                    },
-                )]
-                .into(),
-            })
-            .unwrap(),
-        );
-        let at = owner.commit_time(transaction.snapshot()).unwrap();
-        scope
-            .commit(transaction, at, siphon_store::Durability::FullSync)
-            .await
-            .unwrap();
 
         let exercise = async {
             assert!(peer.threads().await.unwrap().is_empty());
@@ -340,6 +317,41 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(peer.thread(&thread.id).await.unwrap().title, thread.title);
+            let scope = owner.scope(thread.scope_id).unwrap();
+            let mut transaction = scope.begin().await.unwrap();
+            let blob_store =
+                siphon_db::BlobStore::new(scope.reader().chunks(), transaction.snapshot().crypto());
+            let (blob, pin) = blob_store
+                .write(content.as_slice(), siphon_store::Durability::FullSync)
+                .await
+                .unwrap()
+                .into_parts();
+            transaction.retain(pin);
+            transaction
+                .put(
+                    artifact_key("bulk"),
+                    encode(&ArtifactManifest {
+                        id: "bulk".into(),
+                        title: "Bulk".into(),
+                        files: [(
+                            "data".into(),
+                            ArtifactEntry {
+                                media_type: "application/octet-stream".into(),
+                                size: content.len() as u64,
+                                blob,
+                            },
+                        )]
+                        .into(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            let at = owner.commit_time(transaction.snapshot()).unwrap();
+            let publication = scope
+                .commit(transaction, at, siphon_store::Durability::FullSync)
+                .await
+                .unwrap();
+            wait_for_head(&peer, thread.scope_id, publication.hash).await;
             let received = peer
                 .read_artifact_file(&thread.id, "bulk", "data", (0, content.len()), None)
                 .await
@@ -353,6 +365,20 @@ mod tests {
             assert!(!advertised.direct_addrs.is_empty());
             assert_scope_converged(&owner, &peer, owner.catalog().id()).await;
             assert_scope_converged(&owner, &peer, thread.scope_id).await;
+            peer.enqueue(
+                &thread.id,
+                &message(peer.device_id(), "live reverse update"),
+            )
+            .await
+            .unwrap();
+            let reverse = peer
+                .scope(thread.scope_id)
+                .unwrap()
+                .reader()
+                .snapshot()
+                .await
+                .unwrap();
+            wait_for_head(&owner, thread.scope_id, reverse.ref_hash().unwrap()).await;
 
             owner
                 .set_secret("owner-only", "owner".into())
@@ -366,9 +392,34 @@ mod tests {
             peer.enqueue(&thread.id, &message(peer.device_id(), "from peer"))
                 .await
                 .unwrap();
-            peer.sync_peer(owner.device_id(), PeerTunnelConfig::default())
-                .await
-                .unwrap();
+            let secrets = owner.secrets().unwrap();
+            let thread_scope = owner.scope(thread.scope_id).unwrap();
+            let mut secret_updates = secrets
+                .reader()
+                .refs()
+                .watch_refs(WatchFilter::Scope(secrets.id()));
+            let mut thread_updates = thread_scope
+                .reader()
+                .refs()
+                .watch_refs(WatchFilter::Scope(thread_scope.id()));
+            while owner.secret_names().await.unwrap().len() != 2 {
+                secret_updates.recv().await.unwrap();
+            }
+            loop {
+                let reader = thread_scope.reader();
+                let snapshot = reader.snapshot().await.unwrap();
+                if reader
+                    .range(&snapshot, KeyRange::prefix(INBOX))
+                    .await
+                    .unwrap()
+                    .len()
+                    == 4
+                {
+                    wait_for_head(&peer, thread.scope_id, snapshot.ref_hash().unwrap()).await;
+                    break;
+                }
+                thread_updates.recv().await.unwrap();
+            }
             assert_eq!(
                 owner.secret_names().await.unwrap(),
                 ["owner-only", "peer-only"]
@@ -382,13 +433,14 @@ mod tests {
                     .await
                     .unwrap()
                     .len(),
-                3
+                4
             );
             assert_scope_converged(&owner, &peer, owner.catalog().id()).await;
             assert_scope_converged(&owner, &peer, thread.scope_id).await;
         };
+        let local = tokio::task::LocalSet::new();
         tokio::select! {
-            outcome = tokio::time::timeout(Duration::from_secs(20), exercise) => outcome.unwrap(),
+            outcome = tokio::time::timeout(Duration::from_secs(20), local.run_until(exercise)) => outcome.unwrap(),
             result = inbox.serve(&owner) => panic!("peer sync service stopped: {result:?}"),
         }
         tunnel.close().await;
@@ -613,8 +665,9 @@ mod tests {
             assert_eq!(one.session().peer(), tunnel.peer_id());
             assert_eq!(two.session().peer(), tunnel.peer_id());
         };
+        let local = tokio::task::LocalSet::new();
         tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(15), exercise) => result.unwrap(),
+            result = tokio::time::timeout(Duration::from_secs(15), local.run_until(exercise)) => result.unwrap(),
             result = service.serve(&owner) => panic!("tunnel service stopped: {result:?}"),
         }
         tunnel.close().await;

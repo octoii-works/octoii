@@ -6,7 +6,7 @@ use octoii_core::agent::ViewVisibility;
 use octoii_core::view::{
     ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewTarget,
 };
-use octoii_ui_core::{App, prose::PeekTarget};
+use octoii_ui_core::{App, live::TerminalStreamState, prose::PeekTarget};
 use serde::{Deserialize, Serialize};
 
 use super::ThreadTabs;
@@ -20,7 +20,7 @@ pub struct PanelState {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct TerminalPresentation {
     pub offset: u64,
-    pub locked: Option<Arc<String>>,
+    pub locked: Option<TerminalStreamState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -136,6 +136,12 @@ impl PanelState {
     pub(crate) fn change_scope(self, r: &mut ReadCx<'_>, thread: &str) -> DiffScope {
         self.read(r, thread, |tabs| tabs.and_then(|tabs| tabs.change_scope))
             .unwrap_or(DiffScope::Uncommitted)
+    }
+
+    pub(super) fn set_tab_order(self, w: &mut WriteCx<'_>, thread: &str, order: Vec<TabKey>) {
+        self.mutate(w, thread, |tabs| {
+            replace_if_changed(&mut tabs.tab_order, order)
+        });
     }
 
     pub fn set_change_scope(self, w: &mut WriteCx<'_>, thread: &str, scope: DiffScope) {
@@ -306,6 +312,15 @@ fn visible_tabs(
             (view.open && dismissed != Some(&view.revision))
                 .then(|| Tab::new(TabKey::View(view.id.clone()), &view.title, view.kind()))
         }));
+    }
+    if let Some(state) = state {
+        result.sort_by_key(|tab| {
+            state
+                .tab_order
+                .iter()
+                .position(|key| key == &tab.key)
+                .unwrap_or(usize::MAX)
+        });
     }
     result
 }
@@ -497,6 +512,8 @@ pub(super) fn close_tab(
     panel.mutate(w, thread, |state| {
         let previous_count = state.tabs.len();
         state.tabs.retain(|tab| tab != key);
+        let previous_order = state.tab_order.len();
+        state.tab_order.retain(|tab| tab != key);
         let anchor_cleared = state.anchors.remove(key).is_some();
         let terminal_cleared = state.terminals.remove(key).is_some();
         let dismissed = match (key, revision) {
@@ -505,7 +522,11 @@ pub(super) fn close_tab(
             }
             _ => false,
         };
-        state.tabs.len() != previous_count || anchor_cleared || terminal_cleared || dismissed
+        state.tabs.len() != previous_count
+            || state.tab_order.len() != previous_order
+            || anchor_cleared
+            || terminal_cleared
+            || dismissed
     });
     if let TabKey::View(id) = key {
         set_visibility(w, app, thread, id, ViewVisibility::Closed);
@@ -671,6 +692,14 @@ mod tests {
             tabs.last().map(|tab| &tab.key),
             Some(&TabKey::View("surface".into()))
         );
+
+        state.tab_order = vec![TabKey::View("surface".into()), TabKey::Files];
+        let ordered = visible_tabs(Some(&state), Some(&projection.views), None);
+        assert!(ordered.into_iter().map(|tab| tab.key).eq([
+            TabKey::View("surface".into()),
+            TabKey::Files,
+            TabKey::Changes,
+        ]));
 
         state.dismissed.clear();
         Arc::make_mut(&mut projection.views).insert(

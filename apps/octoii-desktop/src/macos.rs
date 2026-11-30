@@ -16,8 +16,8 @@ use octara_host_native::{ShellError, ShellHook};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
 mod browser;
+pub(crate) mod desktop_services;
 mod modifiers;
-mod notifications;
 mod platform;
 
 use platform::Desktop;
@@ -28,7 +28,7 @@ struct Options {
     /// Profile directory (defaults to OCTOII_DATA_DIR, OCTOII_HOME or ~/.octoii).
     #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
-    /// Path to the octoii CLI (defaults to OCTOII_DAEMON, the sibling binary or PATH).
+    /// Path to the octoii CLI (defaults to OCTOII_DAEMON, the bundled or sibling binary, or PATH).
     #[arg(long, value_name = "PATH")]
     daemon: Option<PathBuf>,
 }
@@ -50,24 +50,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let memory = env::var_os("OCTARA_RESTART_STATE")
         .is_none()
         .then(|| WindowMemory::open(directory));
-    let application = if let Some(memory) = &memory {
-        let state = memory.last_state.clone();
-        application.startup(move |app| {
-            if let Some(state) = state {
-                app.import_persisted(state);
-            }
-            Ok(())
-        })
-    } else {
-        application
-    };
+    let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
         application,
         WindowHooks {
             memory,
             carets: octoii_ui::DraftCarets::default(),
             selection: None,
-            activation: None,
         },
     );
     let shutdown = executor.block_on(runtime.shutdown());
@@ -78,12 +67,34 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// Start the desktop from the environment of an Octara runner.
 pub fn startup() -> AppDefinition {
     match connect(Options::default()) {
-        Ok(ConnectedDesktop { application, .. }) => application,
+        Ok(ConnectedDesktop {
+            application,
+            directory,
+            ..
+        }) => {
+            let memory = env::var_os("OCTARA_RESTART_STATE")
+                .is_none()
+                .then(|| WindowMemory::open(directory));
+            restore_window_state(application, memory.as_ref())
+        }
         Err(error) => {
             eprintln!("octoii-desktop: {error}");
             std::process::exit(1);
         }
     }
+}
+
+fn restore_window_state(
+    application: AppDefinition,
+    memory: Option<&WindowMemory>,
+) -> AppDefinition {
+    let Some(state) = memory.and_then(|memory| memory.last_state.clone()) else {
+        return application;
+    };
+    application.startup(move |app| {
+        app.import_persisted(state);
+        Ok(())
+    })
 }
 
 fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
@@ -116,7 +127,12 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         })?;
     let platform = Arc::new(Desktop::new(directory.clone(), daemon));
     let application = octoii_ui::app(runtime.clone(), platform)
+        .with_module(octara_biometrics::module())
+        .with_module(octara_desktop_shell::module())
+        .with_module(octara_network::module())
+        .with_module(octara_notifications::module())
         .with_module(octara_picker::module())
+        .with_module(octara_secure_store::module())
         .with_module(octara_webview::module());
     Ok(ConnectedDesktop {
         application,
@@ -230,21 +246,17 @@ struct WindowHooks {
     memory: Option<WindowMemory>,
     carets: octoii_ui::DraftCarets,
     selection: Option<WindowId>,
-    activation: Option<(WindowId, bool)>,
 }
 
 impl ShellHook for WindowHooks {
     fn before_input(&mut self, app: &App, window: WindowId, input: &Input) {
         self.carets.before_input(app, window, input);
-        match input {
+        if matches!(
+            input,
             Input::Interaction(InteractionEvent::PointerUp { .. } | InteractionEvent::Key(_))
-            | Input::Host(HostReply::DocumentSelection { .. }) => {
-                self.selection = Some(window);
-            }
-            Input::Interaction(InteractionEvent::WindowActive(active)) => {
-                self.activation = Some((window, *active));
-            }
-            _ => {}
+                | Input::Host(HostReply::DocumentSelection { .. })
+        ) {
+            self.selection = Some(window);
         }
     }
 
@@ -253,10 +265,6 @@ impl ShellHook for WindowHooks {
         app: &mut App,
         _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
     ) -> Result<Option<Duration>, ShellError> {
-        if let Some((window, active)) = self.activation.take() {
-            octoii_ui::set_window_active(app, window, active)
-                .map_err(|error| ShellError(error.to_string()))?;
-        }
         if let Some(window) = self.selection.take() {
             octoii_ui::sync_reply_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
@@ -333,15 +341,25 @@ fn daemon_executable(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     let sibling = env::current_exe()
         .ok()
         .map(|exe| exe.with_file_name("octoii"));
+    let bundled = sibling.as_deref().and_then(bundled_daemon);
     let path = env::var_os("PATH");
-    sibling
+    bundled
         .into_iter()
+        .chain(sibling)
         .chain(path.iter().flat_map(env::split_paths).map(|dir| dir.join("octoii")))
         .find_map(|candidate| check(&candidate).ok())
         .ok_or_else(|| io::Error::new(
             io::ErrorKind::NotFound,
-            "could not find the octoii CLI next to the desktop app or on PATH. Supply --daemon PATH or set OCTOII_DAEMON",
+            "could not find the octoii CLI in the app bundle, beside the desktop executable or on PATH. Supply --daemon PATH or set OCTOII_DAEMON",
         ))
+}
+
+fn bundled_daemon(executable: &Path) -> Option<PathBuf> {
+    let macos = executable.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.ends_with("MacOS") && contents.ends_with("Contents") && bundle.extension()? == "app")
+        .then(|| contents.join("Resources/assets/octoii"))
 }
 
 #[cfg(test)]

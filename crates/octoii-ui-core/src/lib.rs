@@ -6,11 +6,13 @@ pub mod bridge;
 pub mod design;
 pub mod live;
 pub mod prose;
+pub mod security;
 pub mod state;
 pub mod theme;
 
 pub use state::{App, DraftFile, LaunchAgentAction, MessagePreview, Section};
 
+use octara::prelude::{BuildCx, WriteCx};
 use std::path::Path;
 use theme::ThemeSettings;
 
@@ -38,13 +40,9 @@ pub enum ThreadNotificationKind {
 
 /// Services provided by a platform shell. The runtime still owns all product data.
 pub trait PlatformBridge: Send + Sync + 'static {
-    fn notify_thread(&self, _notification: ThreadNotification) -> Result<(), String> {
-        Ok(())
-    }
+    fn bind_window(&self, _b: &mut BuildCx<'_>, _app: App) {}
 
-    fn notification_activations(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
-        None
-    }
+    fn notify_thread(&self, _w: &mut WriteCx<'_>, _notification: ThreadNotification) {}
 
     fn primary_modifier_changes(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         None

@@ -82,13 +82,15 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
 
         scroll_to_page_start(&mut ui);
         let initial_anchor = ui.node("thread-row-119");
-        let expected = initial_anchor.slot_origin.unwrap().0.y
-            - ui.node("thread-transcript").scroll_offset.unwrap().y;
+        // Scrolling to the start places the first row at the top. Prepending and
+        // the host's compensating scroll offset settle on separate feedback passes.
+        let expected = 0.0;
         let store = runtime.reactive();
         ui.wait_for("older events merge into the visible list", |tree| {
             store.snapshot().threads[&thread.id].history_before == Some(71)
                 && node(tree, "thread-row-119")
                     .is_some_and(|row| row.slot_origin.unwrap().0.y > 0.0)
+                && transcript_row_offset(tree, "thread-row-119") == Some(expected)
         })
         .await;
         let older = ui.node("thread-row-119");
@@ -104,6 +106,7 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
         ui.wait_for("the second earlier page arrives", |tree| {
             store.snapshot().threads[&thread.id].history_before == Some(23)
                 && node(tree, "thread-row-71").is_some_and(|row| row.slot_origin.unwrap().0.y > 0.0)
+                && transcript_row_offset(tree, "thread-row-71") == Some(0.0)
         })
         .await;
         scroll_to_page_start(&mut ui);
@@ -112,6 +115,7 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
                 .history_before
                 .is_none()
                 && node(tree, "thread-row-23").is_some_and(|row| row.slot_origin.unwrap().0.y > 0.0)
+                && transcript_row_offset(tree, "thread-row-23") == Some(0.0)
         })
         .await;
         let last_anchor = ui.node("thread-row-23");
@@ -127,7 +131,10 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
         .await;
         ui.press(&sidebar_id(&thread.id));
         ui.wait_for_title("Long transcript").await;
-        ui.wait_for_node("thread-row-23").await;
+        ui.wait_for("the restored reader settles on its bookmark", |tree| {
+            transcript_row_offset(tree, "thread-row-23") == Some(anchor_in_view)
+        })
+        .await;
         let returned = ui.node("thread-transcript");
         assert_ne!(returned.target, scroll.target);
         assert_eq!(
@@ -154,6 +161,12 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
 fn scroll_to_page_start(ui: &mut Ui) {
     let offset = ui.node("thread-transcript").scroll_offset.unwrap();
     ui.wheel_transcript(-offset.y);
+}
+
+fn transcript_row_offset(tree: &TreeSnapshot, id: &str) -> Option<f32> {
+    let row = node(tree, id)?.slot_origin?.0.y;
+    let scroll = node(tree, "thread-transcript")?.scroll_offset?.y;
+    Some(row - scroll)
 }
 
 #[tokio::test]

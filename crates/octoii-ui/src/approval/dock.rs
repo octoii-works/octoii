@@ -1,11 +1,13 @@
 use std::{path::Path, rc::Rc};
 
+use octara::module::ModuleError;
 use octara::prelude::*;
-use octara_icons as icons;
-use octara_kit::{
-    ButtonVariant, PopupOptions, Size, button, parts::button_part, popover, text_area, text_field,
+use octara_biometrics::{
+    Authenticate, Authentication, BiometricCapability, GetBiometricCapability,
 };
-use octara_markdown::markdown;
+use octara_icons as icons;
+use octara_kit::{ButtonVariant, button, text_area, text_field};
+use octoii_client::{Error, ipc::ApprovalPresenceError};
 use octoii_core::agent::{
     ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ApprovalResolution,
     ToolEffectInput,
@@ -17,11 +19,7 @@ use super::{
 };
 use crate::{
     App,
-    design::{
-        code::code_block,
-        surface::floating_dock_card,
-        tokens::{CONTROL_SM, SPACE_2, SPACE_4},
-    },
+    design::tokens::{CONTROL_SM, SPACE_2, SPACE_4},
     theme::WELL,
 };
 
@@ -41,9 +39,10 @@ pub(crate) fn ask_dock(
         request: Rc::clone(&request),
         text: b.signal(String::new()),
         submitting: b.signal(false),
+        message: b.signal(None),
     };
     match &request.kind {
-        ApprovalKind::Question { prompt, .. } => question(b, approval, prompt),
+        ApprovalKind::Question { prompt, .. } => question(approval, prompt),
         ApprovalKind::ToolCalls(calls) => {
             permission(b, approval, calls, request.review_reason.clone())
         }
@@ -57,6 +56,7 @@ struct Approval {
     request: Rc<ApprovalRequest>,
     text: Signal<String>,
     submitting: Signal<bool>,
+    message: Signal<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,9 +67,91 @@ enum Answer {
 }
 
 impl Approval {
+    fn is_active(&self, w: &mut WriteCx<'_>) -> bool {
+        w.try_get(self.submitting).is_some()
+            && w.read(|r| self.key.is_presented(r, self.app) && self.key.is_current(r, self.app))
+    }
+
+    fn feedback(&self) -> View {
+        let message = self.message;
+        show(
+            move |r| r.get(message).is_some(),
+            move |_| {
+                text(bind(move |r| r.get(message).unwrap_or_default()))
+                    .test_id("ask-feedback")
+                    .role(Role::Status)
+                    .live(Live::Polite)
+                    .text_size(12.0)
+                    .text_color(ColorToken::TextMuted)
+            },
+        )
+    }
+
+    fn end_submission(&self, w: &mut WriteCx<'_>, message: Option<String>) {
+        if w.try_get(self.submitting).is_some() {
+            w.set(self.submitting, false);
+            w.set(self.message, message);
+        }
+    }
+
+    fn send(&self, w: &mut WriteCx<'_>, intent: ApprovalIntent) {
+        let approval = self.clone();
+        self.key.dispatch(w, self.app, intent, move |w, error| {
+            let message = match error {
+                Error::ApprovalPresence(ApprovalPresenceError::Cancelled) => None,
+                Error::ApprovalPresence(error) => Some(error.to_string()),
+                _ => Some("Could not send the decision. Try again.".into()),
+            };
+            approval.end_submission(w, message);
+        });
+    }
+
+    fn authenticate(&self, w: &mut WriteCx<'_>, intent: ApprovalIntent) {
+        let approval = self.clone();
+        w.call_module(GetBiometricCapability, move |w, result| {
+            if !approval.is_active(w) {
+                return;
+            }
+            let message = match result {
+                Ok(BiometricCapability::Available(_))
+                    if approval.app.runtime(w).uses_resident_daemon() =>
+                {
+                    approval.send(w, intent);
+                    return;
+                }
+                Ok(BiometricCapability::Available(_)) => {
+                    w.call_module(
+                        Authenticate::Native {
+                            reason: "Confirm this Octoii tool approval".into(),
+                        },
+                        move |w, result| {
+                            if !approval.is_active(w) {
+                                return;
+                            }
+                            match result {
+                                Ok(Authentication::NativeVerified) => approval.send(w, intent),
+                                Err(ModuleError::Cancelled) => approval.end_submission(w, None),
+                                _ => approval.end_submission(
+                                    w,
+                                    Some(ApprovalPresenceError::Rejected.to_string()),
+                                ),
+                            }
+                        },
+                    );
+                    return;
+                }
+                Ok(BiometricCapability::NotEnrolled(_)) => {
+                    "Enroll in device biometrics to allow this action."
+                }
+                Ok(BiometricCapability::LockedOut(_)) => "Device biometrics are locked.",
+                _ => "Device biometrics are unavailable on this host.",
+            };
+            approval.end_submission(w, Some(message.into()));
+        });
+    }
+
     fn submit(&self, w: &mut WriteCx<'_>, decision: ApprovalDecision, content: Answer) -> bool {
-        let current = w.read(|r| !r.get(self.submitting) && self.key.is_current(r, self.app));
-        if !current {
+        if !self.is_active(w) || w.get(self.submitting) {
             return false;
         }
         let answer = match content {
@@ -88,18 +170,22 @@ impl Approval {
             },
         ) {
             Ok(intent) => intent,
-            Err(error) => {
-                self.app.report(w, error);
+            Err(_) => {
+                w.set(
+                    self.message,
+                    Some("The request changed. Review the current request.".into()),
+                );
                 return false;
             }
         };
         w.set(self.submitting, true);
-        let submitting = self.submitting;
-        self.key.dispatch(w, self.app, intent, move |w| {
-            if w.try_get(submitting).is_some() {
-                w.set(submitting, false);
-            }
-        });
+        w.set(self.message, None);
+        // The projected request does not carry effect risk. Authenticate every tool allow.
+        if decision.approves() && matches!(&self.request.kind, ApprovalKind::ToolCalls(_)) {
+            self.authenticate(w, intent);
+        } else {
+            self.send(w, intent);
+        }
         true
     }
 
@@ -114,7 +200,9 @@ impl Approval {
         let approval = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
-        button(label, Size::Sm, variant)
+        button(label)
+            .sm()
+            .variant(variant)
             .test_id(id)
             .px(11.0)
             .py(0.0)
@@ -129,19 +217,27 @@ impl Approval {
             .on_press(move |w| {
                 approval.submit(w, decision, content);
             })
+            .build()
     }
 }
 
-fn question(b: &mut BuildCx<'_>, approval: Approval, prompt: &str) -> El {
+fn question(approval: Approval, prompt: &str) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
-    card("Question", icons::MESSAGE_SQUARE)
+    card("Agent question", icons::MESSAGE_SQUARE)
         .child(
-            markdown(b, prompt)
+            text(prompt)
                 .test_id("ask-prompt")
+                .text_wrap(TextWrap::Words)
                 .max_h(150.0)
                 .overflow_y(Overflow::Scroll),
         )
+        .child(
+            text("Your answer is shared with the agent.")
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
+        )
+        .child(approval.feedback())
         .child(
             text_area(approval.text.into())
                 .test_id("ask-answer")
@@ -209,9 +305,15 @@ fn permission(
                         .max_h(92.0)
                         .overflow_y(Overflow::Scroll)
                         .child(text("Auto Reviewer").text_size(11.0).text_weight(500))
-                        .child(markdown(b, &reason).text_size(12.0))
+                        .child(text(reason).text_wrap(TextWrap::Words).text_size(12.0))
                 }),
         )
+        .child(
+            text("Device authentication is required to allow tools.")
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
+        )
+        .child(approval.feedback())
         .child(
             row()
                 .test_id("ask-actions")
@@ -256,9 +358,9 @@ fn permission(
                         )
                         .tooltip("Allow once (Y)")
                         .on_key(shortcuts(&approval, calls)),
-                )
-                .children((!calls.is_empty()).then(|| more(b, &approval, calls))),
+                ),
         )
+        .children((!calls.is_empty()).then(|| more(b, &approval, calls)))
 }
 
 fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> El {
@@ -266,52 +368,45 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     let submitting = approval.submitting;
     let approval = approval.clone();
     let in_project = can_always(calls);
-    let trigger = button_part(
-        el().child(icon(icons::ELLIPSIS.into()).size(14.0).a11y_hidden()),
-        Size::Sm,
-        ButtonVariant::Secondary,
-    )
-    .size(CONTROL_SM)
-    .min_h(CONTROL_SM)
-    .shrink(0.0)
-    .p(0.0)
-    .label("More ways to answer")
-    .tooltip("More ways to answer")
-    .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
-    .on_key(shortcuts(&approval, calls));
-    popover(
-        b,
-        "ask-more",
-        open.into(),
-        PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)),
-        trigger,
-        move |_| {
-            col()
-                .child(
-                    approval
-                        .action(
-                            "Allow in this thread",
-                            "ask-for-thread",
-                            ButtonVariant::Ghost,
-                            ApprovalDecision::ForThread,
-                            Answer::Omit,
-                        )
-                        .tooltip("Allow in this thread (A)")
-                        .on_press(move |w| w.set(open, false)),
-                )
-                .children(in_project.then(|| {
-                    approval
-                        .action(
+    col()
+        .gap(SPACE_2)
+        .child(
+            button("More approval options")
+                .sm()
+                .ghost()
+                .test_id("ask-more")
+                .align_self(AlignItems::End)
+                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
+                .on_press(move |w| w.update(open, |value| *value = !*value))
+                .build()
+                .expanded(open)
+                .on_key(shortcuts(&approval, calls)),
+        )
+        .child(show(
+            move |r| r.get(open),
+            move |_| {
+                row()
+                    .wrap(FlexWrap::Wrap)
+                    .justify(JustifyContent::End)
+                    .gap(SPACE_2)
+                    .child(approval.action(
+                        "Allow in this thread",
+                        "ask-for-thread",
+                        ButtonVariant::Secondary,
+                        ApprovalDecision::ForThread,
+                        Answer::Omit,
+                    ))
+                    .children(in_project.then(|| {
+                        approval.action(
                             "Always allow",
                             "ask-always",
-                            ButtonVariant::Ghost,
+                            ButtonVariant::Secondary,
                             ApprovalDecision::Always,
                             Answer::Omit,
                         )
-                        .on_press(move |w| w.set(open, false))
-                }))
-        },
-    )
+                    }))
+            },
+        ))
 }
 
 fn shortcuts(
@@ -391,40 +486,29 @@ fn effect(
                 .text_overflow(TextOverflow::Ellipsis),
         );
     }
-    let app = approval.app;
     let tool = input.call.name.clone();
     preview
         .child(
-            button_part(
-                row()
-                    .align(AlignItems::Center)
-                    .gap(4.0)
-                    .child(keyed(
-                        move |r| r.get(expanded),
-                        |_, expanded| {
-                            let glyph = if *expanded {
-                                icons::CHEVRON_DOWN
-                            } else {
-                                icons::CHEVRON_RIGHT
-                            };
-                            icon(glyph.into()).size(11.0).a11y_hidden()
-                        },
-                    ))
-                    .child(text("Details")),
-                Size::Sm,
-                ButtonVariant::Ghost,
-            )
-            .test_id(format!("{details_id}-toggle"))
-            .controls(details_id.clone())
-            .expanded(expanded)
-            .align_self(AlignItems::Start)
-            .min_h(22.0)
-            .pl(0.0)
-            .pr(6.0)
-            .py(0.0)
-            .text_size(12.0)
-            .text_color(ColorToken::TextMuted)
-            .on_press(move |w| w.update(expanded, |value| *value = !*value)),
+            button("Details")
+                .sm()
+                .ghost()
+                .leading(keyed(
+                    move |r| r.get(expanded),
+                    |_, expanded| {
+                        let glyph = if *expanded {
+                            icons::CHEVRON_DOWN
+                        } else {
+                            icons::CHEVRON_RIGHT
+                        };
+                        icon(glyph.into()).size(11.0).a11y_hidden()
+                    },
+                ))
+                .test_id(format!("{details_id}-toggle"))
+                .align_self(AlignItems::Start)
+                .on_press(move |w| w.update(expanded, |value| *value = !*value))
+                .build()
+                .controls(details_id.clone())
+                .expanded(expanded),
         )
         .child(show(
             move |r| r.get(expanded),
@@ -437,7 +521,12 @@ fn effect(
                             .text_size(11.0)
                             .text_color(ColorToken::TextMuted),
                     )
-                    .child(code_block(app, arguments.clone()))
+                    .child(
+                        text(arguments.clone())
+                            .text_family(FontFamilyToken::Mono)
+                            .text_size(12.0)
+                            .text_wrap(TextWrap::Words),
+                    )
             },
         ))
 }
@@ -483,7 +572,11 @@ fn prompt(input: &ToolEffectInput) -> String {
 
 fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
-    floating_dock_card()
+    col()
+        .bg(ColorToken::Surface)
+        .border(1.0)
+        .border_color(ColorToken::Border)
+        .rounded(12.0)
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())

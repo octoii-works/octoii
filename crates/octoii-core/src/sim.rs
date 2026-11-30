@@ -21,7 +21,7 @@ mod tests {
     };
     use siphon_db::{BlobStore, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot};
     use siphon_durable::{
-        Clock, DurableEngine, DurableError, EffectId, EffectRunner, EffectTicket, MAX_CHECKPOINTS,
+        Clock, DurableEngine, DurableError, DurableLimits, EffectId, EffectRunner, EffectTicket,
         ReadScopeCx, Step, TurnCx, commit_turn, drain_detached_inbox,
     };
     use siphon_store::{
@@ -201,7 +201,8 @@ mod tests {
                     created_hlc: at,
                 })
                 .unwrap(),
-            );
+            )
+            .unwrap();
             mac_scope
                 .commit(tx, at, Durability::FullSync)
                 .await
@@ -617,7 +618,7 @@ mod tests {
             &runner,
             LEASE_MS,
         );
-        let epoch = engine.acquire().await.unwrap().unwrap();
+        let epoch = engine.acquire().await.unwrap();
         let dispatch = |id, caller_mode| RoutedSignal {
             id: SignalId([id; 16]),
             target: SCOPE,
@@ -638,7 +639,7 @@ mod tests {
         target.mode = Mode::FullAccess;
         let base = scope.begin().await.unwrap();
         let mut cx = TurnCx::new(scope, &base);
-        cx.put(META, encode(&target).unwrap());
+        cx.put(META, encode(&target).unwrap()).unwrap();
         let turn = cx.into_commit();
         commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
             .await
@@ -697,8 +698,13 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_001);
-        assert_eq!(mac.acquire().await.unwrap(), Some(1));
-        assert_eq!(contender.acquire().await.unwrap(), None);
+        assert_eq!(mac.acquire().await.unwrap(), 1);
+        assert!(matches!(
+            contender.acquire().await,
+            Err(DurableError::LeaseUnavailable(Some(info)))
+                if info.current_epoch == 1
+                    && info.lease.is_some_and(|lease| lease.owner == mac_scope.writer())
+        ));
 
         submit_inbox(
             mac_scope,
@@ -744,7 +750,7 @@ mod tests {
         let canonical = cached.ref_hash();
         for key in [STATE, b"e/forbidden"] {
             let mut tx = cluster.iphone.begin_non_fenced().await.unwrap();
-            tx.put(key, b"forbidden" as &[u8]);
+            tx.put(key, b"forbidden" as &[u8]).unwrap();
             assert!(
                 cluster
                     .iphone
@@ -844,12 +850,12 @@ mod tests {
             &vps_runner,
             LEASE_MS,
         );
-        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(vps.acquire().await.unwrap(), 2);
 
         let before = vps_scope.reader().snapshot().await.unwrap().ref_hash();
         assert!(matches!(
             mac.finish_effect(ticket, Ok(Bytes::new())).await,
-            Err(DurableError::EpochFenced)
+            Err(DurableError::EpochFenced(Some(info))) if info.current_epoch == 2
         ));
         assert_eq!(
             vps_scope.reader().snapshot().await.unwrap().ref_hash(),
@@ -1041,7 +1047,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_001);
-        assert_eq!(mac.acquire().await.unwrap(), Some(1));
+        assert_eq!(mac.acquire().await.unwrap(), 1);
         submit_inbox(
             mac_scope,
             cluster.at(1_002),
@@ -1080,7 +1086,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_060);
-        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(vps.acquire().await.unwrap(), 2);
         assert_eq!(vps.step().await.unwrap(), Step::Idle);
         cluster.at(1_090);
         for expected in [Step::Alarm, Step::Effect, Step::Idle] {
@@ -1118,7 +1124,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_001);
-        assert_eq!(mac.acquire().await.unwrap(), Some(1));
+        assert_eq!(mac.acquire().await.unwrap(), 1);
         for (at, control) in [
             (
                 1_002,
@@ -1162,7 +1168,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_100);
-        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(vps.acquire().await.unwrap(), 2);
         assert_eq!(vps.step().await.unwrap(), Step::Idle);
         let state: AgentState = read_record(vps_scope, STATE).await;
         assert_eq!(
@@ -1248,7 +1254,7 @@ mod tests {
         cluster.at(1_001);
         engine.acquire().await.unwrap();
         let mut turns = Vec::new();
-        for _ in 0..MAX_CHECKPOINTS + 2 {
+        for _ in 0..DurableLimits::DEFAULT.max_checkpoints + 2 {
             send_input(
                 &cluster,
                 &mut engine,
@@ -1288,7 +1294,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_001);
-        let epoch = engine.acquire().await.unwrap().unwrap();
+        let epoch = engine.acquire().await.unwrap();
         let memory = working_memory_key("selection");
         let view = DurableView {
             id: "status".into(),
@@ -1303,8 +1309,8 @@ mod tests {
         };
         let base = scope.begin().await.unwrap();
         let mut cx = TurnCx::new(scope, &base);
-        cx.put(memory.clone(), encode(&"old").unwrap());
-        cx.put(view_key(&view.id), encode(&view).unwrap());
+        cx.put(memory.clone(), encode(&"old").unwrap()).unwrap();
+        cx.put(view_key(&view.id), encode(&view).unwrap()).unwrap();
         let turn = cx.into_commit();
         commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
             .await
@@ -1350,15 +1356,17 @@ mod tests {
         meta.title = "Current title".into();
         let base = scope.begin().await.unwrap();
         let mut cx = TurnCx::new(scope, &base);
-        cx.put(memory.clone(), encode(&"new").unwrap());
-        cx.put(META, encode(&meta).unwrap());
+        cx.put(memory.clone(), encode(&"new").unwrap()).unwrap();
+        cx.put(META, encode(&meta).unwrap()).unwrap();
         let mut changed_view = view.clone();
         changed_view.revision = cx.event_cursor().await.unwrap();
         changed_view.title = "Current status".into();
-        cx.put(view_key(&view.id), encode(&changed_view).unwrap());
+        cx.put(view_key(&view.id), encode(&changed_view).unwrap())
+            .unwrap();
         let mut extra_view = view.clone();
         extra_view.id = "extra".into();
-        cx.put(view_key(&extra_view.id), encode(&extra_view).unwrap());
+        cx.put(view_key(&extra_view.id), encode(&extra_view).unwrap())
+            .unwrap();
         let turn = cx.into_commit();
         commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
             .await
@@ -1372,7 +1380,7 @@ mod tests {
         let completed = read_record::<AgentState>(scope, STATE).await.completed_turn;
         assert!(matches!(
             revert_thread_checkpoint(scope, turn_id, epoch + 1, &cluster.clock).await,
-            Err(AgentError::Durable(DurableError::EpochFenced))
+            Err(AgentError::Durable(DurableError::EpochFenced(Some(info)))) if info.current_epoch == epoch
         ));
         let receipt = revert_thread_checkpoint(scope, turn_id, epoch, &cluster.clock)
             .await
@@ -1537,7 +1545,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_060);
-        assert_eq!(vps.acquire().await.unwrap(), Some(2));
+        assert_eq!(vps.acquire().await.unwrap(), 2);
         assert_eq!(
             latest_automation_run(vps_scope, "status").await.status,
             AutomationRunStatus::Finished(AutomationRunOutcome::Interrupted)
@@ -1726,7 +1734,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_001);
-        assert_eq!(engine.acquire().await.unwrap(), Some(1));
+        assert_eq!(engine.acquire().await.unwrap(), 1);
         send_input(
             cluster,
             &mut engine,
@@ -1923,7 +1931,7 @@ mod tests {
                 ManualRunner,
                 LEASE_MS,
             );
-            assert_eq!(recovered.acquire().await.unwrap(), Some(2));
+            assert_eq!(recovered.acquire().await.unwrap(), 2);
             let reconcile = recovered.start_next_effect().await.unwrap().unwrap();
             assert_eq!(reconcile.kind().as_ref(), MANAGED_RECONCILE_EFFECT_KIND);
             assert_ne!(reconcile.id(), original_id);
@@ -1938,7 +1946,7 @@ mod tests {
                 ManualRunner,
                 LEASE_MS,
             );
-            assert_eq!(final_engine.acquire().await.unwrap(), Some(3));
+            assert_eq!(final_engine.acquire().await.unwrap(), 3);
             let next = final_engine.start_next_effect().await.unwrap().unwrap();
             assert_eq!(next.kind().as_ref(), LLM_EFFECT_KIND);
             let events = read_timeline(scope.reader(), &scope.reader().snapshot().await.unwrap())
@@ -2031,7 +2039,7 @@ mod tests {
             LEASE_MS,
         );
         cluster.at(1_060);
-        assert_eq!(engine.acquire().await.unwrap(), Some(2));
+        assert_eq!(engine.acquire().await.unwrap(), 2);
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
         let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
         assert_eq!(saved_a.source, checkpoint.source);
@@ -2251,7 +2259,7 @@ mod tests {
         let encoded = encode(&checkpoint).unwrap();
         assert!(encoded.len() <= budget);
         let mut tx = scope.begin().await.unwrap();
-        tx.put(script_key("a"), encoded);
+        tx.put(script_key("a"), encoded).unwrap();
         scope
             .commit(tx, cluster.at(1_003), Durability::FullSync)
             .await

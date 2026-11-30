@@ -280,6 +280,7 @@ async fn submit_item(
         InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
         InboxItem::ResolveApproval(_)
         | InboxItem::Signal(_)
+        | InboxItem::KeepAdvisory { .. }
         | InboxItem::QueuedMessage(_)
         | InboxItem::DiscardThread => Err(io::Error::new(
             io::ErrorKind::Unsupported,

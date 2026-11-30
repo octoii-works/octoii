@@ -6,6 +6,12 @@ use crate::{App, Section};
 
 pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState, root: El) -> El {
     b.menus(move |r| {
+        if r.with(app.security, Option::is_some) {
+            return vec![Menu {
+                name: "File".into(),
+                items: vec![menu("Close Window", "octoii.close", "mod+w")],
+            }];
+        }
         let thread = (r.get(app.layout.section) == Section::Thread)
             .then(|| r.get(app.layout.current))
             .flatten();
@@ -69,7 +75,9 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         ("mod+w", "octoii.close"),
     ] {
         b.on_chord(shortcut.parse().expect("valid app shortcut"), move |w| {
-            w.request_command(command)
+            if command == "octoii.close" || w.with(app.security, Option::is_none) {
+                w.request_command(command);
+            }
         });
     }
     root.on_command("octoii.new", move |w| app.begin_new(w))
@@ -95,11 +103,6 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         .on_command("octoii.stop", move |w| {
             if let Some(thread) = w.get(app.layout.current) {
                 app.stop(w, &thread);
-            }
-        })
-        .on_command("octoii.close", |w| {
-            if let Some(window) = w.window_id() {
-                w.close_window(window);
             }
         })
         .on_command("navigation.back", move |w| {

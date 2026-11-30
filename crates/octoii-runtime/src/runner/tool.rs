@@ -49,6 +49,10 @@ impl ThreadRunner {
         let tool = self.registrar.tool_for(&input).map_err(Error::Extension)?;
         let mut output = if let Some(approval) = &input.managed_approval {
             managed_tools::dispatch(self, &input, approval, dispatch).await?
+        } else if let ManagedDispatch::Start = dispatch
+            && let Some(output) = managed_tools::control(self, &input).await?
+        {
+            output
         } else {
             if matches!(dispatch, ManagedDispatch::Reconcile) {
                 return Err(Error::UnsupportedTarget);
@@ -103,7 +107,14 @@ impl ThreadRunner {
                 lease.owner == self.scope.writer()
                     && self.profile.clock().now_ms() < lease.expires_at.physical_ms
             })
-            .ok_or(siphon_durable::DurableError::LeaseUnavailable)?;
+            .ok_or_else(|| {
+                siphon_durable::DurableError::LeaseUnavailable(
+                    snapshot
+                        .head()
+                        .map(siphon_store::FenceInfo::from_head)
+                        .map(Box::new),
+                )
+            })?;
         let metadata = reader
             .get(&snapshot, META)
             .await?

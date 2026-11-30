@@ -1,7 +1,7 @@
 //! Resident host services and the Tokio adapter for Siphon's scope scheduler.
 use crate::{
-    Error, HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox, ipc::IpcServer,
-    observer::GitHubObserver,
+    Error, HostExecution, LocalProfile, Result, TunnelServeConfig, WebhookInbox,
+    approval_presence::ApprovalPresence, ipc::IpcServer, observer::GitHubObserver,
 };
 use futures_util::FutureExt;
 use octoii_ai::models::Models;
@@ -15,7 +15,7 @@ use octoii_runtime::{
 use siphon::durable::Clock;
 use siphon::kernel::timing_wheel::TimerId;
 use siphon_node::{NEAR_TIMER_HORIZON_MS, NearTimerKind, NodeScheduler, Notification, ScopeSlot};
-use siphon_store::ScopeId;
+use siphon_store::{RefWatchUpdate, ScopeId};
 use siphon_tokio::TokioClock;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -33,9 +33,16 @@ use tokio::{
 pub struct Daemon {
     node: Rc<Node>,
     peer_paths: ReactiveStore,
+    approval_presence: Rc<ApprovalPresence>,
 }
 
 type Workers = JoinSet<(ScopeSlot, ScopeId, Result<()>)>;
+
+#[derive(Clone, Copy)]
+enum ScheduleRefresh {
+    CatalogChanged,
+    Resync,
+}
 
 struct Schedule {
     scheduler: NodeScheduler,
@@ -183,6 +190,7 @@ impl Daemon {
         Self {
             node: Rc::new(node),
             peer_paths,
+            approval_presence: Rc::default(),
         }
     }
 
@@ -191,7 +199,15 @@ impl Daemon {
         Self {
             node: Rc::new(node.with_models(models)),
             peer_paths: self.peer_paths,
+            approval_presence: self.approval_presence,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_mock_approval_presence(mut self) -> Self {
+        self.approval_presence = Rc::new(ApprovalPresence::with_verifier(|_| async { Ok(()) }));
+        self
     }
 
     pub fn profile(&self) -> &LocalProfile {
@@ -244,6 +260,7 @@ impl Daemon {
                 ipc.serve(
                     Rc::clone(&self.node),
                     self.peer_paths.clone(),
+                    Rc::clone(&self.approval_presence),
                     stopping.clone()
                 ),
                 self.schedule(
@@ -304,7 +321,10 @@ impl Daemon {
         let mut pollers = JoinSet::new();
         let observer = GitHubObserver::new()?;
         let mut poll = tokio::time::interval(Duration::from_secs(30));
-        for scope in self.refresh_schedule(&mut schedule).await? {
+        for scope in self
+            .refresh_schedule(&mut schedule, ScheduleRefresh::CatalogChanged)
+            .await?
+        {
             self.node.notify_scheduled_scope(
                 &mut schedule.scheduler,
                 scope,
@@ -330,15 +350,25 @@ impl Daemon {
             let next_wake = schedule.next_wake();
             tokio::select! {
                 _ = stopping.changed() => break,
-                head = refs.recv() => {
-                    let mut inspect = BTreeSet::from([head.ok_or(Error::RuntimeStopped)?.scope_id]);
+                update = refs.recv() => {
+                    let update = update.ok_or(Error::RuntimeStopped)?;
+                    let mut inspect = BTreeSet::new();
+                    let mut refresh = None;
                     // Coalesce the ref burst produced by a turn without starving other work.
-                    for _ in 0..63 {
-                        let Some(Some(head)) = refs.recv().now_or_never() else { break };
-                        inspect.insert(head.scope_id);
+                    for update in std::iter::once(update).chain(std::iter::from_fn(|| {
+                        refs.recv().now_or_never().flatten()
+                    })).take(64) {
+                        match update {
+                            RefWatchUpdate::Head(head) => { inspect.insert(head.scope_id); }
+                            RefWatchUpdate::Resync { scope: Some(scope) } => { inspect.insert(scope); }
+                            RefWatchUpdate::Resync { scope: None } => refresh = Some(ScheduleRefresh::Resync),
+                        }
                     }
                     if inspect.remove(&catalog) {
-                        inspect.extend(self.refresh_schedule(&mut schedule).await?);
+                        refresh.get_or_insert(ScheduleRefresh::CatalogChanged);
+                    }
+                    if let Some(refresh) = refresh {
+                        inspect.extend(self.refresh_schedule(&mut schedule, refresh).await?);
                     }
                     for scope in inspect {
                         self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Interactive);
@@ -386,8 +416,12 @@ impl Daemon {
         Ok(())
     }
 
-    async fn refresh_schedule(&self, schedule: &mut Schedule) -> Result<BTreeSet<ScopeId>> {
-        let current = self
+    async fn refresh_schedule(
+        &self,
+        schedule: &mut Schedule,
+        refresh: ScheduleRefresh,
+    ) -> Result<BTreeSet<ScopeId>> {
+        let current: BTreeSet<_> = self
             .profile()
             .threads()
             .await?
@@ -395,11 +429,15 @@ impl Daemon {
             .filter(|summary| !summary.archived)
             .map(|summary| summary.scope_id)
             .collect();
+        let resync = match refresh {
+            ScheduleRefresh::CatalogChanged => None,
+            ScheduleRefresh::Resync => Some(current.clone()),
+        };
         let changes = self.node.refresh_scheduled_scopes(current)?;
         for slot in changes.removed {
             schedule.cancel_timeout(slot);
         }
-        Ok(changes.added.into_iter().collect())
+        Ok(resync.unwrap_or_else(|| changes.added.into_iter().collect()))
     }
 
     async fn activate_ready_thread(
@@ -526,6 +564,16 @@ mod tests {
     struct CountingHost {
         captures: RefCell<Vec<PathBuf>>,
     }
+    struct ActivationResource {
+        _directory: tempfile::TempDir,
+    }
+
+    impl octoii_core::extension::SessionCleanup for ActivationResource {
+        fn closed(&self) -> LocalFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     impl ExecutionHost for CountingHost {
         fn workspace<'a>(
             &'a self,
@@ -533,12 +581,22 @@ mod tests {
             metadata: &'a ThreadMeta,
             prepared: Option<&'a Path>,
         ) -> LocalFuture<'a, WorkspaceTools> {
+            HostExecution.workspace(profile, metadata, prepared)
+        }
+
+        fn register<'a>(
+            &'a self,
+            _: Rc<LocalProfile>,
+            _: &'a ThreadMeta,
+            registrar: &'a mut octoii_core::extension::Registrar,
+        ) -> LocalFuture<'a, ()> {
             Box::pin(async move {
-                let tools = HostExecution.workspace(profile, metadata, prepared).await?;
-                self.captures
-                    .borrow_mut()
-                    .push(tools.shell_capture.as_ref().unwrap().root().into());
-                Ok(tools)
+                let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+                self.captures.borrow_mut().push(directory.path().into());
+                registrar.on_session_closed(Rc::new(ActivationResource {
+                    _directory: directory,
+                }));
+                Ok(())
             })
         }
     }
@@ -723,6 +781,7 @@ mod tests {
                 let daemon = Rc::new(Daemon {
                     node: node.clone(),
                     peer_paths: ReactiveStore::default(),
+                    approval_presence: Rc::default(),
                 });
                 let profile = node.profile();
                 let idle_scope = profile.scope(idle.scope_id).unwrap();
@@ -738,7 +797,7 @@ mod tests {
                     ArmTimer(at),
                     NonZeroU64::new(5_000).unwrap(),
                 );
-                assert!(previous.acquire().await.unwrap().is_some());
+                assert_ne!(previous.acquire().await.unwrap(), 0);
                 drop(previous);
                 profile
                     .enqueue(&leased.id, &InboxItem::Cancel)
@@ -778,7 +837,7 @@ mod tests {
                     AgentMachine::new(timer.scope_id, clock, [("watch".into(), policy)].into());
                 let mut engine =
                     DurableEngine::new(&timer_scope, machine, clock, ArmTimer(at), lease);
-                assert!(engine.acquire().await.unwrap().is_some());
+                assert_ne!(engine.acquire().await.unwrap(), 0);
                 drain_inbox(&timer_scope, &mut engine, &clock)
                     .await
                     .unwrap();

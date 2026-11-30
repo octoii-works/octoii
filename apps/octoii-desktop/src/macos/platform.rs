@@ -2,33 +2,35 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
+use octara::prelude::{BuildCx, WriteCx};
 use octoii_client::launchd;
 use octoii_ui::{
-    BrowserSnapshotCallback, PlatformBridge, ThreadNotification, WorkspaceDestination,
+    App, BrowserSnapshotCallback, PlatformBridge, ThreadNotification, WorkspaceDestination,
     theme::ThemeSettings,
 };
 use tokio::sync::watch;
 
-use super::{browser, modifiers::PrimaryModifier, notifications::ThreadNotifications};
+use super::{browser, desktop_services, modifiers::PrimaryModifier};
 
 pub(super) struct Desktop {
     directory: PathBuf,
     daemon: PathBuf,
-    notifications: Option<ThreadNotifications>,
+    notification_profile: Arc<str>,
     primary_modifier: Option<PrimaryModifier>,
 }
 
 impl Desktop {
     pub(super) fn new(directory: PathBuf, daemon: PathBuf) -> Self {
-        let notifications = ThreadNotifications::install(&directory);
+        let notification_profile = desktop_services::profile_token(&directory);
         Self {
             directory,
             daemon,
-            notifications,
+            notification_profile,
             primary_modifier: PrimaryModifier::install(),
         }
     }
@@ -48,17 +50,29 @@ impl Desktop {
 }
 
 impl PlatformBridge for Desktop {
-    fn notify_thread(&self, notification: ThreadNotification) -> Result<(), String> {
-        if let Some(notifications) = &self.notifications {
-            notifications.notify(notification);
+    fn bind_window(&self, b: &mut BuildCx<'_>, app: App) {
+        desktop_services::bind(b, app, self.notification_profile.clone());
+        if let Some(monitor) = &self.primary_modifier {
+            let mut activity = monitor.window_activity();
+            b.spawn("Desktop window activity", move |task| async move {
+                loop {
+                    let active = *activity.borrow_and_update();
+                    if task
+                        .write(|w| w.set_if_changed(app.activity.window_active, active))
+                        .is_none()
+                        || activity.changed().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
         }
-        Ok(())
     }
 
-    fn notification_activations(&self) -> Option<watch::Receiver<Option<String>>> {
-        self.notifications
-            .as_ref()
-            .map(ThreadNotifications::subscribe)
+    fn notify_thread(&self, w: &mut WriteCx<'_>, notification: ThreadNotification) {
+        if !desktop_services::window_is_visible() {
+            desktop_services::post(w, &self.notification_profile, notification);
+        }
     }
 
     fn primary_modifier_changes(&self) -> Option<watch::Receiver<bool>> {

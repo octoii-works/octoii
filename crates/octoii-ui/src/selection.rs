@@ -9,11 +9,11 @@ use octara::{
 };
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size,
+    button,
     headless::{Choice, MenuState},
-    parts::{button_part, popup_surface},
+    theme::parts::popup_surface,
 };
-use octoii_core::view::ViewRef;
+use octoii_core::stream::AssistantItemId;
 
 use crate::{App, design::controls::nav_row, thread::TRANSCRIPT};
 
@@ -22,14 +22,31 @@ const QUOTE_LIMIT: usize = 8 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ReplySource {
     pub thread: Arc<str>,
-    pub sequence: Option<u64>,
+    pub item: ReplyItem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyItem {
+    Event(u64),
+    Assistant(AssistantItemId),
+}
+
+impl ReplySource {
+    fn sequence(&self, r: &mut ReadCx<'_>, app: App) -> Option<u64> {
+        match self.item {
+            ReplyItem::Event(seq) => Some(seq),
+            ReplyItem::Assistant(item) => {
+                app.data.thread(r, &self.thread)?.assistant_sequence(item)
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
 struct Quote {
-    thread: Arc<str>,
+    source: ReplySource,
     position: Point,
-    reference: ViewRef,
+    snippet: String,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +75,7 @@ impl Selection {
                 r.with(self.0, |quote| {
                     quote
                         .as_ref()
-                        .is_some_and(|quote| quote.thread.as_ref() == thread)
+                        .is_some_and(|quote| quote.source.thread.as_ref() == thread)
                 })
                 .then(|| r.get(scroll).offset)
             },
@@ -75,40 +92,39 @@ impl Selection {
         show(
             move |r| {
                 r.with(quote, |quote| {
-                    quote.as_ref().map(|quote| quote.thread.clone())
+                    quote.as_ref().map(|quote| quote.source.thread.clone())
                 })
                 .is_some_and(|thread| {
                     r.with(app.layout.current, |id| id.as_deref() == Some(&thread))
                 })
             },
             move |_| {
-                button_part(
-                    row()
-                        .align(AlignItems::Center)
-                        .gap(6.0)
-                        .child(icon(icons::QUOTE.into()).size(12.0).a11y_hidden())
-                        .child(text("Quote reply").text_size(11.5)),
-                    Size::Sm,
-                    ButtonVariant::Secondary,
-                )
-                .test_id("quote-assistant-selection")
-                .position(Position::Absolute)
-                .style_with(move |r, style| {
-                    r.with(quote, |quote| match quote {
-                        Some(quote) => style.left(quote.position.x).top(quote.position.y),
-                        None => style,
+                button("Quote reply")
+                    .sm()
+                    .secondary()
+                    .leading(icon(icons::QUOTE.into()).size(12.0).a11y_hidden())
+                    .text_size(11.5)
+                    .build()
+                    .test_id("quote-assistant-selection")
+                    .position(Position::Absolute)
+                    .style_with(move |r, style| {
+                        r.with(quote, |quote| match quote {
+                            Some(quote) => style.left(quote.position.x).top(quote.position.y),
+                            None => style,
+                        })
                     })
-                })
-                .rounded(Radius::Full)
-                .select_none()
-                .preserve_focus_on_press()
-                .on_press(move |w| {
-                    if let Some(quote) = w.get(quote) {
-                        app.stage_ref(w, &quote.thread, quote.reference);
-                        self.clear(w);
-                        w.request_command_after_commit("octoii.focus");
-                    }
-                })
+                    .rounded(Radius::Full)
+                    .select_none()
+                    .preserve_focus_on_press()
+                    .on_press(move |w| {
+                        if let Some(quote) = w.get(quote) {
+                            let seq = w.read(|r| quote.source.sequence(r, app));
+                            let reference = crate::prose::reply_reference(seq, quote.snippet);
+                            app.stage_ref(w, &quote.source.thread, reference);
+                            self.clear(w);
+                            w.request_command_after_commit("octoii.focus");
+                        }
+                    })
             },
         )
     }
@@ -231,9 +247,9 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
         }
         snippet.truncate(snippet.floor_char_boundary(QUOTE_LIMIT));
         Some(Quote {
-            thread: source.thread,
+            source,
             position: Point::new(x, y.min((viewport.height - 34.0).max(8.0))),
-            reference: crate::prose::reply_reference(source.sequence, snippet),
+            snippet,
         })
     })();
     app.update_window(window_id, |w| {

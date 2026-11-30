@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, PopupOptions, Size, button, icon_button, popover};
+use octara_kit::{PopupOptions, button, icon_button, popover};
 use octoii_client::reactive::{PeerPath, PeerRoute};
 use octoii_core::catalog::DeviceProfile;
 use octoii_ui_settings::settings::{device_enrollment, revoke_device};
@@ -31,7 +31,9 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
                 .align(AlignItems::Center)
                 .gap(4.0)
                 .child(
-                    icon_button(icons::SETTINGS, "Settings")
+                    icon_button(icons::SETTINGS)
+                        .label("Settings")
+                        .build()
                         .test_id("sidebar-settings")
                         .on_press(move |w| app.navigate(w, Section::Settings)),
                 )
@@ -61,7 +63,10 @@ fn undo(app: App) -> View {
                     .grow(1.0),
                 )
                 .child(
-                    button("Undo", Size::Sm, ButtonVariant::Ghost)
+                    button("Undo")
+                        .sm()
+                        .ghost()
+                        .build()
                         .test_id("sidebar-undo-action")
                         .on_press(move |w| app.undo(w)),
                 )
@@ -78,7 +83,9 @@ fn automations(app: App) -> El {
                 .any(|thread| !thread.archived && thread.active_watch_count > 0)
         })
     };
-    icon_button(icons::ALARM_CLOCK, "Automations")
+    icon_button(icons::ALARM_CLOCK)
+        .label("Automations")
+        .build()
         .test_id("sidebar-automations")
         .position(Position::Relative)
         .a11y_value(move |r: &mut ReadCx<'_>| {
@@ -96,18 +103,18 @@ fn automations(app: App) -> El {
 
 fn peers(b: &mut BuildCx<'_>, app: App) -> El {
     let open = b.signal(false);
-    popover(
-        b,
-        "sidebar-peers",
-        open.into(),
-        PopupOptions::default()
-            .placement(Placement::ABOVE.align(Align::Start).fit(true))
-            .width(290.0)
-            .max_height(370.0)
-            .surface_style(popover_style().p(SPACE_3)),
-        icon_button(icons::SERVER, "Daemon and peers"),
-        move |b| peer_panel(b, app),
-    )
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("sidebar-peers")
+        .popup(
+            PopupOptions::default()
+                .placement(Placement::ABOVE.align(Align::Start).fit(true))
+                .width(290.0)
+                .max_height(370.0)
+                .surface_style(popover_style().p(SPACE_3)),
+        )
+        .trigger(icon_button(icons::SERVER).label("Daemon and peers").build())
+        .content(move |b| peer_panel(b, app))
+        .build(b)
 }
 
 fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
@@ -152,6 +159,10 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             .test_id("sidebar-daemon-status"),
         )
         .child(show(
+            move |r| r.get(app.status.network_online) == Some(false),
+            |_| quiet_text("Network offline").test_id("sidebar-network-offline"),
+        ))
+        .child(show(
             move |r| r.with(app.data.daemon, Option::is_some),
             move |_| {
                 quiet_text(move |r: &mut ReadCx<'_>| {
@@ -185,12 +196,18 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
             row()
                 .gap(SPACE_2)
                 .child(
-                    button("Sync now", Size::Sm, ButtonVariant::Ghost)
+                    button("Sync now")
+                        .sm()
+                        .ghost()
+                        .build()
                         .test_id("sidebar-sync")
                         .on_press(move |w| app.sync(w)),
                 )
                 .child(
-                    button("Pair a device", Size::Sm, ButtonVariant::Secondary)
+                    button("Pair a device")
+                        .sm()
+                        .secondary()
+                        .build()
                         .test_id("sidebar-pair")
                         .expanded(pairing)
                         .on_press(move |w| w.update(pairing, |open| *open = !*open)),
@@ -225,7 +242,9 @@ fn peer_row(app: App, key: &str, entry: RowSignal<(DeviceProfile, Option<PeerPat
                 })),
         )
         .child(
-            icon_button(icons::USER_MINUS, "Revoke device")
+            icon_button(icons::USER_MINUS)
+                .label("Revoke device")
+                .build()
                 .test_id(format!("sidebar-peer-revoke-{key}"))
                 .on_press(move |w| {
                     if let Some((device, _)) = w.try_get(entry) {

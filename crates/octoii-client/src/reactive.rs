@@ -20,6 +20,7 @@ use octoii_core::{
         artifact_key, decode, view_key,
     },
     secrets::{SECRETS, secret_key},
+    stream::AssistantItemId,
     view::{ArtifactManifest, DurableView},
 };
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,7 @@ pub struct ThreadProjection {
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
+    completed_turn: Option<u64>,
     message_inputs: Arc<MessageInputProjection>,
 }
 
@@ -633,6 +635,23 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
 }
 
 impl ThreadProjection {
+    /// The latest live generation covered by a durable reply or verified terminal state.
+    pub fn live_covered_generation(&self) -> Option<u64> {
+        // A Reason input can use the terminal event as the newest entry in its own history.
+        let terminal = self.completed_turn.and_then(|seq| seq.checked_sub(1));
+        self.committed_generation.max(terminal)
+    }
+
+    /// Resolves an assistant item to its event in the loaded history window.
+    pub fn assistant_sequence(&self, item: AssistantItemId) -> Option<u64> {
+        self.events
+            .range(item.0..)
+            .find_map(|(&seq, event)| match event.as_ref() {
+                ThreadEvent::AssistantTurn(reply) if reply.generation == Some(item.0) => Some(seq),
+                _ => None,
+            })
+    }
+
     fn record_keys(&self) -> Vec<Bytes> {
         let mut keys = [META, HANDOFF, PROVIDER_HANDLE_CHAIN, STATE]
             .map(Bytes::from_static)
@@ -749,6 +768,7 @@ impl ThreadProjection {
                     }
                     self.active_window_start = state.active_window_start;
                     self.committed_watermark = self.committed_watermark.max(state.live_watermark);
+                    self.completed_turn = state.completed_turn;
                 }
                 ThreadKey::Inbox(key) => {
                     let item: Option<InboxItem> = value.map(decode).transpose()?;
@@ -1124,6 +1144,48 @@ mod tests {
         ));
         store.trim_history("thread");
         assert!(Arc::ptr_eq(&trimmed, &store.snapshot()));
+    }
+
+    #[test]
+    fn a_verified_terminal_state_retires_live_items_after_interruption() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let mut state = AgentState::default();
+        state.phase = AgentPhase::RunningLlm;
+        state.active_turn_id = Some(3);
+        store.durable(&source, &[put(STATE, &state)]).unwrap();
+        assert_eq!(
+            store.snapshot().threads["thread"].live_covered_generation(),
+            None
+        );
+
+        state.phase = AgentPhase::Idle;
+        state.active_turn_id = None;
+        state.completed_turn = Some(6);
+        store
+            .durable(
+                &source,
+                &[
+                    put(STATE, &state),
+                    put(
+                        event_key(6),
+                        &ThreadEvent::InterruptNotice {
+                            effect_id: [1; 16],
+                            started_epoch: 1,
+                            summary: "LLM generation interrupted".into(),
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        let snapshot = store.snapshot();
+        let thread = &snapshot.threads["thread"];
+        assert_eq!(thread.committed_generation, None);
+        assert_eq!(thread.live_covered_generation(), Some(5));
+        assert!(matches!(
+            thread.events[&6].as_ref(),
+            ThreadEvent::InterruptNotice { .. }
+        ));
     }
 
     #[test]

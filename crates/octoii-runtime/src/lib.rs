@@ -35,8 +35,9 @@ pub use siphon_store::DeviceId;
 pub use spi::{ProcessSupervisor, RuntimeObserver};
 pub mod hosting {
     //! Local execution controls for the headless host.
+    pub use crate::approval::ResidentApproval;
     pub use crate::node::{Node, ScheduleChanges, ThreadInspection, ThreadWork};
-    pub use crate::operations::execute_op;
+    pub use crate::operations::{execute_op, execute_resident_op};
 }
 pub use hub::HubClient;
 pub use managed_tools::managed_idempotency_key;
@@ -78,6 +79,8 @@ pub enum Error {
     Agent(#[from] octoii_core::agent::AgentError),
     #[error(transparent)]
     Approval(#[from] octoii_core::agent::ApprovalError),
+    #[error(transparent)]
+    ApprovalPresence(#[from] octoii_client::ipc::ApprovalPresenceError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("initialize a local profile with octoii init")]

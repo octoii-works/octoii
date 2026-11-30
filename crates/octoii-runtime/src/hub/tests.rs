@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use siphon_durable::Clock;
-use siphon_hub::{HubRosterCheckpoint, PublicRelayCx, SyncHubHandler};
+use siphon_hub::{HubRosterCheckpoint, PublicRelayCx, ReachabilityGcConfig, SyncHubHandler};
 use siphon_store::{ChunkId, MemStore, PersonalVerifier, ScopeId, StoreError};
 use siphon_tokio::TokioClock;
 use tokio::{net::TcpListener, sync::Mutex};
@@ -59,6 +59,29 @@ impl TestHub {
 
     pub(crate) fn store(&self, scope: ScopeId) -> &Arc<MemStore> {
         &self.scopes[&scope].chunks
+    }
+
+    pub(crate) async fn restore_gc_cutoff(
+        &self,
+        profile: &LocalProfile,
+        scope: ScopeId,
+        cutoff_ms: u64,
+    ) -> crate::Result<()> {
+        let authority = VerifyingKey::from_bytes(&profile.authority_id().0)
+            .map_err(|_| crate::Error::InvalidIdentity)?;
+        let mut verifier = PersonalVerifier::new(authority);
+        for roster in profile.peer_roster_history(scope)? {
+            verifier.install_roster(roster)?;
+        }
+        let context = PublicRelayCx::new(scope, self.audience, 30_000, 65_536)
+            .with_reachability_gc(ReachabilityGcConfig {
+                grace_ms: NonZeroU64::new(31_000).unwrap(),
+                publication_cutoff_ms: Some(cutoff_ms),
+            })?;
+        let stored = &self.scopes[&scope];
+        *stored.handler.lock().await =
+            SyncHubHandler::new(context, Arc::clone(&stored.chunks), verifier);
+        Ok(())
     }
 
     async fn reply(&self, body: Bytes) -> siphon_store::Result<Bytes> {

@@ -3,16 +3,16 @@
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, Size as ControlSize, button,
-    headless::{Choice, RadioGroupState, SliderState, checkbox, range::Range},
-    parts::button_part,
+    button,
+    headless::{Choice, RadioGroupState},
+    slider, switch,
 };
 
 use crate::{
     App,
     design::{
         surface::hairline_divider,
-        tokens::{CONTROL_SM, NAV_ROW_HEIGHT, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
     theme::{DIFF_ADDED, DIFF_REMOVED},
 };
@@ -24,19 +24,13 @@ pub fn surface_control<C>(control: El<C>) -> El<C> {
         .text_color(ColorToken::Text)
 }
 
-pub fn focus_ring(control: El) -> El {
-    control
-        .rounded(RADIUS_MD)
-        .border(1.0)
-        .border_color(Color::TRANSPARENT)
-        .when(State::FOCUS_VISIBLE, |style| {
-            style.border_color(ColorToken::Focus)
-        })
-}
-
 /// Quiet navigation / menu row used in sidebar, settings nav, and popovers.
 pub fn nav_row(content: El) -> El {
-    button_part(content, ControlSize::Sm, ButtonVariant::Ghost)
+    button("")
+        .sm()
+        .ghost()
+        .build()
+        .child(content)
         .justify(JustifyContent::Start)
         .rounded(8.0)
         .px(SPACE_2 + 2.0)
@@ -48,7 +42,11 @@ pub fn nav_row(content: El) -> El {
 
 /// Compact selectable list row used in panel file/diff lists and pickers.
 pub fn list_row(content: El) -> El {
-    button_part(content, ControlSize::Sm, ButtonVariant::Ghost)
+    button("")
+        .sm()
+        .ghost()
+        .build()
+        .child(content)
         .min_w(0.0)
         .justify(JustifyContent::Start)
         .text_weight(400)
@@ -68,17 +66,16 @@ pub fn quiet_text(content: impl IntoText) -> El {
 pub fn thread_link(app: App, id: &str) -> El {
     let id = id.to_owned();
     let read_id = id.clone();
-    button(
-        move |r: &mut ReadCx<'_>| {
-            r.with_row(app.data.summaries, &read_id, |thread| {
-                thread
-                    .map(|thread| thread.title.clone())
-                    .unwrap_or_else(|| read_id.clone())
-            })
-        },
-        ControlSize::Sm,
-        ButtonVariant::Ghost,
-    )
+    button(move |r: &mut ReadCx<'_>| {
+        r.with_row(app.data.summaries, &read_id, |thread| {
+            thread
+                .map(|thread| thread.title.clone())
+                .unwrap_or_else(|| read_id.clone())
+        })
+    })
+    .sm()
+    .ghost()
+    .build()
     .test_id(format!("thread-link-{id}"))
     .max_w(rel(1.0))
     .min_w(0.0)
@@ -172,47 +169,17 @@ pub fn status_pill(tone: ColorToken, glyph: icons::LucideIcon, label: &'static s
 
 /// Minimal pill switch matching native macOS aesthetics.
 pub fn switch_control(app: App, label: &'static str, id: &'static str, value: Binding<bool>) -> El {
-    let thumb = el()
-        .size(16.0)
-        .rounded(Radius::Full)
-        .style_with(move |r, style| {
-            style.bg(if r.get(value) {
-                ColorToken::AccentText
-            } else {
-                ColorToken::Surface
-            })
-        });
-    let track = row()
-        .w(34.0)
-        .h(20.0)
-        .p(2.0)
-        .align(AlignItems::Center)
-        .rounded(Radius::Full)
-        .style_with(move |r, style| {
-            let motion = if r.get(app.appearance.reduce_motion) {
-                Curve::Instant
-            } else {
-                Spring::SNAP.into()
-            };
-            let style = style.style(StyleProp::ColorMotion(motion));
-            if r.get(value) {
-                style.bg(ColorToken::Accent).justify(JustifyContent::End)
-            } else {
-                style.bg(ColorToken::Border).justify(JustifyContent::Start)
-            }
-        })
-        .child(thumb)
-        .a11y_hidden();
-    let control = el()
+    switch(value)
         .test_id(id)
         .label(label)
-        .align(AlignItems::Center)
-        .justify(JustifyContent::Center)
-        .min_w(38.0)
-        .min_h(CONTROL_SM)
-        .when(When::Touch, |style| style.min_w(44.0).min_h(44.0))
-        .child(track);
-    checkbox::switch(focus_ring(control), value)
+        .build()
+        .style_with(move |r, style| {
+            if r.get(app.appearance.reduce_motion) {
+                style.motion_instant()
+            } else {
+                style.motion_tactile()
+            }
+        })
 }
 
 /// Quiet segmented control (e.g., System | On | Off, Color | +/-).
@@ -243,7 +210,10 @@ pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         .child(View::fragment(choices.map(|(_, label, id)| {
             state
                 .radio(
-                    button(label, ControlSize::Sm, ButtonVariant::Ghost)
+                    button(label)
+                        .sm()
+                        .ghost()
+                        .build()
                         .test_id(id)
                         .rounded(Radius::Full)
                         .px(10.0)
@@ -265,30 +235,11 @@ pub fn slider_control(
     label: &'static str,
     value: Binding<f64>,
 ) -> El {
-    const THUMB: f32 = 16.0;
-    let state = SliderState::new(b, value, Range::new(0.0, 100.0, 1.0));
-    let track = canvas(move |r, canvas| {
-        let travel = (canvas.width() - THUMB).max(0.0);
-        let filled = travel * (state.value(r) / 100.0) as f32;
-        let x = THUMB / 2.0;
-        let y = canvas.height() / 2.0;
-        canvas.fill(
-            &Path::rounded_rect(Rect::new(x, y - 1.5, travel, 3.0), 1.5),
-            ColorToken::Border,
-        );
-        canvas.fill(
-            &Path::rounded_rect(Rect::new(x, y - 1.5, filled, 3.0), 1.5),
-            ColorToken::Accent,
-        );
-        canvas.fill(
-            &Path::circle(point(x + filled, y), THUMB / 2.0),
-            ColorToken::Text,
-        );
-    })
-    .test_id(id)
-    .label(label)
-    .w(140.0)
-    .h(CONTROL_SM)
-    .when(When::Touch, |style| style.min_h(44.0));
-    state.slider_with_thumb(focus_ring(track), THUMB)
+    slider(value)
+        .range(0.0, 100.0)
+        .step(1.0)
+        .test_id(id)
+        .label(label)
+        .w(140.0)
+        .build(b)
 }

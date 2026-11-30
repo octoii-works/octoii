@@ -1,5 +1,6 @@
 //! An embedder's executor with movable process controls for blocking-pool I/O.
 use bytes::Bytes;
+use siphon_sandbox::remote::{ManagedLaunch, ProcessOutput};
 use siphon_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, PtyControl, PtyProcess, PtyReader, PtySize,
     Result,
@@ -8,6 +9,11 @@ use std::path::{Path, PathBuf};
 #[async_trait::async_trait(?Send)]
 trait Backend {
     async fn spawn(&self, command: CommandSpec) -> Result<Box<dyn ChildProcess + Send>>;
+    async fn managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> Result<Box<dyn ChildProcess + Send>>;
     async fn terminal(
         &self,
         command: CommandSpec,
@@ -22,6 +28,13 @@ trait Backend {
 impl<E: Executor<Process: Send> + 'static> Backend for E {
     async fn spawn(&self, command: CommandSpec) -> Result<Box<dyn ChildProcess + Send>> {
         Ok(Box::new(self.spawn_cmd(command).await?))
+    }
+    async fn managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> Result<Box<dyn ChildProcess + Send>> {
+        Ok(Box::new(self.spawn_managed(launch, output).await?))
     }
     async fn terminal(
         &self,
@@ -59,6 +72,13 @@ impl Executor for ExecutorHandle {
     type PtyControl = Box<dyn PtyControl>;
     async fn spawn_cmd(&self, command: CommandSpec) -> Result<Self::Process> {
         self.0.spawn(command).await
+    }
+    async fn spawn_managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> Result<Self::Process> {
+        self.0.managed(launch, output).await
     }
     async fn open_pty(
         &self,

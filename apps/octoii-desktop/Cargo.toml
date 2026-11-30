@@ -10,16 +10,21 @@ description = "Octoii's native macOS desktop app."
 entry = "octoii_desktop::startup"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+blake3.workspace = true
 block2 = "0.6"
 clap.workspace = true
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSKeyValueCoding", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSUUID", "NSValue"] }
-objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSKeyValueCoding", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
 octara.workspace = true
+octara-biometrics = { workspace = true, features = ["platform"] }
+octara-desktop-shell = { workspace = true, features = ["platform"] }
 octara-host-native.workspace = true
+octara-network = { workspace = true, features = ["platform"] }
+octara-notifications = { workspace = true, features = ["platform"] }
 octara-picker = { workspace = true, features = ["platform"] }
+octara-secure-store = { workspace = true, features = ["platform"] }
 octara-webview = { workspace = true, features = ["platform"] }
 octoii-client.workspace = true
 octoii-ui.workspace = true
@@ -33,10 +38,11 @@ futures-util.workspace = true
 http = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "libc"] }
+octara-devtools.workspace = true
 octara-inspect.workspace = true
 octoii-ai.workspace = true
 octoii-core.workspace = true
-octoii-daemon.workspace = true
+octoii-daemon = { workspace = true, features = ["test-support"] }
 octoii-runtime.workspace = true
 siphon-db.workspace = true
 siphon-durable.workspace = true

@@ -62,7 +62,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         match (active, yielded.checkpoint) {
             (None, Some(checkpoint)) if checkpoint.batches.is_empty() => {
                 let encoded = encode(&checkpoint)?;
-                self.cx.put(script_key(&outer_id), encoded);
+                self.cx.put(script_key(&outer_id), encoded)?;
                 self.state.active_scripts.insert(
                     outer_id.clone(),
                     ScriptSlot {
@@ -193,7 +193,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 .await;
         }
 
-        self.cx.put(key, encoded);
+        self.cx.put(key, encoded)?;
         self.schedule_tools(vec![outer]).await?;
         self.advance_tools().await
     }
@@ -203,15 +203,16 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         outer: ToolEffectInput,
         summary: &str,
     ) -> Result<(), AgentError> {
-        self.close_script(&outer.call.id);
+        self.close_script(&outer.call.id)?;
         self.record_tool_result(failed_tool(outer.call.id, outer.call.name, summary.into()))
             .await?;
         self.advance_tools().await
     }
 
-    pub(super) fn close_script(&mut self, outer_id: &str) {
+    pub(super) fn close_script(&mut self, outer_id: &str) -> Result<(), AgentError> {
         if self.state.active_scripts.remove(outer_id).is_some() {
-            self.cx.delete(script_key(outer_id));
+            self.cx.delete(script_key(outer_id))?;
         }
+        Ok(())
     }
 }

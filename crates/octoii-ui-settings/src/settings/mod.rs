@@ -81,7 +81,7 @@ impl SettingsPage {
     fn search_terms(self) -> &'static str {
         match self {
             Self::General => {
-                "appearance theme system light dark colors surface ink accent palette preset contrast opaque windows transparency opacity font typography size import export copy advanced reset reduce motion separate full width diff markers"
+                "appearance theme system light dark colors surface ink accent palette preset contrast opaque windows transparency opacity font typography size density compact comfortable spacing import export copy advanced reset reduce motion separate full width diff markers"
             }
             Self::Models => "default model provider credentials api key vault secret",
             Self::Integrations => {
@@ -166,7 +166,9 @@ pub fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                                 .text_weight(600),
                         )
                         .child(
-                            icon_button(icons::X, "Close settings")
+                            icon_button(icons::X)
+                                .label("Close settings")
+                                .build()
                                 .style(StyleProp::ColorMotion(Curve::Instant))
                                 .text_color(ColorToken::TextMuted)
                                 .test_id("settings-close")
@@ -250,23 +252,23 @@ fn navigation(
                 style.w(SETTINGS_NAV_WIDTH)
             }
         })
-        .child(search_field(
-            b,
-            "settings-search",
-            "Search settings",
-            query.into(),
-            |editor| {
-                surface_control(editor)
-                    .min_w(0.0)
-                    .rounded(8.0)
-                    .placeholder("Search settings")
-                    .on_submit(move |w| {
-                        if let Some(page) = w.get(matches).first().copied() {
-                            select(w, page);
-                        }
-                    })
-            },
-        ))
+        .child(
+            search_field(query.into())
+                .input_id("settings-search")
+                .label("Search settings")
+                .configure_editor(move |editor| {
+                    surface_control(editor)
+                        .min_w(0.0)
+                        .rounded(8.0)
+                        .placeholder("Search settings")
+                        .on_submit(move |w| {
+                            if let Some(page) = w.get(matches).first().copied() {
+                                select(w, page);
+                            }
+                        })
+                })
+                .build(b),
+        )
         .child(
             col()
                 .gap(2.0)

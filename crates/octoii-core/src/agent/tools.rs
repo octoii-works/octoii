@@ -366,7 +366,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 None
             }
         };
-        self.close_script(&input.call.id);
+        self.close_script(&input.call.id)?;
         if let Some(event) = event {
             self.record_tool_result(event).await?;
         }
@@ -461,7 +461,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             };
             write_view(self.cx, &mut index, view).await?;
         }
-        self.cx.put(VIEW_INDEX, encode(&index)?);
+        self.cx.put(VIEW_INDEX, encode(&index)?)?;
         Ok(())
     }
 
@@ -477,9 +477,10 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             index
                 .artifacts
                 .insert(artifact.id.clone(), ArtifactSummary::from(&artifact));
-            self.cx.put(artifact_key(&artifact.id), encode(&artifact)?);
+            self.cx
+                .put(artifact_key(&artifact.id), encode(&artifact)?)?;
         }
-        self.cx.put(ARTIFACT_INDEX, encode(&index)?);
+        self.cx.put(ARTIFACT_INDEX, encode(&index)?)?;
         Ok(())
     }
 }
@@ -505,7 +506,7 @@ pub(super) async fn write_view(
         .await?
         .checked_add(1)
         .ok_or(DurableError::Overflow)?;
-    cx.put(view_key(&view.id), encode(&view)?);
+    cx.put(view_key(&view.id), encode(&view)?)?;
     index
         .views
         .insert(view.id.clone(), ViewSummary::from(&view));

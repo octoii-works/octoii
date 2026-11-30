@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,8 +11,8 @@ use ed25519_dalek::SigningKey;
 use futures_util::FutureExt as _;
 use octoii_tunnel::{FrameError, FramedStream, PeerAddr, RecvStream, SendStream, Session, Tunnel};
 use siphon_sandbox::remote::{
-    MAX_REMOTE_FRAME_LEN, ManagedStatus, RemoteEffectKey, RemoteError, RemoteExecClient,
-    RemoteExecClientError, RemoteExecTransport, RemoteFrame, RemoteRequest,
+    MAX_OUTPUT_CREDIT, MAX_REMOTE_FRAME_LEN, ManagedLaunch, ProcessOutput, RemoteError,
+    RemoteExecClient, RemoteExecTransport,
 };
 
 mod wire;
@@ -29,6 +31,10 @@ pub const EXEC_ALPN: &[u8] = b"octoii/exec/v1";
 pub use crate::peer_sync::RosterAuthorizer;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+// Siphon admits up to 16 subscriptions per connection. Leave room for
+// encoded metadata on top of their cumulative outstanding credit.
+const MAX_PENDING_OUTPUT_BYTES: usize = MAX_OUTPUT_CREDIT as usize * 17;
+const MAX_PENDING_OUTPUT_FRAMES: usize = 2048;
 pub const HANDSHAKE_ID: u64 = 0;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -91,7 +97,7 @@ fn sandbox_error(error: RemoteError) -> SandboxError {
             "remote operation is unauthorized",
         )
         .into(),
-        RemoteError::Fenced => io::Error::new(
+        RemoteError::Fenced { .. } => io::Error::new(
             io::ErrorKind::PermissionDenied,
             "remote authority no longer holds the lease",
         )
@@ -150,28 +156,17 @@ impl RemoteExecutor {
         identity: ExecTarget,
         signer: SigningKey,
     ) -> Result<Self> {
-        let target_frame = identity.encode()?;
         io_timeout(async {
             let session = Box::pin(tunnel.connect(target, EXEC_ALPN))
                 .await
                 .map_err(io::Error::other)?;
-            let (send, recv) = session.open_bi().await.map_err(io::Error::other)?;
-            let mut stream = framed(send, recv)?;
-            stream.send(target_frame).await.map_err(frame_error)?;
-            let response = into_response(read_response(&mut stream, HANDSHAKE_ID).await?)?;
-            let WorkspaceResponse::Ready(challenge) = response else {
-                return expected(None);
-            };
+            let client = open_stream(&session, &identity).await?;
             Ok(Self {
                 session,
                 runtime: Handle::current(),
                 target: identity,
                 signer,
-                client: Arc::new(Mutex::new(Some(Client {
-                    stream,
-                    id: HANDSHAKE_ID,
-                    challenge,
-                }))),
+                client: Arc::new(Mutex::new(Some(client))),
             })
         })
         .await
@@ -199,58 +194,16 @@ impl RemoteExecutor {
         into_response(response)
     }
 
-    /// Launch a human-signed effect exactly once, then poll its durable identity.
-    /// On an ambiguous transport error, reconnect and use `recover_managed`.
-    pub async fn run_managed(
-        &self,
-        frame: RemoteFrame,
-        key: RemoteEffectKey,
-        wait: Duration,
-    ) -> std::result::Result<ManagedStatus, RemoteExecClientError> {
-        let RemoteFrame::Request {
-            request:
-                RemoteRequest::StartManaged {
-                    key: signed,
-                    command,
-                    approval,
-                },
-            ..
-        } = frame
-        else {
-            return Err(SandboxError::Invalid("expected managed Start").into());
-        };
-        if signed != key || key.scope_id != self.target.scope().0 {
-            return Err(SandboxError::Invalid("managed Start targets a different effect").into());
-        }
-        let mut client = RemoteExecClient::new(self);
-        let status = client.start(key, command, approval).await?;
-        await_managed(&mut client, key, status, wait).await
-    }
-
-    /// Reconcile a previously dispatched effect using its original key.
-    pub async fn recover_managed(
-        &self,
-        key: RemoteEffectKey,
-        wait: Duration,
-    ) -> std::result::Result<ManagedStatus, RemoteExecClientError> {
-        let mut client = RemoteExecClient::new(self);
-        let status = client.attach(key).await?;
-        await_managed(&mut client, key, status, wait).await
-    }
-
-    pub async fn reap_managed(
-        &self,
-        key: RemoteEffectKey,
-        process: ProcessIdentity,
-    ) -> std::result::Result<ManagedStatus, RemoteExecClientError> {
-        RemoteExecClient::new(self).reap(key, process).await
-    }
-
-    async fn start_process(&self, request: WorkspaceRequest) -> Result<RemoteChild> {
-        match self.request(request).await? {
-            WorkspaceResponse::Started(process) => Ok(RemoteChild::new(self.clone(), process)),
-            _ => expected(None),
-        }
+    /// Opens a connection-local managed session on the authenticated workspace.
+    pub async fn managed(&self) -> Result<RemoteExecClient<ManagedTransport>> {
+        let client = io_timeout(open_stream(&self.session, &self.target)).await?;
+        Ok(RemoteExecClient::new(ManagedTransport {
+            client: Some(client),
+            target: self.target.clone(),
+            signer: self.signer.clone(),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+        }))
     }
 
     fn request_blocking(&self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
@@ -258,34 +211,100 @@ impl RemoteExecutor {
     }
 }
 
-impl RemoteExecTransport for &RemoteExecutor {
+async fn open_stream(session: &Session, target: &ExecTarget) -> Result<Client> {
+    let (send, recv) = session.open_bi().await.map_err(io::Error::other)?;
+    let mut stream = framed(send, recv)?;
+    stream.send(target.encode()?).await.map_err(frame_error)?;
+    let response = into_response(read_response(&mut stream, HANDSHAKE_ID).await?)?;
+    let WorkspaceResponse::Ready(challenge) = response else {
+        return expected(None);
+    };
+    Ok(Client {
+        stream,
+        id: HANDSHAKE_ID,
+        challenge,
+    })
+}
+
+/// Transports Siphon's replies and subscription pushes over one workspace stream.
+pub struct ManagedTransport {
+    client: Option<Client>,
+    target: ExecTarget,
+    signer: SigningKey,
+    pending: VecDeque<Bytes>,
+    pending_bytes: usize,
+}
+
+impl RemoteExecTransport for ManagedTransport {
     async fn exchange(&mut self, wire: Bytes) -> Result<Bytes> {
-        match self.request(WorkspaceRequest::Managed(wire)).await? {
-            WorkspaceResponse::Managed(response) => Ok(response),
-            _ => expected(None),
+        let mut client = self.client.take().ok_or_else(closed)?;
+        let id = client.id.checked_add(1).ok_or(SandboxError::Overflow)?;
+        let request = WorkspaceRequest::Managed(wire);
+        let frame = ExecFrame::call(id, &self.target, client.challenge, request, &self.signer)?;
+        let reply = io_timeout(async {
+            client
+                .stream
+                .send(frame.encode()?)
+                .await
+                .map_err(frame_error)?;
+            loop {
+                match read_frame(&mut client.stream).await? {
+                    Some(ExecFrame::Response {
+                        id: actual,
+                        response,
+                    }) if actual == id => {
+                        return match into_response(response)? {
+                            WorkspaceResponse::Managed(reply) => Ok(reply),
+                            _ => expected(None),
+                        };
+                    }
+                    Some(ExecFrame::ManagedOutput(push)) => {
+                        self.pending_bytes = self
+                            .pending_bytes
+                            .checked_add(push.len())
+                            .ok_or(SandboxError::Overflow)?;
+                        if self.pending_bytes > MAX_PENDING_OUTPUT_BYTES
+                            || self.pending.len() == MAX_PENDING_OUTPUT_FRAMES
+                        {
+                            return Err(SandboxError::Overflow);
+                        }
+                        self.pending.push_back(push);
+                    }
+                    _ => return expected(None),
+                }
+            }
+        })
+        .await?;
+        client.id = id;
+        self.client = Some(client);
+        Ok(reply)
+    }
+
+    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes>> {
+        if let Some(push) = self.pending.pop_front() {
+            self.pending_bytes -= push.len();
+            return Poll::Ready(Ok(push));
+        }
+        let Some(client) = &mut self.client else {
+            return Poll::Ready(Err(closed()));
+        };
+        // FramedStream retains partial frame bytes if the receive future is dropped.
+        let incoming = ready!(std::pin::pin!(read_frame(&mut client.stream)).poll(cx));
+        match incoming {
+            Ok(Some(ExecFrame::ManagedOutput(push))) => Poll::Ready(Ok(push)),
+            outcome => {
+                self.client = None;
+                Poll::Ready(outcome.and_then(|frame| match frame {
+                    None => Err(closed()),
+                    Some(_) => expected(None),
+                }))
+            }
         }
     }
 }
 
-async fn await_managed(
-    client: &mut RemoteExecClient<impl RemoteExecTransport>,
-    key: RemoteEffectKey,
-    mut status: ManagedStatus,
-    wait: Duration,
-) -> std::result::Result<ManagedStatus, RemoteExecClientError> {
-    let deadline = tokio::time::Instant::now() + wait;
-    while matches!(status, ManagedStatus::Running(_)) {
-        let next = tokio::time::timeout_at(deadline, async {
-            tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
-            client.poll(key).await
-        })
-        .await;
-        match next {
-            Ok(next) => status = next?,
-            Err(_) => return Ok(status),
-        }
-    }
-    Ok(status)
+fn closed() -> SandboxError {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "RemoteExec connection closed").into()
 }
 
 fn expected<T>(value: Option<T>) -> Result<T> {
@@ -293,13 +312,20 @@ fn expected<T>(value: Option<T>) -> Result<T> {
 }
 
 impl Executor for RemoteExecutor {
-    type Process = RemoteChild;
+    type Process = RemotePty;
     type PtyReader = RemotePtyReader;
     type PtyControl = RemotePty;
 
-    async fn spawn_cmd(&self, command: CommandSpec) -> Result<Self::Process> {
-        self.start_process(WorkspaceRequest::SpawnCmd(command))
-            .await
+    async fn spawn_cmd(&self, _: CommandSpec) -> Result<Self::Process> {
+        Err(SandboxError::Unsupported(
+            "remote commands require managed execution",
+        ))
+    }
+
+    async fn spawn_managed(&self, _: ManagedLaunch, _: ProcessOutput) -> Result<Self::Process> {
+        Err(SandboxError::Unsupported(
+            "remote managed launch requires host authorization",
+        ))
     }
 
     async fn open_pty(
@@ -307,14 +333,22 @@ impl Executor for RemoteExecutor {
         command: CommandSpec,
         size: PtySize,
     ) -> Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
-        let child = self
-            .start_process(WorkspaceRequest::OpenPty { command, size })
-            .await?;
+        let WorkspaceResponse::Started(id) = self
+            .request(WorkspaceRequest::OpenPty { command, size })
+            .await?
+        else {
+            return expected(None);
+        };
         let reader = RemotePtyReader {
             executor: self.clone(),
-            id: child.id,
+            id,
         };
-        Ok(PtyProcess::new(reader, RemotePty(child)))
+        let control = RemotePty {
+            executor: self.clone(),
+            id,
+            exit: None,
+        };
+        Ok(PtyProcess::new(reader, control))
     }
 
     async fn read_file(&self, path: &Path) -> Result<Bytes> {
@@ -364,27 +398,14 @@ impl Executor for RemoteExecutor {
     }
 }
 
-pub struct RemoteChild {
+pub struct RemotePty {
     executor: RemoteExecutor,
     id: ProcessIdentity,
     exit: Option<ProcessExit>,
 }
 
-impl RemoteChild {
-    fn new(executor: RemoteExecutor, id: ProcessIdentity) -> Self {
-        Self {
-            executor,
-            id,
-            exit: None,
-        }
-    }
-}
-
-impl Drop for RemoteChild {
+impl Drop for RemotePty {
     fn drop(&mut self) {
-        if self.exit.is_some() {
-            return;
-        }
         let executor = self.executor.clone();
         let id = self.id;
         self.executor.runtime.spawn(async move {
@@ -393,7 +414,7 @@ impl Drop for RemoteChild {
     }
 }
 
-impl ChildProcess for RemoteChild {
+impl ChildProcess for RemotePty {
     fn identity(&self) -> ProcessIdentity {
         self.id
     }
@@ -426,26 +447,6 @@ impl ChildProcess for RemoteChild {
             .executor
             .request_blocking(WorkspaceRequest::Terminate(self.id))?;
         expected(matches!(response, WorkspaceResponse::Ack).then_some(()))
-    }
-}
-
-pub struct RemotePty(RemoteChild);
-
-impl ChildProcess for RemotePty {
-    fn identity(&self) -> ProcessIdentity {
-        self.0.identity()
-    }
-
-    fn try_wait(&mut self) -> Result<Option<ProcessExit>> {
-        self.0.try_wait()
-    }
-
-    fn wait(&mut self) -> Result<ProcessExit> {
-        self.0.wait()
-    }
-
-    fn terminate(&mut self) -> Result<()> {
-        self.0.terminate()
     }
 }
 
@@ -505,7 +506,6 @@ impl Write for RemotePty {
         // Allow space for the process handle and length fields.
         let input = &input[..input.len().min(MAX_PTY_DATA - 12)];
         let response = self
-            .0
             .executor
             .request_blocking(WorkspaceRequest::WriteInput {
                 process: self.identity(),
@@ -525,7 +525,6 @@ impl Write for RemotePty {
 
     fn flush(&mut self) -> io::Result<()> {
         let response = self
-            .0
             .executor
             .request_blocking(WorkspaceRequest::FlushInput(self.identity()))
             .map_err(io::Error::other)?;
@@ -535,7 +534,7 @@ impl Write for RemotePty {
 
 impl PtyControl for RemotePty {
     fn resize(&mut self, size: PtySize) -> Result<()> {
-        let response = self.0.executor.request_blocking(WorkspaceRequest::Resize {
+        let response = self.executor.request_blocking(WorkspaceRequest::Resize {
             process: self.identity(),
             size,
         })?;

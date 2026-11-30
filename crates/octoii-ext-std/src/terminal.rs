@@ -3,7 +3,6 @@ use std::rc::Rc;
 use octoii_core::{
     agent::ViewMutation,
     extension::{Registrar, SessionCleanup, ThreadCleanup},
-    stream::LiveEventBus,
     view::{ViewPayload, ViewTarget},
 };
 use octoii_core::{
@@ -19,19 +18,18 @@ use siphon_sandbox::{Executor, PtySize};
 use crate::tool_schema::{action, integer, native, text, variants};
 use crate::{
     Result, args, effect_resource_id, present_view,
-    process::{Processes, TerminalArgs, command_spec},
+    process::{Processes, TerminalArgs, managed_terminal_launch},
     with_result,
     workspace::Workspace,
 };
 
 pub(crate) struct TerminalTool<E: Executor<Process: Send>> {
     pub(crate) workspace: Rc<Workspace<E>>,
-    pub(crate) processes: Rc<Processes<E::Process, E::PtyControl>>,
-    pub(crate) live: LiveEventBus,
+    pub(crate) processes: Rc<Processes<E>>,
 }
 impl<E> Tool for TerminalTool<E>
 where
-    E: Executor<Process: Send, PtyControl: Send>,
+    E: Executor<Process: Send, PtyControl: Send> + 'static,
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
@@ -98,7 +96,7 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
         Ok(())
     }
 }
-impl<E: Executor<Process: Send, PtyControl: Send>> TerminalTool<E> {
+impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
     async fn run(
         &self,
         id: EffectId,
@@ -107,29 +105,12 @@ impl<E: Executor<Process: Send, PtyControl: Send>> TerminalTool<E> {
     ) -> Result<Value> {
         let arguments = input.call.arguments;
         let processes = &self.processes;
-        match args(arguments)? {
-            TerminalArgs::Open {
-                command,
-                cwd,
-                rows,
-                cols,
-                title,
-            } => {
+        match args(arguments.clone())? {
+            TerminalArgs::Open { .. } => {
                 let terminal = effect_resource_id("terminal", id);
-                let size = PtySize {
-                    rows: rows.unwrap_or(24),
-                    cols: cols.unwrap_or(80),
-                };
-                let spec = command_spec(self.workspace.root()?, cwd, command);
-                let mut result = processes
-                    .open_terminal(
-                        self.workspace.executor(input.writes)?,
-                        spec,
-                        &terminal,
-                        size,
-                        &self.live,
-                    )
-                    .await?;
+                let (launch, title) = managed_terminal_launch(self.workspace.root()?, &arguments)?
+                    .expect("TerminalArgs::Open always produces a managed launch");
+                let mut result = processes.open_terminal(launch, input.writes, id).await?;
                 let view = present_view(
                     output,
                     effect_resource_id("view", id),
@@ -157,13 +138,13 @@ impl<E: Executor<Process: Send, PtyControl: Send>> TerminalTool<E> {
         }
     }
 }
-impl<E: Executor<Process: Send, PtyControl: Send>> ThreadCleanup for TerminalTool<E> {
+impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ThreadCleanup for TerminalTool<E> {
     fn deleted<'a>(&'a self, _: &'a str) -> LocalFuture<'a, ()> {
         self.closed()
     }
 }
 
-impl<E: Executor<Process: Send, PtyControl: Send>> SessionCleanup for TerminalTool<E> {
+impl<E: Executor<Process: Send, PtyControl: Send> + 'static> SessionCleanup for TerminalTool<E> {
     fn closed(&self) -> LocalFuture<'_, ()> {
         Box::pin(async move {
             self.processes

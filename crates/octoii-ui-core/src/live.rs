@@ -8,13 +8,24 @@ use octara::{
 };
 use octoii_client::{Error, RuntimeHandle};
 use octoii_core::stream::{
-    LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription, TERMINAL_BUFFER_LIMIT,
-    TerminalTail,
+    AssistantItemId, LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription,
+    TERMINAL_BUFFER_LIMIT, TerminalTail,
 };
 
 use crate::App;
 
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+const OFFLINE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+async fn retry_after_disconnect(task: &TaskCx, app: App) {
+    let online = task.write(|w| w.get(app.status.network_online)).flatten();
+    let delay = if online == Some(false) {
+        OFFLINE_RETRY_DELAY
+    } else {
+        RETRY_DELAY
+    };
+    task.sleep(delay).await;
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Position {
@@ -24,8 +35,10 @@ struct Position {
 
 impl Position {
     fn covers(self, position: Self) -> bool {
-        position.sequence <= self.sequence
-            || matches!((position.generation, self.generation), (Some(active), Some(done)) if active <= done)
+        match (position.generation, self.generation) {
+            (Some(active), Some(done)) => active <= done,
+            _ => position.sequence <= self.sequence,
+        }
     }
 }
 
@@ -59,13 +72,12 @@ impl From<TerminalTail> for TerminalStreamState {
 pub struct ThreadLiveHub {
     thread: Signal<Option<String>>,
     active: Signal<Option<Position>>,
+    item: Memo<Option<AssistantItemId>>,
+    latest_generation: Signal<Option<u64>>,
     text_ingress: TextIngress,
     reasoning_ingress: TextIngress,
     pub text_buffer: TextBuffer,
     pub reasoning_buffer: TextBuffer,
-    pub text_finished: Signal<bool>,
-    pub reasoning_finished: Signal<bool>,
-    pub has_reasoning: Memo<bool>,
     pub tools: StateList<String, String>,
     pub terminals: StateList<String, TerminalStreamState>,
     pub has_live: Memo<bool>,
@@ -117,25 +129,22 @@ impl ThreadLiveHub {
         let reasoning_ingress = TextIngress::new(b, capacity);
         let text_buffer = text_ingress.buffer;
         let reasoning_buffer = reasoning_ingress.buffer;
-        let text_finished = b.signal(true);
-        let reasoning_finished = b.signal(true);
-        let has_reasoning = b.memo(move |r| r.with_text(reasoning_buffer, |text| !text.is_empty()));
         let tools = b.list();
+        let active = b.signal(None::<Position>);
         Self {
             thread: b.signal(None),
-            active: b.signal(None),
+            active,
+            item: b.memo(move |r| r.get(active)?.generation.map(AssistantItemId)),
+            latest_generation: b.signal(None),
             text_ingress,
             reasoning_ingress,
             text_buffer,
             reasoning_buffer,
-            text_finished,
-            reasoning_finished,
-            has_reasoning,
             tools,
             terminals: b.list(),
             has_live: b.memo(move |r| {
-                (!r.get(text_finished) && r.with_text(text_buffer, |text| !text.is_empty()))
-                    || (!r.get(reasoning_finished) && r.get(has_reasoning))
+                r.with_text(text_buffer, |text| !text.is_empty())
+                    || r.with_text(reasoning_buffer, |text| !text.is_empty())
                     || r.len(tools) != 0
             }),
         }
@@ -147,7 +156,7 @@ impl ThreadLiveHub {
             r.get(app.layout.current)
                 .and_then(|id| app.data.thread(r, &id))
                 .map(|thread| Position {
-                    generation: thread.committed_generation,
+                    generation: thread.live_covered_generation(),
                     sequence: thread.committed_watermark,
                 })
                 .unwrap_or_default()
@@ -163,6 +172,7 @@ impl ThreadLiveHub {
                 if let Some(task) = subscription.take() {
                     w.cancel_task(task);
                     hub.finish_turn(w);
+                    w.set_if_changed(hub.latest_generation, None);
                     w.reconcile_list(hub.terminals, Vec::new());
                 }
                 w.set_if_changed(hub.thread, thread.clone());
@@ -192,7 +202,7 @@ impl ThreadLiveHub {
                 Ok(subscription) => subscription,
                 Err(Error::RuntimeStopped | Error::UnknownThread(_)) => return,
                 Err(Error::DaemonUnavailable(_) | Error::Io(_)) => {
-                    task.sleep(RETRY_DELAY).await;
+                    retry_after_disconnect(&task, app).await;
                     continue;
                 }
                 Err(error) => {
@@ -208,7 +218,7 @@ impl ThreadLiveHub {
             if !matches!(
                 task.write(|w| {
                     let durable = w.get(committed);
-                    self.seed(w, snapshot, durable, bus_commit)
+                    self.seed(w, snapshot, durable)
                 }),
                 Some(Ok(()))
             ) {
@@ -233,7 +243,7 @@ impl ThreadLiveHub {
             };
             drop(receiver);
             if !matches!(stopped, LiveRecvError::Lagged(_)) {
-                task.sleep(RETRY_DELAY).await;
+                retry_after_disconnect(&task, app).await;
             }
         }
     }
@@ -243,12 +253,18 @@ impl ThreadLiveHub {
         r.with(self.thread, |owner| owner.as_deref() == Some(thread))
     }
 
+    pub fn assistant_item(self, r: &mut ReadCx<'_>, thread: &str) -> Option<AssistantItemId> {
+        if !self.owns(r, thread) {
+            return None;
+        }
+        r.get(self.item)
+    }
+
     fn seed(
         self,
         w: &mut WriteCx<'_>,
         snapshot: LiveSnapshot,
         durable: Position,
-        bus_commit: Position,
     ) -> Result<(), TextStreamError> {
         w.reconcile_list(
             self.terminals,
@@ -262,26 +278,22 @@ impl ThreadLiveHub {
             generation: snapshot.generation,
             sequence: snapshot.sequence,
         };
+        self.reconcile_turn(w, durable);
+        if self.stale_generation(w, position) {
+            return Ok(());
+        }
         let empty =
             snapshot.text.is_empty() && snapshot.reasoning.is_empty() && snapshot.tools.is_empty();
-        if durable.covers(position) {
-            self.finish_turn(w);
-        } else if empty && snapshot.generation.is_none() {
-            // A resync can observe the bus commit before its durable transcript row.
-            if w.get(self.active)
-                .is_some_and(|prior| bus_commit.covers(prior) && !durable.covers(prior))
-            {
-                return Ok(());
-            }
+        if durable.covers(position) || (position.generation.is_none() && empty) {
+            // A reconnect snapshot can lose the active stream. Its transcript item stays
+            // held until the verified history reaches the matching reply or terminal event.
             self.finish_turn(w);
         } else {
-            w.set_if_changed(self.active, Some(position));
+            self.activate(w, position);
             self.text_ingress
                 .edit(w, TextStreamOp::Replace(snapshot.text))?;
             self.reasoning_ingress
                 .edit(w, TextStreamOp::Replace(snapshot.reasoning))?;
-            w.set_if_changed(self.text_finished, false);
-            w.set_if_changed(self.reasoning_finished, false);
             w.reconcile_list(self.tools, snapshot.tools.into_iter().collect());
         }
         Ok(())
@@ -317,32 +329,35 @@ impl ThreadLiveHub {
         };
         if durable.covers(position)
             || bus_commit.covers(position)
-            || matches!((position.generation, previous.and_then(|prior| prior.generation)),
-                (Some(incoming), Some(current)) if incoming < current)
+            || self.stale_generation(w, position)
         {
             return Ok(());
         }
-        w.set(
-            self.active,
-            Some(Position {
-                generation: position
-                    .generation
-                    .or_else(|| previous.and_then(|prior| prior.generation)),
+        let generation = position
+            .generation
+            .or_else(|| previous.and_then(|prior| prior.generation));
+        if generation != previous.and_then(|prior| prior.generation) {
+            self.finish_turn(w);
+        } else if matches!(event, LiveEvent::TurnStateChanged { .. }) {
+            self.clear_reply(w);
+        }
+        self.activate(
+            w,
+            Position {
+                generation,
                 ..position
-            }),
+            },
         );
         match event {
             LiveEvent::TokenDelta(delta) => {
                 if !delta.is_empty() {
                     self.text_ingress.edit(w, TextStreamOp::Append(delta))?;
-                    w.set_if_changed(self.text_finished, false);
                 }
             }
             LiveEvent::ReasoningDelta(delta) => {
                 if !delta.is_empty() {
                     self.reasoning_ingress
                         .edit(w, TextStreamOp::Append(delta))?;
-                    w.set_if_changed(self.reasoning_finished, false);
                 }
             }
             LiveEvent::ToolProgress { call_id, message } => {
@@ -356,15 +371,20 @@ impl ThreadLiveHub {
                     w.push_row(self.tools, call_id, message);
                 }
             }
-            LiveEvent::TurnStateChanged { .. } => {
-                self.text_ingress.edit(w, TextStreamOp::Clear)?;
-                self.reasoning_ingress.edit(w, TextStreamOp::Clear)?;
-                w.set_if_changed(self.text_finished, false);
-                w.set_if_changed(self.reasoning_finished, false);
-            }
+            LiveEvent::TurnStateChanged { .. } => {}
             LiveEvent::TerminalChunk { .. } | LiveEvent::ViewTouched { .. } => unreachable!(),
         }
         Ok(())
+    }
+
+    fn stale_generation(self, w: &mut WriteCx<'_>, position: Position) -> bool {
+        position.generation.is_some() && position.generation < w.get(self.latest_generation)
+    }
+
+    fn activate(self, w: &mut WriteCx<'_>, position: Position) {
+        let latest = w.get(self.latest_generation).max(position.generation);
+        w.set_if_changed(self.latest_generation, latest);
+        w.set_if_changed(self.active, Some(position));
     }
 
     fn reconcile_turn(self, w: &mut WriteCx<'_>, durable: Position) {
@@ -377,13 +397,15 @@ impl ThreadLiveHub {
 
     fn finish_turn(self, w: &mut WriteCx<'_>) {
         w.set_if_changed(self.active, None);
+        self.clear_reply(w);
+        w.reconcile_list(self.tools, Vec::new());
+    }
+
+    fn clear_reply(self, w: &mut WriteCx<'_>) {
         for buffer in [self.text_buffer, self.reasoning_buffer] {
             w.drain_text_stream(buffer);
             apply_text_op(w, buffer, TextStreamOp::Clear);
         }
-        w.set_if_changed(self.text_finished, true);
-        w.set_if_changed(self.reasoning_finished, true);
-        w.reconcile_list(self.tools, Vec::new());
     }
 }
 
@@ -439,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn resync_keeps_live_text_until_durable_commit_retires_pending_edits() {
+    fn an_empty_resync_restarts_ingress_and_durable_commit_rejects_late_deltas() {
         use octoii_core::stream::LiveEventBus;
         use std::num::NonZeroUsize;
 
@@ -465,7 +487,7 @@ mod tests {
 
         let uncommitted = Position::default();
         app.update(None, |w| {
-            hub.seed(w, snapshot, uncommitted, uncommitted).unwrap();
+            hub.seed(w, snapshot, uncommitted).unwrap();
             for _ in 0..2 {
                 hub.apply(
                     w,
@@ -475,13 +497,10 @@ mod tests {
                 )
                 .unwrap();
             }
-            hub.seed(w, committed_snapshot, uncommitted, covered)
-                .unwrap();
-            assert!(w.get(hub.active).is_some());
-            assert_eq!(w.text(hub.text_buffer), "live");
-            assert_eq!(w.text(hub.reasoning_buffer), "reasoning");
-
-            hub.reconcile_turn(w, covered);
+            hub.seed(w, committed_snapshot, uncommitted).unwrap();
+            assert!(w.get(hub.active).is_none());
+            assert_eq!(w.text(hub.text_buffer), "");
+            assert_eq!(w.text(hub.reasoning_buffer), "");
             hub.apply(
                 w,
                 receiver.try_recv_envelope().unwrap(),
@@ -490,8 +509,6 @@ mod tests {
             )
             .unwrap();
             assert!(w.get(hub.active).is_none());
-            assert!(w.get(hub.text_finished));
-            assert!(w.get(hub.reasoning_finished));
             assert!(!w.drain_text_stream(hub.text_buffer));
             assert!(!w.drain_text_stream(hub.reasoning_buffer));
         })
@@ -500,6 +517,54 @@ mod tests {
             assert_eq!(w.text(hub.text_buffer), "");
             assert_eq!(w.text(hub.reasoning_buffer), "");
             assert!(!w.get(hub.has_live));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_generation_remains_live_when_a_transport_sequence_restarts() {
+        let mut app = AppRuntime::new(|_, _| unreachable!());
+        let hub = app.build(|b| ThreadLiveHub::new(b, 8)).unwrap();
+        let durable = Position {
+            generation: Some(7),
+            sequence: 80,
+        };
+        app.update(None, |w| {
+            hub.seed(
+                w,
+                LiveSnapshot {
+                    generation: Some(8),
+                    sequence: 1,
+                    text: "new reply".into(),
+                    ..Default::default()
+                },
+                durable,
+            )
+            .unwrap();
+            hub.seed(
+                w,
+                LiveSnapshot {
+                    generation: Some(7),
+                    sequence: 79,
+                    text: "stale reply".into(),
+                    ..Default::default()
+                },
+                durable,
+            )
+            .unwrap();
+            hub.apply(
+                w,
+                LiveEnvelope {
+                    generation: Some(7),
+                    sequence: 81,
+                    event: LiveEvent::TokenDelta("stale".into()),
+                },
+                durable,
+                Position::default(),
+            )
+            .unwrap();
+            assert_eq!(w.text(hub.text_buffer), "new reply");
+            assert_eq!(w.get(hub.active).unwrap().generation, Some(8));
         })
         .unwrap();
     }

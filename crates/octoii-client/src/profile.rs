@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
+    num::{NonZeroU32, NonZeroUsize},
     path::Path,
     sync::Arc,
 };
@@ -13,7 +14,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id, secrets::secrets_scope_id};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use siphon_db::{NodeCache, ScopeConfig, ScopeReader};
+use siphon_db::{DeltaPolicy, NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{
     AuthError, AuthVerifier, ChunkCrypto, ChunkId, CipherSuite, Codec, DeviceId, DeviceRoster,
     EncryptedChunkAccess, FramingProfile, KeyEnvelope, LocallySignedHead, MasterRootKey, Padding,
@@ -29,6 +30,10 @@ pub const AUTHORITY_FILE: &str = "authority";
 pub const MEMBERSHIP_FILE: &str = "membership.json";
 const REQUEST_DOMAIN: &[u8] = b"octoii/v2/device-request\0";
 const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
+const PROFILE_DELTAS: DeltaPolicy = DeltaPolicy::Journal {
+    rollup_threshold: NonZeroU32::new(16).unwrap(),
+    max_edits: NonZeroUsize::new(16).unwrap(),
+};
 
 pub struct Identity {
     pub signer: SigningKey,
@@ -398,6 +403,7 @@ impl ScopeAuthority {
         let mut config = ScopeConfig::new(self.roster.scope_id);
         config.auth_ref = Some(self.roster.id()?);
         config.key_epoch = self.roster.key_epoch;
+        config.deltas = PROFILE_DELTAS;
         let (codec, padding) = self.framing;
         let access = EncryptedChunkAccess::new(chunks, self.membership, SUITE, codec, padding);
         Ok(ScopeReader::new(access, refs, self.verifier, config, cache))

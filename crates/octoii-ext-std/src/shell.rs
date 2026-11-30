@@ -12,7 +12,7 @@ use siphon_sandbox::Executor;
 
 use crate::tool_schema::{action, integer, native, text, variants};
 use crate::{
-    Result, ShellCapture, args, effect_resource_id,
+    Result, args,
     process::{Processes, ShellArgs},
     tool_result,
     workspace::Workspace,
@@ -20,12 +20,11 @@ use crate::{
 
 pub(crate) struct ShellTool<E: Executor<Process: Send>> {
     pub(crate) workspace: Rc<Workspace<E>>,
-    pub(crate) processes: Rc<Processes<E::Process, E::PtyControl>>,
-    pub(crate) capture: Option<Rc<ShellCapture>>,
+    pub(crate) processes: Rc<Processes<E>>,
 }
 impl<E> Tool for ShellTool<E>
 where
-    E: Executor<Process: Send, PtyControl: Send>,
+    E: Executor<Process: Send, PtyControl: Send> + 'static,
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
@@ -64,10 +63,10 @@ where
             let result: Result<Value> = async {
                 self.processes
                     .shell(
-                        self.workspace.executor(input.writes)?,
                         self.workspace.root()?,
-                        self.capture.as_deref(),
-                        &effect_resource_id("shell", id),
+                        id,
+                        &input.call.id,
+                        input.writes,
                         input.call.arguments,
                     )
                     .await

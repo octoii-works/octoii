@@ -316,7 +316,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
                     .gap(SPACE_2)
                     .child(field(editor.address, "Program", "/path/to/program"))
                     .child(
-                        surface_control(text_area(editor.args.into()))
+                        surface_control(text_area(editor.args.into()).build())
                             .rows(2, 4)
                             .label("Program arguments")
                             .placeholder(r#"["--stdio"]"#),
@@ -363,7 +363,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
 
 fn field(signal: Signal<String>, label: &'static str, placeholder: &'static str) -> El {
     col().child(
-        surface_control(text_field(signal.into()))
+        surface_control(text_field(signal.into()).build())
             .label(label)
             .placeholder(placeholder),
     )

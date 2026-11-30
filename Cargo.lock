@@ -472,6 +472,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "atk"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "780a62f5d3373a8461bdc9258527bd03fe9299779446681199005712b24cc1d7"
+dependencies = [
+ "atk-sys",
+ "glib",
+ "libc",
+]
+
+[[package]]
+name = "atk-sys"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56fd0f13d1dedae306538653b8e42034a2260d1ac3ee920e7a5c31475d7184a5"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 9.0.1",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -700,6 +723,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -782,6 +814,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairo-rs"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62bf7f026ae17fe688938438ec1da2b69f69832f1428a17258f6ee9a7f6e1815"
+dependencies = [
+ "bitflags",
+ "cairo-sys-rs",
+ "glib",
+ "libc",
+]
+
+[[package]]
+name = "cairo-sys-rs"
+version = "0.22.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee548131103ad8f698c6725669647b9c757b3b66992dd6a026037596417bee21"
+dependencies = [
+ "glib-sys",
+ "libc",
+ "system-deps 9.0.1",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -805,6 +860,15 @@ dependencies = [
  "rustix 0.38.44",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "cbc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
+dependencies = [
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -836,6 +900,16 @@ name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+
+[[package]]
+name = "cfg-expr"
+version = "0.20.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd44d82755fb9210fb10d9daf8dd7e522da0efe1d5f263cffc5db07725663ff"
+dependencies = [
+ "smallvec",
+ "target-lexicon",
+]
 
 [[package]]
 name = "cfg-if"
@@ -1912,6 +1986,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "field-offset"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+dependencies = [
+ "memoffset",
+ "rustc_version",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2114,6 +2198,91 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdk"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50b79a7fa8b0e9fe6c77118e48cc00a23eb41052c190434d9cda7746418efca6"
+dependencies = [
+ "cairo-rs",
+ "gdk-pixbuf",
+ "gdk-sys",
+ "gio",
+ "glib",
+ "libc",
+ "pango",
+]
+
+[[package]]
+name = "gdk-pixbuf"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aabb44971913eb9f7bf6747f6e88889386007d8ce8cfd1ca2735751b664e7079"
+dependencies = [
+ "gdk-pixbuf-sys",
+ "gio",
+ "glib",
+ "libc",
+]
+
+[[package]]
+name = "gdk-pixbuf-sys"
+version = "0.22.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5209294ba3775f9b650bf78bfadeba4332089f2329b3e2f6ce0a4957a45bff"
+dependencies = [
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 9.0.1",
+]
+
+[[package]]
+name = "gdk-sys"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "463ac2e2f204918dcaeb3c34810bd7fe94448d2b8d4fa13a5ab45a4fc3e88e50"
+dependencies = [
+ "cairo-sys-rs",
+ "gdk-pixbuf-sys",
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "pango-sys",
+ "pkg-config",
+ "system-deps 9.0.1",
+]
+
+[[package]]
+name = "gdkx11"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bad7a698a74652ddba8dc348f9933f6f209fbcf3ab318f2c1fd72c6b2fa99505"
+dependencies = [
+ "gdk",
+ "gdkx11-sys",
+ "gio",
+ "glib",
+ "libc",
+ "x11",
+]
+
+[[package]]
+name = "gdkx11-sys"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a103facf2056ce28125a49501f98beb01d1e3c9477257a8e05cfc5d3d677709e"
+dependencies = [
+ "cairo-sys-rs",
+ "gdk-sys",
+ "glib-sys",
+ "libc",
+ "system-deps 9.0.1",
+ "x11",
+]
+
+[[package]]
 name = "generator"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2226,14 +2395,76 @@ dependencies = [
 ]
 
 [[package]]
-name = "gl_generator"
-version = "0.14.0"
+name = "gio"
+version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d"
+checksum = "536990682bab3b8bf68a78d298ccae69702a114290b096edf2bec6eb2e4013b3"
 dependencies = [
- "khronos_api",
- "log",
- "xml-rs",
+ "futures-channel",
+ "futures-core",
+ "futures-io",
+ "futures-util",
+ "gio-sys",
+ "glib",
+ "libc",
+ "pin-project-lite",
+ "smallvec",
+]
+
+[[package]]
+name = "gio-sys"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9c253490f9a475047f109bf6ccb68c407e9d186b7bfab01849188f4e669e669"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 9.0.1",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "glib"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9c4cbf1972a07741ae5ce9b23a582a90efc69745fc713f8b037b8d962f604da"
+dependencies = [
+ "bitflags",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-task",
+ "futures-util",
+ "gio-sys",
+ "glib-macros",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "memchr",
+ "smallvec",
+]
+
+[[package]]
+name = "glib-macros"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4014e54e2049108c93cf278b64e89f490849402e09b455a25dfa2098cc35093"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "glib-sys"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b01e8b94529c2698b98f765b887f1e001b76195c1e25d1139aa9336019e745d"
+dependencies = [
+ "libc",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -2262,24 +2493,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "glow"
-version = "0.17.0"
+name = "gobject-sys"
+version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
+checksum = "07595c9ba696bd9819cb6a8df39f08078f3dd679508fe052dd558492c2053834"
 dependencies = [
- "js-sys",
- "slotmap",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "glutin_wgl_sys"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e"
-dependencies = [
- "gl_generator",
+ "glib-sys",
+ "libc",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -2316,6 +2537,57 @@ dependencies = [
  "ff 0.14.0",
  "rand_core 0.10.1",
  "subtle",
+]
+
+[[package]]
+name = "gtk"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a86cafafc177054a1d555a0b302044d2b5f82e1c1e23d152a7ba252dc6bfced0"
+dependencies = [
+ "atk",
+ "cairo-rs",
+ "field-offset",
+ "futures-channel",
+ "gdk",
+ "gdk-pixbuf",
+ "gio",
+ "glib",
+ "gtk-sys",
+ "gtk3-macros",
+ "libc",
+ "pango",
+ "pkg-config",
+]
+
+[[package]]
+name = "gtk-sys"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0e6f055c4a2ce6598b32373595b0c9985f1c7cc448afe4f09fee33fb738b488"
+dependencies = [
+ "atk-sys",
+ "cairo-sys-rs",
+ "gdk-pixbuf-sys",
+ "gdk-sys",
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "pango-sys",
+ "system-deps 9.0.1",
+]
+
+[[package]]
+name = "gtk3-macros"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fcce21fcb0c4c4fc48bab8d4eee5aacdb361f85d234756430e6e793bd3d95cf"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2818,6 +3090,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -2979,6 +3252,29 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "javascriptcore-rs"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3806310bf87dd1858b0cd99dad0c49efb06ee56d346e77385d89e7f8db04f5d0"
+dependencies = [
+ "bitflags",
+ "glib",
+ "javascriptcore-rs-sys",
+]
+
+[[package]]
+name = "javascriptcore-rs-sys"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2844fb472dd4f76e43a15ee27d2f140b9113adeab21403be084fb653d7a704f9"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 9.0.1",
+]
 
 [[package]]
 name = "jiff"
@@ -3149,23 +3445,6 @@ dependencies = [
  "signature 2.2.0",
  "zeroize",
 ]
-
-[[package]]
-name = "khronos-egl"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
-dependencies = [
- "libc",
- "libloading",
- "pkg-config",
-]
-
-[[package]]
-name = "khronos_api"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kurbo"
@@ -3586,15 +3865,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
-name = "ndk-sys"
-version = "0.6.0+11769913"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
-dependencies = [
- "jni-sys 0.3.1",
-]
-
-[[package]]
 name = "netdev"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3811,6 +4081,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "num"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+dependencies = [
+ "num-bigint",
+ "num-complex",
+ "num-integer",
+ "num-iter",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3837,6 +4121,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3857,6 +4150,17 @@ version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
 dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
  "num-integer",
  "num-traits",
 ]
@@ -4268,10 +4572,10 @@ dependencies = [
 
 [[package]]
 name = "octara"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f277f185a0f9e8343ecc627848ddb71e84fb391b454b55a7e8b95371056b057c"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
+ "octara-kernel",
  "octara-macros",
  "octara-model",
  "octara-runtime",
@@ -4283,10 +4587,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-biometrics"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "block2 0.6.2",
+ "futures-lite",
+ "js-sys",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "octara",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zbus",
+]
+
+[[package]]
+name = "octara-desktop-shell"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "async-lock",
+ "futures-lite",
+ "getrandom 0.4.3",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "octara",
+ "png",
+ "tempfile",
+ "zbus",
+]
+
+[[package]]
+name = "octara-devtools"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "octara",
+ "octara-inspect",
+ "octara-kit",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "octara-gpu"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93994ec4c3d7897e9e90ca42d525730ab7be2858f58c765c1d58659501817d71"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -4297,6 +4646,7 @@ dependencies = [
  "octara-model",
  "octara-render",
  "octara-render-metal",
+ "octara-render-vulkan",
  "png",
  "raw-window-handle",
  "tempfile",
@@ -4304,18 +4654,16 @@ dependencies = [
 
 [[package]]
 name = "octara-headless"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eace1be6b4f79463aea5b59547bfc5354361ebdfaa6a8cd4a03f51879b3a11cc"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "octara",
 ]
 
 [[package]]
 name = "octara-host-native"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28ab4bd317bc1c4d41ed4d1f88efaad9901d917e60edba51ddca5e43730fe837"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -4360,35 +4708,42 @@ dependencies = [
 
 [[package]]
 name = "octara-icons"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e68b610d2308735c17ad0b9dc461e43f362314c58895ef40feda359411fb7f3"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
+ "octara-kernel",
  "octara-model",
 ]
 
 [[package]]
 name = "octara-inspect"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33306de3f4d90a9069608243b6bf8aa291b523f9b3edd47235a9e00143f4a2c2"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "js-sys",
  "octara",
+ "octara-kernel",
  "octara-model",
  "octara-pipeline",
  "octara-render",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "slotmap",
  "wasm-bindgen",
 ]
 
 [[package]]
+name = "octara-kernel"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+
+[[package]]
 name = "octara-kit"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d68a75eb08f82771fe40e11d3c3b52fa9d4ef3e0952c267ca10e5a6f4296fa04"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "octara",
  "octara-headless",
@@ -4397,9 +4752,8 @@ dependencies = [
 
 [[package]]
 name = "octara-macros"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b069de6568bce6d0d18b4c4c57657537507a58c46123d12784773691bae50ce"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4408,9 +4762,8 @@ dependencies = [
 
 [[package]]
 name = "octara-markdown"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602a3ecad99c725240d5a9108ea390384b63f223dde5c8b9f87c65e6d5bb15b4"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -4423,14 +4776,14 @@ dependencies = [
 
 [[package]]
 name = "octara-model"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f5686971dc6d425dec6a461104ee19d948d65a1e2c90983d666b0ad72d55f6e"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "bitflags",
  "color",
  "getrandom 0.4.3",
  "kurbo",
+ "octara-kernel",
  "serde",
  "serde_json",
  "slotmap",
@@ -4439,10 +4792,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-network"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "async-io",
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "octara",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "octara-notifications"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "block2 0.6.2",
+ "futures-lite",
+ "js-sys",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-ui-kit",
+ "objc2-user-notifications",
+ "octara",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zbus",
+]
+
+[[package]]
 name = "octara-picker"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "353e97be771ef761785a45fca4fb5103c414d98823c91e071301da9d37dcb35b"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "block2 0.6.2",
  "js-sys",
@@ -4464,21 +4855,21 @@ dependencies = [
 
 [[package]]
 name = "octara-pipeline"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a479ab925b043d55066f8df162598121874d782bd874c48a01aafb83dc0f346b"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "accesskit",
  "bitflags",
  "color",
+ "icu_segmenter",
  "linebender_resource_handle",
  "memmap2",
+ "octara-kernel",
  "octara-model",
  "octara-runtime",
  "octara-tree",
  "parley",
  "rustc-hash 2.1.3",
- "slotmap",
  "smallvec",
  "taffy",
  "unicode-segmentation",
@@ -4486,14 +4877,14 @@ dependencies = [
 
 [[package]]
 name = "octara-render"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "264c8508c6755a54669924f73f5a53e3929e66835b6c3452f62168f8a9f176f7"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "bytemuck",
  "color",
  "half",
  "kurbo",
+ "octara-kernel",
  "octara-model",
  "rustc-hash 2.1.3",
  "swash",
@@ -4504,27 +4895,42 @@ dependencies = [
 
 [[package]]
 name = "octara-render-metal"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ccd8ff60b02ddb44e4c988b53f30e5ff4f89d6b817fa66dd93b2d5e3cece57a"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-io-surface",
  "objc2-metal 0.3.2",
+ "octara-kernel",
  "octara-model",
  "octara-render",
+ "sha2 0.11.2",
+ "tempfile",
+]
+
+[[package]]
+name = "octara-render-vulkan"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "ash",
+ "octara-kernel",
+ "octara-model",
+ "octara-render",
+ "raw-window-handle",
 ]
 
 [[package]]
 name = "octara-runtime"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b356ba75216219c40a4177b4265bd8ef2fa18b4b24f8b7fb80c1136923e8f122"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
+ "octara-kernel",
  "octara-model",
  "octara-tree",
  "rustc-hash 2.1.3",
@@ -4535,27 +4941,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-secure-store"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
+dependencies = [
+ "futures-lite",
+ "js-sys",
+ "objc2-core-foundation",
+ "objc2-security",
+ "octara",
+ "secret-service",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "zbus",
+]
+
+[[package]]
 name = "octara-tree"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b1600c0d07f48e23347c946d6c9e8eec5411f0d28c9f1cbfabb75529b898230"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "bitflags",
+ "octara-kernel",
  "octara-model",
  "rustc-hash 2.1.3",
  "serde_json",
- "slotmap",
  "smallvec",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "octara-webview"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77df1b02b079f4bd1c2f5db1adf18200b44744263a13fa73a735301f58e65d25"
+version = "0.1.4"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.4#ad21f03f07530d44655571422f5ca78924847b1f"
 dependencies = [
  "block2 0.6.2",
+ "gdkx11",
+ "getrandom 0.4.3",
+ "gtk",
+ "javascriptcore-rs",
+ "libloading",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
@@ -4566,9 +4991,12 @@ dependencies = [
  "octara",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
+ "soup3",
  "url",
  "wasm-bindgen",
  "web-sys",
+ "webkit2gtk",
 ]
 
 [[package]]
@@ -4681,6 +5109,7 @@ dependencies = [
  "async-trait",
  "axum",
  "blake3",
+ "block2 0.6.2",
  "bytes",
  "clap",
  "ed25519-dalek 2.2.0",
@@ -4688,6 +5117,8 @@ dependencies = [
  "hex",
  "http",
  "nix",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "octoii-ai",
  "octoii-client",
  "octoii-core",
@@ -4721,6 +5152,7 @@ dependencies = [
 name = "octoii-desktop"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "block2 0.6.2",
  "bytes",
  "clap",
@@ -4731,11 +5163,16 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "objc2-user-notifications",
  "octara",
+ "octara-biometrics",
+ "octara-desktop-shell",
+ "octara-devtools",
  "octara-host-native",
  "octara-inspect",
+ "octara-network",
+ "octara-notifications",
  "octara-picker",
+ "octara-secure-store",
  "octara-webview",
  "octoii-ai",
  "octoii-client",
@@ -4856,7 +5293,6 @@ dependencies = [
  "image",
  "lopdf",
  "mime_guess",
- "nix",
  "octoii-core",
  "octoii-script",
  "reqwest 0.12.28",
@@ -5016,6 +5452,7 @@ name = "octoii-ui"
 version = "0.0.1"
 dependencies = [
  "octara",
+ "octara-biometrics",
  "octara-icons",
  "octara-inspect",
  "octara-kit",
@@ -5035,6 +5472,7 @@ name = "octoii-ui-core"
 version = "0.0.1"
 dependencies = [
  "octara",
+ "octara-desktop-shell",
  "octara-icons",
  "octara-inspect",
  "octara-kit",
@@ -5068,6 +5506,7 @@ name = "octoii-ui-views"
 version = "0.0.1"
 dependencies = [
  "octara",
+ "octara-headless",
  "octara-icons",
  "octara-inspect",
  "octara-kit",
@@ -5180,6 +5619,29 @@ dependencies = [
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.2",
+]
+
+[[package]]
+name = "pango"
+version = "0.22.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b2022dbbd82e1c42bd950a6f1df9b98c796e725dce5ec275e03cbf9772e4efa"
+dependencies = [
+ "gio",
+ "glib",
+ "pango-sys",
+]
+
+[[package]]
+name = "pango-sys"
+version = "0.22.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd6be7bdb6cde4c49703315c1818a14382ce500dce57179a8d05f1c5efe4955f"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 9.0.1",
 ]
 
 [[package]]
@@ -6484,6 +6946,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "secret-service"
+version = "5.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5107b24b91445dd2aa449a258a1807b63240942157292354dc5bfdbeb8bc6db8"
+dependencies = [
+ "aes 0.9.4",
+ "cbc",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hybrid-array",
+ "num",
+ "once_cell",
+ "serde",
+ "sha2 0.11.2",
+ "zbus",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6614,6 +7095,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -6782,7 +7272,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 [[package]]
 name = "siphon"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "siphon-db",
  "siphon-durable",
@@ -6798,7 +7288,7 @@ dependencies = [
 [[package]]
 name = "siphon-db"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6814,7 +7304,7 @@ dependencies = [
 [[package]]
 name = "siphon-durable"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "blake3",
  "bytes",
@@ -6828,7 +7318,7 @@ dependencies = [
 [[package]]
 name = "siphon-hub"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6842,12 +7332,12 @@ dependencies = [
 [[package]]
 name = "siphon-kernel"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 
 [[package]]
 name = "siphon-net"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "blake3",
  "bytes",
@@ -6860,7 +7350,7 @@ dependencies = [
 [[package]]
 name = "siphon-node"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "blake3",
  "bytes",
@@ -6876,7 +7366,7 @@ dependencies = [
 [[package]]
 name = "siphon-octoii-bridge"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -6899,7 +7389,7 @@ dependencies = [
 [[package]]
 name = "siphon-sandbox"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "blake3",
  "bytes",
@@ -6913,7 +7403,7 @@ dependencies = [
 [[package]]
 name = "siphon-store"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6932,7 +7422,7 @@ dependencies = [
 [[package]]
 name = "siphon-sync"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "blake3",
  "bytes",
@@ -6946,7 +7436,7 @@ dependencies = [
 [[package]]
 name = "siphon-tokio"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#aac9a4ed1f832c1f710a39bcb7d888d183fe2de1"
 dependencies = [
  "bytes",
  "octoii-e2ee",
@@ -7047,6 +7537,32 @@ name = "sorted-index-buffer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
+
+[[package]]
+name = "soup3"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d38b59ff6d302538efd337e15d04d61c5b909ec223c60ae4061d74605a962a"
+dependencies = [
+ "futures-channel",
+ "gio",
+ "glib",
+ "libc",
+ "soup3-sys",
+]
+
+[[package]]
+name = "soup3-sys"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79d5d25225bb06f83b78ff8cc35973b56d45fcdd21af6ed6d2bbd67f5a6f9bea"
+dependencies = [
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "libc",
+ "system-deps 7.0.8",
+]
 
 [[package]]
 name = "spez"
@@ -7308,6 +7824,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-deps"
+version = "7.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "396a35feb67335377e0251fcbc1092fc85c484bd4e3a7a54319399da127796e7"
+dependencies = [
+ "cfg-expr",
+ "heck",
+ "pkg-config",
+ "toml",
+ "version-compare",
+]
+
+[[package]]
+name = "system-deps"
+version = "9.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
+dependencies = [
+ "cfg-expr",
+ "heck",
+ "pkg-config",
+ "toml",
+ "version-compare",
+]
+
+[[package]]
 name = "taffy"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7317,6 +7859,12 @@ dependencies = [
  "slotmap",
  "smallvec",
 ]
+
+[[package]]
+name = "target-lexicon"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tempfile"
@@ -7566,6 +8114,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7594,6 +8157,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -7899,6 +8468,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "version-compare"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8148,6 +8723,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "webkit2gtk"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d10c534cfa5ce140449e4317116730d99f11dad6fbbb9fbd50e12eec44a01570"
+dependencies = [
+ "bitflags",
+ "cairo-rs",
+ "gdk",
+ "gdk-sys",
+ "gio",
+ "gio-sys",
+ "glib",
+ "glib-sys",
+ "gobject-sys",
+ "gtk",
+ "gtk-sys",
+ "javascriptcore-rs",
+ "libc",
+ "once_cell",
+ "soup3",
+ "webkit2gtk-sys",
+]
+
+[[package]]
+name = "webkit2gtk-sys"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1f9b6c0d50840d7299df258bab498aaac1eb4fe10e0bdd327b9d175dec0f5a"
+dependencies = [
+ "bitflags",
+ "cairo-sys-rs",
+ "gdk-sys",
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "gtk-sys",
+ "javascriptcore-rs-sys",
+ "libc",
+ "pkg-config",
+ "soup3-sys",
+ "system-deps 9.0.1",
+]
+
+[[package]]
 name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8196,7 +8815,6 @@ dependencies = [
  "js-sys",
  "log",
  "naga",
- "parking_lot 0.12.5",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -8237,7 +8855,6 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
- "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -8249,15 +8866,6 @@ name = "wgpu-core-deps-apple"
 version = "30.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
-dependencies = [
- "wgpu-hal",
-]
-
-[[package]]
-name = "wgpu-core-deps-emscripten"
-version = "30.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
 dependencies = [
  "wgpu-hal",
 ]
@@ -8286,18 +8894,13 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow",
- "glutin_wgl_sys",
  "gpu-allocator",
  "hashbrown 0.17.2",
- "js-sys",
- "khronos-egl",
  "libc",
  "libloading",
  "log",
  "naga",
  "naga-types",
- "ndk-sys",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -8317,14 +8920,10 @@ dependencies = [
  "smallvec",
  "static_assertions",
  "thiserror 2.0.21",
- "wasm-bindgen",
- "wayland-sys",
- "web-sys",
  "wgpu-naga-bridge",
  "wgpu-types",
  "windows",
  "windows-core 0.62.2",
- "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -8783,6 +9382,16 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "x11"
+version = "2.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "502da5464ccd04011667b11c435cb992822c2c0dbde1770c988480d312a0db2e"
+dependencies = [
+ "libc",
+ "pkg-config",
 ]
 
 [[package]]

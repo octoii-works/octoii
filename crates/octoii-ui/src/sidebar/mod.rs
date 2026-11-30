@@ -20,6 +20,22 @@ use crate::{
     theme::SIDEBAR,
 };
 
+static CHROME: CompiledStyle = CompiledStyle::new(
+    [
+        CompiledStyle::fingerprint("octoii sidebar geometry"),
+        CompiledStyle::fingerprint("octoii sidebar material"),
+        0,
+    ],
+    &[
+        StyleProp::PaddingLeft(sp(2.0)),
+        StyleProp::PaddingRight(sp(2.0)),
+    ],
+    &[StyleProp::Material(MaterialToken::GlassChrome)],
+    &[],
+    &[],
+);
+
+#[ui]
 pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     let query = b.signal(String::new());
     let filter = b.signal(ProjectFilter::All);
@@ -28,29 +44,29 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     let pending = b.memo(move |r| app.waiting_approval_count(r));
 
     col()
+        .compiled_style(&CHROME)
         .test_id("sidebar")
         .role(Role::Navigation)
         .label("Threads and navigation")
         .h(rel(1.0))
         .min_h(0.0)
         .min_w(0.0)
-        .px(SPACE_2)
-        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
-            if matches!(r.get(app.appearance.material), WindowMaterial::Vibrancy(_))
-                && !r.get(app.layout.compact)
-            {
-                SIDEBAR.alpha(0.84)
+        .style_with(move |r, style| {
+            if matches!(r.get(app.appearance.material), WindowMaterial::Opaque) {
+                style.material(MaterialToken::Solid).bg(SIDEBAR)
             } else {
-                SIDEBAR.into()
+                style.glass_chrome()
             }
         })
         .text_color(ColorToken::Text)
-        .child(brand(app))
-        .child(waiting_chip(app, pending))
-        .child(toolbar(b, app, query, filter, projects))
-        .child(active_filter(filter, projects))
-        .child(threads)
-        .child(footer::footer(b, app))
+        .child((
+            brand(app),
+            waiting_chip(app, pending),
+            toolbar(b, app, query, filter, projects),
+            active_filter(filter, projects),
+            threads,
+            footer::footer(b, app),
+        ))
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -138,27 +154,27 @@ fn toolbar(
         .pl(8.0)
         .pb(3.0)
         .child(
-            search_field(
-                b,
-                "sidebar-search",
-                "Search threads",
-                query.into(),
-                |editor| {
+            search_field(query.into())
+                .input_id("sidebar-search")
+                .label("Search threads")
+                .configure_editor(|editor| {
                     editor
                         .px(1.0)
                         .py(4.0)
                         .bg(Color::TRANSPARENT)
                         .border_color(Color::TRANSPARENT)
                         .text_size(13.0)
-                },
-            )
-            .min_w(0.0)
-            .grow(1.0)
-            .gap(5.0),
+                })
+                .build(b)
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(5.0),
         )
         .child(project_filter(b, app, filter, projects))
         .child(
-            icon_button(icons::SQUARE_PEN, "New thread")
+            icon_button(icons::SQUARE_PEN)
+                .label("New thread")
+                .build()
                 .test_id("sidebar-new-thread")
                 .tooltip("New thread  ⌘N")
                 .on_press(|w| w.request_command("octoii.new")),
@@ -197,7 +213,9 @@ fn project_filter(
         }
         options
     });
-    let trigger = icon_button(icons::LIST_FILTER, "Filter by project")
+    let trigger = icon_button(icons::LIST_FILTER)
+        .label("Filter by project")
+        .build()
         .selected(move |r: &mut ReadCx<'_>| r.get(filter) != ProjectFilter::All)
         .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
             if r.get(filter) == ProjectFilter::All {
@@ -206,13 +224,11 @@ fn project_filter(
                 ColorToken::SurfaceSelected.into()
             }
         });
-    popover(
-        b,
-        "sidebar-filter",
-        open.into(),
-        PopupOptions::default().placement(Placement::BELOW.align(Align::End).fit(true)),
-        trigger,
-        move |_| {
+    popover(octara_kit::PopoverState::controlled(open.into()))
+        .test_id("sidebar-filter")
+        .popup(PopupOptions::default().placement(Placement::BELOW.align(Align::End).fit(true)))
+        .trigger(trigger)
+        .content(move |_| {
             col()
                 .min_w(168.0)
                 .max_w(224.0)
@@ -233,8 +249,8 @@ fn project_filter(
                         w.set(open, false);
                     })
                 }))
-        },
-    )
+        })
+        .build(b)
 }
 
 fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectNames>) -> View {
@@ -256,7 +272,9 @@ fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectName
                         .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(
-                    icon_button(icons::X, "Clear project filter")
+                    icon_button(icons::X)
+                        .label("Clear project filter")
+                        .build()
                         .test_id("sidebar-filter-clear")
                         .on_press(move |w| w.set(filter, ProjectFilter::All)),
                 )
@@ -286,7 +304,9 @@ fn brand(app: App) -> El {
                 .grow(1.0),
         )
         .child(
-            icon_button(icons::PANEL_LEFT, "Hide sidebar")
+            icon_button(icons::PANEL_LEFT)
+                .label("Hide sidebar")
+                .build()
                 .test_id("sidebar-collapse")
                 .text_color(ColorToken::TextMuted)
                 .on_press(move |w| w.set(app.layout.sidebar_open, false)),

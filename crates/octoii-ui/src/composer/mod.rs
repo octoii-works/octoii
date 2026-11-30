@@ -22,7 +22,7 @@ use octoii_ui_views::panel::{PanelState, active_context};
 
 use crate::{
     App,
-    approval::ask_dock,
+    approval::review_request,
     bridge::SharedThread,
     design::{
         keyed_by,
@@ -68,18 +68,7 @@ pub(crate) fn dock(app: App, projection: ReadSignal<SharedThread>) -> El {
             },
             move |b, request| {
                 if let Some((thread, request_id)) = request {
-                    let request = b.read(|r| {
-                        r.with(projection, |projection| {
-                            projection
-                                .0
-                                .as_ref()?
-                                .pending_approval
-                                .as_ref()
-                                .filter(|request| request.id == *request_id)
-                                .cloned()
-                        })
-                    });
-                    return request.map_or_else(el, |request| ask_dock(b, app, thread, request));
+                    return review_request(app, thread, request_id);
                 }
                 composer(b, app, projection)
             },
@@ -348,7 +337,9 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                     },
                     move |_, action| {
                         let (glyph, label, hint) = action.presentation();
-                        let mut button = icon_button(glyph, label)
+                        let mut button = icon_button(glyph)
+                            .label(label)
+                            .build()
                             .tooltip(hint)
                             .size(CONTROL_SM)
                             .shrink(0.0)

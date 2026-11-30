@@ -42,7 +42,6 @@ impl ExecutionHost for HostExecution {
                 directory: workspace.directory,
                 host: workspace.host,
                 remote_host: workspace.remote_host,
-                shell_capture: workspace.shell_capture,
                 sandbox: Sandbox::Confined,
             })
         })

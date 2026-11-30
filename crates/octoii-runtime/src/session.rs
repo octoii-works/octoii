@@ -5,8 +5,8 @@ use bytes::Bytes;
 use octoii_client::TurnOutcome;
 use octoii_core::{
     agent::{
-        AgentMachine, AgentPhase, AgentState, ApprovalError, ApprovalIntent, InboxItem,
-        ThreadEvent, forward_inbox, submit_inbox,
+        AgentMachine, AgentPhase, AgentState, ApprovalError, InboxItem, ThreadEvent, forward_inbox,
+        submit_inbox,
     },
     catalog::ThreadSummary,
     permissions::Mode,
@@ -20,10 +20,12 @@ use siphon_durable::{
     EffectId, EffectRunner, HandlerError, ReadScopeCx, SignalRouter, TurnCx,
 };
 use siphon_node::{AlarmRecord, AlarmVersion};
-use siphon_store::{Durability, RefStore, ScopeId, StoreError};
+use siphon_store::{Durability, FenceInfo, RefStore, ScopeId, StoreError};
 use siphon_tokio::TokioClock;
 
-use crate::{Error, ExecutionScope, Node, Result, runner::ThreadRunner};
+use crate::{
+    Error, ExecutionScope, Node, Result, approval::ApprovalSubmission, runner::ThreadRunner,
+};
 
 // These ranges inspect the durable queues. All mutations run through DurableEngine.
 pub(crate) const SIGNALS: &[u8] = b"\x00siphon/signal/";
@@ -175,7 +177,7 @@ impl<'a> ThreadSession<'a> {
     }
 
     pub(crate) async fn lease_expires_at(&self) -> Result<Option<u64>> {
-        local_lease_expires_at(&self.open.scope).await
+        Ok(local_lease_expires_at(&self.open.scope, None).await?)
     }
 
     pub(crate) async fn submit(&mut self, node: &Rc<Node>, item: InboxItem) -> Result<TurnOutcome> {
@@ -205,31 +207,42 @@ impl<'a> ThreadSession<'a> {
         let snapshot = reader.snapshot().await?;
         let before = ReadScopeCx::at(reader, &snapshot).event_cursor().await?;
         self.queue(node, item).await?;
-        Ok(self.acquire_for_turn().await?.map(|_| before))
+        match self.acquire_for_turn().await {
+            Ok(_) => Ok(Some(before)),
+            Err(DurableError::LeaseUnavailable(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    async fn acquire_for_turn(&mut self) -> Result<Option<u64>> {
+    async fn acquire_for_turn(&mut self) -> siphon_durable::Result<u64> {
         let previous_epoch = self.epoch();
-        if let Some(epoch) = self.engine.acquire().await? {
-            return Ok(Some(epoch));
-        }
+        let result = self.engine.acquire().await;
+        let Err(DurableError::LeaseUnavailable(info)) = &result else {
+            return result;
+        };
         if previous_epoch.is_some() {
-            return Ok(None);
+            return result;
         }
-        let Some(expires_at) = self.lease_expires_at().await? else {
-            return Ok(None);
+        let Some(expires_at) = local_lease_expires_at(&self.open.scope, info.as_deref()).await?
+        else {
+            return result;
         };
         // The inbox is already durable when restarting behind our previous lease.
         self.clock.sleep_until(expires_at).await;
-        Ok(self.engine.acquire().await?)
+        self.engine.acquire().await
     }
 
     pub(crate) async fn stage_approval(
         &mut self,
         node: &Node,
-        intent: ApprovalIntent,
+        approval: ApprovalSubmission,
     ) -> Result<Option<u64>> {
-        let owned = self.acquire_for_turn().await?;
+        approval.require_current(self.open.scope.id())?;
+        let owned = match self.acquire_for_turn().await {
+            Ok(epoch) => Some(epoch),
+            Err(DurableError::LeaseUnavailable(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
         let scope = &*self.open.scope;
         let reader = scope.reader();
         let snapshot = reader.snapshot().await?;
@@ -240,12 +253,21 @@ impl<'a> ThreadSession<'a> {
             .filter(|lease| lease.expires_at.physical_ms > self.clock.now_ms())
             .ok_or(ApprovalError::NoActiveEpoch)?;
         if owned.is_some_and(|epoch| lease.epoch != epoch || lease.owner != scope.writer()) {
-            return Err(DurableError::EpochFenced.into());
+            return Err(DurableError::EpochFenced(
+                snapshot.head().map(FenceInfo::from_head).map(Box::new),
+            )
+            .into());
         }
         let cursor = read.event_cursor().await?;
-        let item =
-            crate::approval::sign_approval(node.profile(), scope, &snapshot, lease.epoch, intent)
-                .await?;
+        let item = crate::approval::sign_approval(
+            node.profile(),
+            scope,
+            &snapshot,
+            lease.epoch,
+            &approval,
+        )
+        .await?;
+        approval.require_current(scope.id())?;
         submit_inbox(scope, node.profile().timestamp(), &item).await?;
         Ok(owned.map(|_| cursor))
     }
@@ -269,9 +291,7 @@ impl<'a> ThreadSession<'a> {
             Ok(_) => Ok(()),
             Err(error) if expired_local_lease(scope, self.clock, &error).await? => {
                 // A same-owner inbox commit after expiry requires a new epoch.
-                if self.engine.acquire().await?.is_none() {
-                    return Err(DurableError::LeaseUnavailable.into());
-                }
+                self.engine.acquire().await?;
                 submit_inbox(scope, profile.timestamp(), item).await?;
                 Ok(())
             }
@@ -288,10 +308,7 @@ impl<'a> ThreadSession<'a> {
         if !snapshot.retained_roots().contains_key(pin.name()) {
             return Err(octoii_core::agent::AgentError::UnknownCheckpoint(turn_id).into());
         }
-        let epoch = self
-            .acquire_for_turn()
-            .await?
-            .ok_or(DurableError::LeaseUnavailable)?;
+        let epoch = self.acquire_for_turn().await?;
         octoii_core::agent::revert_thread_checkpoint(scope, turn_id, epoch, &self.clock).await?;
         Ok(())
     }
@@ -321,7 +338,7 @@ impl<'a> ThreadSession<'a> {
             let mut metadata: ThreadMeta = decode(raw_metadata.as_ref())?;
             metadata.model.clone_from(&model);
             metadata.mode = mode;
-            tx.put(META, encode(&metadata)?);
+            tx.put(META, encode(&metadata)?)?;
             let at = node.profile().commit_time(tx.snapshot())?;
             let result = if foreign {
                 scope
@@ -335,11 +352,10 @@ impl<'a> ThreadSession<'a> {
                     self.close().await;
                     return Ok(());
                 }
-                Err(DbError::Conflict) => {}
-                Err(DbError::Store(StoreError::EpochFenced))
+                Err(DbError::Conflict(_)) => {}
+                Err(DbError::Store(StoreError::EpochFenced(ref fence)))
                     if !foreign
-                        && self
-                            .lease_expires_at()
+                        && local_lease_expires_at(scope, fence.as_deref())
                             .await?
                             .is_some_and(|expires_at| expires_at <= self.clock.now_ms()) =>
                 {
@@ -347,9 +363,7 @@ impl<'a> ThreadSession<'a> {
                         // Recovery uses the state machine. No reviewer effect runs here.
                         self.prepare(node, None).await?;
                     }
-                    if self.engine.acquire().await?.is_none() {
-                        return Err(DurableError::LeaseUnavailable.into());
-                    }
+                    self.engine.acquire().await?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -361,7 +375,9 @@ impl<'a> ThreadSession<'a> {
             self.submit(node, InboxItem::DiscardThread).await?,
             TurnOutcome::Queued
         ) {
-            return Err(DurableError::LeaseUnavailable.into());
+            let snapshot = self.open.scope.reader().snapshot().await?;
+            let fence = snapshot.head().map(FenceInfo::from_head).map(Box::new);
+            return Err(DurableError::LeaseUnavailable(fence).into());
         }
         self.runner()?
             .registrar
@@ -373,9 +389,7 @@ impl<'a> ThreadSession<'a> {
 
     pub(crate) async fn drive(&mut self, node: &Rc<Node>) -> Result<()> {
         let runner = self.runner()?;
-        if self.engine.acquire().await?.is_none() {
-            return Err(DurableError::LeaseUnavailable.into());
-        }
+        self.engine.acquire().await?;
         let scope = &self.open.scope;
         let profile = node.profile();
         if let Some(hub) = &runner.hub {
@@ -401,7 +415,7 @@ impl<'a> ThreadSession<'a> {
         }
         let router = ProfileRouter(node);
         match self.engine.flush_signals(&router).await {
-            Ok(_) | Err(DurableError::LeaseUnavailable) => {}
+            Ok(_) | Err(DurableError::LeaseUnavailable(_)) => {}
             Err(error) => return Err(error.into()),
         }
         if let Some(root) = runner.effective_root.as_deref()
@@ -432,11 +446,20 @@ async fn metadata_at(open: &OpenThread, snapshot: &ScopeSnapshot) -> Result<Valu
         .ok_or_else(|| Error::UnknownThread(open.summary.id.clone()))
 }
 
-async fn local_lease_expires_at<R: RefStore>(scope: &ExecutionScope<R>) -> Result<Option<u64>> {
-    let snapshot = scope.reader().snapshot().await?;
-    Ok(snapshot
-        .head()
-        .and_then(|head| head.lease)
+async fn local_lease_expires_at<R: RefStore>(
+    scope: &ExecutionScope<R>,
+    observed: Option<&FenceInfo>,
+) -> siphon_db::Result<Option<u64>> {
+    let lease = match observed {
+        Some(info) => info.lease,
+        None => scope
+            .reader()
+            .snapshot()
+            .await?
+            .head()
+            .and_then(|head| head.lease),
+    };
+    Ok(lease
         .filter(|lease| lease.owner == scope.writer())
         .map(|lease| lease.expires_at.physical_ms))
 }
@@ -474,13 +497,11 @@ pub(crate) async fn expired_local_lease<R: RefStore>(
     clock: TokioClock,
     error: &octoii_core::agent::AgentError,
 ) -> Result<bool> {
-    if !matches!(
-        error,
-        octoii_core::agent::AgentError::Db(siphon_db::DbError::Store(StoreError::EpochFenced))
-    ) {
+    let octoii_core::agent::AgentError::Db(DbError::Store(StoreError::EpochFenced(fence))) = error
+    else {
         return Ok(false);
-    }
-    Ok(local_lease_expires_at(scope)
+    };
+    Ok(local_lease_expires_at(scope, fence.as_deref())
         .await?
         .is_some_and(|expires_at| expires_at <= clock.now_ms()))
 }
@@ -593,6 +614,10 @@ async fn await_quiescence(
             for (seq, event) in events_since(&read, cursor).await? {
                 if let Some((generation, watermark)) = event.live_commit(seq) {
                     live.commit_turn(generation, watermark);
+                } else if state.completed_turn == Some(seq)
+                    && matches!(event, ThreadEvent::InterruptNotice { .. })
+                {
+                    live.commit_turn(seq.checked_sub(1), 0);
                 }
             }
             cursor = head_cursor;
@@ -623,7 +648,9 @@ mod tests {
     };
     use octoii_client::NewThread;
     use octoii_core::{
-        agent::{ApprovalDecision, ApprovalResolution, ScriptCheckpoint, script_key},
+        agent::{
+            ApprovalDecision, ApprovalIntent, ApprovalResolution, ScriptCheckpoint, script_key,
+        },
         permissions::{Mode, Sandbox},
     };
     use serde_json::json;
@@ -725,7 +752,7 @@ mod tests {
         .unwrap();
         let before = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            resumed.stage_approval(&node, intent),
+            resumed.stage_approval(&node, intent.into()),
         )
         .await
         .unwrap()
@@ -878,7 +905,7 @@ mod tests {
         };
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let before = session
-                .stage_approval(&node, approve(&first_approval))
+                .stage_approval(&node, approve(&first_approval).into())
                 .await
                 .unwrap()
                 .unwrap();
@@ -927,7 +954,7 @@ mod tests {
         );
         let second = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let before = session
-                .stage_approval(&node, approve(&second_approval))
+                .stage_approval(&node, approve(&second_approval).into())
                 .await
                 .unwrap()
                 .unwrap();

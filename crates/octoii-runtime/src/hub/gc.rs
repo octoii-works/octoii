@@ -81,7 +81,7 @@ impl LocalProfile {
         let digest = ReachabilityDigest::build_16(view, live)?;
         match hub.propose_reachability(&digest).await {
             Ok(HubResponse::Stored) => Ok(HubGcProposal::Accepted),
-            Err(siphon_hub::HubError::Store(StoreError::ReadOnly | StoreError::EpochFenced)) => {
+            Err(siphon_hub::HubError::Store(StoreError::ReadOnly | StoreError::EpochFenced(_))) => {
                 Ok(HubGcProposal::Deferred)
             }
             Err(error) => Err(error.into()),

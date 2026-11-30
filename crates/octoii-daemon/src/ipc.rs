@@ -15,7 +15,7 @@ use octoii_client::{
     reactive::ReactiveStore,
 };
 use octoii_core::stream::{LiveRecvError, LiveSubscription};
-use octoii_runtime::hosting::{Node, execute_op};
+use octoii_runtime::hosting::{Node, execute_resident_op};
 use siphon_store::{RefWatch, RefWatchUpdate};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite},
@@ -25,7 +25,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::Result;
+use crate::{Result, approval_presence::ApprovalPresence};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -52,6 +52,7 @@ impl IpcServer {
         self,
         node: Rc<Node>,
         peer_paths: ReactiveStore,
+        approval_presence: Rc<ApprovalPresence>,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<()> {
         let (close, closing) = watch::channel(());
@@ -72,6 +73,7 @@ impl IpcServer {
                         stream,
                         Rc::clone(&node),
                         peer_paths.clone(),
+                        Rc::clone(&approval_presence),
                         closing.clone(),
                     ));
                 }
@@ -79,8 +81,8 @@ impl IpcServer {
             }
         };
 
-        // The close signal interrupts handshakes and event streams. A decoded RPC
-        // owns its execution until completion, independently of the client socket.
+        // The close signal interrupts handshakes, presence checks and event streams.
+        // An admitted RPC owns its execution independently of the client socket.
         drop(close);
         drop(self);
         while let Some(result) = peers.join_next().await {
@@ -195,6 +197,7 @@ async fn connection(
     mut stream: UnixStream,
     node: Rc<Node>,
     paths: ReactiveStore,
+    approval_presence: Rc<ApprovalPresence>,
     mut closing: watch::Receiver<()>,
 ) -> io::Result<()> {
     let request = tokio::select! {
@@ -202,6 +205,32 @@ async fn connection(
         _ = closing.changed() => return Ok(()),
         frame = timeout(IO_TIMEOUT, read_frame(&mut stream)) => frame??,
     };
+    if let RuntimeOp::ResolveApproval { thread, intent, .. }
+    | RuntimeOp::QueueApproval { thread, intent } = &request
+        && intent.decision().approves()
+    {
+        let (connected, connection) = watch::channel(());
+        let result = tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            done = wait_for_approval_disconnect(&mut stream) => return done,
+            result = approval_presence.authorize(&node, thread, intent, connection) => result,
+        };
+        match result {
+            Ok(Some(approval)) => {
+                let reply = tokio::select! {
+                    biased;
+                    _ = closing.changed() => return Ok(()),
+                    done = wait_for_approval_disconnect(&mut stream) => return done,
+                    reply = execute_resident_op(&node, request, Some(approval)) => reply,
+                };
+                drop(connected);
+                return send(&mut stream, &reply).await;
+            }
+            Ok(None) => {}
+            Err(error) => return send(&mut stream, &WireReply::Err(error)).await,
+        }
+    }
     let watch = match request {
         RuntimeOp::Status => {
             let reply: WireReply = Ok(RuntimeReply::Status(status(&node)));
@@ -210,7 +239,7 @@ async fn connection(
         RuntimeOp::WatchChanges => Watch::Changes(node.watch_refs(), paths),
         RuntimeOp::WatchThread(thread) => Watch::Thread(thread),
         op => {
-            let reply = execute_op(&node, op).await;
+            let reply = execute_resident_op(&node, op, None).await;
             return send(&mut stream, &reply).await;
         }
     };
@@ -224,6 +253,16 @@ async fn connection(
         },
         result = watch.serve(&node, writer) => result,
     }
+}
+
+async fn wait_for_approval_disconnect(stream: &mut UnixStream) -> io::Result<()> {
+    if stream.read(&mut [0]).await? == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        "unexpected input during approval",
+    ))
 }
 
 async fn send(
@@ -289,10 +328,11 @@ async fn watch_changes(
     }
     loop {
         tokio::select! {
-            update = refs.recv_update() => {
+            update = refs.recv() => {
                 let event = match update {
                     Some(RefWatchUpdate::Head(head)) => RuntimeEvent::ScopeChanged(head.scope_id),
-                    Some(RefWatchUpdate::Reset) => RuntimeEvent::ScopesReset,
+                    Some(RefWatchUpdate::Resync { scope: Some(scope) }) => RuntimeEvent::ScopeChanged(scope),
+                    Some(RefWatchUpdate::Resync { scope: None }) => RuntimeEvent::ScopesReset,
                     None => return Ok(()),
                 };
                 send(writer, &event).await?;
@@ -346,19 +386,31 @@ mod tests {
         drivers,
         models::{Host, Models, Provider},
     };
-    use octoii_client::{NewThread, ReadProfile, RuntimeHandle, TurnOutcome};
+    use octoii_client::{
+        NewThread, ReadProfile, RuntimeHandle, TurnOutcome,
+        ipc::{ApprovalPresenceError, OperationError},
+    };
     use octoii_core::{
-        agent::{InboxItem, MessagePart, ThreadEvent, UserMessage},
+        agent::{
+            AgentPhase, AgentState, ApprovalDecision, ApprovalIntent, ApprovalKind,
+            ApprovalRequest, ApprovalResolution, INBOX_TOPIC, InboxItem, InboxSignal, MessagePart,
+            SignedApprovalResolution, ThreadEvent, UserMessage,
+        },
+        catalog::ThreadSummary,
         llm::{
             Body, Credential, CredentialStore, Credentials, InputContent, MockTransport, Transport,
             TransportError,
         },
         permissions::Mode,
+        schema::{STATE, encode},
         stream::LiveEvent,
     };
     use octoii_runtime::NodeConfig;
     use serde_json::json;
-    use tokio::{sync::oneshot, task::LocalSet};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        task::{JoinHandle, LocalSet},
+    };
 
     use crate::{Daemon, HostExecution, LocalProfile, TunnelServeConfig};
 
@@ -600,6 +652,7 @@ mod tests {
                 server,
                 Rc::clone(&node),
                 ReactiveStore::default(),
+                Rc::default(),
                 closing.clone(),
             ));
             write_frame(&mut client, &RuntimeOp::WatchThread(thread.id.clone()))
@@ -636,6 +689,224 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    struct ApprovalFixture {
+        _directory: tempfile::TempDir,
+        node: Rc<Node>,
+        thread: ThreadSummary,
+        request: ApprovalRequest,
+        presence: Rc<ApprovalPresence>,
+        _close: watch::Sender<()>,
+        closing: watch::Receiver<()>,
+    }
+
+    type NativeDecision = oneshot::Sender<std::result::Result<(), ApprovalPresenceError>>;
+
+    impl ApprovalFixture {
+        async fn new() -> (Self, mpsc::UnboundedReceiver<(String, NativeDecision)>) {
+            let directory = tempfile::tempdir().unwrap();
+            let profile = LocalProfile::init(directory.path()).await.unwrap();
+            let thread = profile
+                .create_thread(NewThread {
+                    title: "Approval presence".into(),
+                    model: "fixture/not-configured".into(),
+                    workspace: None,
+                    mode: Mode::Default,
+                })
+                .await
+                .unwrap();
+            let request = ApprovalRequest {
+                id: "approval-1".into(),
+                kind: ApprovalKind::ToolCalls(Vec::new()),
+                review_reason: None,
+            };
+            let (prompt, prompts) = mpsc::unbounded_channel();
+            let presence = ApprovalPresence::with_verifier(move |reason| {
+                let (reply, decision) = oneshot::channel();
+                prompt.send((reason, reply)).unwrap();
+                async move { decision.await.unwrap() }
+            });
+            let (close, closing) = watch::channel(());
+            let fixture = Self {
+                _directory: directory,
+                node: Rc::new(Node::new(
+                    profile,
+                    NodeConfig::default(),
+                    Rc::new(HostExecution),
+                )),
+                thread,
+                request,
+                presence: Rc::new(presence),
+                _close: close,
+                closing,
+            };
+            fixture.set_pending(&fixture.request).await;
+            (fixture, prompts)
+        }
+
+        async fn set_pending(&self, pending: &ApprovalRequest) {
+            let profile = self.node.profile();
+            let scope = profile.scope(self.thread.scope_id).unwrap();
+            let mut state = AgentState::default();
+            state.phase = AgentPhase::WaitingApproval;
+            state.pending_approval = Some(pending.clone());
+            let mut tx = scope.begin().await.unwrap();
+            tx.put(STATE, encode(&state).unwrap()).unwrap();
+            let at = profile.commit_time(tx.snapshot()).unwrap();
+            scope
+                .commit(tx, at, siphon_store::Durability::FullSync)
+                .await
+                .unwrap();
+        }
+
+        fn intent(&self, decision: ApprovalDecision) -> ApprovalIntent {
+            ApprovalIntent::new(
+                &self.request,
+                ApprovalResolution {
+                    id: self.request.id.clone(),
+                    decision,
+                    answer: None,
+                },
+            )
+            .unwrap()
+        }
+
+        fn resolve(&self, decision: ApprovalDecision) -> RuntimeOp {
+            RuntimeOp::ResolveApproval {
+                thread: self.thread.id.clone(),
+                intent: self.intent(decision),
+                options: Default::default(),
+            }
+        }
+
+        async fn open(&self, operation: RuntimeOp) -> (UnixStream, JoinHandle<io::Result<()>>) {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let task = tokio::task::spawn_local(connection(
+                server,
+                Rc::clone(&self.node),
+                ReactiveStore::default(),
+                Rc::clone(&self.presence),
+                self.closing.clone(),
+            ));
+            write_frame(&mut client, &operation).await.unwrap();
+            (client, task)
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_socket_rejects_client_attestation_and_raw_signed_inbox_items() {
+        LocalSet::new().run_until(async {
+            let (fixture, mut prompts) = ApprovalFixture::new().await;
+            let (mut client, server) = fixture.open(RuntimeOp::QueueApproval {
+                thread: fixture.thread.id.clone(),
+                intent: fixture.intent(ApprovalDecision::Always),
+            }).await;
+            let (reason, decide) = prompts.recv().await.unwrap();
+            assert!(reason.contains("Always allow"));
+            let (mut competing, competing_server) =
+                fixture.open(fixture.resolve(ApprovalDecision::Approve)).await;
+            assert!(matches!(
+                read_frame::<WireReply>(&mut competing).await.unwrap(),
+                Err(OperationError::ApprovalPresence(ApprovalPresenceError::Busy))
+            ));
+            competing_server.await.unwrap().unwrap();
+            write_frame(&mut client, &true).await.unwrap();
+            assert_eq!(server.await.unwrap().unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(decide.send(Ok(())).is_err());
+
+            let raw = SignedApprovalResolution::issue(
+                fixture.intent(ApprovalDecision::Approve), &fixture.request, fixture.thread.scope_id,
+                1, 100, &ed25519_dalek::SigningKey::from_bytes(&[1; 32]),
+            ).unwrap();
+            for op in [
+                RuntimeOp::Turn {
+                    thread: fixture.thread.id.clone(), item: InboxItem::ResolveApproval(raw.clone()),
+                    options: Default::default(),
+                },
+                RuntimeOp::Queue {
+                    thread: fixture.thread.id.clone(), item: InboxItem::ResolveApproval(raw.clone()),
+                },
+                RuntimeOp::Queue {
+                    thread: fixture.thread.id.clone(), item: InboxItem::Signal(InboxSignal {
+                        id: [1; 16],
+                        topic: std::str::from_utf8(INBOX_TOPIC).unwrap().into(),
+                        payload: serde_json::to_value(InboxItem::ResolveApproval(raw)).unwrap(),
+                    }),
+                },
+            ] {
+                let (mut client, server) = fixture.open(op).await;
+                assert!(matches!(read_frame::<WireReply>(&mut client).await.unwrap(),
+                    Err(OperationError::Rejected(message)) if message.contains("use the approval decision operation")));
+                server.await.unwrap().unwrap();
+            }
+
+            let (mut client, server) = fixture.open(fixture.resolve(ApprovalDecision::Approve)).await;
+            let (_, decide) = prompts.recv().await.unwrap();
+            decide.send(Err(ApprovalPresenceError::Rejected)).unwrap();
+            assert!(matches!(read_frame::<WireReply>(&mut client).await.unwrap(),
+                Err(OperationError::ApprovalPresence(ApprovalPresenceError::Rejected))));
+            server.await.unwrap().unwrap();
+            assert!(fixture.node.current_approval(&fixture.thread.id, &fixture.intent(ApprovalDecision::Approve)).await.is_ok());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn approval_socket_rejects_stale_intents_and_late_platform_results() {
+        LocalSet::new()
+            .run_until(async {
+                let (fixture, mut prompts) = ApprovalFixture::new().await;
+                let (client, server) = fixture
+                    .open(fixture.resolve(ApprovalDecision::Approve))
+                    .await;
+                let (_, decide) = prompts.recv().await.unwrap();
+                drop(client);
+                server.await.unwrap().unwrap();
+                assert!(decide.send(Ok(())).is_err());
+
+                tokio::time::pause();
+                let (mut client, server) = fixture
+                    .open(fixture.resolve(ApprovalDecision::Approve))
+                    .await;
+                let (_, decide) = prompts.recv().await.unwrap();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                assert!(matches!(
+                    read_frame::<WireReply>(&mut client).await.unwrap(),
+                    Err(OperationError::ApprovalPresence(
+                        ApprovalPresenceError::Expired
+                    ))
+                ));
+                server.await.unwrap().unwrap();
+                assert!(decide.send(Ok(())).is_err());
+                tokio::time::resume();
+
+                let (mut client, server) = fixture
+                    .open(fixture.resolve(ApprovalDecision::Approve))
+                    .await;
+                let (_, decide) = prompts.recv().await.unwrap();
+                let changed = ApprovalRequest {
+                    review_reason: Some("changed while authenticating".into()),
+                    ..fixture.request.clone()
+                };
+                fixture.set_pending(&changed).await;
+                decide.send(Ok(())).unwrap();
+                assert!(
+                    matches!(read_frame::<WireReply>(&mut client).await.unwrap(),
+                Err(OperationError::Rejected(message)) if message == "the pending approval changed")
+                );
+                server.await.unwrap().unwrap();
+
+                let (mut client, server) = fixture
+                    .open(fixture.resolve(ApprovalDecision::Approve))
+                    .await;
+                assert!(
+                    matches!(read_frame::<WireReply>(&mut client).await.unwrap(),
+                Err(OperationError::Rejected(message)) if message == "the pending approval changed")
+                );
+                server.await.unwrap().unwrap();
+                assert!(prompts.try_recv().is_err());
+            })
+            .await;
     }
 
     #[tokio::test]

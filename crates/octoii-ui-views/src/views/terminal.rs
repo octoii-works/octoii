@@ -4,14 +4,16 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{ButtonVariant as Variant, Size as ControlSize, button, icon_button, separator};
+use octara_kit::{button, icon_button, separator};
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
     live::{TerminalStreamState, ThreadLiveHub},
 };
 
-use super::{ViewOwner, code, index_view, source_row_text, status, toolbar, viewport};
+use super::{
+    ViewOwner, code, index_view, source_row_text, source_slice, status, toolbar, viewport,
+};
 use crate::panel::{self, PanelState, TabKey};
 
 pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -69,12 +71,6 @@ fn decode_range(
     }
 }
 
-#[derive(Clone, PartialEq)]
-enum TerminalInput {
-    Live(Option<TerminalStreamState>, u64),
-    Locked(Arc<String>),
-}
-
 fn snapshot_text(source: Option<&TerminalStreamState>, clear_at: u64) -> String {
     let Some(source) = source else {
         return String::new();
@@ -98,10 +94,7 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     });
     let rows = terminal_rows(b, move |r| {
         let (clear_at, locked) = r.get(state);
-        match locked {
-            Some(snapshot) => TerminalInput::Locked(snapshot),
-            None => TerminalInput::Live(r.get(source), clear_at),
-        }
+        (locked.or_else(|| r.get(source)), clear_at)
     });
     let lock = owner.clone();
     let clear = owner.clone();
@@ -121,26 +114,21 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                         .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(
-                    button(
-                        bind(move |r| {
-                            if r.with(state, |(_, locked)| locked.is_some()) {
-                                "Unlock"
-                            } else {
-                                "Lock"
-                            }
-                        }),
-                        ControlSize::Sm,
-                        Variant::Ghost,
-                    )
+                    button(bind(move |r| {
+                        if r.with(state, |(_, locked)| locked.is_some()) {
+                            "Unlock"
+                        } else {
+                            "Lock"
+                        }
+                    }))
+                    .sm()
+                    .ghost()
                     .test_id("panel-terminal-lock")
                     .on_press(move |w| {
                         let snapshot = if w.with(state, |(_, locked)| locked.is_some()) {
                             None
                         } else {
-                            let (clear_at, _) = w.get(state);
-                            Some(Arc::new(w.with(source, |source| {
-                                snapshot_text(source.as_ref(), clear_at)
-                            })))
+                            Some(w.get(source).unwrap_or_default())
                         };
                         panel.update_terminal(w, &lock.thread, &lock.key, |state| {
                             state.locked = snapshot
@@ -148,7 +136,9 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                     }),
                 )
                 .child(
-                    button("Clear", ControlSize::Sm, Variant::Ghost)
+                    button("Clear")
+                        .sm()
+                        .ghost()
                         .test_id("panel-terminal-clear")
                         .disabled(bind(move |r| r.len(rows) == 0))
                         .on_press(move |w| {
@@ -158,22 +148,23 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                             panel.update_terminal(w, &clear.thread, &clear.key, |state| {
                                 state.offset = end;
                                 if state.locked.is_some() {
-                                    state.locked = Some(Arc::new(String::new()));
+                                    state.locked = Some(TerminalStreamState {
+                                        offset: end,
+                                        ..Default::default()
+                                    });
                                 }
                             });
                         }),
                 )
                 .child(
-                    icon_button(icons::PAPERCLIP, "Add terminal reference")
+                    icon_button(icons::PAPERCLIP)
+                        .label("Add terminal reference")
                         .test_id("panel-terminal-reference")
                         .disabled(bind(move |r| r.len(rows) == 0))
                         .on_press(move |w| {
                             let (clear_at, locked) = w.get(state);
-                            let output = locked.unwrap_or_else(|| {
-                                Arc::new(w.with(source, |source| {
-                                    snapshot_text(source.as_ref(), clear_at)
-                                }))
-                            });
+                            let snapshot = locked.or_else(|| w.get(source));
+                            let output = snapshot_text(snapshot.as_ref(), clear_at);
                             let mut start = output.len().saturating_sub(12 * 1024);
                             while !output.is_char_boundary(start) {
                                 start += 1;
@@ -182,7 +173,7 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                                 w,
                                 ViewKind::Terminal,
                                 ViewAnchor::Whole,
-                                &output[start..],
+                                source_slice(&output, start..output.len()),
                                 None,
                             );
                         }),
@@ -194,7 +185,7 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
 
 pub(super) fn terminal_inline(b: &mut BuildCx<'_>, thread: &str, id: &str) -> El {
     let source = terminal_source(b, thread, id);
-    let rows = terminal_rows(b, move |r| TerminalInput::Live(r.get(source), 0));
+    let rows = terminal_rows(b, move |r| (r.get(source), 0));
     let body = col()
         .min_w(0)
         .style_with(move |r, style| style.h((r.len(rows) as f32 * 17.).clamp(42., 260.)));
@@ -226,6 +217,7 @@ fn terminal_output(
 ) -> El {
     let cache = ExtentCache::new(b);
     body.test_id(format!("{id}-output"))
+        .material(MaterialToken::Surface)
         .contain_strict()
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Y,
@@ -245,15 +237,24 @@ fn terminal_output(
             }
             .extent_cache(cache),
             move |_, index, row| {
-                code(bind(move |r| r.try_get(row).unwrap_or_default()))
-                    .px(12)
-                    .min_h(17)
-                    .test_id(format!("{id}-line-{index}"))
-                    .text_wrap(TextWrap::Words)
+                code(bind(move |r| {
+                    r.try_with(row, |line| terminal_line(line).to_owned())
+                        .unwrap_or_default()
+                }))
+                .px(12)
+                .min_h(17)
+                .test_id(format!("{id}-line-{index}"))
+                .text_wrap(TextWrap::Words)
             },
-            |_, line| source_row_text(line.as_str()),
+            |_, line| source_row_text(terminal_line(line)),
         ))
 }
+
+fn terminal_line(line: &str) -> &str {
+    source_slice(line, 0..line.len())
+}
+
+type TerminalInput = (Option<TerminalStreamState>, u64);
 
 fn terminal_rows(
     b: &mut BuildCx<'_>,
@@ -262,7 +263,7 @@ fn terminal_rows(
     let rows = b.list_from([]);
     let live = b.alloc_scoped_state(None::<LiveRows>);
     b.watch(input, move |w, input, _| match input {
-        TerminalInput::Live(Some(source), clear_at) => {
+        (Some(source), clear_at) => {
             let state = w.scoped_state_mut(live).expect("terminal decoder scope");
             let reset = state.is_none();
             let state = state
@@ -275,28 +276,9 @@ fn terminal_rows(
                 edit.apply(w, rows);
             }
         }
-        TerminalInput::Live(None, _) => {
+        (None, _) => {
             *w.scoped_state_mut(live).expect("terminal decoder scope") = None;
             w.reconcile_list(rows, Vec::new());
-        }
-        TerminalInput::Locked(snapshot) => {
-            let keys = w.keys(rows);
-            let mut lines = snapshot.lines();
-            let same = keys
-                .iter()
-                .all(|key| w.with_row(rows, key, |row| row.map(String::as_str) == lines.next()))
-                && lines.next().is_none();
-            if !same {
-                *w.scoped_state_mut(live).expect("terminal decoder scope") = None;
-                w.reconcile_list(
-                    rows,
-                    snapshot
-                        .lines()
-                        .zip(0..)
-                        .map(|(text, key)| (key, text.into()))
-                        .collect(),
-                );
-            }
         }
     });
     rows.read_only()
@@ -575,7 +557,7 @@ mod tests {
 
     fn fixture(app: &mut octara::App) -> (Signal<TerminalInput>, ReadList<u64, String>) {
         app.build(|b| {
-            let input = b.signal(TerminalInput::Live(None, 0));
+            let input = b.signal((None, 0));
             let rows = terminal_rows(b, move |r| r.get(input));
             (input, rows)
         })
@@ -595,7 +577,7 @@ mod tests {
             offset: end,
         };
         let expected = snapshot_text(Some(&source), clear_at);
-        app.update(|w| w.set(input, TerminalInput::Live(Some(source), clear_at)))
+        app.update(|w| w.set(input, (Some(source), clear_at)))
             .unwrap();
         assert_rows(app, rows, &expected);
     }
@@ -622,8 +604,7 @@ mod tests {
         for capacity in [1, 2, 3, 5, 8, 13, 21, 37, stream.len()] {
             let mut ring = VecDeque::with_capacity(capacity);
             let mut clear_at = 0;
-            app.update(|w| w.set(input, TerminalInput::Live(None, 0)))
-                .unwrap();
+            app.update(|w| w.set(input, (None, 0))).unwrap();
             for (index, &byte) in stream.iter().cycle().take(stream.len() * 2).enumerate() {
                 if ring.len() == capacity {
                     ring.pop_front();
@@ -643,21 +624,40 @@ mod tests {
     fn lock_keeps_byte_keys_and_output_until_clear_or_unlock() {
         let mut driver = HeadlessDriver::default();
         let app = driver.app_mut();
-        let (input, rows) = fixture(app);
+        let (live, locked, clear_at, rows) = app
+            .build(|b| {
+                let live = b.signal(None::<TerminalStreamState>);
+                let locked = b.signal(None::<TerminalStreamState>);
+                let clear_at = b.signal(0);
+                let rows = terminal_rows(b, move |r| {
+                    (r.get(locked).or_else(|| r.get(live)), r.get(clear_at))
+                });
+                (live, locked, clear_at, rows)
+            })
+            .unwrap();
         let mut ring: VecDeque<_> = b"first\nlast".iter().copied().collect();
-        update(app, input, rows, &ring, 10, 0);
+        let state = |bytes: &VecDeque<u8>, offset| TerminalStreamState {
+            bytes: Arc::new(bytes.clone()),
+            offset,
+        };
+        app.update(|w| w.set(live, Some(state(&ring, 10)))).unwrap();
 
         let mut cursor = app.update(|w| w.read(|r| r.list_cursor(rows))).unwrap();
-        app.update(|w| w.set(input, TerminalInput::Locked(Arc::new("first\nlast".into()))))
-            .unwrap();
+        app.update(|w| {
+            let snapshot = w.get(live);
+            w.set(locked, snapshot);
+        })
+        .unwrap();
+        ring.extend(b"er\nmore\n");
+        app.update(|w| w.set(live, Some(state(&ring, 18)))).unwrap();
         assert_rows(app, rows, "first\nlast");
         let changes = app
             .update(|w| w.read(|r| r.list_changes(rows, &mut cursor)))
             .unwrap();
         assert_eq!(changes, Changes::Delta(vec![]));
 
-        ring.extend(b"er\nmore\n");
-        update(app, input, rows, &ring, 18, 0);
+        app.update(|w| w.set(locked, None)).unwrap();
+        assert_rows(app, rows, "first\nlaster\nmore\n");
         let changes = app
             .update(|w| w.read(|r| r.list_changes(rows, &mut cursor)))
             .unwrap();
@@ -666,11 +666,22 @@ mod tests {
             Changes::Delta(vec![ListDelta::Update(6), ListDelta::Insert(13)])
         );
 
-        app.update(|w| w.set(input, TerminalInput::Locked(Arc::default())))
-            .unwrap();
+        app.update(|w| {
+            w.set(clear_at, 18);
+            w.set(
+                locked,
+                Some(TerminalStreamState {
+                    offset: 18,
+                    ..Default::default()
+                }),
+            );
+        })
+        .unwrap();
         assert_rows(app, rows, "");
         ring.extend(b"new");
-        update(app, input, rows, &ring, 21, 18);
+        app.update(|w| w.set(live, Some(state(&ring, 21)))).unwrap();
+        assert_rows(app, rows, "");
+        app.update(|w| w.set(locked, None)).unwrap();
         assert_rows(app, rows, "new");
     }
 
