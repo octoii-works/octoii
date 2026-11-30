@@ -1,0 +1,54 @@
+# External Harness architecture
+
+This document defines the v4 boundary for adapting external coding agents. [Architecture](ARCHITECTURE.md) owns host placement, feature isolation and the rollout. [Tools and extensions](TOOLS.md) owns tool discovery and execution authority.
+
+## Repository and drivers
+
+Publish `octoii-works/octoii-harness` on crates.io under MIT OR Apache-2.0. Its Rust crates adapt local executables over stdio and are independent of the closed-source `octoii`, `siphon` and `octara` repositories. They require no Node SDK or runtime dependency of their own. The private Octoii host owns durable delivery, credentials, approval authority and tool exposure. It links the adapters only through the optional `harnesses` feature.
+
+| Crate | Contract |
+| --- | --- |
+| `octoii-harness-core` | Defines `HarnessAdapter`, `HarnessCapabilities`, `ContinuationIdentity`, the continuation planner, `CanonicalTurnEvent` and `EnvSanitizer`. |
+| `octoii-harness-acp` | One Rust client based on `agent-client-protocol`. Declarative `AcpDialect` descriptors carry launch, negotiation and normalization differences. Test the target roster of `agy acp` ≥ 1.5.1, `opencode acp`, `copilot`, `cursor`, `gemini`, `goose`, `hermes`, `kimi` and `kiro` against their configured executables. |
+| `octoii-harness-codex` | Speaks `codex app-server --stdio` directly. Multiplexes provider threads within one process per `CODEX_HOME`, serialized at launch by a lock on the canonical profile directory. |
+| `octoii-harness-claude` | Speaks `claude --input-format stream-json --output-format stream-json` with Rust framing and event normalization. |
+| `octoii-harness-plugin` | Loads `~/.octoii/plugins/<id>/harness.toml`. The manifest declares executable and argv, supported versions, environment requirements and capability bounds. The process always speaks ACP over stdio, whether it is an existing CLI or a community bridge in any language. |
+
+The three driver families are ACP, Codex and Claude. The plugin crate uses the ACP family. Keep framing, translation and process lifecycle separate within each adapter. An unsupported protocol version is an explicit error. Vendored patches, legacy `COMPAT` branches and Rust `dylib` plugins are outside the contract.
+
+`HarnessCapabilities` is a declared upper bound. Runtime negotiation may narrow it. A missing permission mode, control or continuation operation stays unavailable. Automatic consent cannot stand in for a provider permission mode. Adapters convert provider output to `CanonicalTurnEvent` and correlate it with the correct provider handle and logical turn.
+
+## Account and continuation identity
+
+Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CLI configuration directly to that directory, without symlink overlays or shadow profiles.
+
+| Driver | Profile binding |
+| --- | --- |
+| Codex | `CODEX_HOME` |
+| Claude | `CLAUDE_CONFIG_DIR`. Keep the host `HOME` intact. |
+| Gemini and AGY | `GEMINI_HOME`. AGY also sets `AGY_ACP_FORCE_FILE_STORAGE=1`. |
+| OpenCode | `OPENCODE_CONFIG_DIR` |
+
+`EnvSanitizer` strips nested session variables, including `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID` and the audited set of 19 inherited `GEMINI_*` and `GOOGLE_*` variables. Keep the exact set in the dialect and test it. Apply the chosen instance's allowed environment after sanitization. Merge `127.0.0.1,localhost,::1` into `NO_PROXY` for the injected local services. Locked, unreadable or missing account credentials yield `Unavailable`. Ambient host credentials are ineligible.
+
+`Catalog` syncs the non-sensitive `HarnessInstanceDescriptor` and `AgentProfile.notes` so an orchestrator can choose workers by intent. Local OAuth files stay in the owning host's `profile_dir`. API keys use the independent `Secrets` scope and the [reference injection contract](TOOLS.md#secret-references).
+
+`ContinuationIdentity` binds the provider handle to its driver, account instance and owning host. The thread stores `DriverBinding` and a monotonic `ProviderHandleChain`. Append explicit lineage for a replacement handle or fork. A fork has its own identity and cannot record itself as a resume.
+
+| Planner result | Condition |
+| --- | --- |
+| `Reuse` | The bound instance and provider handle still serve the requested configuration. |
+| `SwitchInSession` | The same provider session advertises and accepts the requested change. |
+| `RestartAndResume` | The original account, driver, host and canonical handle can be verified, and the driver supports real resume. |
+| `CreateWithHandoff` | A different account, driver or host starts a new provider session with an explicit, authorized handoff from the durable Siphon `e/` stream. Carry bounded context and lineage. Credentials and grants retain their existing scope. |
+| `Reject` | The required capability, account, authority or verified continuation is unavailable. |
+
+## Delivery, approvals and lifecycle
+
+- **Write ahead.** Commit the intended turn, lease, binding and dispatch identity before handing it to a provider process. Persist the outcome when confirmed. If the host loses certainty after the handoff, record `Unknown`. Reconcile with the provider when possible. Any explicit reissue has its own logical turn identity. Automatic resend of `Unknown` is forbidden.
+- **Fence approvals.** A Siphon fenced CAS resolves the exact pending request and records the `resolvedBy` device. Only the winning resolution can be delivered to the child under the active lease. Reconcile uncertain delivery before any further action using the same `Unknown` rule.
+- **Serialize each agent.** Route start, turn, steer, approval, interrupt, wake and stop through one per-agent lifecycle channel. On idle, use `can_stop_runtime()` to check whether process teardown is safe and `has_pending_wakeup()` to retain the next completion or alarm. A durable wake can reactivate an idle agent. Closing a desktop window only detaches the view.
+- **Keep directory and workspace identity separate.** `(host, cwd)` describes process placement. `workspace_id` identifies durable registration and policy. A path or a synced descriptor cannot grant host access. Remote launch uses the leased `octoii/exec/v1` boundary defined in [Architecture](ARCHITECTURE.md#three-peer-lanes).
+- **Isolate background work.** Use hidden Git refs for asynchronous worktree checkpoints. The job records the captured revision and exposes pending, completed or failed state independently of the Siphon turn checkpoint. Limit Git concurrency across `High > Normal > Background` so maintenance leaves capacity for interactive changes. An optional standalone `octoii-pty` worker owns terminal I/O and lifetime across UI detach and reattach.
+
+M4 validates negotiation, instance isolation, continuation identity and ambiguous delivery. M5 validates remote launch, concurrent approval fencing, Git limits and PTY reattachment on the authorized host.

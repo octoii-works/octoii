@@ -1,6 +1,6 @@
 # Octoii
 
-Octoii is a local-first, end-to-end encrypted agent for native desktop and mobile hosts. The desktop app and CLI read durable state directly. A resident daemon owns execution and sync, so closing the desktop window leaves active work running.
+Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop and mobile. A personal thread starts as a simple conversation. The v4 workbench reveals workspace and coding Harness controls as they become relevant. The desktop app and CLI read durable state directly. A resident daemon owns execution and sync, so closing the desktop window leaves active work running.
 
 ## v4 architecture
 
@@ -18,8 +18,9 @@ Octoii is a local-first, end-to-end encrypted agent for native desktop and mobil
 - **Authenticated lanes.** `siphon/sync/v1` carries control, `siphon/sync-bulk/v1` carries credit-bound bulk data and `octoii/exec/v1` carries confined workspace and PTY operations.
 - **Privacy.** Secrets have a dedicated encrypted scope. The v4 host design adds secure device key custody, local biometric confirmation, and typed UI redaction.
 - **Native presentation.** Four shared UI crates compose Octara views. The v4 design uses Liquid Glass for chrome, solid reading surfaces, Fluent Kit controls and borrowed sources for large workspace views.
+- **External Harnesses.** The v4 design lets desktop and development hosts opt into the independent open-source `octoii-works/octoii-harness` adapters with `harnesses`. iOS, cloud nodes and edge Hubs default to off. Native and external agents share CodeMode through the execution surfaces in the tool contract.
 
-**Implementation status.** M1 and M2 are complete at baseline `1f2bbbe`. The current lockfile still uses Siphon `c46bd85` and Octara `0.0.12`. M2.5 will align the Siphon microkernel and storage integration. M3 will migrate Octara and deliver the native UI, privacy and packaging changes. This documentation update changes no code, lockfiles or disk formats.
+**Implementation status.** M1 and M2 are complete at baseline `1f2bbbe`. The current lockfile still uses Siphon `c46bd85` and Octara `0.0.12`. M2.5 aligns Siphon and cuts over the schemas. M3 introduces the Octara workbench and trusted prompts. M4 and M5 add the external Harnesses, tools and remote integrations.
 
 Rust edition 2024 and MSRV 1.100. The Apple deployment baselines are macOS 15.4 and iOS 18.4.
 
@@ -37,6 +38,8 @@ Each thread request requires an `Authorization: Siphon <hex>` header containing 
 
 ## Documentation
 
-- [Octoii v4 architecture](docs/ARCHITECTURE.md) covers the scope model, execution, storage, peer lanes, desktop and mobile boundaries, and the M2.5 and M3 acceptance gates.
+- [Octoii v4 architecture](docs/ARCHITECTURE.md) covers storage, deployment, peer lanes, Remote-SSH, platform boundaries and milestone gates.
+- [Harness architecture](docs/HARNESS.md) defines driver families, account isolation, continuation and durable delivery.
+- [Tools and extensions](docs/TOOLS.md) defines `Registrar`, CodeMode, credential references and community packages.
 - [Repository instructions](AGENTS.md) defines dependency ownership and implementation constraints.
 - [Original implementation specification](docs/IMPLEMENTATION_SPEC.md) records the earlier architecture. Use the v4 architecture for current design decisions.
