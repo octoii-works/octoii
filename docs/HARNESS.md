@@ -18,6 +18,12 @@ The three driver families are ACP, Codex and Claude. The plugin crate uses the A
 
 `HarnessCapabilities` is a declared upper bound. Runtime negotiation may narrow it. A missing permission mode, control or continuation operation stays unavailable. Automatic consent cannot stand in for a provider permission mode. Adapters convert provider output to `CanonicalTurnEvent` and correlate it with the correct provider handle and logical turn.
 
+### Native interaction projection
+
+The adapter declares which native questions, approvals, step lists and lightweight same-model exploration subagents it can intercept and project. Normalize those interactions into `CanonicalTurnEvent` with provider request identity and render them in Octara once. Questions and approvals go through `SecuritySurface`. Octoii records the authorized resolution and returns it to the originating native request. Approval delivery follows the [existing lease fence](#delivery-approvals-and-lifecycle).
+
+Keep the native tool as the sole route for a projected interaction. Expose complementary Octoii capabilities through the [external Harness routing contract](TOOLS.md#external-harness-routing).
+
 ## Account and continuation identity
 
 Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CLI configuration directly to that directory, without symlink overlays or shadow profiles.
