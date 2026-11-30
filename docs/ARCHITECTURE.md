@@ -47,6 +47,15 @@ The host selects interceptors by configuration.
 - **BudgetInterceptor.** Enforce `max_turns`, `max_tokens_or_cost`, `max_wall_time` and `max_delegation_depth` across restarts. Reaching a limit persists `BudgetLimitReached`, pauses further work and raises `Needs You` for an explicit decision.
 - **OfflineInboxInterceptor.** Bind offline approvals to `(request_id, epoch, action_digest)`. Mark expired or stale approvals `Expired` on revalidation. If the verified remote `head_cursor` has advanced beyond a queued message's `base_cursor`, persist an `Advisory` and hold delivery for the user to confirm or edit. Recheck the decision against the current head before dispatch.
 
+### Zones and state verification
+
+| Boundary | Rule |
+| --- | --- |
+| **Zone A · `-O0` correctness kernel** | `octoii-core` and the minimal `octoii-runtime` skeleton own Durable ReAct, safety invariants and canonical IR (`TurnIntent`, `CanonicalTurnEvent`, `ActionIR`, `ViewIR`). This platform- and vendor-neutral reference path remains correct with caches, prefetch, extensions and optimization passes disabled. |
+| **Zone B · Pluggable policy and passes** | Place the six SPI and optimization passes here, including compaction, hot VM stepping, incremental snapshots, cold archival, `#[ui]` and `CompiledStyle`, pre-mounting and stream coalescing. Each pass is independently switchable and removable. Require a `-O0` versus `+Pass` equivalence oracle for every critical optimization. |
+| **Zone C · Platform and protocol lowering** | Confine OS quirks and external CLI differences to `apps/octoii-desktop`, mobile hosts, `octoii-ext-host` and the open-source `octoii-harness` adapters. Dependencies point inward toward Zone A. |
+| **`StateVerifier` · Debug tests and `SimCluster` DST** | Run the pure verifier at state transitions and pass boundaries. Assert that `ProviderHandleChain` is monotonic, `ToolAccess` enforces `target.mode <= caller.mode`, serialized output excludes `Redacted<T>` sentinel plaintext, and `Window` compaction preserves the initial input and every `ToolCall`–`ToolResult` pairing. |
+
 ### Native topology
 
 - `octoii-core` owns product schemas and the state machine. `octoii-shell` owns shell AST analysis. `octoii-runtime` assembles the SPI on its `?Send` local executor and calls Siphon directly through the shared `execute_op` dispatcher.

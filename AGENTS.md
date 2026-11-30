@@ -6,6 +6,7 @@
 - Choose the simplest design that owns each concept once. Remove obsolete paths in the migration that replaces them. Keep production code free of compatibility shims, legacy aliases and silent fallbacks.
 - Follow the active milestone in [Octoii v4 architecture](docs/ARCHITECTURE.md). The target coordinates below guide the rollout. Cargo manifests and `Cargo.lock` describe the current build. Update implementation and lockfiles only when the applicable milestone is authorized.
 - Keep Durable ReAct, live/durable convergence and safety invariants in the microkernel. Compose host and product policies through the [six SPI](docs/ARCHITECTURE.md#six-policy-spi). Keep observers off the execution hot path and apply `ToolAccess` at every effect boundary.
+- Enforce [Zones A–C and state verification](docs/ARCHITECTURE.md#zones-and-state-verification). Keep the `-O0` reference path correct on its own, make Zone B passes independently switchable with a `+Pass` equivalence oracle for critical optimizations, and confine platform and protocol lowering to Zone C. Run the pure `StateVerifier` at state transitions and pass boundaries in debug tests and `SimCluster` DST.
 
 ## Dependency ownership
 
