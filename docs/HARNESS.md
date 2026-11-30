@@ -4,17 +4,21 @@ This document defines the v4 boundary for adapting external coding agents. [Arch
 
 ## Repository and drivers
 
-Publish `octoii-works/octoii-harness` on crates.io under MIT OR Apache-2.0. Its Rust crates adapt local executables over stdio and are independent of the closed-source `octoii`, `siphon` and `octara` repositories. They require no Node SDK or runtime dependency of their own. The optional `harnesses` feature lets the private host compose adapters as a `StepDriver`. The host owns durable delivery, credentials, approval authority and tool exposure. See [Mechanism and policy](ARCHITECTURE.md#2-mechanism-and-policy).
+The Rust crates from `octoii-works/octoii-harness` are published on crates.io at `0.0.1` under MIT OR Apache-2.0. They adapt local executables over stdio and stay independent of the closed-source `octoii`, `siphon` and `octara` repositories and Node SDKs. The optional `harnesses` feature lets the daemon compose adapters as a `StepDriver`. The host owns durable delivery, credentials, approval authority and tool exposure. See [Mechanism and policy](ARCHITECTURE.md#2-mechanism-and-policy).
 
 | Crate | Contract |
 | --- | --- |
 | `octoii-harness-core` | Defines `HarnessAdapter`, `HarnessCapabilities`, `ContinuationIdentity`, the continuation planner, `CanonicalTurnEvent` and `EnvSanitizer`. |
-| `octoii-harness-acp` | One Rust client based on `agent-client-protocol`. Declarative `AcpDialect` descriptors carry launch, negotiation and normalization differences. Test the target roster of `agy acp` ≥ 1.5.1, `opencode acp`, `copilot`, `cursor`, `gemini`, `goose`, `hermes`, `kimi` and `kiro` against their configured executables. |
+| `octoii-harness-acp` | One Rust client using only ACP v2 over stdio (`agent-client-protocol` 5.6.1). Declarative `AcpDialect` descriptors carry launch and account isolation differences. Probe the configured `agy acp`, `opencode acp`, `copilot`, `cursor`, `gemini`, `goose`, `hermes`, `kimi` and `kiro` executables. Admission requires protocol 2. |
 | `octoii-harness-codex` | Speaks `codex app-server --stdio` directly. Multiplexes provider threads within one process per `CODEX_HOME`, serialized at launch by a lock on the canonical profile directory. |
 | `octoii-harness-claude` | Speaks `claude --input-format stream-json --output-format stream-json` with Rust framing and event normalization. |
-| `octoii-harness-plugin` | Loads `~/.octoii/plugins/<id>/harness.toml`. The manifest declares executable and argv, supported versions, environment requirements and capability bounds. The process always speaks ACP over stdio, whether it is an existing CLI or a community bridge in any language. |
+| `octoii-harness-plugin` | Loads `~/.octoii/plugins/<id>/harness.toml`. The manifest declares executable and argv, `protocol_versions = [2]`, environment requirements and capability bounds. The process always speaks ACP v2 over stdio, whether it is an existing CLI or a community bridge in any language. |
 
-The three driver families are ACP, Codex and Claude. The plugin crate uses the ACP family. Keep framing, translation and process lifecycle separate within each adapter. An unsupported protocol version is an explicit error. Vendored patches, legacy `COMPAT` branches and Rust `dylib` plugins are outside the contract.
+The three driver families are ACP v2, Codex and Claude. Plugin manifests use that same v2 route. ACP connections initialize once at version 2, use v2 session create/resume/fork and config options, and separate prompt acceptance from streamed completion. Normalize v2 permission and elicitation requests at the host boundary. Reject ACP v0 and v1 during negotiation without retrying an older protocol. Keep framing, translation and process lifecycle separate within each adapter.
+
+The local AGY 1.5.18 probe selected protocol 1 after a version 2 request. That executable was rejected during initialization. Admission depends on the negotiated protocol and advertised capabilities for the installed executable.
+
+A provider registered without Resume support reuses its open session. When the session has retired, the next explicit user turn starts a fresh provider session with a recorded Handoff. An interaction withdrawn by the provider is recorded as `Unknown` when the user responds to it. The host cannot query its final disposition through the current adapter contract.
 
 `HarnessCapabilities` is a declared upper bound. Runtime negotiation may narrow it. A missing permission mode, control or continuation operation stays unavailable. Automatic consent cannot stand in for a provider permission mode. Adapters convert provider output to `CanonicalTurnEvent` and correlate it with the correct provider handle and logical turn.
 
@@ -38,6 +42,46 @@ Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CL
 `EnvSanitizer` strips nested session variables, including `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID` and the audited set of 19 inherited `GEMINI_*` and `GOOGLE_*` variables. Keep the exact set in the dialect and test it. Apply the chosen instance's allowed environment after sanitization. Merge `127.0.0.1,localhost,::1` into `NO_PROXY` for the injected local services. Locked, unreadable or missing account credentials yield `Unavailable`. Ambient host credentials are ineligible.
 
 `Catalog` syncs the non-sensitive `HarnessInstanceDescriptor` and `AgentProfile.notes` so an orchestrator can choose workers by intent. Local OAuth files stay in the owning host's `profile_dir`. API keys use the independent `Secrets` scope and the [reference injection contract](TOOLS.md#secret-references).
+
+### Local development account
+
+Use a CLI and daemon built with `harnesses`. In the daemon's data directory, create `harness/<driver>/<instance-id>/profile/` and initialize the provider account in that profile using its documented profile binding. The instance directory, profile directory, configuration file and credential files must be owned by the daemon user and private to that user. Use permissions `0700` for the directories and `0600` for the files.
+
+Save `instance.json` beside `profile/`. This Codex example uses a local OAuth credential file.
+
+```json
+{
+  "executable": "/absolute/path/to/codex",
+  "credential_files": ["auth.json"]
+}
+```
+
+For secrets stored in Octoii, `secret_refs` maps a provider environment variable to an Octoii secret name. The daemon resolves the value at launch. For built-in ACP providers, set `acp_provider` to the registered dialect ID and provide an absolute `executable` path. For a community ACP provider, set `plugin` to its registered manifest ID. Set `default_mode` and `plan_mode` to the corresponding provider permission modes when supported. Each executable must accept the requested mode during session negotiation.
+
+Create a separate JSON descriptor to sync in Catalog. This descriptor names the `work` account.
+
+```json
+{
+  "identity": {
+    "driver": "codex",
+    "host": "REPLACE_WITH_OWNING_DEVICE_ID",
+    "instance_id": "work"
+  },
+  "name": "Work Codex",
+  "notes": "Coding account for this workspace",
+  "capabilities": ["resume", "steer", "approval_requests", "questions", "step_lists", "exploration"]
+}
+```
+
+Use the daemon's device ID and an existing registered workspace ID. Supply `--model` when you want a provider-specific model. The command prints the new thread ID.
+
+List only capabilities verified for the configured executable. An explicit steer in an active turn requires `steer` in the descriptor and in the negotiated adapter controls.
+
+```sh
+octoii new --workspace-id "$workspace_id" --harness-descriptor codex-work.json
+```
+
+### Continuation planning
 
 `ContinuationIdentity` binds the provider handle to its driver, account instance and owning host. The thread stores `DriverBinding` and a monotonic `ProviderHandleChain`. Append explicit lineage for a replacement handle or fork. A fork has its own identity and cannot record itself as a resume.
 

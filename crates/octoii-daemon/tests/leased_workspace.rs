@@ -16,8 +16,8 @@ use octoii_ai::{
 use octoii_client::NewThread;
 use octoii_core::{
     agent::{
-        AgentState, ApprovalDecision, ApprovalIntent, ApprovalResolution, InboxItem, MessagePart,
-        ThreadEvent, UserMessage,
+        AgentState, ApprovalDecision, ApprovalIntent, InboxItem, MessagePart, ThreadEvent,
+        UserMessage,
     },
     catalog::{DeviceProfile, device_key},
     llm::{Credential, CredentialStore, Credentials, InputContent, MockTransport},
@@ -239,7 +239,7 @@ async fn journal_re3_and_offline_gc_recovery_share_the_production_profile() {
                     lease: NonZeroU64::new(30_000).unwrap(),
                     reviewer_model: None,
                 },
-                Rc::new(HostExecution),
+                Rc::new(HostExecution::default()),
             )
             .with_hub(sync.clone())
             .with_models(models),
@@ -271,15 +271,7 @@ async fn journal_re3_and_offline_gc_recovery_share_the_production_profile() {
         )
         .unwrap();
         let pending = state.pending_approval.unwrap();
-        let intent = ApprovalIntent::new(
-            &pending,
-            ApprovalResolution {
-                id: pending.id.clone(),
-                decision: ApprovalDecision::Approve,
-                answer: None,
-            },
-        )
-        .unwrap();
+        let intent = ApprovalIntent::respond(&pending, ApprovalDecision::Approve, None).unwrap();
         let mut live = node.live(&thread.id).subscribe();
         let mut decision = Box::pin(node.resolve_approval(&thread.id, intent, None, None));
         let mut captured = String::new();

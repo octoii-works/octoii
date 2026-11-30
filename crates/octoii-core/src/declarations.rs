@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MCP_BUDGET_BYTES: usize = 8 * 1024;
+pub const SECRET_REF_FORMAT: &str = "secret-ref";
 const SCRIPT_ACCESS: &str = "Tool paths are nested properties. To call a tool found by search(), use name.split('.').reduce((object, part) => object[part], tools)(args).\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,7 @@ pub enum ToolInvocation {
     Both,
     Direct,
     Script,
+    Host,
 }
 
 impl ToolInvocation {
@@ -51,9 +53,9 @@ impl ToolInvocation {
         use crate::agent::Invocation;
         matches!(
             (self, invocation),
-            (Self::Both, _)
-                | (Self::Direct, Invocation::Direct)
-                | (Self::Script, Invocation::Script)
+            (Self::Both | Self::Direct, Invocation::Direct)
+                | (Self::Both | Self::Script, Invocation::Script)
+                | (Self::Host, Invocation::Host)
         )
     }
 }
@@ -104,6 +106,17 @@ pub fn script_tools(tools: &[ToolDeclaration]) -> String {
         let index = render_overflow(mcp_names);
         format!("<script_tools>\n{SCRIPT_ACCESS}{aliases}{native}{index}</script_tools>")
     }
+}
+
+pub fn script_signature(tool: &ToolDeclaration) -> String {
+    let mut generator = Generator::default();
+    let signature = generator.render_tools(vec![tool]);
+    format!(
+        "{}{signature}",
+        generator.render_new_aliases(&Generator::default())
+    )
+    .trim_end()
+    .to_owned()
 }
 
 pub fn search<'a>(
@@ -176,8 +189,11 @@ impl Generator {
                     .expect("writing to a String is infallible");
             }
             let result = self.render_root(&tool.output_schema);
-            writeln!(output, "(args:{args}):Promise<{result}>;")
-                .expect("writing to a String is infallible");
+            writeln!(
+                output,
+                "(args:{args},options?:{{signal?:AbortSignal}}):Promise<{result}>;"
+            )
+            .expect("writing to a String is infallible");
         }
         output
     }
@@ -285,6 +301,11 @@ fn render_kind(kind: Option<&str>, schema: &Value, aliases: &BTreeMap<&str, Stri
         Some("object") => render_object(schema, aliases),
         Some("array") => format!("Array<{}>", render_type(&schema["items"], aliases)),
         Some("integer" | "number") => "number".into(),
+        Some("string")
+            if schema.get("format").and_then(Value::as_str) == Some(SECRET_REF_FORMAT) =>
+        {
+            "`secret:${string}`".into()
+        }
         Some("string") => "string".into(),
         Some("boolean") => "boolean".into(),
         Some("null") => "null".into(),

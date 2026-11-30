@@ -120,7 +120,7 @@ mod tests {
     use octoii_client::{Error, NewThread, TurnOutcome};
     use octoii_core::permissions::Mode;
     use octoii_core::{
-        agent::{AgentPhase, ApprovalDecision, ApprovalIntent, ApprovalResolution, ThreadEvent},
+        agent::{AgentPhase, ApprovalDecision, ApprovalIntent, ThreadEvent},
         llm::{MockTransport, Transport},
         permissions::Sandbox,
     };
@@ -363,9 +363,9 @@ mod tests {
         };
         fixture.transport.responses.lock().unwrap().extend([
             vec![response(call(
-                "thread.ask",
+                "execute",
                 "question",
-                json!({"prompt":"Continue?"}),
+                json!({"code": "return await tools.thread.ask({prompt:'Continue?'});"}),
             ))],
             vec![response(words("streamed result"))],
         ]);
@@ -459,13 +459,10 @@ mod tests {
                 runtime
                     .resolve_approval(
                         &thread,
-                        ApprovalIntent::new(
+                        ApprovalIntent::respond(
                             &approval,
-                            ApprovalResolution {
-                                id: approval.id.clone(),
-                                decision: ApprovalDecision::Approve,
-                                answer: Some("yes".into()),
-                            },
+                            ApprovalDecision::Approve,
+                            Some("yes".into()),
                         )
                         .unwrap(),
                     )

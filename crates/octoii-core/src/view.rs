@@ -36,6 +36,12 @@ pub enum ViewTarget {
     Browser {
         page: String,
     },
+    Scene {
+        packet: String,
+    },
+    Html {
+        document: String,
+    },
     Terminal {
         terminal: String,
     },
@@ -48,6 +54,8 @@ impl ViewTarget {
             Self::Diff { .. } => ViewKind::Diff,
             Self::Artifact { .. } => ViewKind::Artifact,
             Self::Browser { .. } => ViewKind::Browser,
+            Self::Scene { .. } => ViewKind::Surface,
+            Self::Html { .. } => ViewKind::Browser,
             Self::Terminal { .. } => ViewKind::Terminal,
         }
     }
@@ -247,6 +255,8 @@ pub struct ViewIndex {
 pub struct ArtifactManifest {
     pub id: ArtifactId,
     pub title: String,
+    #[serde(default)]
+    pub revision: u64,
     pub files: BTreeMap<String, ArtifactEntry>,
 }
 
@@ -262,6 +272,8 @@ pub struct ArtifactEntry {
 pub struct ArtifactSummary {
     pub title: String,
     pub file_count: usize,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl From<&ArtifactManifest> for ArtifactSummary {
@@ -269,6 +281,7 @@ impl From<&ArtifactManifest> for ArtifactSummary {
         Self {
             title: manifest.title.clone(),
             file_count: manifest.files.len(),
+            revision: manifest.revision,
         }
     }
 }

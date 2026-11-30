@@ -14,7 +14,10 @@ use octoii_ai::models::Models;
 use octoii_client::PeerTunnelConfig;
 use octoii_core::{
     agent::{AgentMachine, AgentToolPolicy, TurnInterceptor},
-    catalog::{ThreadSummary, mcp_key, workspace_key},
+    catalog::{
+        HarnessInstanceDescriptor, ThreadSummary, harness_instance_key, mcp_key, workspace_key,
+    },
+    driver::DriverBinding,
     extension::{LocalFuture, Registrar},
     permissions::{Bounds, Grants, Sandbox},
     schema::ThreadMeta,
@@ -29,11 +32,13 @@ use tokio::sync::Mutex;
 
 use crate::{
     Error, ExecutorHandle, LocalProfile, Result,
+    harness::{ExternalDriver, HarnessHost},
     runner::{ThreadRunner, selector},
+    secret_service::{ProfileSecrets, SecretGrants},
     session::{OpenThread, WorkInspection, inspect_work, state},
     spi::{
         GracefulDrain, ObservedMetrics, OctoiiNative, ProcessSupervisor, RemoteCommandPolicy,
-        RuntimeObserver,
+        RuntimeObserver, StepDriver,
     },
 };
 
@@ -95,6 +100,19 @@ pub trait ExecutionHost {
     fn turn_interceptor(&self) -> Option<Box<dyn TurnInterceptor>> {
         None
     }
+
+    fn supports_external_harnesses(&self) -> bool {
+        false
+    }
+
+    fn harness<'a>(
+        &'a self,
+        _profile: &'a LocalProfile,
+        _metadata: &'a ThreadMeta,
+        _descriptor: &'a HarnessInstanceDescriptor,
+    ) -> LocalFuture<'a, Rc<dyn HarnessHost>> {
+        Box::pin(async { Err("this host cannot run the bound driver".into()) })
+    }
 }
 pub struct Node {
     profile: Rc<LocalProfile>,
@@ -103,6 +121,7 @@ pub struct Node {
     turns: RefCell<BTreeMap<String, Weak<Mutex<()>>>>,
     sessions: sessions::Sessions,
     pending_proposals: RefCell<BTreeSet<ScopeId>>,
+    secret_grants: Rc<SecretGrants>,
     hub: Option<crate::HubClient>,
     host: Rc<dyn ExecutionHost>,
     models: Option<Arc<Models>>,
@@ -119,6 +138,7 @@ impl Node {
             turns: RefCell::default(),
             sessions,
             pending_proposals: RefCell::default(),
+            secret_grants: Rc::default(),
             hub: None,
             host,
             models: None,
@@ -242,11 +262,33 @@ impl Node {
         metadata: ThreadMeta,
         reviewer: Option<String>,
     ) -> Result<(AgentMachine, ThreadRunner)> {
-        if metadata.driver_binding.kind() != octoii_core::driver::DriverKind::OctoiiNative {
-            return Err(Error::InvalidService(
-                "this host cannot run the bound driver",
-            ));
-        }
+        let driver: Rc<dyn StepDriver> = match &metadata.driver_binding {
+            DriverBinding::OctoiiNative => Rc::new(OctoiiNative),
+            DriverBinding::External { instance, .. } => {
+                if instance.host != self.profile.device_id() || metadata.workspace_id.is_none() {
+                    return Err(Error::InvalidService(
+                        "external execution requires its owning host and registered workspace",
+                    ));
+                }
+                let descriptor: HarnessInstanceDescriptor = self
+                    .profile
+                    .catalog_value(harness_instance_key(instance))
+                    .await?
+                    .filter(|descriptor: &HarnessInstanceDescriptor| {
+                        descriptor.identity == *instance
+                    })
+                    .ok_or(Error::InvalidService(
+                        "external account instance is unavailable",
+                    ))?;
+                Rc::new(ExternalDriver::new(
+                    self.host
+                        .harness(&self.profile, &metadata, &descriptor)
+                        .await
+                        .map_err(Error::Extension)?,
+                    &descriptor,
+                ))
+            }
+        };
         let mut registrar = Registrar::default();
         self.host
             .register(Rc::clone(&self.profile), &metadata, &mut registrar)
@@ -303,6 +345,17 @@ impl Node {
             Rc::clone(&self.profile),
             thread.scope.id(),
             metadata.clone(),
+            Some(Rc::clone(&self.host)),
+        )))
+        .with_workspace_host(Rc::new(crate::workspace_tools::ProfileWorkspaces::new(
+            Rc::clone(&self.profile),
+            metadata.workspace_id.clone(),
+        )))
+        .with_secret_host(Rc::new(ProfileSecrets::new(
+            Rc::clone(&self.profile),
+            Rc::clone(&self.secret_grants),
+            thread.scope.id(),
+            &metadata.driver_binding,
         )));
         let tools = if let Some(executor) = workspace.unrestricted_executor {
             tools.with_unrestricted_executor(executor)
@@ -345,13 +398,14 @@ impl Node {
             workspace_checkout: binding.map(|(_, checkout)| checkout),
             remote_host,
             blobs: tools.blob_stager(),
+            script_residency: tools.script_residency(),
             registrar: Rc::new(registrar),
             live: thread.live.clone(),
             hub: self.hub.clone(),
             models: self.models.clone(),
             openrouter_catalogue: Rc::default(),
             reviewer,
-            driver: Rc::new(OctoiiNative),
+            driver,
         };
         let approvals_profile = Rc::clone(&self.profile);
         let scope = thread.scope.id();
@@ -547,8 +601,8 @@ pub(crate) mod tests {
     use octoii_client::{NewThread, TurnOutcome};
     use octoii_core::{
         agent::{
-            AgentPhase, ApprovalDecision, ApprovalResolution, InboxItem, MessagePart,
-            ScriptCheckpoint, ThreadEvent, UserMessage, script_key,
+            AgentPhase, ApprovalDecision, InboxItem, MessagePart, ScriptCheckpoint, ThreadEvent,
+            UserMessage, script_key,
         },
         llm::{Credential, CredentialStore, Credentials, MockTransport, Transport},
         permissions::Mode,
@@ -852,15 +906,8 @@ pub(crate) mod tests {
                 ThreadWork::Idle
             );
 
-            let intent = ApprovalIntent::new(
-                &approval,
-                ApprovalResolution {
-                    id: approval.id.clone(),
-                    decision: ApprovalDecision::Approve,
-                    answer: None,
-                },
-            )
-            .unwrap();
+            let intent =
+                ApprovalIntent::respond(&approval, ApprovalDecision::Approve, None).unwrap();
             let sender = Rc::new(Node::new(
                 sender,
                 NodeConfig::default(),

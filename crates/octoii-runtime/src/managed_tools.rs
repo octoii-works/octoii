@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, future::poll_fn, path::Path, time::Duration};
 use bytes::Bytes;
 use octoii_core::{
     agent::{
-        ApprovalDecision, ApprovalKind, ApprovalRequest, ManagedToolApproval, ToolEffectInput,
+        ApprovalIntent, ApprovalKind, ApprovalRequest, ManagedToolApproval, ToolEffectInput,
         ToolEffectOutput, ViewMutation,
     },
     routing::DeviceSelector,
@@ -67,19 +67,20 @@ pub(crate) async fn approvals(
     lease: Lease,
     now_ms: u64,
     pending: &ApprovalRequest,
-    decision: ApprovalDecision,
+    intent: &ApprovalIntent,
 ) -> Result<BTreeMap<String, ManagedToolApproval>> {
     let ApprovalKind::ToolCalls(calls) = &pending.kind else {
         return Ok(BTreeMap::new());
     };
-    if decision == ApprovalDecision::Deny {
-        return Ok(BTreeMap::new());
-    }
     let mut proofs = BTreeMap::new();
-    for input in calls
-        .iter()
-        .filter(|input| matches!(input.call.name.as_str(), SHELL_TOOL | TERMINAL_TOOL))
-    {
+    for input in calls {
+        if !matches!(input.call.name.as_str(), SHELL_TOOL | TERMINAL_TOOL)
+            || !intent
+                .tool_decision(&input.call.id)
+                .is_some_and(|decision| decision.approves())
+        {
+            continue;
+        }
         let DeviceSelector::WorkspaceHost(project) = &input.selector else {
             continue;
         };

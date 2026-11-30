@@ -493,7 +493,7 @@ mod tests {
     const SIZE: PtySize = PtySize { rows: 20, cols: 80 };
 
     fn target(workspace: &str) -> ExecTarget {
-        ExecTarget::new(SCOPE, workspace.into(), Mode::FullAccess).unwrap()
+        ExecTarget::new(SCOPE, "thread".into(), workspace.into(), Mode::FullAccess).unwrap()
     }
 
     struct Workspace(PathBuf, DeviceId);
@@ -505,7 +505,10 @@ mod tests {
             target: &'a ExecTarget,
         ) -> BoxFuture<'a, Result<AvailableWorkspace>> {
             Box::pin(async move {
-                if target.workspace() != WORKSPACE || target.scope() != SCOPE {
+                if target.thread() != "thread"
+                    || target.workspace() != WORKSPACE
+                    || target.scope() != SCOPE
+                {
                     return Err(SandboxError::Invalid("workspace is not registered"));
                 }
                 let paths = PathPolicy::new([self.0.clone()])?;
@@ -1081,6 +1084,24 @@ mod tests {
             matches!(error, Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
         );
 
+        let forged = ExecTarget::new(
+            SCOPE,
+            "other-thread".into(),
+            WORKSPACE.into(),
+            Mode::FullAccess,
+        )
+        .unwrap();
+        let error = RemoteExecutor::connect_tunnel(
+            &fixture.client,
+            fixture.host.addr(),
+            forged,
+            SigningKey::from_bytes(&[4; 32]),
+        )
+        .await;
+        assert!(
+            matches!(error, Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+
         for seed in [[5; 32], [6; 32]] {
             let peer = Tunnel::builder(Keypair::from_bytes(seed))
                 .without_ice()
@@ -1142,12 +1163,7 @@ mod tests {
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
         stream
-            .send(
-                ExecTarget::new(SCOPE, WORKSPACE.into(), Mode::FullAccess)
-                    .unwrap()
-                    .encode()
-                    .unwrap(),
-            )
+            .send(target(WORKSPACE).encode().unwrap())
             .await
             .unwrap();
         assert!(matches!(

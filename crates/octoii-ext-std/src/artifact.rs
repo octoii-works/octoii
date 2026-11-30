@@ -5,14 +5,14 @@ use std::rc::Rc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use octoii_core::agent::ArtifactMutation;
-use octoii_core::schema::{ARTIFACT_INDEX, artifact_key};
-use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
+use octoii_core::view::{ArtifactEntry, ArtifactManifest, ViewPayload, ViewTarget};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
 };
+use octoii_core::{memory::TextEdit, schema::artifact_key};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
@@ -23,14 +23,25 @@ use crate::{
     storage::{BlobStager, StagedBlobs},
 };
 use crate::{
-    effect_resource_id, present_view,
+    effect_resource_id,
+    memory::text_edit_schema,
+    present_view,
     storage::{Storage, StorageSnapshot},
-    tool_schema::{action, array, integer, native, text, variants},
+    tool_schema::{array, integer, native, object, text},
     with_result,
     workspace::ConfinedWorkspace,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum ArtifactOperation {
+    Create,
+    Read,
+    Edit,
+    Update,
+}
+
 pub(crate) struct ArtifactTool<E> {
+    pub(crate) operation: ArtifactOperation,
     pub(crate) workspace: Rc<ConfinedWorkspace<E>>,
     pub(crate) storage: Rc<dyn Storage>,
     pub(crate) blobs: Rc<BlobStager>,
@@ -38,41 +49,62 @@ pub(crate) struct ArtifactTool<E> {
 
 impl<E: Executor> Tool for ArtifactTool<E> {
     fn declaration(&self) -> ToolDeclaration {
-        native(
-            "artifact",
-            ToolExposure::Platform,
-            ToolInvocation::Both,
-            "Publish, update, or read immutable artifact files stored as Siphon blobs.",
-            variants(vec![
-                action(
-                    "create",
+        let (name, description, schema) = match self.operation {
+            ArtifactOperation::Create => (
+                "artifact.create",
+                "Publish immutable files as a new Siphon artifact.",
+                object(
                     json!({ "title": text(), "files": named_strings(), "local_files": named_strings() }),
                     &["title"],
                 ),
-                action(
-                    "update",
-                    json!({ "id": text(), "title": text(), "files": named_strings(), "local_files": named_strings(), "remove": array(text()) }),
-                    &["id"],
-                ),
-                action(
-                    "read",
+            ),
+            ArtifactOperation::Read => (
+                "artifact.read",
+                "Read an artifact manifest or a range of an immutable artifact file.",
+                object(
                     json!({ "id": text(), "path": text(), "offset": integer(), "limit": integer() }),
                     &["id"],
                 ),
-                action("list", json!({}), &[]),
-            ]),
+            ),
+            ArtifactOperation::Edit => (
+                "artifact.edit",
+                "Edit a UTF-8 artifact file and publish a new immutable revision. Patch ranges use UTF-8 byte offsets.",
+                object(
+                    json!({ "id": text(), "path": text(), "expected_rev":integer(), "operation":text_edit_schema() }),
+                    &["id", "path", "operation"],
+                ),
+            ),
+            ArtifactOperation::Update => (
+                "artifact.update",
+                "Add, remove, or replace files in an existing artifact.",
+                object(
+                    json!({ "id": text(), "title": text(), "expected_rev":integer(), "files": named_strings(), "local_files": named_strings(), "remove": array(text()) }),
+                    &["id"],
+                ),
+            ),
+        };
+        native(
+            name,
+            ToolExposure::Platform,
+            ToolInvocation::Script,
+            description,
+            schema,
         )
     }
     fn access(&self) -> ToolAccess {
-        ToolAccess::All
+        match self.operation {
+            ArtifactOperation::Read => ToolAccess::All,
+            _ => ToolAccess::Working,
+        }
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
-        Ok(
-            match args::<ArtifactArgs>(arguments.clone()).map_err(|error| error.to_string())? {
-                ArtifactArgs::Read { .. } | ArtifactArgs::List => Effect::Reads,
-                ArtifactArgs::Create { .. } | ArtifactArgs::Update { .. } => Effect::Calls,
-            },
-        )
+        match self.operation {
+            ArtifactOperation::Create => args::<Create>(arguments.clone()).map(|_| Effect::Calls),
+            ArtifactOperation::Read => args::<Read>(arguments.clone()).map(|_| Effect::Reads),
+            ArtifactOperation::Edit => args::<Edit>(arguments.clone()).map(|_| Effect::Calls),
+            ArtifactOperation::Update => args::<Update>(arguments.clone()).map(|_| Effect::Calls),
+        }
+        .map_err(|error| error.to_string())
     }
     fn exec<'a>(
         &'a self,
@@ -93,32 +125,45 @@ const MAX_BUNDLE: usize = 32 * 1024 * 1024;
 const MAX_READ: usize = 256 * 1024;
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum ArtifactArgs {
-    Create {
-        title: String,
-        #[serde(default)]
-        files: BTreeMap<String, String>,
-        #[serde(default)]
-        local_files: BTreeMap<String, PathBuf>,
-    },
-    Update {
-        id: String,
-        title: Option<String>,
-        #[serde(default)]
-        files: BTreeMap<String, String>,
-        #[serde(default)]
-        local_files: BTreeMap<String, PathBuf>,
-        #[serde(default)]
-        remove: Vec<String>,
-    },
-    Read {
-        id: String,
-        path: Option<String>,
-        offset: Option<u64>,
-        limit: Option<usize>,
-    },
-    List,
+#[serde(deny_unknown_fields)]
+struct Create {
+    title: String,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    local_files: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    id: String,
+    path: Option<String>,
+    offset: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    id: String,
+    path: String,
+    expected_rev: Option<u64>,
+    operation: TextEdit,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Update {
+    id: String,
+    title: Option<String>,
+    expected_rev: Option<u64>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    local_files: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    remove: Vec<String>,
 }
 
 impl<E: Executor> ArtifactTool<E> {
@@ -129,36 +174,51 @@ impl<E: Executor> ArtifactTool<E> {
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {
         let storage = self.storage.snapshot().await?;
-        match args(arguments)? {
-            ArtifactArgs::Create {
-                title,
-                files,
-                local_files,
-            } => {
-                let id = effect_resource_id("artifact", effect_id);
-                let manifest = ArtifactManifest {
-                    id,
+        let storage = storage.as_ref();
+        match self.operation {
+            ArtifactOperation::Create => {
+                let Create {
                     title,
-                    files: BTreeMap::new(),
-                };
-                self.publish_artifact(
-                    manifest,
                     files,
                     local_files,
-                    storage.as_ref(),
-                    effect_id,
+                } = args(arguments)?;
+                let manifest = self
+                    .prepare_artifact(
+                        ArtifactManifest {
+                            id: effect_resource_id("artifact", effect_id),
+                            title,
+                            revision: 1,
+                            files: BTreeMap::new(),
+                        },
+                        files,
+                        local_files,
+                        storage,
+                    )
+                    .await?;
+                let view = present_view(
                     output,
-                )
-                .await
+                    effect_resource_id("view", effect_id),
+                    manifest.title.clone(),
+                    ViewPayload::Target(ViewTarget::Artifact {
+                        artifact_id: manifest.id.clone(),
+                        path: None,
+                    }),
+                );
+                let result = json!({ "id": manifest.id, "view_id": view.id, "revision": manifest.revision, "files": manifest.files });
+                output.artifacts.push(ArtifactMutation::Put(manifest));
+                Ok(result)
             }
-            ArtifactArgs::Update {
-                id,
-                title,
-                files,
-                local_files,
-                remove,
-            } => {
-                let mut manifest = artifact_manifest(storage.as_ref(), &id).await?;
+            ArtifactOperation::Update => {
+                let Update {
+                    id,
+                    title,
+                    expected_rev,
+                    files,
+                    local_files,
+                    remove,
+                } = args(arguments)?;
+                let mut manifest = artifact_manifest(storage, &id).await?;
+                let base_rev = advance_revision(&mut manifest, expected_rev)?;
                 if let Some(title) = title {
                     manifest.title = title;
                 }
@@ -168,23 +228,66 @@ impl<E: Executor> ArtifactTool<E> {
                         return Err(Error::Missing("removed artifact file"));
                     }
                 }
-                self.publish_artifact(
-                    manifest,
-                    files,
-                    local_files,
-                    storage.as_ref(),
-                    effect_id,
-                    output,
-                )
-                .await
+                let manifest = self
+                    .prepare_artifact(manifest, files, local_files, storage)
+                    .await?;
+                Ok(updated_artifact(output, manifest, base_rev))
             }
-            ArtifactArgs::Read {
-                id,
-                path,
-                offset,
-                limit,
-            } => {
-                let manifest = artifact_manifest(storage.as_ref(), &id).await?;
+            ArtifactOperation::Edit => {
+                let Edit {
+                    id,
+                    path,
+                    expected_rev,
+                    operation,
+                } = args(arguments)?;
+                let mut manifest = artifact_manifest(storage, &id).await?;
+                let base_rev = advance_revision(&mut manifest, expected_rev)?;
+                let file = manifest
+                    .files
+                    .get(&path)
+                    .ok_or(Error::Missing("artifact file"))?;
+                let size = usize::try_from(file.size)
+                    .ok()
+                    .filter(|size| *size <= MAX_FILE)
+                    .ok_or_else(|| Error::invalid("artifact file exceeds 16 MiB"))?;
+                let bytes = storage.load_blob(&file.blob, 0, size).await?;
+                if bytes.len() != size {
+                    return Err(Error::invalid(
+                        "artifact file length does not match its manifest",
+                    ));
+                }
+                let mut body = String::from_utf8(bytes.to_vec())
+                    .map_err(|_| Error::invalid("artifact file is not UTF-8"))?;
+                operation.apply(&mut body).map_err(Error::invalid)?;
+                let mut remaining = MAX_BUNDLE as u64;
+                for (name, entry) in &manifest.files {
+                    if name != &path {
+                        remaining = remaining
+                            .checked_sub(entry.size)
+                            .ok_or_else(|| Error::invalid("artifact exceeds 32 MiB"))?;
+                    }
+                }
+                charge(&mut remaining, body.len())?;
+                let (blob, pin) = storage.save_blob(body.as_bytes()).await?;
+                let mut staged = StagedBlobs::default();
+                staged.retain(blob.clone(), pin);
+                self.blobs.retain(staged);
+                let file = manifest
+                    .files
+                    .get_mut(&path)
+                    .expect("existing file was loaded");
+                file.size = body.len() as u64;
+                file.blob = blob;
+                Ok(updated_artifact(output, manifest, base_rev))
+            }
+            ArtifactOperation::Read => {
+                let Read {
+                    id,
+                    path,
+                    offset,
+                    limit,
+                } = args(arguments)?;
+                let manifest = artifact_manifest(storage, &id).await?;
                 if let Some(path) = path {
                     let file = manifest
                         .files
@@ -197,7 +300,7 @@ impl<E: Executor> ArtifactTool<E> {
                     let limit = limit.unwrap_or(MAX_READ).clamp(1, MAX_READ);
                     let bytes = storage.load_blob(&file.blob, offset, limit).await?;
                     return Ok(json!({
-                        "id": id, "path": path, "file": file, "offset": offset,
+                        "id": id, "path": path, "revision": manifest.revision, "file": file, "offset": offset,
                         "next_offset": offset.saturating_add(bytes.len() as u64).min(file.size),
                         "base64": STANDARD.encode(bytes),
                     }));
@@ -209,23 +312,16 @@ impl<E: Executor> ArtifactTool<E> {
                 }
                 Ok(serde_json::to_value(manifest)?)
             }
-            ArtifactArgs::List => {
-                let index: ArtifactIndex =
-                    storage.record(ARTIFACT_INDEX).await?.unwrap_or_default();
-                Ok(serde_json::to_value(index)?)
-            }
         }
     }
 
-    async fn publish_artifact(
+    async fn prepare_artifact(
         &self,
         mut manifest: ArtifactManifest,
         files: BTreeMap<String, String>,
         local_files: BTreeMap<String, PathBuf>,
         storage: &dyn StorageSnapshot,
-        effect_id: EffectId,
-        output: &mut ToolEffectOutput,
-    ) -> Result<Value> {
+    ) -> Result<ArtifactManifest> {
         if manifest.title.trim().is_empty() || manifest.title.len() > 512 {
             return Err(Error::invalid(
                 "artifact title must be nonempty and at most 512 bytes",
@@ -292,21 +388,37 @@ impl<E: Executor> ArtifactTool<E> {
             );
         }
         self.blobs.retain(staged);
-        let id = manifest.id.clone();
-        let view = present_view(
-            output,
-            effect_resource_id("view", effect_id),
-            manifest.title.clone(),
-            ViewPayload::Target(ViewTarget::Artifact {
-                artifact_id: id.clone(),
-                path: None,
-            }),
-        );
-        let result = json!({ "id": id, "view_id": view.id, "files": manifest.files });
-        output.artifacts.push(ArtifactMutation::Put(manifest));
-        Ok(result)
+        Ok(manifest)
     }
 }
+
+fn advance_revision(manifest: &mut ArtifactManifest, expected_rev: Option<u64>) -> Result<u64> {
+    let current = manifest.revision;
+    if let Some(expected) = expected_rev
+        && expected != current
+    {
+        return Err(Error::RevisionConflict(current));
+    }
+    manifest.revision = current
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("artifact revision exhausted"))?;
+    Ok(current)
+}
+
+fn updated_artifact(
+    output: &mut ToolEffectOutput,
+    manifest: ArtifactManifest,
+    base_rev: u64,
+) -> Value {
+    let result =
+        json!({ "id": manifest.id, "revision": manifest.revision, "files": manifest.files });
+    output.artifacts.push(ArtifactMutation::Update {
+        manifest,
+        expected_rev: base_rev,
+    });
+    result
+}
+
 async fn artifact_manifest(storage: &dyn StorageSnapshot, id: &str) -> Result<ArtifactManifest> {
     storage
         .record(&artifact_key(id))

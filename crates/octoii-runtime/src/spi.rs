@@ -5,6 +5,7 @@ use std::{cell::Cell, future::Future, pin::Pin};
 use bytes::Bytes;
 use octoii_core::{
     agent::{ActDecision, LlmTurnInput, TurnInterceptor},
+    harness::HarnessDispatch,
     permissions::{Effect, Mode},
     schema::Audience,
 };
@@ -15,9 +16,18 @@ use crate::{Result, runner::ThreadRunner};
 
 pub(crate) trait StepDriver {
     fn reason<'a>(&'a self, runner: &'a ThreadRunner, input: LlmTurnInput) -> ReasonFuture<'a>;
+
+    fn harness<'a>(
+        &'a self,
+        _: &'a ThreadRunner,
+        _: siphon_durable::EffectId,
+        _: HarnessDispatch,
+    ) -> ReasonFuture<'a> {
+        Box::pin(async { Err(crate::Error::UnsupportedTarget) })
+    }
 }
 
-type ReasonFuture<'a> = Pin<Box<dyn Future<Output = Result<Bytes>> + 'a>>;
+pub(crate) type ReasonFuture<'a> = Pin<Box<dyn Future<Output = Result<Bytes>> + 'a>>;
 
 pub(crate) struct RemoteCommandPolicy(pub(crate) Option<Box<dyn TurnInterceptor>>);
 

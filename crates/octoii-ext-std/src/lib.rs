@@ -10,6 +10,7 @@ pub mod memory;
 mod process;
 mod question;
 mod script;
+mod secret;
 mod services;
 mod shell;
 mod storage;
@@ -21,18 +22,23 @@ mod watch;
 mod web_fetch;
 pub mod web_search;
 mod workspace;
+mod workspace_tools;
 
 pub use base::BaseExtension;
+pub use delegate::HandoffProfile;
 pub use git::GitExtension;
 pub use image_input::prepare_image;
-pub use memory::MemoryHost;
+pub use memory::{MemoryChange, MemoryHost, MemoryOutcome};
 pub use process::{
     ManagedProcessControl, OUTPUT_CREDIT, managed_process_control, managed_shell_launch,
     managed_shell_output, managed_status_json, managed_terminal_launch, write_terminal_input,
 };
+pub use script::{ScriptResidency, ScriptStepping};
+pub use secret::{IssuedSecretRef, SecretConsumer, SecretHost};
 pub use services::ToolServices;
 pub use storage::{BlobLoader, BlobStager};
-pub use thread::ThreadHost;
+pub use thread::{ChildDispatch, ThreadHost, ThreadWait};
+pub use workspace_tools::{WorkspaceHost, WorkspacePatch, WorkspaceRequest, WorktreeAction};
 
 use octoii_core::{
     agent::{ToolEffectOutput, ViewMutation},
@@ -50,8 +56,12 @@ pub enum Error {
     Invalid(String),
     #[error("tool access denied: {0}")]
     Denied(String),
+    #[error("artifact revision has changed to {0}")]
+    RevisionConflict(u64),
     #[error("missing {0}")]
     Missing(&'static str),
+    #[error("transport ended without a confirmed tool outcome")]
+    OutcomeUnknown,
     #[error("{0}")]
     External(String),
     #[error(transparent)]
@@ -91,9 +101,23 @@ fn with_result(mut output: ToolEffectOutput, result: Result<Value>) -> ToolEffec
 }
 
 fn tool_error(error: Error) -> ToolEffectOutput {
+    let status = if matches!(error, Error::OutcomeUnknown) {
+        octoii_core::agent::ToolEffectStatus::Unknown
+    } else {
+        octoii_core::agent::ToolEffectStatus::Confirmed
+    };
+    let result = match error {
+        Error::OutcomeUnknown => json!({"error":error.to_string(),"status":"unknown"}),
+        Error::RevisionConflict(current_rev) => {
+            json!({"error":error.to_string(),"code":"revision_conflict","current_rev":current_rev})
+        }
+        Error::Invalid(_) => json!({"error":error.to_string(),"code":"invalid_arguments"}),
+        _ => json!({"error":error.to_string()}),
+    };
     ToolEffectOutput {
         is_error: true,
-        result: json!({"error":error.to_string()}),
+        status,
+        result,
         ..Default::default()
     }
 }
@@ -131,8 +155,8 @@ mod tests {
     use octoii_core::schema::{artifact_key, encode, event_key};
     use octoii_core::{
         agent::{
-            ArtifactMutation, Invocation, ScriptCheckpoint, SettledBatch, SettledCall, ThreadEvent,
-            ToolEffectInput, script_key,
+            ArtifactMutation, Invocation, ScriptAction, ScriptCheckpoint, SettledBatch,
+            SettledCall, ThreadEvent, ToolEffectInput, script_key,
         },
         declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation},
         extension::{Extension, ExtensionRegistrar, LocalFuture, Registrar, Tool},
@@ -234,12 +258,20 @@ mod tests {
             selector: DeviceSelector::Local,
             caller: ToolCaller::OctoiiNative,
             mode: Mode::Default,
+            approval_requirement: None,
             managed_approval: None,
+            approval: None,
+            idempotency: None,
             invocation: Invocation::Direct,
             writes: octoii_core::permissions::Writes::Workspace,
             audience,
             workspace_id: None,
         }
+    }
+
+    fn in_script(mut input: ToolEffectInput) -> ToolEffectInput {
+        input.invocation = Invocation::Script;
+        input
     }
 
     #[tokio::test]
@@ -254,15 +286,14 @@ mod tests {
         std::fs::write(&source, binary).unwrap();
         let input = test_input(
             Audience::Root,
-            "artifact",
+            "artifact.create",
             json!({
-                "action": "create",
                 "title": "Example artifact",
                 "files": { "README.md": "# Example" },
                 "local_files": { "archive.zip": "source.zip" },
             }),
         );
-        let output = tools.run(EffectId([1; 16]), input).await;
+        let output = tools.run(EffectId([1; 16]), in_script(input)).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(output.views.len(), 1);
         let [ArtifactMutation::Put(manifest)] = output.artifacts.as_slice() else {
@@ -298,12 +329,12 @@ mod tests {
 
         let input = test_input(
             Audience::Explorer,
-            "artifact",
+            "artifact.read",
             json!({
-                "action": "read", "id": manifest.id, "path": "archive.zip",
+                "id": manifest.id, "path": "archive.zip",
             }),
         );
-        let output = tools.run(EffectId([2; 16]), input).await;
+        let output = tools.run(EffectId([2; 16]), in_script(input)).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(
             STANDARD
@@ -311,6 +342,105 @@ mod tests {
                 .unwrap(),
             binary
         );
+    }
+
+    #[tokio::test]
+    async fn artifact_edits_only_stage_the_changed_file_and_reject_stale_revisions() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use octoii_core::view::ArtifactManifest;
+
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
+        let invoke = |name, arguments| in_script(test_input(Audience::Working, name, arguments));
+        let created = tools
+            .run(
+                EffectId([10; 16]),
+                invoke(
+                    "artifact.create",
+                    json!({
+                        "title":"Published", "files":{"notes.txt":"prior","readme.txt":"unchanged"}
+                    }),
+                ),
+            )
+            .await;
+        let [ArtifactMutation::Put(initial)] = created.artifacts.as_slice() else {
+            panic!("create output: {}", created.result);
+        };
+        let publish = |manifest: &ArtifactManifest, time_ms| {
+            let scope = scope.clone();
+            let key = artifact_key(&manifest.id);
+            let value = encode(manifest).unwrap();
+            async move {
+                let mut tx = scope.begin().await.unwrap();
+                tx.put(key, value).unwrap();
+                scope
+                    .commit(
+                        tx,
+                        HlcTimestamp {
+                            physical_ms: time_ms,
+                            logical: 0,
+                            node_id: 0,
+                        },
+                        Durability::FullSync,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        publish(initial, 1_000).await;
+        tools.blobs.release_published_blobs();
+
+        let edit = json!({"id":initial.id,"path":"notes.txt","expected_rev":1,"operation":{"kind":"replace","old":"prior","new":"current"}});
+        let updated = tools
+            .run(EffectId([11; 16]), invoke("artifact.edit", edit.clone()))
+            .await;
+        let [
+            ArtifactMutation::Update {
+                manifest: next,
+                expected_rev: 1,
+            },
+        ] = updated.artifacts.as_slice()
+        else {
+            panic!("edit output: {}", updated.result);
+        };
+        assert_eq!(next.revision, 2);
+        assert_eq!(next.files["readme.txt"], initial.files["readme.txt"]);
+        assert_ne!(
+            next.files["notes.txt"].blob,
+            initial.files["notes.txt"].blob
+        );
+        assert!(updated.views.is_empty());
+        assert_eq!(
+            tools.blobs.staged_blobs(),
+            [next.files["notes.txt"].blob.clone()]
+        );
+        publish(next, 1_001).await;
+
+        let conflict = tools
+            .run(EffectId([12; 16]), invoke("artifact.edit", edit))
+            .await;
+        assert!(conflict.is_error);
+        assert_eq!(conflict.result["current_rev"], 2);
+        assert!(conflict.artifacts.is_empty());
+        let current = tools
+            .run(
+                EffectId([13; 16]),
+                invoke("artifact.read", json!({"id":initial.id,"path":"notes.txt"})),
+            )
+            .await;
+        assert_eq!(
+            STANDARD
+                .decode(current.result["base64"].as_str().unwrap())
+                .unwrap(),
+            b"current"
+        );
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let previous = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
+            .read_range(&initial.files["notes.txt"].blob, 0, 5)
+            .await
+            .unwrap();
+        assert_eq!(previous.as_ref(), b"prior");
     }
 
     #[tokio::test]
@@ -335,8 +465,11 @@ mod tests {
             .await;
         assert!(!yielded.is_error, "{}", yielded.result);
         let script = yielded.script.unwrap();
-        assert_eq!(script.calls.len(), 1);
-        assert_eq!(script.calls[0].function, "fs.write");
+        let ScriptAction::Wait(calls) = script.action else {
+            panic!("expected script call")
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function, "fs.write");
         assert_eq!(script.checkpoint.unwrap().began_ms, 1000);
         assert!(!temp.path().join("created.txt").exists());
     }
@@ -409,13 +542,26 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        checkpoint.batches.push(SettledBatch {
-            time_ms,
-            settlements: vec![SettledCall {
-                call_id,
-                result_seq,
-            }],
-        });
+        let batch_seq = result_seq + 1_000;
+        tx.put(
+            event_key(batch_seq),
+            encode(&ThreadEvent::ScriptSettlementBatch {
+                outer_call_id: "call".into(),
+                generation: checkpoint.generation,
+                previous: checkpoint.history.latest,
+                batch: SettledBatch {
+                    time_ms,
+                    settlements: vec![SettledCall {
+                        call_id,
+                        result_seq,
+                    }],
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        checkpoint.history.batches += 1;
+        checkpoint.history.latest = Some(batch_seq);
         tx.put(script_key("call"), encode(checkpoint).unwrap())
             .unwrap();
         scope
@@ -469,21 +615,24 @@ mod tests {
             .await;
         assert!(!initial.is_error, "{}", initial.result);
         let initial = initial.script.unwrap();
+        let ScriptAction::Wait(initial_calls) = initial.action else {
+            panic!("expected pending calls")
+        };
         assert_eq!(
-            initial.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            initial_calls.iter().map(|call| call.id).collect::<Vec<_>>(),
             [1, 2]
         );
-        assert_eq!(initial.calls[0].function, "host_probe.read");
+        assert_eq!(initial_calls[0].function, "host_probe.read");
         assert_eq!(calls.get(), 0);
         let mut checkpoint = initial.checkpoint.unwrap();
-        assert!(checkpoint.batches.is_empty());
+        assert_eq!(checkpoint.history.batches, 0);
         assert!(encode(&checkpoint).unwrap().len() < 1024);
         assert_eq!(tools.blobs.staged_blobs().len(), 2);
 
         let mut first = test_input(
             Audience::Explorer,
-            &initial.calls[0].function,
-            initial.calls[0].arguments.clone(),
+            &initial_calls[0].function,
+            initial_calls[0].arguments.clone(),
         );
         first.invocation = Invocation::Script;
         let first = tools.run(EffectId([2; 16]), first).await;
@@ -491,33 +640,44 @@ mod tests {
         publish_settlement(&scope, &mut checkpoint, 1, 10, 2000, first).await;
         tools.blobs.release_published_blobs();
 
-        // Replay against the saved catalog after the host contribution changes.
-        let tools = RegisteredTools::new(&services);
+        // The cold path starts from the frozen catalog after the host contribution changes.
+        let cold_services =
+            test_services(&temp, scope.clone()).with_script_stepping(ScriptStepping::ColdReplay);
+        let cold = RegisteredTools::new(&cold_services);
         let input = test_input(Audience::Explorer, "execute", Value::Null);
         let resumed = tools.run(EffectId([3; 16]), input.clone()).await;
+        let oracle = cold.run(EffectId([3; 16]), input.clone()).await;
+        assert_eq!(encode(&resumed).unwrap(), encode(&oracle).unwrap());
         assert!(!resumed.is_error, "{}", resumed.result);
         let resumed = resumed.script.unwrap();
         assert!(resumed.checkpoint.is_none());
+        let ScriptAction::Wait(resumed_calls) = resumed.action else {
+            panic!("expected a new call")
+        };
         assert_eq!(
-            resumed.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
-            [2, 3]
+            resumed_calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            [3]
         );
         assert_eq!(
-            resumed.calls[1].arguments,
+            resumed_calls[0].arguments,
             json!({"value":"third","before":1000,"after":2000})
         );
 
-        let third = tool_result(Ok(resumed.calls[1].arguments.clone()));
+        let third = tool_result(Ok(resumed_calls[0].arguments.clone()));
         publish_settlement(&scope, &mut checkpoint, 3, 11, 3000, third).await;
         let resumed = tools.run(EffectId([4; 16]), input.clone()).await;
+        let oracle = cold.run(EffectId([4; 16]), input.clone()).await;
+        assert_eq!(encode(&resumed).unwrap(), encode(&oracle).unwrap());
         assert!(!resumed.is_error, "{}", resumed.result);
-        let resumed = resumed.script.unwrap();
-        assert_eq!(resumed.calls.len(), 1);
-        assert_eq!(resumed.calls[0].id, 2);
+        assert!(
+            matches!(resumed.script.unwrap().action, ScriptAction::Wait(calls) if calls.is_empty())
+        );
 
         let denied = tool_error(Error::Denied("denied by approval".into()));
         publish_settlement(&scope, &mut checkpoint, 2, 12, 4000, denied).await;
-        let finished = tools.run(EffectId([5; 16]), input).await;
+        let finished = tools.run(EffectId([5; 16]), input.clone()).await;
+        let oracle = cold.run(EffectId([5; 16]), input).await;
+        assert_eq!(encode(&finished).unwrap(), encode(&oracle).unwrap());
         assert!(!finished.is_error, "{}", finished.result);
         assert_eq!(
             finished.result["return"],
@@ -529,8 +689,13 @@ mod tests {
                 "host_probe.read"
             ]),
         );
-        assert!(finished.script.is_none());
+        assert!(matches!(
+            finished.script.unwrap().action,
+            ScriptAction::Complete
+        ));
         assert!(tools.blobs.staged_blobs().is_empty());
+        assert_eq!(services.script_residency().hot_steps.get(), 3);
+        assert_eq!(cold_services.script_residency().hot_steps.get(), 0);
     }
 
     #[tokio::test]
@@ -560,7 +725,10 @@ mod tests {
                 "{}",
                 output.result
             );
-            assert!(output.script.is_none());
+            assert!(matches!(
+                output.script.unwrap().action,
+                ScriptAction::Complete
+            ));
             assert!(tools.blobs.staged_blobs().is_empty());
         }
     }
@@ -602,8 +770,11 @@ mod tests {
         let output = tools.run(EffectId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
-        assert_eq!(yielded.calls[0].function, "format.display-name");
-        assert_eq!(yielded.calls[0].arguments["name"], "format.display-name");
+        let ScriptAction::Wait(calls) = yielded.action else {
+            panic!("expected script call")
+        };
+        assert_eq!(calls[0].function, "format.display-name");
+        assert_eq!(calls[0].arguments["name"], "format.display-name");
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
             .read_range(
@@ -628,18 +799,18 @@ mod tests {
                 ("fs.edit", json!({"path":"a", "old":"b", "new":"c"})),
                 ("shell.process", json!({"action":"run", "command":"pwd"})),
                 ("shell.terminal", json!({"action":"open"})),
-                ("schedule.watch", json!({"action":"cancel", "id":"watch"})),
+                ("schedule.delete", json!({"id":"watch"})),
                 (
                     "thread.delegate",
                     json!({"title":"child", "handoff":{"narrative":"go"}}),
                 ),
                 ("thread.ask", json!({"prompt":"proceed?"})),
-                ("artifact", json!({"action":"create", "title":"example"})),
-                ("artifact", json!({"action":"update", "id":"artifact"})),
-                ("view", json!({"action":"close", "id":"view"})),
+                ("artifact.create", json!({"title":"example"})),
+                ("artifact.update", json!({"id":"artifact"})),
+                ("view.close", json!({"id":"view"})),
                 (
-                    "memory",
-                    json!({"action":"write", "id":"memo", "title":"memo", "body":"text"}),
+                    "memory.write",
+                    json!({"id":"memo", "title":"memo", "body":"text"}),
                 ),
                 (
                     "thread.send",
@@ -654,15 +825,16 @@ mod tests {
                 );
             }
             for (name, arguments) in [
-                ("artifact", json!({"action":"read","id":"artifact"})),
+                ("artifact.read", json!({"id":"artifact"})),
                 ("fs.read", json!({"path":"a"})),
-                ("view", json!({"action":"show","id":"view"})),
-                ("memory", json!({"action":"read"})),
+                ("view.read", json!({"id":"view"})),
+                ("memory.read", json!({"id":"memo"})),
             ] {
                 let mut input = test_input(Audience::Explorer, name, arguments);
                 input.invocation = invocation;
-                assert!(
+                assert_eq!(
                     tools.registrar.tool_for(&input).is_ok(),
+                    matches!(invocation, Invocation::Script) || name == "fs.read",
                     "{name} {invocation:?}"
                 );
                 input.writes = octoii_core::permissions::Writes::Anywhere;
@@ -711,7 +883,9 @@ mod tests {
         assert!(!output.is_error, "{}", output.result);
         assert!(serde_json::to_vec(&output).unwrap().len() < 48 * 1024);
         assert_eq!(output.result["resource"]["type"], "resource_link");
-        let ArtifactMutation::Put(manifest) = &output.artifacts[0];
+        let [ArtifactMutation::Put(manifest)] = output.artifacts.as_slice() else {
+            panic!("expected one result artifact");
+        };
         let file = &manifest.files["output.json"];
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
@@ -765,7 +939,10 @@ mod tests {
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
         assert!(serde_json::to_vec(&yielded.checkpoint).unwrap().len() < 4 * 1024);
-        assert_eq!(yielded.calls[0].function, "catalog.tool9");
+        let ScriptAction::Wait(calls) = yielded.action else {
+            panic!("expected script call")
+        };
+        assert_eq!(calls[0].function, "catalog.tool9");
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
             .read_range(

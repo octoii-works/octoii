@@ -72,6 +72,7 @@ pub enum ExternalBindingState {
 #[serde(rename_all = "snake_case")]
 pub enum HandoffReason {
     WorkspaceRelocated,
+    ProfileChanged,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -203,6 +204,10 @@ impl ProviderHandleChain {
 
     pub fn generation(&self) -> u64 {
         self.records.len() as u64
+    }
+
+    pub fn thread_scope(&self) -> ScopeId {
+        self.thread_scope
     }
 
     pub fn records(&self) -> &[ProviderHandleRecord] {

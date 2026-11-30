@@ -366,6 +366,8 @@ async fn before_expiry<T>(
     writer: DeviceId,
     operation: impl Future<Output = siphon_store::Result<T>>,
 ) -> siphon_store::Result<T> {
+    // Keep the coordinated transport future out of Tokio's timeout poll frame.
+    let operation = Box::pin(operation);
     let Some(lease) = lease.filter(|lease| lease.owner == writer) else {
         return operation.await;
     };

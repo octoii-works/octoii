@@ -122,6 +122,8 @@ pub(crate) fn inline_target(
             artifact::artifact_inline(app, thread, artifact_id, path.clone())
         }
         ViewTarget::Browser { page } => browser::browser_inline(page, None),
+        ViewTarget::Scene { packet } => scene(packet),
+        ViewTarget::Html { document } => browser::html_preview(b, app, document),
     }
 }
 
@@ -268,6 +270,19 @@ fn target_view(b: &mut BuildCx<'_>, owner: ViewOwner, target: ViewTarget) -> El 
         ViewTarget::Terminal { terminal: id } => terminal::terminal(b, owner, &id),
         ViewTarget::Artifact { artifact_id, path } => artifact::artifact(owner, &artifact_id, path),
         ViewTarget::Browser { page } => browser::browser(b, owner, &page),
+        ViewTarget::Scene { packet } => scene(&packet),
+        ViewTarget::Html { document } => browser::html_preview(b, owner.app, &document),
+    }
+}
+
+fn scene(packet: &str) -> El {
+    use octara::declarative::ScenePacket;
+
+    match ScenePacket::parse(packet)
+        .and_then(|packet| packet.into_view(|_| None::<fn(&mut WriteCx<'_>)>))
+    {
+        Ok(view) => col().min_w(0).child(view),
+        Err(_) => status("Scene packet could not be displayed."),
     }
 }
 
@@ -638,6 +653,8 @@ pub(crate) fn target_context(target: &ViewTarget) -> (String, ViewAnchor) {
                 }),
         ),
         ViewTarget::Browser { page } => (format!("browser:{page}"), ViewAnchor::Whole),
+        ViewTarget::Scene { .. } => ("scene".into(), ViewAnchor::Whole),
+        ViewTarget::Html { .. } => ("html-preview".into(), ViewAnchor::Whole),
         ViewTarget::Terminal { terminal } => (format!("terminal:{terminal}"), ViewAnchor::Whole),
     }
 }
@@ -651,6 +668,8 @@ pub(crate) fn target_label(target: &ViewTarget) -> String {
             .map_or(artifact_id.as_str(), basename)
             .into(),
         ViewTarget::Browser { page } => page.clone(),
+        ViewTarget::Scene { .. } => "Scene".into(),
+        ViewTarget::Html { .. } => "HTML preview".into(),
         ViewTarget::Terminal { terminal } => terminal.clone(),
     }
 }

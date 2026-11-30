@@ -253,7 +253,12 @@ impl LocalProfile {
             .ok_or(Error::InvalidService("thread metadata is missing"))?;
         let metadata: octoii_core::schema::ThreadMeta =
             octoii_core::schema::decode(metadata.as_ref())?;
-        let identity = ExecTarget::new(scope, workspace.id.clone(), metadata.mode)?;
+        let identity = ExecTarget::new(
+            scope,
+            metadata.thread_id,
+            workspace.id.clone(),
+            metadata.mode,
+        )?;
         Ok(RemoteWorkspace {
             identity,
             signer: self.sync_signer(),

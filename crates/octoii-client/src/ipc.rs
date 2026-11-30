@@ -10,7 +10,7 @@ use std::{
 };
 
 use octoii_core::{
-    agent::{ApprovalIntent, InboxItem},
+    agent::{ApprovalIntent, CodeModeOperation, CodeModeReceipt, InboxItem},
     catalog::McpConfig,
     llm::ReasoningEffort,
     permissions::Mode,
@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 9;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 10;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +135,36 @@ pub enum RuntimeOp {
     KeepCatalogAdvisory {
         id: String,
     },
+    CodeMode(#[serde(with = "value")] CodeModeRequest),
+    CreateHarnessThread(#[serde(with = "value")] NewHarnessThread),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewHarnessThread {
+    pub title: String,
+    pub model: String,
+    pub workspace: String,
+    pub mode: Mode,
+    pub descriptor: octoii_core::catalog::HarnessInstanceDescriptor,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeModeRequest {
+    pub token: String,
+    pub idempotency_key: String,
+    pub operation: CodeModeOperation,
+}
+
+#[cfg(unix)]
+pub use client::{execute_code_mode, execute_code_mode_with_progress};
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeModeProgress {
+    pub generation: u32,
+    pub event: octoii_core::agent::ScriptProgressEvent,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +179,8 @@ pub enum RuntimeReply {
     Attachment(#[serde(with = "value")] AttachmentReply),
     ToolNames(Vec<String>),
     Bytes(Vec<u8>),
+    CodeMode(#[serde(with = "value")] CodeModeReceipt),
+    CodeModeProgress(#[serde(with = "value")] CodeModeProgress),
 }
 
 impl RuntimeReply {
@@ -285,6 +317,8 @@ struct WireEnvelope {
 enum WireLiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
+    TokenReplacement(String),
+    ReasoningReplacement(String),
     ToolProgress { call_id: String, message: String },
     TerminalChunk { terminal: String, data: Vec<u8> },
     ViewTouched { id: String, revision: u64 },
@@ -297,8 +331,8 @@ mod tests {
     use crate::reactive::PeerRoute;
     use octoii_core::{
         agent::{
-            ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResolution, InboxSignal,
-            MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId, UserMessage,
+            ApprovalDecision, ApprovalKind, ApprovalRequest, InboxSignal, MessagePart,
+            QueuedMessage, QueuedMessageAction, QueuedMessageId, UserMessage,
         },
         catalog::McpTransport,
         llm::{FileRef, InputContent},
@@ -327,15 +361,9 @@ mod tests {
             },
             review_reason: None,
         };
-        let intent = ApprovalIntent::new(
-            &request,
-            ApprovalResolution {
-                id: request.id.clone(),
-                decision: ApprovalDecision::Approve,
-                answer: Some("yes".into()),
-            },
-        )
-        .unwrap();
+        let intent =
+            ApprovalIntent::respond(&request, ApprovalDecision::Approve, Some("yes".into()))
+                .unwrap();
         let expected = to_value(&intent).unwrap();
         let RuntimeOp::ResolveApproval {
             thread,
@@ -483,6 +511,8 @@ mod tests {
         for event in [
             LiveEvent::TokenDelta("hello".into()),
             LiveEvent::ReasoningDelta("thinking".into()),
+            LiveEvent::TokenReplacement("corrected".into()),
+            LiveEvent::ReasoningReplacement(String::new()),
             LiveEvent::ToolProgress {
                 call_id: "call".into(),
                 message: "working".into(),

@@ -1,5 +1,5 @@
 use octara::{HostCommand, MenuItem, UserAttention};
-use octoii_core::agent::ApprovalDecision;
+use octoii_core::agent::{ApprovalDecision, ApprovalOutcome};
 
 use super::*;
 
@@ -31,9 +31,9 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     });
     transport.transport.responses.lock().unwrap().extend([
         response(tool_call(
-            "thread.ask",
+            "execute",
             "question-1",
-            json!({"prompt": "Continue this turn?"}),
+            json!({"code": "return await tools.thread.ask({prompt:'Continue this turn?'});"}),
         )),
         assistant_reply("Question answered."),
         response(tool_call(
@@ -147,11 +147,18 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         assert_eq!(requested.len(), 2);
         assert_eq!(resolved.len(), 2);
         assert_eq!(&resolved[0].id, requested[0]);
-        assert_eq!(resolved[0].decision, ApprovalDecision::Approve);
-        assert_eq!(resolved[0].answer.as_deref(), Some("Continue."));
+        assert!(matches!(
+            &resolved[0].outcome,
+            ApprovalOutcome::Response { decision: ApprovalDecision::Approve, .. }
+        ));
+        assert_eq!(resolved[0].answer(), Some("Continue."));
         assert_eq!(&resolved[1].id, requested[1]);
-        assert_eq!(resolved[1].decision, ApprovalDecision::Approve);
-        assert_eq!(resolved[1].answer, None);
+        assert!(matches!(
+            &resolved[1].outcome,
+            ApprovalOutcome::ToolCalls { decisions, .. }
+                if decisions.values().all(|decision| *decision == ApprovalDecision::Approve)
+        ));
+        assert_eq!(resolved[1].answer(), None);
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -189,6 +196,76 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
 
         ui.close();
         reconnected.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn security_surface_submits_individual_batch_decisions() {
+    let transport = Arc::new(MockTransport::default());
+    transport.responses.lock().unwrap().extend([
+        response(tool_call(
+            "execute",
+            "approval-batch",
+            json!({"code": "return await Promise.allSettled([tools.shell.terminal({action:'close', id:'first-terminal'}), tools.shell.terminal({action:'close', id:'second-terminal'})])"}),
+        )),
+        assistant_reply("Batch reviewed."),
+    ]);
+    let (models, model) = fixture_models(transport);
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Batch approval", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.driver
+            .app_mut()
+            .runtime_mut()
+            .stub_module_call::<octara_biometrics::GetBiometricCapability>(|_| {
+                Ok(octara_biometrics::BiometricCapability::Available(
+                    octara_biometrics::BiometricKind::Fingerprint,
+                ))
+            });
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Batch approval").await;
+        ui.wait_for_model(&model).await;
+        ui.send("Close two terminals").await;
+        ui.wait_for_node("approval-open-security").await;
+        ui.press("approval-open-security");
+        assert!(has_text(&ui.snapshot(), "first-terminal"));
+        assert!(has_text(&ui.snapshot(), "second-terminal"));
+        assert!(has_text(&ui.snapshot(), "Approve all"));
+        assert!(!ui.has("ask-effect-0-always"));
+        ui.press("ask-effect-0-approve");
+        ui.press("ask-effect-1-deny");
+        ui.press("ask-apply-decisions");
+        ui.wait_for_within(turn_handoff_timeout(), "batch decision commits", |tree| {
+            has_text(tree, "Batch reviewed.")
+        })
+        .await;
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let events = reader.history(&thread).await.unwrap();
+        let resolution = events
+            .iter()
+            .find_map(|(_, event)| match event {
+                ThreadEvent::ApprovalResolved(resolution) => Some(resolution),
+                _ => None,
+            })
+            .unwrap();
+        let ApprovalOutcome::ToolCalls { decisions, .. } = &resolution.outcome else {
+            panic!("expected a batch resolution");
+        };
+        assert_eq!(decisions.len(), 2);
+        let tools = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ScriptToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(decisions[&tools[0].id], ApprovalDecision::Approve);
+        assert_eq!(decisions[&tools[1].id], ApprovalDecision::Deny);
+        ui.close();
+        runtime.shutdown().await.unwrap();
     })
     .await;
 }

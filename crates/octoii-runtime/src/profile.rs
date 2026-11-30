@@ -6,7 +6,9 @@ use std::{cell::RefCell, collections::BTreeMap, fs, rc::Rc};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
+use octoii_core::agent::{
+    AgentPhase, AgentState, InboxItem, ParentSettlement, read_timeline, submit_inbox,
+};
 use octoii_core::catalog::{
     CheckoutState, DEVICES, DeviceCapability, DeviceProfile, HostCheckout, McpConfig, McpTransport,
     PREFS, Preferences, ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
@@ -17,7 +19,7 @@ use octoii_core::extension::validate_extension_id;
 use octoii_core::handoff::Handoff;
 use octoii_core::llm::ReasoningEffort;
 use octoii_core::schema::{
-    Audience, HANDOFF, META, PROVIDER_HANDLE_CHAIN, ThreadMeta, decode, encode,
+    Audience, HANDOFF, HANDOFF_PARENT, META, PROVIDER_HANDLE_CHAIN, ThreadMeta, decode, encode,
 };
 use octoii_core::secrets::{SecretRecord, secret_key, secrets_scope_id};
 use octoii_core::view::DurableView;
@@ -298,6 +300,48 @@ impl LocalProfile {
             .await
     }
 
+    pub async fn create_harness_thread(
+        &self,
+        title: String,
+        model: String,
+        workspace_id: &str,
+        mode: octoii_core::permissions::Mode,
+        instance: octoii_core::driver::HarnessInstanceRef,
+        handoff: Option<&Handoff>,
+    ) -> Result<ThreadSummary> {
+        use octoii_core::{
+            catalog::{HarnessInstanceDescriptor, harness_instance_key},
+            driver::ExternalBindingState,
+        };
+
+        self.workspace_root(workspace_id).await?;
+        let descriptor: Option<HarnessInstanceDescriptor> =
+            self.catalog_value(harness_instance_key(&instance)).await?;
+        if instance.host != self.device_id()
+            || !descriptor.is_some_and(|descriptor| descriptor.identity == instance)
+        {
+            return Err(Error::InvalidService(
+                "external account instance is unavailable",
+            ));
+        }
+        let metadata = ThreadMeta {
+            thread_id: String::new(),
+            title,
+            model,
+            driver_binding: DriverBinding::External {
+                instance,
+                state: ExternalBindingState::Ready,
+            },
+            mode,
+            workspace_id: Some(workspace_id.into()),
+            parent_thread_id: None,
+            audience: Audience::Root,
+            system_prompt_hash: [0; 32],
+            created_hlc: self.timestamp(),
+        };
+        self.publish_thread(metadata, handoff).await
+    }
+
     async fn create_root_thread(
         &self,
         title: String,
@@ -322,25 +366,62 @@ impl LocalProfile {
 
     pub(crate) async fn publish_thread(
         &self,
-        mut metadata: ThreadMeta,
+        metadata: ThreadMeta,
         handoff: Option<&Handoff>,
     ) -> Result<ThreadSummary> {
-        let scope_id = random_scope();
+        self.publish_thread_as(random_scope(), metadata, handoff, None)
+            .await
+    }
+
+    pub(crate) async fn publish_thread_as(
+        &self,
+        scope_id: ScopeId,
+        mut metadata: ThreadMeta,
+        handoff: Option<&Handoff>,
+        notification: Option<ParentSettlement>,
+    ) -> Result<ThreadSummary> {
         let id = hex::encode(scope_id.0);
         let scope = self.scope(scope_id)?;
-        let mut tx = scope.begin().await?;
-        let at = self.commit_time(tx.snapshot())?;
         metadata.thread_id.clone_from(&id);
-        metadata.created_hlc = at;
-        tx.put(META, encode(&metadata)?)?;
-        tx.put(
-            PROVIDER_HANDLE_CHAIN,
-            encode(&ProviderHandleChain::new(scope_id))?,
-        )?;
-        if let Some(handoff) = handoff {
-            tx.put(HANDOFF, encode(handoff)?)?;
+        loop {
+            let mut tx = scope.begin().await?;
+            if let Some(existing) = scope.get_in(&tx, META).await? {
+                let existing: ThreadMeta = decode(existing.as_ref())?;
+                let existing_handoff = scope
+                    .get_in(&tx, HANDOFF)
+                    .await?
+                    .map(|stored| decode::<Handoff>(stored.as_ref()))
+                    .transpose()?;
+                if existing.thread_id != id
+                    || existing.parent_thread_id != metadata.parent_thread_id
+                    || existing.title != metadata.title
+                    || existing.audience != metadata.audience
+                    || existing_handoff.as_ref() != handoff
+                {
+                    return Err(siphon_store::StoreError::IntegrityMismatch.into());
+                }
+                metadata = existing;
+                break;
+            }
+            let at = self.commit_time(tx.snapshot())?;
+            metadata.created_hlc = at;
+            tx.put(META, encode(&metadata)?)?;
+            tx.put(
+                PROVIDER_HANDLE_CHAIN,
+                encode(&ProviderHandleChain::new(scope_id))?,
+            )?;
+            if let Some(handoff) = handoff {
+                tx.put(HANDOFF, encode(handoff)?)?;
+            }
+            if let Some(notification) = &notification {
+                tx.put(HANDOFF_PARENT, encode(notification)?)?;
+            }
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => break,
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        scope.commit(tx, at, Durability::FullSync).await?;
         let summary = ThreadSummary {
             id,
             scope_id,
@@ -353,10 +434,27 @@ impl LocalProfile {
             active_watch_count: 0,
             completed_turn: None,
             active_view_id: None,
-            updated_hlc: at,
+            updated_hlc: metadata.created_hlc,
         };
-        self.set_catalog(thread_key(&summary.id), &summary).await?;
-        Ok(summary)
+        let key = thread_key(&summary.id);
+        let catalog = self.catalog();
+        loop {
+            let mut tx = catalog.begin().await?;
+            if let Some(existing) = catalog.get_in(&tx, &key).await? {
+                let existing: ThreadSummary = decode(existing.as_ref())?;
+                if existing.scope_id != scope_id {
+                    return Err(siphon_store::StoreError::IntegrityMismatch.into());
+                }
+                return Ok(existing);
+            }
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(key.clone(), encode(&summary)?)?;
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(summary),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn set_archived(&self, thread: &str, archived: bool) -> Result<()> {
@@ -371,12 +469,13 @@ impl LocalProfile {
             return Err(Error::InvalidWorkspace);
         }
         let root_path = path.to_str().ok_or(Error::InvalidWorkspace)?;
+        let git_common_id = crate::workspace_tools::git_common_id(&path).await?;
         let id = crate::workspace_registration::register(&self.directory, root_path, || {
             hex::encode(random_scope().0)
         })?;
         let checkout = HostCheckout {
             root_path: root_path.into(),
-            git_common_id: None,
+            git_common_id,
             state: CheckoutState::Ready,
         };
         let key = workspace_key(&id);
@@ -393,6 +492,9 @@ impl LocalProfile {
                         .unwrap_or("/")
                         .into(),
                     host_bindings: BTreeMap::new(),
+                    tracked_folders: Vec::new(),
+                    default_profile: None,
+                    scripts: BTreeMap::new(),
                 },
             };
             if workspace.id != id {
@@ -400,7 +502,7 @@ impl LocalProfile {
             }
             if workspace
                 .checkout(self.device_id())
-                .is_some_and(|binding| binding.root_path == root_path)
+                .is_some_and(|binding| *binding == checkout)
             {
                 return Ok(workspace);
             }
@@ -672,7 +774,16 @@ impl LocalProfile {
             AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,
             AgentPhase::Dormant => ThreadStatus::Dormant,
         };
+        let metadata = scope
+            .reader()
+            .get(&snapshot, META)
+            .await?
+            .map(|value| decode::<ThreadMeta>(value.as_ref()))
+            .transpose()?;
         self.update_thread_summary(thread, |summary| {
+            if let Some(metadata) = &metadata {
+                summary.workspace_id.clone_from(&metadata.workspace_id);
+            }
             summary.status = current;
             summary.completed_turn = state.completed_turn;
             summary.active_watch_count = state
@@ -768,7 +879,7 @@ impl LocalProfile {
         }
     }
 
-    async fn remove_catalog(&self, key: Bytes) -> Result<()> {
+    pub(crate) async fn remove_catalog(&self, key: Bytes) -> Result<()> {
         loop {
             let catalog = self.catalog();
             let mut tx = catalog.begin().await?;
@@ -1146,6 +1257,7 @@ mod tests {
         let artifact = ArtifactManifest {
             id: "archive".into(),
             title: "archive".into(),
+            revision: 1,
             files: [(
                 "history.txt".into(),
                 ArtifactEntry {

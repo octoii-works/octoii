@@ -4,7 +4,8 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{button, icon_button, separator, text_field};
 use octara_webview::{
-    NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProps,
+    NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProfile,
+    WebViewProps, WebViewSandboxPolicy,
 };
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{App, PlatformBridge};
@@ -17,6 +18,27 @@ const BROWSER_FIND: &str = "panel-browser-find";
 const BROWSER_FIND_QUERY: &str = "panel-browser-find-query";
 const BROWSER_FIND_COMMAND: &str = "panel.browser.find";
 const BROWSER_FOCUS_FIND_COMMAND: &str = "panel.browser.focus-find";
+
+pub(super) fn html_preview(b: &mut BuildCx<'_>, app: App, document: &str) -> El {
+    if !b.read(|r| app.platform(r).native_browser()) {
+        return status("This host does not have an embedded HTML preview.");
+    }
+    let restrictions = WebViewSandboxPolicy::restrict_to(std::iter::empty::<&str>())
+        .expect("empty origin list is valid");
+    let document = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">{document}"
+    );
+    octara_webview::view(
+        WebViewProps::html(document)
+            .profile(WebViewProfile::Ephemeral)
+            .sandbox(restrictions),
+    )
+    .role(Role::WebView)
+    .label("HTML preview")
+    .w(rel(1.0))
+    .min_h(220)
+    .grow(1.)
+}
 
 enum BrowserAddress {
     Page,

@@ -343,7 +343,7 @@ async fn with_timeout<T>(
     duration: Duration,
     operation: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(duration, operation)
+    tokio::time::timeout(duration, Box::pin(operation))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hub transport timed out"))?
 }

@@ -18,7 +18,7 @@ impl Tool for QuestionTool {
         native(
             "thread.ask",
             ToolExposure::Platform,
-            ToolInvocation::Both,
+            ToolInvocation::Script,
             "Ask the user for a response before continuing.",
             object(json!({ "prompt": text() }), &["prompt"]),
         )

@@ -30,12 +30,16 @@ pub struct AgentState {
     pub next_approval_seq: u64,
     pub active_window_start: u64,
     pub live_watermark: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) harness_uncertain: Option<crate::harness::HarnessUncertainty>,
     pub active_scripts: BTreeMap<String, ScriptSlot>,
     pub active_turn_id: Option<u64>,
     #[serde(default)]
     pub completed_turn: Option<u64>,
     #[serde(with = "effect_map")]
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) pending_tool_receipts: BTreeMap<String, super::ToolIdempotency>,
     pub active_watches: BTreeMap<WatchId, WatchRecord>,
     pub pending_approval: Option<ApprovalRequest>,
     #[serde(default)]
@@ -48,9 +52,27 @@ pub struct AgentState {
     pub(super) queued_approvals: VecDeque<ApprovalRequest>,
     pub(super) pending_wake: Option<u64>,
     pub(super) dormancy_requested: bool,
+    pub(super) standalone_code_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thread_change: Option<ThreadChange>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) child_dispatches: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) parent_settlement_sent: bool,
 }
 
 impl AgentState {
+    pub fn harness_uncertainty(&self) -> Option<crate::harness::HarnessUncertainty> {
+        self.harness_uncertain
+    }
+
+    pub fn has_pending_provider_interaction(&self) -> bool {
+        self.pending_approval
+            .iter()
+            .chain(&self.queued_approvals)
+            .any(|approval| matches!(approval.kind, ApprovalKind::Harness(_)))
+    }
+
     pub fn queued_messages(&self) -> &VecDeque<QueuedMessage> {
         &self.queued_messages
     }
@@ -60,12 +82,25 @@ impl AgentState {
             .iter()
             .chain(self.queued_messages.iter().map(|entry| &entry.message))
     }
+
+    pub fn has_pending_wakeup(&self) -> bool {
+        self.pending_wake.is_some()
+            || !self.child_dispatches.is_empty()
+            || self.pending_messages().next().is_some()
+            || self.active_watches.values().any(|watch| {
+                watch.notify_on_settle && watch.is_armed()
+                    && (watch.automation.is_none()
+                        || matches!(watch.trigger, super::WatchTrigger::Timer { .. })
+                        || matches!(&watch.trigger, super::WatchTrigger::External { filter } if filter["type"] == "github_pr"))
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingEffectMeta {
     Llm,
+    Harness,
     Compact,
     ManualCompact,
     Grant { calls: Vec<ToolEffectInput> },
@@ -174,6 +209,7 @@ pub enum InboxItem {
     Cancel,
     DiscardThread,
     CompactContext,
+    CodeMode(super::CodeModeIntent),
     ResolveApproval(SignedApprovalResolution),
     Signal(InboxSignal),
     SetViewVisibility {
@@ -235,11 +271,24 @@ pub struct ApprovalRequest {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKind {
     ToolCalls(Vec<ToolEffectInput>),
+    Harness(crate::harness::HarnessInteraction),
     Question {
         call_id: String,
         tool_name: String,
         prompt: String,
     },
+}
+
+impl ApprovalKind {
+    pub fn requires_presence(&self) -> bool {
+        match self {
+            Self::ToolCalls(_) => true,
+            Self::Harness(interaction) => {
+                interaction.kind == crate::harness::HarnessInteractionKind::Approval
+            }
+            Self::Question { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -260,8 +309,52 @@ impl ApprovalDecision {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApprovalResolution {
     pub id: String,
-    pub decision: ApprovalDecision,
-    pub answer: Option<String>,
+    pub outcome: ApprovalOutcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Response {
+        decision: ApprovalDecision,
+        answer: Option<String>,
+    },
+    ToolCalls {
+        decisions: BTreeMap<String, ApprovalDecision>,
+        requested_instead: Option<String>,
+    },
+}
+
+impl ApprovalResolution {
+    pub fn uniform(
+        request: &ApprovalRequest,
+        decision: ApprovalDecision,
+        answer: Option<String>,
+    ) -> Self {
+        let outcome = match &request.kind {
+            ApprovalKind::ToolCalls(calls) => ApprovalOutcome::ToolCalls {
+                decisions: calls
+                    .iter()
+                    .map(|call| (call.call.id.clone(), decision))
+                    .collect(),
+                requested_instead: answer,
+            },
+            _ => ApprovalOutcome::Response { decision, answer },
+        };
+        Self {
+            id: request.id.clone(),
+            outcome,
+        }
+    }
+
+    pub fn answer(&self) -> Option<&str> {
+        match &self.outcome {
+            ApprovalOutcome::Response { answer, .. } => answer.as_deref(),
+            ApprovalOutcome::ToolCalls {
+                requested_instead, ..
+            } => requested_instead.as_deref(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -274,6 +367,7 @@ pub enum ThreadEvent {
         sender_device: DeviceId,
     },
     AssistantTurn(LlmResponse),
+    HarnessActivity(crate::harness::HarnessActivity),
     ToolCall(ToolCall),
     ScriptToolCall {
         outer_call_id: String,
@@ -284,6 +378,27 @@ pub enum ThreadEvent {
         call_id: String,
         output: Value,
         is_error: bool,
+    },
+    ScriptSettlementBatch {
+        outer_call_id: String,
+        generation: u32,
+        previous: Option<u64>,
+        batch: SettledBatch,
+    },
+    ScriptGenerationSealed {
+        outer_call_id: String,
+        generation: u32,
+        last_batch: Option<u64>,
+        call_cursor: u32,
+    },
+    ScriptReplayRestarted {
+        outer_call_id: String,
+        started_epoch: u64,
+    },
+    ScriptProgress {
+        outer_call_id: String,
+        generation: u32,
+        event: ScriptProgressEvent,
     },
     ToolResult {
         call_id: String,
@@ -311,6 +426,21 @@ pub enum ThreadEvent {
         id: WatchId,
     },
     ThreadSignal(Value),
+    DriverHandoffCommitted {
+        from: crate::driver::DriverBinding,
+        to: crate::driver::DriverBinding,
+    },
+    WorkspaceMoved {
+        from: Option<WorkspaceId>,
+        to: WorkspaceId,
+    },
+    StructuredOutput {
+        output: Value,
+    },
+    ChildSettled {
+        child_id: String,
+        completed_turn: u64,
+    },
     TurnCancelled,
     TurnFailed {
         summary: String,
@@ -385,7 +515,69 @@ pub struct ScriptCheckpoint {
     pub catalog: BlobCap,
     pub seed: u64,
     pub began_ms: i64,
-    pub batches: Vec<SettledBatch>,
+    pub program: ScriptProgram,
+    pub generation: u32,
+    pub state: ScriptState,
+    pub call_base: u32,
+    pub history: ScriptHistory,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ScriptHistory {
+    pub batches: u32,
+    pub latest: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptState {
+    #[default]
+    Undefined,
+    Json(Value),
+}
+
+impl ScriptState {
+    pub fn as_json(&self) -> Option<&Value> {
+        match self {
+            Self::Undefined => None,
+            Self::Json(value) => Some(value),
+        }
+    }
+}
+
+pub const MAX_SCRIPT_HISTORY_BATCHES: u32 = 16_384;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptLanguage {
+    #[default]
+    JavaScript,
+    TypeScript,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptEntry {
+    #[default]
+    AsyncBody,
+    Module,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptModule {
+    pub specifier: String,
+    #[serde(with = "crate::view::blob_cap")]
+    pub source: BlobCap,
+    pub language: ScriptLanguage,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptProgram {
+    pub language: ScriptLanguage,
+    pub entry: ScriptEntry,
+    pub modules: Vec<ScriptModule>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -396,13 +588,38 @@ pub struct ScriptSlot {
     pub pending_batch: Vec<SettledCall>,
     pub now_ms: i64,
     pub(super) last_call_id: Option<u32>,
+    pub(super) last_progress_id: u32,
+    pub(super) generation: u32,
+    pub(super) running: bool,
+}
+
+impl ScriptSlot {
+    pub(super) fn ready(&self) -> bool {
+        !self.running && !self.pending_batch.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScriptYield {
-    /// The extension supplies a checkpoint only on its first yield.
+    /// The extension supplies a checkpoint on the first nonterminal step.
     pub checkpoint: Option<ScriptCheckpoint>,
-    pub calls: Vec<ScriptCall>,
+    pub action: ScriptAction,
+    pub progress: Vec<ScriptProgressEvent>,
+    pub cancelled: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptAction {
+    Wait(Vec<ScriptCall>),
+    Continue { state: Value, call_cursor: u32 },
+    Complete,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScriptProgressEvent {
+    pub id: u32,
+    pub data: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -448,6 +665,7 @@ pub struct LlmTurnInput {
 pub enum Invocation {
     Direct,
     Script,
+    Host,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -458,9 +676,49 @@ pub struct ToolEffectInput {
     pub invocation: Invocation,
     pub writes: crate::permissions::Writes,
     pub mode: crate::permissions::Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_requirement: Option<super::ToolApprovalRequirement>,
     pub managed_approval: Option<ManagedToolApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<super::ToolApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency: Option<super::ToolIdempotency>,
     pub audience: Audience,
     pub workspace_id: Option<WorkspaceId>,
+}
+
+impl ToolEffectInput {
+    pub fn grant(&self) -> ToolGrant {
+        self.approval_requirement
+            .as_ref()
+            .map_or(ToolGrant::Unavailable, |requirement| requirement.grant)
+    }
+
+    pub(super) fn approved_writes(&self) -> crate::permissions::Writes {
+        if self.audience == Audience::Explorer || self.mode == crate::permissions::Mode::Plan {
+            crate::permissions::Writes::Workspace
+        } else {
+            crate::permissions::Writes::Anywhere
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGrant {
+    Unavailable,
+    Thread,
+    Project,
+}
+
+impl ToolGrant {
+    pub fn permits(self, decision: ApprovalDecision) -> bool {
+        match decision {
+            ApprovalDecision::Always => matches!(self, Self::Project),
+            ApprovalDecision::ForThread => matches!(self, Self::Thread | Self::Project),
+            ApprovalDecision::Approve | ApprovalDecision::Deny => true,
+        }
+    }
 }
 
 /// A host-specific proof for the exact managed request that the user approved.
@@ -486,11 +744,31 @@ pub struct ToolEffectOutput {
     pub script: Option<ScriptYield>,
     pub completed_ms: Option<i64>,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "ToolEffectStatus::is_confirmed")]
+    pub status: ToolEffectStatus,
     pub views: Vec<ViewMutation>,
     pub artifacts: Vec<ArtifactMutation>,
     pub watches: Vec<WatchDirective>,
     pub dispatch: Option<ThreadDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_change: Option<ThreadChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_output: Option<ThreadOutput>,
     pub wait: Option<ToolWait>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolEffectStatus {
+    #[default]
+    Confirmed,
+    Unknown,
+}
+
+impl ToolEffectStatus {
+    fn is_confirmed(&self) -> bool {
+        *self == Self::Confirmed
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -513,6 +791,10 @@ impl ViewMutation {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactMutation {
     Put(ArtifactManifest),
+    Update {
+        manifest: ArtifactManifest,
+        expected_rev: u64,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -520,6 +802,14 @@ pub struct ThreadDispatch {
     #[serde(with = "crate::schema::scope_id")]
     pub target: ScopeId,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::handoff::Handoff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<crate::schema::ArtifactId>,
+    #[serde(default)]
+    pub action: ThreadDispatchAction,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_on_settle: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -528,6 +818,50 @@ pub struct ThreadSignal {
     pub sender: ScopeId,
     pub caller_mode: crate::permissions::Mode,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::handoff::Handoff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<crate::schema::ArtifactId>,
+    #[serde(default)]
+    pub action: ThreadDispatchAction,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadDispatchAction {
+    #[default]
+    Message,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadChange {
+    Driver {
+        binding: crate::driver::DriverBinding,
+        handoff: crate::handoff::Handoff,
+    },
+    Workspace {
+        workspace_id: WorkspaceId,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ThreadOutput {
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ParentSettlement {
+    #[serde(with = "crate::schema::scope_id")]
+    pub parent: ScopeId,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChildSettlement {
+    #[serde(with = "crate::schema::scope_id")]
+    pub child: ScopeId,
+    pub completed_turn: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

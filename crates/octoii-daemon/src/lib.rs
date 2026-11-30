@@ -2,6 +2,8 @@
 mod approval_presence;
 #[cfg(feature = "control-plane")]
 mod control_plane;
+#[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
+mod harness;
 mod host;
 mod ipc;
 mod observer;
@@ -18,3 +20,5 @@ pub use octoii_runtime::{Error, LocalProfile, Result};
 pub use service::Daemon;
 pub use tunnel::TunnelServeConfig;
 pub use webhook::{WebhookInbox, WebhookService};
+#[cfg(unix)]
+mod codemode;

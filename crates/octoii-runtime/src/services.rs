@@ -1,6 +1,6 @@
 use std::{path::PathBuf, rc::Rc};
 
-use octoii_core::catalog::McpTransport;
+use octoii_core::{catalog::McpTransport, secrets::Redacted};
 use octoii_ext_std::{
     ToolServices,
     mcp::{HttpMcpClient, McpClient, StdioMcpClient},
@@ -51,17 +51,16 @@ async fn mcp_client(profile: &LocalProfile, transport: McpTransport) -> Result<R
             bearer_secret,
         } => {
             let endpoint = mcp_http_endpoint(&endpoint)?;
-            let mut headers = HeaderMap::new();
-            if let Some(name) = bearer_secret {
-                let secret = profile
-                    .secret(&name)
-                    .await?
-                    .ok_or(Error::InvalidService("missing MCP credential"))?;
-                let mut authorization = HeaderValue::from_str(&format!("Bearer {}", secret.value))
-                    .map_err(|_| Error::InvalidService("invalid MCP credential"))?;
-                authorization.set_sensitive(true);
-                headers.insert(AUTHORIZATION, authorization);
-            }
+            let headers = match bearer_secret {
+                Some(name) => {
+                    let secret = profile
+                        .secret(&name)
+                        .await?
+                        .ok_or(Error::InvalidService("missing MCP credential"))?;
+                    bearer_header(&Redacted::new(secret.value))?
+                }
+                None => HeaderMap::new(),
+            };
             Ok(Rc::new(HttpMcpClient::new(endpoint, headers)?))
         }
     }
@@ -72,4 +71,14 @@ pub(crate) fn mcp_http_endpoint(value: &str) -> Result<Url> {
         .map_err(|_| Error::InvalidService("MCP HTTP endpoint must be a valid URL"))?;
     HttpMcpClient::validate_endpoint(&endpoint)?;
     Ok(endpoint)
+}
+
+pub(crate) fn bearer_header(secret: &Redacted<String>) -> Result<HeaderMap> {
+    let mut authorization = secret
+        .with(|value| HeaderValue::from_str(&format!("Bearer {value}")))
+        .map_err(|_| Error::InvalidService("invalid MCP credential"))?;
+    authorization.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, authorization);
+    Ok(headers)
 }

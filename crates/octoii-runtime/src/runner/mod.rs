@@ -23,7 +23,7 @@ use octoii_core::{
     schema::{ThreadMeta, decode},
     stream::LiveEventBus,
 };
-use octoii_ext_std::BlobStager;
+use octoii_ext_std::{BlobStager, ScriptResidency};
 use siphon_durable::{EffectId, EffectRunner};
 use siphon_store::{DeviceId, ScopeId};
 
@@ -42,6 +42,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) workspace_checkout: Option<HostCheckout>,
     pub(crate) remote_host: Option<DeviceId>,
     pub(crate) blobs: Rc<BlobStager>,
+    pub(crate) script_residency: Rc<ScriptResidency>,
     pub(crate) registrar: Rc<Registrar>,
     pub(crate) live: LiveEventBus,
     pub(crate) hub: Option<crate::HubClient>,
@@ -62,6 +63,10 @@ impl EffectRunner for ThreadRunner {
         let result = match kind.as_ref() {
             LLM_EFFECT_KIND => match decode(&payload) {
                 Ok(input) => self.driver.reason(self, input).await,
+                Err(error) => Err(error.into()),
+            },
+            octoii_core::harness::EFFECT_KIND => match decode(&payload) {
+                Ok(input) => self.driver.harness(self, id, input).await,
                 Err(error) => Err(error.into()),
             },
             COMPACT_EFFECT_KIND => self.compact(&payload).await,

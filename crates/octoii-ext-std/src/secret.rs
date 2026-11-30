@@ -1,0 +1,212 @@
+use std::{collections::BTreeMap, rc::Rc};
+
+use octoii_core::{
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Registrar, Tool},
+    permissions::Effect,
+    secrets::SecretRefDescriptor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use siphon_durable::EffectId;
+use url::Url;
+
+use crate::{
+    Error, Result, args, tool_result,
+    tool_schema::{native, object, text},
+};
+
+/// A single operation registered by the host on a configured HTTPS MCP server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecretConsumer {
+    server: String,
+    tool: String,
+    endpoint: Url,
+}
+
+impl SecretConsumer {
+    pub fn new(server: &str, tool: &str, endpoint: Url) -> Option<Self> {
+        if endpoint.scheme() != "https"
+            || endpoint.host().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return None;
+        }
+        let consumer = Self {
+            server: server.into(),
+            tool: tool.into(),
+            endpoint,
+        };
+        valid_text(&consumer.name(), 256).then_some(consumer)
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub(crate) fn name(&self) -> String {
+        format!(
+            "{}.{} @ {}",
+            self.server,
+            self.tool.replace('.', "-"),
+            self.endpoint
+        )
+    }
+}
+
+#[derive(Serialize)]
+pub struct IssuedSecretRef {
+    pub secret_ref: String,
+    pub expires_ms: u64,
+}
+
+#[async_trait::async_trait(?Send)]
+pub trait SecretHost {
+    /// Only metadata, opaque grants and settlement cross this boundary.
+    async fn refs(&self) -> Result<Vec<SecretRefDescriptor>>;
+
+    async fn issue(
+        &self,
+        effect: EffectId,
+        label: String,
+        purpose: String,
+        consumer: SecretConsumer,
+    ) -> Result<IssuedSecretRef>;
+
+    async fn call(
+        &self,
+        secret_ref: &str,
+        purpose: &str,
+        consumer: &SecretConsumer,
+        arguments: Value,
+    ) -> Result<()>;
+}
+
+enum SecretTool {
+    List(Rc<dyn SecretHost>),
+    Request {
+        host: Rc<dyn SecretHost>,
+        consumers: BTreeMap<String, SecretConsumer>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    label: String,
+    purpose: String,
+    consumer: String,
+}
+
+impl Request {
+    fn checked(arguments: Value) -> Result<Self> {
+        let request: Self = args(arguments)?;
+        if !valid_text(&request.label, 128)
+            || !valid_text(&request.purpose, 512)
+            || !valid_text(&request.consumer, 256)
+        {
+            return Err(Error::invalid(
+                "secret requests require a vault key, purpose, and configured consumer",
+            ));
+        }
+        Ok(request)
+    }
+
+    fn consumer(&self, consumers: &BTreeMap<String, SecretConsumer>) -> Result<SecretConsumer> {
+        consumers.get(&self.consumer).cloned().ok_or_else(|| {
+            Error::invalid("consumer must be a configured HTTPS MCP tool destination")
+        })
+    }
+}
+
+pub(crate) fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+impl Tool for SecretTool {
+    fn declaration(&self) -> ToolDeclaration {
+        match self {
+            Self::List(_) => native(
+                "secret.list_refs",
+                ToolExposure::Platform,
+                ToolInvocation::Script,
+                "List vault keys and opaque descriptor IDs for approval requests.",
+                object(json!({}), &[]),
+            ),
+            Self::Request { .. } => native(
+                "secret.request",
+                ToolExposure::Platform,
+                ToolInvocation::Host,
+                "Ask the user to authorize a one-time vault credential for a configured HTTPS MCP tool.",
+                object(
+                    json!({"label":text(),"purpose":text(),"consumer":text()}),
+                    &["label", "purpose", "consumer"],
+                ),
+            ),
+        }
+    }
+
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        match self {
+            Self::List(_) => args::<Empty>(arguments.clone()).map(|_| Effect::Reads),
+            Self::Request { consumers, .. } => Request::checked(arguments.clone())
+                .and_then(|request| request.consumer(consumers))
+                .map(|_| Effect::RequestSecret),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    fn exec<'a>(
+        &'a self,
+        id: EffectId,
+        input: ToolEffectInput,
+    ) -> LocalFuture<'a, ToolEffectOutput> {
+        Box::pin(async move {
+            let result = match self {
+                Self::List(host) => host.refs().await.map(|references| json!(references)),
+                Self::Request { host, consumers } => {
+                    async {
+                        if input.approval.is_none() {
+                            return Err(Error::Denied(
+                                "secret requests require host-confirmed approval".into(),
+                            ));
+                        }
+                        let request = Request::checked(input.call.arguments)?;
+                        let consumer = request.consumer(consumers)?;
+                        let grant = host
+                            .issue(id, request.label, request.purpose, consumer)
+                            .await?;
+                        Ok(json!(grant))
+                    }
+                    .await
+                }
+            };
+            Ok(tool_result(result))
+        })
+    }
+}
+
+pub(crate) fn register(
+    registrar: &mut Registrar,
+    host: Rc<dyn SecretHost>,
+    consumers: BTreeMap<String, SecretConsumer>,
+) -> std::result::Result<(), String> {
+    registrar.system_tool(Rc::new(SecretTool::List(host.clone())))?;
+    registrar.system_tool(Rc::new(SecretTool::Request { host, consumers }))
+}

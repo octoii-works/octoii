@@ -11,8 +11,49 @@ use octoii_runtime::ExecutorHandle;
 use octoii_runtime::{ExecutionHost, LocalProfile, WorkspaceTools};
 use std::{path::Path, rc::Rc};
 
-pub struct HostExecution;
+#[derive(Default)]
+pub struct HostExecution {
+    #[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
+    harness_tokens: Option<Rc<crate::codemode::CodemodeTokens>>,
+}
+
+#[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
+impl HostExecution {
+    pub(crate) fn with_harness_tokens(tokens: Rc<crate::codemode::CodemodeTokens>) -> Self {
+        Self {
+            harness_tokens: Some(tokens),
+        }
+    }
+}
+
 impl ExecutionHost for HostExecution {
+    fn supports_external_harnesses(&self) -> bool {
+        cfg!(all(
+            feature = "harnesses",
+            any(target_os = "macos", target_os = "linux")
+        ))
+    }
+
+    #[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
+    fn harness<'a>(
+        &'a self,
+        profile: &'a LocalProfile,
+        metadata: &'a ThreadMeta,
+        descriptor: &'a octoii_core::catalog::HarnessInstanceDescriptor,
+    ) -> LocalFuture<'a, Rc<dyn octoii_runtime::harness::HarnessHost>> {
+        Box::pin(async move {
+            let host = crate::harness::ProviderHost::load(
+                profile,
+                metadata,
+                descriptor,
+                self.harness_tokens.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(Rc::new(host) as Rc<dyn octoii_runtime::harness::HarnessHost>)
+        })
+    }
+
     fn workspace<'a>(
         &'a self,
         profile: &'a LocalProfile,

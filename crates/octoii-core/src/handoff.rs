@@ -21,6 +21,27 @@ pub struct Handoff {
     pub output_schema: Option<Value>,
 }
 
+impl Handoff {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.narrative.trim().is_empty() || self.narrative.len() > 24 * 1024 {
+            return Err("handoff narrative must be nonempty and at most 24 KiB");
+        }
+        if self.anchors.len() > 64
+            || serde_json::to_vec(self).is_ok_and(|wire| wire.len() > 32 * 1024)
+        {
+            return Err("handoff must contain at most 64 anchors and fit in 32 KiB");
+        }
+        if self
+            .output_schema
+            .as_ref()
+            .is_some_and(|schema| !schema.is_object() && !schema.is_boolean())
+        {
+            return Err("handoff output schema must be a JSON Schema object or boolean");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadCursor {

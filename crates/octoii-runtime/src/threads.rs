@@ -1,78 +1,370 @@
-use std::rc::Rc;
+use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
 use octoii_core::{
-    agent::ThreadEvent,
-    driver::DriverBinding,
-    handoff::Handoff,
+    advisory::{ADVISORIES, Advisory},
+    agent::{AgentPhase, AgentState, ParentSettlement, ThreadEvent},
+    catalog::{HARNESS_INSTANCES, HarnessInstanceDescriptor, ThreadSummary, harness_instance_key},
+    driver::{DriverBinding, ExternalBindingState, HandoffReason},
+    handoff::{Handoff, HandoffAnchor, ThreadCursor},
+    index::{SearchIndex, SearchScope},
+    memory::MemoryPartition,
     permissions::Mode,
-    schema::{Audience, ThreadMeta, decode},
+    schema::{Audience, STATE, THREAD_OUTPUT, ThreadMeta, artifact_key, decode, view_key},
+    view::{ArtifactManifest, DurableView},
 };
-use octoii_ext_std::ThreadHost;
-use serde_json::Value;
-use siphon_durable::ReadScopeCx;
-use siphon_store::ScopeId;
+use octoii_ext_std::{
+    ChildDispatch, Error, GitExtension, HandoffProfile, MemoryHost, Result, ThreadHost, ThreadWait,
+};
+use serde_json::{Value, json};
+use siphon_db::{GcsParams, KeyRange};
+use siphon_durable::{EffectId, ReadScopeCx};
+use siphon_store::{RefStore, ScopeId, WatchFilter};
 
-use crate::LocalProfile;
+use crate::{ExecutionHost, LocalProfile, memory::ProfileMemory};
 
 pub(crate) struct ProfileThreads {
     profile: Rc<LocalProfile>,
     scope: ScopeId,
     metadata: ThreadMeta,
+    execution: Option<Rc<dyn ExecutionHost>>,
 }
 
 impl ProfileThreads {
-    pub(crate) fn new(profile: Rc<LocalProfile>, scope: ScopeId, metadata: ThreadMeta) -> Self {
+    pub(crate) fn new(
+        profile: Rc<LocalProfile>,
+        scope: ScopeId,
+        metadata: ThreadMeta,
+        execution: Option<Rc<dyn ExecutionHost>>,
+    ) -> Self {
         Self {
             profile,
             scope,
             metadata,
+            execution,
         }
+    }
+
+    fn may_read(&self, thread: &ThreadSummary) -> bool {
+        thread.scope_id == self.scope
+            || self
+                .metadata
+                .workspace_id
+                .as_ref()
+                .is_some_and(|id| thread.workspace_id.as_ref() == Some(id))
+            || thread.parent_thread_id.as_deref() == Some(self.metadata.thread_id.as_str())
+            || self.metadata.parent_thread_id.as_deref() == Some(thread.id.as_str())
+    }
+
+    async fn authorized(&self, target: ScopeId) -> Result<ThreadSummary> {
+        match self.profile.thread(&hex::encode(target.0)).await {
+            Ok(summary) if summary.scope_id == target && self.may_read(&summary) => Ok(summary),
+            Ok(_) | Err(crate::Error::UnknownThread(_)) => Err(Error::Denied(
+                "thread is outside the caller's authorized scope".into(),
+            )),
+            Err(error) => Err(Error::external(error)),
+        }
+    }
+
+    async fn caller(&self, mode: Mode) -> Result<ThreadMeta> {
+        let caller = self
+            .profile
+            .thread_metadata(self.scope)
+            .await
+            .map_err(Error::external)?;
+        if caller.mode != mode || caller.audience == Audience::Explorer || caller.mode == Mode::Plan
+        {
+            return Err(Error::Denied(
+                "caller lacks thread mutation authority".into(),
+            ));
+        }
+        Ok(caller)
+    }
+
+    async fn cursor(&self, source: ScopeId) -> Result<u64> {
+        self.authorized(source).await?;
+        let scope = self.profile.scope(source).map_err(Error::external)?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        ReadScopeCx::at(reader, &snapshot)
+            .event_cursor()
+            .await
+            .map_err(Error::external)
+    }
+
+    async fn validate_handoff(&self, handoff: &Handoff) -> Result<()> {
+        handoff
+            .validate()
+            .map_err(|message| Error::Invalid(message.into()))?;
+        if let Some(cursor) = &handoff.source_thread
+            && cursor.seq.get() > self.cursor(cursor.scope_id).await?
+        {
+            return Err(Error::Denied(
+                "handoff source cursor has not been committed".into(),
+            ));
+        }
+        for anchor in &handoff.anchors {
+            match anchor {
+                HandoffAnchor::ViewRef {
+                    source,
+                    view_id,
+                    anchor,
+                } => {
+                    self.authorized(*source).await?;
+                    let scope = self.profile.scope(*source).map_err(Error::external)?;
+                    let reader = scope.reader();
+                    let snapshot = reader.snapshot().await?;
+                    let value = reader
+                        .get(&snapshot, &view_key(view_id))
+                        .await?
+                        .ok_or(Error::Missing("handoff view"))?;
+                    let view: DurableView = decode(value.as_ref())?;
+                    if view.id != *view_id {
+                        return Err(Error::Missing("handoff view"));
+                    }
+                    if let octoii_core::view::ViewAnchor::Lines { start, end } = anchor
+                        && (*start == 0 || end < start)
+                    {
+                        return Err(Error::Invalid(
+                            "view reference line range must be positive and ordered".into(),
+                        ));
+                    }
+                }
+                HandoffAnchor::ArtifactId {
+                    source,
+                    artifact_id,
+                } => {
+                    self.authorized(*source).await?;
+                    let scope = self.profile.scope(*source).map_err(Error::external)?;
+                    let reader = scope.reader();
+                    let snapshot = reader.snapshot().await?;
+                    let value = reader
+                        .get(&snapshot, &artifact_key(artifact_id))
+                        .await?
+                        .ok_or(Error::Missing("handoff artifact"))?;
+                    let artifact: ArtifactManifest = decode(value.as_ref())?;
+                    if artifact.id != *artifact_id {
+                        return Err(Error::Missing("handoff artifact"));
+                    }
+                }
+                HandoffAnchor::ScratchpadKey { source, key } => {
+                    self.authorized(*source).await?;
+                    let memory = ProfileMemory(self.profile.clone());
+                    if memory
+                        .read(&MemoryPartition::Thread(*source), key)
+                        .await
+                        .map_err(Error::External)?
+                        .is_none()
+                    {
+                        return Err(Error::Missing("handoff scratchpad key"));
+                    }
+                }
+                HandoffAnchor::GitRef {
+                    workspace_id,
+                    revision,
+                } => {
+                    if self.metadata.workspace_id.as_ref() != Some(workspace_id) {
+                        return Err(Error::Denied(
+                            "handoff Git reference is outside this workspace".into(),
+                        ));
+                    }
+                    let root = self
+                        .profile
+                        .workspace_root(workspace_id)
+                        .await
+                        .map_err(Error::external)?;
+                    GitExtension::new(root)
+                        .command(&[
+                            "rev-parse",
+                            "--verify",
+                            "--end-of-options",
+                            &format!("{revision}^{{object}}"),
+                        ])
+                        .await
+                        .map_err(Error::External)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl ThreadHost for ProfileThreads {
-    async fn read(&self, target: ScopeId, limit: usize) -> octoii_ext_std::Result<Value> {
-        let recent = async {
-            let thread = self.profile.thread(&hex::encode(target.0)).await?;
-            let scope = self.profile.scope(thread.scope_id)?;
+    async fn list(&self) -> Result<Value> {
+        let threads = self.profile.threads().await.map_err(Error::external)?;
+        let mut result = Vec::new();
+        for thread in threads.into_iter().filter(|thread| self.may_read(thread)) {
+            let scope = self
+                .profile
+                .scope(thread.scope_id)
+                .map_err(Error::external)?;
             let reader = scope.reader();
             let snapshot = reader.snapshot().await?;
-            let events = ReadScopeCx::at(reader, &snapshot)
-                .read_latest_events(limit)
-                .await?;
-            events
-                .into_iter()
-                .map(|(seq, raw)| Ok((seq, decode::<ThreadEvent>(&raw)?)))
-                .collect::<crate::Result<Vec<_>>>()
+            let advisories = reader
+                .range(&snapshot, KeyRange::prefix(ADVISORIES))
+                .await?
+                .into_values()
+                .map(|value| decode::<Advisory>(&value))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            result.push(json!({"thread":thread,"advisories":advisories}));
         }
-        .await
-        .map_err(octoii_ext_std::Error::external)?;
-        Ok(serde_json::to_value(recent)?)
+        Ok(json!(result))
     }
 
-    async fn authorize_dispatch(
-        &self,
-        target: ScopeId,
-        caller_mode: Mode,
-    ) -> octoii_ext_std::Result<()> {
-        let summary = self
+    async fn read(&self, target: ScopeId, limit: usize) -> Result<Value> {
+        let thread = self.authorized(target).await?;
+        let scope = self
             .profile
-            .thread(&hex::encode(target.0))
+            .scope(thread.scope_id)
+            .map_err(Error::external)?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let events = ReadScopeCx::at(reader, &snapshot)
+            .read_latest_events(limit)
             .await
-            .map_err(octoii_ext_std::Error::external)?;
-        if summary.scope_id != target {
-            return Err(octoii_ext_std::Error::Denied(
-                "thread identity does not match its scope".into(),
+            .map_err(Error::external)?
+            .into_iter()
+            .map(|(seq, raw)| Ok(json!({"seq":seq,"event":decode::<ThreadEvent>(&raw)?})))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!(events))
+    }
+
+    async fn search(&self, target: Option<ScopeId>, query: &str, limit: usize) -> Result<Value> {
+        let mut threads = if let Some(target) = target {
+            vec![self.authorized(target).await?]
+        } else {
+            self.profile
+                .threads()
+                .await
+                .map_err(Error::external)?
+                .into_iter()
+                .filter(|thread| self.may_read(thread))
+                .collect()
+        };
+        threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_hlc));
+        let mut matches = Vec::new();
+        for thread in threads {
+            let scope = self
+                .profile
+                .scope(thread.scope_id)
+                .map_err(Error::external)?;
+            let index = SearchIndex::load(
+                scope.reader(),
+                SearchScope::Thread,
+                GcsParams::basic(scope.id().0),
+            )
+            .await?;
+            for key in index
+                .search(query)
+                .into_iter()
+                .rev()
+                .take(limit - matches.len())
+            {
+                if let Some(event) = index.get(key) {
+                    let seq = key
+                        .strip_prefix(octoii_core::schema::EVENTS)
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .map(u64::from_be_bytes);
+                    matches.push(json!({"scope_id": thread.id, "seq":seq, "event":decode::<ThreadEvent>(event)?}));
+                }
+            }
+            if matches.len() >= limit {
+                break;
+            }
+        }
+        Ok(json!(matches))
+    }
+
+    async fn wait(&self, target: ScopeId) -> Result<ThreadWait> {
+        if target == self.scope {
+            return Err(Error::Denied("a thread cannot wait on itself".into()));
+        }
+        self.authorized(target).await?;
+        let scope = self.profile.scope(target).map_err(Error::external)?;
+        let reader = scope.reader();
+        let mut updates = reader.refs().watch_refs(WatchFilter::Scope(target));
+        let status = async {
+            loop {
+                let snapshot = reader.snapshot().await?;
+                let state = reader
+                    .get(&snapshot, STATE)
+                    .await?
+                    .map(|wire| decode::<AgentState>(wire.as_ref()))
+                    .transpose()?
+                    .unwrap_or_default();
+                if let Some(completed_turn) = state.completed_turn
+                    && matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+                    && !state.has_pending_wakeup()
+                {
+                    return Ok(ThreadWait::Settled { completed_turn });
+                }
+                updates
+                    .recv()
+                    .await
+                    .ok_or(Error::Missing("thread event subscription"))?;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(45), status)
+            .await
+            .unwrap_or(Ok(ThreadWait::EndTurn))
+    }
+
+    async fn profiles(&self) -> Result<Value> {
+        let profile = &self.profile;
+        let catalog = profile.catalog();
+        let reader = catalog.reader();
+        let snapshot = reader.snapshot().await?;
+        let mut result = vec![json!({"kind":"octoii_native"})];
+        if self
+            .execution
+            .as_ref()
+            .is_some_and(|host| host.supports_external_harnesses())
+        {
+            for value in reader
+                .range(&snapshot, KeyRange::prefix(HARNESS_INSTANCES))
+                .await?
+                .into_values()
+            {
+                let descriptor: HarnessInstanceDescriptor = decode(value.as_ref())?;
+                if descriptor.identity.host == profile.device_id() {
+                    result.push(json!({"kind":"external","instance":descriptor}));
+                }
+            }
+        }
+        Ok(json!(result))
+    }
+
+    async fn output_for_merge(&self, source: ScopeId, target: ScopeId) -> Result<Value> {
+        let source = self.authorized(source).await?;
+        let target = self.authorized(target).await?;
+        if source.parent_thread_id.as_deref() != Some(target.id.as_str()) {
+            return Err(Error::Denied(
+                "source must have been forked from the target thread".into(),
             ));
         }
+        let scope = self
+            .profile
+            .scope(source.scope_id)
+            .map_err(Error::external)?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let value = reader
+            .get(&snapshot, THREAD_OUTPUT)
+            .await?
+            .ok_or(Error::Missing("structured fork output"))?;
+        Ok(decode(value.as_ref())?)
+    }
+
+    async fn authorize_dispatch(&self, target: ScopeId, caller_mode: Mode) -> Result<()> {
+        self.caller(caller_mode).await?;
+        self.authorized(target).await?;
         let metadata = self
             .profile
             .thread_metadata(target)
             .await
-            .map_err(octoii_ext_std::Error::external)?;
+            .map_err(Error::external)?;
         if !caller_mode.permits_target(metadata.mode) {
-            return Err(octoii_ext_std::Error::Denied(
+            return Err(Error::Denied(
                 "target thread has broader execution authority".into(),
             ));
         }
@@ -82,58 +374,166 @@ impl ThreadHost for ProfileThreads {
     async fn create_child(
         &self,
         parent: ScopeId,
-        title: &str,
-        audience: Audience,
-        handoff: &Handoff,
-    ) -> octoii_ext_std::Result<ScopeId> {
+        effect: EffectId,
+        mode: Mode,
+        request: ChildDispatch<'_>,
+    ) -> Result<ScopeId> {
+        let ChildDispatch {
+            title,
+            audience,
+            handoff,
+            notify_on_settle,
+        } = request;
         if parent != self.scope || audience == Audience::Root {
-            return Err(octoii_ext_std::Error::Denied(
+            return Err(Error::Denied(
                 "invalid child thread audience or parent".into(),
             ));
         }
-        if let Some(source) = &handoff.source_thread {
-            if source.scope_id != parent {
-                return Err(octoii_ext_std::Error::Denied(
-                    "the handoff source must be the dispatching thread".into(),
-                ));
-            }
-            let committed = async {
-                let scope = self.profile.scope(parent)?;
-                let reader = scope.reader();
-                let snapshot = reader.snapshot().await?;
-                let head = ReadScopeCx::at(reader, &snapshot).event_cursor().await?;
-                Ok::<_, crate::Error>(source.seq.get() <= head)
-            }
-            .await
-            .map_err(octoii_ext_std::Error::external)?;
-            if !committed {
-                return Err(octoii_ext_std::Error::Denied(
-                    "the handoff source cursor has not been committed".into(),
-                ));
-            }
-        }
-        let mut child = self.metadata.clone();
+        let mut child = self.caller(mode).await?;
+        self.validate_handoff(handoff).await?;
+        let mut hash = blake3::Hasher::new_derive_key("octoii/v4/child-thread");
+        hash.update(&parent.0);
+        hash.update(&effect.0);
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         child.parent_thread_id = Some(child.thread_id.clone());
         child.title = title.into();
         child.audience = audience;
         child.driver_binding = DriverBinding::OctoiiNative;
         self.profile
-            .publish_thread(child, Some(handoff))
+            .publish_thread_as(
+                ScopeId(id),
+                child,
+                Some(handoff),
+                notify_on_settle.then_some(ParentSettlement { parent }),
+            )
             .await
             .map(|summary| summary.scope_id)
-            .map_err(octoii_ext_std::Error::external)
+            .map_err(Error::external)
+    }
+
+    async fn fork(
+        &self,
+        effect: EffectId,
+        mode: Mode,
+        from_seq: Option<NonZeroU64>,
+    ) -> Result<(ScopeId, Handoff)> {
+        let head = self.cursor(self.scope).await?;
+        let seq = from_seq.or_else(|| NonZeroU64::new(head));
+        let handoff = Handoff {
+            narrative: "Explore this task in a separate thread using the committed source cursor."
+                .into(),
+            source_thread: seq.map(|seq| ThreadCursor {
+                scope_id: self.scope,
+                seq,
+            }),
+            anchors: Vec::new(),
+            output_schema: None,
+        };
+        let title = format!(
+            "Fork of {}",
+            self.metadata.title.chars().take(120).collect::<String>()
+        );
+        let scope = self
+            .create_child(
+                self.scope,
+                effect,
+                mode,
+                ChildDispatch {
+                    title: &title,
+                    audience: Audience::Explorer,
+                    handoff: &handoff,
+                    notify_on_settle: true,
+                },
+            )
+            .await?;
+        Ok((scope, handoff))
+    }
+
+    async fn authorize_move(&self, mode: Mode, thread: ScopeId, destination: &str) -> Result<()> {
+        let caller = self.caller(mode).await?;
+        if thread != self.scope {
+            return Err(Error::Denied(
+                "a thread can move only its own execution binding".into(),
+            ));
+        }
+        if caller.workspace_id.as_deref() == Some(destination) {
+            return Err(Error::Invalid("thread already uses that workspace".into()));
+        }
+        self.profile
+            .workspace_root(destination)
+            .await
+            .map_err(Error::external)?;
+        Ok(())
+    }
+
+    async fn prepare_handoff(
+        &self,
+        mode: Mode,
+        target: HandoffProfile,
+        handoff: &Handoff,
+    ) -> Result<DriverBinding> {
+        let caller = self.caller(mode).await?;
+        self.validate_handoff(handoff).await?;
+        let binding = match target {
+            HandoffProfile::OctoiiNative => DriverBinding::OctoiiNative,
+            HandoffProfile::External { instance } => {
+                let execution = self
+                    .execution
+                    .as_ref()
+                    .filter(|host| {
+                        host.supports_external_harnesses()
+                            && instance.host == self.profile.device_id()
+                    })
+                    .ok_or_else(|| {
+                        Error::Denied(
+                            "target profile is not available on this execution host".into(),
+                        )
+                    })?;
+                if matches!(&caller.driver_binding, DriverBinding::External { instance: current, .. } if *current == instance)
+                {
+                    return Err(Error::Invalid("thread already uses that profile".into()));
+                }
+                let descriptor = self
+                    .profile
+                    .catalog_value::<HarnessInstanceDescriptor>(harness_instance_key(&instance))
+                    .await
+                    .map_err(Error::external)?
+                    .filter(|descriptor| descriptor.identity == instance)
+                    .ok_or(Error::Missing("harness profile"))?;
+                let project = caller
+                    .workspace_id
+                    .as_deref()
+                    .ok_or(Error::Missing("workspace"))?;
+                self.profile
+                    .workspace_root(project)
+                    .await
+                    .map_err(Error::external)?;
+                execution
+                    .harness(&self.profile, &caller, &descriptor)
+                    .await
+                    .map_err(Error::External)?;
+                DriverBinding::External {
+                    instance: descriptor.identity,
+                    state: ExternalBindingState::NeedsHandoff {
+                        reason: HandoffReason::ProfileChanged,
+                    },
+                }
+            }
+        };
+        if binding == caller.driver_binding {
+            return Err(Error::Invalid("thread already uses that profile".into()));
+        }
+        Ok(binding)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
-
     use octoii_client::NewThread;
     use octoii_core::{
         driver::ProviderHandleChain,
-        handoff::{HandoffAnchor, ThreadCursor},
-        schema::{HANDOFF, PROVIDER_HANDLE_CHAIN},
+        schema::{HANDOFF, HANDOFF_PARENT, PROVIDER_HANDLE_CHAIN, encode},
     };
 
     use super::*;
@@ -152,7 +552,7 @@ mod tests {
             .await
             .unwrap();
         let metadata = profile.thread_metadata(parent.scope_id).await.unwrap();
-        let host = ProfileThreads::new(Rc::clone(&profile), parent.scope_id, metadata);
+        let host = ProfileThreads::new(Rc::clone(&profile), parent.scope_id, metadata, None);
         let mut handoff = Handoff {
             narrative: "## Next step\n\nInspect the result.".into(),
             source_thread: Some(ThreadCursor {
@@ -165,16 +565,54 @@ mod tests {
             }],
             output_schema: None,
         };
+        fn request(handoff: &Handoff) -> ChildDispatch<'_> {
+            ChildDispatch {
+                title: "Child",
+                audience: Audience::Explorer,
+                handoff,
+                notify_on_settle: true,
+            }
+        }
+        let effect = EffectId([13; 16]);
         assert!(
-            host.create_child(parent.scope_id, "Child", Audience::Explorer, &handoff)
+            host.create_child(parent.scope_id, effect, Mode::Default, request(&handoff))
                 .await
                 .is_err()
         );
         handoff.source_thread = None;
-        let child = host
-            .create_child(parent.scope_id, "Child", Audience::Explorer, &handoff)
+        assert!(
+            host.create_child(parent.scope_id, effect, Mode::Default, request(&handoff))
+                .await
+                .is_err()
+        );
+        let parent_scope = profile.scope(parent.scope_id).unwrap();
+        let mut tx = parent_scope.begin().await.unwrap();
+        tx.put(
+            artifact_key("result"),
+            encode(&ArtifactManifest {
+                id: "result".into(),
+                title: "Result".into(),
+                revision: 1,
+                files: Default::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        parent_scope
+            .commit(tx, at, siphon_store::Durability::FullSync)
             .await
             .unwrap();
+        let child = host
+            .create_child(parent.scope_id, effect, Mode::Default, request(&handoff))
+            .await
+            .unwrap();
+        assert_eq!(
+            host.create_child(parent.scope_id, effect, Mode::Default, request(&handoff))
+                .await
+                .unwrap(),
+            child
+        );
         let metadata = profile.thread_metadata(child).await.unwrap();
         assert_eq!(
             metadata.parent_thread_id.as_deref(),
@@ -187,11 +625,36 @@ mod tests {
         let read = ReadScopeCx::at(reader, &snapshot);
         let handoff_wire = read.get(HANDOFF).await.unwrap().unwrap();
         assert_eq!(decode::<Handoff>(handoff_wire.as_ref()).unwrap(), handoff);
+        let subscription = read.get(HANDOFF_PARENT).await.unwrap().unwrap();
+        assert_eq!(
+            decode::<ParentSettlement>(subscription.as_ref())
+                .unwrap()
+                .parent,
+            parent.scope_id
+        );
         let chain = read.get(PROVIDER_HANDLE_CHAIN).await.unwrap().unwrap();
         assert_eq!(
             decode::<ProviderHandleChain>(chain.as_ref()).unwrap(),
             ProviderHandleChain::new(child)
         );
         assert!(host.authorize_dispatch(child, Mode::Plan).await.is_err());
+
+        let publish_completion = async {
+            tokio::task::yield_now().await;
+            let mut state = AgentState::default();
+            state.completed_turn = Some(3);
+            let mut tx = scope.begin().await.unwrap();
+            tx.put(STATE, encode(&state).unwrap()).unwrap();
+            let at = profile.commit_time(tx.snapshot()).unwrap();
+            scope
+                .commit(tx, at, siphon_store::Durability::FullSync)
+                .await
+                .unwrap();
+        };
+        let (waited, ()) = tokio::join!(host.wait(child), publish_completion);
+        assert!(matches!(
+            waited.unwrap(),
+            ThreadWait::Settled { completed_turn: 3 }
+        ));
     }
 }

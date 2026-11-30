@@ -36,6 +36,7 @@ pub struct Daemon {
     node: Rc<Node>,
     peer_paths: ReactiveStore,
     approval_presence: Rc<ApprovalPresence>,
+    code_mode: Rc<crate::codemode::CodemodeTokens>,
 }
 
 type Workers = JoinSet<(ScopeSlot, ScopeId, Result<()>)>;
@@ -203,7 +204,12 @@ impl Daemon {
     pub fn new(mut profile: LocalProfile, hub: Option<HubClient>) -> Self {
         let peer_paths = ReactiveStore::default();
         profile.observe_peer_paths(peer_paths.clone());
-        let mut node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
+        let code_mode = Rc::new(crate::codemode::CodemodeTokens::new());
+        #[cfg(feature = "harnesses")]
+        let host = HostExecution::with_harness_tokens(code_mode.clone());
+        #[cfg(not(feature = "harnesses"))]
+        let host = HostExecution::default();
+        let mut node = Node::new(profile, NodeConfig::default(), Rc::new(host));
         if let Some(hub) = hub {
             node = node.with_hub(hub);
         }
@@ -211,6 +217,7 @@ impl Daemon {
             node: Rc::new(node),
             peer_paths,
             approval_presence: Rc::default(),
+            code_mode,
         }
     }
 
@@ -220,6 +227,7 @@ impl Daemon {
             node: Rc::new(node.with_models(models)),
             peer_paths: self.peer_paths,
             approval_presence: self.approval_presence,
+            code_mode: self.code_mode,
         }
     }
 
@@ -281,6 +289,7 @@ impl Daemon {
                     Rc::clone(&self.node),
                     self.peer_paths.clone(),
                     Rc::clone(&self.approval_presence),
+                    Rc::clone(&self.code_mode),
                     stopping.clone()
                 ),
                 self.schedule(
@@ -597,7 +606,11 @@ mod tests {
             metadata: &'a ThreadMeta,
             prepared: Option<&'a Path>,
         ) -> LocalFuture<'a, WorkspaceTools> {
-            HostExecution.workspace(profile, metadata, prepared)
+            Box::pin(async move {
+                HostExecution::default()
+                    .workspace(profile, metadata, prepared)
+                    .await
+            })
         }
 
         fn register<'a>(
@@ -691,7 +704,11 @@ mod tests {
         let profile = LocalProfile::init(home.path()).await.unwrap();
         tokio::time::pause();
         let clock = profile.clock();
-        let node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
+        let node = Node::new(
+            profile,
+            NodeConfig::default(),
+            Rc::new(HostExecution::default()),
+        );
         let alarm = ScopeId([1; 16]);
         let retry = ScopeId([2; 16]);
         node.refresh_scheduled_scopes([alarm, retry].into())
@@ -739,7 +756,11 @@ mod tests {
     async fn scope_inspections_follow_siphon_service_classes() {
         let home = tempfile::tempdir().unwrap();
         let profile = LocalProfile::init(home.path()).await.unwrap();
-        let node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
+        let node = Node::new(
+            profile,
+            NodeConfig::default(),
+            Rc::new(HostExecution::default()),
+        );
         let maintenance = ScopeId([1; 16]);
         let effect = ScopeId([2; 16]);
         let interactive = ScopeId([3; 16]);
@@ -798,6 +819,7 @@ mod tests {
                     node: node.clone(),
                     peer_paths: ReactiveStore::default(),
                     approval_presence: Rc::default(),
+                    code_mode: Rc::new(crate::codemode::CodemodeTokens::new()),
                 });
                 let profile = node.profile();
                 let idle_scope = profile.scope(idle.scope_id).unwrap();

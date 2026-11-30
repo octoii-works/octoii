@@ -3,23 +3,36 @@
 use std::rc::Rc;
 
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
+    agent::{ToolEffectInput, ToolEffectOutput, ToolIdempotency},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
 };
 use octoii_core::{
     extension::{Context, ContextContributor, Extension, ExtensionRegistrar, Registrar, Section},
-    memory::{MemoryEntry, SKILL_SCOPE_TAG},
+    memory::{MemoryEntry, MemoryPartition, SKILL_SCOPE_TAG, TextEdit},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
+use siphon_store::ScopeId;
 
-use crate::tool_schema::{action, native, object, text, variants};
-use crate::{Error, Result, args, tool_result};
+use crate::tool_schema::{integer, native, object, tagged, text, variants};
+use crate::{Error, Result, args, tool_error, tool_result};
 
-struct MemoryTool(Option<Rc<dyn MemoryHost>>);
+struct MemoryTool {
+    operation: Operation,
+    thread: ScopeId,
+    host: Option<Rc<dyn MemoryHost>>,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Read,
+    Search,
+    Write,
+    Edit,
+}
 struct SkillsTool(Option<Rc<dyn MemoryHost>>);
 impl Extension for SkillsTool {
     fn name(&self) -> &str {
@@ -43,44 +56,157 @@ impl Extension for SkillsTool {
 }
 impl Tool for MemoryTool {
     fn declaration(&self) -> ToolDeclaration {
-        native(
-            "memory",
-            ToolExposure::Platform,
-            ToolInvocation::Both,
-            "Read, search or write long-term user memory.",
-            variants(vec![
-                action("read", json!({"query":text()}), &[]),
-                action("search", json!({"query":text()}), &["query"]),
-                action(
-                    "write",
-                    json!({"id":text(),"title":text(),"body":text(),"scope_tag":text()}),
+        let scope = json!({ "enum": ["global", "project", "thread"] });
+        let (name, description, schema) = match self.operation {
+            Operation::Read => (
+                "memory.read",
+                "Read an entry in global memory or the current project or thread scratchpad.",
+                object(json!({"id":text(), "scope":scope}), &["id"]),
+            ),
+            Operation::Search => (
+                "memory.search",
+                "Search within global memory or the current project or thread scratchpad.",
+                object(json!({"query":text(), "scope":scope}), &["query"]),
+            ),
+            Operation::Write => (
+                "memory.write",
+                "Write a complete entry in the selected memory scope.",
+                object(
+                    json!({"id":text(),"title":text(),"body":text(),"scope":scope}),
                     &["id", "title", "body"],
                 ),
-            ]),
+            ),
+            Operation::Edit => (
+                "memory.edit",
+                "Edit an entry in place with an optional expected revision. Patch ranges use UTF-8 byte offsets.",
+                object(
+                    json!({"id":text(),"scope":scope,"expected_rev":integer(),"operation":text_edit_schema()}),
+                    &["id", "operation"],
+                ),
+            ),
+        };
+        native(
+            name,
+            ToolExposure::Platform,
+            ToolInvocation::Script,
+            description,
+            schema,
         )
     }
     fn access(&self) -> ToolAccess {
-        ToolAccess::All
+        match self.operation {
+            Operation::Read | Operation::Search => ToolAccess::All,
+            Operation::Write | Operation::Edit => ToolAccess::Working,
+        }
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
-        Ok(
-            match args::<MemoryArgs>(arguments.clone()).map_err(|error| error.to_string())? {
-                MemoryArgs::Read { .. } | MemoryArgs::Search { .. } => Effect::Reads,
-                MemoryArgs::Write { .. } => Effect::Calls,
-            },
-        )
+        match self.operation {
+            Operation::Read => args::<Read>(arguments.clone()).map(|_| Effect::Reads),
+            Operation::Search => args::<Search>(arguments.clone()).map(|_| Effect::Reads),
+            Operation::Write => args::<Write>(arguments.clone()).map(|_| Effect::Calls),
+            Operation::Edit => args::<Edit>(arguments.clone()).map(|_| Effect::Calls),
+        }
+        .map_err(|error| error.to_string())
     }
     fn exec<'a>(
         &'a self,
         _: EffectId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
-        Box::pin(async move {
-            Ok(tool_result(
-                memory(self.0.as_deref(), input.call.arguments).await,
-            ))
+        Box::pin(async move { Ok(self.run(input).await.unwrap_or_else(tool_error)) })
+    }
+}
+
+impl MemoryTool {
+    async fn run(&self, input: ToolEffectInput) -> Result<ToolEffectOutput> {
+        let host = self.host.as_deref().ok_or(Error::Missing("memory scope"))?;
+        let arguments = input.call.arguments;
+        let partition = |scope: Scope| match scope {
+            Scope::Global => Ok(MemoryPartition::Global),
+            Scope::Thread => Ok(MemoryPartition::Thread(self.thread)),
+            Scope::Project => input
+                .workspace_id
+                .clone()
+                .map(MemoryPartition::Project)
+                .ok_or(Error::Missing("workspace")),
+        };
+        let operation = match self.operation {
+            Operation::Read => {
+                let Read { id, scope } = args(arguments)?;
+                validate_id(&id)?;
+                return Ok(tool_result(Ok(json!(
+                    host.read(&partition(scope)?, &id)
+                        .await
+                        .map_err(Error::External)?
+                        .ok_or(Error::Missing("memory entry"))?
+                ))));
+            }
+            Operation::Search => {
+                let Search { query, scope } = args(arguments)?;
+                return Ok(tool_result(Ok(json!(
+                    host.search(&partition(scope)?, &query)
+                        .await
+                        .map_err(Error::External)?
+                ))));
+            }
+            Operation::Write => {
+                let data: Write = args(arguments)?;
+                MemoryChange::Write {
+                    partition: partition(data.scope)?,
+                    id: data.id,
+                    title: data.title,
+                    body: data.body,
+                }
+            }
+            Operation::Edit => {
+                let data: Edit = args(arguments)?;
+                MemoryChange::Edit {
+                    partition: partition(data.scope)?,
+                    id: data.id,
+                    expected_rev: data.expected_rev,
+                    operation: data.operation,
+                }
+            }
+        };
+        validate_id(operation.id())?;
+        let outcome = host
+            .mutate(operation, input.idempotency)
+            .await
+            .map_err(Error::External)?;
+        Ok(match outcome {
+            MemoryOutcome::Written { id, revision } => {
+                tool_result(Ok(json!({"id": id, "revision": revision})))
+            }
+            MemoryOutcome::Conflict { id, current_rev } => ToolEffectOutput {
+                is_error: true,
+                result: json!({
+                    "error": "memory entry revision has changed",
+                    "code": "revision_conflict",
+                    "id": id,
+                    "current_rev": current_rev,
+                }),
+                ..Default::default()
+            },
         })
     }
+}
+
+pub(crate) fn text_edit_schema() -> Value {
+    variants(vec![
+        tagged(
+            "kind",
+            "replace",
+            json!({"old":text(),"new":text()}),
+            &["old", "new"],
+        ),
+        tagged("kind", "append", json!({"text":text()}), &["text"]),
+        tagged(
+            "kind",
+            "patch",
+            json!({"start":integer(),"end":integer(),"text":text()}),
+            &["start", "end", "text"],
+        ),
+    ])
 }
 
 impl Tool for SkillsTool {
@@ -113,58 +239,110 @@ impl Tool for SkillsTool {
 }
 
 pub trait MemoryHost {
-    fn search<'a>(&'a self, query: &'a str) -> LocalFuture<'a, Vec<MemoryEntry>>;
-    fn put<'a>(
+    fn read<'a>(
         &'a self,
+        partition: &'a MemoryPartition,
         id: &'a str,
-        title: &'a str,
-        body: &'a str,
-        scope_tag: &'a str,
-    ) -> LocalFuture<'a, ()>;
+    ) -> LocalFuture<'a, Option<MemoryEntry>>;
+    fn search<'a>(
+        &'a self,
+        partition: &'a MemoryPartition,
+        query: &'a str,
+    ) -> LocalFuture<'a, Vec<MemoryEntry>>;
+    fn mutate(
+        &self,
+        change: MemoryChange,
+        receipt: Option<ToolIdempotency>,
+    ) -> LocalFuture<'_, MemoryOutcome>;
 }
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum MemoryArgs {
-    Read {
-        query: Option<String>,
-    },
-    Search {
-        query: String,
-    },
+
+pub enum MemoryChange {
     Write {
+        partition: MemoryPartition,
         id: String,
         title: String,
         body: String,
-        scope_tag: Option<String>,
+    },
+    Edit {
+        partition: MemoryPartition,
+        id: String,
+        expected_rev: Option<u64>,
+        operation: TextEdit,
     },
 }
-pub(crate) async fn memory(host: Option<&dyn MemoryHost>, input: Value) -> Result<Value> {
-    let host = host.ok_or(Error::Missing("memory scope"))?;
-    match args(input)? {
-        MemoryArgs::Read { query } => Ok(json!(
-            host.search(query.as_deref().unwrap_or(""))
-                .await
-                .map_err(Error::External)?
-        )),
-        MemoryArgs::Search { query } => {
-            Ok(json!(host.search(&query).await.map_err(Error::External)?))
+
+impl MemoryChange {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Write { id, .. } | Self::Edit { id, .. } => id,
         }
-        MemoryArgs::Write {
-            id,
-            title,
-            body,
-            scope_tag,
-        } => {
-            if id.is_empty() || id.contains('/') || body.len() > 64 * 1024 {
-                return Err(Error::invalid("invalid memory entry"));
-            }
-            host.put(&id, &title, &body, scope_tag.as_deref().unwrap_or("user"))
-                .await
-                .map_err(Error::External)?;
-            Ok(json!({"id":id}))
+    }
+
+    pub fn partition(&self) -> &MemoryPartition {
+        match self {
+            Self::Write { partition, .. } | Self::Edit { partition, .. } => partition,
         }
     }
 }
+
+#[derive(Serialize, Deserialize)]
+pub enum MemoryOutcome {
+    Written { id: String, revision: u64 },
+    Conflict { id: String, current_rev: u64 },
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    #[default]
+    Global,
+    Project,
+    Thread,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    id: String,
+    #[serde(default)]
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    query: String,
+    #[serde(default)]
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Write {
+    id: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit {
+    id: String,
+    operation: TextEdit,
+    expected_rev: Option<u64>,
+    #[serde(default)]
+    scope: Scope,
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 256 || id.contains('/') || id.chars().any(char::is_control) {
+        return Err(Error::invalid("invalid memory entry ID"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn skills(host: Option<&dyn MemoryHost>, input: Value) -> Result<Value> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -174,19 +352,34 @@ pub(crate) async fn skills(host: Option<&dyn MemoryHost>, input: Value) -> Resul
     let input: Query = args(input)?;
     let host = host.ok_or(Error::Missing("memory scope"))?;
     Ok(json!(
-        host.search(input.query.as_deref().unwrap_or(""))
-            .await
-            .map_err(Error::External)?
-            .into_iter()
-            .filter(|m| m.scope_tag == SKILL_SCOPE_TAG)
-            .collect::<Vec<_>>()
+        host.search(
+            &MemoryPartition::Global,
+            input.query.as_deref().unwrap_or("")
+        )
+        .await
+        .map_err(Error::External)?
+        .into_iter()
+        .filter(|m| m.scope_tag == SKILL_SCOPE_TAG)
+        .collect::<Vec<_>>()
     ))
 }
 pub(crate) fn register(
     registrar: &mut Registrar,
     host: Option<Rc<dyn MemoryHost>>,
+    thread: ScopeId,
 ) -> std::result::Result<(), String> {
-    registrar.system_tool(Rc::new(MemoryTool(host.clone())))?;
+    for operation in [
+        Operation::Read,
+        Operation::Search,
+        Operation::Write,
+        Operation::Edit,
+    ] {
+        registrar.system_tool(Rc::new(MemoryTool {
+            operation,
+            thread,
+            host: host.clone(),
+        }))?;
+    }
     registrar.extension(Box::new(SkillsTool(host.clone())))?;
     if let Some(host) = host {
         registrar.context_contributor(Rc::new(Recall {
@@ -208,7 +401,7 @@ struct Recall {
 impl ContextContributor for Recall {
     fn contribute<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
-            let entries = self.host.search("").await?;
+            let entries = self.host.search(&MemoryPartition::Global, "").await?;
             let text = entries
                 .into_iter()
                 .filter(|m| m.scope_tag == self.scope)

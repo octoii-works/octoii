@@ -9,8 +9,8 @@ use clap::Args;
 use octoii_client::{DeviceId, ReadProfile, RuntimeHandle, TurnOutcome, ipc::TurnOptions};
 use octoii_core::{
     agent::{
-        ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalResolution, InboxItem, MessagePart,
-        ThreadEvent, UserMessage,
+        ApprovalDecision, ApprovalIntent, ApprovalKind, InboxItem, MessagePart, ThreadEvent,
+        UserMessage,
     },
     stream::{LiveEvent, LiveRecvError, LiveSubscription},
 };
@@ -57,7 +57,11 @@ enum InteractionMode {
 
 enum Input {
     Item(InboxItem),
-    Approval(ApprovalResolution),
+    Approval {
+        id: String,
+        decision: ApprovalDecision,
+        answer: Option<String>,
+    },
     Exit,
     Skip,
 }
@@ -130,11 +134,11 @@ fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
                 "/always" => ApprovalDecision::Always,
                 _ => ApprovalDecision::Deny,
             };
-            return Ok(Input::Approval(ApprovalResolution {
+            return Ok(Input::Approval {
                 id: id.into(),
                 decision,
                 answer: (!answer.is_empty()).then(|| answer.into()),
-            }));
+            });
         }
         _ => InboxItem::SubmitMessage(message(text)),
     };
@@ -157,17 +161,22 @@ async fn handle_input(
                 stream_turn(runtime, thread, submit_item(runtime, thread, item)).await?;
             }
         },
-        Input::Approval(resolution) => {
+        Input::Approval {
+            id,
+            decision,
+            answer,
+        } => {
             runtime.open_thread(thread).await?;
             let projection = runtime.reactive().snapshot();
             let pending = projection
                 .threads
                 .get(thread)
                 .and_then(|thread| thread.pending_approval.as_ref())
+                .filter(|pending| pending.id == id)
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "no pending approval")
                 })?;
-            let intent = ApprovalIntent::new(pending, resolution)?;
+            let intent = ApprovalIntent::respond(pending, decision, answer)?;
             match mode {
                 InteractionMode::Queued => {
                     runtime.queue_approval(thread, intent).await?;
@@ -240,6 +249,21 @@ impl StreamingOutput {
                 write!(diagnostics, "{delta}")?;
                 diagnostics.flush()?;
             }
+            LiveEvent::TokenReplacement(text) => {
+                self.close_reasoning(diagnostics)?;
+                writeln!(answer, "\nUpdated answer")?;
+                write!(answer, "{text}")?;
+                answer.flush()?;
+                self.current = text;
+            }
+            LiveEvent::ReasoningReplacement(text) => {
+                self.close_reasoning(diagnostics)?;
+                if !text.is_empty() {
+                    write!(diagnostics, "Reasoning · {text}")?;
+                    self.reasoning = ReasoningLine::Open;
+                    diagnostics.flush()?;
+                }
+            }
             LiveEvent::TurnStateChanged { phase } if phase == "llm_finished" => {
                 let completed = self.finish_line(answer, diagnostics)?;
                 self.completed.push_back(completed);
@@ -279,6 +303,7 @@ async fn submit_item(
         }
         InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
         InboxItem::ResolveApproval(_)
+        | InboxItem::CodeMode(_)
         | InboxItem::Signal(_)
         | InboxItem::KeepAdvisory { .. }
         | InboxItem::QueuedMessage(_)
@@ -368,6 +393,7 @@ fn show_event(event: &ThreadEvent) {
         ThreadEvent::ApprovalRequested(request) => {
             match &request.kind {
                 ApprovalKind::Question { prompt, .. } => println!("{prompt}"),
+                ApprovalKind::Harness(interaction) => println!("{}", interaction.description()),
                 ApprovalKind::ToolCalls(calls) => {
                     let tools = calls
                         .iter()
@@ -381,6 +407,7 @@ fn show_event(event: &ThreadEvent) {
         ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => {
             eprintln!("{summary}");
         }
+        ThreadEvent::HarnessActivity(activity) => println!("{}", activity.summary()),
         _ => {}
     }
 }

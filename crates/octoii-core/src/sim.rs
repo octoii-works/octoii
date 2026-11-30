@@ -34,14 +34,15 @@ mod tests {
     use crate::{
         agent::{
             AgentError, AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
-            ApprovalIntent, ApprovalRequest, ApprovalResolution, ArtifactMutation, AutomationRun,
-            AutomationRunOutcome, AutomationRunStatus, AutomationState, InboxItem, LLM_EFFECT_KIND,
-            LlmTurnInput, MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId,
-            REVIEW_EFFECT_KIND, ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch,
-            SignedApprovalResolution, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait,
-            UserMessage, ViewMutation, WatchControl, WatchDirective, WatchRecord, WatchTrigger,
-            drain_inbox, read_timeline, retained_turn_id, revert_thread_checkpoint, script_key,
-            submit_inbox, turn_checkpoint,
+            ApprovalIntent, ApprovalOutcome, ApprovalRequest, ApprovalResolution, ArtifactMutation,
+            AutomationRun, AutomationRunOutcome, AutomationRunStatus, AutomationState, InboxItem,
+            LLM_EFFECT_KIND, LlmTurnInput, MessagePart, QueuedMessage, QueuedMessageAction,
+            QueuedMessageId, REVIEW_EFFECT_KIND, ScriptAction, ScriptCall, ScriptCheckpoint,
+            ScriptHistory, ScriptYield, SettledBatch, SignedApprovalResolution, ThreadEvent,
+            ToolEffectInput, ToolEffectOutput, ToolEffectStatus, ToolWait, UserMessage,
+            ViewMutation, WatchControl, WatchDirective, WatchRecord, WatchTrigger, drain_inbox,
+            read_timeline, retained_turn_id, revert_thread_checkpoint, script_key, submit_inbox,
+            turn_checkpoint,
         },
         compaction::Window,
         llm::{
@@ -183,6 +184,10 @@ mod tests {
         }
 
         async fn initialize(&self, mode: Mode) {
+            self.initialize_with_workspace(mode, None).await;
+        }
+
+        async fn initialize_with_workspace(&self, mode: Mode, workspace_id: Option<String>) {
             let mac_scope = &self.mac_executor;
             let at = self.at(1_000);
             let mut tx = mac_scope.begin().await.unwrap();
@@ -194,7 +199,7 @@ mod tests {
                     model: "mock".into(),
                     driver_binding: crate::driver::DriverBinding::OctoiiNative,
                     mode,
-                    workspace_id: None,
+                    workspace_id,
                     parent_thread_id: None,
                     audience: Audience::Root,
                     system_prompt_hash: [0; 32],
@@ -544,15 +549,7 @@ mod tests {
         epoch: u64,
         now: u64,
     ) -> InboxItem {
-        let intent = ApprovalIntent::new(
-            request,
-            ApprovalResolution {
-                id: request.id.clone(),
-                decision,
-                answer: None,
-            },
-        )
-        .unwrap();
+        let intent = ApprovalIntent::respond(request, decision, None).unwrap();
         InboxItem::ResolveApproval(
             SignedApprovalResolution::issue(
                 intent,
@@ -627,6 +624,9 @@ mod tests {
                 sender: ScopeId([29; 16]),
                 caller_mode,
                 text: "queued before a mode change".into(),
+                handoff: None,
+                artifacts: Vec::new(),
+                action: Default::default(),
             })
             .unwrap(),
         };
@@ -675,7 +675,11 @@ mod tests {
                     .map(|tool| ToolCall {
                         id: format!("{tool}-1"),
                         name: tool.into(),
-                        arguments: json!({}),
+                        arguments: if tool == "write" {
+                            json!({"idempotency_key":"crash-once"})
+                        } else {
+                            json!({})
+                        },
                     })
                     .into(),
                 ..LlmResponse::default()
@@ -824,6 +828,7 @@ mod tests {
             artifacts: vec![ArtifactMutation::Put(ArtifactManifest {
                 id: "report-data".into(),
                 title: "Downloaded report".into(),
+                revision: 1,
                 files: BTreeMap::from([(
                     "report.txt".into(),
                     ArtifactEntry {
@@ -933,14 +938,15 @@ mod tests {
             1
         );
         assert!(timeline.iter().any(|(_, event)| matches!(
-            event, ThreadEvent::ToolResult { call_id, is_error: true, interrupted: true, .. } if call_id == "write-1"
+            event, ThreadEvent::ToolResult { call_id, is_error: true, interrupted: true, output, .. }
+                if call_id == "write-1" && output["status"] == "unknown" && output["effect_id"].is_string()
         )));
         assert!(timeline.iter().any(|(_, event)| matches!(
             event,
             ThreadEvent::ApprovalResolved(ApprovalResolution {
-                decision: ApprovalDecision::Approve,
+                outcome: ApprovalOutcome::ToolCalls { decisions, .. },
                 ..
-            })
+            }) if decisions.values().all(|decision| *decision == ApprovalDecision::Approve)
         )));
         assert_eq!(timeline.iter().filter(|(_, event)| matches!(
             event, ThreadEvent::UserMessage { sender_device, .. } if *sender_device == cluster.iphone.writer()
@@ -1210,6 +1216,81 @@ mod tests {
             })
         );
         assert_eq!(*trace.borrow(), ["llm.turn"]);
+    }
+
+    #[tokio::test]
+    async fn provider_dispatch_is_unknown_after_lease_takeover_and_is_never_replayed() {
+        use crate::{
+            driver::{
+                DriverBinding, ExternalBindingState, HarnessDriverKind, HarnessInstanceRef,
+                ProviderHandleChain,
+            },
+            harness::{EFFECT_KIND, HarnessDelivery, HarnessDispatch, HarnessReceipt, receipt_key},
+            schema::PROVIDER_HANDLE_CHAIN,
+            verify::StateVerifier,
+        };
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let source = &cluster.mac_executor;
+        let mut metadata: ThreadMeta = read_record(source, META).await;
+        metadata.driver_binding = DriverBinding::External {
+            instance: HarnessInstanceRef {
+                driver: HarnessDriverKind::Codex,
+                host: source.writer(),
+                instance_id: "isolated".into(),
+            },
+            state: ExternalBindingState::Ready,
+        };
+        let mut tx = source.begin().await.unwrap();
+        tx.put(META, encode(&metadata).unwrap()).unwrap();
+        let initial_chain = ProviderHandleChain::new(SCOPE);
+        tx.put(PROVIDER_HANDLE_CHAIN, encode(&initial_chain).unwrap())
+            .unwrap();
+        source
+            .commit(tx, cluster.at(1_001), Durability::FullSync)
+            .await
+            .unwrap();
+        let mut first = DurableEngine::new(
+            source,
+            script_machine(cluster.clock.clone()),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        assert_eq!(first.acquire().await.unwrap(), 1);
+        send_input(
+            &cluster,
+            &mut first,
+            InboxItem::SubmitMessage(user_message(source.writer(), "dispatch once")),
+        )
+        .await;
+        let ticket = first.start_next_effect().await.unwrap().unwrap();
+        assert_eq!(ticket.kind().as_ref(), EFFECT_KIND);
+        let dispatch: HarnessDispatch = decode(ticket.payload()).unwrap();
+        let receipt: HarnessReceipt = read_record(source, &receipt_key(ticket.id())).await;
+        assert_eq!(dispatch.epoch, 1);
+        assert_eq!(receipt.delivery, HarnessDelivery::Intended);
+
+        cluster.at(1_060);
+        let destination = &cluster.vps_executor;
+        let mut second = DurableEngine::new(
+            destination,
+            script_machine(cluster.clock.clone()),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        assert_eq!(second.acquire().await.unwrap(), 2);
+        assert!(second.start_next_effect().await.unwrap().is_none());
+        let recovered: HarnessReceipt = read_record(destination, &receipt_key(ticket.id())).await;
+        assert_eq!(recovered.delivery, HarnessDelivery::Unknown);
+        assert!(matches!(
+            first.finish_effect(ticket, Ok(Bytes::new())).await,
+            Err(DurableError::EpochFenced(_))
+        ));
+        let chain: ProviderHandleChain = read_record(destination, PROVIDER_HANDLE_CHAIN).await;
+        StateVerifier::provider_chain(&initial_chain, &chain).unwrap();
     }
 
     struct ManualRunner;
@@ -1714,6 +1795,12 @@ mod tests {
                 ("read".into(), policy(Effect::Reads)),
                 ("question".into(), policy(Effect::Calls)),
                 ("publish".into(), policy(Effect::External)),
+                (
+                    "grantable".into(),
+                    policy(Effect::Acts {
+                        tool: "grantable".into(),
+                    }),
+                ),
             ]),
         )
         .with_approval_authorizer(is_human_device)
@@ -1724,7 +1811,9 @@ mod tests {
         mode: Mode,
         calls: &[(&str, &str)],
     ) -> ManualEngine<'a> {
-        cluster.initialize(mode).await;
+        cluster
+            .initialize_with_workspace(mode, Some("fixture".into()))
+            .await;
         let scope = &cluster.mac_executor;
         let mut engine = DurableEngine::new(
             scope,
@@ -1771,6 +1860,123 @@ mod tests {
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
     }
 
+    #[tokio::test]
+    async fn platform_key_returns_the_durable_receipt_without_dispatching_twice() {
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::FullAccess).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            script_machine(cluster.clock.clone()),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        engine.acquire().await.unwrap();
+        send_input(
+            &cluster,
+            &mut engine,
+            InboxItem::SubmitMessage(user_message(scope.writer(), "Publish once")),
+        )
+        .await;
+        let primary = json!({"idempotency_key":"external-operation", "target":{"a":1,"b":2}});
+        let equivalent: serde_json::Value = serde_json::from_str(
+            r#"{"target":{"b":2,"a":1},"idempotency_key":"external-operation"}"#,
+        )
+        .unwrap();
+        let changed = json!({"idempotency_key":"external-operation", "target":{"a":2,"b":2}});
+        let second = json!({"idempotency_key":"dropped-transport", "target":{"a":1,"b":2}});
+        let call = |id: &str, arguments| ToolCall {
+            id: id.into(),
+            name: "publish".into(),
+            arguments,
+        };
+        let llm = engine.start_next_effect().await.unwrap().unwrap();
+        engine
+            .finish_effect(
+                llm,
+                Ok(encode(&LlmResponse {
+                    tool_calls: vec![
+                        call("first", primary),
+                        call("in-flight", equivalent.clone()),
+                        call("changed", changed),
+                        call("uncertain", second.clone()),
+                    ],
+                    ..LlmResponse::default()
+                })
+                .unwrap()),
+            )
+            .await
+            .unwrap();
+        let mut tools = start_tools(&mut engine, 2).await;
+        let publish = tools.remove("first").unwrap();
+        let uncertain = tools.remove("uncertain").unwrap();
+        let uncertain_id = hex::encode(uncertain.id().0);
+        let input: ToolEffectInput = decode(publish.payload()).unwrap();
+        assert_eq!(input.call.arguments, json!({"target":{"a":1,"b":2}}));
+        assert!(input.idempotency.is_some());
+        assert!(engine.start_next_effect().await.unwrap().is_none());
+        let outcome = json!({"receipt": ["exact", 7]});
+        finish_tool(
+            &mut engine,
+            publish,
+            ToolEffectOutput {
+                result: outcome.clone(),
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+        finish_tool(
+            &mut engine,
+            uncertain,
+            ToolEffectOutput {
+                result: json!({"error":"transport ended while waiting for the result"}),
+                is_error: true,
+                status: ToolEffectStatus::Unknown,
+                ..ToolEffectOutput::default()
+            },
+        )
+        .await;
+        let llm = engine.start_next_effect().await.unwrap().unwrap();
+        assert_eq!(llm.kind().as_ref(), LLM_EFFECT_KIND);
+        engine
+            .finish_effect(
+                llm,
+                Ok(encode(&LlmResponse {
+                    tool_calls: vec![call("retry", equivalent), call("retry-uncertain", second)],
+                    ..LlmResponse::default()
+                })
+                .unwrap()),
+            )
+            .await
+            .unwrap();
+        let next = engine.start_next_effect().await.unwrap().unwrap();
+        assert_eq!(next.kind().as_ref(), LLM_EFFECT_KIND);
+
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let events = read_timeline(scope.reader(), &snapshot).await.unwrap();
+        let mut results = events
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ToolResult {
+                    call_id, output, ..
+                } => Some((call_id, output)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(results.remove("first"), Some(outcome.clone()));
+        assert_eq!(results.remove("retry"), Some(outcome));
+        assert_eq!(results.remove("in-flight").unwrap()["status"], "in_flight");
+        assert_eq!(
+            results.remove("changed").unwrap()["code"],
+            "idempotency_conflict"
+        );
+        let unknown = results.remove("uncertain").unwrap();
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["effect_id"], uncertain_id);
+        assert_eq!(results.remove("retry-uncertain"), Some(unknown));
+    }
+
     async fn start_tools(
         engine: &mut ManualEngine<'_>,
         count: usize,
@@ -1802,8 +2008,24 @@ mod tests {
                 .clone(),
             seed: 42,
             began_ms: 1_010,
-            batches: Vec::new(),
+            history: ScriptHistory::default(),
+            program: Default::default(),
+            generation: 0,
+            state: Default::default(),
+            call_base: 0,
         }
+    }
+
+    async fn last_script_batch(
+        scope: &Replica<Authority>,
+        checkpoint: &ScriptCheckpoint,
+    ) -> SettledBatch {
+        let seq = checkpoint.history.latest.expect("settlement batch");
+        let event = read_event(scope, seq).await;
+        let ThreadEvent::ScriptSettlementBatch { batch, .. } = event else {
+            panic!("settlement batch event expected");
+        };
+        batch
     }
 
     async fn yield_script(
@@ -1818,14 +2040,18 @@ mod tests {
             ToolEffectOutput {
                 script: Some(ScriptYield {
                     checkpoint,
-                    calls: calls
-                        .iter()
-                        .map(|(id, name)| ScriptCall {
-                            id: *id,
-                            function: (*name).into(),
-                            arguments: json!({}),
-                        })
-                        .collect(),
+                    action: ScriptAction::Wait(
+                        calls
+                            .iter()
+                            .map(|(id, name)| ScriptCall {
+                                id: *id,
+                                function: (*name).into(),
+                                arguments: json!({}),
+                            })
+                            .collect(),
+                    ),
+                    progress: Vec::new(),
+                    cancelled: Vec::new(),
                 }),
                 ..ToolEffectOutput::default()
             },
@@ -1857,6 +2083,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parallel_script_batch_accepts_one_fenced_mixed_decision() {
+        use crate::agent::{ApprovalKind, GRANT_EFFECT_KIND};
+
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine = begin_turn(&cluster, Mode::Default, &[("script", "execute")]).await;
+        let checkpoint = script_checkpoint(scope).await;
+        let outer = engine.start_next_effect().await.unwrap().unwrap();
+        yield_script(
+            &mut engine,
+            outer,
+            Some(checkpoint),
+            &[(1, "publish"), (2, "publish"), (3, "grantable")],
+        )
+        .await;
+        let state: AgentState = read_record(scope, STATE).await;
+        let request = state.pending_approval.unwrap();
+        let ApprovalKind::ToolCalls(calls) = &request.kind else {
+            panic!("parallel script calls should share one approval request");
+        };
+        let [once, denied, always] = calls.as_slice() else {
+            panic!("approval request should contain all three calls");
+        };
+        let decisions = BTreeMap::from([
+            (once.call.id.clone(), ApprovalDecision::Approve),
+            (denied.call.id.clone(), ApprovalDecision::Deny),
+            (always.call.id.clone(), ApprovalDecision::Always),
+        ]);
+        let resolution = ApprovalResolution {
+            id: request.id.clone(),
+            outcome: ApprovalOutcome::ToolCalls {
+                decisions,
+                requested_instead: None,
+            },
+        };
+        let intent = ApprovalIntent::new(&request, resolution.clone()).unwrap();
+        let epoch = engine.epoch().unwrap();
+        let now = cluster.clock.now_ms();
+        let signed = SignedApprovalResolution::issue(
+            intent,
+            &request,
+            SCOPE,
+            epoch,
+            now,
+            &signing_key(MAC_SIGNER),
+        )
+        .unwrap();
+        let contender = signed_approval(
+            &request,
+            ApprovalDecision::Approve,
+            IPHONE_SIGNER,
+            epoch,
+            now,
+        );
+        send_input(&cluster, &mut engine, InboxItem::ResolveApproval(signed)).await;
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        send_input(&cluster, &mut engine, contender).await;
+        assert!(
+            read_record::<AgentState>(scope, STATE)
+                .await
+                .pending_approval
+                .is_none()
+        );
+
+        let mut approved_once = None;
+        let mut grant = None;
+        let mut resume = None;
+        for _ in 0..3 {
+            let ticket = engine.start_next_effect().await.unwrap().unwrap();
+            if ticket.kind().as_ref() == GRANT_EFFECT_KIND {
+                let [input]: [ToolEffectInput; 1] = decode(ticket.payload()).unwrap();
+                assert_eq!(input.call.id, always.call.id);
+                assert!(grant.replace(ticket).is_none());
+            } else {
+                let input: ToolEffectInput = decode(ticket.payload()).unwrap();
+                if input.call.id == "script" {
+                    assert!(resume.replace(ticket).is_none());
+                } else {
+                    assert_eq!(input.call.id, once.call.id);
+                    assert!(approved_once.replace(ticket).is_none());
+                }
+            }
+        }
+        assert!(engine.start_next_effect().await.unwrap().is_none());
+        engine
+            .finish_effect(
+                grant.unwrap(),
+                Ok(encode(&crate::permissions::Grants::default()).unwrap()),
+            )
+            .await
+            .unwrap();
+        let approved_always = engine.start_next_effect().await.unwrap().unwrap();
+        let input: ToolEffectInput = decode(approved_always.payload()).unwrap();
+        assert_eq!(input.call.id, always.call.id);
+        assert!(engine.start_next_effect().await.unwrap().is_none());
+
+        for ticket in [approved_once.unwrap(), approved_always] {
+            finish_tool(&mut engine, ticket, ToolEffectOutput::default()).await;
+        }
+        yield_script(&mut engine, resume.unwrap(), None, &[]).await;
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let checkpoint: ScriptCheckpoint = read_record(scope, &script_key("script")).await;
+        assert_eq!(
+            last_script_batch(scope, &checkpoint)
+                .await
+                .settlements
+                .len(),
+            2
+        );
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let events = read_timeline(scope.reader(), &snapshot).await.unwrap();
+        let outcomes = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ApprovalResolved(actual) => Some(actual),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, [&resolution]);
+        let results = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ScriptToolResult {
+                    call_id, is_error, ..
+                } => Some((call_id.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            results,
+            BTreeMap::from([
+                (once.call.id.as_str(), false),
+                (denied.call.id.as_str(), true),
+                (always.call.id.as_str(), false),
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn signed_managed_calls_reconcile_once_after_interruption() {
         use crate::agent::{GRANT_EFFECT_KIND, MANAGED_RECONCILE_EFFECT_KIND, ManagedToolApproval};
 
@@ -1870,20 +2235,12 @@ mod tests {
             let mut engine = begin_turn(
                 &cluster,
                 Mode::Default,
-                &[("managed", "publish"), ("local", "publish")],
+                &[("managed", "grantable"), ("local", "grantable")],
             )
             .await;
             let state: AgentState = read_record(scope, STATE).await;
             let request = state.pending_approval.unwrap();
-            let intent = ApprovalIntent::new(
-                &request,
-                ApprovalResolution {
-                    id: request.id.clone(),
-                    decision,
-                    answer: None,
-                },
-            )
-            .unwrap();
+            let intent = ApprovalIntent::respond(&request, decision, None).unwrap();
             let proof = ManagedToolApproval {
                 target: DeviceId([51; 32]),
                 frame: vec![5, 6, 7],
@@ -1999,16 +2356,15 @@ mod tests {
         // B can resume even though its whole batch was denied in the handler.
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
         let saved_b: ScriptCheckpoint = read_record(scope, &script_key("b")).await;
-        let [batch] = saved_b.batches.as_slice() else {
-            panic!("expected one batch");
-        };
+        assert_eq!(saved_b.history.batches, 1);
+        let batch = last_script_batch(scope, &saved_b).await;
         assert_eq!(batch.time_ms, checkpoint.began_ms);
         let denied: ThreadEvent = read_event(scope, batch.settlements[0].result_seq).await;
         assert!(
             matches!(denied, ThreadEvent::ScriptToolResult { outer_call_id, is_error: true, .. } if outer_call_id == "b")
         );
         let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
-        assert!(saved_a.batches.is_empty());
+        assert_eq!(saved_a.history.batches, 0);
         let mut resume = start_tools(&mut engine, 1).await;
         let ticket = resume.remove("b").unwrap();
         let input: ToolEffectInput = decode(ticket.payload()).unwrap();
@@ -2044,9 +2400,8 @@ mod tests {
         let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
         assert_eq!(saved_a.source, checkpoint.source);
         assert_eq!(saved_a.catalog, checkpoint.catalog);
-        let [batch] = saved_a.batches.as_slice() else {
-            panic!("expected one batch");
-        };
+        assert_eq!(saved_a.history.batches, 1);
+        let batch = last_script_batch(scope, &saved_a).await;
         assert_eq!(batch.time_ms, 1_021);
         assert_eq!(batch.settlements.len(), 2);
         for (settlement, (call_id, value)) in
@@ -2069,9 +2424,11 @@ mod tests {
         .await;
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
         let saved_a: ScriptCheckpoint = read_record(scope, &script_key(A)).await;
-        assert_eq!(saved_a.batches.len(), 2);
-        assert_eq!(saved_a.batches[0].settlements.len(), 2);
-        assert_eq!(saved_a.batches[1].settlements[0].call_id, 3);
+        assert_eq!(saved_a.history.batches, 2);
+        assert_eq!(
+            last_script_batch(scope, &saved_a).await.settlements[0].call_id,
+            3
+        );
         let mut resume = start_tools(&mut engine, 1).await;
         finish_tool(
             &mut engine,
@@ -2234,7 +2591,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_checkpoint_budget_closes_the_script_and_advances_the_turn() {
+    async fn script_continuation_seals_the_cursor_and_cancels_a_pending_race_loser() {
+        use crate::agent::{ScriptProgressEvent, ScriptState};
+
+        let cluster = SimCluster::new();
+        let scope = &cluster.mac_executor;
+        let mut engine = begin_turn(&cluster, Mode::Default, &[("workflow", "execute")]).await;
+        let checkpoint = script_checkpoint(scope).await;
+        let mut tools = start_tools(&mut engine, 1).await;
+        yield_script(
+            &mut engine,
+            tools.remove("workflow").unwrap(),
+            Some(checkpoint.clone()),
+            &[(1, "read"), (2, "read")],
+        )
+        .await;
+        let mut children = start_tools(&mut engine, 2).await;
+        finish_tool(
+            &mut engine,
+            children.remove("script-workflow-1").unwrap(),
+            ToolEffectOutput {
+                result: json!({"winner": true}),
+                completed_ms: Some(1_026),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let current: ScriptCheckpoint = read_record(scope, &script_key("workflow")).await;
+        assert_eq!(current.history.batches, 1);
+        let mut tools = start_tools(&mut engine, 1).await;
+        finish_tool(
+            &mut engine,
+            tools.remove("workflow").unwrap(),
+            ToolEffectOutput {
+                script: Some(ScriptYield {
+                    checkpoint: None,
+                    action: ScriptAction::Continue {
+                        state: serde_json::Value::Null,
+                        call_cursor: 2,
+                    },
+                    progress: vec![ScriptProgressEvent {
+                        id: 1,
+                        data: json!("sealed"),
+                    }],
+                    cancelled: vec![2],
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        let next: ScriptCheckpoint = read_record(scope, &script_key("workflow")).await;
+        assert_eq!(next.generation, 1);
+        assert_eq!(next.call_base, 2);
+        assert_eq!(next.history, ScriptHistory::default());
+        assert!(matches!(
+            next.state,
+            ScriptState::Json(serde_json::Value::Null)
+        ));
+        assert_eq!(next.source, checkpoint.source);
+        assert_eq!(next.catalog, checkpoint.catalog);
+        finish_tool(
+            &mut engine,
+            children.remove("script-workflow-2").unwrap(),
+            ToolEffectOutput {
+                result: json!({"late": true}),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut tools = start_tools(&mut engine, 1).await;
+        let resumed = tools.remove("workflow").unwrap();
+        assert!(
+            decode::<ToolEffectInput>(resumed.payload())
+                .unwrap()
+                .call
+                .arguments
+                .is_null()
+        );
+        finish_tool(
+            &mut engine,
+            resumed,
+            ToolEffectOutput {
+                script: Some(ScriptYield {
+                    checkpoint: None,
+                    action: ScriptAction::Complete,
+                    progress: vec![ScriptProgressEvent {
+                        id: 1,
+                        data: json!("finished"),
+                    }],
+                    cancelled: Vec::new(),
+                }),
+                result: json!({"return": true}),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_no_checkpoint(scope, "workflow").await;
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let events = read_timeline(scope.reader(), &snapshot).await.unwrap();
+        let progress = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::ScriptProgress {
+                    outer_call_id,
+                    generation,
+                    event,
+                } if outer_call_id == "workflow" => Some((*generation, event.id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(progress, [(0, 1), (1, 1)]);
+        assert!(events.iter().any(|(_, event)| matches!(event,
+            ThreadEvent::ScriptGenerationSealed { generation: 0, last_batch, call_cursor: 2, .. }
+            if *last_batch == current.history.latest)));
+        assert!(events.iter().any(|(_, event)| matches!(event,
+            ThreadEvent::ScriptToolResult { call_id, output, is_error: true, .. }
+            if call_id == "script-workflow-2" && output["status"] == "cancelled")));
+        assert!(!events.iter().any(|(_, event)| matches!(event,
+            ThreadEvent::ScriptToolResult { output, .. } if output.get("late").is_some())));
+    }
+
+    #[tokio::test]
+    async fn exhausted_script_settlement_ids_close_the_script_and_advance_the_turn() {
         let cluster = SimCluster::new();
         let scope = &cluster.mac_executor;
         let mut engine = begin_turn(&cluster, Mode::Default, &[("a", "execute")]).await;
@@ -2247,17 +2726,8 @@ mod tests {
             &[(1, "unavailable")],
         )
         .await;
-        // Materialize a nearly full checkpoint without running hundreds of batches.
-        let quantum = SettledBatch {
-            time_ms: 1_010,
-            settlements: Vec::new(),
-        };
-        let budget = 48 * 1024;
-        let base = encode(&checkpoint).unwrap().len();
-        let batch_len = encode(&quantum).unwrap().len() + 1;
-        checkpoint.batches = vec![quantum; (budget - base) / batch_len];
+        checkpoint.history.batches = u32::MAX;
         let encoded = encode(&checkpoint).unwrap();
-        assert!(encoded.len() <= budget);
         let mut tx = scope.begin().await.unwrap();
         tx.put(script_key("a"), encoded).unwrap();
         scope
@@ -2270,7 +2740,7 @@ mod tests {
         let result: ThreadEvent = read_event(scope, event_cursor(scope).await).await;
         assert!(
             matches!(result, ThreadEvent::ToolResult { call_id, is_error: true, output, .. }
-            if call_id == "a" && output == json!({"error": "execute exhausted its durable checkpoint budget"}))
+            if call_id == "a" && output == json!({"error": "script history exhausted its generation budget"}))
         );
         assert_eq!(state.phase, AgentPhase::RunningLlm);
         assert_eq!(

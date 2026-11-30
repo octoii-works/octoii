@@ -422,7 +422,19 @@ impl Node {
         if self.propose_approval(thread, &approval).await? {
             return Ok(TurnOutcome::Queued);
         }
-        let turn = self.turn_gate(thread).lock_owned().await;
+        let gate = self.turn_gate(thread);
+        let turn = match gate.clone().try_lock_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                if self
+                    .try_submit_concurrent_approval(thread, &approval)
+                    .await?
+                {
+                    return Ok(TurnOutcome::Queued);
+                }
+                gate.lock_owned().await
+            }
+        };
         self.request(thread, turn, |reply| {
             Operation::ResolveApproval(approval, reviewer, reply)
         })
@@ -445,7 +457,19 @@ impl Node {
         if self.propose_approval(thread, &approval).await? {
             return Ok(());
         }
-        let turn = self.turn_gate(thread).lock_owned().await;
+        let gate = self.turn_gate(thread);
+        let turn = match gate.clone().try_lock_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                if self
+                    .try_submit_concurrent_approval(thread, &approval)
+                    .await?
+                {
+                    return Ok(());
+                }
+                gate.lock_owned().await
+            }
+        };
         let summary = self.profile.thread(thread).await?;
         self.request_in(&summary, turn, |reply| {
             Operation::QueueApproval(approval, reply)
@@ -453,6 +477,33 @@ impl Node {
         .await?;
         self.wake_after_turn(&summary);
         Ok(())
+    }
+
+    async fn try_submit_concurrent_approval(
+        self: &Rc<Self>,
+        thread: &str,
+        approval: &ApprovalSubmission,
+    ) -> Result<bool> {
+        let summary = self.profile.thread(thread).await?;
+        let scope = self
+            .profile
+            .execution_scope(summary.scope_id, self.hub.as_ref())?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let Some(lease) = snapshot
+            .head()
+            .and_then(|head| head.lease)
+            .filter(|lease| lease.expires_at.physical_ms > self.profile.clock().now_ms())
+        else {
+            return Ok(false);
+        };
+        let item =
+            crate::approval::sign_approval(&self.profile, &scope, &snapshot, lease.epoch, approval)
+                .await?;
+        approval.require_current(scope.id())?;
+        submit_inbox(&scope, self.profile.timestamp(), &item).await?;
+        self.wake_after_turn(&summary);
+        Ok(true)
     }
 
     pub async fn queue(self: &Rc<Self>, thread: &str, item: &InboxItem) -> Result<()> {
@@ -566,9 +617,6 @@ impl Node {
         model: String,
         mode: Mode,
     ) -> Result<()> {
-        if octoii_ai::catalogue::split_reference(&model).is_none() {
-            return Err(Error::UnknownModel(model));
-        }
         let turn = self.turn_gate(thread).try_lock_owned().map_err(|_| {
             Error::InvalidService("finish the running turn before changing its setup")
         })?;
@@ -859,7 +907,8 @@ async fn serve(
         drop(node);
         drop(turn);
         completed.reply();
-        let idle = tokio::time::sleep(Duration::from_millis(lease.get()));
+        let lease_check = Duration::from_millis((lease.get() / 3).max(1));
+        let idle = tokio::time::sleep(lease_check);
         tokio::pin!(idle);
         let archive = tokio::time::sleep(ARCHIVE_IDLE_DELAY);
         tokio::pin!(archive);
@@ -874,6 +923,17 @@ async fn serve(
                 }
                 request = incoming.recv() => break request,
                 () = &mut idle => {
+                    match session.renew_provider_interaction().await {
+                        Ok(true) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + lease_check);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(%thread, %error, "provider interaction lost its execution lease");
+                            session.close().await;
+                        }
+                    }
                     match session.lease_expires_at().await {
                         Ok(Some(expires)) if expires > clock.now_ms() => {
                             let wait = Duration::from_millis(expires.saturating_sub(clock.now_ms()));

@@ -1,9 +1,12 @@
 mod approval;
 mod checkpoint;
+mod codemode;
+mod harness;
 mod interceptor;
 mod io;
 mod script;
 mod state;
+mod tool_receipt;
 mod tools;
 mod transition;
 mod watch;
@@ -17,14 +20,21 @@ use siphon_durable::{
 use siphon_store::{DeviceId, ScopeId, StoreError};
 use thiserror::Error;
 
-pub use approval::{ApprovalError, ApprovalIntent, SignedApprovalResolution};
+pub use approval::{
+    ApprovalError, ApprovalIntent, SignedApprovalResolution, ToolApproval, ToolApprovalRequirement,
+};
 pub use checkpoint::{retained_turn_id, revert_thread_checkpoint, turn_checkpoint};
+pub use codemode::{
+    CodeModeIntent, CodeModeOperation, CodeModeReceipt, CodeModeStatus, MAX_CODE_MODE_SOURCE,
+};
 pub use interceptor::{ActDecision, TurnInterceptor};
 pub use io::{
     drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline, submit_inbox,
 };
-pub use script::script_key;
+pub use script::{script_call_id, script_key};
 pub use state::*;
+pub(crate) use tool_receipt::KEY_FIELD as TOOL_IDEMPOTENCY_KEY;
+pub use tool_receipt::ToolIdempotency;
 pub use watch::*;
 
 use transition::Transition;
@@ -39,6 +49,7 @@ pub const USER_STEER_TOPIC: &[u8] = b"octoii.user.steer";
 pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";
 pub const WATCH_TOPIC: &[u8] = b"octoii.watch.trigger";
 pub const THREAD_SIGNAL_TOPIC: &[u8] = b"octoii.thread.signal";
+pub const THREAD_SETTLED_TOPIC: &[u8] = b"octoii.thread.settled";
 pub const REVIEW_EFFECT_KIND: &[u8] = b"llm.review";
 pub const GRANT_EFFECT_KIND: &[u8] = b"catalog.grant";
 pub const LLM_EFFECT_KIND: &[u8] = b"llm.turn";
@@ -148,7 +159,9 @@ impl AgentMachine {
         .await?;
         match event {
             DurableEvent::Signal { topic, payload, .. } => {
-                transition.signal(&topic, payload, &self.policies).await?;
+                transition
+                    .signal(&topic, payload, &self.policies, &self.bounds, &self.grants)
+                    .await?;
             }
             DurableEvent::Alarm { id, scheduled_at } => transition.alarm(id, scheduled_at).await?,
             DurableEvent::EffectFinished { id, outcome } => {

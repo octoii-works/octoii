@@ -67,6 +67,39 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
         RuntimeOp::CreateThread(new) => {
             return Ok(RuntimeReply::Thread(profile.create_thread(new).await?.id));
         }
+        RuntimeOp::CreateHarnessThread(new) => {
+            let instance = new.descriptor.identity.clone();
+            if instance.host != profile.device_id()
+                || !(1..=128).contains(&instance.instance_id.len())
+                || !instance.instance_id.as_bytes()[0].is_ascii_alphanumeric()
+                || !instance
+                    .instance_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                || !(1..=256).contains(&new.descriptor.name.len())
+                || new.descriptor.notes.len() > 4096
+            {
+                return Err(Error::InvalidService("invalid local Harness descriptor"));
+            }
+            profile.workspace_root(&new.workspace).await?;
+            profile
+                .set_catalog(
+                    octoii_core::catalog::harness_instance_key(&instance),
+                    &new.descriptor,
+                )
+                .await?;
+            let thread = profile
+                .create_harness_thread(
+                    new.title,
+                    new.model,
+                    &new.workspace,
+                    new.mode,
+                    instance,
+                    None,
+                )
+                .await?;
+            return Ok(RuntimeReply::Thread(thread.id));
+        }
         RuntimeOp::CreateThreadInWorkspace {
             title,
             model,
@@ -112,6 +145,18 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
         RuntimeOp::SaveSkill { title, body } => node.save_skill(title, body).await?,
         RuntimeOp::EditSkill { id, title, body } => node.edit_skill(id, title, body).await?,
         RuntimeOp::DeleteSkill(id) => node.delete_skill(id).await?,
+        RuntimeOp::Turn {
+            item: InboxItem::CodeMode(_),
+            ..
+        }
+        | RuntimeOp::Queue {
+            item: InboxItem::CodeMode(_),
+            ..
+        } => {
+            return Err(Error::InvalidService(
+                "use the authenticated CodeMode operation",
+            ));
+        }
         RuntimeOp::Turn { item, .. } | RuntimeOp::Queue { item, .. }
             if matches!(&item, InboxItem::ResolveApproval(_))
                 || matches!(&item, InboxItem::Signal(signal) if signal.topic.as_bytes() == INBOX_TOPIC) =>
@@ -203,7 +248,10 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
                 .await?;
             return Ok(RuntimeReply::Bytes(bytes.to_vec()));
         }
-        RuntimeOp::Status | RuntimeOp::WatchChanges | RuntimeOp::WatchThread(_) => {
+        RuntimeOp::Status
+        | RuntimeOp::WatchChanges
+        | RuntimeOp::WatchThread(_)
+        | RuntimeOp::CodeMode(_) => {
             return Err(Error::InvalidService(
                 "daemon control operations require a socket connection",
             ));

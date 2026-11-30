@@ -214,6 +214,13 @@ async fn append_state_blobs(
         let checkpoint: ScriptCheckpoint =
             decode(&raw).map_err(|_| StoreError::InvalidFormat("invalid script checkpoint"))?;
         blobs.extend([checkpoint.source, checkpoint.catalog]);
+        blobs.extend(
+            checkpoint
+                .program
+                .modules
+                .into_iter()
+                .map(|module| module.source),
+        );
     }
     if let Some(raw) = reader.get(snapshot, STATE).await? {
         let state: AgentState =
@@ -343,6 +350,7 @@ mod tests {
         let artifact = ArtifactManifest {
             id: "artifact".into(),
             title: "Artifact".into(),
+            revision: 1,
             files: [(
                 "output.txt".into(),
                 ArtifactEntry {

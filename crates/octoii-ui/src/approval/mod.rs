@@ -5,9 +5,7 @@ pub(crate) use surface::{mount_security_surface, review_request};
 
 use octara::prelude::*;
 use octoii_client::Error;
-use octoii_core::agent::{
-    ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ToolEffectInput,
-};
+use octoii_core::agent::{ApprovalDecision, ApprovalIntent, ApprovalRequest, ToolEffectInput};
 use octoii_ui_core::security::SecurityRequest;
 
 use crate::App;
@@ -54,12 +52,10 @@ impl RequestKey {
         let runtime = app.runtime(w);
         let thread = self.thread.clone();
         let owner = if runtime.uses_resident_daemon()
-            && intent.decision().approves()
+            && intent.approves()
             && w.read(|r| {
-                self.with_current(r, app, |request| {
-                    matches!(request.kind, ApprovalKind::ToolCalls(_))
-                })
-                .unwrap_or(false)
+                self.with_current(r, app, |request| request.kind.requires_presence())
+                    .unwrap_or(false)
             }) {
             w.scope()
         } else {
@@ -98,8 +94,8 @@ fn shortcut_decision(event: &KeyEvent) -> Option<ApprovalDecision> {
     }
 }
 
-fn can_always(calls: &[ToolEffectInput]) -> bool {
-    !calls.is_empty() && calls.iter().all(|call| call.workspace_id.is_some())
+fn can_grant(calls: &[ToolEffectInput], decision: ApprovalDecision) -> bool {
+    !calls.is_empty() && calls.iter().all(|call| call.grant().permits(decision))
 }
 
 fn argument<'a>(input: &'a ToolEffectInput, key: &str) -> Option<&'a str> {

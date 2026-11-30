@@ -110,10 +110,9 @@ async fn capture_v2_screens() {
     );
     let view = || {
         tool_call(
-            "view",
+            "execute",
             "capture-view",
-            json!({"action":"present", "title":"IPC review",
-        "content":{"kind":"diff","old":"HEAD","path":"ipc.rs"}}),
+            json!({"code":"return await tools.view.open({title:'IPC review',content:{kind:'diff',old:'HEAD',path:'ipc.rs'}});"}),
         )
     };
     let inline_view = CardRef::InlineView("CAPTURE_VIEW_ID".into()).markdown_link("IPC review");

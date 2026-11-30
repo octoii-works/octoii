@@ -331,7 +331,10 @@ mod tests {
             invocation: Invocation::Script,
             writes: Writes::Workspace,
             mode: octoii_core::permissions::Mode::Default,
+            approval_requirement: None,
             managed_approval: None,
+            approval: None,
+            idempotency: None,
             audience: Audience::Root,
             workspace_id: None,
         };

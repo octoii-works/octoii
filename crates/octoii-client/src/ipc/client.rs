@@ -27,6 +27,34 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_RETRY: Duration = Duration::from_millis(25);
 const LIVE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
+pub async fn execute_code_mode(
+    directory: &Path,
+    request: super::CodeModeRequest,
+) -> Result<octoii_core::agent::CodeModeReceipt> {
+    execute_code_mode_with_progress(directory, request, |_| {}).await
+}
+
+pub async fn execute_code_mode_with_progress(
+    directory: &Path,
+    request: super::CodeModeRequest,
+    mut progress: impl FnMut(super::CodeModeProgress),
+) -> Result<octoii_core::agent::CodeModeReceipt> {
+    let socket = directory.join(SOCKET_NAME);
+    handshake(connect_socket(&socket).await?).await?;
+    let mut stream = connect_socket(&socket).await?;
+    write_frame(&mut stream, &RuntimeOp::CodeMode(request)).await?;
+    loop {
+        match read_frame::<WireReply>(&mut stream)
+            .await?
+            .map_err(Error::from)?
+        {
+            RuntimeReply::CodeMode(receipt) => return Ok(receipt),
+            RuntimeReply::CodeModeProgress(update) => progress(update),
+            _ => return Err(Error::DaemonProtocol("expected a CodeMode frame")),
+        }
+    }
+}
+
 pub(crate) async fn connect(
     directory: &Path,
     executable: Option<&Path>,

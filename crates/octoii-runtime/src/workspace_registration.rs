@@ -24,13 +24,29 @@ pub(crate) fn register(
     }
     roots.insert(id.clone(), root.to_owned());
 
+    write(directory, &roots)?;
+    Ok(id)
+}
+
+pub(crate) fn relocate(directory: &Path, id: &str, from: &str, to: &str) -> Result<()> {
+    let mut roots = read(directory)?;
+    if roots.get(id).is_none_or(|root| root != from)
+        || roots.iter().any(|(other, root)| other != id && root == to)
+    {
+        return Err(Error::UnknownWorkspace(id.to_owned()));
+    }
+    roots.insert(id.to_owned(), to.to_owned());
+    write(directory, &roots)
+}
+
+fn write(directory: &Path, roots: &BTreeMap<String, String>) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, &roots)?;
+    serde_json::to_writer(&mut file, roots)?;
     file.as_file().sync_all()?;
     file.persist(directory.join(FILE))
         .map_err(|error| error.error)?;
     File::open(directory)?.sync_all()?;
-    Ok(id)
+    Ok(())
 }
 
 pub(crate) fn verify(directory: &Path, id: &str, root: &str) -> Result<()> {
@@ -69,6 +85,9 @@ mod tests {
         let forged = WorkspaceSpec {
             id: "forged".into(),
             name: "forged".into(),
+            tracked_folders: Vec::new(),
+            default_profile: None,
+            scripts: BTreeMap::new(),
             host_bindings: BTreeMap::from([(
                 profile.device_id(),
                 HostCheckout {

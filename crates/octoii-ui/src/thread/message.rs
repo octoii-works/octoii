@@ -214,6 +214,11 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                     cards::reference_chip(b, app, thread, seq, index, reference)
                 }
             })),
+        ThreadEvent::HarnessActivity(activity) => row().child(
+            text(activity.summary())
+                .text_wrap(TextWrap::Words)
+                .text_color(ColorToken::TextMuted),
+        ),
         ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => row()
             .w(rel(1.0))
             .min_w(0.0)
@@ -261,7 +266,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
             )
         }
         ThreadEvent::ApprovalResolved(resolution) => {
-            resolution.answer.as_ref().map_or_else(el, |answer| {
+            resolution.answer().map_or_else(el, |answer| {
                 text(answer)
                     .text_size(13.0)
                     .text_color(ColorToken::TextMuted)
@@ -403,7 +408,7 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
                 format!("Restored checkpoint before turn {turn_id}")
             }
             ThreadEvent::ApprovalResolved(resolution) => {
-                resolution.answer.clone().unwrap_or_default()
+                resolution.answer().unwrap_or_default().to_owned()
             }
             _ => String::new(),
         },

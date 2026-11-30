@@ -208,14 +208,19 @@ impl Registrar {
     pub fn system_tool(&mut self, tool: Rc<dyn Tool>) -> Result<(), String> {
         let declaration = tool.declaration();
         let name = declaration.name.as_str();
-        let namespace = name.split('.').next().unwrap_or_default();
+        let (namespace, operation) = name.split_once('.').unwrap_or((name, ""));
         if !SYSTEM_NAMESPACES.contains(&namespace)
             || namespace == "mcp"
-            || !name.split('.').all(valid_segment)
-            || namespace == "execute"
-                && (name != "execute" || declaration.invocation != ToolInvocation::Direct)
+            || if namespace == "execute" {
+                name != "execute" || declaration.invocation != ToolInvocation::Direct
+            } else {
+                !valid_segment(operation)
+            }
         {
             return Err(format!("invalid system tool path {name}"));
+        }
+        if (name == "secret.request") != (declaration.invocation == ToolInvocation::Host) {
+            return Err("only secret.request uses the trusted host invocation".into());
         }
         if matches!(namespace, "fs" | "shell" | "web")
             != (declaration.exposure == ToolExposure::NativeDefault)
@@ -227,10 +232,13 @@ impl Registrar {
 
     fn register_tool(
         &mut self,
-        declaration: ToolDeclaration,
+        mut declaration: ToolDeclaration,
         tool: Rc<dyn Tool>,
     ) -> Result<(), String> {
         self.check_tool_path(&declaration.name)?;
+        if declaration.exposure == ToolExposure::Platform && declaration.name != "execute" {
+            describe_idempotency(&mut declaration.input_schema);
+        }
         self.tools.insert(
             declaration.name.clone(),
             Rc::new(RegisteredTool {
@@ -362,6 +370,36 @@ impl Registrar {
             .await
             .into_iter()
             .collect()
+    }
+}
+
+fn describe_idempotency(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let object_schema = match object.get("type") {
+        Some(Value::String(kind)) => kind == "object",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "object"),
+        None => object.contains_key("properties"),
+        _ => false,
+    };
+    if object_schema
+        && let Some(properties) = object
+            .entry("properties")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+    {
+        properties.insert(crate::agent::TOOL_IDEMPOTENCY_KEY.into(), serde_json::json!({
+            "type": "string", "minLength": 1, "maxLength": 256,
+            "description": "Reuse the same key and arguments to retrieve an effectful call's durable receipt.",
+        }));
+    }
+    for union in ["oneOf", "anyOf", "allOf"] {
+        if let Some(items) = object.get_mut(union).and_then(Value::as_array_mut) {
+            for item in items {
+                describe_idempotency(item);
+            }
+        }
     }
 }
 
@@ -538,7 +576,10 @@ mod tests {
             invocation: Invocation::Script,
             writes: Writes::Workspace,
             mode: Mode::Default,
+            approval_requirement: None,
             managed_approval: None,
+            approval: None,
+            idempotency: None,
             audience: Audience::Root,
             workspace_id: None,
         };

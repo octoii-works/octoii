@@ -27,6 +27,8 @@ pub struct AssistantItemId(pub u64);
 pub enum LiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
+    TokenReplacement(String),
+    ReasoningReplacement(String),
     ToolProgress { call_id: String, message: String },
     TerminalChunk { terminal: String, data: Vec<u8> },
     ViewTouched { id: ViewId, revision: u64 },
@@ -238,6 +240,8 @@ impl LiveState {
             envelope.event,
             LiveEvent::TokenDelta(_)
                 | LiveEvent::ReasoningDelta(_)
+                | LiveEvent::TokenReplacement(_)
+                | LiveEvent::ReasoningReplacement(_)
                 | LiveEvent::ToolProgress { .. }
                 | LiveEvent::TurnStateChanged { .. }
         ) {
@@ -259,6 +263,8 @@ impl LiveState {
         match &envelope.event {
             LiveEvent::TokenDelta(text) => self.text.push_str(text),
             LiveEvent::ReasoningDelta(text) => self.reasoning.push_str(text),
+            LiveEvent::TokenReplacement(text) => self.text.clone_from(text),
+            LiveEvent::ReasoningReplacement(text) => self.reasoning.clone_from(text),
             LiveEvent::ToolProgress { call_id, message } => {
                 self.tools.insert(call_id.clone(), message.clone());
             }

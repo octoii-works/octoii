@@ -2,6 +2,8 @@ mod chat;
 mod config;
 mod daemon;
 mod devices;
+#[cfg(unix)]
+mod exec;
 mod init;
 mod mcp;
 #[cfg(target_os = "macos")]
@@ -39,6 +41,9 @@ enum Command {
     New(threads::New),
     /// Open a thread or send a message.
     Chat(chat::Chat),
+    /// Execute CodeMode in the conversation bound to this process.
+    #[cfg(unix)]
+    Exec(exec::Exec),
     /// List threads.
     Threads,
     /// List retained turn IDs for a thread.
@@ -89,6 +94,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Init => init::run(&directory).await,
         Command::New(args) => args.run(&directory).await,
         Command::Chat(args) => args.run(&directory).await,
+        #[cfg(unix)]
+        Command::Exec(args) => args.run(&directory).await,
         Command::Threads => threads::list(&directory).await,
         Command::Checkpoints { thread } => threads::checkpoints(&directory, &thread).await,
         Command::RevertThread { thread, turn_id } => {

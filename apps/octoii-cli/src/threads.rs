@@ -13,6 +13,10 @@ pub(crate) struct New {
     /// Attach an existing workspace by ID.
     #[arg(long)]
     workspace_id: Option<String>,
+    /// Bind a host-local external account using its non-sensitive JSON descriptor.
+    #[cfg(feature = "harnesses")]
+    #[arg(long, requires = "workspace_id", conflicts_with = "workspace")]
+    harness_descriptor: Option<PathBuf>,
     /// Model reference. Uses the profile default when omitted.
     #[arg(long)]
     model: Option<String>,
@@ -30,7 +34,24 @@ impl New {
             model,
             title,
             mode,
+            #[cfg(feature = "harnesses")]
+            harness_descriptor,
         } = self;
+        let runtime = connect(directory).await?;
+        #[cfg(feature = "harnesses")]
+        if let Some(path) = harness_descriptor {
+            let descriptor = serde_json::from_slice(&std::fs::read(path)?)?;
+            let request = octoii_client::ipc::NewHarnessThread {
+                title,
+                model: model.unwrap_or_default(),
+                mode,
+                descriptor,
+                workspace: workspace_id.expect("Clap requires a workspace ID"),
+            };
+            let thread = runtime.create_harness_thread(request).await?;
+            println!("{}", thread.id);
+            return Ok(());
+        }
         let workspace = workspace.map(std::path::absolute).transpose()?;
         let model = match model {
             Some(model) => model,
@@ -41,7 +62,6 @@ impl New {
                 .model()
                 .to_owned(),
         };
-        let runtime = connect(directory).await?;
         let thread = match workspace_id {
             Some(workspace_id) => {
                 runtime

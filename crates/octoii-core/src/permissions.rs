@@ -63,7 +63,8 @@ impl ToolAccess {
     }
 
     pub fn permits_effect(audience: Audience, mode: Mode, effect: &Effect) -> bool {
-        (audience != Audience::Explorer && mode != Mode::Plan) || matches!(effect, Effect::Reads)
+        (audience != Audience::Explorer && mode != Mode::Plan)
+            || matches!(effect, Effect::Reads | Effect::PublishesOutput)
     }
 }
 
@@ -71,6 +72,8 @@ impl ToolAccess {
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     Reads,
+    PublishesOutput,
+    RequestSecret,
     Browses,
     Calls,
     Delegates,
@@ -236,11 +239,18 @@ pub fn weigh(
             Err(ExplorerDenied)
         };
     }
+    if *effect == Effect::RequestSecret {
+        return Ok(Verdict::Ask);
+    }
     if mode == Mode::FullAccess || grants.cover(effect) {
         return Ok(Verdict::Go(Writes::Anywhere));
     }
     let automatic = match effect {
-        Effect::Reads | Effect::Browses | Effect::Calls | Effect::Delegates => true,
+        Effect::Reads
+        | Effect::PublishesOutput
+        | Effect::Browses
+        | Effect::Calls
+        | Effect::Delegates => true,
         Effect::Edits(paths) => !paths.is_empty() && paths.iter().all(|p| bounds.contains(p)),
         Effect::Runs { line, cwd } => {
             let cwd_valid = cwd.as_ref().is_none_or(|path| bounds.contains(path));

@@ -12,26 +12,29 @@ use siphon_store::{DeviceId, ScopeId};
 
 pub const MAX_PTY_DATA: usize = 64 * 1024;
 pub const MAX_WORKSPACE_ID_LEN: usize = 128;
-pub const MAX_TARGET_LEN: usize = 1 + 16 + 2 + MAX_WORKSPACE_ID_LEN + 1;
-const VERSION: u8 = 2;
+const MAX_THREAD_ID_LEN: usize = 128;
+pub const MAX_TARGET_LEN: usize = 1 + 16 + 2 + MAX_WORKSPACE_ID_LEN + 2 + MAX_THREAD_ID_LEN + 1;
+const VERSION: u8 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecTarget {
     scope: [u8; 16],
+    thread: String,
     workspace: String,
     mode: Mode,
 }
 
 impl ExecTarget {
-    pub fn new(scope: ScopeId, workspace: String, mode: Mode) -> Result<Self> {
-        if workspace.is_empty() {
-            return Err(SandboxError::Invalid("empty exec workspace ID"));
+    pub fn new(scope: ScopeId, thread: String, workspace: String, mode: Mode) -> Result<Self> {
+        if thread.is_empty() || workspace.is_empty() {
+            return Err(SandboxError::Invalid("empty exec thread or workspace ID"));
         }
-        if workspace.len() > MAX_WORKSPACE_ID_LEN {
+        if thread.len() > MAX_THREAD_ID_LEN || workspace.len() > MAX_WORKSPACE_ID_LEN {
             return Err(SandboxError::Overflow);
         }
         Ok(Self {
             scope: scope.0,
+            thread,
             workspace,
             mode,
         })
@@ -43,6 +46,10 @@ impl ExecTarget {
 
     pub fn workspace(&self) -> &str {
         &self.workspace
+    }
+
+    pub fn thread(&self) -> &str {
+        &self.thread
     }
 
     pub fn mode(&self) -> Mode {
@@ -58,7 +65,7 @@ impl ExecTarget {
             return Err(SandboxError::Overflow);
         }
         let target: Self = decode(bytes)?;
-        Self::new(target.scope(), target.workspace, target.mode)
+        Self::new(target.scope(), target.thread, target.workspace, target.mode)
     }
 }
 
@@ -406,11 +413,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_fence_binds_scope_challenge_call_and_authority_ceiling() {
+    fn origin_fence_binds_thread_scope_challenge_call_and_authority_ceiling() {
         let owner = SigningKey::from_bytes(&[1; 32]);
         let peer = DeviceId(owner.verifying_key().to_bytes());
         let scope = ScopeId([3; 16]);
-        let target = ExecTarget::new(scope, "workspace".into(), Mode::Default).unwrap();
+        let target =
+            ExecTarget::new(scope, "thread".into(), "workspace".into(), Mode::Default).unwrap();
         let challenge = [4; 32];
         let mut call = ExecFrame::call(
             1,
@@ -420,9 +428,33 @@ mod tests {
             &owner,
         )
         .unwrap();
+        call = ExecFrame::decode(call.encode().unwrap()).unwrap();
         assert!(call.authenticate(peer, &target, challenge).unwrap());
         assert!(!call.authenticate(peer, &target, [5; 32]).unwrap());
-        let forged = ExecTarget::new(scope, "workspace".into(), Mode::FullAccess).unwrap();
+        let different_peer = DeviceId(SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes());
+        assert!(
+            !call
+                .authenticate(different_peer, &target, challenge)
+                .unwrap()
+        );
+        let forged =
+            ExecTarget::new(scope, "thread".into(), "workspace".into(), Mode::FullAccess).unwrap();
+        assert!(!call.authenticate(peer, &forged, challenge).unwrap());
+        let forged = ExecTarget::new(
+            scope,
+            "other-thread".into(),
+            "workspace".into(),
+            Mode::Default,
+        )
+        .unwrap();
+        assert!(!call.authenticate(peer, &forged, challenge).unwrap());
+        let forged = ExecTarget::new(
+            ScopeId([9; 16]),
+            "thread".into(),
+            "workspace".into(),
+            Mode::Default,
+        )
+        .unwrap();
         assert!(!call.authenticate(peer, &forged, challenge).unwrap());
 
         if let ExecFrame::Request { request, .. } = &mut call {

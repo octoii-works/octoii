@@ -79,6 +79,10 @@ impl<'a> Window<'a> {
         self
     }
 
+    pub(crate) fn initiating_user(&self) -> Option<u64> {
+        self.initiating_user
+    }
+
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &'a (u64, ThreadEvent)> + '_ {
         self.events.iter().filter(|(seq, event)| {
             (*seq >= self.start || Some(*seq) == self.carried_user)
@@ -202,18 +206,14 @@ fn complete_steps<'a>(window: &Window<'a>) -> Vec<&'a (u64, ThreadEvent)> {
 
 fn cut_at(window: &Window<'_>, chosen: u64) -> Option<Cut> {
     let first = window.entries().find(|(seq, _)| *seq == chosen)?;
-    let kept_user = if matches!(first.1, ThreadEvent::UserMessage { .. }) {
+    let kept_user = if let Some(user) = window.initiating_user.filter(|seq| *seq < chosen) {
+        Some(user)
+    } else if matches!(first.1, ThreadEvent::UserMessage { .. }) {
         None
     } else {
-        window
-            .initiating_user
-            .filter(|seq| *seq < chosen)
-            .or_else(|| {
-                window.entries().rev().find_map(|(seq, event)| {
-                    (*seq < chosen && matches!(event, ThreadEvent::UserMessage { .. }))
-                        .then_some(*seq)
-                })
-            })
+        window.entries().rev().find_map(|(seq, event)| {
+            (*seq < chosen && matches!(event, ThreadEvent::UserMessage { .. })).then_some(*seq)
+        })
     };
     let through = window
         .entries()

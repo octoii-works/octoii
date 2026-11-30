@@ -155,7 +155,10 @@ impl PartialEq for ManifestSelection {
 
 impl fmt::Display for ManifestSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.as_ref().map_or("missing", |manifest| &manifest.id))
+        match &self.0 {
+            Some(manifest) => write!(f, "{}:{}", manifest.id, manifest.revision),
+            None => f.write_str("missing"),
+        }
     }
 }
 

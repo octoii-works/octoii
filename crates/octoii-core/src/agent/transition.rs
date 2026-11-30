@@ -14,8 +14,8 @@ use super::state::*;
 use super::tools::authorize;
 use super::{
     AgentError, AutomationRunOutcome, INBOX_TOPIC, LLM_EFFECT_KIND, LOCAL_INBOX_TOPIC,
-    START_PENDING_TURN_TOPIC, THREAD_SIGNAL_TOPIC, USER_CANCEL_TOPIC, USER_MESSAGE_TOPIC,
-    USER_STEER_TOPIC, WATCH_TOPIC, turn_checkpoint,
+    START_PENDING_TURN_TOPIC, THREAD_SETTLED_TOPIC, THREAD_SIGNAL_TOPIC, USER_CANCEL_TOPIC,
+    USER_MESSAGE_TOPIC, USER_STEER_TOPIC, WATCH_TOPIC, turn_checkpoint,
 };
 use crate::compaction::{
     COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW, Compaction, CompactionInput, Retention,
@@ -70,6 +70,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     pub(super) fn commit(self) -> Result<(), AgentError> {
+        #[cfg(any(test, debug_assertions))]
+        self.verify_pending_scripts()?;
         self.cx.put(STATE, encode(&self.state)?)?;
         Ok(())
     }
@@ -83,16 +85,22 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         topic: &[u8],
         payload: Bytes,
         policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
     ) -> Result<(), AgentError> {
         match topic {
-            INBOX_TOPIC => self.input(decode(&payload)?, policies).await?,
+            INBOX_TOPIC => {
+                self.input(decode(&payload)?, policies, bounds, grants)
+                    .await?
+            }
             LOCAL_INBOX_TOPIC if payload.starts_with(INBOX) => {
                 if let Some(item) = get::<InboxItem>(self.cx, &payload).await? {
-                    self.input(item, policies).await?;
+                    self.input(item, policies, bounds, grants).await?;
                     self.cx.delete(payload)?;
                 }
             }
-            USER_MESSAGE_TOPIC | USER_STEER_TOPIC => self.steer(decode(&payload)?).await?,
+            USER_MESSAGE_TOPIC => self.receive_message(decode(&payload)?).await?,
+            USER_STEER_TOPIC => self.steer(decode(&payload)?).await?,
             USER_CANCEL_TOPIC => self.cancel().await?,
             START_PENDING_TURN_TOPIC => self.start_deferred_turn().await?,
             SCRIPT_RESUME_TOPIC => {
@@ -106,16 +114,38 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                     return Ok(());
                 };
                 // Metadata and delivery share the leased target transaction.
-                if !signal.caller_mode.permits_target(self.meta.mode) {
+                if crate::verify::StateVerifier::tool_authority(signal.caller_mode, self.meta.mode)
+                    .is_err()
+                {
                     return Ok(());
+                }
+                if signal.action == ThreadDispatchAction::Cancel {
+                    return self.cancel().await;
                 }
                 let seq = self
                     .append(ThreadEvent::ThreadSignal(json!({
                         "sender": hex::encode(signal.sender.0),
                         "text": signal.text,
+                        "handoff": signal.handoff,
+                        "artifact_ids": signal.artifacts,
                     })))
                     .await?;
                 self.wake(seq).await?;
+            }
+            THREAD_SETTLED_TOPIC => {
+                let Ok(settlement) = decode::<ChildSettlement>(&payload) else {
+                    return Ok(());
+                };
+                let child_id = hex::encode(settlement.child.0);
+                if self.state.child_dispatches.remove(&child_id) {
+                    let seq = self
+                        .append(ThreadEvent::ChildSettled {
+                            child_id,
+                            completed_turn: settlement.completed_turn,
+                        })
+                        .await?;
+                    self.wake(seq).await?;
+                }
             }
             _ => {}
         }
@@ -126,15 +156,16 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         &mut self,
         item: InboxItem,
         policies: &BTreeMap<String, AgentToolPolicy>,
+        bounds: &Bounds,
+        grants: &Grants,
     ) -> Result<(), AgentError> {
         match item {
-            InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => {
-                self.steer(message).await
-            }
+            InboxItem::SubmitMessage(message) => self.receive_message(message).await,
+            InboxItem::Steer(message) => self.steer(message).await,
             InboxItem::QueuedMessage(action) => {
                 let was_empty = self.state.queued_messages.is_empty();
                 if let Some(message) = action.apply(&mut self.state.queued_messages) {
-                    return self.steer(message).await;
+                    return self.receive_message(message).await;
                 }
                 if was_empty {
                     self.start_pending_turn().await?;
@@ -151,6 +182,9 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                     self.schedule_compaction(CompactionRequest::User).await?;
                 }
                 Ok(())
+            }
+            InboxItem::CodeMode(intent) => {
+                self.begin_code_mode(intent, policies, bounds, grants).await
             }
             InboxItem::ResolveApproval(resolution) => {
                 self.resolve_approval(resolution, policies).await
@@ -183,6 +217,20 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     async fn steer(&mut self, message: UserMessage) -> Result<(), AgentError> {
+        if let Some((turn_id, instance)) = self.active_harness() {
+            return self.steer_harness(turn_id, instance, message).await;
+        }
+        self.receive_message(message).await
+    }
+
+    async fn receive_message(&mut self, message: UserMessage) -> Result<(), AgentError> {
+        if let Some(uncertainty) = self.state.harness_uncertain {
+            self.state.queued_inputs.push_front(message);
+            return match uncertainty {
+                crate::harness::HarnessUncertainty::Turn => self.schedule_llm().await,
+                crate::harness::HarnessUncertainty::Interaction => Ok(()),
+            };
+        }
         self.state.queued_inputs.push_back(message);
         self.start_pending_turn().await
     }
@@ -193,7 +241,9 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     pub(super) async fn start_pending_turn(&mut self) -> Result<(), AgentError> {
-        if !matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
+        if self.state.harness_uncertain.is_some()
+            || !matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+        {
             return Ok(());
         }
         if self.state.pending_wake.is_some() || !self.state.queued_inputs.is_empty() {
@@ -205,7 +255,9 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     async fn start_deferred_turn(&mut self) -> Result<(), AgentError> {
-        if !matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant) {
+        if self.state.harness_uncertain.is_some()
+            || !matches!(self.state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+        {
             return Ok(());
         }
         if self.state.pending_wake.is_none()
@@ -235,11 +287,17 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     async fn cancel(&mut self) -> Result<(), AgentError> {
+        if self.harness_interrupt_pending().await? {
+            return Ok(());
+        }
+        self.state.thread_change = None;
+        let harness = self.active_harness();
         let effects = std::mem::take(&mut self.state.pending_effects);
         let mut cancelled = BTreeSet::new();
         for (id, effect) in effects {
             self.cx.directive(Directive::CancelEffect { id });
             match effect {
+                PendingEffectMeta::Harness => self.abandon_harness_dispatch(id).await?,
                 PendingEffectMeta::Tool { input }
                 | PendingEffectMeta::ManagedReconciliation { input } => {
                     cancelled.insert(input.call.id.clone());
@@ -272,18 +330,31 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 } => {
                     self.cancelled_tool(call_id, tool_name).await?;
                 }
+                ApprovalKind::Harness(_) => {}
             }
         }
-        for (outer_id, slot) in std::mem::take(&mut self.state.active_scripts) {
-            self.cx.delete(super::script_key(&outer_id))?;
+        for outer_id in self
+            .state
+            .active_scripts
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let tool_name = self.state.active_scripts[&outer_id].outer.call.name.clone();
+            self.close_script(&outer_id).await?;
             if !cancelled.contains(&outer_id) {
-                self.cancelled_tool(outer_id, slot.outer.call.name).await?;
+                self.cancelled_tool(outer_id, tool_name).await?;
             }
         }
         self.stop_watch_runs();
         self.state.queued_inputs.clear();
         self.state.pending_wake = None;
         self.state.dormancy_requested = false;
+        if let Some((turn_id, instance)) = harness {
+            self.schedule_harness(turn_id, instance, crate::harness::HarnessAction::Interrupt)
+                .await?;
+            return Ok(());
+        }
         self.state.phase = AgentPhase::Idle;
         self.state.active_turn_id = None;
         self.append(ThreadEvent::TurnCancelled).await?;
@@ -336,6 +407,18 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             turn_id
         };
         self.start_watch_runs(turn_id);
+        if let crate::driver::DriverBinding::External { instance, .. } = &self.meta.driver_binding {
+            let replace_uncertain = self.state.harness_uncertain.take().is_some();
+            self.state.pending_wake = None;
+            self.state.dormancy_requested = false;
+            return self
+                .schedule_harness(
+                    turn_id,
+                    instance.clone(),
+                    crate::harness::HarnessAction::Start { replace_uncertain },
+                )
+                .await;
+        }
         let input = LlmTurnInput {
             turn_id,
             through_seq,
@@ -393,6 +476,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         };
         match effect {
             PendingEffectMeta::Llm => self.finish_llm(id, outcome, policies, bounds, grants).await,
+            PendingEffectMeta::Harness => self.finish_harness(id, outcome).await,
             PendingEffectMeta::Compact | PendingEffectMeta::ManualCompact => match outcome {
                 EffectOutcome::Completed(bytes) => {
                     let recap: Compaction = decode(&bytes)?;
@@ -424,13 +508,16 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                         .await
                 }
             },
-            PendingEffectMeta::Review { calls } => {
+            PendingEffectMeta::Review { mut calls } => {
                 let decision = match outcome {
                     EffectOutcome::Completed(bytes) => decode::<ReviewDecision>(&bytes).ok(),
                     _ => None,
                 };
                 match decision {
                     Some(decision) if decision.approved => {
+                        for call in &mut calls {
+                            call.approval_requirement = None;
+                        }
                         self.schedule_tools(authorize(calls)).await?
                     }
                     decision => {
@@ -551,6 +638,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             || response.tool_calls.iter().any(|call| {
                 call.id.is_empty()
                     || call.id.len() > 128
+                    || call.id.starts_with(super::codemode::OUTER_PREFIX)
                     || call.name.len() > 128
                     || !ids.insert(call.id.as_str())
             })
@@ -590,12 +678,15 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         .await
     }
 
-    async fn llm_failed(&mut self, summary: String) -> Result<(), AgentError> {
+    pub(super) async fn llm_failed(&mut self, summary: String) -> Result<(), AgentError> {
         self.append(ThreadEvent::TurnFailed { summary }).await?;
         self.finish_turn(AutomationRunOutcome::Failed).await
     }
 
-    async fn finish_turn(&mut self, outcome: AutomationRunOutcome) -> Result<(), AgentError> {
+    pub(super) async fn finish_turn(
+        &mut self,
+        outcome: AutomationRunOutcome,
+    ) -> Result<(), AgentError> {
         self.state.phase = AgentPhase::Idle;
         self.mark_turn_completed(outcome).await?;
         self.defer_pending_turn();
@@ -608,7 +699,24 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     ) -> Result<(), AgentError> {
         if let Some(turn_id) = self.state.active_turn_id.take() {
             self.settle_watch_runs(turn_id, outcome);
-            self.state.completed_turn = Some(self.cx.event_cursor().await?);
+            let completed_turn = self.cx.event_cursor().await?;
+            self.state.completed_turn = Some(completed_turn);
+            if self.meta.parent_thread_id.is_some()
+                && !self.state.parent_settlement_sent
+                && !self.state.has_pending_wakeup()
+                && let Some(subscription) =
+                    get::<ParentSettlement>(self.cx, crate::schema::HANDOFF_PARENT).await?
+            {
+                self.state.parent_settlement_sent = true;
+                self.cx.directive(Directive::SendSignal {
+                    target: subscription.parent,
+                    topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
+                    payload: encode(&ChildSettlement {
+                        child: self.scope_id,
+                        completed_turn,
+                    })?,
+                });
+            }
         }
         Ok(())
     }

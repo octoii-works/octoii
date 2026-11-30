@@ -29,6 +29,7 @@ pub(crate) trait Storage {
 #[async_trait(?Send)]
 pub(crate) trait StorageSnapshot {
     async fn get(&self, key: &[u8]) -> Result<Option<siphon_db::Value>>;
+    async fn thread_event(&self, seq: u64) -> Result<Option<ThreadEvent>>;
     async fn timeline(&self, limit: usize) -> Result<Value>;
     async fn save_blob(&self, bytes: &[u8]) -> Result<(BlobCap, ChunkPin)>;
     async fn load_blob(&self, blob: &BlobCap, offset: u64, limit: usize) -> Result<Bytes>;
@@ -87,6 +88,23 @@ where
 {
     async fn get(&self, key: &[u8]) -> Result<Option<siphon_db::Value>> {
         Ok(self.storage.scope.reader().get(&self.snapshot, key).await?)
+    }
+
+    async fn thread_event(&self, seq: u64) -> Result<Option<ThreadEvent>> {
+        let key = octoii_core::schema::event_key(seq);
+        if let Some(event) = self.get(&key).await? {
+            return Ok(Some(decode(event.as_ref())?));
+        }
+        let events = ReadScopeCx::at(self.storage.scope.reader(), &self.snapshot)
+            .read_events_range(seq..=seq)
+            .await
+            .map_err(Error::external)?;
+        events
+            .into_iter()
+            .next()
+            .map(|(_, raw)| decode(&raw))
+            .transpose()
+            .map_err(Error::from)
     }
 
     async fn timeline(&self, limit: usize) -> Result<Value> {
@@ -205,6 +223,7 @@ impl BlobStager {
                 octoii_core::view::ArtifactManifest {
                     id: artifact_id.clone(),
                     title: "Tool output".into(),
+                    revision: 1,
                     files: [(
                         "output.json".into(),
                         octoii_core::view::ArtifactEntry {
@@ -222,11 +241,20 @@ impl BlobStager {
             revision: 0,
             open: true,
             content: ViewPayload::Target(ViewTarget::Artifact {
-                artifact_id,
+                artifact_id: artifact_id.clone(),
                 path: Some("output.json".into()),
             }),
         }));
-        output.result = json!({"resource":resource,"view_id":view_id,"notice":"The complete result is in this artifact. Read it with a bounded offset and limit."});
+        let serialized = std::str::from_utf8(&bytes).expect("serde JSON produces UTF-8");
+        let preview = &serialized[..serialized.floor_char_boundary(512)];
+        output.result = json!({
+            "truncated": true,
+            "artifact_id": artifact_id,
+            "resource": resource,
+            "view_id": view_id,
+            "preview": preview,
+            "notice": "Read the complete result from its artifact with a bounded offset and limit."
+        });
         Ok(())
     }
 }

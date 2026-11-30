@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use octoii_core::{
-    agent::ToolEffectInput,
+    agent::{ApprovalDecision, ApprovalError, ToolEffectInput},
     declarations::ToolCaller,
     permissions::{Effect, Grants, Mode},
     routing::DeviceSelector,
@@ -26,13 +26,19 @@ impl ThreadRunner {
         self.check_workspace_binding().await?;
         let mut grants = Grants::default();
         for call in calls {
-            self.check_tool_target(&call).await?;
+            let epoch = self.check_tool_target(&call).await?;
             let tool = self.registrar.tool_for(&call).map_err(Error::Extension)?;
-            grants.add(octoii_core::permissions::patterns_of(
-                &tool
-                    .effect(&call.call.arguments)
-                    .map_err(Error::Extension)?,
-            ));
+            let effect = tool
+                .effect(&call.call.arguments)
+                .map_err(Error::Extension)?;
+            if self.verify_tool_approval(&call, &effect, epoch)? != ApprovalDecision::Always {
+                return Err(ApprovalError::InvalidToolCredentials.into());
+            }
+            let grant = octoii_core::permissions::patterns_of(&effect);
+            if !grant.cover(&effect) {
+                return Err(ApprovalError::InvalidToolDecisions.into());
+            }
+            grants.add(grant);
         }
         self.profile.add_grants(project, grants).await?;
         Ok(encode(&self.profile.grants(project).await?)?)
@@ -44,9 +50,21 @@ impl ThreadRunner {
         dispatch: ManagedDispatch,
     ) -> Result<Bytes> {
         let input: ToolEffectInput = decode(payload)?;
-        self.check_tool_target(&input).await?;
-        self.check_workspace_binding().await?;
+        let epoch = self.check_tool_target(&input).await?;
+        // The VM can report a successful relocation even after its old checkout
+        // becomes invalid. Each tool it yields still checks the binding.
+        if input.call.name != "execute" {
+            self.check_workspace_binding().await?;
+        }
         let tool = self.registrar.tool_for(&input).map_err(Error::Extension)?;
+        if matches!(dispatch, ManagedDispatch::Start)
+            && (input.approval_requirement.is_some() || input.approval.is_some())
+        {
+            let effect = tool
+                .effect(&input.call.arguments)
+                .map_err(Error::Extension)?;
+            self.verify_tool_approval(&input, &effect, epoch)?;
+        }
         let mut output = if let Some(approval) = &input.managed_approval {
             managed_tools::dispatch(self, &input, approval, dispatch).await?
         } else if let ManagedDispatch::Start = dispatch
@@ -97,10 +115,30 @@ impl ThreadRunner {
         Ok(())
     }
 
-    async fn check_tool_target(&self, input: &ToolEffectInput) -> Result<()> {
+    fn verify_tool_approval(
+        &self,
+        input: &ToolEffectInput,
+        effect: &Effect,
+        epoch: u64,
+    ) -> Result<ApprovalDecision> {
+        let approval = input
+            .approval
+            .as_ref()
+            .ok_or(ApprovalError::InvalidToolCredentials)?;
+        Ok(approval.verify_for_dispatch(
+            input,
+            effect,
+            self.scope.id(),
+            epoch,
+            self.profile.clock().now_ms(),
+            |signer| crate::approval::authorize_signer(&self.profile, self.scope.id(), signer),
+        )?)
+    }
+
+    async fn check_tool_target(&self, input: &ToolEffectInput) -> Result<u64> {
         let reader = self.scope.reader();
         let snapshot = reader.snapshot().await?;
-        snapshot
+        let lease = snapshot
             .head()
             .and_then(|head| head.lease)
             .filter(|lease| {
@@ -120,19 +158,27 @@ impl ThreadRunner {
             .await?
             .ok_or(Error::InvalidService("thread metadata is missing"))?;
         let metadata: ThreadMeta = decode(metadata.as_ref())?;
+        let binding_matches = metadata.driver_binding == self.metadata.driver_binding
+            || matches!(
+                (&metadata.driver_binding, &self.metadata.driver_binding),
+                (
+                    octoii_core::driver::DriverBinding::External { instance: ready, state: octoii_core::driver::ExternalBindingState::Ready },
+                    octoii_core::driver::DriverBinding::External { instance: prepared, .. }
+                ) if ready == prepared
+            );
         if input.workspace_id != metadata.workspace_id
             || input.workspace_id != self.metadata.workspace_id
             || input.audience != metadata.audience
             || input.audience != self.metadata.audience
             || input.mode != metadata.mode
             || input.mode != self.metadata.mode
-            || metadata.driver_binding != self.metadata.driver_binding
+            || !binding_matches
             || input.caller != ToolCaller::from(&metadata.driver_binding)
             || input.selector != selector(&input.call.name, metadata.workspace_id.as_deref())
         {
             return Err(Error::UnsupportedTarget);
         }
-        Ok(())
+        Ok(lease.epoch)
     }
 }
 

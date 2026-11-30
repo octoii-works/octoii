@@ -66,11 +66,42 @@ impl DurableHandler for Resources {
         turn: &mut TurnCx<'_, S>,
         event: DurableEvent,
     ) -> siphon_durable::Result<()> {
+        let lease_lost = matches!(event, DurableEvent::LeaseLost);
+        let signal = matches!(event, DurableEvent::Signal { .. });
+        let residency = if lease_lost || signal {
+            self.runner().map(|runner| runner.script_residency.clone())
+        } else {
+            None
+        };
+        let cursor = if signal && residency.as_ref().is_some_and(|cache| cache.has_resident()) {
+            Some(turn.event_cursor().await?)
+        } else {
+            None
+        };
         let mut resources = self.machine.lock().await;
         let machine = resources
             .as_mut()
             .ok_or_else(|| HandlerError::new(UNPREPARED))?;
-        machine.handle(turn, event).await
+        machine.handle(turn, event).await?;
+        if let Some(residency) = residency {
+            let mut stopped = lease_lost;
+            if let Some(before) = cursor {
+                let after = turn.event_cursor().await?;
+                if after > before {
+                    stopped = turn
+                        .read_events_range(after..=after)
+                        .await?
+                        .into_iter()
+                        .any(|(_, raw)| {
+                            matches!(decode::<ThreadEvent>(&raw), Ok(ThreadEvent::TurnCancelled))
+                        });
+                }
+            }
+            if stopped {
+                residency.stop();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -110,6 +141,13 @@ impl<'a> ThreadSession<'a> {
     pub(crate) async fn prepare(&mut self, node: &Node, reviewer: Option<String>) -> Result<()> {
         let snapshot = self.open.scope.reader().snapshot().await?;
         let raw_metadata = metadata_at(self.open, &snapshot).await?;
+        let metadata: ThreadMeta = decode(raw_metadata.as_ref())?;
+        let reviewer = matches!(
+            metadata.driver_binding,
+            octoii_core::driver::DriverBinding::OctoiiNative
+        )
+        .then_some(reviewer)
+        .flatten();
         let cached = self
             .engine
             .handler()
@@ -117,7 +155,8 @@ impl<'a> ThreadSession<'a> {
             .borrow()
             .as_ref()
             .filter(|prepared| {
-                prepared.raw_metadata.as_ref() == raw_metadata.as_ref()
+                (prepared.raw_metadata.as_ref() == raw_metadata.as_ref()
+                    || same_provider_configuration(&prepared.runner.metadata, &metadata))
                     && prepared.runner.reviewer == reviewer
             })
             .map(|prepared| Rc::clone(&prepared.runner));
@@ -138,7 +177,6 @@ impl<'a> ThreadSession<'a> {
             return Ok(());
         }
         self.close().await;
-        let metadata = decode(raw_metadata.as_ref())?;
         let (mut machine, runner) = node
             .prepare_resources(self.open, metadata, reviewer)
             .await?;
@@ -180,6 +218,18 @@ impl<'a> ThreadSession<'a> {
         Ok(local_lease_expires_at(&self.open.scope, None).await?)
     }
 
+    pub(crate) async fn renew_provider_interaction(&mut self) -> Result<bool> {
+        if self.epoch().is_none() || self.engine.handler().runner().is_none() {
+            return Ok(false);
+        }
+        let state = state(&self.open.scope).await?;
+        if !state.has_pending_provider_interaction() {
+            return Ok(false);
+        }
+        self.engine.renew().await?;
+        Ok(true)
+    }
+
     pub(crate) async fn submit(&mut self, node: &Rc<Node>, item: InboxItem) -> Result<TurnOutcome> {
         match self.begin_turn(node, &item).await? {
             Some(before) => self.finish_turn(node, before).await,
@@ -194,13 +244,26 @@ impl<'a> ThreadSession<'a> {
     ) -> Result<Option<u64>> {
         if matches!(item, InboxItem::SubmitMessage(_) | InboxItem::Steer(_)) {
             let runner = self.runner()?;
-            match runner.provider(&runner.metadata.model).await {
-                Ok(_) => {}
-                Err(Error::MissingProvider(_)) => {
-                    self.queue(node, item).await?;
-                    return Ok(None);
+            if matches!(
+                state(&self.open.scope).await?.harness_uncertainty(),
+                Some(octoii_core::harness::HarnessUncertainty::Interaction)
+            ) {
+                return Err(Error::InvalidService(
+                    "reconcile the previous provider interaction before sending another turn",
+                ));
+            }
+            if matches!(
+                runner.metadata.driver_binding,
+                octoii_core::driver::DriverBinding::OctoiiNative
+            ) {
+                match runner.provider(&runner.metadata.model).await {
+                    Ok(_) => {}
+                    Err(Error::MissingProvider(_)) => {
+                        self.queue(node, item).await?;
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             }
         }
         let reader = self.open.scope.reader();
@@ -314,9 +377,6 @@ impl<'a> ThreadSession<'a> {
     }
 
     pub(crate) async fn configure(&mut self, node: &Node, model: String, mode: Mode) -> Result<()> {
-        if octoii_ai::catalogue::split_reference(&model).is_none() {
-            return Err(Error::UnknownModel(model));
-        }
         let scope = self.open.scope.as_ref();
         loop {
             let mut tx = scope.begin().await?;
@@ -336,6 +396,13 @@ impl<'a> ThreadSession<'a> {
             }
             let raw_metadata = metadata_at(self.open, tx.snapshot()).await?;
             let mut metadata: ThreadMeta = decode(raw_metadata.as_ref())?;
+            if matches!(
+                metadata.driver_binding,
+                octoii_core::driver::DriverBinding::OctoiiNative
+            ) && octoii_ai::catalogue::split_reference(&model).is_none()
+            {
+                return Err(Error::UnknownModel(model));
+            }
             metadata.model.clone_from(&model);
             metadata.mode = mode;
             tx.put(META, encode(&metadata)?)?;
@@ -436,6 +503,27 @@ impl<'a> ThreadSession<'a> {
         runner.blobs.release_published_blobs();
         Ok(())
     }
+}
+
+fn same_provider_configuration(previous: &ThreadMeta, next: &ThreadMeta) -> bool {
+    use octoii_core::driver::DriverBinding;
+
+    let (
+        DriverBinding::External {
+            instance: first, ..
+        },
+        DriverBinding::External {
+            instance: second, ..
+        },
+    ) = (&previous.driver_binding, &next.driver_binding)
+    else {
+        return false;
+    };
+    first == second
+        && previous.mode == next.mode
+        && previous.model == next.model
+        && previous.workspace_id == next.workspace_id
+        && previous.audience == next.audience
 }
 
 async fn metadata_at(open: &OpenThread, snapshot: &ScopeSnapshot) -> Result<Value> {
@@ -648,9 +736,7 @@ mod tests {
     };
     use octoii_client::NewThread;
     use octoii_core::{
-        agent::{
-            ApprovalDecision, ApprovalIntent, ApprovalResolution, ScriptCheckpoint, script_key,
-        },
+        agent::{ApprovalDecision, ApprovalIntent, ScriptCheckpoint, script_key},
         permissions::{Mode, Sandbox},
     };
     use serde_json::json;
@@ -729,7 +815,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source, code);
-        assert!(checkpoint.batches.is_empty());
+        assert_eq!(checkpoint.history.batches, 0);
         session.close().await;
         drop(session);
         let expires_at = snapshot
@@ -741,15 +827,7 @@ mod tests {
             .physical_ms;
         assert!(node.profile().clock().now_ms() < expires_at);
         let mut resumed = node.thread_session(&thread).await.unwrap();
-        let intent = ApprovalIntent::new(
-            &approval,
-            ApprovalResolution {
-                id: approval.id.clone(),
-                decision: ApprovalDecision::Always,
-                answer: None,
-            },
-        )
-        .unwrap();
+        let intent = ApprovalIntent::respond(&approval, ApprovalDecision::Always, None).unwrap();
         let before = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             resumed.stage_approval(&node, intent.into()),
@@ -868,11 +946,12 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
+            assert_eq!(
                 decode::<ScriptCheckpoint>(checkpoint.as_ref())
                     .unwrap()
-                    .batches
-                    .is_empty()
+                    .history
+                    .batches,
+                0
             );
         }
 
@@ -893,15 +972,7 @@ mod tests {
         assert_eq!(reloaded.reviewer.as_deref(), Some(references[0].as_str()));
         assert_eq!(session.epoch(), Some(epoch));
         let approve = |request: &octoii_core::agent::ApprovalRequest| {
-            ApprovalIntent::new(
-                request,
-                ApprovalResolution {
-                    id: request.id.clone(),
-                    decision: ApprovalDecision::Approve,
-                    answer: None,
-                },
-            )
-            .unwrap()
+            ApprovalIntent::respond(request, ApprovalDecision::Approve, None).unwrap()
         };
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let before = session

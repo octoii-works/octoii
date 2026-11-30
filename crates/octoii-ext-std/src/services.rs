@@ -6,20 +6,18 @@ use siphon_sandbox::Executor;
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
 use crate::{
-    BaseExtension, MemoryHost, Result, ThreadHost,
-    artifact::ArtifactTool,
+    BaseExtension, MemoryHost, Result, SecretHost, ThreadHost, WorkspaceHost,
+    artifact::{ArtifactOperation, ArtifactTool},
     coding::{EditTool, GlobTool, GrepTool, ReadTool, WriteTool},
-    delegate::DelegateTool,
+    delegate::{DelegateTool, HandoffTool},
     mcp::{McpClient, McpCloseGroup, McpRegistry},
     process::Processes,
     question::QuestionTool,
-    script::ExecuteRegistration,
+    script::{ExecuteRegistration, ScriptResidency, ScriptStepping},
     shell::ShellTool,
     storage::{BlobLoader, BlobStager, ScopeStorage, Storage},
     terminal::TerminalTool,
-    thread::{ThreadOperation, ThreadTool},
-    view::ViewTool,
-    watch::WatchTool,
+    view::{ViewOperation, ViewTool},
     web_fetch::WebFetchTool,
     web_search::{WebSearchProvider, WebSearchTool},
     workspace::{ConfinedWorkspace, Workspace},
@@ -32,9 +30,13 @@ pub struct ToolServices<E> {
     storage: Rc<dyn Storage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
+    script_residency: Rc<ScriptResidency>,
+    script_stepping: ScriptStepping,
     live: LiveEventBus,
     memory: Option<Rc<dyn MemoryHost>>,
     thread_host: Option<Rc<dyn ThreadHost>>,
+    workspace_host: Option<Rc<dyn WorkspaceHost>>,
+    secret_host: Option<Rc<dyn SecretHost>>,
     web_search: Option<Rc<dyn WebSearchProvider>>,
     mcp: McpRegistry,
 }
@@ -66,9 +68,13 @@ impl<E> ToolServices<E> {
             blobs: Rc::new(BlobStager::new(storage.clone())),
             storage,
             clock,
+            script_residency: Rc::default(),
+            script_stepping: ScriptStepping::default(),
             live: LiveEventBus::new(NonZeroUsize::new(256).unwrap()),
             memory: None,
             thread_host: None,
+            workspace_host: None,
+            secret_host: None,
             web_search: None,
             mcp: McpRegistry::default(),
         }
@@ -94,6 +100,16 @@ impl<E> ToolServices<E> {
         self
     }
 
+    pub fn with_workspace_host(mut self, host: Rc<dyn WorkspaceHost>) -> Self {
+        self.workspace_host = Some(host);
+        self
+    }
+
+    pub fn with_secret_host(mut self, host: Rc<dyn SecretHost>) -> Self {
+        self.secret_host = Some(host);
+        self
+    }
+
     pub fn with_web_search(mut self, provider: Rc<dyn WebSearchProvider>) -> Self {
         self.web_search = Some(provider);
         self
@@ -105,7 +121,7 @@ impl<E> ToolServices<E> {
     }
 
     pub async fn bind_mcp_catalog(&mut self) -> Result<()> {
-        let result = self.mcp.bind_catalog().await;
+        let result = self.mcp.bind_catalog(self.secret_host.as_ref()).await;
         if result.is_err() {
             self.mcp_close_group().close().await;
         }
@@ -118,6 +134,15 @@ impl<E> ToolServices<E> {
 
     pub fn blob_stager(&self) -> Rc<BlobStager> {
         self.blobs.clone()
+    }
+
+    pub fn with_script_stepping(mut self, stepping: ScriptStepping) -> Self {
+        self.script_stepping = stepping;
+        self
+    }
+
+    pub fn script_residency(&self) -> Rc<ScriptResidency> {
+        self.script_residency.clone()
     }
 }
 
@@ -155,38 +180,67 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             workspace: workspace.clone(),
             processes: processes.clone(),
         }))?;
-        registrar.system_tool(Rc::new(ArtifactTool {
-            workspace: workspace.confined.clone(),
-            storage: self.storage.clone(),
-            blobs: self.blobs.clone(),
-        }))?;
-        registrar.system_tool(Rc::new(ViewTool {
-            workspace: workspace.confined.clone(),
-            storage: self.storage.clone(),
-        }))?;
-        registrar.system_tool(Rc::new(WebFetchTool))?;
-        registrar.system_tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
-        registrar.system_tool(Rc::new(WatchTool(self.clock.clone())))?;
-        for operation in [ThreadOperation::Read, ThreadOperation::Send] {
-            registrar.system_tool(Rc::new(ThreadTool {
+        for operation in [
+            ArtifactOperation::Create,
+            ArtifactOperation::Read,
+            ArtifactOperation::Edit,
+            ArtifactOperation::Update,
+        ] {
+            registrar.system_tool(Rc::new(ArtifactTool {
                 operation,
+                workspace: workspace.confined.clone(),
                 storage: self.storage.clone(),
-                host: self.thread_host.clone(),
+                blobs: self.blobs.clone(),
             }))?;
         }
+        for operation in [
+            ViewOperation::List,
+            ViewOperation::Read,
+            ViewOperation::Open,
+            ViewOperation::Update,
+            ViewOperation::Close,
+            ViewOperation::SendToUser,
+            ViewOperation::RenderScene,
+            ViewOperation::RenderHtml,
+        ] {
+            registrar.system_tool(Rc::new(ViewTool {
+                operation,
+                workspace: workspace.confined.clone(),
+                storage: self.storage.clone(),
+            }))?;
+        }
+        registrar.system_tool(Rc::new(WebFetchTool))?;
+        registrar.system_tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
+        crate::watch::register(registrar, self.clock.clone(), self.storage.clone())?;
+        crate::thread::register(registrar, self.storage.clone(), self.thread_host.clone())?;
         registrar.system_tool(Rc::new(DelegateTool {
             parent: self.storage.scope_id(),
             host: self.thread_host.clone(),
         }))?;
+        if let Some(host) = &self.thread_host {
+            registrar.system_tool(Rc::new(HandoffTool { host: host.clone() }))?;
+        }
         registrar.system_tool(Rc::new(QuestionTool))?;
         TerminalTool {
             workspace,
             processes,
         }
         .register(registrar)?;
-        crate::memory::register(registrar, self.memory.clone())?;
+        crate::memory::register(registrar, self.memory.clone(), self.storage.scope_id())?;
+        if let Some(host) = &self.workspace_host {
+            crate::workspace_tools::register(registrar, host.clone())?;
+        }
+        if let Some(host) = &self.secret_host {
+            crate::secret::register(registrar, host.clone(), self.mcp.secret_consumers())?;
+        }
         self.mcp.register(registrar)?;
-        ExecuteRegistration::new(self.storage.clone(), self.blobs.clone(), self.clock.clone())
-            .register(registrar)
+        ExecuteRegistration::new(
+            self.storage.clone(),
+            self.blobs.clone(),
+            self.clock.clone(),
+            self.script_residency.clone(),
+            self.script_stepping,
+        )
+        .register(registrar)
     }
 }

@@ -169,6 +169,12 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
             ThreadEvent::ThreadSignal(payload) => LlmMessage::Content(vec![InputContent::text(
                 format!("Message from another thread:\n{payload}"),
             )]),
+            ThreadEvent::ChildSettled {
+                child_id,
+                completed_turn,
+            } => LlmMessage::Content(vec![InputContent::text(format!(
+                "Child thread {child_id} settled at cursor {completed_turn}. Use thread.read or thread.merge_back for its result."
+            ))]),
             ThreadEvent::WatchTriggered {
                 reason, payload, ..
             } => {

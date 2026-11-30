@@ -8,6 +8,13 @@ description = "Octoii always-on headless execution node and RemoteExec host."
 
 [features]
 control-plane = ["dep:octoii-durable", "dep:siphon-octoii-bridge"]
+harnesses = [
+    "dep:octoii-harness-core",
+    "dep:octoii-harness-acp",
+    "dep:octoii-harness-codex",
+    "dep:octoii-harness-claude",
+    "dep:octoii-harness-plugin",
+]
 test-support = []
 
 [dependencies]
@@ -48,6 +55,11 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["user"] }
+octoii-harness-core = { workspace = true, optional = true }
+octoii-harness-acp = { workspace = true, optional = true }
+octoii-harness-codex = { workspace = true, optional = true }
+octoii-harness-claude = { workspace = true, optional = true }
+octoii-harness-plugin = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 siphon = { workspace = true, features = ["preset-cloud-node"] }

@@ -1,7 +1,7 @@
 use octoii_client::ipc::ApprovalPresenceError;
 use octoii_core::agent::{
-    ApprovalError, ApprovalIntent, ApprovalKind, ApprovalRequest, InboxItem,
-    SignedApprovalResolution, propose_inbox,
+    ApprovalError, ApprovalIntent, ApprovalRequest, InboxItem, SignedApprovalResolution,
+    propose_inbox,
 };
 use siphon_db::ScopeSnapshot;
 use siphon_durable::Clock;
@@ -114,8 +114,8 @@ pub(crate) async fn sign_approval<R: RefStore>(
         .ok_or(ApprovalError::RequestChanged)?;
     intent.validate_request(pending)?;
     if matches!(approval, ApprovalSubmission::ResidentUnverified(_))
-        && intent.decision().approves()
-        && matches!(&pending.kind, ApprovalKind::ToolCalls(_))
+        && intent.approves()
+        && pending.kind.requires_presence()
     {
         return Err(ApprovalPresenceError::Rejected.into());
     }
@@ -125,15 +125,8 @@ pub(crate) async fn sign_approval<R: RefStore>(
         .and_then(|head| head.lease)
         .filter(|lease| lease.epoch == epoch && now < lease.expires_at.physical_ms)
         .ok_or(ApprovalError::NoActiveEpoch)?;
-    let managed = crate::managed_tools::approvals(
-        profile,
-        scope.id(),
-        lease,
-        now,
-        pending,
-        intent.decision(),
-    )
-    .await?;
+    let managed =
+        crate::managed_tools::approvals(profile, scope.id(), lease, now, pending, intent).await?;
     approval.require_current(scope.id())?;
     Ok(InboxItem::ResolveApproval(
         SignedApprovalResolution::issue_managed(
@@ -192,7 +185,7 @@ impl Node {
 mod tests {
     use std::time::Duration;
 
-    use octoii_core::agent::{ApprovalDecision, ApprovalResolution};
+    use octoii_core::agent::{ApprovalDecision, ApprovalKind};
 
     use super::*;
 
@@ -200,20 +193,14 @@ mod tests {
     async fn resident_approval_is_scoped_to_one_intent_live_connection_and_deadline() {
         let pending = ApprovalRequest {
             id: "approval-1".into(),
-            kind: ApprovalKind::ToolCalls(Vec::new()),
+            kind: ApprovalKind::Question {
+                call_id: "call".into(),
+                tool_name: "thread.ask".into(),
+                prompt: "Continue?".into(),
+            },
             review_reason: None,
         };
-        let intent = |decision| {
-            ApprovalIntent::new(
-                &pending,
-                ApprovalResolution {
-                    id: pending.id.clone(),
-                    decision,
-                    answer: None,
-                },
-            )
-            .unwrap()
-        };
+        let intent = |decision| ApprovalIntent::respond(&pending, decision, None).unwrap();
         let scope = ScopeId([1; 16]);
         let (connected, connection) = watch::channel(());
         let deadline = Instant::now() + Duration::from_secs(5);

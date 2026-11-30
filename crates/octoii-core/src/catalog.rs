@@ -64,6 +64,12 @@ pub struct WorkspaceSpec {
     pub name: String,
     #[serde(with = "checkout_map")]
     pub host_bindings: BTreeMap<DeviceId, HostCheckout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scripts: BTreeMap<String, String>,
 }
 
 impl WorkspaceSpec {
@@ -146,6 +152,7 @@ pub struct HarnessInstanceDescriptor {
 #[serde(rename_all = "snake_case")]
 pub enum HarnessCapability {
     Resume,
+    Steer,
     Fork,
     InSessionModelSwitch,
     ApprovalRequests,
@@ -308,6 +315,9 @@ mod tests {
             id: "project".into(),
             name: "Project".into(),
             host_bindings: BTreeMap::from([(local, primary), (peer, secondary)]),
+            tracked_folders: Vec::new(),
+            default_profile: None,
+            scripts: BTreeMap::new(),
         };
         let encoded = encode(&project).unwrap();
         let value: serde_json::Value = decode(&encoded).unwrap();

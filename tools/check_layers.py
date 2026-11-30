@@ -25,6 +25,8 @@ IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
 GPU_FALLBACKS = {"wgpu", "naga", "winit"}
 HARNESS_PACKAGES = {"octoii-harness", "agent-client-protocol"}
+HARNESS_CRATES = {f"octoii-harness-{suffix}" for suffix in ("core", "acp", "codex", "claude", "plugin")}
+EDGE = "wasm32-unknown-unknown"
 HARNESS_SYMBOL = re.compile(r"octoii_harness|agent_client_protocol")
 
 # OS interfaces used directly belong at host boundaries. Their platform support
@@ -91,7 +93,7 @@ def check_engine_pins(errors):
     # lock entries, including optional packages omitted from the default graphs.
     entries = re.findall(r"^\[\[package\]\]\n(.*?)(?=^\[|\Z)", lockfile, re.MULTILINE | re.DOTALL)
     packages = [
-        dict(re.findall(r'^(name|source) = "([^"\n]+)"$', entry, re.MULTILINE))
+        dict(re.findall(r'^(name|source|version) = "([^"\n]+)"$', entry, re.MULTILINE))
         for entry in entries
     ]
     for engine in ("siphon", "octara"):
@@ -121,6 +123,10 @@ def check_engine_pins(errors):
                 f"Cargo.lock must resolve all {engine} packages from {expected}\n"
                 f"  Found {', '.join(sorted(mismatches))}"
             )
+    for adapter in sorted(HARNESS_CRATES):
+        matches = [package for package in packages if package["name"] == adapter]
+        if len(matches) != 1 or matches[0].get("version") != "0.0.1" or matches[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+            errors.append(f"Cargo.lock must resolve {adapter} 0.0.1 from crates.io")
 
 
 def check_workspace(errors):
@@ -159,6 +165,17 @@ def check_workspace(errors):
         reject(errors, f"{name} manifest", {
             dep["name"] for dep in direct if in_family(dep["name"], OS_INTERFACES)
         })
+
+    daemon = workspace["octoii-daemon"]
+    optional = {
+        dep["name"] for dep in daemon["dependencies"]
+        if dep["name"] in HARNESS_CRATES and dep["optional"] and dep["kind"] is None
+        and dep.get("path") is None and dep.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+    }
+    if optional != HARNESS_CRATES:
+        errors.append("the daemon must declare all external Harness crates as optional crates.io dependencies")
+    if set(daemon["features"].get("harnesses", [])) != {f"dep:{crate}" for crate in HARNESS_CRATES}:
+        errors.append("the daemon harnesses feature must explicitly enable the five Harness dependencies")
 
 
 def rust_code(source):
@@ -212,16 +229,15 @@ def check_graphs(errors):
         # edges are the production graph, with test-only dev edges excluded.
         release = tree(target, packages)
         reject(errors, f"{target} Release graph", release & {"octara-devtools"})
-        if target == IOS:
-            reject(errors, f"{target} default graph", {
-                package for package in default if in_family(package, HARNESS_PACKAGES)
-            })
+        reject(errors, f"{target} default graph", {
+            package for package in default if in_family(package, HARNESS_PACKAGES)
+        })
 
     linux_default = tree(LINUX, ("octoii-daemon",))
     reject(errors, f"{LINUX} default graph", {
         package for package in linux_default if in_family(package, HARNESS_PACKAGES)
     })
-    for target, packages in ((IOS, IOS_LIBRARIES), (LINUX, ("octoii-daemon",))):
+    for target, packages in ((MACOS, ("octoii-daemon",)), (IOS, IOS_LIBRARIES), (LINUX, ("octoii-daemon",)), (EDGE, ("octoii-daemon",))):
         graph = tree(target, packages, features=("--no-default-features",))
         reject(errors, f"{target} feature-off graph", {
             package for package in graph if in_family(package, HARNESS_PACKAGES)

@@ -1,12 +1,13 @@
 use crate::LocalProfile;
 use octoii_core::{
+    agent::ToolIdempotency,
     extension::LocalFuture,
     index::{SearchIndex, SearchScope},
-    memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_key, memory_scope_id},
+    memory::{MemoryEntry, MemoryPartition, SKILL_SCOPE_TAG, memory_key, memory_scope_id},
     schema::{decode, encode},
 };
-use octoii_ext_std::MemoryHost;
-use siphon_db::GcsParams;
+use octoii_ext_std::{MemoryChange, MemoryHost, MemoryOutcome};
+use siphon_db::{GcsParams, KeyRange};
 use siphon_store::Durability;
 use std::rc::Rc;
 pub(crate) struct ProfileMemory(pub Rc<LocalProfile>);
@@ -61,7 +62,7 @@ impl ProfileMemory {
                 .await?
                 .map(|bytes| decode::<MemoryEntry>(bytes.as_ref()))
                 .transpose()?;
-            match (&change, current) {
+            match (&change, current.as_ref()) {
                 (SkillChange::Create { .. }, None) => {}
                 (SkillChange::Create { .. }, Some(_)) => {
                     return Err(crate::Error::InvalidService("skill ID is already in use"));
@@ -80,6 +81,7 @@ impl ProfileMemory {
                             scope_tag: SKILL_SCOPE_TAG.into(),
                             title: title.clone(),
                             body: body.clone(),
+                            revision: next_revision(current.as_ref())?,
                             updated_hlc: at,
                         })?,
                     )?;
@@ -96,64 +98,195 @@ impl ProfileMemory {
 }
 
 impl MemoryHost for ProfileMemory {
-    fn search<'a>(&'a self, query: &'a str) -> LocalFuture<'a, Vec<MemoryEntry>> {
+    fn read<'a>(
+        &'a self,
+        partition: &'a MemoryPartition,
+        id: &'a str,
+    ) -> LocalFuture<'a, Option<MemoryEntry>> {
         Box::pin(async move {
             let result = async {
                 let scope = self.0.scope(memory_scope_id(self.0.authority_id()))?;
-                if query.is_empty() {
-                    return Ok(octoii_client::records::memory_entries(scope.reader()).await?);
-                }
-                let index = SearchIndex::load(
-                    scope.reader(),
-                    SearchScope::Memory,
-                    GcsParams::basic(scope.id().0),
+                let reader = scope.reader();
+                let snapshot = reader.snapshot().await?;
+                let key = partition.key(id);
+                Ok::<_, crate::Error>(
+                    reader
+                        .get(&snapshot, &key)
+                        .await?
+                        .map(|value| decode(value.as_ref()))
+                        .transpose()?,
                 )
-                .await?;
-                index
-                    .search(query)
-                    .into_iter()
-                    .filter_map(|key| index.get(key))
-                    .map(|v| Ok(decode(v)?))
-                    .collect::<crate::Result<Vec<_>>>()
             }
             .await;
-            result.map_err(|e| e.to_string())
+            result.map_err(|error| error.to_string())
         })
     }
-    fn put<'a>(
+
+    fn search<'a>(
         &'a self,
-        id: &'a str,
-        title: &'a str,
-        body: &'a str,
-        scope_tag: &'a str,
-    ) -> LocalFuture<'a, ()> {
+        partition: &'a MemoryPartition,
+        query: &'a str,
+    ) -> LocalFuture<'a, Vec<MemoryEntry>> {
         Box::pin(async move {
             let result = async {
                 let scope = self.0.scope(memory_scope_id(self.0.authority_id()))?;
-                loop {
-                    let mut tx = scope.begin().await?;
-                    let at = self.0.commit_time(tx.snapshot())?;
-                    tx.put(
-                        memory_key(id),
-                        encode(&MemoryEntry {
-                            id: id.into(),
-                            scope_tag: scope_tag.into(),
-                            title: title.into(),
-                            body: body.into(),
-                            updated_hlc: at,
-                        })?,
-                    )?;
-                    match scope.commit(tx, at, Durability::FullSync).await {
-                        Ok(_) => return Ok::<(), crate::Error>(()),
-                        Err(siphon_db::DbError::Conflict(_)) => continue,
-                        Err(e) => return Err(e.into()),
+                let reader = scope.reader();
+                if *partition == MemoryPartition::Global && !query.is_empty() {
+                    let index = SearchIndex::load(
+                        reader,
+                        SearchScope::Memory,
+                        GcsParams::basic(scope.id().0),
+                    )
+                    .await?;
+                    return index
+                        .search(query)
+                        .into_iter()
+                        .filter_map(|key| index.get(key))
+                        .map(|value| Ok(decode(value)?))
+                        .collect();
+                }
+                let snapshot = reader.snapshot().await?;
+                let query = query.to_lowercase();
+                let mut entries = Vec::new();
+                for value in reader
+                    .range(&snapshot, KeyRange::prefix(&partition.prefix()))
+                    .await?
+                    .into_values()
+                {
+                    let entry: MemoryEntry = decode(&value)?;
+                    if query.is_empty()
+                        || entry.title.to_lowercase().contains(&query)
+                        || entry.body.to_lowercase().contains(&query)
+                    {
+                        entries.push(entry);
                     }
                 }
+                Ok::<_, crate::Error>(entries)
             }
             .await;
-            result.map_err(|e| e.to_string())
+            result.map_err(|error| error.to_string())
         })
     }
+
+    fn mutate(
+        &self,
+        change: MemoryChange,
+        receipt: Option<ToolIdempotency>,
+    ) -> LocalFuture<'_, MemoryOutcome> {
+        Box::pin(async move {
+            self.change_entry(change, receipt)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+impl ProfileMemory {
+    async fn change_entry(
+        &self,
+        change: MemoryChange,
+        receipt: Option<ToolIdempotency>,
+    ) -> crate::Result<MemoryOutcome> {
+        let scope = self.0.scope(memory_scope_id(self.0.authority_id()))?;
+        let key = change.partition().key(change.id());
+        loop {
+            let mut tx = scope.begin().await?;
+            if let Some(receipt) = &receipt
+                && let Some(saved) = scope.get_in(&tx, &receipt.key()).await?
+            {
+                let (digest, outcome): ([u8; 32], MemoryOutcome) = decode(saved.as_ref())?;
+                if digest != receipt.digest() {
+                    return Err(crate::Error::InvalidService(
+                        "idempotency key is already bound to different input",
+                    ));
+                }
+                return Ok(outcome);
+            }
+            let current = scope
+                .get_in(&tx, &key)
+                .await?
+                .map(|value| decode::<MemoryEntry>(value.as_ref()))
+                .transpose()?;
+            let at = self.0.commit_time(tx.snapshot())?;
+            let outcome = match (&change, current) {
+                (
+                    MemoryChange::Edit {
+                        expected_rev: Some(expected),
+                        ..
+                    },
+                    Some(current),
+                ) if *expected != current.revision => MemoryOutcome::Conflict {
+                    id: current.id,
+                    current_rev: current.revision,
+                },
+                (
+                    MemoryChange::Write {
+                        id, title, body, ..
+                    },
+                    current,
+                ) => {
+                    let revision = next_revision(current.as_ref())?;
+                    let entry = MemoryEntry {
+                        id: id.clone(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        scope_tag: current.map_or_else(|| "user".into(), |entry| entry.scope_tag),
+                        revision,
+                        updated_hlc: at,
+                    };
+                    validate_entry(&entry)?;
+                    tx.put(key.clone(), encode(&entry)?)?;
+                    MemoryOutcome::Written {
+                        id: entry.id,
+                        revision,
+                    }
+                }
+                (MemoryChange::Edit { operation, .. }, Some(mut entry)) => {
+                    operation
+                        .clone()
+                        .apply(&mut entry.body)
+                        .map_err(crate::Error::InvalidService)?;
+                    entry.revision = next_revision(Some(&entry))?;
+                    entry.updated_hlc = at;
+                    validate_entry(&entry)?;
+                    tx.put(key.clone(), encode(&entry)?)?;
+                    MemoryOutcome::Written {
+                        id: entry.id,
+                        revision: entry.revision,
+                    }
+                }
+                (MemoryChange::Edit { .. }, None) => {
+                    return Err(crate::Error::InvalidService("unknown memory entry"));
+                }
+            };
+            if let Some(receipt) = &receipt {
+                tx.put(receipt.key(), encode(&(receipt.digest(), &outcome))?)?;
+            } else if matches!(outcome, MemoryOutcome::Conflict { .. }) {
+                return Ok(outcome);
+            }
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(outcome),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn next_revision(entry: Option<&MemoryEntry>) -> crate::Result<u64> {
+    entry
+        .map_or(0, |entry| entry.revision)
+        .checked_add(1)
+        .ok_or(crate::Error::InvalidService("memory revision exhausted"))
+}
+
+fn validate_entry(entry: &MemoryEntry) -> crate::Result<()> {
+    if entry.title.trim().is_empty() || entry.title.len() > 512 || entry.body.len() > 64 * 1024 {
+        return Err(crate::Error::InvalidService(
+            "memory entries require a title up to 512 bytes and a body up to 64 KiB",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,7 +299,15 @@ mod tests {
         let profile = Rc::new(LocalProfile::init(directory.path()).await.unwrap());
         let memory = ProfileMemory(profile);
         memory
-            .put("note", "Project notes", "Preserve this", "workspace")
+            .mutate(
+                MemoryChange::Write {
+                    partition: MemoryPartition::Global,
+                    id: "note".into(),
+                    title: "Project notes".into(),
+                    body: "Preserve this".into(),
+                },
+                None,
+            )
             .await
             .unwrap();
         assert!(
@@ -209,7 +350,7 @@ mod tests {
             .await
             .unwrap();
 
-        let entries = memory.search("").await.unwrap();
+        let entries = memory.search(&MemoryPartition::Global, "").await.unwrap();
         assert!(entries.iter().any(|entry| {
             entry.id == "release"
                 && entry.title == "Release notes"
@@ -219,8 +360,76 @@ mod tests {
             .change_skill("release", SkillChange::Delete)
             .await
             .unwrap();
-        let entries = memory.search("").await.unwrap();
+        let entries = memory.search(&MemoryPartition::Global, "").await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].body, "Preserve this");
+    }
+    #[tokio::test]
+    async fn edits_compare_the_live_revision_and_keep_scratchpads_separate() {
+        use octoii_core::memory::TextEdit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Rc::new(LocalProfile::init(dir.path()).await.unwrap());
+        let memory = ProfileMemory(profile);
+        let partition = MemoryPartition::Thread(siphon_store::ScopeId([9; 16]));
+        let id = "notes";
+        for (partition, body) in [
+            (partition.clone(), "α"),
+            (MemoryPartition::Global, "global"),
+        ] {
+            let written = memory
+                .mutate(
+                    MemoryChange::Write {
+                        partition,
+                        id: id.into(),
+                        title: "Notes".into(),
+                        body: body.into(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                written,
+                MemoryOutcome::Written { revision: 1, .. }
+            ));
+        }
+        let edit = |text: &str| MemoryChange::Edit {
+            partition: partition.clone(),
+            id: id.into(),
+            expected_rev: Some(1),
+            operation: TextEdit::Append { text: text.into() },
+        };
+        let (left, right) = tokio::join!(
+            memory.mutate(edit("L"), None),
+            memory.mutate(edit("R"), None)
+        );
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert!(matches!(
+            (left, right),
+            (
+                MemoryOutcome::Written { revision: 2, .. },
+                MemoryOutcome::Conflict { current_rev: 2, .. }
+            ) | (
+                MemoryOutcome::Conflict { current_rev: 2, .. },
+                MemoryOutcome::Written { revision: 2, .. }
+            )
+        ));
+        let thread = memory.read(&partition, id).await.unwrap().unwrap();
+        assert!(["αL", "αR"].contains(&thread.body.as_str()));
+        assert_eq!(thread.revision, 2);
+        let global = memory
+            .read(&MemoryPartition::Global, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(global.body, "global");
+        assert!(
+            memory
+                .search(&partition, "global")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

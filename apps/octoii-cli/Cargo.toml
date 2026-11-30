@@ -8,6 +8,7 @@ description = "Octoii CLI for the resident daemon and local read-only profile."
 
 [features]
 control-plane = ["octoii-daemon/control-plane"]
+harnesses = ["octoii-daemon/harnesses"]
 
 [dependencies]
 clap.workspace = true
@@ -16,15 +17,16 @@ octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-daemon.workspace = true
 octoii-runtime.workspace = true
+rand.workspace = true
 rpassword = "7"
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rand.workspace = true
 security-framework = "3.7"
 
 [dev-dependencies]

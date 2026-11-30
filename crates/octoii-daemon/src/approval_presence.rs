@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use octoii_client::ipc::{ApprovalPresenceError, OperationError};
-use octoii_core::agent::{ApprovalDecision, ApprovalError, ApprovalIntent, ApprovalKind};
+use octoii_core::agent::{ApprovalDecision, ApprovalError, ApprovalIntent};
 use octoii_runtime::hosting::{Node, ResidentApproval};
 use tokio::{
     sync::{Semaphore, watch},
@@ -45,24 +45,29 @@ impl ApprovalPresence {
         intent: &ApprovalIntent,
         connection: watch::Receiver<()>,
     ) -> Result<Option<ResidentApproval>, OperationError> {
-        let decision = match intent.decision() {
-            ApprovalDecision::Approve => "Allow once",
-            ApprovalDecision::ForThread => "Allow in this thread",
-            ApprovalDecision::Always => "Always allow",
-            ApprovalDecision::Deny => return Ok(None),
-        };
         let (scope, request) = node.current_approval(thread, intent).await?;
-        let ApprovalKind::ToolCalls(calls) = request.kind else {
+        if !intent.approves() || !request.kind.requires_presence() {
             return Ok(None);
-        };
+        }
         let _permit = self
             .active
             .try_acquire()
             .map_err(|_| ApprovalPresenceError::Busy)?;
-        let count = calls.len();
-        let noun = if count == 1 { "call" } else { "calls" };
+        let choices: Vec<_> = [
+            ("Allow once", ApprovalDecision::Approve),
+            ("Allow in this thread", ApprovalDecision::ForThread),
+            ("Always allow", ApprovalDecision::Always),
+        ]
+        .into_iter()
+        .filter_map(|(label, decision)| {
+            let count = intent.decision_count(decision);
+            let noun = if count == 1 { "call" } else { "calls" };
+            (count != 0).then(|| format!("{label} {count} {noun}"))
+        })
+        .collect();
         let reason = format!(
-            "{decision} for Octoii tool request {} ({count} {noun})",
+            "{} for Octoii tool request {}",
+            choices.join(", "),
             request.id
         );
         let deadline = Instant::now() + CONFIRMATION_TIMEOUT;

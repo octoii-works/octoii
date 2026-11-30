@@ -1,56 +1,103 @@
-use std::rc::Rc;
+use std::{num::NonZeroU64, rc::Rc};
 
-use octoii_core::agent::ToolWait;
-use octoii_core::agent::{WatchDirective, WatchRecord, WatchTrigger};
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
+    agent::{
+        AgentState, ToolEffectInput, ToolEffectOutput, WatchDirective, WatchRecord, WatchTrigger,
+    },
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
-    extension::{LocalFuture, Tool},
+    extension::{LocalFuture, Registrar, Tool},
     permissions::{Effect, ToolAccess},
+    schema::STATE,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use crate::tool_schema::{action, integer, native, text, variants};
-use crate::{Error, Result, args};
-use crate::{effect_resource_id, with_result};
+use crate::{
+    Error, Result, args, effect_resource_id,
+    storage::Storage,
+    tool_schema::{integer, native, object, tagged, text, variants},
+    with_result,
+};
 
-pub(crate) struct WatchTool(pub(crate) Rc<dyn Fn() -> u64>);
-impl Tool for WatchTool {
+#[derive(Clone, Copy)]
+enum Operation {
+    List,
+    Read,
+    Create,
+    Update,
+    Delete,
+}
+
+struct ScheduleTool {
+    operation: Operation,
+    clock: Rc<dyn Fn() -> u64>,
+    storage: Rc<dyn Storage>,
+}
+
+impl Tool for ScheduleTool {
     fn declaration(&self) -> ToolDeclaration {
+        let (name, description, schema) = match self.operation {
+            Operation::List => (
+                "schedule.list",
+                "List schedules registered to this thread.",
+                object(json!({}), &[]),
+            ),
+            Operation::Read => (
+                "schedule.read",
+                "Read a schedule in this thread.",
+                object(json!({"id":text()}), &["id"]),
+            ),
+            Operation::Create => (
+                "schedule.create",
+                "Register a durable trigger that wakes this thread when it fires.",
+                object(
+                    json!({"name":text(),"reason":text(),"trigger":trigger_schema(),"notify_on_settle":{"type":"boolean","default":true}}),
+                    &["name", "reason", "trigger"],
+                ),
+            ),
+            Operation::Update => (
+                "schedule.update",
+                "Change a schedule's name, purpose, or trigger.",
+                object(
+                    json!({"id":text(),"name":text(),"reason":text(),"trigger":trigger_schema(),"notify_on_settle":{"type":"boolean","default":true}}),
+                    &["id"],
+                ),
+            ),
+            Operation::Delete => (
+                "schedule.delete",
+                "Remove a schedule and cancel its pending alarm.",
+                object(json!({"id":text()}), &["id"]),
+            ),
+        };
         native(
-            "schedule.watch",
+            name,
             ToolExposure::Platform,
-            ToolInvocation::Both,
-            "Suspend for a durable timer, GitHub pull request check, or webhook.",
-            variants(vec![
-                action(
-                    "timer",
-                    json!({ "after_seconds": integer(), "until": text(), "reason": text() }),
-                    &["reason"],
-                ),
-                action(
-                    "github_pr",
-                    json!({ "repository": text(), "pull_request": integer(), "head": text(), "check_run": text() }),
-                    &["repository", "pull_request", "head"],
-                ),
-                action(
-                    "webhook",
-                    json!({ "filter": { "type": "object" } }),
-                    &["filter"],
-                ),
-                action("cancel", json!({ "id": text() }), &["id"]),
-            ]),
+            ToolInvocation::Script,
+            description,
+            schema,
         )
     }
+
     fn access(&self) -> ToolAccess {
-        ToolAccess::Root
+        match self.operation {
+            Operation::List | Operation::Read => ToolAccess::All,
+            _ => ToolAccess::Working,
+        }
     }
-    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
-        Ok(Effect::Calls)
+
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        match self.operation {
+            Operation::List => args::<Empty>(arguments.clone()).map(|_| Effect::Reads),
+            Operation::Read => args::<Id>(arguments.clone()).map(|_| Effect::Reads),
+            Operation::Create => args::<Create>(arguments.clone()).map(|_| Effect::Calls),
+            Operation::Update => args::<Update>(arguments.clone()).map(|_| Effect::Calls),
+            Operation::Delete => args::<Id>(arguments.clone()).map(|_| Effect::Calls),
+        }
+        .map_err(|error| error.to_string())
     }
+
     fn exec<'a>(
         &'a self,
         id: EffectId,
@@ -58,111 +105,280 @@ impl Tool for WatchTool {
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
             let mut output = ToolEffectOutput::default();
-            let result: Result<Value> = async {
-                let directive = directive(
-                    effect_resource_id("watch", id),
-                    (self.0)(),
-                    input.call.arguments,
-                )?;
-                let result = match &directive {
-                    WatchDirective::Register(record) => {
-                        output.wait = Some(ToolWait::Dormant);
-                        json!({ "id": record.id, "trigger": record.trigger })
-                    }
-                    WatchDirective::Cancel(id) => json!({ "id": id, "status": "cancelled" }),
-                };
-                output.watches.push(directive);
-                Ok(result)
-            }
-            .await;
+            let result = self.run(id, input.call.arguments, &mut output).await;
             Ok(with_result(output, result))
         })
     }
 }
 
+impl ScheduleTool {
+    async fn run(
+        &self,
+        id: EffectId,
+        arguments: Value,
+        output: &mut ToolEffectOutput,
+    ) -> Result<Value> {
+        let snapshot = self.storage.snapshot().await?;
+        let state: AgentState = snapshot.record(STATE).await?.unwrap_or_default();
+        let watches = state.active_watches;
+        let find = |id: &str| watches.get(id).cloned().ok_or(Error::Missing("schedule"));
+        let now = (self.clock)();
+        let result = match self.operation {
+            Operation::List => {
+                args::<Empty>(arguments)?;
+                return Ok(json!(watches.into_values().collect::<Vec<_>>()));
+            }
+            Operation::Read => {
+                let Id { id } = args(arguments)?;
+                return Ok(json!(find(&id)?));
+            }
+            Operation::Create => {
+                let Create {
+                    name,
+                    reason,
+                    trigger,
+                    notify_on_settle,
+                } = args(arguments)?;
+                validate_label(&name)?;
+                validate_label(&reason)?;
+                let mut record = WatchRecord::automation(
+                    effect_resource_id("schedule", id),
+                    trigger.resolve(now)?,
+                    name,
+                    reason,
+                );
+                record.notify_on_settle = notify_on_settle.unwrap_or(true);
+                let result = json!(record);
+                output.watches.push(WatchDirective::Register(record));
+                result
+            }
+            Operation::Update => {
+                let Update {
+                    id,
+                    name,
+                    reason,
+                    trigger,
+                    notify_on_settle,
+                } = args(arguments)?;
+                let mut record = find(&id)?;
+                if let Some(name) = name {
+                    validate_label(&name)?;
+                    if let Some(automation) = record.automation.as_mut() {
+                        automation.name = name;
+                    } else {
+                        record.automation = Some(octoii_core::agent::Automation {
+                            name,
+                            last_run: None,
+                        });
+                    }
+                }
+                if let Some(reason) = reason {
+                    validate_label(&reason)?;
+                    record.reason = reason;
+                }
+                if let Some(trigger) = trigger {
+                    record.trigger = trigger.resolve(now)?;
+                    if record.state == octoii_core::agent::AutomationState::Completed {
+                        record.state = octoii_core::agent::AutomationState::Scheduled;
+                    }
+                }
+                if let Some(notify) = notify_on_settle {
+                    record.notify_on_settle = notify;
+                }
+                let result = json!(record);
+                output.watches.push(WatchDirective::Replace(record));
+                result
+            }
+            Operation::Delete => {
+                let Id { id } = args(arguments)?;
+                find(&id)?;
+                let result = json!({"id":id,"status":"deleted"});
+                output.watches.push(WatchDirective::Cancel(id));
+                result
+            }
+        };
+        Ok(result)
+    }
+}
+
+pub(crate) fn register(
+    registrar: &mut Registrar,
+    clock: Rc<dyn Fn() -> u64>,
+    storage: Rc<dyn Storage>,
+) -> std::result::Result<(), String> {
+    for operation in [
+        Operation::List,
+        Operation::Read,
+        Operation::Create,
+        Operation::Update,
+        Operation::Delete,
+    ] {
+        registrar.system_tool(Rc::new(ScheduleTool {
+            operation,
+            clock: clock.clone(),
+            storage: storage.clone(),
+        }))?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Input {
-    Timer {
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    name: String,
+    reason: String,
+    trigger: Trigger,
+    notify_on_settle: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Update {
+    id: String,
+    name: Option<String>,
+    reason: Option<String>,
+    trigger: Option<Trigger>,
+    notify_on_settle: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Trigger {
+    Once {
         after_seconds: Option<u64>,
         until: Option<String>,
-        reason: String,
     },
-    GithubPr {
+    Heartbeat {
+        every_seconds: NonZeroU64,
+    },
+    Cron {
+        time: String,
+        time_zone: String,
+    },
+    Watch {
         repository: String,
-        pull_request: u64,
+        pull_request: NonZeroU64,
         head: String,
         check_run: Option<String>,
     },
     Webhook {
         filter: Value,
     },
-    Cancel {
-        id: String,
-    },
 }
 
-pub(crate) fn directive(id: String, now: u64, arguments: Value) -> Result<WatchDirective> {
-    let input: Input = args(arguments)?;
-    let (trigger, reason) = match input {
-        Input::Timer {
-            after_seconds,
-            until,
-            reason,
-        } => {
-            let at = match (after_seconds, until) {
-                (Some(seconds), None) => seconds
-                    .checked_mul(1_000)
-                    .and_then(|ms| now.checked_add(ms)),
-                (None, Some(until)) => {
-                    let until = OffsetDateTime::parse(&until, &Rfc3339).map_err(Error::external)?;
-                    u64::try_from(until.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+impl Trigger {
+    fn resolve(self, now: u64) -> Result<WatchTrigger> {
+        match self {
+            Self::Once {
+                after_seconds,
+                until,
+            } => {
+                let at = match (after_seconds, until) {
+                    (Some(seconds), None) => seconds
+                        .checked_mul(1_000)
+                        .and_then(|ms| now.checked_add(ms)),
+                    (None, Some(until)) => {
+                        let until =
+                            OffsetDateTime::parse(&until, &Rfc3339).map_err(Error::external)?;
+                        u64::try_from(until.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+                    }
+                    _ => {
+                        return Err(Error::invalid(
+                            "once requires exactly one of after_seconds or until",
+                        ));
+                    }
                 }
-                _ => {
+                .filter(|at| *at > now)
+                .ok_or_else(|| Error::invalid("schedule requires a future deadline"))?;
+                Ok(WatchTrigger::Timer { at })
+            }
+            Self::Heartbeat { every_seconds } => {
+                let every_ms = every_seconds
+                    .checked_mul(NonZeroU64::new(1_000).unwrap())
+                    .ok_or_else(|| Error::invalid("heartbeat period is out of range"))?;
+                let at = now
+                    .checked_add(every_ms.get())
+                    .ok_or_else(|| Error::invalid("heartbeat deadline is out of range"))?;
+                Ok(WatchTrigger::Interval { at, every_ms })
+            }
+            Self::Cron { time, time_zone } => {
+                let time = time.parse().map_err(Error::external)?;
+                WatchTrigger::daily(time, time_zone, now)
+                    .ok_or_else(|| Error::invalid("invalid daily schedule or time zone"))
+            }
+            Self::Watch {
+                repository,
+                pull_request,
+                head,
+                check_run,
+            } => {
+                if !valid_repository(&repository) || head.trim().is_empty() {
                     return Err(Error::invalid(
-                        "timer requires exactly one of after_seconds or until",
+                        "GitHub watch requires owner/repo, a PR number and a head",
                     ));
                 }
+                Ok(WatchTrigger::External {
+                    filter: json!({ "type": "github_pr", "repository": repository, "pull_request": pull_request, "head": head, "check_run": check_run }),
+                })
             }
-            .ok_or_else(|| Error::invalid("timer deadline is out of range"))?;
-            if at <= now || reason.trim().is_empty() {
-                return Err(Error::invalid(
-                    "timer requires a future deadline and nonempty reason",
-                ));
-            }
-            (WatchTrigger::Timer { at }, reason)
+            Self::Webhook { filter } => WatchTrigger::webhook(filter)
+                .ok_or_else(|| Error::invalid("webhook filter requires an object")),
         }
-        Input::GithubPr {
-            repository,
-            pull_request,
-            head,
-            check_run,
-        } => {
-            if !valid_repository(&repository) || pull_request == 0 || head.trim().is_empty() {
-                return Err(Error::invalid(
-                    "GitHub watch requires owner/repo, a PR number and a head",
-                ));
-            }
-            let reason = format!("GitHub {repository}#{pull_request}");
-            let filter = json!({ "type": "github_pr", "repository": repository, "pull_request": pull_request, "head": head, "check_run": check_run });
-            (WatchTrigger::External { filter }, reason)
-        }
-        Input::Webhook { filter } => {
-            if !filter.is_object() {
-                return Err(Error::invalid("webhook filter requires an object"));
-            }
-            (
-                WatchTrigger::External {
-                    filter: json!({ "type": "webhook", "filter": filter }),
-                },
-                "Webhook".to_owned(),
-            )
-        }
-        Input::Cancel { id } => return Ok(WatchDirective::Cancel(id)),
-    };
-    Ok(WatchDirective::Register(WatchRecord::new(
-        id, trigger, reason,
-    )))
+    }
+}
+
+fn trigger_schema() -> Value {
+    variants(vec![
+        tagged(
+            "kind",
+            "once",
+            json!({"after_seconds":integer(),"until":text()}),
+            &[],
+        ),
+        tagged(
+            "kind",
+            "heartbeat",
+            json!({"every_seconds":{"type":"integer","minimum":1}}),
+            &["every_seconds"],
+        ),
+        tagged(
+            "kind",
+            "cron",
+            json!({"time":text(),"time_zone":text()}),
+            &["time", "time_zone"],
+        ),
+        tagged(
+            "kind",
+            "watch",
+            json!({"repository":text(),"pull_request":{"type":"integer","minimum":1},"head":text(),"check_run":text()}),
+            &["repository", "pull_request", "head"],
+        ),
+        tagged(
+            "kind",
+            "webhook",
+            json!({"filter":{"type":"object"}}),
+            &["filter"],
+        ),
+    ])
+}
+
+fn validate_label(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value.len() > 512 {
+        return Err(Error::invalid(
+            "schedule names and reasons must be nonempty and at most 512 bytes",
+        ));
+    }
+    Ok(())
 }
 
 fn valid_repository(repository: &str) -> bool {
@@ -183,19 +399,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timers_resolve_to_siphon_milliseconds() {
-        let now = 1_000;
+    fn one_time_triggers_resolve_to_siphon_milliseconds() {
         for input in [
-            json!({ "action": "timer", "after_seconds": 2, "reason": "wake up" }),
-            json!({ "action": "timer", "until": "1970-01-01T00:00:03Z", "reason": "wake up" }),
+            json!({ "kind": "once", "after_seconds": 2 }),
+            json!({ "kind": "once", "until": "1970-01-01T00:00:03Z" }),
         ] {
-            assert!(matches!(
-                directive("timer".into(), now, input),
-                Ok(WatchDirective::Register(WatchRecord {
-                    trigger: WatchTrigger::Timer { at: 3_000 },
-                    ..
-                }))
-            ));
+            assert_eq!(
+                args::<Trigger>(input).unwrap().resolve(1_000).unwrap(),
+                WatchTrigger::Timer { at: 3_000 }
+            );
         }
     }
 }

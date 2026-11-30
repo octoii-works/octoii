@@ -31,6 +31,9 @@ impl ThreadRunner {
         .ok_or(Error::InvalidService(
             "context has no compactable completed step",
         ))?;
+        #[cfg(debug_assertions)]
+        octoii_core::verify::StateVerifier::compaction(&window, cut)
+            .map_err(|error| Error::Extension(error.to_string()))?;
         let provider = self.provider(&input.model).await?;
         let entries = window.compacted_entries(cut).collect::<Vec<_>>();
         let context = format!(

@@ -580,6 +580,7 @@ mod tests {
             encode(&ArtifactManifest {
                 id: "artifact".into(),
                 title: "Retained artifact".into(),
+                revision: 1,
                 files: [(
                     "document".into(),
                     ArtifactEntry {
@@ -645,6 +646,7 @@ mod tests {
         let manifest = ArtifactManifest {
             id: "artifact".into(),
             title: "artifact".into(),
+            revision: 1,
             files: [(
                 "test.txt".into(),
                 ArtifactEntry {
@@ -935,6 +937,9 @@ mod tests {
                     sender: thread.scope_id,
                     caller_mode: octoii_core::permissions::Mode::FullAccess,
                     text: "relayed exactly once".into(),
+                    handoff: None,
+                    artifacts: Vec::new(),
+                    action: Default::default(),
                 })
                 .unwrap(),
             };

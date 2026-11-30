@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::{collections::BTreeMap, path::Path, rc::Rc};
 
 use octara::module::ModuleError;
 use octara::prelude::*;
@@ -9,12 +9,12 @@ use octara_icons as icons;
 use octara_kit::{ButtonVariant, button, text_area, text_field};
 use octoii_client::{Error, ipc::ApprovalPresenceError};
 use octoii_core::agent::{
-    ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ApprovalResolution,
-    ToolEffectInput,
+    ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalOutcome, ApprovalRequest,
+    ApprovalResolution, ToolEffectInput,
 };
 
 use super::{
-    RequestKey, answer_text, arguments_json, can_always, nonblank_argument, shortcut_decision,
+    RequestKey, answer_text, arguments_json, can_grant, nonblank_argument, shortcut_decision,
     tool_action,
 };
 use crate::{
@@ -39,10 +39,24 @@ pub(crate) fn ask_dock(
         request: Rc::clone(&request),
         text: b.signal(String::new()),
         submitting: b.signal(false),
-        message: b.signal(None),
+        message: b.signal(match &request.kind {
+            ApprovalKind::Harness(_) => request.review_reason.clone(),
+            _ => None,
+        }),
     };
     match &request.kind {
         ApprovalKind::Question { prompt, .. } => question(approval, prompt),
+        ApprovalKind::Harness(interaction) => {
+            let description = interaction.description();
+            if request.kind.requires_presence() {
+                provider_permission(approval, &description)
+            } else {
+                question(approval, &description)
+            }
+        }
+        ApprovalKind::ToolCalls(calls) if calls.len() > 1 => {
+            batch_permission(b, approval, calls, request.review_reason.clone())
+        }
         ApprovalKind::ToolCalls(calls) => {
             permission(b, approval, calls, request.review_reason.clone())
         }
@@ -161,14 +175,18 @@ impl Approval {
         if matches!(content, Answer::Required) && answer.is_none() {
             return false;
         }
-        let intent = match ApprovalIntent::new(
-            &self.request,
-            ApprovalResolution {
-                id: self.request.id.clone(),
-                decision,
-                answer,
-            },
-        ) {
+        self.submit_intent(w, ApprovalIntent::respond(&self.request, decision, answer))
+    }
+
+    fn submit_intent(
+        &self,
+        w: &mut WriteCx<'_>,
+        intent: Result<ApprovalIntent, octoii_core::agent::ApprovalError>,
+    ) -> bool {
+        if !self.is_active(w) || w.get(self.submitting) {
+            return false;
+        }
+        let intent = match intent {
             Ok(intent) => intent,
             Err(_) => {
                 w.set(
@@ -180,8 +198,7 @@ impl Approval {
         };
         w.set(self.submitting, true);
         w.set(self.message, None);
-        // The projected request does not carry effect risk. Authenticate every tool allow.
-        if decision.approves() && matches!(&self.request.kind, ApprovalKind::ToolCalls(_)) {
+        if intent.approves() && self.request.kind.requires_presence() {
             self.authenticate(w, intent);
         } else {
             self.send(w, intent);
@@ -297,16 +314,7 @@ fn permission(
         .children(
             review
                 .filter(|reason| !reason.trim().is_empty())
-                .map(|reason| {
-                    col()
-                        .test_id("ask-review")
-                        .gap(2.0)
-                        .text_color(ColorToken::TextMuted)
-                        .max_h(92.0)
-                        .overflow_y(Overflow::Scroll)
-                        .child(text("Auto Reviewer").text_size(11.0).text_weight(500))
-                        .child(text(reason).text_wrap(TextWrap::Words).text_size(12.0))
-                }),
+                .map(review_feedback),
         )
         .child(
             text("Device authentication is required to allow tools.")
@@ -360,14 +368,192 @@ fn permission(
                         .on_key(shortcuts(&approval, calls)),
                 ),
         )
-        .children((!calls.is_empty()).then(|| more(b, &approval, calls)))
+        .children(can_grant(calls, ApprovalDecision::ForThread).then(|| more(b, &approval, calls)))
+}
+
+type ToolDecisions = BTreeMap<String, ApprovalDecision>;
+
+fn batch_permission(
+    b: &mut BuildCx<'_>,
+    approval: Approval,
+    calls: &[ToolEffectInput],
+    review: Option<String>,
+) -> El {
+    let decisions = b.signal(ToolDecisions::new());
+    let submitting = approval.submitting;
+    let count = calls.len();
+    let mut rows = col()
+        .gap(SPACE_2)
+        .min_w(0.0)
+        .max_h(320.0)
+        .overflow_y(Overflow::Scroll);
+    for (index, call) in calls.iter().enumerate() {
+        let mut actions = row().wrap(FlexWrap::Wrap).gap(4.0);
+        for (label, decision) in [
+            ("Deny", ApprovalDecision::Deny),
+            ("Approve", ApprovalDecision::Approve),
+            ("Allow in this thread", ApprovalDecision::ForThread),
+            ("Always allow", ApprovalDecision::Always),
+        ] {
+            if !call.grant().permits(decision) {
+                continue;
+            }
+            actions = actions.child(row_decision(
+                &approval,
+                decisions,
+                index,
+                &call.call.id,
+                label,
+                decision,
+            ));
+        }
+        rows = rows.child(effect(b, &approval, index, call, Some(prompt(call))).child(actions));
+    }
+    let apply = approval.clone();
+    card(
+        format!("Review {count} actions"),
+        icons::SHIELD_QUESTION_MARK,
+    )
+    .child(rows)
+    .children(
+        review
+            .filter(|reason| !reason.trim().is_empty())
+            .map(review_feedback),
+    )
+    .child(approval.feedback())
+    .child(
+        row()
+            .test_id("ask-actions")
+            .wrap(FlexWrap::Wrap)
+            .justify(JustifyContent::End)
+            .gap(6.0)
+            .child(approval.action(
+                "Deny all",
+                "ask-deny",
+                ButtonVariant::Secondary,
+                ApprovalDecision::Deny,
+                Answer::Omit,
+            ))
+            .child(
+                button("Apply decisions")
+                    .sm()
+                    .variant(ButtonVariant::Primary)
+                    .test_id("ask-apply-decisions")
+                    .disabled(move |r: &mut ReadCx<'_>| {
+                        r.get(submitting) || r.with(decisions, |choices| choices.len() != count)
+                    })
+                    .on_press(move |w| {
+                        let intent = ApprovalIntent::new(
+                            &apply.request,
+                            ApprovalResolution {
+                                id: apply.request.id.clone(),
+                                outcome: ApprovalOutcome::ToolCalls {
+                                    decisions: w.get(decisions),
+                                    requested_instead: None,
+                                },
+                            },
+                        );
+                        apply.submit_intent(w, intent);
+                    })
+                    .build(),
+            )
+            .child(approval.action(
+                "Approve all",
+                "ask-allow",
+                ButtonVariant::Secondary,
+                ApprovalDecision::Approve,
+                Answer::Omit,
+            )),
+    )
+}
+
+fn row_decision(
+    approval: &Approval,
+    decisions: Signal<ToolDecisions>,
+    index: usize,
+    call_id: &str,
+    label: &'static str,
+    decision: ApprovalDecision,
+) -> El {
+    let selected_id = call_id.to_owned();
+    let call_id = call_id.to_owned();
+    let submitting = approval.submitting;
+    let action = match decision {
+        ApprovalDecision::Deny => "deny",
+        ApprovalDecision::Approve => "approve",
+        ApprovalDecision::ForThread => "for-thread",
+        ApprovalDecision::Always => "always",
+    };
+    button(label)
+        .sm()
+        .variant(ButtonVariant::Secondary)
+        .test_id(format!("ask-effect-{index}-{action}"))
+        .selected(move |r: &mut ReadCx<'_>| {
+            r.with(decisions, |choices| {
+                choices.get(&selected_id) == Some(&decision)
+            })
+        })
+        .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
+        .on_press(move |w| {
+            w.update(decisions, |choices| {
+                choices.insert(call_id.clone(), decision);
+            })
+        })
+        .build()
+        .when(State::SELECTED, |style| {
+            style
+                .bg(ColorToken::Accent)
+                .border_color(ColorToken::Accent)
+                .text_color(ColorToken::AccentText)
+        })
+}
+
+fn review_feedback(reason: String) -> El {
+    col()
+        .test_id("ask-review")
+        .gap(2.0)
+        .text_color(ColorToken::TextMuted)
+        .max_h(92.0)
+        .overflow_y(Overflow::Scroll)
+        .child(text("Auto Reviewer").text_size(11.0).text_weight(500))
+        .child(text(reason).text_wrap(TextWrap::Words).text_size(12.0))
+}
+
+fn provider_permission(approval: Approval, description: &str) -> El {
+    card("Provider approval", icons::SHIELD_QUESTION_MARK)
+        .child(
+            text(description)
+                .text_wrap(TextWrap::Words)
+                .max_h(180.0)
+                .overflow_y(Overflow::Scroll),
+        )
+        .child(approval.feedback())
+        .child(
+            row()
+                .justify(JustifyContent::End)
+                .gap(6.0)
+                .child(approval.action(
+                    "Deny",
+                    "ask-deny",
+                    ButtonVariant::Secondary,
+                    ApprovalDecision::Deny,
+                    Answer::Omit,
+                ))
+                .child(approval.action(
+                    "Allow once",
+                    "ask-allow",
+                    ButtonVariant::Primary,
+                    ApprovalDecision::Approve,
+                    Answer::Omit,
+                )),
+        )
 }
 
 fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> El {
     let open = b.signal(false);
     let submitting = approval.submitting;
     let approval = approval.clone();
-    let in_project = can_always(calls);
+    let in_project = can_grant(calls, ApprovalDecision::Always);
     col()
         .gap(SPACE_2)
         .child(
@@ -414,7 +600,7 @@ fn shortcuts(
     calls: &[ToolEffectInput],
 ) -> impl Fn(&mut WriteCx<'_>, &KeyEvent) -> bool + 'static {
     let approval = approval.clone();
-    let has_calls = !calls.is_empty();
+    let allows_thread_grant = can_grant(calls, ApprovalDecision::ForThread);
     move |w, event| match shortcut_decision(event) {
         Some(ApprovalDecision::Approve) => {
             approval.submit(w, ApprovalDecision::Approve, Answer::Omit)
@@ -422,7 +608,7 @@ fn shortcuts(
         Some(ApprovalDecision::Deny) => {
             approval.submit(w, ApprovalDecision::Deny, Answer::Optional)
         }
-        Some(ApprovalDecision::ForThread) if has_calls => {
+        Some(ApprovalDecision::ForThread) if allows_thread_grant => {
             approval.submit(w, ApprovalDecision::ForThread, Answer::Omit)
         }
         _ => false,
@@ -454,6 +640,33 @@ fn effect(
             .child(el().h(1.0).mb(3.0).bg(ColorToken::Border).a11y_hidden());
     }
     preview = preview.children(title.map(|title| text(title).text_size(12.0).text_weight(500)));
+    if input.call.name == "secret.request" {
+        for (field, label) in [
+            ("label", "Vault key"),
+            ("purpose", "Purpose"),
+            ("consumer", "HTTPS MCP consumer"),
+        ] {
+            if let Some(value) = nonblank_argument(input, field) {
+                preview = preview.child(
+                    col()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(label).text_size(11.0).text_weight(500))
+                        .child(
+                            text(value)
+                                .test_id(format!("secret-request-{field}"))
+                                .text_size(12.0)
+                                .text_wrap(TextWrap::Words),
+                        ),
+                );
+            }
+        }
+        return preview.child(
+            text("This grants one authenticated call within five minutes.")
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
+        );
+    }
     let terminal_input = match tool_action(input) {
         ("terminal", Some("write")) => nonblank_argument(input, "data"),
         _ => None,
@@ -554,6 +767,7 @@ fn working_directory(b: &mut BuildCx<'_>, app: App, input: &ToolEffectInput) -> 
 
 fn prompt(input: &ToolEffectInput) -> String {
     match tool_action(input) {
+        ("secret.request", _) => "Authorize this vault credential?".into(),
         ("shell", Some("run") | None) => "Run this command?".into(),
         ("shell", Some("cancel")) => "Cancel this command?".into(),
         ("terminal", Some("open")) => "Open a terminal?".into(),

@@ -175,6 +175,14 @@ impl RuntimeHandle {
         self.thread_reply(RuntimeOp::CreateThread(thread)).await
     }
 
+    pub async fn create_harness_thread(
+        &self,
+        thread: crate::ipc::NewHarnessThread,
+    ) -> Result<ThreadSummary> {
+        self.thread_reply(RuntimeOp::CreateHarnessThread(thread))
+            .await
+    }
+
     pub async fn create_thread_in_workspace(
         &self,
         title: String,

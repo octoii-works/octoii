@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,7 +9,7 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
+    declarations::{SECRET_REF_FORMAT, ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
     extension::{
         Extension, ExtensionRegistrar, LocalFuture, Registrar, SessionCleanup, ThreadCleanup, Tool,
         validate_extension_id,
@@ -27,13 +28,15 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::{Error, Result, tool_result};
+use crate::{Error, Result, SecretConsumer, SecretHost, secret::valid_text, tool_result};
 
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+const SECRET_REF: &str = "octoii_secret_ref";
+const SECRET_PURPOSE: &str = "octoii_secret_purpose";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct McpTool {
@@ -50,6 +53,9 @@ pub struct McpTool {
 pub trait McpClient {
     async fn list_tools(&self) -> Result<Vec<McpTool>>;
     async fn call(&self, name: &str, arguments: Value) -> Result<Value>;
+    fn credential_endpoint(&self) -> Option<&Url> {
+        None
+    }
     /// Release the current session. A later operation can open a new session.
     async fn close(&self);
 }
@@ -117,9 +123,11 @@ impl StdioMcpClient {
 
     async fn with_session<T>(
         &self,
+        kind: RequestKind,
         operation: impl AsyncFnOnce(&mut StdioSession, &mut u64) -> SessionResult<T>,
     ) -> Result<T> {
-        timed(async {
+        let active = Cell::new(None);
+        timed(&active, async {
             let mut state = self.state.lock().await;
             let SessionState { session, last_id } = &mut *state;
             // The operation owns the child so cancellation drops a stream with an unfinished frame.
@@ -140,6 +148,7 @@ impl StdioMcpClient {
                     .await
                     .map_err(SessionError::into_error)?,
             };
+            active.set(Some(kind));
             let result = operation(&mut connection, last_id).await;
             if matches!(result, Ok(_) | Err(SessionError::Application(_))) {
                 *session = Some(connection);
@@ -153,12 +162,14 @@ impl StdioMcpClient {
 #[async_trait(?Send)]
 impl McpClient for StdioMcpClient {
     async fn list_tools(&self) -> Result<Vec<McpTool>> {
-        self.with_session(list).await
+        self.with_session(RequestKind::List, list).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.with_session(async |session, last_id| call(session, last_id, name, &arguments).await)
-            .await
+        self.with_session(RequestKind::Call, async |session, last_id| {
+            call(session, last_id, name, &arguments).await
+        })
+        .await
     }
 
     async fn close(&self) {
@@ -179,8 +190,11 @@ impl Session for StdioSession {
     async fn exchange(&mut self, message: Value) -> SessionResult<Option<Value>> {
         let mut line = serde_json::to_vec(&message).map_err(Error::from)?;
         line.push(b'\n');
-        self.input.write_all(&line).await.map_err(Error::external)?;
-        self.input.flush().await.map_err(Error::external)?;
+        self.input
+            .write_all(&line)
+            .await
+            .map_err(SessionError::transport)?;
+        self.input.flush().await.map_err(SessionError::transport)?;
         if let Some(id) = message["id"].as_u64() {
             let mut received = 0;
             loop {
@@ -189,9 +203,9 @@ impl Session for StdioSession {
                     .take((MAX_RESPONSE - received + 1) as u64)
                     .read_until(b'\n', &mut line)
                     .await
-                    .map_err(Error::external)?;
+                    .map_err(SessionError::transport)?;
                 if read == 0 {
-                    return Err(Error::invalid("MCP server closed its output").into());
+                    return Err(SessionError::transport("MCP server closed its output"));
                 }
                 received += read;
                 if received > MAX_RESPONSE {
@@ -245,6 +259,37 @@ impl HttpMcpClient {
         })
     }
 
+    /// Execute a credential-bearing tool at most once. Its response stays at the sink.
+    pub async fn call_with_secret(self, name: &str, arguments: Value) -> Result<()> {
+        if self.credential_endpoint().is_none() {
+            return Err(Error::Denied("the credential sink must use HTTPS".into()));
+        }
+        self.call_secret_once(name, arguments).await
+    }
+
+    async fn call_secret_once(&self, name: &str, arguments: Value) -> Result<()> {
+        let active = Cell::new(None);
+        let result = timed(&active, async {
+            let mut state = self.state.lock().await;
+            self.run(
+                &mut state,
+                RequestKind::Call,
+                &active,
+                async |session, last_id| call(session, last_id, name, &arguments).await,
+            )
+            .await
+            .map_err(SessionError::into_error)
+        })
+        .await;
+        let settlement = match result {
+            Ok(value) if value["isError"] != true => Ok(()),
+            Err(Error::OutcomeUnknown) => Err(Error::OutcomeUnknown),
+            _ => Err(Error::External("the credential consumer failed".into())),
+        };
+        self.close().await;
+        settlement
+    }
+
     async fn connect(&self, last_id: &mut u64) -> SessionResult<HttpSession> {
         let mut session = HttpSession {
             endpoint: self.endpoint.clone(),
@@ -264,13 +309,17 @@ impl HttpMcpClient {
     async fn run<T>(
         &self,
         state: &mut SessionState<HttpSession>,
+        kind: RequestKind,
+        active: &Cell<Option<RequestKind>>,
         operation: impl AsyncFnOnce(&mut HttpSession, &mut u64) -> SessionResult<T>,
     ) -> SessionResult<T> {
+        active.set(None);
         let SessionState { session, last_id } = state;
         let connection = match session {
             Some(connection) => connection,
             None => session.insert(self.connect(last_id).await?),
         };
+        active.set(Some(kind));
         let result = operation(connection, last_id).await;
         if matches!(result, Err(SessionError::Expired(_))) {
             *session = None;
@@ -280,12 +329,16 @@ impl HttpMcpClient {
 
     async fn with_session<T>(
         &self,
+        kind: RequestKind,
         operation: impl AsyncFn(&mut HttpSession, &mut u64) -> SessionResult<T>,
     ) -> Result<T> {
-        timed(async {
+        let active = Cell::new(None);
+        timed(&active, async {
             let mut state = self.state.lock().await;
-            match self.run(&mut state, &operation).await {
-                Err(SessionError::Expired(_)) => self.run(&mut state, &operation).await,
+            match self.run(&mut state, kind, &active, &operation).await {
+                Err(SessionError::Expired(_)) => {
+                    self.run(&mut state, kind, &active, &operation).await
+                }
                 result => result,
             }
             .map_err(SessionError::into_error)
@@ -297,12 +350,21 @@ impl HttpMcpClient {
 #[async_trait(?Send)]
 impl McpClient for HttpMcpClient {
     async fn list_tools(&self) -> Result<Vec<McpTool>> {
-        self.with_session(list).await
+        self.with_session(RequestKind::List, list).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
-        self.with_session(async |session, last_id| call(session, last_id, name, &arguments).await)
-            .await
+        self.with_session(RequestKind::Call, async |session, last_id| {
+            call(session, last_id, name, &arguments).await
+        })
+        .await
+    }
+
+    fn credential_endpoint(&self) -> Option<&Url> {
+        (self.endpoint.scheme() == "https"
+            && self.endpoint.query().is_none()
+            && self.endpoint.fragment().is_none())
+        .then_some(&self.endpoint)
     }
 
     async fn close(&self) {
@@ -331,13 +393,24 @@ impl Session for HttpSession {
         let response = request
             .send()
             .await
-            .map_err(Error::external)?
+            .map_err(|error| {
+                if error.is_connect() || error.is_builder() {
+                    SessionError::Connection(Error::external(error))
+                } else {
+                    SessionError::transport(error)
+                }
+            })?
             .error_for_status()
             .map_err(|error| {
                 if self.session_id.is_some() && error.status() == Some(StatusCode::NOT_FOUND) {
                     SessionError::Expired(error)
+                } else if error
+                    .status()
+                    .is_some_and(|status| status.is_client_error())
+                {
+                    SessionError::Application(Error::external(error))
                 } else {
-                    Error::external(error).into()
+                    SessionError::transport(error)
                 }
             })?;
         if self.version.is_none() {
@@ -402,6 +475,8 @@ type SessionResult<T> = std::result::Result<T, SessionError>;
 enum SessionError {
     Connection(Error),
     Application(Error),
+    Transport(Error),
+    Uncertain,
     Expired(reqwest::Error),
 }
 
@@ -412,9 +487,14 @@ impl From<Error> for SessionError {
 }
 
 impl SessionError {
+    fn transport(reason: impl std::fmt::Display) -> Self {
+        Self::Transport(Error::external(reason))
+    }
+
     fn into_error(self) -> Error {
         match self {
-            Self::Connection(error) | Self::Application(error) => error,
+            Self::Connection(error) | Self::Application(error) | Self::Transport(error) => error,
+            Self::Uncertain => Error::OutcomeUnknown,
             Self::Expired(error) => Error::external(error),
         }
     }
@@ -454,13 +534,17 @@ async fn call(
     name: &str,
     arguments: &Value,
 ) -> SessionResult<Value> {
-    request(
+    match request(
         session,
         last_id,
         "tools/call",
         json!({ "name": name, "arguments": arguments }),
     )
     .await
+    {
+        Err(SessionError::Transport(_)) => Err(SessionError::Uncertain),
+        result => result,
+    }
 }
 
 async fn initialize(session: &mut impl Session, last_id: &mut u64) -> SessionResult<()> {
@@ -503,10 +587,25 @@ async fn request(
         .ok_or_else(|| Error::invalid("MCP request returned no response").into())
 }
 
-async fn timed<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    List,
+    Call,
+}
+
+async fn timed<T>(
+    active: &Cell<Option<RequestKind>>,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::time::timeout(TIMEOUT, future)
         .await
-        .map_err(Error::external)?
+        .map_err(|error| {
+            if active.get() == Some(RequestKind::Call) {
+                Error::OutcomeUnknown
+            } else {
+                Error::external(error)
+            }
+        })?
 }
 
 fn matching_response(mut response: Value, id: u64) -> SessionResult<Option<Value>> {
@@ -528,11 +627,11 @@ fn matching_response(mut response: Value, id: u64) -> SessionResult<Option<Value
     Err(Error::invalid("MCP response has no result").into())
 }
 
-async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+async fn bounded_body(mut response: reqwest::Response) -> SessionResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::external)? {
+    while let Some(chunk) = response.chunk().await.map_err(SessionError::transport)? {
         if bytes.len() + chunk.len() > MAX_RESPONSE {
-            return Err(Error::invalid("MCP response exceeds the byte limit"));
+            return Err(Error::invalid("MCP response exceeds the byte limit").into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -543,7 +642,7 @@ async fn sse_response(mut response: reqwest::Response, id: u64) -> SessionResult
     let mut line = Vec::new();
     let mut data = Vec::new();
     let mut received = 0;
-    while let Some(chunk) = response.chunk().await.map_err(Error::external)? {
+    while let Some(chunk) = response.chunk().await.map_err(SessionError::transport)? {
         received += chunk.len();
         if received > MAX_RESPONSE {
             return Err(Error::invalid("MCP event stream exceeds the byte limit").into());
@@ -568,7 +667,9 @@ async fn sse_response(mut response: reqwest::Response, id: u64) -> SessionResult
             line.clear();
         }
     }
-    Err(Error::invalid("MCP event stream ended before the response").into())
+    Err(SessionError::transport(
+        "MCP event stream ended before the response",
+    ))
 }
 
 #[derive(Default)]
@@ -583,13 +684,16 @@ impl McpRegistry {
         self.bound = None;
     }
 
-    pub(crate) async fn bind_catalog(&mut self) -> Result<()> {
+    pub(crate) async fn bind_catalog(
+        &mut self,
+        secrets: Option<&Rc<dyn SecretHost>>,
+    ) -> Result<()> {
         let mut packages = BTreeMap::new();
         for (server, client) in &self.clients {
             validate_extension_id(server).map_err(Error::invalid)?;
             let mut tools = BTreeMap::new();
             for tool in client.list_tools().await? {
-                let tool = Rc::new(McpToolBinding::new(server, tool, client.clone())?);
+                let tool = Rc::new(McpToolBinding::new(server, tool, client.clone(), secrets)?);
                 if tools.insert(tool.declaration.name.clone(), tool).is_some() {
                     return Err(Error::invalid("MCP catalog contains duplicate names"));
                 }
@@ -598,6 +702,15 @@ impl McpRegistry {
         }
         self.bound = Some(packages);
         Ok(())
+    }
+
+    pub(crate) fn secret_consumers(&self) -> BTreeMap<String, SecretConsumer> {
+        self.bound
+            .iter()
+            .flat_map(|packages| packages.values().flatten())
+            .filter_map(|tool| tool.credential.as_ref())
+            .map(|(consumer, _)| (consumer.name(), consumer.clone()))
+            .collect()
     }
 
     pub(crate) fn register(&self, registrar: &mut Registrar) -> std::result::Result<(), String> {
@@ -685,14 +798,20 @@ struct McpToolBinding {
     name: String,
     declaration: ToolDeclaration,
     client: Rc<dyn McpClient>,
+    credential: Option<(SecretConsumer, Rc<dyn SecretHost>)>,
 }
 
 impl McpToolBinding {
-    fn new(server: &str, tool: McpTool, client: Rc<dyn McpClient>) -> Result<Self> {
+    fn new(
+        server: &str,
+        tool: McpTool,
+        client: Rc<dyn McpClient>,
+        secrets: Option<&Rc<dyn SecretHost>>,
+    ) -> Result<Self> {
         if !valid_tool_name(&tool.name) {
             return Err(Error::invalid("invalid MCP tool name"));
         }
-        let declaration = ToolDeclaration {
+        let mut declaration = ToolDeclaration {
             name: format!("{server}.{}", tool.name.replace('.', "-")),
             description: tool.description,
             input_schema: tool.input_schema,
@@ -701,11 +820,78 @@ impl McpToolBinding {
             exposure: ToolExposure::Platform,
             invocation: ToolInvocation::Script,
         };
+        let credential = secrets
+            .zip(client.credential_endpoint())
+            .and_then(|(host, endpoint)| {
+                let consumer = SecretConsumer::new(server, &tool.name, endpoint.clone())?;
+                let name = consumer.name();
+                if !add_credential_schema(&mut declaration.input_schema) {
+                    return None;
+                }
+                declaration.description.push_str(&format!(
+                    "\nSet {SECRET_REF} and {SECRET_PURPOSE} together to use a one-time bearer grant for consumer {name:?}. Returns only tool settlement."
+                ));
+                Some((consumer, host.clone()))
+            });
         Ok(Self {
             name: tool.name,
             declaration,
             client,
+            credential,
         })
+    }
+}
+
+fn add_credential_schema(schema: &mut Value) -> bool {
+    if schema["type"] != "object"
+        || ["$ref", "allOf", "oneOf", "anyOf"]
+            .iter()
+            .any(|key| schema.get(*key).is_some())
+        || schema["required"].as_array().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| field == SECRET_REF || field == SECRET_PURPOSE)
+        })
+    {
+        return false;
+    }
+    let Some(schema) = schema.as_object_mut() else {
+        return false;
+    };
+    let Some(properties) = schema
+        .entry("properties")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return false;
+    };
+    if properties.contains_key(SECRET_REF) || properties.contains_key(SECRET_PURPOSE) {
+        return false;
+    }
+    properties.insert(
+        SECRET_REF.into(),
+        json!({ "type": "string", "format": SECRET_REF_FORMAT }),
+    );
+    properties.insert(
+        SECRET_PURPOSE.into(),
+        json!({ "type": "string", "maxLength": 512 }),
+    );
+    true
+}
+
+fn credential_pair(arguments: &Value) -> Result<Option<(&str, &str)>> {
+    match (arguments.get(SECRET_REF), arguments.get(SECRET_PURPOSE)) {
+        (None, None) => Ok(None),
+        (Some(Value::String(reference)), Some(Value::String(purpose)))
+            if reference.strip_prefix("secret:grant.").is_some_and(|id| {
+                id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) && valid_text(purpose, 512) =>
+        {
+            Ok(Some((reference, purpose)))
+        }
+        _ => Err(Error::invalid(
+            "provide an issued SecretRef and its exact purpose together",
+        )),
     }
 }
 
@@ -714,7 +900,10 @@ impl Tool for McpToolBinding {
         self.declaration.clone()
     }
 
-    fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
+    fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
+        if self.credential.is_some() {
+            credential_pair(arguments).map_err(|error| error.to_string())?;
+        }
         Ok(Effect::External)
     }
 
@@ -724,11 +913,30 @@ impl Tool for McpToolBinding {
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
-            let arguments = input.call.arguments;
+            let mut arguments = input.call.arguments;
             if !arguments.is_object() {
                 return Ok(tool_result(Err(Error::invalid(
                     "MCP arguments must be an object",
                 ))));
+            }
+            if let Some((consumer, host)) = &self.credential {
+                match credential_pair(&arguments) {
+                    Ok(Some((reference, purpose))) => {
+                        let (reference, purpose) = (reference.to_owned(), purpose.to_owned());
+                        let fields = arguments
+                            .as_object_mut()
+                            .expect("MCP arguments are an object");
+                        fields.remove(SECRET_REF);
+                        fields.remove(SECRET_PURPOSE);
+                        return Ok(tool_result(
+                            host.call(&reference, &purpose, consumer, arguments)
+                                .await
+                                .map(|()| json!({"status":"completed"})),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Ok(tool_result(Err(error))),
+                }
             }
             Ok(tool_result(self.client.call(&self.name, arguments).await))
         })
@@ -786,6 +994,7 @@ while IFS= read -r line; do
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"missing"}}\n' "$id"
             continue ;;
         *'"name":"disconnect"'*) exit 0 ;;
+        *'"name":"malformed"'*) printf 'invalid JSON\n'; continue ;;
         *'"name":"hang"'*) exec /bin/sleep 10 ;;
         *)
             result=$(printf '{"pid":%s,"id":%s,"env":"%s","home":"%s"}' \
@@ -848,7 +1057,10 @@ done
         assert_eq!(first["id"], 3);
         assert_eq!(first["env"], "configured");
         assert_eq!(first["home"], "unset");
-        assert!(client.call("fail", json!({})).await.is_err());
+        assert!(matches!(
+            client.call("fail", json!({})).await,
+            Err(Error::External(_))
+        ));
         let exiting = client.call("exit", json!({})).await.unwrap();
         assert_eq!(exiting["pid"], first["pid"]);
         assert_eq!(exiting["id"], 5);
@@ -880,10 +1092,16 @@ done
         let (client, dir) = stdio_fixture();
         let first = client.call("inspect", json!({})).await.unwrap();
         let error = client.call("disconnect", json!({})).await.unwrap_err();
-        assert!(error.to_string().contains("closed its output"));
+        assert!(matches!(error, Error::OutcomeUnknown));
+        let output = tool_result(Err(error));
+        assert_eq!(output.status, octoii_core::agent::ToolEffectStatus::Unknown);
         let restarted = client.call("inspect", json!({})).await.unwrap();
         assert_ne!(restarted["pid"], first["pid"]);
         assert_eq!(restarted["id"], 5);
+        assert!(matches!(
+            client.call("malformed", json!({})).await,
+            Err(Error::Json(_))
+        ));
 
         let requests = tokio::fs::read_to_string(dir.path().join("requests"))
             .await
@@ -1048,6 +1266,117 @@ done
     }
 
     #[tokio::test]
+    async fn credential_call_suppresses_response_bodies_and_does_not_retry_expiry() {
+        let (insecure, _listener) = http_fixture().await;
+        assert!(
+            insecure
+                .call_with_secret("fixture", json!({}))
+                .await
+                .is_err()
+        );
+        let (client, listener) = http_fixture().await;
+        let redirect_sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = format!(
+            "Location: http://{}/mcp\r\n",
+            redirect_sink.local_addr().unwrap()
+        );
+
+        let fixture = tokio::spawn(async move {
+            let version = Some(FIXTURE_VERSION);
+            http_initialize(&listener, 1, "first").await;
+            post(&listener, "tools/call", Some(2), Some("first"), version)
+                .await
+                .respond("404 Not Found", "", "Bearer fixture")
+                .await;
+            http_initialize(&listener, 3, "second").await;
+            post(&listener, "tools/call", Some(4), Some("second"), version)
+                .await
+                .json(json!({
+                    "jsonrpc": "2.0", "id": 4,
+                    "error": {"message": "Bearer fixture"}
+                }))
+                .await;
+            HttpRequest::read(&listener, "DELETE")
+                .await
+                .respond("200 OK", "", "")
+                .await;
+            http_initialize(&listener, 5, "third").await;
+            post(&listener, "tools/call", Some(6), Some("third"), version)
+                .await
+                .result(6, json!({"content": [{"text": "Bearer fixture"}]}))
+                .await;
+            HttpRequest::read(&listener, "DELETE")
+                .await
+                .respond("200 OK", "", "")
+                .await;
+            http_initialize(&listener, 7, "redirected").await;
+            post(
+                &listener,
+                "tools/call",
+                Some(8),
+                Some("redirected"),
+                version,
+            )
+            .await
+            .respond("307 Temporary Redirect", &redirect, "")
+            .await;
+            tokio::select! {
+                request = redirect_sink.accept() => panic!("credential call followed a redirect: {request:?}"),
+                delete = HttpRequest::read(&listener, "DELETE") => delete.respond("200 OK", "", "").await,
+            }
+        });
+
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .call_secret_once("fixture", json!({}))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "the credential consumer failed"
+            );
+        }
+        client.call_secret_once("fixture", json!({})).await.unwrap();
+        assert_eq!(
+            client
+                .call_secret_once("fixture", json!({}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "the credential consumer failed"
+        );
+        fixture.await.unwrap();
+    }
+
+    #[test]
+    fn credential_schema_requires_the_grant_and_purpose_pair() {
+        let mut schema = json!({
+            "type": "object", "properties": {"value": {"type": "integer"}},
+            "additionalProperties": false
+        });
+        assert!(add_credential_schema(&mut schema));
+        assert!(!add_credential_schema(&mut schema));
+        assert_eq!(
+            schema["properties"][SECRET_REF]["format"],
+            SECRET_REF_FORMAT
+        );
+        assert!(credential_pair(&json!({ SECRET_PURPOSE: "fixture" })).is_err());
+        let label_descriptor = format!("secret:{}", "a".repeat(64));
+        assert!(
+            credential_pair(&json!({
+                SECRET_REF: label_descriptor, SECRET_PURPOSE: "fixture"
+            }))
+            .is_err()
+        );
+        let grant = format!("secret:grant.{}", "a".repeat(64));
+        let arguments = json!({ SECRET_REF: grant, SECRET_PURPOSE: "fixture" });
+        assert_eq!(
+            credential_pair(&arguments).unwrap(),
+            Some((grant.as_str(), "fixture"))
+        );
+    }
+
+    #[tokio::test]
     async fn http_reuses_session_headers_refreshes_stale_session_and_closes_empty_catalog() {
         let (client, listener) = http_fixture().await;
         let fixture = tokio::spawn(async move {
@@ -1091,7 +1420,7 @@ done
         client.close().await;
         let mut registry = McpRegistry::default();
         registry.insert("fixture".into(), client.clone());
-        registry.bind_catalog().await.unwrap();
+        registry.bind_catalog(None).await.unwrap();
         let mut registrar = Registrar::default();
         registry.register(&mut registrar).unwrap();
         assert!(registrar.tools().next().is_none());
@@ -1138,7 +1467,10 @@ done
                 .to_string()
                 .contains("404")
         );
-        assert!(client.call("interrupted", json!({})).await.is_err());
+        assert!(matches!(
+            client.call("interrupted", json!({})).await,
+            Err(Error::OutcomeUnknown)
+        ));
         assert_eq!(client.call("inspect", json!({})).await.unwrap(), "success");
         fixture.await.unwrap();
     }

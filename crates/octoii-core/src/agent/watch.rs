@@ -12,6 +12,7 @@ use crate::schema::WatchId;
 #[serde(rename_all = "snake_case")]
 pub enum WatchDirective {
     Register(WatchRecord),
+    Replace(WatchRecord),
     Cancel(WatchId),
 }
 
@@ -29,6 +30,8 @@ pub struct WatchRecord {
     pub id: WatchId,
     pub trigger: WatchTrigger,
     pub reason: String,
+    #[serde(default = "notify_default")]
+    pub notify_on_settle: bool,
     #[serde(default)]
     pub state: AutomationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +44,7 @@ impl WatchRecord {
             id,
             trigger,
             reason,
+            notify_on_settle: true,
             state: AutomationState::Scheduled,
             automation: None,
         }
@@ -51,6 +55,7 @@ impl WatchRecord {
             id,
             trigger,
             reason,
+            notify_on_settle: true,
             state: AutomationState::Scheduled,
             automation: Some(Automation {
                 name,
@@ -68,6 +73,10 @@ impl WatchRecord {
             .as_ref()
             .map_or(&self.reason, |automation| &automation.name)
     }
+}
+
+const fn notify_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -201,6 +210,18 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     .active_watches
                     .insert(watch.id.clone(), watch.clone());
                 self.append(ThreadEvent::WatchRegistered(watch)).await?;
+            }
+            WatchDirective::Replace(watch) => {
+                if self.state.active_watches.contains_key(&watch.id) {
+                    self.cancel_alarm(&watch.id);
+                    if watch.is_armed() {
+                        self.arm_watch(&watch);
+                    }
+                    self.state
+                        .active_watches
+                        .insert(watch.id.clone(), watch.clone());
+                    self.append(ThreadEvent::WatchRegistered(watch)).await?;
+                }
             }
             WatchDirective::Cancel(id) => {
                 if self.state.active_watches.remove(&id).is_some() {

@@ -99,6 +99,7 @@ pub(super) struct Call {
     pub(super) key: u64,
     source: EventRow,
     result: Option<EventRow>,
+    progress: Option<EventRow>,
     children: SharedCalls,
 }
 
@@ -192,6 +193,7 @@ impl History {
             key: seq,
             source: row(),
             result: None,
+            progress: None,
             children: SharedCalls::default(),
         };
         match event.as_ref() {
@@ -221,6 +223,13 @@ impl History {
                 children.push(call_row());
                 self.positions
                     .insert(call.id.clone(), (row_index, index, Some(child)));
+                Some(row_index)
+            }
+            ThreadEvent::ScriptProgress { outer_call_id, .. } => {
+                let &(row_index, index, None) = self.positions.get(outer_call_id.as_str())? else {
+                    return None;
+                };
+                self.calls_mut(row_index)[index].progress = Some(row());
                 Some(row_index)
             }
             ThreadEvent::ToolResult { call_id, .. }
@@ -254,6 +263,7 @@ impl History {
                 None
             }
             ThreadEvent::UserMessage { .. }
+            | ThreadEvent::HarnessActivity(_)
             | ThreadEvent::TurnCancelled
             | ThreadEvent::TurnFailed { .. }
             | ThreadEvent::InterruptNotice { .. }
@@ -263,7 +273,7 @@ impl History {
                 self.add_row(seq, TimelineRow::Event(row()));
                 None
             }
-            ThreadEvent::ApprovalResolved(resolution) if resolution.answer.is_some() => {
+            ThreadEvent::ApprovalResolved(resolution) if resolution.answer().is_some() => {
                 self.stretch = None;
                 self.add_row(seq, TimelineRow::Event(row()));
                 None
@@ -438,16 +448,23 @@ pub(super) fn stretch_title(calls: &[Call]) -> String {
 }
 
 fn call_failed(call: &Call) -> bool {
-    call.result.as_ref().is_some_and(|event| {
-        matches!(
-            event.0.as_ref(),
+    call.result
+        .as_ref()
+        .is_some_and(|event| match event.0.as_ref() {
             ThreadEvent::ToolResult {
                 is_error: true,
                 interrupted: false,
                 ..
-            } | ThreadEvent::ScriptToolResult { is_error: true, .. }
-        )
-    }) || call.children.0.iter().any(call_failed)
+            } => true,
+            ThreadEvent::ScriptToolResult {
+                is_error, output, ..
+            } => {
+                *is_error
+                    && output.get("status").and_then(serde_json::Value::as_str) != Some("cancelled")
+            }
+            _ => false,
+        })
+        || call.children.0.iter().any(call_failed)
 }
 
 fn tool_glyph(name: &str) -> icons::LucideIcon {
@@ -467,11 +484,12 @@ fn tool_glyph(name: &str) -> icons::LucideIcon {
 fn call_title(call: &Call) -> String {
     let tool = call.call();
     let mut title = if tool.name == "execute" {
+        let (label, _) = script_language(tool);
         let count = call.children.0.len();
         match count {
-            0 => "JavaScript".to_owned(),
-            1 => "JavaScript · 1 call".to_owned(),
-            _ => format!("JavaScript · {count} calls"),
+            0 => label.to_owned(),
+            1 => format!("{label} · 1 call"),
+            _ => format!("{label} · {count} calls"),
         }
     } else {
         let subject = ["path", "command", "query", "title", "url"]
@@ -494,6 +512,25 @@ fn call_title(call: &Call) -> String {
         title.push_str(" · Failed");
     }
     title
+}
+
+fn script_language(tool: &ToolCall) -> (&'static str, &'static str) {
+    let typescript = tool
+        .arguments
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        == Some("typescript")
+        || tool
+            .arguments
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|code| code.lines().next())
+            .is_some_and(|line| line.trim() == "// @typescript");
+    if typescript {
+        ("TypeScript", "ts")
+    } else {
+        ("JavaScript", "js")
+    }
 }
 
 fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
@@ -531,11 +568,9 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
     let result_thread = thread.to_owned();
     let child_thread = thread.to_owned();
     let (input_label, input_lang, input) = if tool.name == "execute" {
-        (
-            "JavaScript",
-            "js",
-            result_text(tool.arguments.get("code").unwrap_or(&tool.arguments)),
-        )
+        let source = result_text(tool.arguments.get("code").unwrap_or(&tool.arguments));
+        let (label, language) = script_language(&tool);
+        (label, language, source)
     } else if tool.name == "shell"
         && let Some(command) = tool.arguments.get("command").and_then(|v| v.as_str())
     {
@@ -564,6 +599,26 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
         .child(each(children, move |b, &seq, child| {
             call_line(b, app, &child_thread, seq, child)
         }))
+        .child(keyed_by(
+            "script-progress",
+            move |r| r.try_with(call, |call| call.progress.clone()).flatten(),
+            move |b, event| match event.as_ref().map(|event| event.0.as_ref()) {
+                Some(ThreadEvent::ScriptProgress { event, .. }) => {
+                    let body = result_text(&event.data);
+                    let lang = output_language(&event.data, &body);
+                    tool_payload_card(
+                        b,
+                        app,
+                        "Progress",
+                        body,
+                        lang,
+                        CodeTone::Neutral,
+                        format!("call-progress-{seq}"),
+                    )
+                }
+                _ => el(),
+            },
+        ))
         .child(keyed_by(
             "tool-result",
             move |r| r.try_with(call, |call| call.result.clone()).flatten(),
@@ -606,7 +661,11 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
                 Some(ThreadEvent::ScriptToolResult {
                     output, is_error, ..
                 }) => {
-                    let (label, tone) = if *is_error {
+                    let (label, tone) = if output.get("status").and_then(serde_json::Value::as_str)
+                        == Some("cancelled")
+                    {
+                        ("Output · Stopped", CodeTone::Neutral)
+                    } else if *is_error {
                         ("Output · Error", CodeTone::Error)
                     } else {
                         ("Output", CodeTone::Neutral)
@@ -824,6 +883,17 @@ mod tests {
         let mut values = world.read().list_cursor(list);
         Arc::make_mut(&mut events.events).insert(
             6,
+            Arc::new(ThreadEvent::ScriptProgress {
+                outer_call_id: "script".into(),
+                generation: 1,
+                event: octoii_core::agent::ScriptProgressEvent {
+                    id: 2,
+                    data: serde_json::json!("Reading the file"),
+                },
+            }),
+        );
+        Arc::make_mut(&mut events.events).insert(
+            7,
             Arc::new(ThreadEvent::ScriptToolResult {
                 outer_call_id: "script".into(),
                 call_id: "child".into(),
@@ -845,6 +915,11 @@ mod tests {
         };
         assert_eq!(calls.0.len(), 2);
         assert_eq!(calls.0[0].children.0[0].key, 4);
+        assert!(
+            matches!(calls.0[0].progress.as_ref().map(|event| event.0.as_ref()),
+            Some(ThreadEvent::ScriptProgress { generation: 1, event, .. })
+                if event.id == 2 && event.data == "Reading the file")
+        );
         assert!(call_failed(&calls.0[0]));
         assert!(!call_failed(&calls.0[1]));
     }

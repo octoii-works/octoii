@@ -159,7 +159,8 @@ async fn workspace_executor(
         .map_err(|_| denied())?
         .ok_or_else(denied)?;
     let meta: ThreadMeta = decode(raw.as_ref()).map_err(|_| denied())?;
-    if meta.workspace_id.as_deref() != Some(target.workspace()) {
+    if meta.thread_id != target.thread() || meta.workspace_id.as_deref() != Some(target.workspace())
+    {
         return Err(denied());
     }
     let root = profile
@@ -333,6 +334,7 @@ mod tests {
                     encode(&ArtifactManifest {
                         id: "bulk".into(),
                         title: "Bulk".into(),
+                        revision: 1,
                         files: [(
                             "data".into(),
                             ArtifactEntry {
@@ -591,6 +593,17 @@ mod tests {
         let peer = LocalProfile::join(&peer_directory, grant, owner.authority_id())
             .await
             .unwrap();
+        let forged = ExecTarget::new(
+            first_thread.scope_id,
+            second_thread.id,
+            first_id.to_owned(),
+            Mode::FullAccess,
+        )
+        .unwrap();
+        assert!(matches!(
+            workspace_executor(&owner, peer.device_id(), &forged).await,
+            Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
         let service = TunnelServeConfig {
             relays: vec![],
             stun: vec![],

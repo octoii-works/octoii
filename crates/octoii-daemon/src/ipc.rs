@@ -25,7 +25,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{Result, approval_presence::ApprovalPresence};
+use crate::{Result, approval_presence::ApprovalPresence, codemode::CodemodeTokens};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -53,6 +53,7 @@ impl IpcServer {
         node: Rc<Node>,
         peer_paths: ReactiveStore,
         approval_presence: Rc<ApprovalPresence>,
+        code_mode: Rc<CodemodeTokens>,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<()> {
         let (close, closing) = watch::channel(());
@@ -74,6 +75,7 @@ impl IpcServer {
                         Rc::clone(&node),
                         peer_paths.clone(),
                         Rc::clone(&approval_presence),
+                        Rc::clone(&code_mode),
                         closing.clone(),
                     ));
                 }
@@ -198,6 +200,7 @@ async fn connection(
     node: Rc<Node>,
     paths: ReactiveStore,
     approval_presence: Rc<ApprovalPresence>,
+    code_mode: Rc<CodemodeTokens>,
     mut closing: watch::Receiver<()>,
 ) -> io::Result<()> {
     let request = tokio::select! {
@@ -205,9 +208,39 @@ async fn connection(
         _ = closing.changed() => return Ok(()),
         frame = timeout(IO_TIMEOUT, read_frame(&mut stream)) => frame??,
     };
+    let request = match request {
+        RuntimeOp::CodeMode(request) => {
+            let (send_progress, mut progress) = tokio::sync::mpsc::channel(32);
+            let task = code_mode.execute(&node, request, Some(send_progress));
+            tokio::pin!(task);
+            let reply = loop {
+                tokio::select! {
+                    biased;
+                    Some(update) = progress.recv() => {
+                        let frame: WireReply = Ok(RuntimeReply::CodeModeProgress(update));
+                        send(&mut stream, &frame).await?;
+                    }
+                    result = &mut task => break result.map(RuntimeReply::CodeMode),
+                }
+            };
+            while let Ok(update) = progress.try_recv() {
+                let frame: WireReply = Ok(RuntimeReply::CodeModeProgress(update));
+                send(&mut stream, &frame).await?;
+            }
+            return send(&mut stream, &reply).await;
+        }
+        #[cfg(not(feature = "harnesses"))]
+        RuntimeOp::CreateHarnessThread(_) => {
+            let reply: WireReply = Err(octoii_client::ipc::OperationError::Rejected(
+                "this daemon does not enable external Harnesses".into(),
+            ));
+            return send(&mut stream, &reply).await;
+        }
+        request => request,
+    };
     if let RuntimeOp::ResolveApproval { thread, intent, .. }
     | RuntimeOp::QueueApproval { thread, intent } = &request
-        && intent.decision().approves()
+        && intent.approves()
     {
         let (connected, connection) = watch::channel(());
         let result = tokio::select! {
@@ -393,16 +426,18 @@ mod tests {
     use octoii_core::{
         agent::{
             AgentPhase, AgentState, ApprovalDecision, ApprovalIntent, ApprovalKind,
-            ApprovalRequest, ApprovalResolution, INBOX_TOPIC, InboxItem, InboxSignal, MessagePart,
-            SignedApprovalResolution, ThreadEvent, UserMessage,
+            ApprovalRequest, INBOX_TOPIC, InboxItem, InboxSignal, Invocation, MessagePart,
+            SignedApprovalResolution, ThreadEvent, ToolEffectInput, UserMessage,
         },
         catalog::ThreadSummary,
+        declarations::ToolCaller,
         llm::{
-            Body, Credential, CredentialStore, Credentials, InputContent, MockTransport, Transport,
-            TransportError,
+            Body, Credential, CredentialStore, Credentials, InputContent, MockTransport, ToolCall,
+            Transport, TransportError,
         },
-        permissions::Mode,
-        schema::{STATE, encode},
+        permissions::{Mode, Writes},
+        routing::DeviceSelector,
+        schema::{Audience, STATE, encode},
         stream::LiveEvent,
     };
     use octoii_runtime::NodeConfig;
@@ -642,7 +677,7 @@ mod tests {
         let node = Rc::new(Node::new(
             profile,
             NodeConfig::default(),
-            Rc::new(HostExecution),
+            Rc::new(HostExecution::default()),
         ));
         let bus = node.live(&thread.id);
         let (_close, closing) = watch::channel(());
@@ -653,6 +688,7 @@ mod tests {
                 Rc::clone(&node),
                 ReactiveStore::default(),
                 Rc::default(),
+                Rc::new(CodemodeTokens::new()),
                 closing.clone(),
             ));
             write_frame(&mut client, &RuntimeOp::WatchThread(thread.id.clone()))
@@ -718,7 +754,33 @@ mod tests {
                 .unwrap();
             let request = ApprovalRequest {
                 id: "approval-1".into(),
-                kind: ApprovalKind::ToolCalls(Vec::new()),
+                kind: ApprovalKind::ToolCalls(vec![ToolEffectInput {
+                    call: ToolCall {
+                        id: "call-1".into(),
+                        name: "shell.process".into(),
+                        arguments: json!({"action": "run", "command": "pwd"}),
+                    },
+                    selector: DeviceSelector::Local,
+                    caller: ToolCaller::OctoiiNative,
+                    invocation: Invocation::Direct,
+                    writes: Writes::Workspace,
+                    mode: Mode::Default,
+                    approval_requirement: Some(
+                        octoii_core::agent::ToolApprovalRequirement::new(
+                            &octoii_core::permissions::Effect::Runs {
+                                line: "pwd".into(),
+                                cwd: None,
+                            },
+                            Some("fixture"),
+                        )
+                        .unwrap(),
+                    ),
+                    managed_approval: None,
+                    approval: None,
+                    idempotency: None,
+                    audience: Audience::Root,
+                    workspace_id: Some("fixture".into()),
+                }]),
                 review_reason: None,
             };
             let (prompt, prompts) = mpsc::unbounded_channel();
@@ -733,7 +795,7 @@ mod tests {
                 node: Rc::new(Node::new(
                     profile,
                     NodeConfig::default(),
-                    Rc::new(HostExecution),
+                    Rc::new(HostExecution::default()),
                 )),
                 thread,
                 request,
@@ -761,15 +823,7 @@ mod tests {
         }
 
         fn intent(&self, decision: ApprovalDecision) -> ApprovalIntent {
-            ApprovalIntent::new(
-                &self.request,
-                ApprovalResolution {
-                    id: self.request.id.clone(),
-                    decision,
-                    answer: None,
-                },
-            )
-            .unwrap()
+            ApprovalIntent::respond(&self.request, decision, None).unwrap()
         }
 
         fn resolve(&self, decision: ApprovalDecision) -> RuntimeOp {
@@ -787,6 +841,7 @@ mod tests {
                 Rc::clone(&self.node),
                 ReactiveStore::default(),
                 Rc::clone(&self.presence),
+                Rc::new(CodemodeTokens::new()),
                 self.closing.clone(),
             ));
             write_frame(&mut client, &operation).await.unwrap();
@@ -1074,8 +1129,8 @@ mod tests {
         let profile = LocalProfile::init(data).await.unwrap();
         let device = profile.device_id();
         let transport = Arc::new(MockTransport::default());
-        let publish = json!({"type":"function_call","call_id":"publish","name":"artifact",
-            "arguments":json!({"action":"create","title":"Plan mode check","files":{"note.txt":"draft"}}).to_string(),
+        let publish = json!({"type":"function_call","call_id":"publish","name":"execute",
+            "arguments":json!({"code":"return await tools.artifact.create({title:'Plan mode check',files:{'note.txt':'draft'}});"}).to_string(),
             "status":"completed"});
         transport.responses.lock().unwrap().extend([
             vec![fixture_message("First answer")],
@@ -1166,8 +1221,8 @@ mod tests {
             );
             assert!(
                 events.iter().any(|(_, event)| {
-                    matches!(event, ThreadEvent::ToolResult { call_id, is_error: true, output, .. }
-                        if call_id == "publish" && output["error"] == "effect denied for this audience or invalid arguments")
+                    matches!(event, ThreadEvent::ScriptToolResult { outer_call_id, is_error: true, output, .. }
+                        if outer_call_id == "publish" && output["error"] == "effect denied for this audience")
                 }),
                 "Plan mode did not deny publishing the artifact: {events:?}"
             );
@@ -1279,7 +1334,7 @@ mod tests {
         let terminal = json!({"type":"function_call","call_id":"terminal","name":"execute",
             "arguments":json!({"code": r#"
                 const terminal = await tools.shell.terminal({action:'open',command:'printf terminal-data; exec /bin/sleep 1'});
-                const report = await tools.artifact({action:'create',title:'IPC report',files:{'report.txt':'persisted from daemon'}});
+                const report = await tools.artifact.create({title:'IPC report',files:{'report.txt':'persisted from daemon'}});
                 return {terminal, report};
             "#}).to_string(),"status":"completed"});
         let transport = MockTransport::default();
