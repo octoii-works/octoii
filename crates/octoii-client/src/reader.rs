@@ -1,19 +1,22 @@
 //! Concurrent, authenticated read-only access to a daemon-owned local pack.
 #[cfg(unix)]
 use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
-use crate::reactive::{ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS};
+use crate::reactive::{
+    ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS, catalog_key,
+    thread_key_is_projected,
+};
 use crate::{
     Error, Result,
     profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream};
-use octoii_core::schema::{INBOX, META, STATE, event_key};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
+use octoii_core::schema::{INBOX, META, STATE};
 use octoii_core::{
     agent::{AgentState, ThreadEvent, WatchRecord, read_timeline},
     catalog::{
-        DEVICES, DeviceProfile, McpConfig, PREFS, Preferences, THREADS, ThreadSummary, WORKSPACES,
-        WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
+        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, THREADS, ThreadSummary,
+        WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
     },
     index::{SearchIndex, SearchScope},
     memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_scope_id},
@@ -22,16 +25,20 @@ use octoii_core::{
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
-use siphon_db::{GcsParams, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot};
+use siphon_db::{
+    GcsParams, KeyChange, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot, WatchUpdate,
+};
 use siphon_durable::{DurableReader, ReadScopeCx};
 use siphon_store::{
-    DeviceId, DeviceRoster, E2eeError, PersonalMembership, RefHash, RefStore, ScopeId,
+    DeviceId, DeviceRoster, E2eeError, PersonalMembership, RefHash, RefStore, RefWatch,
+    RefWatchUpdate, ScopeId, WatchFilter,
 };
 use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 #[cfg(unix)]
@@ -40,6 +47,10 @@ use std::{
     io::{self, ErrorKind},
     os::unix::fs::MetadataExt,
     sync::Mutex,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
 };
 
 pub type LocalReader =
@@ -51,25 +62,52 @@ const HISTORY_READ_BATCH: u64 = 64;
 
 #[derive(Default)]
 pub(crate) struct ProjectedScope {
-    snapshot: Option<ScopeSnapshot>,
-    validation: ProjectionValidation,
+    snapshot: Option<Arc<ScopeSnapshot>>,
+    watch: Option<ScopeSubscription>,
     integrated_inbox_proposal: Option<RefHash>,
+    catalog_receipts: BTreeMap<Bytes, CatalogReceipt>,
 }
 
-#[derive(Default)]
-enum ProjectionValidation {
-    #[default]
-    Pending,
-    Verified,
+struct CatalogReceipt {
+    position: (u64, u64),
+    value: Bytes,
+}
+
+struct ScopeSubscription {
+    subscription: Rc<()>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ScopeSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub(crate) struct ScopeNotice {
+    pub(crate) id: ScopeId,
+    pub(crate) subscription: Rc<()>,
+    pub(crate) update: Result<ScopeUpdate>,
+}
+
+pub(crate) enum ScopeUpdate {
+    Changes(Arc<ScopeSnapshot>, Vec<KeyChange>),
+    Reset(Arc<ScopeSnapshot>),
 }
 
 impl ProjectedScope {
     pub(crate) fn invalidate(&mut self) {
-        self.validation = ProjectionValidation::Pending;
+        self.watch = None;
     }
 
     pub(crate) fn is_verified(&self) -> bool {
-        matches!(self.validation, ProjectionValidation::Verified)
+        self.watch.is_some()
+    }
+
+    pub(crate) fn accepts(&self, subscription: &Rc<()>) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| Rc::ptr_eq(&watch.subscription, subscription))
     }
 }
 
@@ -339,6 +377,45 @@ impl ReadProfile {
             .await?
             .ok_or_else(|| Error::UnknownThread(id.into()))
     }
+
+    pub(crate) async fn read_catalog_thread(
+        &self,
+        id: &str,
+        projected: &mut ProjectedScope,
+        store: &ReactiveStore,
+    ) -> Result<ThreadSummary> {
+        self.refresh().await?;
+        let scope = self.scope(self.catalog_id)?;
+        let snapshot = scope.snapshot().await?;
+        let key = thread_key(id);
+        let value = scope
+            .get(&snapshot, &key)
+            .await?
+            .ok_or_else(|| Error::UnknownThread(id.into()))?;
+        let summary = decode(value.as_ref())?;
+        if !store.snapshot().catalog.threads.contains_key(id) {
+            let head = snapshot
+                .head()
+                .ok_or(Error::Projection("catalog head is missing"))?;
+            let value = Bytes::copy_from_slice(value.as_ref());
+            store.durable(
+                &Source::Catalog,
+                &[KeyDiff::Put {
+                    key: key.clone(),
+                    value: value.clone(),
+                }],
+            )?;
+            projected.catalog_receipts.insert(
+                key,
+                CatalogReceipt {
+                    position: (head.epoch, head.seq),
+                    value,
+                },
+            );
+        }
+        Ok(summary)
+    }
+
     pub async fn views(&self, thread: &str) -> Result<Vec<DurableView>> {
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
         let snapshot = scope.snapshot().await?;
@@ -372,6 +449,7 @@ impl ReadProfile {
         let count = last
             .checked_sub(first)
             .and_then(|span| span.checked_add(1))
+            .filter(|_| first != 0)
             .ok_or(Error::DaemonProtocol("invalid turn event range"))?;
         self.refresh().await?;
         let scope = self.scope(id)?;
@@ -387,59 +465,80 @@ impl ReadProfile {
             .collect()
     }
 
+    pub(crate) async fn subscribe_scope(
+        &self,
+        id: ScopeId,
+        source: &Source,
+        projected: &mut ProjectedScope,
+        notices: &mpsc::Sender<ScopeNotice>,
+        watermarks: &mut WatermarkTracker,
+        store: &ReactiveStore,
+    ) -> Result<()> {
+        projected.invalidate();
+        let scope = self.scope(id)?;
+        let prefix = match source {
+            Source::Secrets => SECRETS,
+            Source::Catalog | Source::Thread(_) => b"",
+        };
+        let subscription = Rc::new(());
+        let (ready, initial) = oneshot::channel();
+        let task = tokio::task::spawn_local(watch_scope(
+            scope,
+            prefix,
+            Rc::clone(&subscription),
+            notices.clone(),
+            ready,
+        ));
+        let watch = ScopeSubscription { subscription, task };
+        let snapshot = initial.await.map_err(|_| Error::RuntimeStopped)??;
+        if let Some(head) = snapshot.head() {
+            watermarks.check(head).map_err(StoreError::from)?;
+        }
+        self.project_scope(
+            id,
+            source,
+            projected,
+            ScopeUpdate::Reset(snapshot),
+            watermarks,
+            store,
+        )
+        .await?;
+        projected.watch = Some(watch);
+        Ok(())
+    }
+
     pub(crate) async fn project_scope(
         &self,
         id: ScopeId,
         source: &Source,
-        previous: &mut ProjectedScope,
+        projected: &mut ProjectedScope,
+        update: ScopeUpdate,
         watermarks: &mut WatermarkTracker,
         store: &ReactiveStore,
     ) -> Result<()> {
-        previous.invalidate();
         let scope = self.scope(id)?;
-        let next = scope.snapshot().await?;
+        let (next, changes) = match update {
+            ScopeUpdate::Changes(snapshot, changes) => (snapshot, Some(changes)),
+            ScopeUpdate::Reset(snapshot) => (snapshot, None),
+        };
+        let position = next.head().map(|head| (head.epoch, head.seq));
+        if let (Some(current), Some(incoming)) = (
+            projected
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.head()),
+            next.head(),
+        ) && (incoming.epoch, incoming.seq) < (current.epoch, current.seq)
+        {
+            return Ok(());
+        }
+
         if let Some(head) = next.head() {
             watermarks.observe(head).map_err(StoreError::from)?;
         } else if watermarks.watermark(id).is_some() {
             return Err(StoreError::RollbackAttack.into());
         }
-        let mut history = None;
-        let diffs = match (&previous.snapshot, source) {
-            (Some(old), _) if old.ref_hash() == next.ref_hash() => Vec::new(),
-            (Some(old), Source::Thread(thread))
-                if old.head().map(|head| head.key_epoch)
-                    != next.head().map(|head| head.key_epoch) =>
-            {
-                // Siphon's cross-epoch diff scans the entire scope. Read only
-                // the projected records and already-loaded event keys.
-                let first = store
-                    .snapshot()
-                    .threads
-                    .get(thread)
-                    .ok_or(Error::Projection("bound thread projection is unavailable"))?
-                    .history_before
-                    .unwrap_or(0);
-                let before = loaded_thread_rows(&scope, old, first).await?;
-                let after = loaded_thread_rows(&scope, &next, first).await?;
-                row_diffs(before, after)
-            }
-            (Some(old), _) => scope.diff(old, &next).await?,
-            (None, Source::Catalog) => row_diffs(
-                BTreeMap::new(),
-                scope.range(&next, KeyRange::default()).await?,
-            ),
-            (None, Source::Secrets) => row_diffs(
-                BTreeMap::new(),
-                scope.range(&next, KeyRange::prefix(SECRETS)).await?,
-            ),
-            (None, Source::Thread(_)) => {
-                let read = ReadScopeCx::at(&scope, &next);
-                let rows = thread_rows(&read).await?;
-                history = Some(history_page(&read, read.event_cursor().await?).await?);
-                row_diffs(BTreeMap::new(), rows)
-            }
-        };
-        let mut integrated = previous.integrated_inbox_proposal;
+        let mut integrated = projected.integrated_inbox_proposal;
         let proposals = match source {
             Source::Catalog | Source::Secrets => None,
             Source::Thread(_) => Some(
@@ -447,10 +546,86 @@ impl ReadProfile {
                     .await?,
             ),
         };
-        store.project_durable(source, &diffs, proposals, history)?;
-        previous.snapshot = Some(next);
-        previous.integrated_inbox_proposal = integrated;
-        previous.validation = ProjectionValidation::Verified;
+
+        if projected
+            .snapshot
+            .as_ref()
+            .is_some_and(|current| current.ref_hash() == next.ref_hash())
+        {
+            store.project_durable(source, &[], proposals, None)?;
+        } else if let Some(changes) = changes {
+            let projection = store.snapshot();
+            let relevant = |key: &[u8]| match source {
+                Source::Catalog => {
+                    catalog_key(key)
+                        && projected
+                            .catalog_receipts
+                            .get(key)
+                            .is_none_or(|receipt| position >= Some(receipt.position))
+                }
+                Source::Secrets => key.starts_with(SECRETS),
+                Source::Thread(thread) => thread_key_is_projected(
+                    key,
+                    projection
+                        .threads
+                        .get(thread)
+                        .and_then(|thread| thread.history_before),
+                ),
+            };
+            let diffs = stream::iter(changes.into_iter().filter(|change| relevant(change.key())))
+                .map(|change| changed_value(&scope, &next, change))
+                .buffered(8)
+                .try_collect::<Vec<_>>()
+                .await?;
+            store.project_durable(source, &diffs, proposals, None)?;
+        } else {
+            let mut history = None;
+            let rows = match source {
+                Source::Catalog => {
+                    let mut rows = catalog_rows(&scope, &next).await?;
+                    // Operation replies can publish a receipt while the watch
+                    // still has earlier verified catalog transitions queued.
+                    rows.extend(
+                        projected
+                            .catalog_receipts
+                            .iter()
+                            .filter(|(_, receipt)| position < Some(receipt.position))
+                            .map(|(key, receipt)| (key.clone(), receipt.value.clone())),
+                    );
+                    rows
+                }
+                Source::Secrets => scope.range(&next, KeyRange::prefix(SECRETS)).await?,
+                Source::Thread(thread) => {
+                    let read = ReadScopeCx::at(&scope, &next);
+                    let projection = store.snapshot();
+                    history = Some(reset_history(&read, projection.threads.get(thread)).await?);
+                    thread_rows(&read).await?
+                }
+            };
+            store.reset_durable(source, rows, proposals, history)?;
+        }
+        projected.snapshot = Some(next);
+        projected.integrated_inbox_proposal = integrated;
+        projected
+            .catalog_receipts
+            .retain(|_, receipt| position < Some(receipt.position));
+        Ok(())
+    }
+
+    pub(crate) async fn refresh_proposals(
+        &self,
+        id: ScopeId,
+        thread: &str,
+        projected: &mut ProjectedScope,
+        store: &ReactiveStore,
+    ) -> Result<()> {
+        let scope = self.scope(id)?;
+        let mut integrated = projected.integrated_inbox_proposal;
+        let proposals = self
+            .proposed_message_inputs(&scope, &mut integrated)
+            .await?;
+        store.project_durable(&Source::Thread(thread.into()), &[], Some(proposals), None)?;
+        projected.integrated_inbox_proposal = integrated;
         Ok(())
     }
 
@@ -598,31 +773,150 @@ async fn thread_rows(read: &ReadScopeCx<'_, impl DurableReader>) -> Result<BTree
     Ok(rows)
 }
 
-async fn loaded_thread_rows(
+async fn watch_scope(
+    scope: LocalReader,
+    prefix: &'static [u8],
+    subscription: Rc<()>,
+    notices: mpsc::Sender<ScopeNotice>,
+    ready: oneshot::Sender<Result<Arc<ScopeSnapshot>>>,
+) {
+    // ScopeWatch provides keys and a ref hash. The native ref cursor supplies the
+    // signed head for that hash when a pack refresh exposes multiple transitions.
+    let mut refs = scope.refs().watch_refs(WatchFilter::Scope(scope.id()));
+    let mut watch = match scope.watch_prefix(prefix).await {
+        Ok(watch) => watch,
+        Err(error) => {
+            let _ = ready.send(Err(error.into()));
+            return;
+        }
+    };
+    let initial = scope.snapshot().await.map(Arc::new).map_err(Error::from);
+    let failed = initial.is_err();
+    if ready.send(initial).is_err() || failed {
+        return;
+    }
+
+    loop {
+        let update = match watch.recv().await {
+            Ok(Some(WatchUpdate::Changes { cursor, changes })) => {
+                watch_snapshot(&scope, &mut refs, cursor.ref_hash(), changes).await
+            }
+            Ok(Some(WatchUpdate::Reset { snapshot, .. })) => Ok(ScopeUpdate::Reset(snapshot)),
+            Ok(None) => Err(Error::Projection("scope watch closed")),
+            Err(error) => Err(error.into()),
+        };
+        let failed = update.is_err();
+        if notices
+            .send(ScopeNotice {
+                id: scope.id(),
+                subscription: Rc::clone(&subscription),
+                update,
+            })
+            .await
+            .is_err()
+            || failed
+        {
+            return;
+        }
+    }
+}
+
+async fn watch_snapshot(
+    scope: &LocalReader,
+    refs: &mut RefWatch,
+    hash: Option<RefHash>,
+    changes: Vec<KeyChange>,
+) -> Result<ScopeUpdate> {
+    // RefWatch reads its in-memory journal without performing pack I/O.
+    while let Some(Some(update)) = refs.recv_update().now_or_never() {
+        match update {
+            RefWatchUpdate::Head(head) if Some(head.hash().map_err(StoreError::from)?) == hash => {
+                let snapshot = scope.snapshot_at(Some(Arc::unwrap_or_clone(head))).await?;
+                return Ok(ScopeUpdate::Changes(Arc::new(snapshot), changes));
+            }
+            RefWatchUpdate::Head(_) => {}
+            RefWatchUpdate::Reset => break,
+        }
+    }
+    let snapshot = Arc::new(scope.snapshot().await?);
+    if snapshot.ref_hash() == hash {
+        Ok(ScopeUpdate::Changes(snapshot, changes))
+    } else {
+        Ok(ScopeUpdate::Reset(snapshot))
+    }
+}
+
+async fn changed_value(
     scope: &LocalReader,
     snapshot: &ScopeSnapshot,
-    first: u64,
+    change: KeyChange,
+) -> Result<KeyDiff> {
+    match change {
+        KeyChange::Delete(key) => Ok(KeyDiff::Delete { key }),
+        KeyChange::Put(key) => {
+            let value = scope.get(snapshot, &key).await?.ok_or(Error::Projection(
+                "changed key is missing from its snapshot",
+            ))?;
+            Ok(KeyDiff::Put {
+                key,
+                value: Bytes::copy_from_slice(value.as_ref()),
+            })
+        }
+    }
+}
+
+async fn catalog_rows(
+    scope: &LocalReader,
+    snapshot: &ScopeSnapshot,
 ) -> Result<BTreeMap<Bytes, Bytes>> {
-    let read = ReadScopeCx::at(scope, snapshot);
-    let mut rows = thread_rows(&read).await?;
-    rows.extend(
-        read.read_events_since(first.saturating_sub(1))
-            .await?
-            .into_iter()
-            .map(|(seq, value)| (event_key(seq), value)),
-    );
+    let mut rows = BTreeMap::new();
+    if let Some(preferences) = scope.get(snapshot, PREFS).await? {
+        rows.insert(
+            Bytes::from_static(PREFS),
+            Bytes::copy_from_slice(preferences.as_ref()),
+        );
+    }
+    for prefix in [THREADS, WORKSPACES, DEVICES, MCP] {
+        rows.extend(scope.range(snapshot, KeyRange::prefix(prefix)).await?);
+    }
     Ok(rows)
 }
 
-fn row_diffs(mut before: BTreeMap<Bytes, Bytes>, after: BTreeMap<Bytes, Bytes>) -> Vec<KeyDiff> {
-    let mut diffs = Vec::new();
-    for (key, value) in after {
-        if before.remove(&key).as_ref() != Some(&value) {
-            diffs.push(KeyDiff::Put { key, value });
-        }
+async fn reset_history(
+    read: &ReadScopeCx<'_, impl DurableReader>,
+    previous: Option<&Arc<crate::reactive::ThreadProjection>>,
+) -> Result<HistoryPage> {
+    let end = read.event_cursor().await?;
+    let Some(previous) = previous else {
+        return history_page(read, end).await;
+    };
+    let last_loaded = previous.events.last_key_value().map_or(0, |(&seq, _)| seq);
+    let first = previous.history_before.unwrap_or(1);
+    if end.saturating_sub(last_loaded) > HISTORY_EVENT_BUDGET || (first > 1 && end < first) {
+        return history_page(read, end).await;
     }
-    diffs.extend(before.into_keys().map(|key| KeyDiff::Delete { key }));
-    diffs
+    let mut events = BTreeMap::new();
+    let mut batch_start = first;
+    while batch_start <= end {
+        let batch_end = end.min(batch_start.saturating_add(HISTORY_READ_BATCH - 1));
+        for (seq, value) in read.read_events_range(batch_start..=batch_end).await? {
+            let event = match previous.events.get(&seq) {
+                Some(previous) if octoii_core::schema::encode(previous.as_ref())? == value => {
+                    Arc::clone(previous)
+                }
+                _ => Arc::new(decode(&value)?),
+            };
+            events.insert(seq, event);
+        }
+        if batch_end == end {
+            break;
+        }
+        batch_start = batch_end + 1;
+    }
+    Ok(HistoryPage {
+        before: previous.history_before,
+        events,
+    })
 }
 
 async fn history_page(

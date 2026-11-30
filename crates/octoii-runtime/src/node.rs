@@ -22,6 +22,7 @@ use octoii_core::{
 };
 use octoii_ext_std::{BlobLoader, ToolServices};
 use siphon_durable::Clock;
+use siphon_node::{AlarmRecord, ScopeSlot};
 use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
 use tokio::sync::Mutex;
 
@@ -37,6 +38,16 @@ pub enum ThreadWork {
     Ready,
     /// Reinspect at this Unix-epoch millisecond.
     WakeAt(u64),
+}
+
+pub struct ThreadInspection {
+    pub work: ThreadWork,
+    pub alarm: Option<AlarmRecord>,
+}
+
+pub struct ScheduleChanges {
+    pub added: Vec<ScopeId>,
+    pub removed: Vec<ScopeSlot>,
 }
 
 pub struct NodeConfig {
@@ -158,14 +169,12 @@ impl Node {
             self.profile
                 .execution_scope(summary.scope_id, self.hub.as_ref())?,
         );
-        let authority = self.profile.roster_stamp(summary.scope_id)?;
         let live = self.live(&summary.id);
         live.advance_watermark(state(&scope).await?.live_watermark);
         Ok(OpenThread {
             summary,
             scope,
             live,
-            authority,
         })
     }
 
@@ -339,25 +348,30 @@ impl Node {
             })
         })
     }
-    pub async fn thread_work(&self, thread: &ThreadSummary) -> Result<ThreadWork> {
-        let work = self.inspect_thread_work(thread.scope_id).await?;
+    pub async fn inspect_scheduled_thread(&self, scope: ScopeId) -> Result<ThreadInspection> {
+        let inspection = self.inspect_thread_work(scope).await?;
         let now = self.profile.clock().now_ms();
-        let ready_at = self.ready_at(thread.scope_id, &work, now);
-        if ready_at.is_some_and(|at| at <= now)
-            && work
+        let ready_at = self.ready_at(scope, &inspection, now);
+        let work = if ready_at.is_some_and(|at| at <= now)
+            && inspection
                 .lease
                 .is_some_and(|lease| lease.owner == self.profile.device_id())
             && self
                 .turns
                 .borrow()
-                .get(&thread.id)
+                .get(&hex::encode(scope.0))
                 .and_then(Weak::upgrade)
                 .is_some_and(|gate| gate.try_lock().is_err())
         {
             // Queue a recheck behind the turn, which may still be publishing its epoch.
-            return Ok(ThreadWork::Ready);
-        }
-        Ok(self.worker_demand(thread.scope_id, &work, self.sessions.epoch(thread.scope_id)))
+            ThreadWork::Ready
+        } else {
+            self.worker_demand(scope, &inspection, self.sessions.epoch(scope))
+        };
+        Ok(ThreadInspection {
+            work,
+            alarm: inspection.alarm,
+        })
     }
 
     async fn inspect_thread_work(&self, scope: ScopeId) -> Result<WorkInspection> {
@@ -727,7 +741,7 @@ pub(crate) mod tests {
                 Node::new(
                     owner,
                     NodeConfig {
-                        lease: NonZeroU64::new(1500).unwrap(),
+                        lease: NonZeroU64::new(10_000).unwrap(),
                         reviewer_model: None,
                     },
                     Rc::new(ApprovalProbe),
@@ -763,7 +777,13 @@ pub(crate) mod tests {
                     .with_models(peer_models),
             );
             Box::pin(peer.sync_for_scheduler()).await.unwrap();
-            assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Idle);
+            assert_eq!(
+                peer.inspect_scheduled_thread(thread.scope_id)
+                    .await
+                    .unwrap()
+                    .work,
+                ThreadWork::Idle
+            );
 
             let intent = ApprovalIntent::new(
                 &approval,
@@ -786,10 +806,12 @@ pub(crate) mod tests {
                 TurnOutcome::Queued
             ));
             sender.profile().sync(&client).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(
                 deadline.saturating_sub(peer.profile().clock().now_ms()) + 5,
             ))
             .await;
+            tokio::time::resume();
             Box::pin(peer.sync_for_scheduler()).await.unwrap();
             let peer_scope = peer.profile().scope(thread.scope_id).unwrap();
             let snapshot = peer_scope.reader().snapshot().await.unwrap();
@@ -807,7 +829,13 @@ pub(crate) mod tests {
             let blobs = BlobStore::new(peer_scope.reader().chunks(), snapshot.crypto());
             assert!(blobs.read_range(&checkpoint.source, 0, 1).await.is_err());
             assert!(blobs.read_range(&checkpoint.catalog, 0, 1).await.is_err());
-            assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Ready);
+            assert_eq!(
+                peer.inspect_scheduled_thread(thread.scope_id)
+                    .await
+                    .unwrap()
+                    .work,
+                ThreadWork::Ready
+            );
             Box::pin(peer.run_pending_thread(&thread.id)).await.unwrap();
             assert_eq!(
                 state(&peer_scope)

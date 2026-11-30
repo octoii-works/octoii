@@ -9,10 +9,10 @@ use octoii_core::{
     },
     catalog::{
         DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, THREADS, ThreadSummary,
-        WORKSPACES, WorkspaceSpec,
+        WORKSPACES, WorkspaceSpec, mcp_key, thread_key, workspace_key,
     },
-    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, WatchId, decode},
-    secrets::SECRETS,
+    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, WatchId, artifact_key, decode, view_key},
+    secrets::{SECRETS, secret_key},
     view::{ArtifactManifest, DurableView},
 };
 use serde::{Deserialize, Serialize};
@@ -273,16 +273,49 @@ impl ReactiveStore {
         self.project_durable(source, diffs, None, None)
     }
 
+    pub(crate) fn reset_durable(
+        &self,
+        source: &Source,
+        rows: BTreeMap<Bytes, Bytes>,
+        proposals: Option<BTreeMap<Bytes, MessageInput>>,
+        history: Option<HistoryPage>,
+    ) -> Result<()> {
+        let projection = self.snapshot();
+        let known_keys = match source {
+            Source::Catalog => projection.catalog.record_keys(),
+            Source::Secrets => projection
+                .catalog
+                .secret_names
+                .iter()
+                .map(|name| secret_key(name))
+                .collect(),
+            Source::Thread(id) => projection
+                .threads
+                .get(id)
+                .map_or_else(Vec::new, |thread| thread.record_keys()),
+        };
+        let mut diffs: Vec<_> = known_keys
+            .into_iter()
+            .filter(|key| !rows.contains_key(key))
+            .map(|key| KeyDiff::Delete { key })
+            .collect();
+        diffs.extend(
+            rows.into_iter()
+                .map(|(key, value)| KeyDiff::Put { key, value }),
+        );
+        self.project_durable(source, &diffs, proposals, history)
+    }
+
     pub(crate) fn project_durable(
         &self,
         source: &Source,
         diffs: &[KeyDiff],
         proposals: Option<BTreeMap<Bytes, MessageInput>>,
-        initial_history: Option<HistoryPage>,
+        history: Option<HistoryPage>,
     ) -> Result<()> {
         self.change(|projection| match source {
             Source::Catalog => {
-                if !diffs.iter().any(|diff| is_catalog_key(diff.key())) {
+                if !diffs.iter().any(|diff| catalog_key(diff.key())) {
                     return Ok(false);
                 }
 
@@ -335,7 +368,7 @@ impl ReactiveStore {
             }
             Source::Thread(id) => {
                 let current = projection.threads.get(id);
-                let history_before = match &initial_history {
+                let history_before = match &history {
                     Some(page) => page.before,
                     None => current.and_then(|thread| thread.history_before),
                 };
@@ -345,7 +378,7 @@ impl ReactiveStore {
                         _ => true,
                     })
                     .peekable();
-                if initial_history.is_none()
+                if history.is_none()
                     && records.peek().is_none()
                     && proposals.as_ref().is_none_or(|proposed| {
                         current.map_or(proposed.is_empty(), |thread| {
@@ -358,11 +391,8 @@ impl ReactiveStore {
 
                 let mut thread = current.cloned().unwrap_or_default();
                 let active = Arc::make_mut(&mut thread);
-                if let Some(page) = initial_history {
-                    active.history_before = page.before;
-                    for (seq, event) in page.events {
-                        active.insert_event(seq, event);
-                    }
+                if let Some(page) = history {
+                    active.replace_history(page);
                 }
                 active.apply(records, proposals)?;
                 Arc::make_mut(projection).threads.insert(id.clone(), thread);
@@ -458,7 +488,7 @@ fn catalog_index() -> SearchIndex {
     SearchIndex::new(SearchScope::Catalog, GcsParams::basic([0; 16]))
 }
 
-fn is_catalog_key(key: &[u8]) -> bool {
+pub(crate) fn catalog_key(key: &[u8]) -> bool {
     key == PREFS
         || [THREADS, DEVICES, WORKSPACES, MCP]
             .iter()
@@ -473,6 +503,15 @@ fn split_diff(diff: &KeyDiff) -> (&[u8], Option<&[u8]>) {
 }
 
 impl CatalogProjection {
+    fn record_keys(&self) -> Vec<Bytes> {
+        let mut keys = vec![Bytes::from_static(PREFS)];
+        keys.extend(self.threads.keys().map(|id| thread_key(id)));
+        keys.extend(self.workspaces.keys().map(|id| workspace_key(id)));
+        keys.extend(self.devices.keys().map(|id| prefix_key(DEVICES, id)));
+        keys.extend(self.mcp_servers.keys().map(|name| mcp_key(name)));
+        keys
+    }
+
     fn apply(&mut self, diffs: &[KeyDiff]) -> Result<()> {
         for diff in diffs {
             let (key, value) = split_diff(diff);
@@ -498,6 +537,13 @@ impl CatalogProjection {
     }
 }
 
+fn prefix_key(prefix: &[u8], suffix: &str) -> Bytes {
+    let mut key = Vec::with_capacity(prefix.len() + suffix.len());
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(suffix.as_bytes());
+    Bytes::from(key)
+}
+
 fn change_record<T: serde::de::DeserializeOwned>(
     map: &mut BTreeMap<String, T>,
     id: &[u8],
@@ -521,10 +567,9 @@ enum ThreadKey<'a> {
     Artifact(&'a [u8]),
 }
 
-fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Option<&[u8]>)> {
-    diffs.iter().filter_map(|diff| {
-        let (key, value) = split_diff(diff);
-        let key = match key {
+impl<'a> ThreadKey<'a> {
+    fn parse(key: &'a [u8]) -> Option<Self> {
+        Some(match key {
             META => ThreadKey::Meta,
             STATE => ThreadKey::State,
             _ if key.starts_with(INBOX) => ThreadKey::Inbox(key),
@@ -533,12 +578,61 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
             _ => ThreadKey::Event(u64::from_be_bytes(
                 key.strip_prefix(EVENTS)?.try_into().ok()?,
             )),
-        };
-        Some((key, value))
+        })
+    }
+}
+
+pub(crate) fn thread_key_is_projected(key: &[u8], history_before: Option<u64>) -> bool {
+    match ThreadKey::parse(key) {
+        Some(ThreadKey::Event(seq)) => seq >= history_before.unwrap_or(1),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Option<&[u8]>)> {
+    diffs.iter().filter_map(|diff| {
+        let (key, value) = split_diff(diff);
+        Some((ThreadKey::parse(key)?, value))
     })
 }
 
 impl ThreadProjection {
+    fn record_keys(&self) -> Vec<Bytes> {
+        let mut keys = vec![Bytes::from_static(META), Bytes::from_static(STATE)];
+        keys.extend(self.message_inputs.inbox.keys().cloned());
+        keys.extend(self.views.keys().map(|id| view_key(id)));
+        keys.extend(self.artifacts.keys().map(|id| artifact_key(id)));
+        keys
+    }
+
+    fn replace_history(&mut self, history: HistoryPage) {
+        let last = self.events.last_key_value().map_or(0, |(&seq, _)| seq);
+        let identity = |(&seq, event): (&u64, &Arc<ThreadEvent>)| (seq, Arc::as_ptr(event));
+        if (!self.events.is_empty() || self.history_before.is_some())
+            && (self.history_before != history.before
+                || self
+                    .events
+                    .iter()
+                    .map(identity)
+                    .ne(history.events.range(..=last).map(identity)))
+        {
+            self.history_revision += 1;
+        }
+        self.history_before = history.before;
+        for (&seq, event) in &history.events {
+            self.observe_live_commit(seq, event);
+        }
+        if self
+            .events
+            .iter()
+            .map(identity)
+            .ne(history.events.iter().map(identity))
+        {
+            self.events = Arc::new(history.events);
+        }
+    }
+
     fn history_trim_start(&self) -> Option<u64> {
         let mut turns = 0;
         let mut turn_start = None;
@@ -603,7 +697,9 @@ impl ThreadProjection {
                     }
                     self.phase = state.phase;
                     self.pending_approval = state.pending_approval;
-                    self.active_watches = Arc::new(state.active_watches);
+                    if *self.active_watches != state.active_watches {
+                        self.active_watches = Arc::new(state.active_watches);
+                    }
                     self.active_window_start = state.active_window_start;
                     self.committed_watermark = self.committed_watermark.max(state.live_watermark);
                 }
@@ -631,8 +727,11 @@ impl ThreadProjection {
                     let id = str::from_utf8(id)
                         .map_err(|_| Error::InvalidService("view key is not UTF-8"))?;
                     if let Some(value) = value {
-                        Arc::make_mut(&mut self.views).insert(id.into(), Arc::new(decode(value)?));
-                    } else {
+                        let view = decode(value)?;
+                        if self.views.get(id).is_none_or(|current| **current != view) {
+                            Arc::make_mut(&mut self.views).insert(id.into(), Arc::new(view));
+                        }
+                    } else if self.views.contains_key(id) {
                         Arc::make_mut(&mut self.views).remove(id);
                     }
                 }
@@ -640,9 +739,16 @@ impl ThreadProjection {
                     let id = str::from_utf8(id)
                         .map_err(|_| Error::InvalidService("artifact key is not UTF-8"))?;
                     if let Some(value) = value {
-                        Arc::make_mut(&mut self.artifacts)
-                            .insert(id.into(), Arc::new(decode(value)?));
-                    } else {
+                        let artifact = decode(value)?;
+                        if self
+                            .artifacts
+                            .get(id)
+                            .is_none_or(|current| **current != artifact)
+                        {
+                            Arc::make_mut(&mut self.artifacts)
+                                .insert(id.into(), Arc::new(artifact));
+                        }
+                    } else if self.artifacts.contains_key(id) {
                         Arc::make_mut(&mut self.artifacts).remove(id);
                     }
                 }
@@ -832,6 +938,63 @@ mod tests {
             .durable(&source, &[KeyDiff::Delete { key: event_key(2) }, event(5)])
             .unwrap();
         assert_eq!(store.snapshot().threads["thread"].history_revision, 2);
+    }
+
+    #[test]
+    fn thread_reset_reconciles_missing_rows_and_keeps_local_focus() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        let event = Arc::new(ThreadEvent::ThreadSignal(5.into()));
+        let view = DurableView {
+            id: "plan".into(),
+            title: "Plan".into(),
+            revision: 1,
+            open: true,
+            content: ViewPayload::Target(ViewTarget::File {
+                path: "plan.md".into(),
+                start_line: None,
+                end_line: None,
+            }),
+        };
+        let mut state = AgentState::default();
+        state.phase = AgentPhase::WaitingApproval;
+        let rows = [
+            (view_key("plan"), encode(&view).unwrap()),
+            (Bytes::from_static(STATE), encode(&state).unwrap()),
+        ];
+        store
+            .reset_durable(
+                &source,
+                rows.into(),
+                None,
+                Some(HistoryPage {
+                    before: Some(5),
+                    events: [(5, Arc::clone(&event))].into(),
+                }),
+            )
+            .unwrap();
+        store.focus_thread(Some("thread".into())).unwrap();
+        store.focus_view("thread".into(), "plan".into()).unwrap();
+
+        store
+            .reset_durable(
+                &source,
+                BTreeMap::new(),
+                None,
+                Some(HistoryPage {
+                    before: Some(5),
+                    events: [(5, Arc::clone(&event))].into(),
+                }),
+            )
+            .unwrap();
+        let projection = store.snapshot();
+        let thread = &projection.threads["thread"];
+        assert_eq!(thread.phase, AgentPhase::Idle);
+        assert!(thread.views.is_empty());
+        assert!(Arc::ptr_eq(&thread.events[&5], &event));
+        assert_eq!(thread.history_revision, 0);
+        assert_eq!(projection.foreground.as_deref(), Some("thread"));
+        assert_eq!(projection.focused_views["thread"], "plan");
     }
 
     #[test]

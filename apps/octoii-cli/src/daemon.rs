@@ -21,6 +21,10 @@ pub(crate) struct DaemonArgs {
     relays: Vec<String>,
     #[arg(long, value_name = "LOOPBACK:PORT")]
     webhook_listen: Option<SocketAddr>,
+    /// Serve the signed thread projection and MCP on a loopback address.
+    #[cfg(feature = "control-plane")]
+    #[arg(long, value_name = "LOOPBACK:PORT")]
+    control_plane_listen: Option<SocketAddr>,
     #[command(subcommand)]
     command: Option<DaemonCommand>,
 }
@@ -41,9 +45,19 @@ impl DaemonArgs {
             sync,
             relays,
             webhook_listen,
+            #[cfg(feature = "control-plane")]
+            control_plane_listen,
             command,
         } = self;
         if let Some(command) = command {
+            #[cfg(feature = "control-plane")]
+            if control_plane_listen.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--control-plane-listen is a foreground daemon option",
+                )
+                .into());
+            }
             if sync.is_some() || !relays.is_empty() || webhook_listen.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -58,7 +72,15 @@ impl DaemonArgs {
             ..TunnelServeConfig::default()
         };
         let profile = LocalProfile::open(directory).await?;
-        Box::pin(daemon(profile, sync, tunnel, webhook_listen)).await
+        Box::pin(daemon(
+            profile,
+            sync,
+            tunnel,
+            webhook_listen,
+            #[cfg(feature = "control-plane")]
+            control_plane_listen,
+        ))
+        .await
     }
 }
 
@@ -146,6 +168,7 @@ async fn daemon(
     endpoint: Option<String>,
     tunnel: TunnelServeConfig,
     webhook_listen: Option<SocketAddr>,
+    #[cfg(feature = "control-plane")] control_plane_listen: Option<SocketAddr>,
 ) -> Result<()> {
     let client = endpoint
         .as_deref()
@@ -158,11 +181,29 @@ async fn daemon(
         }
         None => (None, None),
     };
+    #[cfg(feature = "control-plane")]
+    let control_plane = match control_plane_listen {
+        Some(address) => Some(octoii_daemon::ControlPlaneService::bind(address, &profile).await?),
+        None => None,
+    };
     let daemon = Daemon::new(profile, client);
     let ingest = async {
         match webhook {
             Some(service) => service.serve().await,
             None => std::future::pending().await,
+        }
+    };
+    #[cfg(feature = "control-plane")]
+    let ingest = async {
+        let projection = async {
+            match control_plane {
+                Some(service) => service.serve().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = ingest => result,
+            result = projection => result,
         }
     };
     tokio::select! {
@@ -219,6 +260,26 @@ mod tests {
             cli.command,
             Command::Daemon(DaemonArgs { relays, command: None, .. }) if relays == [relay]
         ));
+    }
+
+    #[test]
+    fn daemon_listener_requires_the_control_plane_feature() {
+        let cli = Cli::try_parse_from([
+            "octoii",
+            "daemon",
+            "--control-plane-listen",
+            "127.0.0.1:7171",
+        ]);
+        #[cfg(feature = "control-plane")]
+        assert!(matches!(
+            cli.unwrap().command,
+            Command::Daemon(DaemonArgs { control_plane_listen: Some(address), command: None, .. })
+                if address == "127.0.0.1:7171".parse::<SocketAddr>().unwrap()
+        ));
+        #[cfg(not(feature = "control-plane"))]
+        assert!(
+            matches!(cli, Err(error) if error.kind() == clap::error::ErrorKind::UnknownArgument)
+        );
     }
 
     #[tokio::test]

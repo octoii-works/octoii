@@ -10,6 +10,7 @@ use octoii_client::{
     ipc::OperationError,
 };
 use octoii_core::stream::LiveSubscription;
+use siphon_store::RefWatchUpdate;
 use tokio::task::JoinSet;
 
 use crate::{ExecutionHost, LocalProfile, Node, NodeConfig, operations::execute_op};
@@ -62,8 +63,11 @@ pub async fn start(
             node = node.with_models(models);
         }
         let events = stream::unfold(node.watch_refs(), |mut watch| async move {
-            let head = watch.recv().await?;
-            Some((Ok(RuntimeEvent::ScopeChanged(head.scope_id)), watch))
+            let event = match watch.recv_update().await? {
+                RefWatchUpdate::Head(head) => RuntimeEvent::ScopeChanged(head.scope_id),
+                RefWatchUpdate::Reset => RuntimeEvent::ScopesReset,
+            };
+            Some((Ok(event), watch))
         });
         Ok(BackendConnection {
             backend: Rc::new(EmbeddedBackend {
@@ -863,16 +867,20 @@ mod tests {
         ));
 
         let mut updates = store.subscribe();
-        runtime
+        let TurnOutcome::Complete(committed) = runtime
             .submit(&thread.id, user_message(device, "New message"))
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("turn was queued");
+        };
+        let last_committed = committed.last().unwrap().0;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             updates.wait_for(|projected| {
                 projected.threads[&thread.id]
                     .events
-                    .contains_key(&(end + 1))
+                    .contains_key(&last_committed)
             }),
         )
         .await

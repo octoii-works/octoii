@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -194,6 +194,7 @@ pub enum TurnReceipt {
 #[derive(Serialize, Deserialize)]
 pub enum RuntimeEvent {
     ScopeChanged(#[serde(with = "WireScopeId")] ScopeId),
+    ScopesReset,
     PeerPath {
         peer: String,
         path: Option<PeerPath>,

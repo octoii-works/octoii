@@ -25,7 +25,7 @@ use crate::{
     TurnOutcome,
     ipc::{DaemonStatus, TurnReceipt},
     reactive::{CatalogProjection, Projection, ReactiveStore, Source},
-    reader::ProjectedScope,
+    reader::{ProjectedScope, ScopeNotice},
 };
 
 type Work = Box<dyn FnOnce(Rc<Connection>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
@@ -46,6 +46,7 @@ pub(crate) struct Connection {
 
 struct ReadState {
     profile: Rc<ReadProfile>,
+    notices: mpsc::Sender<ScopeNotice>,
     catalog: ProjectedScope,
     secrets: ProjectedScope,
     threads: BTreeMap<ScopeId, BoundThread>,
@@ -86,7 +87,8 @@ pub(crate) async fn serve(
         status,
         cache,
     } = connected;
-    let state = match ReadState::open(&directory, device, &store, cache).await {
+    let (notices, mut changes) = mpsc::channel(16);
+    let state = match ReadState::open(&directory, device, &store, cache, notices).await {
         Ok(state) => state,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -124,6 +126,11 @@ pub(crate) async fn serve(
                 }
                 None => break,
             },
+            Some(notice) = changes.recv() => {
+                if let Err(error) = connection.scope_notice(notice).await {
+                    tracing::warn!(%error, "could not apply scope change");
+                }
+            },
             task = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = task {
                     tracing::warn!(%error, "runtime client task stopped");
@@ -140,6 +147,7 @@ impl ReadState {
         device: DeviceId,
         store: &ReactiveStore,
         cache: Option<Arc<siphon_db::NodeCache>>,
+        notices: mpsc::Sender<ScopeNotice>,
     ) -> Result<Self> {
         let profile = match cache {
             Some(cache) => ReadProfile::open_with_cache(directory, cache).await?,
@@ -152,14 +160,16 @@ impl ReadState {
         }
         let mut state = Self {
             profile: Rc::new(profile),
+            notices,
             catalog: ProjectedScope::default(),
             secrets: ProjectedScope::default(),
             threads: BTreeMap::new(),
             watermarks: WatermarkTracker::default(),
             activity: 0,
         };
-        state.update_catalog(store).await?;
-        state.update_secrets(store).await?;
+        state.profile.refresh().await?;
+        state.subscribe_catalog(store).await?;
+        state.subscribe_secrets(store).await?;
         Ok(state)
     }
 }
@@ -167,14 +177,11 @@ impl ReadState {
 impl Connection {
     pub(crate) async fn thread_reply(&self, op: RuntimeOp) -> Result<ThreadSummary> {
         let id = thread_id(self.backend.execute(op).await?)?;
-        self.state.lock().await.update_catalog(&self.store).await?;
-        self.store
-            .snapshot()
-            .catalog
-            .threads
-            .get(&id)
-            .cloned()
-            .ok_or(Error::UnknownThread(id))
+        self.state
+            .lock()
+            .await
+            .read_catalog_thread(&id, &self.store)
+            .await
     }
 
     pub(crate) async fn open_thread(&self, thread: &str) -> Result<ThreadSummary> {
@@ -218,13 +225,13 @@ impl Connection {
             return Err(Error::DaemonProtocol("unexpected thread id"));
         }
         let mut state = self.state.lock().await;
-        state.update_catalog(&self.store).await?;
-        let summary = state.bind_thread(thread, &self.store).await?;
+        let summary = state.read_catalog_thread(thread, &self.store).await?;
+        state.bind_thread(&summary, &self.store).await?;
         Ok((state, summary))
     }
 
     pub(crate) async fn load_older_history(&self, thread: &str, before: u64) -> Result<()> {
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         if self
             .store
             .snapshot()
@@ -235,13 +242,11 @@ impl Connection {
         {
             return Ok(());
         }
-        state.update_catalog(&self.store).await?;
         let projection = self.store.snapshot();
         let Some(summary) = projection.catalog.threads.get(thread) else {
             return Ok(());
         };
         let id = summary.scope_id;
-        state.update_thread(id, &self.store).await?;
         let Some(bound) = state
             .threads
             .get(&id)
@@ -318,7 +323,7 @@ impl Connection {
             .state
             .lock()
             .await
-            .update_thread(scope, &self.store)
+            .refresh_inbox(scope, &self.store)
             .await
         {
             tracing::warn!(%error, "could not refresh the committed inbox");
@@ -340,13 +345,13 @@ impl Connection {
         match event {
             RuntimeEvent::ScopeChanged(id) => {
                 let mut state = self.state.lock().await;
-                if id == state.profile.catalog_id() {
-                    state.update_catalog(&self.store).await?;
-                } else if id == state.profile.secrets_id() {
-                    state.update_secrets(&self.store).await?;
-                } else {
-                    state.update_thread(id, &self.store).await?;
-                }
+                state.nudge(id, &self.store).await?;
+                state.evict_cold_threads(&self.store);
+                Ok(())
+            }
+            RuntimeEvent::ScopesReset => {
+                let mut state = self.state.lock().await;
+                state.nudge_all(&self.store).await?;
                 state.evict_cold_threads(&self.store);
                 Ok(())
             }
@@ -359,6 +364,13 @@ impl Connection {
             }
         }
     }
+
+    async fn scope_notice(&self, notice: ScopeNotice) -> Result<()> {
+        let mut state = self.state.lock().await;
+        state.apply_notice(notice, &self.store).await?;
+        state.evict_cold_threads(&self.store);
+        Ok(())
+    }
 }
 
 fn thread_id(response: RuntimeReply) -> Result<String> {
@@ -368,16 +380,40 @@ fn thread_id(response: RuntimeReply) -> Result<String> {
     }
 }
 impl ReadState {
-    async fn update_secrets(&mut self, store: &ReactiveStore) -> Result<()> {
-        self.profile.refresh().await?;
+    async fn subscribe_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
         self.profile
-            .project_scope(
-                self.profile.secrets_id(),
-                &Source::Secrets,
-                &mut self.secrets,
+            .subscribe_scope(
+                self.profile.catalog_id(),
+                &Source::Catalog,
+                &mut self.catalog,
+                &self.notices,
                 &mut self.watermarks,
                 store,
             )
+            .await?;
+        self.reconcile_catalog(store).await
+    }
+
+    async fn subscribe_secrets(&mut self, store: &ReactiveStore) -> Result<()> {
+        self.profile
+            .subscribe_scope(
+                self.profile.secrets_id(),
+                &Source::Secrets,
+                &mut self.secrets,
+                &self.notices,
+                &mut self.watermarks,
+                store,
+            )
+            .await
+    }
+
+    async fn read_catalog_thread(
+        &mut self,
+        thread: &str,
+        store: &ReactiveStore,
+    ) -> Result<ThreadSummary> {
+        self.profile
+            .read_catalog_thread(thread, &mut self.catalog, store)
             .await
     }
 
@@ -399,26 +435,21 @@ impl ReadState {
         Some(summary.clone())
     }
 
-    async fn bind_thread(&mut self, thread: &str, store: &ReactiveStore) -> Result<ThreadSummary> {
-        let summary = store
-            .snapshot()
-            .catalog
-            .threads
-            .get(thread)
-            .cloned()
-            .ok_or_else(|| Error::UnknownThread(thread.into()))?;
+    async fn bind_thread(&mut self, summary: &ThreadSummary, store: &ReactiveStore) -> Result<()> {
         let id = summary.scope_id;
+        let thread = &summary.id;
         let mut initial = ProjectedScope::default();
-        let snapshot = match self.threads.get_mut(&id) {
-            Some(bound) if bound.thread == thread => &mut bound.snapshot,
+        let projected = match self.threads.get_mut(&id) {
+            Some(bound) if bound.thread == *thread => &mut bound.snapshot,
             Some(_) => return Err(Error::DaemonProtocol("thread scope is already bound")),
             None => &mut initial,
         };
         self.profile
-            .project_scope(
+            .subscribe_scope(
                 id,
-                &Source::Thread(thread.into()),
-                snapshot,
+                &Source::Thread(thread.clone()),
+                projected,
+                &self.notices,
                 &mut self.watermarks,
                 store,
             )
@@ -427,12 +458,12 @@ impl ReadState {
         self.threads
             .entry(id)
             .or_insert_with(|| BoundThread {
-                thread: thread.into(),
+                thread: thread.clone(),
                 snapshot: initial,
                 accessed: self.activity,
             })
             .accessed = self.activity;
-        Ok(summary)
+        Ok(())
     }
 
     fn evict_cold_threads(&mut self, store: &ReactiveStore) {
@@ -456,20 +487,8 @@ impl ReadState {
         store.evict_threads(&evicted);
     }
 
-    async fn update_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
-        self.catalog.invalidate();
-        self.profile.refresh().await?;
-        let paired = self.profile.paired_device_ids()?;
-        self.profile
-            .project_scope(
-                self.profile.catalog_id(),
-                &Source::Catalog,
-                &mut self.catalog,
-                &mut self.watermarks,
-                store,
-            )
-            .await?;
-        store.set_paired_devices(paired);
+    async fn reconcile_catalog(&mut self, store: &ReactiveStore) -> Result<()> {
+        store.set_paired_devices(self.profile.paired_device_ids()?);
         let projection = store.snapshot();
         self.threads.retain(|id, bound| {
             projection
@@ -484,8 +503,11 @@ impl ReadState {
             .values()
             .filter(|summary| catalog_pins(summary))
         {
-            if !self.threads.contains_key(&summary.scope_id)
-                && let Err(error) = self.bind_thread(&summary.id, store).await
+            if !self
+                .threads
+                .get(&summary.scope_id)
+                .is_some_and(|bound| bound.snapshot.is_verified())
+                && let Err(error) = self.bind_thread(summary, store).await
             {
                 tracing::debug!(%error, thread = %summary.id, "pinned thread projection is not available yet");
             }
@@ -493,31 +515,103 @@ impl ReadState {
         Ok(())
     }
 
-    async fn update_thread(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
-        let Some(bound) = self.threads.get_mut(&id) else {
-            let projection = store.snapshot();
-            if let Some(summary) = projection
-                .catalog
-                .threads
-                .values()
-                .find(|summary| summary.scope_id == id && catalog_pins(summary))
-            {
-                self.profile.refresh().await?;
-                self.bind_thread(&summary.id, store).await?;
+    async fn nudge(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
+        self.profile.refresh().await?;
+        self.recover_scope(id, store).await
+    }
+
+    async fn nudge_all(&mut self, store: &ReactiveStore) -> Result<()> {
+        self.profile.refresh().await?;
+        let ids: Vec<_> = [self.profile.catalog_id(), self.profile.secrets_id()]
+            .into_iter()
+            .chain(self.threads.keys().copied())
+            .collect();
+        for id in ids {
+            if let Err(error) = self.recover_scope(id, store).await {
+                tracing::warn!(%error, "could not refresh bound scope");
             }
+        }
+        self.reconcile_catalog(store).await
+    }
+
+    async fn recover_scope(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
+        if id == self.profile.catalog_id() {
+            if !self.catalog.is_verified() {
+                self.subscribe_catalog(store).await?;
+            } else {
+                store.set_paired_devices(self.profile.paired_device_ids()?);
+            }
+        } else if id == self.profile.secrets_id() {
+            if !self.secrets.is_verified() {
+                self.subscribe_secrets(store).await?;
+            }
+        } else if self
+            .threads
+            .get(&id)
+            .is_some_and(|bound| bound.snapshot.is_verified())
+        {
+            self.refresh_projected_inbox(id, store).await?;
+        } else if let Some(summary) = store.snapshot().catalog.threads.values().find(|summary| {
+            summary.scope_id == id && (self.threads.contains_key(&id) || catalog_pins(summary))
+        }) {
+            self.bind_thread(summary, store).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_inbox(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
+        self.profile.refresh().await?;
+        self.refresh_projected_inbox(id, store).await
+    }
+
+    async fn refresh_projected_inbox(&mut self, id: ScopeId, store: &ReactiveStore) -> Result<()> {
+        if let Some(bound) = self.threads.get_mut(&id) {
+            self.profile
+                .refresh_proposals(id, &bound.thread, &mut bound.snapshot, store)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_notice(&mut self, notice: ScopeNotice, store: &ReactiveStore) -> Result<()> {
+        let ScopeNotice {
+            id,
+            subscription,
+            update,
+        } = notice;
+        let (source, projected) = if id == self.profile.catalog_id() {
+            (Source::Catalog, &mut self.catalog)
+        } else if id == self.profile.secrets_id() {
+            (Source::Secrets, &mut self.secrets)
+        } else if let Some(bound) = self.threads.get_mut(&id) {
+            (Source::Thread(bound.thread.clone()), &mut bound.snapshot)
+        } else {
             return Ok(());
         };
-        bound.snapshot.invalidate();
-        self.profile.refresh().await?;
-        self.profile
-            .project_scope(
-                id,
-                &Source::Thread(bound.thread.clone()),
-                &mut bound.snapshot,
-                &mut self.watermarks,
-                store,
-            )
-            .await
+        if !projected.accepts(&subscription) {
+            return Ok(());
+        }
+        let result = match update {
+            Ok(update) => {
+                self.profile
+                    .project_scope(id, &source, projected, update, &mut self.watermarks, store)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            projected.invalidate();
+            // A live scope can outlast its membership roster. Renew the
+            // reader and rebase from the currently authorized snapshot.
+            if let Err(recovery) = self.nudge(id, store).await {
+                tracing::debug!(%recovery, "scope watch could not be renewed");
+            }
+            return Err(error);
+        }
+        if matches!(source, Source::Catalog) {
+            self.reconcile_catalog(store).await?;
+        }
+        Ok(())
     }
 }
 

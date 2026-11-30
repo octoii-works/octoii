@@ -18,7 +18,6 @@ use siphon_sandbox::{
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-pub const SYNC_ALPN: &[u8] = b"octoii/sync/v2";
 pub const EXEC_ALPN: &[u8] = b"octoii/exec/v1";
 
 pub use crate::peer_sync::RosterAuthorizer;

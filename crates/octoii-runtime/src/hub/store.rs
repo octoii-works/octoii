@@ -178,11 +178,12 @@ async fn receive_verified_graph(
 ) -> Result<(SignedRefHead, ChunkPin)> {
     let mut relay_salt = [0; 32];
     OsRng.fill_bytes(&mut relay_salt);
-    let mut session = SyncSession::new(
+    let mut session = SyncSession::for_scope(
+        scope,
         BorrowedMembership(auth),
         BorrowedMembership(keys),
         WatermarkTracker::new(),
-        [],
+        None,
         SyncOptions {
             preference: SyncPreference::Merkle,
             suite: CipherSuite::default(),

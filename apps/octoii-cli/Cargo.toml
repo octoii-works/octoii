@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii CLI for the resident daemon and local read-only profile."
 
+[features]
+control-plane = ["octoii-daemon/control-plane"]
+
 [dependencies]
 clap.workspace = true
 hex = "0.4"

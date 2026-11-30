@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii v2 always-on headless execution node and RemoteExec host."
+description = "Octoii always-on headless execution node and RemoteExec host."
+
+[features]
+control-plane = ["dep:octoii-durable", "dep:siphon-octoii-bridge"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -19,6 +22,7 @@ hex = "0.4"
 octoii-ai.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
+octoii-durable = { workspace = true, optional = true }
 octoii-runtime.workspace = true
 octoii-ext-host.workspace = true
 octoii-ext-std.workspace = true
@@ -30,6 +34,8 @@ serde_json.workspace = true
 siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-hub = { workspace = true, features = ["native"] }
+siphon-node.workspace = true
+siphon-octoii-bridge = { workspace = true, features = ["native"], optional = true }
 siphon = { workspace = true, features = ["preset-desktop"] }
 siphon-sandbox.workspace = true
 siphon-store.workspace = true

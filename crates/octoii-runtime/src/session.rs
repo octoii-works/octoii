@@ -18,21 +18,21 @@ use siphon_durable::{
     Clock, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableReader, DurableScope,
     EffectId, EffectRunner, HandlerError, ReadScopeCx, SignalRouter, TurnCx,
 };
-use siphon_store::{ChunkId, Durability, RefStore, ScopeId, StoreError};
+use siphon_node::{AlarmRecord, AlarmVersion};
+use siphon_store::{Durability, RefStore, ScopeId, StoreError};
 use siphon_tokio::TokioClock;
 
 use crate::{Error, ExecutionScope, Node, Result, runner::ThreadRunner};
 
 // These ranges inspect the durable queues. All mutations run through DurableEngine.
-const SIGNALS: &[u8] = b"\x00siphon/signal/";
+pub(crate) const SIGNALS: &[u8] = b"\x00siphon/signal/";
 const ALARMS: &[u8] = b"\x00siphon/alarm/";
-const OUTBOX: &[u8] = b"\x00siphon/outbox/";
+pub(crate) const OUTBOX: &[u8] = b"\x00siphon/outbox/";
 
 pub struct OpenThread {
     pub summary: ThreadSummary,
     pub scope: Rc<ExecutionScope>,
     pub live: LiveEventBus,
-    pub(crate) authority: ChunkId,
 }
 
 const UNPREPARED: &str = "thread execution resources are not prepared";
@@ -530,6 +530,7 @@ async fn has_rows<R: RefStore>(
 pub(crate) struct WorkInspection {
     pub(crate) lease: Option<siphon_store::Lease>,
     pub(crate) ready_at: Option<u64>,
+    pub(crate) alarm: Option<AlarmRecord>,
 }
 
 pub(crate) async fn inspect_work<R: RefStore>(
@@ -538,28 +539,36 @@ pub(crate) async fn inspect_work<R: RefStore>(
 ) -> Result<WorkInspection> {
     let snapshot = scope.reader().snapshot().await?;
     let state = state_at(scope, &snapshot).await?;
+    let next_alarm = scope
+        .reader()
+        .range(&snapshot, KeyRange::prefix(ALARMS))
+        .await?
+        .first_key_value()
+        .map(|(key, _)| {
+            let at = key[ALARMS.len()..]
+                .first_chunk()
+                .ok_or(DurableError::InvalidRecord("alarm key"))?;
+            Ok::<_, DurableError>(u64::from_be_bytes(*at))
+        })
+        .transpose()?;
     let ready_at = if has_pending_input(scope, &snapshot, &state).await?
         || has_rows(scope, &snapshot, KeyRange::prefix(OUTBOX)).await?
     {
         Some(now_ms)
     } else {
-        let alarms = scope
-            .reader()
-            .range(&snapshot, KeyRange::prefix(ALARMS))
-            .await?;
-        alarms
-            .first_key_value()
-            .map(|(key, _)| {
-                let at = key[ALARMS.len()..]
-                    .first_chunk()
-                    .ok_or(DurableError::InvalidRecord("alarm key"))?;
-                Ok::<_, DurableError>(u64::from_be_bytes(*at))
-            })
-            .transpose()?
+        next_alarm
     };
     Ok(WorkInspection {
         lease: snapshot.head().and_then(|head| head.lease),
         ready_at,
+        alarm: snapshot.head().map(|head| AlarmRecord {
+            scope: scope.id(),
+            version: AlarmVersion {
+                epoch: head.epoch,
+                seq: head.seq,
+            },
+            next_at_ms: next_alarm,
+        }),
     })
 }
 

@@ -16,7 +16,7 @@ use octoii_client::{
 };
 use octoii_core::stream::{LiveRecvError, LiveSubscription};
 use octoii_runtime::hosting::{Node, execute_op};
-use siphon_store::RefWatch;
+use siphon_store::{RefWatch, RefWatchUpdate};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite},
     net::{UnixListener, UnixStream},
@@ -289,9 +289,13 @@ async fn watch_changes(
     }
     loop {
         tokio::select! {
-            head = refs.recv() => {
-                let Some(head) = head else { return Ok(()); };
-                send(writer, &RuntimeEvent::ScopeChanged(head.scope_id)).await?;
+            update = refs.recv_update() => {
+                let event = match update {
+                    Some(RefWatchUpdate::Head(head)) => RuntimeEvent::ScopeChanged(head.scope_id),
+                    Some(RefWatchUpdate::Reset) => RuntimeEvent::ScopesReset,
+                    None => return Ok(()),
+                };
+                send(writer, &event).await?;
             }
             changed = paths.changed() => {
                 changed.map_err(io::Error::other)?;
@@ -361,8 +365,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn client_reuses_bound_threads_across_catalog_updates() {
-        use octoii_client::ipc::TurnReceipt;
+    async fn client_reuses_bound_threads_across_catalog_updates_and_watch_lag() {
+        use octoii_client::{
+            ipc::TurnReceipt,
+            reactive::{PeerPath, PeerRoute},
+        };
+        use octoii_core::catalog::{PREFS, Preferences};
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let profile = LocalProfile::init(directory.path()).await.unwrap();
@@ -441,12 +449,38 @@ mod tests {
             assert_eq!(opened.unwrap(), thread);
             focused.unwrap();
 
+            client.focus_view(id, "local-tab".into()).await.unwrap();
+            let path = PeerPath {
+                via: PeerRoute::Direct,
+                rtt_ms: 5,
+            };
+            write_frame(
+                &mut events,
+                &RuntimeEvent::PeerPath {
+                    peer: "test-peer".into(),
+                    path: Some(path),
+                },
+            )
+            .await
+            .unwrap();
+
+            let preferences = Preferences {
+                default_model: Some("fixture/batched".into()),
+                ..Preferences::default()
+            };
+            profile
+                .set_catalog(PREFS.into(), &preferences)
+                .await
+                .unwrap();
             profile.set_archived(id, true).await.unwrap();
             assert!(!open().await.unwrap().archived);
             let changed = RuntimeEvent::ScopeChanged(profile.catalog().id());
             write_frame(&mut events, &changed).await.unwrap();
             updates
-                .wait_for(|projection| projection.catalog.threads[id].archived)
+                .wait_for(|projection| {
+                    projection.catalog.threads[id].archived
+                        && projection.catalog.preferences == preferences
+                })
                 .await
                 .unwrap();
             assert!(open().await.unwrap().archived);
@@ -455,16 +489,37 @@ mod tests {
                 TurnOutcome::Queued
             ));
 
+            // The client refreshes all of these writes at once. Its local ref
+            // cursor must reset after overflowing Siphon's bounded history.
+            for index in 0..65 {
+                let preferences = Preferences {
+                    default_model: Some(format!("fixture/model-{index}")),
+                    ..Preferences::default()
+                };
+                profile
+                    .set_catalog(PREFS.into(), &preferences)
+                    .await
+                    .unwrap();
+            }
             profile.delete_thread(id).await.unwrap();
-            write_frame(&mut events, &changed).await.unwrap();
-            updates
-                .wait_for(|projection| !projection.catalog.threads.contains_key(id))
+            write_frame(&mut events, &RuntimeEvent::ScopesReset)
                 .await
                 .unwrap();
-            assert!(store.snapshot().foreground.is_none());
+            updates
+                .wait_for(|projection| {
+                    !projection.catalog.threads.contains_key(id)
+                        && projection.catalog.preferences.model() == "fixture/model-64"
+                })
+                .await
+                .unwrap();
+            let snapshot = store.snapshot();
+            assert!(snapshot.foreground.is_none());
+            assert!(!snapshot.focused_views.contains_key(id));
+            assert_eq!(snapshot.catalog.peer_paths["test-peer"], path);
+            assert!(client.search("Cached thread").await.unwrap().is_empty());
             client.shutdown().await.unwrap();
         };
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(10), async {
             tokio::join!(serve, exercise)
         })
         .await

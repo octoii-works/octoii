@@ -4691,6 +4691,7 @@ dependencies = [
  "octoii-ai",
  "octoii-client",
  "octoii-core",
+ "octoii-durable",
  "octoii-ext-host",
  "octoii-ext-std",
  "octoii-runtime",
@@ -4703,6 +4704,8 @@ dependencies = [
  "siphon-db",
  "siphon-durable",
  "siphon-hub",
+ "siphon-node",
+ "siphon-octoii-bridge",
  "siphon-sandbox",
  "siphon-store",
  "siphon-tokio",
@@ -4746,6 +4749,17 @@ dependencies = [
  "siphon-store",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "octoii-durable"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbee96218800fb030d26f499b64c065c834e02ea32cdfa79ecbb3f9e84e9d16a"
+dependencies = [
+ "octoii-durable-contract",
+ "octoii-durable-object",
+ "octoii-durable-server",
 ]
 
 [[package]]
@@ -4931,9 +4945,12 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "siphon",
  "siphon-db",
  "siphon-durable",
  "siphon-hub",
+ "siphon-net",
+ "siphon-node",
  "siphon-sandbox",
  "siphon-store",
  "siphon-sync",
@@ -6824,6 +6841,19 @@ dependencies = [
 name = "siphon-kernel"
 version = "0.0.1"
 source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+
+[[package]]
+name = "siphon-net"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "blake3",
+ "bytes",
+ "noq-proto",
+ "octoii-tunnel",
+ "smallvec",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "siphon-node"

@@ -19,6 +19,7 @@ pub mod remote_exec;
 mod runner;
 mod services;
 mod session;
+mod storage_gc;
 mod sync;
 mod threads;
 pub mod workspace;
@@ -30,13 +31,13 @@ pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
 pub use siphon_store::DeviceId;
 pub mod hosting {
     //! Local execution controls for the headless host.
-    pub use crate::node::{Node, ThreadWork};
+    pub use crate::node::{Node, ScheduleChanges, ThreadInspection, ThreadWork};
     pub use crate::operations::execute_op;
 }
 pub use hub::HubClient;
 pub use profile::{LocalProfile, LocalScope};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
-pub use remote_exec::{EXEC_ALPN, SYNC_ALPN};
+pub use remote_exec::EXEC_ALPN;
 pub use sync::sync_client;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,6 +51,10 @@ pub enum Error {
     Db(#[from] siphon_db::DbError),
     #[error(transparent)]
     Durable(#[from] siphon_durable::DurableError),
+    #[error(transparent)]
+    ScopeHost(#[from] siphon_node::HostError),
+    #[error(transparent)]
+    ScopeScheduler(#[from] siphon_node::SchedulerError),
     #[error(transparent)]
     Membership(#[from] siphon_store::AuthError),
     #[error(transparent)]

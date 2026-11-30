@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::BTreeSet,
     rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
@@ -15,13 +15,13 @@ use octoii_core::{
     permissions::Mode,
 };
 use siphon_durable::Clock;
-use siphon_store::{ChunkId, RefStore, ScopeId, WatchFilter};
-use tokio::{
-    sync::{OwnedMutexGuard, mpsc, oneshot, watch},
-    task::{Id, JoinHandle},
+use siphon_node::{
+    AlarmRecord, LeaseState, NodeHost, NodeScheduler, ScopeSlot, ScopeState, WakeEvent,
 };
+use siphon_store::{AuthVerifier, ChunkId, Lease, Permission, RefStore, ScopeId, WatchFilter};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 
-use super::{Node, ThreadWork};
+use super::{Node, ScheduleChanges, ThreadWork};
 use crate::{
     Error, ExecutionScope, Result,
     session::{ThreadSession, expired_local_lease, inspect_work},
@@ -38,6 +38,28 @@ enum Operation {
     RevertCheckpoint(u64, Reply<()>),
     Drive(Reply<()>),
     Delete(Reply<()>),
+}
+
+enum Completed {
+    Turn(Reply<TurnOutcome>, Result<TurnOutcome>),
+    Command(Reply<()>, Result<()>),
+    Deleted(Reply<()>),
+}
+
+impl Completed {
+    fn reply(self) {
+        match self {
+            Self::Turn(done, result) => {
+                let _ = done.send(result);
+            }
+            Self::Command(done, result) => {
+                let _ = done.send(result);
+            }
+            Self::Deleted(done) => {
+                let _ = done.send(Ok(()));
+            }
+        }
+    }
 }
 
 impl Operation {
@@ -64,37 +86,84 @@ struct Request {
     operation: Operation,
 }
 
-struct Identity {
-    scope: ScopeId,
-    authority: ChunkId,
-    workspace: Option<String>,
-}
-
-#[derive(Default)]
-struct Status {
-    identity: RefCell<Option<Identity>>,
-    epoch: Cell<Option<u64>>,
-    wake_pending: Cell<bool>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Refresh,
+    Stop,
 }
 
 struct Session {
     requests: mpsc::Sender<Request>,
-    invalidate: watch::Sender<()>,
-    status: Rc<Status>,
-    task: JoinHandle<()>,
+    control: watch::Sender<Control>,
+    closed: watch::Receiver<()>,
+    authority: ChunkId,
+    workspace: Option<String>,
+    owns_lease: bool,
+    wake_pending: Rc<Cell<bool>>,
 }
 
-impl Session {
-    fn stop(self) -> JoinHandle<()> {
-        drop(self.requests);
-        drop(self.invalidate);
-        self.task
+#[derive(Default)]
+struct Host {
+    scopes: NodeHost<Session>,
+    // NodeHost addresses engines by slot. Only live actors receive control messages.
+    active: BTreeSet<ScopeSlot>,
+    scheduled: BTreeSet<ScopeId>,
+}
+
+impl Host {
+    fn stop(&mut self, slot: ScopeSlot, now_ms: u64) -> Result<watch::Receiver<()>> {
+        let core = self
+            .scopes
+            .core(slot)
+            .ok_or(siphon_node::HostError::UnknownScope)?;
+        if core.state() == ScopeState::Active {
+            self.scopes.begin_drain(slot, now_ms)?;
+        }
+        let session = self
+            .scopes
+            .engine(slot)
+            .ok_or(siphon_node::HostError::UnknownScope)?;
+        session.control.send_replace(Control::Stop);
+        Ok(session.closed.clone())
+    }
+
+    fn retire(&mut self, slot: ScopeSlot, now_ms: u64) -> Result<()> {
+        let core = self
+            .scopes
+            .core(slot)
+            .ok_or(siphon_node::HostError::UnknownScope)?;
+        if core.state() == ScopeState::Active {
+            self.scopes.begin_drain(slot, now_ms)?;
+        }
+        self.scopes.finish_drain(slot, now_ms)?;
+        self.active.remove(&slot);
+        self.remove_unscheduled(slot, now_ms)
+    }
+
+    fn remove_unscheduled(&mut self, slot: ScopeSlot, now_ms: u64) -> Result<()> {
+        let Some(core) = self.scopes.core(slot) else {
+            return Ok(());
+        };
+        if self.scheduled.contains(&core.scope_id()) {
+            return Ok(());
+        }
+        if core.state() == ScopeState::Warm {
+            self.scopes.cancel_warm(slot, now_ms)?;
+        }
+        if self
+            .scopes
+            .core(slot)
+            .is_some_and(|core| core.state() == ScopeState::Cold)
+        {
+            self.scopes.remove(slot)?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Default)]
 pub(super) struct Sessions {
-    active: RefCell<BTreeMap<String, Session>>,
+    host: RefCell<Host>,
     stopped: Cell<bool>,
 }
 
@@ -104,96 +173,136 @@ impl Sessions {
         node: &Rc<Node>,
         summary: &ThreadSummary,
     ) -> Result<mpsc::Sender<Request>> {
-        if self.stopped.get() {
-            return Err(Error::RuntimeStopped);
-        }
-        let thread = summary.id.as_str();
-        let stale = {
-            let mut entries = self.active.borrow_mut();
-            if let Some(session) = entries.get(thread)
-                && !session.requests.is_closed()
-                && session
-                    .status
-                    .identity
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|identity| {
-                        identity.scope == summary.scope_id
-                            && node.profile.roster_stamp(identity.scope).ok()
-                                == Some(identity.authority)
-                    })
-            {
-                return Ok(session.requests.clone());
+        let now = || node.profile.clock().now_ms();
+        let scope = summary.scope_id;
+        loop {
+            if self.stopped.get() {
+                return Err(Error::RuntimeStopped);
             }
-            entries.remove(thread)
-        };
-        if let Some(stale) = stale {
-            join_session(stale.stop()).await;
-        }
-        if self.stopped.get() {
-            return Err(Error::RuntimeStopped);
-        }
-        let (requests, incoming) = mpsc::channel(1);
-        let (invalidate, changes) = watch::channel(());
-        let status = Rc::new(Status::default());
-        let task = tokio::task::spawn_local(Box::pin(serve(
-            Rc::downgrade(node),
-            summary.clone(),
-            incoming,
-            changes,
-            status.clone(),
-        )));
-        self.active.borrow_mut().insert(
-            thread.to_owned(),
-            Session {
-                requests: requests.clone(),
-                invalidate,
-                status,
-                task,
-            },
-        );
-        Ok(requests)
-    }
-
-    fn remove(&self, thread: &str, task: Id) {
-        let mut entries = self.active.borrow_mut();
-        if entries
-            .get(thread)
-            .is_some_and(|session| session.task.id() == task)
-        {
-            entries.remove(thread);
+            let authority = node.profile.roster_stamp(scope)?;
+            let closed = {
+                let mut host = self.host.borrow_mut();
+                let slot = host.scopes.register(scope, now())?;
+                let core = host.scopes.core(slot).expect("registered scope");
+                if let Some(session) = host.scopes.engine(slot) {
+                    if core.state() == ScopeState::Active
+                        && !session.requests.is_closed()
+                        && session.authority == authority
+                    {
+                        return Ok(session.requests.clone());
+                    }
+                    host.stop(slot, now())?
+                } else {
+                    if core.state() == ScopeState::Cold {
+                        host.scopes.warm(slot, now())?;
+                    }
+                    host.scopes
+                        .update_roster(slot, *authority.0.first_chunk().unwrap())?;
+                    let (requests, incoming) = mpsc::channel(1);
+                    let (control, controls) = watch::channel(Control::Refresh);
+                    let (complete, closed) = watch::channel(());
+                    host.scopes.activate(
+                        slot,
+                        Session {
+                            requests: requests.clone(),
+                            control,
+                            closed,
+                            authority,
+                            workspace: summary.workspace_id.clone(),
+                            owns_lease: false,
+                            wake_pending: Rc::default(),
+                        },
+                        now(),
+                    )?;
+                    host.active.insert(slot);
+                    let lifetime = SessionLifetime {
+                        node: Rc::downgrade(node),
+                        slot,
+                        _complete: complete,
+                    };
+                    tokio::task::spawn_local(Box::pin(serve(
+                        lifetime,
+                        summary.clone(),
+                        incoming,
+                        controls,
+                    )));
+                    return Ok(requests);
+                }
+            };
+            closed_on_exit(closed).await;
         }
     }
 
     pub(super) fn epoch(&self, scope: ScopeId) -> Option<u64> {
-        self.active
-            .borrow()
-            .get(&hex::encode(scope.0))?
-            .status
-            .epoch
-            .get()
+        let host = self.host.borrow();
+        let slot = host.scopes.slot(scope)?;
+        let core = host.scopes.core(slot)?;
+        (core.state() == ScopeState::Active && host.scopes.engine(slot)?.owns_lease)
+            .then(|| core.lease().epoch)
+    }
+
+    fn publish_lease(&self, slot: ScopeSlot, lease: Option<Lease>, now_ms: u64) -> Result<()> {
+        let mut host = self.host.borrow_mut();
+        if let Some(lease) = lease {
+            host.scopes.update_lease(
+                slot,
+                LeaseState {
+                    epoch: lease.epoch,
+                    expires_ms: lease.expires_at.physical_ms,
+                },
+                now_ms,
+            )?;
+        } else {
+            host.scopes.touch(slot, now_ms)?;
+        }
+        host.scopes
+            .engine_mut(slot)
+            .expect("active session")
+            .owns_lease = lease.is_some();
+        Ok(())
     }
 
     pub(super) fn invalidate(&self, workspace: Option<&str>) {
-        for session in self.active.borrow().values() {
-            if workspace.is_none_or(|workspace| {
-                session
-                    .status
-                    .identity
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|identity| identity.workspace.as_deref() == Some(workspace))
-            }) {
-                session.invalidate.send_replace(());
+        let host = self.host.borrow();
+        for slot in &host.active {
+            let session = host.scopes.engine(*slot).expect("tracked session");
+            if workspace.is_none_or(|workspace| session.workspace.as_deref() == Some(workspace))
+                && host.scopes.core(*slot).expect("tracked scope").state() == ScopeState::Active
+            {
+                session.control.send_replace(Control::Refresh);
             }
+        }
+    }
+
+    fn wake_pending(&self, scope: ScopeId) -> Option<Rc<Cell<bool>>> {
+        let host = self.host.borrow();
+        let slot = host.scopes.slot(scope)?;
+        Some(host.scopes.engine(slot)?.wake_pending.clone())
+    }
+}
+
+struct SessionLifetime {
+    node: Weak<Node>,
+    slot: ScopeSlot,
+    _complete: watch::Sender<()>,
+}
+
+impl Drop for SessionLifetime {
+    fn drop(&mut self) {
+        if let Some(node) = self.node.upgrade()
+            && let Err(error) = node
+                .sessions
+                .host
+                .borrow_mut()
+                .retire(self.slot, node.profile.clock().now_ms())
+        {
+            tracing::error!(%error, "could not retire scope session");
         }
     }
 }
 
-async fn join_session(task: JoinHandle<()>) {
-    if let Err(error) = task.await {
-        tracing::warn!(%error, "thread session stopped");
-    }
+async fn closed_on_exit(mut closed: watch::Receiver<()>) {
+    let _ = closed.changed().await;
 }
 
 impl Node {
@@ -204,13 +313,22 @@ impl Node {
         operation: impl FnOnce(Reply<T>) -> Operation,
     ) -> Result<T> {
         let summary = self.profile.thread(thread).await?;
+        self.request_in(&summary, turn, operation).await
+    }
+
+    async fn request_in<T>(
+        self: &Rc<Self>,
+        summary: &ThreadSummary,
+        turn: OwnedMutexGuard<()>,
+        operation: impl FnOnce(Reply<T>) -> Operation,
+    ) -> Result<T> {
         let (reply, answer) = oneshot::channel();
         let mut request = Request {
             turn,
             operation: operation(reply),
         };
         loop {
-            let requests = self.sessions.connect(self, &summary).await?;
+            let requests = self.sessions.connect(self, summary).await?;
             match requests.send(request).await {
                 Ok(()) => break,
                 Err(returned) => request = returned.0,
@@ -282,11 +400,12 @@ impl Node {
             return Ok(());
         }
         let turn = self.turn_gate(thread).lock_owned().await;
-        self.request(thread, turn, |reply| {
+        let summary = self.profile.thread(thread).await?;
+        self.request_in(&summary, turn, |reply| {
             Operation::QueueApproval(intent, reply)
         })
         .await?;
-        self.wake_after_turn(thread);
+        self.wake_after_turn(&summary);
         Ok(())
     }
 
@@ -307,31 +426,26 @@ impl Node {
             self.publish_input(thread, &mirror, item).await?;
         }
         if busy || matches!(item, InboxItem::QueuedMessage(_)) {
-            self.wake_after_turn(thread);
+            self.wake_after_turn(&summary);
         }
         Ok(())
     }
 
-    fn wake_after_turn(self: &Rc<Self>, thread: &str) {
-        let status = self
-            .sessions
-            .active
-            .borrow()
-            .get(thread)
-            .map(|entry| entry.status.clone());
-        if status
+    fn wake_after_turn(self: &Rc<Self>, summary: &ThreadSummary) {
+        let pending = self.sessions.wake_pending(summary.scope_id);
+        if pending
             .as_ref()
-            .is_some_and(|status| status.wake_pending.replace(true))
+            .is_some_and(|pending| pending.replace(true))
         {
             return;
         }
-        let gate = self.turn_gate(thread);
-        let thread = thread.to_owned();
+        let gate = self.turn_gate(&summary.id);
+        let thread = summary.id.clone();
         let node = Rc::downgrade(self);
         tokio::task::spawn_local(async move {
             let turn = gate.lock_owned().await;
-            if let Some(status) = status {
-                status.wake_pending.set(false);
+            if let Some(pending) = pending {
+                pending.set(false);
             }
             if let Some(node) = node.upgrade()
                 && let Err(error) = node.request(&thread, turn, Operation::Drive).await
@@ -491,90 +605,171 @@ impl Node {
         Ok(())
     }
 
+    pub fn refresh_scheduled_scopes(&self, current: BTreeSet<ScopeId>) -> Result<ScheduleChanges> {
+        let now = self.profile.clock().now_ms();
+        let mut host = self.sessions.host.borrow_mut();
+        let added: Vec<_> = current.difference(&host.scheduled).copied().collect();
+        let removed: Vec<_> = host
+            .scheduled
+            .difference(&current)
+            .filter_map(|scope| host.scopes.slot(*scope))
+            .collect();
+        for scope in &added {
+            host.scopes.register(*scope, now)?;
+        }
+        host.scheduled = current;
+        for slot in &removed {
+            host.remove_unscheduled(*slot, now)?;
+        }
+        Ok(ScheduleChanges { added, removed })
+    }
+
+    pub fn scheduled_slot(&self, scope: ScopeId) -> Option<ScopeSlot> {
+        let host = self.sessions.host.borrow();
+        host.scheduled
+            .contains(&scope)
+            .then(|| host.scopes.slot(scope))
+            .flatten()
+    }
+
+    pub fn index_scheduled_alarm(
+        &self,
+        scheduler: &mut NodeScheduler,
+        record: AlarmRecord,
+    ) -> Result<()> {
+        let mut host = self.sessions.host.borrow_mut();
+        let Some(slot) = host.scopes.slot(record.scope) else {
+            return Ok(());
+        };
+        scheduler.refresh_alarm(&mut host.scopes, slot)?;
+        if record.next_at_ms.is_some()
+            || host
+                .scopes
+                .core(slot)
+                .and_then(|core| core.next_alarm_ms())
+                .is_some()
+        {
+            scheduler.set_alarm(&mut host.scopes, record)?;
+        }
+        Ok(())
+    }
+
+    pub fn take_scheduled_wakes(
+        &self,
+        scheduler: &mut NodeScheduler,
+        now_ms: u64,
+    ) -> Result<Vec<ScopeId>> {
+        let mut host = self.sessions.host.borrow_mut();
+        let mut scheduled = Vec::new();
+        for wake in scheduler.take_due(&mut host.scopes, now_ms)? {
+            let slot = match wake {
+                WakeEvent::Near { slot, .. } | WakeEvent::Alarm { slot, .. } => slot,
+            };
+            let Some(core) = host.scopes.core(slot) else {
+                continue;
+            };
+            let scope = core.scope_id();
+            if host.scheduled.contains(&scope) {
+                scheduled.push(scope);
+            } else {
+                host.remove_unscheduled(slot, now_ms)?;
+            }
+        }
+        Ok(scheduled)
+    }
+
+    pub fn settle_scheduled_scope(&self, slot: ScopeSlot) -> Result<()> {
+        let mut host = self.sessions.host.borrow_mut();
+        if host
+            .scopes
+            .core(slot)
+            .is_some_and(|core| core.state() == ScopeState::Warm)
+        {
+            host.scopes
+                .cancel_warm(slot, self.profile.clock().now_ms())?;
+        }
+        Ok(())
+    }
+
     pub async fn close_sessions(&self) {
         self.sessions.stopped.set(true);
-        let tasks: Vec<_> = self
-            .sessions
-            .active
-            .take()
-            .into_values()
-            .map(Session::stop)
-            .collect();
-        for task in tasks {
-            join_session(task).await;
+        let closed = {
+            let mut host = self.sessions.host.borrow_mut();
+            let active = host.active.iter().copied().collect::<Vec<_>>();
+            active
+                .into_iter()
+                .filter_map(
+                    |slot| match host.stop(slot, self.profile.clock().now_ms()) {
+                        Ok(closed) => Some(closed),
+                        Err(error) => {
+                            tracing::error!(%error, "could not stop scope session");
+                            None
+                        }
+                    },
+                )
+                .collect::<Vec<_>>()
+        };
+        for session in closed {
+            closed_on_exit(session).await;
         }
     }
 }
 
 async fn serve(
-    node: Weak<Node>,
+    lifetime: SessionLifetime,
     summary: ThreadSummary,
     mut incoming: mpsc::Receiver<Request>,
-    mut changes: watch::Receiver<()>,
-    status: Rc<Status>,
+    mut controls: watch::Receiver<Control>,
 ) {
-    let thread = summary.id.clone();
-    if let Some(request) = incoming.recv().await {
-        serve_open(
-            &node,
-            summary,
-            request,
-            &mut incoming,
-            &mut changes,
-            &status,
-        )
-        .await;
-    }
-    if let Some(node) = node.upgrade() {
-        node.sessions.remove(&thread, tokio::task::id());
-    }
-}
-
-async fn serve_open(
-    node: &Weak<Node>,
-    summary: ThreadSummary,
-    mut request: Request,
-    incoming: &mut mpsc::Receiver<Request>,
-    changes: &mut watch::Receiver<()>,
-    status: &Status,
-) {
-    let Some(owner) = node.upgrade() else {
+    let Some(mut request) = incoming.recv().await else {
+        return;
+    };
+    let Some(owner) = lifetime.node.upgrade() else {
         return request.operation.reject(Error::RuntimeStopped);
     };
     let open = match owner.open_summary(summary).await {
         Ok(open) => open,
         Err(error) => return request.operation.reject(error),
     };
-    status.identity.replace(Some(Identity {
-        scope: open.scope.id(),
-        authority: open.authority,
-        workspace: open.summary.workspace_id.clone(),
-    }));
     let lease = owner.config.lease;
     let clock = owner.profile.clock();
     let thread = &open.summary.id;
     drop(owner);
     let mut session = ThreadSession::new(&open, clock, lease);
     loop {
-        let Some(node) = node.upgrade() else {
+        let Some(node) = lifetime.node.upgrade() else {
             request.operation.reject(Error::RuntimeStopped);
             break;
         };
         let Request { turn, operation } = request;
-        let deleted = Box::pin(execute(&node, &mut session, operation)).await;
-        status.epoch.set(session.epoch());
-        drop(node);
-        drop(turn);
-        if deleted {
+        let completed = Box::pin(execute(&node, &mut session, operation)).await;
+        if matches!(completed, Completed::Deleted(_)) {
+            completed.reply();
             break;
         }
+        let lease_state = match owned_lease(&node, open.scope.id(), session.epoch()).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::warn!(%thread, %error, "could not verify scope lease");
+                None
+            }
+        };
+        if let Err(error) = node
+            .sessions
+            .publish_lease(lifetime.slot, lease_state, clock.now_ms())
+        {
+            tracing::error!(%thread, %error, "could not publish scope lease");
+        }
+        drop(node);
+        drop(turn);
+        completed.reply();
         let idle = tokio::time::sleep(Duration::from_millis(lease.get()));
         tokio::pin!(idle);
         let next = loop {
             tokio::select! {
                 biased;
-                changed = changes.changed() => {
-                    if changed.is_err() { break None }
+                changed = controls.changed() => {
+                    if changed.is_err() || *controls.borrow_and_update() == Control::Stop { break None }
                     session.close().await;
                     continue;
                 }
@@ -606,7 +801,30 @@ async fn serve_open(
     session.close().await;
 }
 
-async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Operation) -> bool {
+async fn owned_lease(node: &Node, scope: ScopeId, epoch: Option<u64>) -> Result<Option<Lease>> {
+    let Some(epoch) = epoch else { return Ok(None) };
+    let catalog = node.profile.catalog();
+    let Some(head) = catalog.reader().refs().get_ref(scope).await? else {
+        return Ok(None);
+    };
+    let lease = head
+        .lease
+        .filter(|lease| lease.epoch == epoch && lease.owner == node.profile.device_id());
+    if lease.is_some() {
+        node.profile.scope_authority(scope)?.verifier.verify_head(
+            scope,
+            &head,
+            Permission::Write,
+        )?;
+    }
+    Ok(lease)
+}
+
+async fn execute(
+    node: &Rc<Node>,
+    session: &mut ThreadSession<'_>,
+    operation: Operation,
+) -> Completed {
     let default = || node.config.reviewer_model.clone();
     match operation {
         Operation::Turn(item, reviewer, done) => {
@@ -620,7 +838,7 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                     .borrow_mut()
                     .remove(&session.scope().id());
             }
-            let _ = done.send(result);
+            Completed::Turn(done, result)
         }
         Operation::Queue(item, done) => {
             let result = async {
@@ -628,7 +846,7 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 session.queue(node, &item).await
             }
             .await;
-            let _ = done.send(result);
+            Completed::Command(done, result)
         }
         Operation::ResolveApproval(intent, reviewer, done) => {
             let result = async {
@@ -639,7 +857,7 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 }
             }
             .await;
-            let _ = done.send(result);
+            Completed::Turn(done, result)
         }
         Operation::QueueApproval(intent, done) => {
             let result = async {
@@ -647,10 +865,10 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 session.stage_approval(node, intent).await.map(|_| ())
             }
             .await;
-            let _ = done.send(result);
+            Completed::Command(done, result)
         }
         Operation::Configure(model, mode, done) => {
-            let _ = done.send(session.configure(node, model, mode).await);
+            Completed::Command(done, session.configure(node, model, mode).await)
         }
         Operation::RevertCheckpoint(turn_id, done) => {
             let result = async {
@@ -658,7 +876,7 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 session.revert_checkpoint(turn_id).await
             }
             .await;
-            let _ = done.send(result);
+            Completed::Command(done, result)
         }
         Operation::Drive(done) => {
             let result = async {
@@ -673,7 +891,7 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 Ok(())
             }
             .await;
-            let _ = done.send(result);
+            Completed::Command(done, result)
         }
         Operation::Delete(done) => {
             let result = async {
@@ -681,13 +899,12 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
                 session.delete(node).await
             }
             .await;
-            let deleted = result.is_ok();
-            if deleted {
+            if result.is_ok() {
                 session.close().await;
+                Completed::Deleted(done)
+            } else {
+                Completed::Command(done, result)
             }
-            let _ = done.send(result);
-            return deleted;
         }
     }
-    false
 }

@@ -25,6 +25,9 @@ serde.workspace = true
 serde_json.workspace = true
 siphon-db = { workspace = true, features = ["gcs-index"] }
 siphon-hub.workspace = true
+siphon = { workspace = true, features = ["node"] }
+siphon-node = { workspace = true, features = ["pack-gc"] }
+siphon-net = { workspace = true, features = ["multipath", "transport"] }
 siphon-sync = { workspace = true, features = ["negentropy", "snap-sync"] }
 siphon-durable.workspace = true
 siphon-sandbox.workspace = true
@@ -37,8 +40,12 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+siphon = { workspace = true, features = ["preset-mobile"] }
+
 [dev-dependencies]
 siphon-sandbox = { workspace = true, features = ["local"] }
+tokio = { workspace = true, features = ["test-util"] }
 http = "1"
 
 [lints]

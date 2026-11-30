@@ -3,6 +3,9 @@ mod store;
 mod transport;
 mod wire;
 
+/// Signed Hub requests over a peer connection.
+pub const PEER_HUB_ALPN: &[u8] = b"octoii/hub/v1";
+
 pub(crate) use store::{HubBlobAccess, verify_local_graph};
 pub use transport::{
     HubClient, new_audience, read_hub_message, receive_peer_message, send_peer_message,

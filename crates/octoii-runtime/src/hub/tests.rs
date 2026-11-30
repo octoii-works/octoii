@@ -3,20 +3,22 @@ use std::{collections::BTreeMap, sync::Arc};
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use siphon_durable::Clock;
 use siphon_hub::{HubRosterCheckpoint, PublicRelayCx, SyncHubHandler};
 use siphon_store::{ChunkId, MemStore, PersonalVerifier, ScopeId, StoreError};
+use siphon_tokio::TokioClock;
 use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::LocalProfile;
 
 use super::{
-    AUDIENCE_REQUEST, HubReply, HubRequest, new_audience, read_hub_message, unix_millis,
-    write_hub_message,
+    AUDIENCE_REQUEST, HubReply, HubRequest, new_audience, read_hub_message, write_hub_message,
 };
 
 pub(crate) struct TestHub {
     audience: [u8; 32],
     scopes: BTreeMap<ScopeId, TestScope>,
+    clock: TokioClock,
 }
 
 struct TestScope {
@@ -47,7 +49,11 @@ impl TestHub {
                 },
             );
         }
-        Ok(Self { audience, scopes })
+        Ok(Self {
+            audience,
+            scopes,
+            clock: profile.clock(),
+        })
     }
 
     pub(crate) fn store(&self, scope: ScopeId) -> &Arc<MemStore> {
@@ -68,7 +74,7 @@ impl TestHub {
                     .handle(
                         &signed.request,
                         signed.operation(),
-                        unix_millis()?,
+                        self.clock.now_ms(),
                         &TestCheckpoint,
                     )
                     .await

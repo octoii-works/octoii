@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
-use octoii_tunnel::{FramedStream, PeerAddr, Session, Tunnel, framing::MAX_FRAME_LEN};
+use octoii_tunnel::{PeerAddr, SendStream, Session, StreamPriority, Tunnel};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::Url;
 use siphon_hub::{HubOperation, HubResponse};
@@ -18,9 +18,9 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
-use crate::SYNC_ALPN;
-
-use super::{AUDIENCE_REQUEST, HubReply, HubRequest, MAX_HUB_MESSAGE, wire::check_size};
+use super::{
+    AUDIENCE_REQUEST, HubReply, HubRequest, MAX_HUB_MESSAGE, PEER_HUB_ALPN, wire::check_size,
+};
 
 type Result<T> = std::result::Result<T, StoreError>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,7 +74,7 @@ impl TunnelEndpoint {
         {
             return Ok(session.clone());
         }
-        let session = Box::pin(self.tunnel.connect(self.peer.clone(), SYNC_ALPN))
+        let session = Box::pin(self.tunnel.connect(self.peer.clone(), PEER_HUB_ALPN))
             .await
             .map_err(io::Error::other)?;
         *cached = Some(session.clone());
@@ -190,7 +190,10 @@ impl HubClient {
         })
         .await?;
         let reply = connection
-            .exchange(Bytes::from_static(AUDIENCE_REQUEST))
+            .exchange(
+                Bytes::from_static(AUDIENCE_REQUEST),
+                StreamPriority::Interactive,
+            )
             .await?;
         let audience = reply
             .as_ref()
@@ -251,8 +254,12 @@ impl HubSession {
             signature: [0; 64],
         };
         request.sign(&self.credential.signer)?;
+        let priority = match operation {
+            HubOperation::PutChunks { .. } => StreamPriority::Bulk,
+            _ => StreamPriority::Interactive,
+        };
         let message = HubRequest::encode(&request, operation)?;
-        let response = connection.exchange(message).await?;
+        let response = connection.exchange(message, priority).await?;
         Ok(HubReply::decode(&response, nonce)?)
     }
 }
@@ -265,7 +272,7 @@ enum Connection {
 }
 
 impl Connection {
-    async fn exchange(&mut self, message: Bytes) -> Result<Bytes> {
+    async fn exchange(&mut self, message: Bytes, priority: StreamPriority) -> Result<Bytes> {
         check_size(message.len())?;
         with_timeout(REQUEST_TIMEOUT, async {
             match self {
@@ -320,11 +327,12 @@ impl Connection {
                         ))
                 }
                 Self::Tunnel(session) => {
-                    let (send, recv) = session.open_bi().await.map_err(io::Error::other)?;
-                    let mut stream = FramedStream::with_max_frame_len(send, recv, MAX_FRAME_LEN)
+                    let (mut send, mut recv) = session
+                        .open_bi_with_priority(priority)
+                        .await
                         .map_err(io::Error::other)?;
-                    send_peer_message(&mut stream, message).await?;
-                    receive_peer_message(&mut stream).await
+                    send_peer_message(&mut send, message).await?;
+                    receive_peer_message(&mut recv).await
                 }
             }
         })
@@ -350,10 +358,7 @@ pub async fn write_hub_message(
     stream: &mut (impl AsyncWrite + Unpin),
     message: Bytes,
 ) -> Result<()> {
-    check_size(message.len())?;
-    stream
-        .write_u32(message.len().try_into().map_err(|_| StoreError::Overflow)?)
-        .await?;
+    write_hub_length(stream, message.len()).await?;
     stream.write_all(&message).await?;
     stream.flush().await?;
     Ok(())
@@ -367,55 +372,45 @@ pub async fn read_hub_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<O
     stream.read_exact(&mut header[1..]).await?;
     let len = u32::from_be_bytes(header) as usize;
     check_size(len)?;
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body).await?;
+    let mut body = Vec::new();
+    stream.take(len as u64).read_to_end(&mut body).await?;
+    if body.len() != len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated Hub message").into());
+    }
     Ok(Some(body.into()))
 }
 
-/// One message per direction. FIN separates HTTP-equivalent RPC messages.
-pub async fn send_peer_message(stream: &mut FramedStream, message: Bytes) -> Result<()> {
-    check_size(message.len())?;
-    for offset in (0..message.len()).step_by(MAX_FRAME_LEN) {
-        let end = (offset + MAX_FRAME_LEN).min(message.len());
-        stream
-            .send(message.slice(offset..end))
-            .await
-            .map_err(io::Error::other)?;
+/// A Hub length frame followed by FIN on the sending half of a peer RPC.
+pub async fn send_peer_message(stream: &mut SendStream, message: Bytes) -> Result<()> {
+    if message.is_empty() {
+        return Err(StoreError::InvalidFormat("missing Hub peer message"));
     }
+    write_hub_length(stream, message.len()).await?;
+    stream
+        .write_chunk(message)
+        .await
+        .map_err(io::Error::other)?;
     stream.finish().map_err(io::Error::other)?;
     Ok(())
 }
 
-pub async fn receive_peer_message(stream: &mut FramedStream) -> Result<Bytes> {
-    let first = stream
-        .recv()
-        .await
-        .map_err(io::Error::other)?
-        .filter(|frame| !frame.is_empty())
+pub async fn receive_peer_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<Bytes> {
+    let message = read_hub_message(stream)
+        .await?
+        .filter(|message| !message.is_empty())
         .ok_or(StoreError::InvalidFormat("missing Hub peer message"))?;
-    let mut body = BytesMut::new();
-    let mut len = first.len();
-    while let Some(segment) = stream.recv().await.map_err(io::Error::other)? {
-        if segment.is_empty() || !len.is_multiple_of(MAX_FRAME_LEN) {
-            return Err(StoreError::InvalidFormat(
-                "invalid Hub peer message segmentation",
-            ));
-        }
-        check_size(len.saturating_add(segment.len()))?;
-        if body.is_empty() {
-            for chunk in first.chunks() {
-                body.extend_from_slice(chunk);
-            }
-        }
-        len += segment.len();
-        for chunk in segment.chunks() {
-            body.extend_from_slice(chunk);
-        }
+    if stream.read(&mut [0]).await? != 0 {
+        return Err(StoreError::InvalidFormat("trailing Hub peer message bytes"));
     }
-    if body.is_empty() {
-        return Ok(first.into_bytes());
-    }
-    Ok(body.freeze())
+    Ok(message)
+}
+
+async fn write_hub_length(stream: &mut (impl AsyncWrite + Unpin), len: usize) -> Result<()> {
+    check_size(len)?;
+    stream
+        .write_u32(len.try_into().map_err(|_| StoreError::Overflow)?)
+        .await?;
+    Ok(())
 }
 
 async fn with_timeout<T>(
@@ -425,4 +420,52 @@ async fn with_timeout<T>(
     tokio::time::timeout(duration, operation)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hub transport timed out"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn length_frame_does_not_read_into_next_message() {
+        let mut wire = Vec::new();
+        write_hub_message(&mut wire, Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        write_hub_message(&mut wire, Bytes::from_static(b"second"))
+            .await
+            .unwrap();
+        let mut wire = wire.as_slice();
+        assert_eq!(read_hub_message(&mut wire).await.unwrap().unwrap(), "first");
+        assert_eq!(
+            read_hub_message(&mut wire).await.unwrap().unwrap(),
+            "second"
+        );
+        assert!(read_hub_message(&mut wire).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn length_frame_rejects_oversize_and_truncated_payloads() {
+        let oversized = (MAX_HUB_MESSAGE as u32 + 1).to_be_bytes();
+        assert!(matches!(
+            read_hub_message(&mut oversized.as_slice()).await,
+            Err(StoreError::Overflow)
+        ));
+        let mut truncated = &b"\0\0\0\x04hi"[..];
+        assert!(matches!(
+            read_hub_message(&mut truncated).await,
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_frame_requires_fin_after_the_payload() {
+        let mut terminated = &b"\0\0\0\x01a"[..];
+        assert_eq!(receive_peer_message(&mut terminated).await.unwrap(), "a");
+        let mut trailing = &b"\0\0\0\x01ab"[..];
+        assert!(matches!(
+            receive_peer_message(&mut trailing).await,
+            Err(StoreError::InvalidFormat("trailing Hub peer message bytes"))
+        ));
+    }
 }

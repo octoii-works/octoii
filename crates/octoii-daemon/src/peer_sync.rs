@@ -13,9 +13,7 @@ use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use octoii_runtime::hub::{
     AUDIENCE_REQUEST, HubReply, HubRequest, new_audience, receive_peer_message, send_peer_message,
 };
-use octoii_tunnel::{
-    FramedStream, ProtocolHandler, RecvStream, SendStream, Session, framing::MAX_FRAME_LEN,
-};
+use octoii_tunnel::{ProtocolHandler, RecvStream, SendStream, Session, StreamPriority};
 use siphon_durable::Clock;
 use siphon_hub::{
     HubMembership, HubOperation, HubRosterCheckpoint, HubStorage, PublicRelayCx, SyncHubHandler,
@@ -38,7 +36,12 @@ const REPLAY_CAPACITY: usize = 16_384;
 struct Request {
     peer: DeviceId,
     message: Bytes,
-    response: oneshot::Sender<siphon_store::Result<Bytes>>,
+    response: oneshot::Sender<siphon_store::Result<Reply>>,
+}
+
+struct Reply {
+    message: Bytes,
+    priority: StreamPriority,
 }
 
 pub(crate) struct PeerSyncHandler {
@@ -91,13 +94,11 @@ impl ProtocolHandler for PeerSyncHandler {
 }
 
 async fn serve_stream(
-    (send, recv): (SendStream, RecvStream),
+    (mut send, mut recv): (SendStream, RecvStream),
     peer: DeviceId,
     requests: mpsc::Sender<Request>,
 ) -> siphon_store::Result<()> {
-    let mut stream =
-        FramedStream::with_max_frame_len(send, recv, MAX_FRAME_LEN).map_err(io::Error::other)?;
-    let message = receive_peer_message(&mut stream).await?;
+    let message = receive_peer_message(&mut recv).await?;
     let (response, wait) = oneshot::channel();
     requests
         .send(Request {
@@ -107,8 +108,10 @@ async fn serve_stream(
         })
         .await
         .map_err(|_| StoreError::ReadOnly)?;
-    let response = wait.await.map_err(|_| StoreError::ReadOnly)??;
-    send_peer_message(&mut stream, response).await
+    let reply = wait.await.map_err(|_| StoreError::ReadOnly)??;
+    send.set_priority(reply.priority)
+        .map_err(io::Error::other)?;
+    send_peer_message(&mut send, reply.message).await
 }
 
 impl PeerSyncInbox {
@@ -153,15 +156,25 @@ impl<'a> PeerHub<'a> {
         })
     }
 
-    async fn handle(&mut self, peer: DeviceId, message: Bytes) -> siphon_store::Result<Bytes> {
+    async fn handle(&mut self, peer: DeviceId, message: Bytes) -> siphon_store::Result<Reply> {
         if message == AUDIENCE_REQUEST {
-            return Ok(Bytes::copy_from_slice(&self.audience));
+            return Ok(Reply {
+                message: Bytes::copy_from_slice(&self.audience),
+                priority: StreamPriority::Interactive,
+            });
         }
         let incoming = HubRequest::decode(&message)?;
         let request = &incoming.request;
         let operation = incoming.operation();
         let result = self.dispatch(peer, request, operation).await;
-        HubReply::encode(request.nonce, result)
+        let priority = match result {
+            Ok(siphon_hub::HubResponse::Chunks(_)) => StreamPriority::Bulk,
+            _ => StreamPriority::Interactive,
+        };
+        Ok(Reply {
+            message: HubReply::encode(request.nonce, result)?,
+            priority,
+        })
     }
 
     async fn dispatch(

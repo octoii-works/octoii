@@ -7,7 +7,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use octoii_tunnel::{AdmissionPolicy, AuthDecision, ICE_ALPN, Keypair, PeerId, Tunnel};
 use siphon_store::{DeviceId, DeviceRoster, Permission, PersonalVerifier, ScopeId, StoreError};
 
-use crate::{EXEC_ALPN, Error, Result, SYNC_ALPN};
+use crate::{EXEC_ALPN, Error, Result, hub::PEER_HUB_ALPN};
 
 pub fn keypair(key: &SigningKey) -> Keypair {
     Keypair::from_bytes(key.to_bytes())
@@ -97,7 +97,7 @@ impl RosterAuthorizer {
 impl AdmissionPolicy for RosterAuthorizer {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
         let allowed = self.state.current.read().is_ok_and(|current| match alpn {
-            SYNC_ALPN | ICE_ALPN => current.readers.contains(&peer),
+            PEER_HUB_ALPN | ICE_ALPN => current.readers.contains(&peer),
             EXEC_ALPN => current.executors.contains(&peer),
             _ => false,
         });

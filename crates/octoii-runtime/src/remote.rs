@@ -18,6 +18,7 @@ use octoii_tunnel::{
     AdmissionPolicy, AuthDecision, PeerAddr, RelayEndpoint, Router, STUN_SERVER, Tunnel,
 };
 use serde::{Deserialize, Serialize};
+use siphon_net::{path::AdaptivePathScheduler, tuning::NetTuning};
 use siphon_sandbox::SandboxError;
 use siphon_store::{DeviceId, DeviceRoster, Permission};
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -105,6 +106,8 @@ impl LocalProfile {
                 let builder = Tunnel::builder(keypair(&self.sync_signer()))
                     .relays(relays)
                     .stun(stun.to_vec())
+                    .path_scheduler(AdaptivePathScheduler)
+                    .transport_tuning(NetTuning::default().build())
                     .router(router);
                 let tunnel = Arc::new(Box::pin(builder.bind()).await?);
                 let history = self.peer_roster_history(self.catalog().id())?;

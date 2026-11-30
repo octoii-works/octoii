@@ -33,6 +33,9 @@ siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.
 siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["pack"] }
 siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
 siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-node = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-net = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-octoii-bridge = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
 
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"
@@ -40,6 +43,7 @@ octoii-ai = "0.0.2"
 # Key-addressed peer transport
 octoii-tunnel = { version = "0.0.2", default-features = false, features = ["e2ee"] }
 octoii-e2ee = { version = "0.0.1", default-features = false }
+octoii-durable = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
 octara = "0.0.12"

@@ -3,7 +3,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use octoii_runtime::{EXEC_ALPN, SYNC_ALPN};
+use octoii_runtime::{EXEC_ALPN, hub::PEER_HUB_ALPN};
 use octoii_tunnel::{Router, STUN_SERVER, Tunnel};
 use siphon_sandbox::{LocalExecutor, SandboxError};
 use tokio::sync::{mpsc, oneshot};
@@ -41,7 +41,7 @@ impl TunnelServeConfig {
         let (send, workspaces) = mpsc::channel(32);
         let router = Router::builder()
             .admission_policy(profile.tunnel_authorizer()?)
-            .route(SYNC_ALPN, sync)
+            .route(PEER_HUB_ALPN, sync)
             .route(EXEC_ALPN, RemoteExecHandler::new(LocalWorkspaces(send)))
             .build();
         let tunnel = profile
@@ -200,7 +200,7 @@ mod tests {
         let (sync, inbox) = PeerSyncHandler::new();
         let router = Router::builder()
             .admission_policy(owner.tunnel_authorizer().unwrap())
-            .route(SYNC_ALPN, sync)
+            .route(PEER_HUB_ALPN, sync)
             .build();
         let tunnel = owner.bind_tunnel(&router, &[], &[]).await.unwrap();
         let address = tunnel.addr();
@@ -310,7 +310,7 @@ mod tests {
         let (handler, inbox) = PeerSyncHandler::new();
         let router = Router::builder()
             .admission_policy(peer.tunnel_authorizer().unwrap())
-            .route(SYNC_ALPN, handler)
+            .route(PEER_HUB_ALPN, handler)
             .build();
         let peer_tunnel = peer.bind_tunnel(&router, &[], &[]).await.unwrap();
         let direct_addrs = peer_tunnel.addr().direct;
