@@ -60,11 +60,11 @@ Workflows use the same checkpoint, effect and wake-up path as CodeMode. Scheduli
 
 ## Mutations and asynchronous settlement
 
-Every effectful `Platform` tool accepts an optional `idempotency_key`. This includes `thread.delegate`, `thread.send`, `pr.create`, `issue.create`, `schedule.create` and `ssh.exec`. In Siphon, atomically reserve `(caller_thread_id, tool_name, key)` with the canonical input digest and persist the receipt. For external work, reserve the key with its durable execution intent before dispatch, then record the outcome. After authorization, a retry with identical input returns the stored receipt as-is, including an in-flight or `Unknown` receipt when applicable. Reusing a key with changed input fails. Resolve uncertain effects through reconciliation without automatic re-dispatch.
+Every effectful `Platform` tool accepts an optional `idempotency_key`. This includes `thread.delegate`, `thread.send`, `forge.pr_create`, `issues.create`, `schedule.create` and `ssh.exec`. In Siphon, atomically reserve `(caller_thread_id, tool_name, key)` with the canonical input digest and persist the receipt. For external work, reserve the key with its durable execution intent before dispatch, then record the outcome. After authorization, a retry with identical input returns the stored receipt as-is, including an in-flight or `Unknown` receipt when applicable. Reusing a key with changed input fails. Resolve uncertain effects through reconciliation without automatic re-dispatch.
 
 `turn_done` means the current turn has ended. `settled` means its tracked child dispatches and watches have finished and no associated wake-up remains. `has_pending_wakeup()` reports outstanding completion or alarm work so an idle runtime can resume when that work becomes runnable. A permanent schedule can settle its registration turn and wake a new turn per occurrence.
 
-`thread.delegate`, `pr.watch` and `schedule` default to `notify_on_settle: true`. Subscribe to durable completion or timer events and wake the caller once for the relevant settlement. `thread.wait` uses an event subscription and waits at most **45 seconds**. On timeout return `{ "next": "end_turn" }`. Yield the turn and let the durable wake-up resume it. Polling and repeated waits that keep an MCP request open are forbidden.
+`thread.delegate`, `forge.pr_watch` and `schedule.create` default to `notify_on_settle: true`. Subscribe to durable completion or timer events and wake the caller once for the relevant settlement. `thread.wait` uses an event subscription and waits at most **45 seconds**. On timeout return `{ "next": "end_turn" }`. Yield the turn and let the durable wake-up resume it. Polling and repeated waits that keep an MCP request open are forbidden.
 
 ## Secret references
 
@@ -74,31 +74,50 @@ Every effectful `Platform` tool accepts an optional `idempotency_key`. This incl
 
 ## Kernel syscalls and extensions
 
-The kernel owns exactly seven syscall families. Group operations by the durable state or capability they control.
+The kernel owns exactly seven syscall families. This table defines the agent-facing verbs. Typed actions and trigger kinds stay within their owning verb.
 
-| Family | Kernel authority |
-| --- | --- |
-| `thread` | Send, delegate, handoff, wait, cancel, fork and durable output. `thread.search` searches full text across authorized thread histories. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. Use the shared [Handoff contract](HARNESS.md#handoff) for cross-thread delegation and driver continuation. |
-| `memory` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
-| `view` | Durable canvas and non-blocking presentation for Diff, File, inline HTML, Plan and `send_to_user`. |
-| `artifact` | Immutable content in FastCDC-chunked blobs addressed by `BlobCap`. Record artifact identity and metadata separately from the content. |
-| `schedule` | One-shot alarms, cron, heartbeat, watch and signature-verified, deduplicated webhooks. |
-| `secret` | `request` and `list_refs` at the host-owned `SecuritySurface` and zero-plaintext agent boundary. |
-| `workspace` | Registered workspace discovery, ownership, worktrees and asynchronous checkpoints backed by hidden Git refs. `workspace.hosts` discovers paired hosts visible to the caller. |
+| Family | Verbs | Kernel authority |
+| --- | --- | --- |
+| `thread` | `read`, `send`, `search`, `delegate`, `handoff`, `fork`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized thread histories, [Handoff](HARNESS.md#handoff) and durable outputs. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. |
+| `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
+| `view` | `list`, `read`, `open`, `update`, `close`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, inline HTML and Plan. |
+| `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |
+| `schedule` | `list`, `read`, `create`, `update`, `delete` | `once`, `cron`, `heartbeat`, `watch` and `webhook` triggers. Verify webhook signatures and deduplicate deliveries. |
+| `secret` | `request`, `list_refs` | Host-owned `SecuritySurface` and the zero-plaintext agent boundary. |
+| `workspace` | `list`, `read`, `create`, `update`, `delete`, `clone`, `hosts`, `worktree`, `diff`, `checkpoint` | Project registration and configuration, host discovery and Git operations. |
 
 Authorize `thread.search` under `thread:read` for each searched thread. `memory:read` authorizes memory and permitted scratchpads, including thread-scoped scratchpads. It confers no transcript access. `thread:read` confers no memory access. Filter both queries and returned records by their respective grants.
 
 - `thread.send` accepts `artifact_ids` as native attachments for images, PDFs and reports. Check source visibility and destination authority, then commit the references with the message so attachments sync across devices and load on demand.
 - `view.send_to_user` presents a draft or preview immediately during the current turn. Associate the presentation with that turn. The final response can refer to the delivered item without repeating it.
-- `workspace.list` and `workspace.read` use one registration model for local, Remote-SSH and `octoii-tunnel` paired hosts. `workspace.register` commits a registration on the owning host after authorization and local path validation. A synced descriptor carries discovery metadata and requires a separate grant for execution.
 
-First-party and community integrations are first-class user-space extensions. `pr`, `ci`, `issue`, `ssh`, `preview`, `device`, `notify`, `picker`, `share`, `capture`, `audio`, `location`, `usage` and third-party MCP or service tools all attach through the same `Extension`, `Registrar` and `extension.toml` contract. First-party packages use the same manifest, effect declarations and authorization checks. Register only the packages supported and enabled on that host. Cloud and iOS builds omit dependencies for extensions they do not select. Native OS extensions call Octara modules through explicit grants. The preview extension uses `octara-webview` and the bounded `preview.snapshot` contract. A managed MCP service is configured once and exposed through caller-specific policy.
+### Scoped memory and artifact edits
+
+`memory.edit`, `artifact.edit` and `artifact.update` operate on records in Siphon E2EE scopes. External Harnesses can use these operations through the authorized platform surface. `fs.edit` is a `NativeDefault` tool and is disabled for external Harnesses by default. The scoped operations have no filesystem-edit dependency.
+
+`memory.edit` supports targeted `replace`, `append` and `patch` operations without resending the full record. When `expected_rev` is supplied, compare it with the live revision in the write transaction. On conflict, return the current revision to the authorized caller without changing the record. Without `expected_rev`, apply the operation to the current record in the same transaction. Each successful edit advances the revision.
+
+`artifact.edit` replaces part of a text file in an artifact. `artifact.update` adds, removes or replaces files. Prepare new immutable FastCDC `BlobCap` values for changed content and retain existing capabilities for unchanged files. Publish the new entries and increment `revision` on the logical manifest `a/<artifact_id>` in one atomic commit after the referenced blobs are durable. Views open on that artifact automatically refresh from the committed manifest revision.
+
+### Workspace lifecycle
+
+`workspace.list` and `workspace.read` use one project model for Git repositories and ordinary folders. `workspace.create` registers an existing project, `workspace.update` changes its configuration, and `workspace.clone` clones a repository or copies a folder project into an authorized destination and registers it. The owning host validates paths and authority before committing registration and configuration, including `tracked_folders`, the default Profile and project-level `scripts`. `workspace.delete` only removes the registration. Files on disk remain in place.
+
+`workspace.hosts` discovers the local host and authorized hosts paired through `octoii-tunnel` or Remote-SSH. A synced descriptor carries discovery metadata. Executing on the host requires a separate grant.
+
+`workspace.worktree` accepts `status`, `list`, `create`, `handoff` and `remove` for Git worktrees. `workspace.diff` reads the scoped change set. `workspace.checkpoint` records Git checkpoints asynchronously through hidden refs. Worktree operations and Git checkpoints require a Git-backed project.
+
+### User-space integrations
+
+First-party and community integrations share the `Extension`, `Registrar` and `extension.toml` contract, including effect declarations and authorization. Host-coupled tools such as `ssh`, `preview`, `device`, `notify`, `picker`, `share`, `capture`, `audio`, `location` and `usage` live in the private host crate. Protocol and API packages live in the open-source `octoii-works/octoii-extensions` repository. `forge` covers PRs and CI, `issues` integrates GitHub, Linear and Jira, and `workflows` ships standard scripts. High-use packages ship with the release as signed built-in extensions. Hot updates use the same verification and capability approval as other packages. See the [repository boundary](ARCHITECTURE.md#extension-repositories).
+
+Register only the packages supported and enabled on that host. Native OS extensions call Octara modules through explicit grants. The preview extension uses `octara-webview` and the bounded `preview.snapshot` contract. A managed MCP service is configured once and exposed through caller-specific policy.
 
 The flat extension namespace is `tools.<ext_id>.<op>` for every first-party and community package, including tools from managed MCP services. `Registrar` reserves `thread`, `memory`, `view`, `artifact`, `schedule`, `secret`, `workspace`, `mcp`, `fs`, `shell` and `web` as system names. Reject extension IDs that use a reserved name and reject registrations that collide with an existing tool path. Reserving a name adds no kernel syscall family.
 
 ### Agentless SSH tools
 
-The `ssh` Cargo feature on `octoii-ext-host` enables the first-party SSH extension. Its manifest registers `ssh.{hosts, exec, pty, read, write, port_forward}` as optional `Platform` tools. External agents discover them through `octoii_execute` under the same `ToolAccess` rules as native agents. `ssh.hosts` returns only the registered hosts authorized for the caller. Each operation resolves a registered host ID and checks its permitted commands, paths or forwarding endpoints. Entries in `~/.ssh/config` provide connection settings and do not grant access.
+The `ext-ssh` Cargo feature on `octoii-ext-host` enables the first-party SSH extension. Its manifest registers `ssh.{hosts, exec, pty, read, write, port_forward}` as optional `Platform` tools. External agents discover them through `octoii_execute` under the same `ToolAccess` rules as native agents. `ssh.hosts` returns only the registered hosts authorized for the caller. Each operation resolves a registered host ID and checks its permitted commands, paths or forwarding endpoints. Entries in `~/.ssh/config` provide connection settings and do not grant access.
 
 Audit every requested remote command with `octoii-shell` AST analysis and the declared `Effect`. Require `SignedApproval` bound to the exact command or interactive PTY request and registered host. Each file or forwarding operation also carries its own `Effect` and exact scope. A PTY is an explicit interactive grant. AST analysis covers submitted commands and cannot classify text subsequently typed in the remote shell. Record authorized execution and outcomes in the thread's durable `e/` stream.
 
