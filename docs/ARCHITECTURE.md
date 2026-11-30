@@ -69,6 +69,26 @@ A device holding a foreign lease's verified head can post a native detached sign
 
 Every turn pins its starting checkpoint. Retention uses `CheckpointRetention::keep_latest` on canonical commit epoch and sequence. Product rewind publishes a forward fenced commit that restores content and model context and appends an audit event. Event history remains immutable. It preserves current configuration, grants, alarms and pending inputs, and rejects conflicting active work. GC keeps retained roots and their application-owned blob capabilities reachable.
 
+### Workspace identity and migration
+
+Threads, Grants, project memory and Artifacts refer to the project only by its opaque `workspace_id`. `Catalog/w/<workspace_id>` owns `host_bindings: Map<DeviceId, HostCheckout>`. Each `HostCheckout` records `root_path`, optional `git_common_id` and `state`. Resolve absolute paths on the owning host at execution time. A path in a binding is location data and conveys no authority.
+
+`workspace.relocate` validates checkout identity and atomically changes the binding for the current device after any requested local file move completes. `workspace.migrate` transfers Git state through a `git bundle` and, when selected, an uncommitted diff patch. Transfer Git state only. The target verifies and stages the checkout before a fenced Catalog commit adds its `HostCheckout`. Source and target can coexist under the same ID. Historical Threads, Grants, memory and Artifact associations retain that ID throughout.
+
+`OctoiiNative` resolves the updated binding transparently. An affected external `DriverBinding` enters `NeedsHandoff { reason: WorkspaceRelocated }` because the provider indexes its session by `cwd`. The host fences dispatch against a stale checkout. The next send follows `CreateWithHandoff`; the old `~/.claude` and `~/.codex` session directories stay intact. See [Workspace lifecycle](TOOLS.md#workspace-lifecycle) and [Harness migration](HARNESS.md#in-place-migration).
+
+### Thread continuity
+
+Moving the same task to a worktree, workspace, host or profile keeps its original `Thread` Scope and event cursor. Commit the new binding and an audit event, advancing `ProviderHandleChain` in place when the execution binding changes. A native host move uses a Siphon lease handoff. An external host or profile move starts the verified continuation on the destination and retains the predecessor handle for lineage. `thread.move` recomputes project authority from the destination Workspace's `Grants`.
+
+Use `thread.fork` for parallel exploration and `thread.merge_back` to bring its result into the original Thread. These operations preserve branch lineage and independent event histories. [Thread migration tools](TOOLS.md#thread-migration) defines the operation boundaries and dirty checkout choices.
+
+### Durable advisories
+
+The Siphon commit that records a successful migration also records a durable `Advisory` in the authoritative Catalog or Thread Scope. `MigratedSourceRetained` records the retained source directory or worktree. `NeedsHandoff`, `RateLimitRecovered` and `StaleWorktree` use the same model for their own state changes. One advisory identity and status feed both the Octara projection and agent tool results. Authorized `workspace.list` and `thread.list` reads return the same records as `advisories`.
+
+Octara presents lightweight actionable bars or cards. A retained-source advisory offers **View old directory**, **Keep** and **Safe cleanup**. Migration leaves the source on disk. Cleanup is a separate, explicitly confirmed host action. The owning host revalidates the recorded checkout, checks for uncommitted changes and unpushed commits, and refuses deletion if those checks fail or another active binding still needs the source. The action updates the durable advisory, so both UI and Agent see the same outcome. [Advisory responses](TOOLS.md#advisory-responses) defines the agent flow.
+
 ### Product execution and tool authority
 
 - `octoii-ai` supplies model capabilities, context limits, usage and typed text, file and image inputs. The product chooses when to compact. Model context and reviewer context read the active window. Compaction preserves tool-call/result groups and the initiating input of active work.
@@ -186,7 +206,7 @@ Apple deployment baselines are macOS 15.4 and iOS 18.4. Apple UI targets use the
 | M2.5 planned | Align Siphon Phase C (M7 and M8) at `96d4a65`. Deliver the aligned pack format, `snapshot_advance`, cold archive, blind Hub GC, three peer lanes, orthogonal traits, MLFQ and `MetricsSink`. Cut over directly to the final thread, catalog and registry schemas. Run locked workspace tests including the control plane, strict Clippy, fmt, diff and client/runtime iOS checks. |
 | M3 planned | Move to Octara `0.1.4` at `ad21f03f`. Deliver typed styles, Liquid Glass, Fluent controls, progressive workbench chrome, `SecuritySurface`, privacy, native modules, debug replay and `octara bundle`. Run workspace tests, strict Clippy, fmt and diff, iOS checks for all four UI crates plus client and runtime, 11-screen review and Apple M4 `FrameTelemetry` acceptance. |
 | M4 planned | Publish `octoii-works/octoii-harness` and integrate it behind `harnesses`. Deliver isolated multi-account instances, `Handoff`, CodeMode-over-MCP, `octoii exec` and the core syscall operations. Verify feature-off dependency exclusion, continuation and delivery recovery, and equivalent tool authorization across entry points. |
-| M5 planned | Deliver host feature gates, the [companion extension repository](#extension-repositories), signed built-in packages, hot updates, durable script workflows, community extension loading, asynchronous hidden Git ref checkpoints, three-priority Git limits and standalone `octoii-pty`. Add remote Harness launch over `octoii/exec/v1`, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, target dependencies, replay and recovery, cross-device execution and both SSH paths through a `ProxyJump` fixture. |
+| M5 planned | Deliver host feature gates, the [companion extension repository](#extension-repositories), signed built-in packages, hot updates, durable script workflows, community extension loading, asynchronous hidden Git ref checkpoints, three-priority Git limits and standalone `octoii-pty`. Add remote Harness launch over `octoii/exec/v1`, Workspace and Thread migration with durable advisories, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, target dependencies, replay, interrupted migration recovery, dirty-worktree decisions, guarded cleanup and both SSH paths through a `ProxyJump` fixture. |
 
 M2.5 tests cover pack recovery and rollover, coalesced ref notifications, cold/hot cursor continuity, stale GC refusal, peer admission and credit under bulk load, and leased tool recovery. M3 tests exercise light and dark themes, density and accessibility preferences, UI and host module mocks, release dependency exclusion, and the fixture replay.
 

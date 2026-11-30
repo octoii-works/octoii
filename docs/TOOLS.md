@@ -78,13 +78,13 @@ The kernel owns exactly seven syscall families. This table defines the agent-fac
 
 | Family | Verbs | Kernel authority |
 | --- | --- | --- |
-| `thread` | `read`, `send`, `search`, `delegate`, `handoff`, `fork`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized thread histories, [Handoff](HARNESS.md#handoff) and durable outputs. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. |
+| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. |
 | `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
 | `view` | `list`, `read`, `open`, `update`, `close`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, inline HTML and Plan. |
 | `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |
 | `schedule` | `list`, `read`, `create`, `update`, `delete` | `once`, `cron`, `heartbeat`, `watch` and `webhook` triggers. Verify webhook signatures and deduplicate deliveries. |
 | `secret` | `request`, `list_refs` | Host-owned `SecuritySurface` and the zero-plaintext agent boundary. |
-| `workspace` | `list`, `read`, `create`, `update`, `delete`, `clone`, `hosts`, `worktree`, `diff`, `checkpoint` | Project registration and configuration, host discovery and Git operations. |
+| `workspace` | `list`, `read`, `create`, `update`, `delete`, `clone`, `hosts`, `relocate`, `migrate`, `worktree`, `diff`, `checkpoint` | Project registration, host bindings, checkout migration and Git operations. |
 
 Authorize `thread.search` under `thread:read` for each searched thread. `memory:read` authorizes memory and permitted scratchpads, including thread-scoped scratchpads. It confers no transcript access. `thread:read` confers no memory access. Filter both queries and returned records by their respective grants.
 
@@ -105,7 +105,39 @@ Authorize `thread.search` under `thread:read` for each searched thread. `memory:
 
 `workspace.hosts` discovers the local host and authorized hosts paired through `octoii-tunnel` or Remote-SSH. A synced descriptor carries discovery metadata. Executing on the host requires a separate grant.
 
+Workspace references are opaque `workspace_id` values. `Catalog/w/<workspace_id>` owns the per-device `host_bindings` map of `HostCheckout { root_path, git_common_id?, state }`. Thread, Grant, project memory and Artifact records keep the same Workspace reference as bindings change. See [Workspace identity and migration](ARCHITECTURE.md#workspace-identity-and-migration).
+
+| Operation | Effect |
+| --- | --- |
+| `workspace.relocate({ id, new_path, move_files? })` | Attach the current host binding to a new local path. Verify checkout identity and atomically update that binding after any explicitly requested filesystem move completes. An affected external session is marked `NeedsHandoff { reason: WorkspaceRelocated }`. |
+| `workspace.migrate({ id, target_host, target_path, carry_dirty? })` | Stage a Git checkout on the authorized host using `git bundle` and, if selected, a diff patch for uncommitted changes. Whole-directory copies, including `target/` and `node_modules/`, are excluded from this operation. After verification, fence the commit that attaches the target `HostCheckout` under the existing `workspace_id`. Retain the source. |
+
 `workspace.worktree` accepts `status`, `list`, `create`, `handoff` and `remove` for Git worktrees. `workspace.diff` reads the scoped change set. `workspace.checkpoint` records Git checkpoints asynchronously through hidden refs. Worktree operations and Git checkpoints require a Git-backed project.
+
+### Thread migration
+
+Same-task moves keep the `Thread` Scope, history and cursor. Record an audit event and advance `ProviderHandleChain` in place when the execution binding changes. Check destination authority and fence dispatch before switching. See the [native and external handoff paths](HARNESS.md#in-place-migration).
+
+| Operation | Effect |
+| --- | --- |
+| `workspace.worktree({ action: "handoff", thread_id, branch, base_ref, carry_dirty? })` | Switch the Thread to a worktree or branch of the same repository. |
+| `thread.migrate({ id, target_host, target_profile?, transfer_git_state?, carry_dirty? })` | Move the executor to another authorized host. `OctoiiNative` uses Siphon lease handoff. External Harnesses bind the replacement provider handle in the same Thread. With `transfer_git_state`, prepare Git state through a bundle and optional dirty patch before switching. |
+| `thread.move({ id, target_workspace_id })` | Change Workspace affiliation and use the destination project's `Grants` for subsequent operations. |
+| `thread.handoff({ target_profile, handoff })` | Change driver or account in the current Thread using an authorized `Handoff` payload. |
+| `thread.fork({ from_seq? })` | Start a separate Thread for parallel exploration at the given cursor or the current committed cursor. |
+| `thread.merge_back({ source_id, target_id })` | Bring the fork's selected result and references back to the target with an audit event. Preserve both histories. |
+
+### Dirty worktrees
+
+`carry_dirty` has three explicit values. `none` leaves uncommitted changes at the source. `patch` applies a diff at the destination and preserves the source changes. `stash_and_patch` explicitly saves the source edits as a retained stash before applying the patch at the destination. Report any untracked or other changes the transfer cannot represent and preserve them at the source. Verify patch application before publishing a destination binding.
+
+If a checkout change would affect dirty files and the user has supplied no policy, pause before making changes. Octara asks for a choice in one step. Agent tools return `{ needs_choice: "dirty_worktree", summary, options }`, with the affected changes and available strategies. A local `move_files` relocation also requires the user to explicitly approve moving the dirty checkout. Preserve all uncommitted changes under the selected strategy.
+
+### Advisory responses
+
+Migration results and authorized `workspace.list` and `thread.list` results include the same durable `advisories` records projected by Octara. Return them unchanged. Examples include `MigratedSourceRetained`, `NeedsHandoff`, `RateLimitRecovered` and `StaleWorktree`. Agents should proactively explain applicable open advisories in natural language and can show the retained-source actions. [Durable advisories](ARCHITECTURE.md#durable-advisories) defines publication and shared status.
+
+**View old directory** inspects the authorized source. **Keep** records the user's choice. A user or agent can request **Safe cleanup** after explicit user confirmation. The owning host revalidates checkout identity, uncommitted changes and unpushed commits before deletion. The migration tools retain old directories and worktrees. The cleanup action records its outcome on the same advisory. `workspace.delete` remains registration-only.
 
 ### User-space integrations
 

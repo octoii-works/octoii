@@ -46,7 +46,7 @@ Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CL
 | `Reuse` | The bound instance and provider handle still serve the requested configuration. |
 | `SwitchInSession` | The same provider session advertises and accepts the requested change. |
 | `RestartAndResume` | The original account, driver, host and canonical handle can be verified, and the driver supports real resume. |
-| `CreateWithHandoff` | A different account, driver or host starts a new provider session using the same `Handoff` contract as cross-thread delegation. Credentials and grants retain their existing scope. |
+| `CreateWithHandoff` | A change of account, driver, host or indexed `cwd` requires a new provider session using the same `Handoff` contract as cross-thread delegation. Credentials and grants retain their existing scope. |
 | `Reject` | The required capability, account, authority or verified continuation is unavailable. |
 
 ### Handoff
@@ -60,6 +60,14 @@ Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CL
 | `output_schema` | Describe the expected machine-readable output of the recipient. The narrative remains free Markdown. |
 
 Persist the handoff with the dispatch intent. Anchors carry identity and lineage without copying source rows or blob content into the handoff. The recipient resolves only needed ranges or artifacts, subject to source authorization. Cross-host reads use the same references and fetch authorized content on demand. The handoff itself conveys no credentials, grants or provider session authority.
+
+### In-place migration
+
+An external CLI may index its provider session by `cwd`. When the selected checkout moves, mark the affected binding `NeedsHandoff { reason: WorkspaceRelocated }` and surface the durable `NeedsHandoff` advisory. Leave the provider's `~/.claude`, `~/.codex` and instance directories intact. On the next send, resolve the new `HostCheckout` and use `CreateWithHandoff` with authorized thread context. `OctoiiNative` uses the new checkout directly.
+
+`workspace.worktree` handoff changes the checkout or branch within the same Workspace. `thread.move` changes the Workspace and applies destination `Grants`. `thread.handoff` changes the driver or account profile. `thread.migrate` changes the owning host and can transfer authorized Git state as a `git bundle` and optional dirty patch. The native path uses Siphon lease handoff. The external path verifies the target profile and checkout before creating its provider continuation. Fence the original executor before the destination dispatches. Keep the original `Thread` Scope, record the change in its audit stream and advance `ProviderHandleChain` in place for the replacement binding.
+
+Reserve `thread.fork` for parallel exploration. It creates a distinct Thread at an explicit `from_seq` or the current committed cursor. `thread.merge_back` records the selected fork result and references in the target Thread without rewriting either history. The [migration tool contract](TOOLS.md#thread-migration) owns dirty-worktree choices and [advisory responses](TOOLS.md#advisory-responses) reports retained sources.
 
 ## Delivery, approvals and lifecycle
 
