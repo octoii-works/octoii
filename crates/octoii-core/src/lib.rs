@@ -11,6 +11,7 @@ pub mod memory;
 pub mod permissions;
 pub mod routing;
 pub mod schema;
+pub mod secrets;
 pub mod stream;
 pub mod view;
 

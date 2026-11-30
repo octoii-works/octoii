@@ -40,7 +40,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) blobs: Rc<BlobStager>,
     pub(crate) registrar: Rc<Registrar>,
     pub(crate) live: LiveEventBus,
-    pub(crate) hub: Option<octoii_edge::EdgeSyncClient>,
+    pub(crate) hub: Option<crate::HubClient>,
     pub(crate) models: Option<Arc<Models>>,
     pub(crate) openrouter_catalogue: Rc<tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>>,
     pub(crate) reviewer: Option<String>,

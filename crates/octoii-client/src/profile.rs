@@ -6,15 +6,19 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
+    sync::Arc,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id, secrets::secrets_scope_id};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use siphon_db::{NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{
     AuthError, AuthVerifier, ChunkCrypto, ChunkId, CipherSuite, Codec, DeviceId, DeviceRoster,
-    KeyEnvelope, LocallySignedHead, MasterRootKey, Padding, Permission, PersonalMembership,
-    PersonalVerifier, ScopeId, ScopeKeyMode, ScopeKeyResolver, SignedRefHead, VerifiedActor,
+    EncryptedChunkAccess, FramingProfile, KeyEnvelope, LocallySignedHead, MasterRootKey, Padding,
+    Permission, PersonalMembership, PersonalVerifier, ScopeId, ScopeKeyMode, ScopeKeyResolver,
+    SignedRefHead, SignedRequest, VerifiedActor,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -24,9 +28,7 @@ pub const IDENTITY_FILE: &str = "identity";
 pub const AUTHORITY_FILE: &str = "authority";
 pub const MEMBERSHIP_FILE: &str = "membership.json";
 const REQUEST_DOMAIN: &[u8] = b"octoii/v2/device-request\0";
-pub const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
-pub const CODEC: Codec = Codec::Lz4;
-pub const PADDING: Padding = Padding::Padme;
+const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
 
 pub struct Identity {
     pub signer: SigningKey,
@@ -160,6 +162,33 @@ pub struct DeviceGrant {
     pub scopes: Vec<ScopeGrant>,
 }
 
+impl DeviceGrant {
+    pub fn into_scopes(self) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
+        let mut scopes = BTreeMap::new();
+        for grant in self.scopes {
+            let scope = grant
+                .rosters()?
+                .pop()
+                .ok_or(Error::MissingScopeRoster)?
+                .scope_id;
+            if scopes.insert(scope, grant).is_some() {
+                return Err(Error::InvalidEnrollment(
+                    "duplicate scope in membership grant",
+                ));
+            }
+        }
+        if personal_scopes(self.authority)
+            .iter()
+            .any(|id| !scopes.contains_key(id))
+        {
+            return Err(Error::InvalidEnrollment(
+                "the enrollment grant is missing a personal scope roster",
+            ));
+        }
+        Ok(scopes)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeGrant {
@@ -191,11 +220,19 @@ pub struct ProfileMembership {
     pub scopes: RefCell<BTreeMap<ScopeId, ScopeGrant>>,
 }
 
+pub fn personal_scopes(authority: DeviceId) -> [ScopeId; 3] {
+    [
+        catalog_scope_id(authority),
+        memory_scope_id(authority),
+        secrets_scope_id(authority),
+    ]
+}
+
 impl ProfileMembership {
     pub fn load(directory: &Path) -> Result<Self> {
         let grant = read_grant(directory)?;
         let authority = authority_key(grant.authority)?;
-        let scopes = decode_grant_scopes(grant.scopes)?;
+        let scopes = grant.into_scopes()?;
         let owner = match Owner::read(directory) {
             Ok(owner) if owner.signer.verifying_key() == authority => Some(owner),
             Ok(_) => {
@@ -302,10 +339,17 @@ impl ProfileMembership {
         for epoch in epochs {
             membership.resolve_scope_key(latest.scope_id, epoch)?;
         }
+        let framing = if latest.scope_id == secrets_scope_id(self.authority_id()) {
+            let profile = FramingProfile::HighSensitivity;
+            (profile.codec(), profile.padding())
+        } else {
+            (Codec::Lz4, Padding::Padme)
+        };
         Ok(ScopeAuthority {
             roster: latest.clone(),
             verifier: ScopeVerifier { native, historical },
             membership,
+            framing,
         })
     }
 }
@@ -329,24 +373,7 @@ pub fn public_grant_scopes(
             "membership belongs to another authority",
         ));
     }
-    decode_grant_scopes(grant.scopes)
-}
-
-pub fn current_roster(grant: &ScopeGrant) -> Result<DeviceRoster> {
-    grant.rosters()?.pop().ok_or(Error::MissingScopeRoster)
-}
-
-pub fn decode_grant_scopes(scopes: Vec<ScopeGrant>) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
-    let mut map = BTreeMap::new();
-    for grant in scopes {
-        let latest = current_roster(&grant)?;
-        if map.insert(latest.scope_id, grant).is_some() {
-            return Err(Error::InvalidEnrollment(
-                "duplicate scope in membership grant",
-            ));
-        }
-    }
-    Ok(map)
+    grant.into_scopes()
 }
 
 pub fn authority_key(id: DeviceId) -> Result<VerifyingKey> {
@@ -358,14 +385,30 @@ pub struct ScopeAuthority {
     pub roster: DeviceRoster,
     pub verifier: ScopeVerifier,
     pub membership: PersonalMembership,
+    framing: (Codec, Padding),
 }
 
 impl ScopeAuthority {
+    pub fn into_reader<C, R>(
+        self,
+        chunks: C,
+        refs: R,
+        cache: Arc<NodeCache>,
+    ) -> Result<ScopeReader<C, R, ScopeVerifier, PersonalMembership>> {
+        let mut config = ScopeConfig::new(self.roster.scope_id);
+        config.auth_ref = Some(self.roster.id()?);
+        config.key_epoch = self.roster.key_epoch;
+        let (codec, padding) = self.framing;
+        let access = EncryptedChunkAccess::new(chunks, self.membership, SUITE, codec, padding);
+        Ok(ScopeReader::new(access, refs, self.verifier, config, cache))
+    }
+
     pub fn crypto(&self, key_epoch: u32) -> Result<ChunkCrypto> {
         let scope = self.roster.scope_id;
         let key = self.membership.resolve_scope_key(scope, key_epoch)?;
+        let (codec, padding) = self.framing;
         Ok(ChunkCrypto::new(
-            scope, key_epoch, &key, SUITE, CODEC, PADDING,
+            scope, key_epoch, &key, SUITE, codec, padding,
         ))
     }
 }
@@ -405,5 +448,17 @@ impl AuthVerifier for ScopeVerifier {
         required: Permission,
     ) -> std::result::Result<VerifiedActor, AuthError> {
         self.native.verify_local_head(scope, signed, required)
+    }
+
+    fn verify_request(
+        &self,
+        scope: ScopeId,
+        request: &SignedRequest,
+        required: Permission,
+        now_ms: u64,
+        max_skew_ms: u64,
+    ) -> std::result::Result<VerifiedActor, AuthError> {
+        self.native
+            .verify_request(scope, request, required, now_ms, max_skew_ms)
     }
 }

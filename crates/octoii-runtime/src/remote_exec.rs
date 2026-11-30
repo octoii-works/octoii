@@ -18,19 +18,17 @@ use siphon_sandbox::{
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-use crate::EXEC_ALPN;
+pub const SYNC_ALPN: &[u8] = b"octoii/sync/v2";
+pub const EXEC_ALPN: &[u8] = b"octoii/exec/v1";
 
-#[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
-mod host;
-#[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
-pub use host::{RemoteExecHandler, WorkspaceResolver};
+pub use crate::peer_sync::RosterAuthorizer;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_WORKSPACE_ID_LEN: usize = 128;
-const HANDSHAKE_ID: u64 = 0;
+pub const MAX_WORKSPACE_ID_LEN: usize = 128;
+pub const HANDSHAKE_ID: u64 = 0;
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-fn validate_workspace_id(bytes: &[u8]) -> Result<&str> {
+pub fn validate_workspace_id(bytes: &[u8]) -> Result<&str> {
     if bytes.len() > MAX_WORKSPACE_ID_LEN {
         return Err(SandboxError::Overflow);
     }
@@ -41,27 +39,27 @@ fn validate_workspace_id(bytes: &[u8]) -> Result<&str> {
         .map_err(|_| SandboxError::Invalid("RemoteExec workspace ID must be UTF-8"))
 }
 
-fn framed(send: SendStream, recv: RecvStream) -> Result<FramedStream> {
+pub fn framed(send: SendStream, recv: RecvStream) -> Result<FramedStream> {
     FramedStream::with_max_frame_len(send, recv, MAX_REMOTE_FRAME_LEN).map_err(frame_error)
 }
 
-fn frame_error(error: FrameError) -> SandboxError {
+pub fn frame_error(error: FrameError) -> SandboxError {
     match error {
         FrameError::Limit(_) | FrameError::TooLarge { .. } => SandboxError::Overflow,
         _ => io::Error::other(error).into(),
     }
 }
 
-async fn read_frame(stream: &mut FramedStream) -> Result<Option<RemoteFrame>> {
+pub async fn read_frame(stream: &mut FramedStream) -> Result<Option<RemoteFrame>> {
     stream
         .recv()
         .await
         .map_err(frame_error)?
-        .map(RemoteFrame::decode)
+        .map(|frame| RemoteFrame::decode(frame.into_bytes()))
         .transpose()
 }
 
-async fn io_timeout<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+pub async fn io_timeout<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(IO_TIMEOUT, operation)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RemoteExec I/O timed out"))?
@@ -95,6 +93,27 @@ fn sandbox_error(error: RemoteError) -> SandboxError {
         }
         RemoteError::ProcessChanged => SandboxError::ProcessChanged,
         RemoteError::Overflow => SandboxError::Overflow,
+        RemoteError::Unauthorized => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "remote operation is unauthorized",
+        )
+        .into(),
+        RemoteError::Fenced => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "remote authority no longer holds the lease",
+        )
+        .into(),
+        RemoteError::IdentityConflict => io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "remote effect identity conflicts with a previous operation",
+        )
+        .into(),
+        RemoteError::UnknownEffect => {
+            io::Error::new(io::ErrorKind::NotFound, "remote effect is unavailable").into()
+        }
+        RemoteError::Capacity => {
+            io::Error::new(io::ErrorKind::WouldBlock, "remote execution is at capacity").into()
+        }
     }
 }
 
@@ -142,7 +161,7 @@ impl RemoteExecutor {
             let (send, recv) = session.open_bi().await.map_err(io::Error::other)?;
             let mut stream = framed(send, recv)?;
             stream
-                .send(workspace_id.as_bytes())
+                .send(Bytes::copy_from_slice(workspace_id.as_bytes()))
                 .await
                 .map_err(frame_error)?;
             let response = into_response(read_response(&mut stream, HANDSHAKE_ID).await?)?;
@@ -173,7 +192,7 @@ impl RemoteExecutor {
         // Drop its stream on error or cancellation to prevent replay.
         let mut client = slot.take().expect("client checked before encoding");
         let response = io_timeout(async {
-            client.stream.send(&wire).await.map_err(frame_error)?;
+            client.stream.send(wire).await.map_err(frame_error)?;
             read_response(&mut client.stream, id).await
         })
         .await?;

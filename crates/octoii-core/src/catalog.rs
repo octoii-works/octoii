@@ -22,7 +22,6 @@ pub const DEVICES: &[u8] = b"d/";
 pub const PROVIDERS: &[u8] = b"cfg/providers/";
 pub const MCP: &[u8] = b"cfg/mcp/";
 pub const PREFS: &[u8] = b"cfg/prefs";
-pub const SECRETS: &[u8] = b"secret/";
 pub const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -148,13 +147,6 @@ impl Preferences {
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SecretRecord {
-    pub value: String,
-    #[serde(with = "hlc")]
-    pub updated_hlc: HlcTimestamp,
-}
-
 pub fn catalog_scope_id(authority: DeviceId) -> ScopeId {
     personal_scope_id("Octoii v2 catalog scope", authority)
 }
@@ -194,10 +186,6 @@ pub fn valid_mcp_server_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-pub fn secret_key(name: &str) -> Bytes {
-    named_key("secret/", name)
 }
 
 #[cfg(test)]

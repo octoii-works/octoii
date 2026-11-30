@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use jiff::{Timestamp, civil::Time, tz::TimeZoneDatabase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_durable::{AlarmId, Directive};
+use siphon_durable::{AlarmId, Directive, DurableScope};
 
 use super::{AgentError, ThreadEvent, transition::Transition};
 use crate::schema::WatchId;
@@ -189,33 +189,37 @@ fn next_daily(time: Time, time_zone: &str, after: u64) -> Option<u64> {
     u64::try_from(next.as_millisecond()).ok()
 }
 
-impl Transition<'_> {
-    pub(super) fn apply_watch(&mut self, directive: WatchDirective) -> Result<(), AgentError> {
+impl<S: DurableScope> Transition<'_, '_, S> {
+    pub(super) async fn apply_watch(
+        &mut self,
+        directive: WatchDirective,
+    ) -> Result<(), AgentError> {
         match directive {
             WatchDirective::Register(watch) => {
                 self.arm_watch(&watch);
                 self.state
                     .active_watches
                     .insert(watch.id.clone(), watch.clone());
-                self.append(ThreadEvent::WatchRegistered(watch))?;
+                self.append(ThreadEvent::WatchRegistered(watch)).await?;
             }
             WatchDirective::Cancel(id) => {
                 if self.state.active_watches.remove(&id).is_some() {
                     self.cancel_alarm(&id);
-                    self.append(ThreadEvent::WatchCancelled { id })?;
+                    self.append(ThreadEvent::WatchCancelled { id }).await?;
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn control_watch(&mut self, control: WatchControl) -> Result<(), AgentError> {
+    pub(super) async fn control_watch(&mut self, control: WatchControl) -> Result<(), AgentError> {
         match control {
-            WatchControl::Update(directive) => self.apply_watch(directive),
+            WatchControl::Update(directive) => self.apply_watch(directive).await,
             WatchControl::Trigger(id) => {
                 if let Some(watch) = self.state.active_watches.get(&id).cloned() {
                     self.cancel_alarm(&id);
-                    self.trigger_watch(watch, self.watch_time(), Some(json!({"manual": true})))?;
+                    self.trigger_watch(watch, self.watch_time(), Some(json!({"manual": true})))
+                        .await?;
                 }
                 Ok(())
             }
@@ -248,7 +252,7 @@ impl Transition<'_> {
             self.state
                 .active_alarms
                 .insert(hex::encode(alarm.0), watch.id.clone());
-            self.directives.push(Directive::SetAlarm { id: alarm, at });
+            self.cx.directive(Directive::SetAlarm { id: alarm, at });
         } else {
             self.cancel_alarm(&watch.id);
         }
@@ -262,11 +266,11 @@ impl Transition<'_> {
             .remove(&hex::encode(alarm.0))
             .is_some()
         {
-            self.directives.push(Directive::CancelAlarm { id: alarm });
+            self.cx.directive(Directive::CancelAlarm { id: alarm });
         }
     }
 
-    pub(super) fn alarm(&mut self, id: AlarmId, at: u64) -> Result<(), AgentError> {
+    pub(super) async fn alarm(&mut self, id: AlarmId, at: u64) -> Result<(), AgentError> {
         let key = hex::encode(id.0);
         let watch = self
             .state
@@ -276,32 +280,36 @@ impl Transition<'_> {
             .filter(|watch| watch.is_armed() && watch.trigger.deadline() == Some(at));
         if let Some(watch) = watch.cloned() {
             self.state.active_alarms.remove(&key);
-            self.trigger_watch(watch, self.watch_time().max(at), None)?;
+            self.trigger_watch(watch, self.watch_time().max(at), None)
+                .await?;
         }
         Ok(())
     }
 
-    pub(super) fn trigger_external(&mut self, wake: WatchWake) -> Result<(), AgentError> {
+    pub(super) async fn trigger_external(&mut self, wake: WatchWake) -> Result<(), AgentError> {
         let watch = self.state.active_watches.get(&wake.id).filter(|watch| {
             watch.is_armed() && matches!(watch.trigger, WatchTrigger::External { .. })
         });
         if let Some(watch) = watch.cloned() {
-            self.trigger_watch(watch, self.watch_time(), Some(wake.payload))?;
+            self.trigger_watch(watch, self.watch_time(), Some(wake.payload))
+                .await?;
         }
         Ok(())
     }
 
-    fn trigger_watch(
+    async fn trigger_watch(
         &mut self,
         mut watch: WatchRecord,
         at: u64,
         payload: Option<Value>,
     ) -> Result<(), AgentError> {
-        self.append(ThreadEvent::WatchTriggered {
-            id: watch.id.clone(),
-            reason: watch.reason.clone(),
-            payload,
-        })?;
+        let seq = self
+            .append(ThreadEvent::WatchTriggered {
+                id: watch.id.clone(),
+                reason: watch.reason.clone(),
+                payload,
+            })
+            .await?;
         if let Some(automation) = &mut watch.automation {
             automation.last_run = Some(AutomationRun {
                 triggered_at: at,
@@ -317,7 +325,7 @@ impl Transition<'_> {
         } else {
             self.state.active_watches.remove(&watch.id);
         }
-        self.wake()
+        self.wake(seq).await
     }
 
     pub(super) fn start_watch_runs(&mut self, turn_id: u64) {
@@ -355,10 +363,7 @@ impl Transition<'_> {
     }
 
     fn watch_time(&self) -> u64 {
-        self.tx
-            .snapshot()
-            .head()
-            .map_or(0, |head| head.hlc.physical_ms)
+        (self.now_ms)()
     }
 }
 

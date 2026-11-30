@@ -11,21 +11,23 @@ jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 crossbeam-queue = "0.3"
 blake3.workspace = true
 bytes.workspace = true
+ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
+octoii-e2ee.workspace = true
 octoii-shell.workspace = true
 http = "1"
 globset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
-siphon-db.workspace = true
+siphon-db = { workspace = true, features = ["trigram-index", "gcs-index"] }
 siphon-durable.workspace = true
 siphon-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
+siphon = { workspace = true, features = ["preset-dst"] }
 tokio.workspace = true
 
 [lints]

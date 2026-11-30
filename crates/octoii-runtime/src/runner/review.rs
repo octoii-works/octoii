@@ -135,8 +135,9 @@ mod tests {
         use octoii_core::{
             llm::LlmResponse,
             permissions::{Mode, Sandbox},
-            schema::event_key,
+            schema::STATE,
         };
+        use siphon_durable::{KvOp, TurnCommit, claim_and_commit_turn};
         use std::{num::NonZeroU64, rc::Rc};
 
         let root = tempfile::tempdir().unwrap();
@@ -167,14 +168,14 @@ mod tests {
             .await
             .unwrap();
         let scope = profile.scope(thread.scope_id).unwrap();
-        let mut tx = scope.begin().await.unwrap();
+        let mut event_appends = Vec::new();
         let window_start = 96;
-        for seq in 0..window_start {
+        for seq in 1..window_start {
             let event = ThreadEvent::AssistantTurn(LlmResponse {
                 text: format!("archived-history-{seq}: {}", "x".repeat(3000)),
                 ..LlmResponse::default()
             });
-            tx.put(event_key(seq), encode(&event).unwrap());
+            event_appends.push(encode(&event).unwrap());
         }
         let retained = [
             ThreadEvent::AssistantTurn(LlmResponse {
@@ -198,18 +199,27 @@ mod tests {
                 summary: "current continuity summary".into(),
             },
         ];
-        for (seq, event) in (window_start..).zip(retained) {
-            tx.put(event_key(seq), encode(&event).unwrap());
-        }
+        event_appends.extend(retained.into_iter().map(|event| encode(&event).unwrap()));
         let mut state = octoii_core::agent::AgentState::default();
         state.active_window_start = window_start;
-        state.next_seq = window_start + 3;
-        tx.put(STATE, encode(&state).unwrap());
-        let at = profile.commit_time(tx.snapshot()).unwrap();
-        scope
-            .commit(tx, at, siphon_store::Durability::FullSync)
-            .await
-            .unwrap();
+        let base = scope.begin().await.unwrap();
+        let at = profile.commit_time(base.snapshot()).unwrap();
+        claim_and_commit_turn(
+            &scope,
+            base,
+            at.physical_ms,
+            NonZeroU64::new(1).unwrap(),
+            TurnCommit {
+                kv_ops: vec![KvOp::Put {
+                    key: Bytes::from_static(STATE),
+                    value: encode(&state).unwrap(),
+                }],
+                event_appends,
+                ..TurnCommit::default()
+            },
+        )
+        .await
+        .unwrap();
         let node = Rc::new(
             Node::new(
                 profile,

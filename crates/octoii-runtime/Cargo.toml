@@ -9,14 +9,13 @@ description = "Embeddable local Octoii node, sessions, sync and reactive project
 [dependencies]
 async-trait = "0.1"
 blake3.workspace = true
-bytes.workspace = true
+bytes = { workspace = true, features = ["serde"] }
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
-octoii-edge = { workspace = true, default-features = false }
 octoii-ext-std.workspace = true
 octoii-tunnel.workspace = true
 postcard.workspace = true
@@ -24,7 +23,9 @@ rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siphon-db.workspace = true
+siphon-db = { workspace = true, features = ["gcs-index"] }
+siphon-hub.workspace = true
+siphon-sync = { workspace = true, features = ["negentropy", "snap-sync"] }
 siphon-durable.workspace = true
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
@@ -32,12 +33,13 @@ siphon-tokio.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
+siphon-sandbox = { workspace = true, features = ["local"] }
 http = "1"
-octoii-edge = { workspace = true, features = ["host"] }
 
 [lints]
 workspace = true

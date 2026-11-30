@@ -11,6 +11,7 @@ fn peer_path(path: Path) -> PeerPath {
         Via::Direct => PeerRoute::Direct,
         Via::Ice => PeerRoute::Ice,
         Via::Relay => PeerRoute::Relay,
+        Via::Custom(route) => PeerRoute::Custom(route),
     };
     PeerPath {
         via,

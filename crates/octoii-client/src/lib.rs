@@ -31,6 +31,8 @@ pub enum Error {
     #[error(transparent)]
     Db(#[from] siphon_db::DbError),
     #[error(transparent)]
+    Durable(#[from] siphon_durable::DurableError),
+    #[error(transparent)]
     Membership(#[from] siphon_store::AuthError),
     #[error(transparent)]
     ScopeKey(#[from] siphon_store::KeyError),

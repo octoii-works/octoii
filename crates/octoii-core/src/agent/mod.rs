@@ -1,3 +1,5 @@
+mod approval;
+mod checkpoint;
 mod io;
 mod script;
 mod state;
@@ -5,16 +7,17 @@ mod tools;
 mod transition;
 mod watch;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use bytes::Bytes;
-use siphon_db::{DbError, ScopeTx};
+use siphon_db::DbError;
 use siphon_durable::{
-    Directive, DurableError, DurableEvent, DurableHandler, EffectOutcome, HandlerError,
+    Clock, DurableError, DurableEvent, DurableHandler, DurableScope, HandlerError, TurnCx,
 };
-use siphon_store::StoreError;
+use siphon_store::{DeviceId, ScopeId, StoreError};
 use thiserror::Error;
 
+pub use approval::{ApprovalError, ApprovalIntent, SignedApprovalResolution};
+pub use checkpoint::{retained_turn_id, revert_thread_checkpoint, turn_checkpoint};
 pub use io::{
     drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline, submit_inbox,
 };
@@ -22,27 +25,22 @@ pub use script::script_key;
 pub use state::*;
 pub use watch::*;
 
-use script::SCRIPT_RESUME_TOPIC;
 use transition::Transition;
 
 use crate::permissions::{Bounds, Grants};
-use crate::schema::{ARTIFACT_INDEX, INBOX, META, STATE, VIEW_INDEX, decode, view_key};
 
 pub const INBOX_TOPIC: &[u8] = b"octoii.inbox";
-const VIEW_INBOX_TOPIC: &[u8] = b"octoii.inbox.view";
-const START_QUEUED_TURN_TOPIC: &[u8] = b"octoii.queue.start";
+const LOCAL_INBOX_TOPIC: &[u8] = b"octoii.local-inbox";
+const START_PENDING_TURN_TOPIC: &[u8] = b"octoii.queue.start";
 pub const USER_MESSAGE_TOPIC: &[u8] = b"octoii.user.message";
 pub const USER_STEER_TOPIC: &[u8] = b"octoii.user.steer";
 pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";
-pub const APPROVAL_TOPIC: &[u8] = b"octoii.approval.resolve";
 pub const WATCH_TOPIC: &[u8] = b"octoii.watch.trigger";
 pub const THREAD_SIGNAL_TOPIC: &[u8] = b"octoii.thread.signal";
 pub const REVIEW_EFFECT_KIND: &[u8] = b"llm.review";
 pub const GRANT_EFFECT_KIND: &[u8] = b"catalog.grant";
 pub const LLM_EFFECT_KIND: &[u8] = b"llm.turn";
 pub const TOOL_EFFECT_PREFIX: &str = "tool.";
-
-const CONTROL_KEYS: [&[u8]; 4] = [META, STATE, VIEW_INDEX, ARTIFACT_INDEX];
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -56,19 +54,34 @@ pub enum AgentError {
     Codec(#[from] serde_json::Error),
     #[error("invalid agent transition: {0}")]
     Invalid(&'static str),
+    #[error("finish the current turn and any pending wake before restoring a checkpoint")]
+    RevertRequiresIdle,
+    #[error("turn {0} has no retained checkpoint")]
+    UnknownCheckpoint(u64),
 }
 
 /// Pure thread transitions. External work is expressed as Siphon directives.
-#[derive(Default)]
 pub struct AgentMachine {
+    scope_id: ScopeId,
+    now_ms: Box<dyn Fn() -> u64>,
+    approval_epoch: Option<u64>,
+    authorize_approval: Box<dyn Fn(DeviceId) -> bool>,
     policies: BTreeMap<String, AgentToolPolicy>,
     bounds: Bounds,
     grants: Grants,
 }
 
 impl AgentMachine {
-    pub fn new(policies: BTreeMap<String, AgentToolPolicy>) -> Self {
+    pub fn new(
+        scope_id: ScopeId,
+        clock: impl Clock + 'static,
+        policies: BTreeMap<String, AgentToolPolicy>,
+    ) -> Self {
         Self {
+            scope_id,
+            now_ms: Box::new(move || clock.now_ms()),
+            approval_epoch: None,
+            authorize_approval: Box::new(|_| false),
             policies,
             bounds: Bounds::default(),
             grants: Grants::default(),
@@ -85,32 +98,52 @@ impl AgentMachine {
         self.grants = grants;
     }
 
-    fn transition(
+    pub fn with_approval_authorizer(
+        mut self,
+        authorize: impl Fn(DeviceId) -> bool + 'static,
+    ) -> Self {
+        self.authorize_approval = Box::new(authorize);
+        self
+    }
+
+    /// Restore the current locally owned engine epoch when replacing the handler.
+    pub fn set_approval_epoch(&mut self, epoch: Option<u64>) {
+        self.approval_epoch = epoch;
+    }
+
+    async fn transition<S: DurableScope>(
         &mut self,
-        tx: &mut ScopeTx,
+        cx: &mut TurnCx<'_, S>,
         event: DurableEvent,
-    ) -> Result<Vec<Directive>, AgentError> {
-        // Siphon retains pending jobs and delivers interruptions during takeover.
-        if matches!(
-            event,
-            DurableEvent::LeaseAcquired { .. } | DurableEvent::LeaseLost
-        ) {
-            return Ok(Vec::new());
+    ) -> Result<(), AgentError> {
+        match event {
+            DurableEvent::LeaseAcquired { epoch } => {
+                self.approval_epoch = Some(epoch);
+                return Ok(());
+            }
+            DurableEvent::LeaseLost => {
+                self.approval_epoch = None;
+                return Ok(());
+            }
+            _ => {}
         }
-        let mut transition = Transition::new(tx)?;
+        let mut transition = Transition::new(
+            cx,
+            self.scope_id,
+            self.now_ms.as_ref(),
+            self.approval_epoch,
+            self.authorize_approval.as_ref(),
+        )
+        .await?;
         match event {
             DurableEvent::Signal { topic, payload, .. } => {
-                transition.signal(&topic, payload, &self.policies)?;
+                transition.signal(&topic, payload, &self.policies).await?;
             }
-            DurableEvent::Alarm { id, scheduled_at } => transition.alarm(id, scheduled_at)?,
+            DurableEvent::Alarm { id, scheduled_at } => transition.alarm(id, scheduled_at).await?,
             DurableEvent::EffectFinished { id, outcome } => {
-                transition.finish_effect(
-                    id,
-                    outcome,
-                    &self.policies,
-                    &self.bounds,
-                    &mut self.grants,
-                )?;
+                transition
+                    .finish_effect(id, outcome, &self.policies, &self.bounds, &mut self.grants)
+                    .await?;
             }
             DurableEvent::LeaseAcquired { .. } | DurableEvent::LeaseLost => unreachable!(),
         }
@@ -119,52 +152,16 @@ impl AgentMachine {
 }
 
 impl DurableHandler for AgentMachine {
-    fn read_keys(&self, event: &DurableEvent) -> Vec<Bytes> {
-        let mut keys: Vec<_> = CONTROL_KEYS.into_iter().map(Bytes::from_static).collect();
-        match event {
-            DurableEvent::Signal { topic, payload, .. }
-                if topic.as_ref() == INBOX_TOPIC && payload.starts_with(INBOX) =>
-            {
-                keys.push(payload.clone());
-            }
-            DurableEvent::Signal { topic, payload, .. } if topic.as_ref() == VIEW_INBOX_TOPIC => {
-                if let Ok(notice) = decode::<ViewInboxNotice>(payload)
-                    && notice.key.starts_with(INBOX)
-                {
-                    keys.extend([Bytes::from(notice.key), view_key(&notice.id)]);
-                }
-            }
-            DurableEvent::Signal { topic, payload, .. }
-                if topic.as_ref() == SCRIPT_RESUME_TOPIC =>
-            {
-                if let Ok(outer_id) = std::str::from_utf8(payload) {
-                    keys.push(script_key(outer_id));
-                }
-            }
-            DurableEvent::EffectFinished {
-                outcome: EffectOutcome::Completed(bytes),
-                ..
-            } => {
-                if let Ok(result) = decode::<ToolEffectOutput>(bytes) {
-                    let targets = result
-                        .views
-                        .iter()
-                        .map(|mutation| view_key(mutation.id()))
-                        .collect::<BTreeSet<_>>();
-                    keys.extend(targets);
-                }
-            }
-            _ => {}
-        }
-        keys
-    }
-
-    fn handle(
+    async fn handle<S: DurableScope>(
         &mut self,
-        tx: &mut ScopeTx,
+        cx: &mut TurnCx<'_, S>,
         event: DurableEvent,
-    ) -> Result<Vec<Directive>, HandlerError> {
-        self.transition(tx, event)
-            .map_err(|error| HandlerError::new(error.to_string()))
+    ) -> siphon_durable::Result<()> {
+        self.transition(cx, event)
+            .await
+            .map_err(|error| match error {
+                AgentError::Durable(error) => error,
+                error => HandlerError::new(error.to_string()).into(),
+            })
     }
 }

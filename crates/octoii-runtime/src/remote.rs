@@ -6,12 +6,16 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use crate::{
+    HubClient,
+    peer_sync::{RosterAuthorizer, keypair, peer_id},
+    remote_exec::RemoteExecutor,
+};
 use ed25519_dalek::VerifyingKey;
 use octoii_client::{PeerTunnelConfig, reactive::ReactiveStore};
 use octoii_core::catalog::{DeviceProfile, WorkspaceSpec, device_key};
-use octoii_edge::{EdgeSyncClient, RemoteExecutor, RosterAuthorizer, keypair, peer_id};
 use octoii_tunnel::{
-    AuthDecision, Authorizer, PeerAddr, RelayEndpoint, Router, STUN_SERVER, Tunnel,
+    AdmissionPolicy, AuthDecision, PeerAddr, RelayEndpoint, Router, STUN_SERVER, Tunnel,
 };
 use serde::{Deserialize, Serialize};
 use siphon_sandbox::SandboxError;
@@ -68,7 +72,8 @@ impl LocalProfile {
         }
         let authority =
             VerifyingKey::from_bytes(&self.authority_id().0).map_err(|_| Error::InvalidIdentity)?;
-        let authorizer = RosterAuthorizer::new(authority, self.signed_catalog_roster()?)?;
+        let authorizer =
+            RosterAuthorizer::new(authority, self.peer_roster_history(self.catalog().id())?)?;
         Ok(self.tunnel.authorizer.get_or_init(|| authorizer).clone())
     }
 
@@ -102,9 +107,12 @@ impl LocalProfile {
                     .stun(stun.to_vec())
                     .router(router);
                 let tunnel = Arc::new(Box::pin(builder.bind()).await?);
-                let latest = self.signed_catalog_roster()?;
-                require_member(&latest, self.device_id())?;
-                authorizer.refresh(&tunnel, latest)?;
+                let history = self.peer_roster_history(self.catalog().id())?;
+                require_member(
+                    history.last().ok_or(Error::MissingScopeRoster)?,
+                    self.device_id(),
+                )?;
+                authorizer.refresh(&tunnel, history)?;
                 let serving = Arc::clone(&tunnel);
                 let router = router.clone();
                 let router = tokio::spawn(async move { serving.serve(router).await });
@@ -120,7 +128,7 @@ impl LocalProfile {
             return Ok(Arc::clone(&bound.tunnel));
         }
         let router = Router::builder()
-            .authorizer(self.tunnel_authorizer()?)
+            .admission_policy(self.tunnel_authorizer()?)
             .build();
         self.bind_tunnel_with_relays(&router, target.relays.clone(), &[STUN_SERVER.into()])
             .await
@@ -132,7 +140,10 @@ impl LocalProfile {
         };
         let roster = self.signed_catalog_roster()?;
         let local = require_member(&roster, self.device_id());
-        self.tunnel_authorizer()?.refresh(&bound.tunnel, roster)?;
+        self.tunnel_authorizer()?.refresh(
+            &bound.tunnel,
+            self.peer_roster_history(self.catalog().id())?,
+        )?;
         if local.is_err() {
             bound.router.abort();
             for (peer, _) in bound.tunnel.connected_peers() {
@@ -249,7 +260,7 @@ impl LocalProfile {
             return Err(Error::MissingPeerAddress(hex::encode(device.0)));
         }
         let tunnel = self.client_tunnel(&target).await?;
-        let client = EdgeSyncClient::tunnel(tunnel.clone(), target);
+        let client = HubClient::tunnel(tunnel.clone(), target);
         if let Some(session) = client.tunnel_session().await? {
             let latest = self.signed_catalog_roster()?;
             let allowed = require_member(&latest, self.device_id())
@@ -287,6 +298,7 @@ impl LocalProfile {
             peer: peer_id(id)?,
             relays: parse_relays(relays)?,
             direct,
+            custom: Vec::new(),
         })
     }
 
@@ -329,9 +341,7 @@ impl RemoteWorkspace {
 
     fn authorize(&self, tunnel: &Tunnel) -> siphon_sandbox::Result<()> {
         for peer in [tunnel.peer_id(), self.target.peer] {
-            if let AuthDecision::Deny(reason) =
-                self.authorizer.authorize(peer, octoii_edge::EXEC_ALPN)
-            {
+            if let AuthDecision::Deny(reason) = self.authorizer.authorize(peer, crate::EXEC_ALPN) {
                 tunnel.disconnect(self.target.peer);
                 return Err(io::Error::new(ErrorKind::PermissionDenied, reason).into());
             }
@@ -378,108 +388,4 @@ pub fn remote_workspace_root(workspace: &WorkspaceSpec) -> Result<PathBuf> {
         return Err(Error::InvalidWorkspace);
     }
     Ok(path)
-}
-
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod tests {
-    use std::time::Duration;
-
-    use bytes::Bytes;
-    use futures_util::future::BoxFuture;
-    use octoii_core::catalog::workspace_key;
-    use octoii_edge::{EXEC_ALPN, RemoteExecHandler, WorkspaceResolver};
-    use siphon_sandbox::{Executor, LocalExecutor, PathPolicy, PlatformSandbox};
-
-    use super::*;
-
-    struct Workspace(PathBuf);
-
-    impl WorkspaceResolver for Workspace {
-        fn resolve<'a>(
-            &'a self,
-            id: &'a str,
-        ) -> BoxFuture<'a, siphon_sandbox::Result<LocalExecutor>> {
-            Box::pin(async move {
-                if id != "work" {
-                    return Err(SandboxError::Invalid("workspace is not registered"));
-                }
-                Ok(LocalExecutor::new(
-                    PathPolicy::new([self.0.clone()])?,
-                    PlatformSandbox::None,
-                ))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn workspace_resolves_catalog_addresses_and_revocation_closes_the_cached_session() {
-        let client_dir = tempfile::tempdir().unwrap();
-        let host_dir = tempfile::tempdir().unwrap();
-        let workspace_dir = tempfile::tempdir().unwrap();
-        let root = workspace_dir.path().canonicalize().unwrap();
-        fs::write(root.join("note.txt"), "remote").unwrap();
-        let client = LocalProfile::init(client_dir.path()).await.unwrap();
-        let request = LocalProfile::device_request(host_dir.path(), "host".into()).unwrap();
-        let grant = client.add_device(&request).await.unwrap();
-        let host = LocalProfile::join(host_dir.path(), grant, client.authority_id())
-            .await
-            .unwrap();
-        let router = Router::builder()
-            .authorizer(host.tunnel_authorizer().unwrap())
-            .route(EXEC_ALPN, RemoteExecHandler::new(Workspace(root.clone())))
-            .build();
-        let tunnel = host.bind_tunnel(&router, &[], &[]).await.unwrap();
-        let key = device_key(host.device_id());
-        let mut device: DeviceProfile = client.catalog_value(key.clone()).await.unwrap().unwrap();
-        device.direct_addrs = tunnel
-            .addr()
-            .direct
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        client.set_catalog(key, &device).await.unwrap();
-        let workspace = WorkspaceSpec {
-            id: "work".into(),
-            name: "Work".into(),
-            root_path: root.to_str().unwrap().into(),
-            host_device_id: host.device_id(),
-            sync_scope_id: None,
-        };
-        client
-            .set_catalog(workspace_key(&workspace.id), &workspace)
-            .await
-            .unwrap();
-
-        let remote = client.remote_workspace(&workspace).await.unwrap();
-        let executor = remote.connect().await.unwrap();
-        assert_eq!(
-            executor.read_file(&root.join("note.txt")).await.unwrap(),
-            Bytes::from_static(b"remote")
-        );
-        let override_addr = "127.0.0.1:9000".parse().unwrap();
-        client
-            .set_remote_workspace(
-                &workspace.id,
-                PeerTunnelConfig {
-                    direct_addrs: vec![override_addr],
-                    ..PeerTunnelConfig::default()
-                },
-            )
-            .await
-            .unwrap();
-        let overridden = client.remote_workspace(&workspace).await.unwrap();
-        assert_eq!(overridden.target.direct, vec![override_addr]);
-        assert!(Arc::ptr_eq(
-            remote.tunnel.as_ref().unwrap(),
-            overridden.tunnel.as_ref().unwrap()
-        ));
-
-        client.revoke_device(host.device_id()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), executor.session().closed())
-            .await
-            .unwrap();
-        assert!(
-            matches!(remote.connect().await, Err(SandboxError::Io(error)) if error.kind() == ErrorKind::PermissionDenied)
-        );
-    }
 }

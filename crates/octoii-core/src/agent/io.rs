@@ -1,17 +1,15 @@
 use bytes::Bytes;
 use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, ScopeTx, WorkPool};
 use siphon_durable::{
-    Clock, DurableEngine, EffectRunner, RoutedSignal, SignalId, SignalReceipt, enqueue_signal,
+    Clock, DurableEngine, DurableError, EffectRunner, ReadScopeCx, RoutedSignal, SignalId,
+    SignalReceipt, enqueue_signal, post_detached_signal,
 };
 use siphon_store::{
     AuthVerifier, ChunkStore, DeviceId, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
 };
 
-use super::{
-    AgentError, AgentMachine, INBOX_TOPIC, InboxItem, ThreadEvent, VIEW_INBOX_TOPIC,
-    ViewInboxNotice,
-};
-use crate::schema::{EVENTS, INBOX, decode, encode, inbox_key};
+use super::{AgentError, AgentMachine, INBOX_TOPIC, InboxItem, LOCAL_INBOX_TOPIC, ThreadEvent};
+use crate::schema::{INBOX, decode, encode, inbox_key};
 
 /// Publish an offline proposal even when the canonical head has another device's lease.
 pub async fn submit_inbox<C, R, A, K, W>(
@@ -30,14 +28,11 @@ where
         let mut tx = scope.begin_non_fenced().await?;
         let key = stage_inbox(&mut tx, &mut at, scope.writer(), item)?;
         let published = if has_foreign_lease(&tx, scope.writer()) {
-            scope
-                .commit_non_fenced(
-                    tx,
-                    at,
-                    &crate::schema::thread_policies(),
-                    Durability::FullSync,
-                )
-                .await
+            match post_offline(scope, at, item).await {
+                Ok(()) => return Ok(key),
+                Err(DurableError::Db(siphon_db::DbError::Conflict)) => continue,
+                Err(error) => return Err(error.into()),
+            }
         } else {
             scope.commit(tx, at, Durability::FullSync).await
         };
@@ -68,20 +63,50 @@ where
             return Ok(None);
         }
         let key = stage_inbox(&mut tx, &mut at, mirror.writer(), item)?;
-        match mirror
-            .commit_non_fenced(
-                tx,
-                at,
-                &crate::schema::thread_policies(),
-                Durability::FullSync,
-            )
-            .await
-        {
-            Ok(_) => return Ok(Some(key)),
-            Err(siphon_db::DbError::Conflict) => continue,
+        match post_offline(mirror, at, item).await {
+            Ok(()) => return Ok(Some(key)),
+            Err(DurableError::Db(siphon_db::DbError::Conflict)) => continue,
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+async fn post_offline<C, R, A, K, W>(
+    scope: &Scope<C, R, A, K, W>,
+    at: HlcTimestamp,
+    item: &InboxItem,
+) -> Result<(), DurableError>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+    W: WorkPool,
+{
+    let invalid = |error: AgentError| siphon_durable::HandlerError::new(error.to_string());
+    let signal = if let InboxItem::Signal(signal) = item {
+        signal.routed(scope.id()).map_err(invalid)?
+    } else {
+        // Native detached drains admit rows by SignalId. Keep one writer's
+        // queue controls in HLC order, including submissions in the same ms.
+        let physical = at.physical_ms.to_be_bytes();
+        if physical[..2] != [0; 2] {
+            return Err(DurableError::Overflow);
+        }
+        let sender = blake3::hash(&scope.writer().0);
+        let mut id = [0; 16];
+        id[..6].copy_from_slice(&physical[2..]);
+        id[6..10].copy_from_slice(&at.logical.to_be_bytes());
+        id[10..].copy_from_slice(&sender.as_bytes()[..6]);
+        RoutedSignal {
+            id: SignalId(id),
+            target: scope.id(),
+            topic: Bytes::from_static(INBOX_TOPIC),
+            payload: encode(item).map_err(AgentError::from).map_err(invalid)?,
+        }
+    };
+    post_detached_signal(scope, &signal, at.physical_ms).await?;
+    Ok(())
 }
 
 fn has_foreign_lease(tx: &ScopeTx, device: DeviceId) -> bool {
@@ -98,7 +123,8 @@ fn stage_inbox(
     item: &InboxItem,
 ) -> Result<Bytes, AgentError> {
     if let Some(head) = tx.snapshot().head().filter(|head| head.hlc >= *at) {
-        at.observe(head.hlc, at.physical_ms)?;
+        at.observe(head.hlc, at.physical_ms)
+            .map_err(siphon_store::StoreError::from)?;
     }
     let key = inbox_key(*at, device);
     tx.put(key.clone(), encode(item)?);
@@ -182,16 +208,6 @@ fn delivery(
 ) -> Result<RoutedSignal, AgentError> {
     match item {
         InboxItem::Signal(signal) => signal.routed(scope),
-        InboxItem::SetViewVisibility { id, .. } => {
-            let payload = encode(&ViewInboxNotice {
-                key: key.to_vec(),
-                id: id.clone(),
-            })?;
-            let mut delivery = inbox_signal(scope, key);
-            delivery.topic = Bytes::from_static(VIEW_INBOX_TOPIC);
-            delivery.payload = payload;
-            Ok(delivery)
-        }
         _ => Ok(inbox_signal(scope, key)),
     }
 }
@@ -220,7 +236,8 @@ where
             node_id: u32::from_be_bytes(scope.writer().0[..4].try_into().expect("device ID width")),
         };
         if let Some(head) = tx.snapshot().head() {
-            at.observe(head.hlc, clock.now_ms())?;
+            at.observe(head.hlc, clock.now_ms())
+                .map_err(siphon_store::StoreError::from)?;
         }
         match scope.commit(tx, at, Durability::FullSync).await {
             Ok(_) => return Ok(()),
@@ -233,11 +250,11 @@ where
 /// Build a notification for a committed inbox key. Online callers may deliver
 /// it immediately to the lease holder. The holder also discovers it by scan.
 pub fn inbox_signal(scope: siphon_store::ScopeId, key: Bytes) -> RoutedSignal {
-    let hash = blake3::derive_key("octoii/v2/inbox-signal", &key);
+    let hash = blake3::derive_key("octoii/v1/inbox-signal", &key);
     RoutedSignal {
         id: SignalId(*hash.first_chunk().expect("signal ID fits in a BLAKE3 hash")),
         target: scope,
-        topic: Bytes::from_static(INBOX_TOPIC),
+        topic: Bytes::from_static(LOCAL_INBOX_TOPIC),
         payload: key,
     }
 }
@@ -252,17 +269,14 @@ where
     A: AuthVerifier,
     K: ScopeKeyResolver,
 {
-    scope
-        .range(snapshot, KeyRange::prefix(EVENTS))
-        .await?
+    ReadScopeCx::at(scope, snapshot)
+        .read_events_since(0)
+        .await
+        .map_err(|error| match error {
+            DurableError::Db(error) => AgentError::Db(error),
+            error => AgentError::Durable(error),
+        })?
         .into_iter()
-        .map(|(key, value)| {
-            let seq = key
-                .strip_prefix(EVENTS)
-                .and_then(|suffix| suffix.try_into().ok())
-                .map(u64::from_be_bytes)
-                .ok_or(AgentError::Invalid("noncanonical event key"))?;
-            Ok((seq, decode(&value)?))
-        })
+        .map(|(seq, value)| Ok((seq, decode(&value)?)))
         .collect()
 }

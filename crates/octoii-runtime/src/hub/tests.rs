@@ -1,0 +1,110 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use bytes::Bytes;
+use ed25519_dalek::VerifyingKey;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use siphon_hub::{HubRosterCheckpoint, PublicRelayCx, SyncHubHandler};
+use siphon_store::{ChunkId, MemStore, PersonalVerifier, ScopeId, StoreError};
+use tokio::{net::TcpListener, sync::Mutex};
+
+use crate::LocalProfile;
+
+use super::{
+    AUDIENCE_REQUEST, HubReply, HubRequest, new_audience, read_hub_message, unix_millis,
+    write_hub_message,
+};
+
+pub(crate) struct TestHub {
+    audience: [u8; 32],
+    scopes: BTreeMap<ScopeId, TestScope>,
+}
+
+struct TestScope {
+    chunks: Arc<MemStore>,
+    handler: Mutex<SyncHubHandler<Arc<MemStore>, PersonalVerifier>>,
+}
+
+impl TestHub {
+    pub(crate) fn provision(profile: &LocalProfile) -> crate::Result<Self> {
+        let authority = VerifyingKey::from_bytes(&profile.authority_id().0)
+            .map_err(|_| crate::Error::InvalidIdentity)?;
+        let audience = new_audience();
+        let mut scopes = BTreeMap::new();
+        for roster in profile.current_rosters()? {
+            let id = roster.scope_id;
+            let mut verifier = PersonalVerifier::new(authority);
+            for entry in profile.peer_roster_history(id)? {
+                verifier.install_roster(entry)?;
+            }
+            let chunks = Arc::new(MemStore::new());
+            let context = PublicRelayCx::new(id, audience, 30_000, 65_536);
+            let handler = SyncHubHandler::new(context, Arc::clone(&chunks), verifier);
+            scopes.insert(
+                id,
+                TestScope {
+                    chunks,
+                    handler: Mutex::new(handler),
+                },
+            );
+        }
+        Ok(Self { audience, scopes })
+    }
+
+    pub(crate) fn store(&self, scope: ScopeId) -> &Arc<MemStore> {
+        &self.scopes[&scope].chunks
+    }
+
+    async fn reply(&self, body: Bytes) -> siphon_store::Result<Bytes> {
+        if body == AUDIENCE_REQUEST {
+            return Ok(Bytes::copy_from_slice(&self.audience));
+        }
+        let signed = HubRequest::decode(&body)?;
+        let result = match self.scopes.get(&signed.request.scope_id) {
+            Some(scope) => {
+                scope
+                    .handler
+                    .lock()
+                    .await
+                    .handle(
+                        &signed.request,
+                        signed.operation(),
+                        unix_millis()?,
+                        &TestCheckpoint,
+                    )
+                    .await
+            }
+            None => Err(StoreError::Unauthorized.into()),
+        };
+        HubReply::encode(signed.request.nonce, result)
+    }
+}
+
+struct TestCheckpoint;
+
+impl HubRosterCheckpoint for TestCheckpoint {
+    async fn advance_roster(&self, _: ScopeId, _: ChunkId, _: ChunkId) -> siphon_hub::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) async fn serve_sync_tcp(
+    listener: TcpListener,
+    hub: &TestHub,
+) -> siphon_store::Result<()> {
+    let mut clients = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            _ = clients.next(), if !clients.is_empty() => {}
+            incoming = listener.accept() => {
+                let (mut socket, _) = incoming?;
+                socket.set_nodelay(true)?;
+                clients.push(async move {
+                    while let Some(body) = read_hub_message(&mut socket).await? {
+                        write_hub_message(&mut socket, hub.reply(body).await?).await?;
+                    }
+                    Ok::<_, StoreError>(())
+                });
+            }
+        }
+    }
+}

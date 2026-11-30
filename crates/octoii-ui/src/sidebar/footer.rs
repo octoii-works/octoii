@@ -243,6 +243,7 @@ fn peer_status(path: Option<PeerPath>) -> String {
         PeerRoute::Direct => "Direct",
         PeerRoute::Ice => "ICE",
         PeerRoute::Relay => "Relay",
+        PeerRoute::Custom(_) => "Custom",
     };
     format!("Online · {route} · {} ms", path.rtt_ms)
 }

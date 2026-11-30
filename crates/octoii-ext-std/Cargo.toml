@@ -35,6 +35,7 @@ url = "2.5"
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+siphon-sandbox = { workspace = true, features = ["local"] }
 
 [lints]
 workspace = true

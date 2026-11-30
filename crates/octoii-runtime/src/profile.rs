@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -10,12 +9,13 @@ use ed25519_dalek::SigningKey;
 use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
 use octoii_core::catalog::{
     DEVICES, DeviceCapability, DeviceProfile, McpConfig, McpTransport, PREFS, Preferences,
-    ProviderConfig, SECRETS, SecretRecord, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
-    WorkspaceSpec, catalog_scope_id, device_key, mcp_key, provider_key, secret_key, thread_key,
-    valid_mcp_server_name, workspace_key,
+    ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES, WorkspaceSpec,
+    catalog_scope_id, device_key, mcp_key, provider_key, thread_key, valid_mcp_server_name,
+    workspace_key,
 };
 use octoii_core::llm::ReasoningEffort;
 use octoii_core::schema::{Audience, META, ThreadMeta, decode, encode};
+use octoii_core::secrets::{SecretRecord, secret_key, secrets_scope_id};
 use octoii_core::view::DurableView;
 use octoii_core::{
     agent::ThreadEvent,
@@ -24,13 +24,13 @@ use octoii_core::{
 };
 use rand::{RngCore, rngs::OsRng};
 use serde::{Serialize, de::DeserializeOwned};
-use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeConfig, ScopeSnapshot};
+use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeSnapshot};
 use siphon_durable::Clock;
 use siphon_store::{
-    DeviceId, DeviceRoster, Durability, EncryptedChunkAccess, HlcTimestamp, PersonalMembership,
-    RefStore, ScopeId,
+    DeviceId, DeviceRoster, Durability, HlcTimestamp, PackStore, PersonalMembership, RefStore,
+    ScopeId,
 };
-use siphon_tokio::{TokioClock, TokioPackStore, TokioWorkPool};
+use siphon_tokio::{TokioClock, TokioWorkPool};
 use tokio::sync::Mutex;
 
 use crate::{Error, Result, remote::TunnelState};
@@ -38,17 +38,15 @@ use crate::{Error, Result, remote::TunnelState};
 use crate::membership::{Membership, create_identity};
 use octoii_client::{
     NewThread,
-    profile::{
-        CODEC, DeviceGrant, DeviceRequest, Identity, PADDING, SUITE, ScopeAuthority, ScopeVerifier,
-    },
+    profile::{DeviceGrant, DeviceRequest, Identity, ScopeAuthority, ScopeVerifier},
 };
 
 pub type LocalScope =
-    Scope<TokioPackStore, TokioPackStore, ScopeVerifier, PersonalMembership, TokioWorkPool>;
+    Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
 pub struct LocalProfile {
     directory: PathBuf,
-    store: TokioPackStore,
+    store: Arc<PackStore>,
     cache: Arc<NodeCache>,
     identity: Identity,
     membership: Membership,
@@ -75,11 +73,11 @@ impl LocalProfile {
 
     pub async fn open(path: &Path) -> Result<Self> {
         let identity = Identity::load(path)?;
-        let store = TokioPackStore::open(path.join("pack")).await?;
+        let store = open_pack(path.join("pack")).await?;
         Self::from_store(path, store, identity)
     }
 
-    fn from_store(path: &Path, store: TokioPackStore, identity: Identity) -> Result<Self> {
+    fn from_store(path: &Path, store: Arc<PackStore>, identity: Identity) -> Result<Self> {
         let directory = path.canonicalize()?;
         let membership = Membership::load(&directory)?;
         let catalog_id = catalog_scope_id(membership.data.authority_id());
@@ -107,13 +105,7 @@ impl LocalProfile {
     pub async fn join(path: &Path, grant: DeviceGrant, authority: DeviceId) -> Result<Self> {
         let identity = Identity::load(path)?;
         let store = create_store(path).await?;
-        Membership::join(
-            path,
-            &identity,
-            grant,
-            authority,
-            catalog_scope_id(authority),
-        )?;
+        Membership::join(path, &identity, grant, authority)?;
         Self::from_store(path, store, identity)
     }
 
@@ -154,7 +146,13 @@ impl LocalProfile {
     }
 
     pub(crate) fn signed_catalog_roster(&self) -> Result<DeviceRoster> {
-        self.membership.signed_roster_on_disk(self.catalog().id())
+        self.peer_roster_history(self.catalog().id())?
+            .pop()
+            .ok_or(Error::MissingScopeRoster)
+    }
+
+    pub fn peer_roster_history(&self, id: ScopeId) -> Result<Vec<DeviceRoster>> {
+        self.membership.signed_roster_history_on_disk(id)
     }
 
     fn refresh_catalog(&self) -> Result<()> {
@@ -204,6 +202,10 @@ impl LocalProfile {
         Rc::clone(&self.catalog.borrow())
     }
 
+    pub fn secrets(&self) -> Result<LocalScope> {
+        self.scope(secrets_scope_id(self.authority_id()))
+    }
+
     pub fn scope(&self, id: ScopeId) -> Result<LocalScope> {
         open_scope(
             &self.store,
@@ -234,7 +236,9 @@ impl LocalProfile {
     pub fn commit_time(&self, snapshot: &ScopeSnapshot) -> Result<HlcTimestamp> {
         let mut local = self.timestamp();
         if let Some(previous) = snapshot.head() {
-            local.observe(previous.hlc, self.clock.now_ms())?;
+            local
+                .observe(previous.hlc, self.clock.now_ms())
+                .map_err(siphon_store::StoreError::from)?;
         }
         Ok(local)
     }
@@ -345,14 +349,20 @@ impl LocalProfile {
             return Err(Error::InvalidWorkspace);
         }
         let root_path = path.to_str().ok_or(Error::InvalidWorkspace)?;
-        let known: Vec<WorkspaceSpec> = self.catalog_values(WORKSPACES).await?;
-        if let Some(existing) = known.into_iter().find(|workspace| {
-            workspace.host_device_id == self.device_id() && workspace.root_path == root_path
-        }) {
+        let id = crate::workspace_registration::register(&self.directory, root_path, || {
+            hex::encode(random_scope().0)
+        })?;
+        if let Some(existing) = self
+            .catalog_value::<WorkspaceSpec>(workspace_key(&id))
+            .await?
+            && existing.id == id
+            && existing.host_device_id == self.device_id()
+            && existing.root_path == root_path
+        {
             return Ok(existing);
         }
         let workspace = WorkspaceSpec {
-            id: hex::encode(random_scope().0),
+            id,
             name: path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -398,6 +408,10 @@ impl LocalProfile {
                 workspace.host_device_id.0,
             )));
         }
+        if workspace.id != id {
+            return Err(Error::UnknownWorkspace(id.to_owned()));
+        }
+        crate::workspace_registration::verify(&self.directory, id, &workspace.root_path)?;
         let registered = PathBuf::from(workspace.root_path);
         let path = registered.canonicalize()?;
         if path != registered
@@ -556,33 +570,30 @@ impl LocalProfile {
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
-        self.set_catalog(
-            secret_key(name),
-            &SecretRecord {
-                value,
-                updated_hlc: self.timestamp(),
-            },
-        )
-        .await
+        let key = secret_key(name);
+        let stored = encode(&SecretRecord {
+            value,
+            updated_hlc: self.timestamp(),
+        })?;
+        loop {
+            let scope = self.secrets()?;
+            let mut tx = scope.begin().await?;
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(key.clone(), stored.clone());
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn secret_names(&self) -> Result<Vec<String>> {
-        let catalog = self.catalog();
-        let snapshot = catalog.reader().snapshot().await?;
-        catalog
-            .reader()
-            .range(&snapshot, KeyRange::prefix(SECRETS))
-            .await?
-            .into_keys()
-            .map(|key| {
-                String::from_utf8(key[SECRETS.len()..].to_vec())
-                    .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error).into())
-            })
-            .collect()
+        Ok(octoii_client::records::read_secret_names(self.secrets()?.reader()).await?)
     }
 
     pub async fn secret(&self, name: &str) -> Result<Option<SecretRecord>> {
-        self.catalog_value(secret_key(name)).await
+        scope_value(&self.secrets()?, &secret_key(name)).await
     }
 
     pub async fn devices(&self) -> Result<Vec<DeviceProfile>> {
@@ -604,7 +615,7 @@ impl LocalProfile {
     pub async fn refresh_summary<R: RefStore>(
         &self,
         thread: &str,
-        scope: &Scope<TokioPackStore, R, ScopeVerifier, PersonalMembership, TokioWorkPool>,
+        scope: &Scope<Arc<PackStore>, R, ScopeVerifier, PersonalMembership, TokioWorkPool>,
     ) -> Result<()> {
         let snapshot = scope.reader().snapshot().await?;
         let Some(state) = scope.reader().get(&snapshot, STATE).await? else {
@@ -660,14 +671,7 @@ impl LocalProfile {
     }
 
     pub async fn catalog_value<T: DeserializeOwned>(&self, key: Bytes) -> Result<Option<T>> {
-        let catalog = self.catalog();
-        let snapshot = catalog.reader().snapshot().await?;
-        catalog
-            .reader()
-            .get(&snapshot, &key)
-            .await?
-            .map(|stored| Ok(decode(stored.as_ref())?))
-            .transpose()
+        scope_value(&self.catalog(), &key).await
     }
 
     async fn catalog_values<T: DeserializeOwned>(&self, prefix: &[u8]) -> Result<Vec<T>> {
@@ -712,6 +716,15 @@ impl LocalProfile {
     }
 }
 
+async fn scope_value<T: DeserializeOwned>(scope: &LocalScope, key: &[u8]) -> Result<Option<T>> {
+    let reader = scope.reader();
+    reader
+        .get(&reader.snapshot().await?, key)
+        .await?
+        .map(|stored| Ok(decode(stored.as_ref())?))
+        .transpose()
+}
+
 fn checked_mcp_key(name: &str) -> Result<Bytes> {
     if !valid_mcp_server_name(name) {
         return Err(Error::InvalidService("invalid MCP server name"));
@@ -734,26 +747,29 @@ fn create_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn create_store(path: &Path) -> Result<TokioPackStore> {
+async fn create_store(path: &Path) -> Result<Arc<PackStore>> {
     create_private_directory(path)?;
     let pack = path.join("pack");
     create_private_directory(&pack)?;
-    Ok(TokioPackStore::open(pack).await?)
+    open_pack(pack).await
+}
+
+async fn open_pack(path: PathBuf) -> Result<Arc<PackStore>> {
+    Ok(
+        tokio::task::spawn_blocking(move || PackStore::open(path).map(Arc::new))
+            .await
+            .map_err(std::io::Error::other)??,
+    )
 }
 
 fn open_scope(
-    store: &TokioPackStore,
+    store: &Arc<PackStore>,
     identity: &Identity,
     authority: ScopeAuthority,
     cache: Arc<NodeCache>,
 ) -> Result<LocalScope> {
-    let mut config = ScopeConfig::new(authority.roster.scope_id);
-    config.auth_ref = Some(authority.roster.id()?);
-    config.key_epoch = authority.roster.key_epoch;
-    let access =
-        EncryptedChunkAccess::new(store.clone(), authority.membership, SUITE, CODEC, PADDING);
     Ok(Scope::new(
-        siphon_db::ScopeReader::new(access, store.clone(), authority.verifier, config, cache),
+        authority.into_reader(store.clone(), store.clone(), cache)?,
         identity.signer.clone(),
         TokioWorkPool::default(),
     ))
@@ -765,6 +781,74 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn secret_records_use_their_own_uncompressed_padded_scope() {
+        use octoii_core::secrets::SECRETS;
+        use siphon_db::chunk_kinds::COMMIT;
+        use siphon_store::{
+            ChunkCrypto, ChunkStore, CipherSuite, Codec, Padding, ScopeKeyResolver,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let catalog = profile.catalog();
+        let catalog_before = catalog.reader().snapshot().await.unwrap();
+        let value = "credentials".repeat(512);
+        profile.set_secret("provider", value.clone()).await.unwrap();
+
+        let catalog_after = catalog.reader().snapshot().await.unwrap();
+        assert_eq!(catalog_before.ref_hash(), catalog_after.ref_hash());
+        assert!(
+            catalog
+                .reader()
+                .range(&catalog_after, KeyRange::prefix(SECRETS))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            profile.secret("provider").await.unwrap().unwrap().value,
+            value
+        );
+
+        let secrets = profile.secrets().unwrap();
+        assert_ne!(secrets.id(), catalog.id());
+        for (scope, codec) in [(&*catalog, Codec::Lz4), (&secrets, Codec::None)] {
+            let reader = scope.reader();
+            let snapshot = reader.snapshot().await.unwrap();
+            let cap = snapshot.commit_cap().unwrap();
+            let scope_id = scope.id();
+            let epoch = snapshot.head().unwrap().key_epoch;
+            let key = profile
+                .scope_authority(scope_id)
+                .unwrap()
+                .membership
+                .resolve_scope_key(scope_id, epoch)
+                .unwrap();
+            let expected = ChunkCrypto::new(
+                scope_id,
+                epoch,
+                &key,
+                CipherSuite::XChaCha20Poly1305,
+                codec,
+                Padding::Padme,
+            );
+            let wire = reader
+                .chunks()
+                .get_batch(&[cap.id])
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .unwrap();
+            let raw = expected.open(COMMIT, &cap, &wire).unwrap();
+            assert_eq!(expected.seal(COMMIT, &raw).unwrap().1, wire);
+        }
+
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        assert_eq!(reader.secret_names().await.unwrap(), ["provider"]);
+    }
 
     #[tokio::test]
     async fn mcp_configuration_rejects_invalid_names_and_transport_locations() {
@@ -850,6 +934,11 @@ mod tests {
         let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
         let authority = owner.authority_id();
         let catalog = owner.catalog().id();
+        let secrets = owner.secrets().unwrap().id();
+        owner
+            .set_secret("provider", "retained".into())
+            .await
+            .unwrap();
         let initial = owner
             .catalog()
             .reader()
@@ -875,6 +964,7 @@ mod tests {
             .await
             .unwrap();
         let (blob, pin) = staged.into_parts();
+        let blob_id = blob.id();
         tx.retain(pin);
         let artifact = ArtifactManifest {
             id: "archive".into(),
@@ -899,6 +989,16 @@ mod tests {
         let phone_grant = owner.add_device(&phone_request).await.unwrap();
         let grant_before_rotation = owner.add_device(&vps_request).await.unwrap();
 
+        let mut incomplete = phone_grant.clone();
+        incomplete
+            .scopes
+            .retain(|grant| grant.rosters().unwrap().last().unwrap().scope_id != secrets);
+        assert!(matches!(
+            LocalProfile::join(phone_dir.path(), incomplete, authority).await,
+            Err(Error::InvalidEnrollment(
+                "the enrollment grant is missing a personal scope roster"
+            ))
+        ));
         assert!(matches!(
             LocalProfile::join(vps_dir.path(), phone_grant.clone(), authority).await,
             Err(Error::DeviceNotAuthorized)
@@ -923,13 +1023,41 @@ mod tests {
             .membership
             .resolve_scope_key(catalog, 0)
             .unwrap();
+        let old_secret_key = phone
+            .scope_authority(secrets)
+            .unwrap()
+            .membership
+            .resolve_scope_key(secrets, 0)
+            .unwrap();
 
         owner.revoke_device(phone_request.device).await.unwrap();
+        let scope = owner.secrets().unwrap();
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        assert_eq!(snapshot.head().unwrap().key_epoch, 1);
+        assert_eq!(
+            owner.secret("provider").await.unwrap().unwrap().value,
+            "retained"
+        );
+        assert!(
+            phone
+                .scope_authority(secrets)
+                .unwrap()
+                .membership
+                .resolve_scope_key(secrets, 1)
+                .is_err()
+        );
         let historical = owner
             .read_artifact_file(&thread.id, "archive", "history.txt", (0, 7), None)
             .await
             .unwrap();
         assert_eq!(&historical[..], b"history");
+        assert!(
+            owner
+                .peer_chunk_ids(thread.scope_id)
+                .await
+                .unwrap()
+                .contains(&blob_id)
+        );
         let head = owner
             .catalog()
             .reader()
@@ -983,6 +1111,23 @@ mod tests {
         assert_eq!(
             keys.membership.resolve_scope_key(catalog, 1).unwrap().0,
             rotated_key.0
+        );
+        let secret_keys = vps.scope_authority(secrets).unwrap();
+        assert_eq!(
+            secret_keys
+                .membership
+                .resolve_scope_key(secrets, 0)
+                .unwrap()
+                .0,
+            old_secret_key.0
+        );
+        assert_ne!(
+            secret_keys
+                .membership
+                .resolve_scope_key(secrets, 1)
+                .unwrap()
+                .0,
+            old_secret_key.0
         );
         drop(vps);
         assert!(matches!(

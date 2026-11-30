@@ -3,19 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use octoii_client::profile::{
     AUTHORITY_FILE, DeviceGrant, DeviceRequest, IDENTITY_FILE, Identity, MEMBERSHIP_FILE, Owner,
-    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, current_roster,
-    decode_grant_scopes, public_grant_scopes,
+    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, personal_scopes,
+    public_grant_scopes,
 };
-use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id};
 use rand::{RngCore, rngs::OsRng};
 use siphon_store::{
-    AuthError, AuthVerifier, DeviceId, DeviceRoster, KeyEnvelope, Permission, PersonalVerifier,
-    RosterDevice, ScopeId, ScopeKeyMode, SignedRefHead, VerifiedActor,
+    DeviceId, DeviceRoster, KeyEnvelope, Permission, PersonalVerifier, RosterDevice, ScopeId,
+    ScopeKeyMode,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -92,7 +90,7 @@ impl Membership {
         );
         let mut scopes = BTreeMap::new();
         let authority = membership.data.authority_id();
-        for scope in [catalog_scope_id(authority), memory_scope_id(authority)] {
+        for scope in personal_scopes(authority) {
             scopes.insert(scope, membership.first_scope(scope, devices.clone())?);
         }
         membership.persist(&scopes)?;
@@ -111,7 +109,6 @@ impl Membership {
         identity: &Identity,
         grant: DeviceGrant,
         expected: DeviceId,
-        catalog: ScopeId,
     ) -> Result<()> {
         if expected != grant.authority {
             return Err(Error::InvalidEnrollment(
@@ -124,18 +121,12 @@ impl Membership {
                 "an authority profile cannot import a member grant",
             ));
         }
-        let scopes = decode_grant_scopes(grant.scopes)?;
-        if !scopes.contains_key(&catalog) {
-            return Err(Error::InvalidEnrollment(
-                "the enrollment grant has no catalog roster",
-            ));
-        }
         let membership = Self {
             directory: directory.to_owned(),
             data: ProfileMembership {
                 authority,
                 owner: None,
-                scopes: RefCell::new(scopes),
+                scopes: RefCell::new(grant.into_scopes()?),
             },
         };
         let scopes = membership.data.scopes.borrow();
@@ -150,14 +141,10 @@ impl Membership {
                 ));
             }
             for (id, old) in previous.data.scopes.borrow().iter() {
-                if scopes
-                    .get(id)
-                    .is_none_or(|new| !new.rosters.starts_with(&old.rosters))
-                {
-                    return Err(Error::InvalidEnrollment(
-                        "the grant rolls back a trusted roster history",
-                    ));
-                }
+                let new = scopes.get(id).ok_or(Error::InvalidEnrollment(
+                    "the grant rolls back a trusted roster history",
+                ))?;
+                validate_roster_extension(&old.rosters, new)?;
             }
         }
         membership.persist(&scopes)
@@ -191,13 +178,21 @@ impl Membership {
             .ok_or(Error::MissingScopeRoster)
     }
 
-    pub(crate) fn signed_roster_on_disk(&self, scope: ScopeId) -> Result<DeviceRoster> {
-        let scopes = public_grant_scopes(&self.directory, &self.data.authority)?;
-        let roster = current_roster(scopes.get(&scope).ok_or(Error::MissingScopeRoster)?)?;
+    pub(crate) fn signed_roster_history_on_disk(
+        &self,
+        scope: ScopeId,
+    ) -> Result<Vec<DeviceRoster>> {
+        let trusted = self.data.scopes.borrow();
+        let trusted = trusted.get(&scope).ok_or(Error::MissingScopeRoster)?;
+        let on_disk = public_grant_scopes(&self.directory, &self.data.authority)?;
+        let grant = on_disk.get(&scope).ok_or(Error::MissingScopeRoster)?;
+        validate_roster_extension(&trusted.rosters, grant)?;
+        let rosters = grant.rosters()?;
         let mut verifier = PersonalVerifier::new(self.data.authority);
-        verifier.install_roster(self.data.current(scope)?)?;
-        verifier.install_roster(roster.clone())?;
-        Ok(roster)
+        for roster in &rosters {
+            verifier.install_roster(roster.clone())?;
+        }
+        Ok(rosters)
     }
 
     fn first_scope(
@@ -206,7 +201,7 @@ impl Membership {
         devices: BTreeMap<DeviceId, RosterDevice>,
     ) -> Result<ScopeGrant> {
         let owner = self.data.owner.as_ref().ok_or(Error::MissingScopeRoster)?;
-        let mut roster = DeviceRoster::new(id, 1, 0, ScopeKeyMode::Enveloped);
+        let mut roster = DeviceRoster::new(id, 0, 0, ScopeKeyMode::Enveloped);
         roster.devices = devices;
         roster.sign(&owner.signer)?;
         let mut grant = ScopeGrant {
@@ -313,6 +308,7 @@ impl Membership {
                 .revision
                 .checked_add(1)
                 .ok_or(Error::InvalidEnrollment("scope roster revision overflow"))?;
+            next.prev_roster_id = Some(previous.id()?);
             next.sign(&owner.signer)?;
             let mut verifier = PersonalVerifier::new(self.data.authority);
             for roster in rosters {
@@ -385,66 +381,12 @@ impl Membership {
         Ok(())
     }
 }
-/// Uses the profile's signed rosters to authorize peer sync without opening its keys.
-pub(crate) struct PublicRosterVerifier<'a> {
-    directory: &'a Path,
-    authority: VerifyingKey,
-    cache: RefCell<PublicRosterCache>,
-}
 
-struct PublicRosterCache {
-    stamp: Option<(SystemTime, u64)>,
-    scopes: BTreeSet<ScopeId>,
-    verifier: PersonalVerifier,
-}
-
-impl<'a> PublicRosterVerifier<'a> {
-    pub(crate) fn new(directory: &'a Path, authority: DeviceId) -> Result<Self> {
-        let authority = authority_key(authority)?;
-        Ok(Self {
-            directory,
-            authority,
-            cache: RefCell::new(PublicRosterCache {
-                stamp: None,
-                scopes: BTreeSet::new(),
-                verifier: PersonalVerifier::new(authority),
-            }),
-        })
+fn validate_roster_extension(trusted: &[String], grant: &ScopeGrant) -> Result<()> {
+    if !grant.rosters.starts_with(trusted) {
+        return Err(Error::InvalidEnrollment(
+            "the grant rolls back a trusted roster history",
+        ));
     }
-
-    fn refresh(&self, cache: &mut PublicRosterCache) -> Result<()> {
-        let metadata = fs::metadata(self.directory.join(MEMBERSHIP_FILE))?;
-        let stamp = (metadata.modified()?, metadata.len());
-        if cache.stamp == Some(stamp) {
-            return Ok(());
-        }
-        let grants = public_grant_scopes(self.directory, &self.authority)?;
-        let mut verifier = cache.verifier.clone();
-        for grant in grants.values() {
-            verifier.install_roster(current_roster(grant)?)?;
-        }
-        cache.scopes = grants.into_keys().collect();
-        cache.verifier = verifier;
-        cache.stamp = Some(stamp);
-        Ok(())
-    }
-}
-
-impl AuthVerifier for PublicRosterVerifier<'_> {
-    fn verify_head(
-        &self,
-        scope: ScopeId,
-        head: &SignedRefHead,
-        required: Permission,
-    ) -> std::result::Result<VerifiedActor, AuthError> {
-        let mut cache = self.cache.borrow_mut();
-        self.refresh(&mut cache).map_err(|error| match error {
-            Error::Membership(error) => error,
-            _ => AuthError::MissingRoster,
-        })?;
-        if !cache.scopes.contains(&scope) {
-            return Err(AuthError::MissingRoster);
-        }
-        cache.verifier.verify_head(scope, head, required)
-    }
+    Ok(())
 }

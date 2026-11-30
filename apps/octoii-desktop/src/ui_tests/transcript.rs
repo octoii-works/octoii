@@ -2,8 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn transcript_pages_automatically_and_restores_the_single_reader() {
-    use octoii_core::{agent::AgentState, schema::STATE};
-    use siphon_store::Durability;
+    use siphon_durable::{TurnCommit, claim_and_commit_turn};
+    use std::num::NonZeroU64;
 
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     let dir = tempfile::Builder::new()
@@ -28,13 +28,10 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
         .unwrap();
     {
         let scope = writer.scope(thread.scope_id).unwrap();
-        let mut write = scope.begin().await.unwrap();
-        let at = writer.commit_time(write.snapshot()).unwrap();
-        let mut state = AgentState::default();
-        for seq in 1..=166 {
-            state.next_seq = seq + 1;
-            write.put(
-                event_key(seq),
+        let base = scope.begin().await.unwrap();
+        let at = writer.commit_time(base.snapshot()).unwrap();
+        let event_appends = (1..=166)
+            .map(|seq| {
                 encode(&ThreadEvent::UserMessage {
                     parts: vec![MessagePart::Content(InputContent::InputText {
                         text: format!("History turn {seq:03}"),
@@ -42,11 +39,22 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
                     active_view: None,
                     sender_device: writer.device_id(),
                 })
-                .unwrap(),
-            );
-        }
-        write.put(STATE, encode(&state).unwrap());
-        scope.commit(write, at, Durability::FullSync).await.unwrap();
+                .unwrap()
+            })
+            .collect();
+        let receipt = claim_and_commit_turn(
+            &scope,
+            base,
+            at.physical_ms,
+            NonZeroU64::new(1).unwrap(),
+            TurnCommit {
+                event_appends,
+                ..TurnCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_cursor_range, Some(1..=166));
     }
 
     let daemon = Daemon::new(writer, None).with_models(models);

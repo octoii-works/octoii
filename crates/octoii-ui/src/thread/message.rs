@@ -180,6 +180,11 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
             .text_color(ColorToken::TextMuted)
             .child(icon(icons::CIRCLE_MINUS.into()).size(13.0).a11y_hidden())
             .child(text("Stopped").text_size(12.5)),
+        ThreadEvent::CheckpointReverted { turn_id, .. } => {
+            text(format!("Restored checkpoint before turn {turn_id}"))
+                .text_size(12.5)
+                .text_color(ColorToken::TextMuted)
+        }
         ThreadEvent::CompactionRecap { summary, .. } => {
             let open = b.signal(false);
             let summary = summary.clone();
@@ -328,6 +333,9 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
             }
             ThreadEvent::TurnCancelled => "Stopped".into(),
             ThreadEvent::CompactionRecap { .. } => "Context compacted".into(),
+            ThreadEvent::CheckpointReverted { turn_id, .. } => {
+                format!("Restored checkpoint before turn {turn_id}")
+            }
             ThreadEvent::ApprovalResolved(resolution) => {
                 resolution.answer.clone().unwrap_or_default()
             }

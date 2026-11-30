@@ -7,12 +7,12 @@ use futures_util::FutureExt;
 use octoii_ai::models::Models;
 use octoii_client::reactive::ReactiveStore;
 use octoii_core::{catalog::ThreadSummary, stream::LiveEventBus};
-use octoii_edge::EdgeSyncClient;
+use octoii_runtime::HubClient;
 use octoii_runtime::{
     NodeConfig,
     hosting::{Node, ThreadWork},
 };
-use siphon_durable::Clock;
+use siphon::durable::Clock;
 use siphon_store::ScopeId;
 use siphon_tokio::TokioClock;
 use std::{
@@ -122,7 +122,7 @@ impl ThreadSchedule {
 }
 
 impl Daemon {
-    pub fn new(mut profile: LocalProfile, hub: Option<EdgeSyncClient>) -> Self {
+    pub fn new(mut profile: LocalProfile, hub: Option<HubClient>) -> Self {
         let peer_paths = ReactiveStore::default();
         profile.observe_peer_paths(peer_paths.clone());
         let mut node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
@@ -223,7 +223,8 @@ impl Daemon {
 
     async fn sync(&self, updates: mpsc::Sender<BTreeSet<ScopeId>>) {
         loop {
-            match self.node.sync_for_scheduler().await {
+            // Keep the Hub sync future out of the daemon's service selection future.
+            match Box::pin(self.node.sync_for_scheduler()).await {
                 Ok(None) => future::pending::<()>().await,
                 Ok(Some(scopes)) if !scopes.is_empty() => {
                     let _ = updates.send(scopes).await;
@@ -557,7 +558,7 @@ mod tests {
                 let leased_scope = profile.scope(leased.scope_id).unwrap();
                 let mut previous = DurableEngine::new(
                     &leased_scope,
-                    AgentMachine::new(Default::default()),
+                    AgentMachine::new(leased.scope_id, clock, Default::default()),
                     clock,
                     ArmTimer(at),
                     NonZeroU64::new(5_000).unwrap(),
@@ -595,7 +596,8 @@ mod tests {
                     selector: DeviceSelector::Local,
                     effect: Rc::new(|_| Ok(Effect::Reads)),
                 };
-                let machine = AgentMachine::new([("watch".into(), policy)].into());
+                let machine =
+                    AgentMachine::new(timer.scope_id, clock, [("watch".into(), policy)].into());
                 let mut engine =
                     DurableEngine::new(&timer_scope, machine, clock, ArmTimer(at), lease);
                 assert!(engine.acquire().await.unwrap().is_some());

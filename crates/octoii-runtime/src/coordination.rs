@@ -1,58 +1,72 @@
-use octoii_client::profile::{CODEC, PADDING, SUITE, ScopeVerifier};
-use std::sync::Arc;
+use std::{io, sync::Arc, time::Duration};
 
-use octoii_edge::{EdgeSyncClient, HubCoordinatedRefStore, HubCredential};
-use siphon_db::{BlobCap, Scope, ScopeConfig};
-use siphon_store::{DynRefStore, EncryptedChunkAccess, Permission, PersonalMembership, ScopeId};
-use siphon_tokio::{TokioPackStore, TokioWorkPool};
+use octoii_client::profile::{ScopeAuthority, ScopeVerifier};
+use siphon_db::{BlobCap, Scope};
+use siphon_hub::{
+    HubCoordinatedRefStore, HubOperation, HubRefTransport, HubResponse, VerifiedRefSink,
+};
+use siphon_store::{
+    CasOutcome, ChunkStore, DeviceId, Durability, DynRefStore, PackStore, Permission,
+    PersonalMembership, RefHash, RefStore, RefWatch, ScopeId, SignedRefHead, StoreError,
+    WatchFilter,
+};
+use siphon_tokio::TokioWorkPool;
 
-use crate::{Error, LocalProfile, Result};
+use crate::{
+    Error, HubClient, LocalProfile, LocalScope, Result,
+    hub::{HubBlobAccess, HubCredential, unix_millis},
+};
 
 pub(crate) type ExecutionScope<R = DynRefStore> =
-    Scope<TokioPackStore, R, ScopeVerifier, PersonalMembership, TokioWorkPool>;
+    Scope<Arc<PackStore>, R, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
 impl LocalProfile {
     pub(crate) fn execution_scope(
         &self,
         id: ScopeId,
-        hub: Option<&EdgeSyncClient>,
+        hub: Option<&HubClient>,
     ) -> Result<ExecutionScope> {
-        if hub.is_some_and(EdgeSyncClient::is_tunnel) {
+        if hub.is_some_and(HubClient::is_tunnel) {
             return Err(Error::HubRequired);
         }
         let authority = self.scope_authority(id)?;
-        let mut config = ScopeConfig::new(id);
-        config.key_epoch = authority.roster.key_epoch;
-        config.auth_ref = Some(authority.roster.id()?);
         let signing_key = self.sync_signer();
-        let mirror = self.scope(id)?;
-        let chunks = mirror.reader().chunks().clone();
+        let local = self.scope(id)?;
+        let store = local.reader().chunks().clone();
         let refs = match hub {
             Some(client) => {
-                let credential =
-                    HubCredential::new(signing_key.clone(), config.auth_ref, config.key_epoch);
-                let verification = self.scope_authority(id)?;
-                DynRefStore::new(HubCoordinatedRefStore::new(
-                    mirror,
-                    client.clone(),
+                let credential = HubCredential::new(
+                    signing_key.clone(),
+                    Some(authority.roster.id()?),
+                    authority.roster.key_epoch,
+                );
+                let verifier = authority.verifier.clone();
+                let adapter = Arc::new(ExecutionHub {
+                    client: client.clone(),
                     credential,
-                    (verification.verifier, verification.membership),
-                ))
+                    local,
+                    authority: self.scope_authority(id)?,
+                });
+                let coordinated = HubCoordinatedRefStore::with_sink(
+                    id,
+                    ExecutionTransport(adapter.clone()),
+                    verifier,
+                    adapter,
+                );
+                DynRefStore::new(ExecutionRefs {
+                    coordinated,
+                    local: store.clone(),
+                    scope: id,
+                    writer: self.device_id(),
+                })
             }
             None => {
                 self.require_local_execution_authority(id)?;
-                DynRefStore::new(chunks.clone())
+                DynRefStore::new(store.clone())
             }
         };
-        let access = EncryptedChunkAccess::new(chunks, authority.membership, SUITE, CODEC, PADDING);
         Ok(Scope::new(
-            siphon_db::ScopeReader::new(
-                access,
-                refs,
-                authority.verifier,
-                config,
-                Arc::clone(self.cache()),
-            ),
+            authority.into_reader(store, refs, Arc::clone(self.cache()))?,
             signing_key,
             TokioWorkPool::default(),
         ))
@@ -61,7 +75,7 @@ impl LocalProfile {
     pub(crate) async fn upload_effect_blobs(
         &self,
         scope: &ExecutionScope,
-        hub: &EdgeSyncClient,
+        hub: &HubClient,
         blobs: Vec<BlobCap>,
     ) -> Result<()> {
         if blobs.is_empty() {
@@ -71,9 +85,8 @@ impl LocalProfile {
         let credential =
             HubCredential::new(self.sync_signer(), Some(roster.id()?), roster.key_epoch);
         let snapshot = scope.reader().snapshot().await?;
-        let access = hub
-            .blob_access(scope.id(), &credential, scope.reader().chunks())
-            .await?;
+        let session = hub.hub(scope.id(), &credential).await?;
+        let access = HubBlobAccess::new(scope.reader().chunks(), &session);
         for blob in blobs {
             access.upload_blob(&blob, snapshot.crypto()).await?;
         }
@@ -92,5 +105,215 @@ impl LocalProfile {
             return Err(Error::HubRequired);
         }
         Ok(())
+    }
+}
+
+struct ExecutionHub {
+    client: HubClient,
+    credential: HubCredential,
+    local: LocalScope,
+    authority: ScopeAuthority,
+}
+
+struct ExecutionTransport(Arc<ExecutionHub>);
+
+impl HubRefTransport for ExecutionTransport {
+    async fn request(
+        &self,
+        scope: ScopeId,
+        operation: HubOperation<'_>,
+    ) -> siphon_hub::Result<HubResponse> {
+        let hub = self.0.client.hub(scope, &self.0.credential).await?;
+        let _pin = if let HubOperation::Cas { expected, next, .. } = operation {
+            if let Some(expected) = expected
+                && !next.parents.contains(&expected)
+            {
+                return Err(StoreError::InvalidFormat(
+                    "coordinated write must extend the hub head",
+                )
+                .into());
+            }
+            let reader = self.0.local.reader();
+            let snapshot = reader
+                .snapshot_at(Some(next.clone()))
+                .await
+                .map_err(as_store_error)?;
+            let ids = reader
+                .reachable_ids(
+                    &snapshot,
+                    if next.parents.len() > 1 {
+                        usize::MAX
+                    } else {
+                        0
+                    },
+                )
+                .await
+                .map_err(as_store_error)?
+                .into_iter()
+                .collect::<Vec<_>>();
+            let pin = reader.chunks().pin_batch(&ids).await?;
+            hub.upload(reader.chunks(), &ids)
+                .await
+                .map_err(as_store_error)?;
+            Some(pin)
+        } else {
+            None
+        };
+        hub.request(operation).await
+    }
+}
+
+impl VerifiedRefSink for ExecutionHub {
+    async fn has_verified_ref(
+        &self,
+        scope: ScopeId,
+        writer: Option<DeviceId>,
+    ) -> siphon_store::Result<bool> {
+        let refs = self.local.reader().refs();
+        let head = match writer {
+            Some(writer) => refs.get_branch_ref(scope, writer).await?,
+            None => refs.get_ref(scope).await?,
+        };
+        Ok(head.is_some())
+    }
+
+    async fn persist_verified_ref(&self, head: &SignedRefHead) -> siphon_store::Result<()> {
+        let scope = self.local.id();
+        let reader = self.local.reader();
+        let previous = reader.refs().get_ref(scope).await?;
+        if previous.as_ref().map(SignedRefHead::hash).transpose()? == Some(head.hash()?) {
+            return Ok(());
+        }
+        let hub = self.client.hub(scope, &self.credential).await?;
+        let (_, _pin) = hub
+            .receive(
+                scope,
+                reader.chunks(),
+                (&self.authority.verifier, &self.authority.membership),
+                head.clone(),
+            )
+            .await
+            .map_err(as_store_error)?;
+        if let Some(previous) = previous {
+            let current = reader
+                .snapshot_at(Some(previous))
+                .await
+                .map_err(as_store_error)?;
+            let next = reader
+                .snapshot_at(Some(head.clone()))
+                .await
+                .map_err(as_store_error)?;
+            if reader
+                .lowest_common_ancestor(&current, &next)
+                .await
+                .map_err(as_store_error)?
+                != current.commit_cap()
+            {
+                return Err(StoreError::RollbackAttack);
+            }
+        }
+        persist_authoritative_ref(reader.chunks(), head.clone()).await
+    }
+}
+
+/// Local branch writes remain available offline; canonical execution uses the shared hub.
+struct ExecutionRefs {
+    coordinated: HubCoordinatedRefStore<ExecutionTransport, ScopeVerifier, Arc<ExecutionHub>>,
+    local: Arc<PackStore>,
+    scope: ScopeId,
+    writer: DeviceId,
+}
+
+impl RefStore for ExecutionRefs {
+    async fn get_ref(&self, scope: ScopeId) -> siphon_store::Result<Option<SignedRefHead>> {
+        let current = self.local.get_ref(scope).await?;
+        let active = current.and_then(|head| head.lease);
+        before_expiry(active, self.writer, self.coordinated.get_ref(scope)).await
+    }
+
+    async fn cas_ref(
+        &self,
+        scope: ScopeId,
+        expected: Option<RefHash>,
+        next: SignedRefHead,
+        durability: Durability,
+    ) -> siphon_store::Result<CasOutcome> {
+        let current = self.local.get_ref(scope).await?;
+        let active = current
+            .and_then(|head| head.lease)
+            .filter(|lease| lease.epoch == next.epoch)
+            .or(next.lease);
+        before_expiry(
+            active,
+            self.writer,
+            self.coordinated.cas_ref(scope, expected, next, durability),
+        )
+        .await
+    }
+
+    async fn list_refs(&self) -> siphon_store::Result<Vec<(ScopeId, RefHash)>> {
+        self.coordinated.list_refs().await
+    }
+
+    fn watch_refs(&self, filter: WatchFilter) -> RefWatch {
+        self.local.watch_refs(match filter {
+            WatchFilter::All => WatchFilter::Scope(self.scope),
+            filter => filter,
+        })
+    }
+
+    async fn get_branch_ref(
+        &self,
+        scope: ScopeId,
+        writer: DeviceId,
+    ) -> siphon_store::Result<Option<SignedRefHead>> {
+        self.local.get_branch_ref(scope, writer).await
+    }
+
+    async fn cas_branch_ref(
+        &self,
+        scope: ScopeId,
+        expected: Option<RefHash>,
+        next: SignedRefHead,
+        durability: Durability,
+    ) -> siphon_store::Result<CasOutcome> {
+        self.local
+            .cas_branch_ref(scope, expected, next, durability)
+            .await
+    }
+}
+
+pub(crate) async fn persist_authoritative_ref(
+    store: &Arc<PackStore>,
+    head: SignedRefHead,
+) -> siphon_store::Result<()> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || store.observe_authoritative_ref(head))
+        .await
+        .map_err(io::Error::other)?
+}
+
+async fn before_expiry<T>(
+    lease: Option<siphon_store::Lease>,
+    writer: DeviceId,
+    operation: impl Future<Output = siphon_store::Result<T>>,
+) -> siphon_store::Result<T> {
+    let Some(lease) = lease.filter(|lease| lease.owner == writer) else {
+        return operation.await;
+    };
+    let remaining = lease.expires_at.physical_ms.saturating_sub(unix_millis()?);
+    if remaining == 0 {
+        return operation.await;
+    }
+    tokio::time::timeout(Duration::from_millis(remaining), operation)
+        .await
+        .map_err(|_| StoreError::EpochFenced)?
+}
+
+fn as_store_error(error: impl Into<Error>) -> StoreError {
+    match error.into() {
+        Error::Store(error) | Error::Db(siphon_db::DbError::Store(error)) => error,
+        Error::Hub(error) => error.into(),
+        error => io::Error::other(error).into(),
     }
 }

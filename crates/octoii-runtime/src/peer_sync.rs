@@ -1,159 +1,212 @@
-use octoii_edge::{PeerSyncInbox, SyncHubHandler};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, RwLock},
+};
 
-use crate::{LocalProfile, Result, membership::PublicRosterVerifier};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use octoii_tunnel::{AdmissionPolicy, AuthDecision, ICE_ALPN, Keypair, PeerId, Tunnel};
+use siphon_store::{DeviceId, DeviceRoster, Permission, PersonalVerifier, ScopeId, StoreError};
 
-impl LocalProfile {
-    /// Serve the opaque hub protocol against this profile's ciphertext store.
-    pub async fn serve_peer_sync(&self, inbox: PeerSyncInbox) -> Result<()> {
-        let verifier = PublicRosterVerifier::new(self.directory(), self.authority_id())?;
-        let hub = SyncHubHandler::new(self.catalog().reader().chunks().clone(), verifier);
-        inbox.serve(&hub).await?;
+use crate::{EXEC_ALPN, Error, Result, SYNC_ALPN};
+
+pub fn keypair(key: &SigningKey) -> Keypair {
+    Keypair::from_bytes(key.to_bytes())
+}
+
+pub fn peer_id(device: DeviceId) -> Result<PeerId> {
+    Ok(PeerId::from_bytes(device.0).map_err(std::io::Error::other)?)
+}
+
+/// Applies the catalog roster to the transport's connection-level admission.
+#[derive(Clone)]
+pub struct RosterAuthorizer {
+    scope: ScopeId,
+    authority: VerifyingKey,
+    state: Arc<RosterState>,
+}
+
+struct RosterState {
+    refresh: Mutex<()>,
+    current: RwLock<CatalogMembership>,
+}
+
+struct CatalogMembership {
+    stamp: siphon_store::ChunkId,
+    revision: u64,
+    readers: BTreeSet<PeerId>,
+    executors: BTreeSet<PeerId>,
+}
+
+impl RosterAuthorizer {
+    pub fn new(authority: VerifyingKey, history: Vec<DeviceRoster>) -> Result<Self> {
+        let scope = history.last().ok_or(Error::MissingScopeRoster)?.scope_id;
+        let current = verify_membership(authority, scope, history)?;
+        Ok(Self {
+            scope,
+            authority,
+            state: Arc::new(RosterState {
+                refresh: Mutex::new(()),
+                current: RwLock::new(current),
+            }),
+        })
+    }
+
+    pub fn refresh(&self, tunnel: &Tunnel, history: Vec<DeviceRoster>) -> Result<()> {
+        let latest = history.last().ok_or(Error::MissingScopeRoster)?;
+        let stamp = latest.id()?;
+        let _refresh = self
+            .state
+            .refresh
+            .lock()
+            .map_err(|_| StoreError::Poisoned)?;
+        let revoked: BTreeSet<_> = {
+            let mut current = self
+                .state
+                .current
+                .write()
+                .map_err(|_| StoreError::Poisoned)?;
+            if current.stamp == stamp {
+                return Ok(());
+            }
+            if latest.revision <= current.revision {
+                return Err(StoreError::RollbackAttack.into());
+            }
+            let trusted = history
+                .iter()
+                .find(|roster| roster.revision == current.revision);
+            if trusted.map(DeviceRoster::id).transpose()? != Some(current.stamp) {
+                return Err(StoreError::RollbackAttack.into());
+            }
+            let next = verify_membership(self.authority, self.scope, history)?;
+            let previous = std::mem::replace(&mut *current, next);
+            previous
+                .readers
+                .difference(&current.readers)
+                .chain(previous.executors.difference(&current.executors))
+                .copied()
+                .collect()
+        };
+        // Connection admission acquires the router's peer lock before calling authorize.
+        for peer in revoked {
+            tunnel.disconnect(peer);
+        }
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use octoii_core::{
-        agent::{InboxItem, MessagePart, UserMessage},
-        catalog::{DeviceProfile, device_key},
-        llm::InputContent,
-        permissions::Mode,
-        schema::INBOX,
-    };
-    use octoii_edge::{PeerSyncHandler, SYNC_ALPN};
-    use octoii_tunnel::Router;
-    use siphon_db::KeyRange;
-    use siphon_store::{DeviceId, ScopeId};
-
-    use super::*;
-    use octoii_client::{NewThread, PeerTunnelConfig};
-
-    fn message(device: DeviceId, text: &str) -> InboxItem {
-        InboxItem::SubmitMessage(UserMessage {
-            sender_device: device,
-            parts: vec![MessagePart::Content(InputContent::text(text))],
-            active_view: None,
-        })
-    }
-
-    async fn assert_scope_converged(owner: &LocalProfile, peer: &LocalProfile, id: ScopeId) {
-        let left = owner.scope(id).unwrap();
-        let right = peer.scope(id).unwrap();
-        let left = left.reader();
-        let right = right.reader();
-        let left_snapshot = left.snapshot().await.unwrap();
-        let right_snapshot = right.snapshot().await.unwrap();
-        assert_eq!(left_snapshot.ref_hash(), right_snapshot.ref_hash());
-        assert_eq!(
-            left.range(&left_snapshot, KeyRange::default())
-                .await
-                .unwrap(),
-            right
-                .range(&right_snapshot, KeyRange::default())
-                .await
-                .unwrap(),
-        );
-    }
-
-    #[tokio::test]
-    async fn roster_authorized_profiles_converge_catalog_and_thread_bytes_over_a_direct_tunnel() {
-        let owner_dir = tempfile::tempdir().unwrap();
-        let peer_dir = tempfile::tempdir().unwrap();
-        let owner = LocalProfile::init(owner_dir.path()).await.unwrap();
-        let thread = owner
-            .create_thread(NewThread {
-                title: "Direct peer sync".into(),
-                model: "fixture/unused".into(),
-                mode: Mode::Default,
-                workspace: None,
-            })
-            .await
-            .unwrap();
-        let request = LocalProfile::device_request(peer_dir.path(), "Peer".into()).unwrap();
-        let grant = owner.add_device(&request).await.unwrap();
-        let peer = LocalProfile::join(peer_dir.path(), grant, owner.authority_id())
-            .await
-            .unwrap();
-
-        let (sync, inbox) = PeerSyncHandler::new();
-        let router = Router::builder()
-            .authorizer(owner.tunnel_authorizer().unwrap())
-            .route(SYNC_ALPN, sync)
-            .build();
-        let tunnel = owner.bind_tunnel(&router, &[], &[]).await.unwrap();
-        let address = tunnel.addr();
-        assert_eq!(*address.peer.as_bytes(), owner.device_id().0);
-        assert!(!address.direct.is_empty());
-        owner.advertise_tunnel(&tunnel).await.unwrap();
-        owner
-            .enqueue(
-                &thread.id,
-                &message(owner.device_id(), "initial thread bytes"),
-            )
-            .await
-            .unwrap();
-
-        let exercise = async {
-            assert!(peer.threads().await.unwrap().is_empty());
-            peer.sync_peer(
-                owner.device_id(),
-                PeerTunnelConfig {
-                    relays: vec![],
-                    direct_addrs: address.direct,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(peer.thread(&thread.id).await.unwrap().title, thread.title);
-            let advertised = peer
-                .catalog_value::<DeviceProfile>(device_key(owner.device_id()))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(!advertised.direct_addrs.is_empty());
-            assert_scope_converged(&owner, &peer, owner.catalog().id()).await;
-            assert_scope_converged(&owner, &peer, thread.scope_id).await;
-
-            owner
-                .set_secret("owner-only", "owner".into())
-                .await
-                .unwrap();
-            peer.set_secret("peer-only", "peer".into()).await.unwrap();
-            owner
-                .enqueue(&thread.id, &message(owner.device_id(), "from owner"))
-                .await
-                .unwrap();
-            peer.enqueue(&thread.id, &message(peer.device_id(), "from peer"))
-                .await
-                .unwrap();
-            peer.sync_peer(owner.device_id(), PeerTunnelConfig::default())
-                .await
-                .unwrap();
-            assert_eq!(
-                owner.secret_names().await.unwrap(),
-                ["owner-only", "peer-only"]
-            );
-            let scope = peer.scope(thread.scope_id).unwrap();
-            let reader = scope.reader();
-            let snapshot = reader.snapshot().await.unwrap();
-            assert_eq!(
-                reader
-                    .range(&snapshot, KeyRange::prefix(INBOX))
-                    .await
-                    .unwrap()
-                    .len(),
-                3
-            );
-            assert_scope_converged(&owner, &peer, owner.catalog().id()).await;
-            assert_scope_converged(&owner, &peer, thread.scope_id).await;
-        };
-        tokio::select! {
-            outcome = tokio::time::timeout(Duration::from_secs(20), exercise) => outcome.unwrap(),
-            result = owner.serve_peer_sync(inbox) => panic!("peer sync service stopped: {result:?}"),
+impl AdmissionPolicy for RosterAuthorizer {
+    fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
+        let allowed = self.state.current.read().is_ok_and(|current| match alpn {
+            SYNC_ALPN | ICE_ALPN => current.readers.contains(&peer),
+            EXEC_ALPN => current.executors.contains(&peer),
+            _ => false,
+        });
+        if allowed {
+            AuthDecision::Allow
+        } else {
+            AuthDecision::Deny("peer is not authorized by the catalog roster".into())
         }
-        tunnel.close().await;
+    }
+}
+
+fn verify_membership(
+    authority: VerifyingKey,
+    scope: ScopeId,
+    history: Vec<DeviceRoster>,
+) -> Result<CatalogMembership> {
+    let mut verifier = PersonalVerifier::new(authority);
+    for roster in &history {
+        if roster.scope_id != scope {
+            return Err(StoreError::Unauthorized.into());
+        }
+        verifier.install_roster(roster.clone())?;
+    }
+    let latest = history.last().ok_or(Error::MissingScopeRoster)?;
+    let mut readers = BTreeSet::new();
+    let mut executors = BTreeSet::new();
+    for (&id, entry) in &latest.devices {
+        if entry.permissions.contains(&Permission::Read) {
+            let peer = peer_id(id)?;
+            readers.insert(peer);
+            if entry.permissions.contains(&Permission::Write) {
+                executors.insert(peer);
+            }
+        }
+    }
+    Ok(CatalogMembership {
+        stamp: latest.id()?,
+        revision: latest.revision,
+        readers,
+        executors,
+    })
+}
+
+impl crate::LocalProfile {
+    /// Verify ciphertext and pin it until the caller publishes the peer ref.
+    pub async fn verify_peer_head(
+        &self,
+        head: &siphon_store::SignedRefHead,
+    ) -> Result<siphon_store::ChunkPin> {
+        self.peer_roster_history(head.scope_id)?;
+        let scope = self.scope(head.scope_id)?;
+        let authority = self.scope_authority(head.scope_id)?;
+        crate::hub::verify_local_graph(
+            head,
+            scope.reader().chunks(),
+            &authority.verifier,
+            &authority.membership,
+        )
+        .await
+    }
+
+    /// Resolve the ciphertext addresses reachable from trusted refs in one scope.
+    pub async fn peer_chunk_ids(
+        &self,
+        id: ScopeId,
+    ) -> Result<std::collections::HashSet<siphon_store::ChunkId>> {
+        use siphon_db::{BlobStore, DbError};
+
+        self.peer_roster_history(id)?;
+        let scope = self.scope(id)?;
+        let reader = scope.reader();
+        let store = reader.chunks();
+        let epoch = store.begin_gc()?;
+        let authority = self.scope_authority(id)?;
+        let mut ids = std::collections::HashSet::new();
+        for head in epoch.heads().iter().filter(|head| head.scope_id == id) {
+            let _retention = crate::hub::verify_local_graph(
+                head,
+                store,
+                &authority.verifier,
+                &authority.membership,
+            )
+            .await?;
+            ids.extend(reader.reachable_retained_head_ids(head, usize::MAX).await?);
+            let snapshot = reader.snapshot_at(Some(head.clone())).await?;
+            for cap in crate::sync::blob_references(&scope, &snapshot).await? {
+                for key_epoch in (0..=authority.roster.key_epoch).rev() {
+                    let Ok(crypto) = authority.crypto(key_epoch) else {
+                        continue;
+                    };
+                    let verified = async {
+                        let blobs = BlobStore::new(store, &crypto);
+                        let mut stream = blobs.reader(&cap).await?;
+                        while stream.next_chunk().await?.is_some() {}
+                        blobs.reachable_ids(&cap).await
+                    }
+                    .await;
+                    match verified {
+                        Ok(blob_ids) => {
+                            ids.extend(blob_ids);
+                            break;
+                        }
+                        Err(DbError::Store(StoreError::MissingChunk(_))) => {}
+                        Err(error) if crate::sync::wrong_epoch(&error) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        Ok(ids)
     }
 }

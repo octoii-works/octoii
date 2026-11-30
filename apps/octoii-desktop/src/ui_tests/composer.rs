@@ -217,12 +217,12 @@ async fn composer_shows_pending_send_hands_off_once_and_restores_a_rejected_draf
         assert!(node(&immediate, "optimistic-user-message-0").is_some());
         assert!(node(&immediate, "message-sending-0").is_some());
         assert!(has_text(&immediate, sent));
-        assert!(node(&immediate, "user-message-0").is_none());
+        assert!(node(&immediate, "user-message-1").is_none());
 
         ui.wait_for(
             "the committed message replaces the optimistic row",
             |tree| {
-                node(tree, "user-message-0").is_some()
+                node(tree, "user-message-1").is_some()
                     && node(tree, "optimistic-user-message-0").is_none()
                     && has_text(tree, "Received once.")
             },

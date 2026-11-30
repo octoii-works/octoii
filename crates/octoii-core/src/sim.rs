@@ -15,15 +15,14 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use serde::de::DeserializeOwned;
     use serde_json::json;
-    use siphon_db::{
-        BlobStore, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot,
-        sync::{
-            ApplyOutcome, SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession,
-            TransferPlan, WireChunk,
-        },
+    use siphon::sync::{
+        ApplyOutcome, SyncAction, SyncFrame, SyncOptions, SyncPreference, SyncSession,
+        TransferPlan, WireChunk,
     };
+    use siphon_db::{BlobStore, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot};
     use siphon_durable::{
-        Clock, DurableEngine, DurableError, EffectId, EffectRunner, EffectTicket, Step,
+        Clock, DurableEngine, DurableError, EffectId, EffectRunner, EffectTicket, MAX_CHECKPOINTS,
+        ReadScopeCx, Step, TurnCx, commit_turn, drain_detached_inbox,
     };
     use siphon_store::{
         AuthorizedRefStore, ChunkPin, ChunkStore, CipherSuite, Codec, DeviceId, DeviceRoster,
@@ -34,22 +33,25 @@ mod tests {
 
     use crate::{
         agent::{
-            AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
-            ApprovalResolution, ArtifactMutation, AutomationRun, AutomationRunOutcome,
-            AutomationRunStatus, AutomationState, InboxItem, LLM_EFFECT_KIND, LlmTurnInput,
-            MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId, REVIEW_EFFECT_KIND,
-            ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
-            ToolEffectOutput, ToolWait, UserMessage, ViewMutation, WatchControl, WatchDirective,
-            WatchRecord, WatchTrigger, drain_inbox, read_timeline, script_key, submit_inbox,
+            AgentError, AgentMachine, AgentPhase, AgentState, AgentToolPolicy, ApprovalDecision,
+            ApprovalIntent, ApprovalRequest, ApprovalResolution, ArtifactMutation, AutomationRun,
+            AutomationRunOutcome, AutomationRunStatus, AutomationState, InboxItem, LLM_EFFECT_KIND,
+            LlmTurnInput, MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId,
+            REVIEW_EFFECT_KIND, ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch,
+            SignedApprovalResolution, ThreadEvent, ToolEffectInput, ToolEffectOutput, ToolWait,
+            UserMessage, ViewMutation, WatchControl, WatchDirective, WatchRecord, WatchTrigger,
+            drain_inbox, read_timeline, retained_turn_id, revert_thread_checkpoint, script_key,
+            submit_inbox, turn_checkpoint,
         },
+        compaction::Window,
         llm::{
             FileRef, InputContent, LlmProvider, LlmRequest, LlmResponse, MockLlmProvider, ToolCall,
         },
         permissions::{Effect, Mode},
         routing::DeviceSelector,
         schema::{
-            Audience, INBOX, META, STATE, ThreadMeta, artifact_key, decode, encode, event_key,
-            thread_policies, view_key,
+            Audience, INBOX, META, STATE, ThreadMeta, artifact_key, decode, encode,
+            thread_policies, view_key, working_memory_key,
         },
         stream::LiveEventBus,
         view::{
@@ -61,6 +63,9 @@ mod tests {
     const SUITE: CipherSuite = CipherSuite::Aes256GcmSiv;
     const ARTIFACT_DATA: &[u8] = b"An encrypted report produced in the VPS epoch.";
     const LEASE_MS: NonZeroU64 = NonZeroU64::new(50).unwrap();
+    const MAC_SIGNER: u8 = 2;
+    const IPHONE_SIGNER: u8 = 3;
+    const VPS_SIGNER: u8 = 4;
 
     type Storage = Arc<FaultInjectingStore<MemStore>>;
     type Verifier = Arc<PersonalVerifier>;
@@ -99,8 +104,8 @@ mod tests {
     impl SimCluster {
         fn new() -> Self {
             let authority = SigningKey::from_bytes(&[1; 32]);
-            let signers = [2, 3, 4].map(|seed| SigningKey::from_bytes(&[seed; 32]));
-            let mut roster = DeviceRoster::new(SCOPE, 1, 0, ScopeKeyMode::Derived);
+            let signers = [MAC_SIGNER, IPHONE_SIGNER, VPS_SIGNER].map(signing_key);
+            let mut roster = DeviceRoster::new(SCOPE, 0, 0, ScopeKeyMode::Derived);
             for (index, signer) in signers.iter().enumerate() {
                 let mut permissions =
                     std::collections::BTreeSet::from([Permission::Read, Permission::Write]);
@@ -202,7 +207,11 @@ mod tests {
                 .unwrap();
         }
 
-        async fn pull<S: RefStore, R: RefStore>(&self, source: &Replica<S>, receiver: &Replica<R>) {
+        async fn pull<S: RefStore, R: RefStore>(
+            &self,
+            source: &Replica<S>,
+            receiver: &Replica<R>,
+        ) -> usize {
             let mut source = self.peer(source).await;
             let mut receiver = self.peer(receiver).await;
             if !source
@@ -217,7 +226,7 @@ mod tests {
                 progressed |= forward(&mut source, &mut receiver).await;
                 progressed |= forward(&mut receiver, &mut source).await;
                 if !progressed {
-                    return;
+                    return receiver.queued_inbox;
                 }
             }
             panic!("Siphon simulation did not quiesce");
@@ -254,6 +263,8 @@ mod tests {
                 snapshot,
                 session,
                 pins: ChunkPin::default(),
+                clock: self.clock.clone(),
+                queued_inbox: 0,
             }
         }
     }
@@ -291,6 +302,8 @@ mod tests {
         snapshot: ScopeSnapshot,
         session: Session,
         pins: ChunkPin,
+        clock: SimClock,
+        queued_inbox: usize,
     }
 
     async fn forward<S: RefStore, R: RefStore>(
@@ -378,12 +391,16 @@ mod tests {
                         );
                         if head.is_detached() {
                             let current = self.scope.reader().snapshot().await.unwrap();
-                            let mut at = current.head().unwrap().hlc;
-                            at.observe(head.hlc, at.physical_ms + 1).unwrap();
-                            self.scope
-                                .merge_head(*head, at, &thread_policies(), Durability::FullSync)
-                                .await
-                                .unwrap();
+                            let lease = current.head().unwrap().lease.unwrap();
+                            let receipt = drain_detached_inbox(
+                                self.scope,
+                                *head,
+                                lease.epoch,
+                                self.clock.now_ms(),
+                            )
+                            .await
+                            .unwrap();
+                            self.queued_inbox += receipt.queued;
                             let canonical = self
                                 .scope
                                 .reader()
@@ -490,14 +507,58 @@ mod tests {
         }
     }
 
-    fn machine() -> AgentMachine {
-        AgentMachine::new(BTreeMap::from([
-            ("write".into(), policy(crate::permissions::Effect::Calls)),
-            (
-                "publish".into(),
-                policy(crate::permissions::Effect::External),
-            ),
-        ]))
+    fn machine(clock: SimClock) -> AgentMachine {
+        AgentMachine::new(
+            SCOPE,
+            clock,
+            BTreeMap::from([
+                ("write".into(), policy(crate::permissions::Effect::Calls)),
+                (
+                    "publish".into(),
+                    policy(crate::permissions::Effect::External),
+                ),
+            ]),
+        )
+        .with_approval_authorizer(is_human_device)
+    }
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn is_human_device(device: DeviceId) -> bool {
+        [MAC_SIGNER, IPHONE_SIGNER]
+            .map(|seed| DeviceId(signing_key(seed).verifying_key().to_bytes()))
+            .contains(&device)
+    }
+
+    fn signed_approval(
+        request: &ApprovalRequest,
+        decision: ApprovalDecision,
+        signer: u8,
+        epoch: u64,
+        now: u64,
+    ) -> InboxItem {
+        let intent = ApprovalIntent::new(
+            request,
+            ApprovalResolution {
+                id: request.id.clone(),
+                decision,
+                answer: None,
+            },
+        )
+        .unwrap();
+        InboxItem::ResolveApproval(
+            SignedApprovalResolution::issue(
+                intent,
+                request,
+                SCOPE,
+                epoch,
+                now,
+                &signing_key(signer),
+            )
+            .unwrap(),
+        )
     }
 
     fn user_message(device: DeviceId, text: &str) -> UserMessage {
@@ -512,6 +573,24 @@ mod tests {
         let view = replica.reader().snapshot().await.unwrap();
         let value = replica.reader().get(&view, key).await.unwrap().unwrap();
         decode(value.as_ref()).unwrap()
+    }
+
+    async fn event_cursor(scope: &Replica<Authority>) -> u64 {
+        let base = scope.begin().await.unwrap();
+        ReadScopeCx::new(scope, &base).event_cursor().await.unwrap()
+    }
+
+    async fn read_event(scope: &Replica<Authority>, seq: u64) -> ThreadEvent {
+        let base = scope.begin().await.unwrap();
+        let (actual, bytes) = ReadScopeCx::new(scope, &base)
+            .read_events_since(seq - 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(actual, seq);
+        decode(&bytes).unwrap()
     }
 
     #[tokio::test]
@@ -539,14 +618,14 @@ mod tests {
         );
         let mut mac = DurableEngine::new(
             mac_scope,
-            machine(),
+            machine(cluster.clock.clone()),
             cluster.clock.clone(),
             &mac_runner,
             LEASE_MS,
         );
         let mut contender = DurableEngine::new(
             vps_scope,
-            machine(),
+            machine(cluster.clock.clone()),
             cluster.clock.clone(),
             &mac_runner,
             LEASE_MS,
@@ -626,11 +705,13 @@ mod tests {
         submit_inbox(
             &cluster.iphone,
             cluster.at(1_004),
-            &InboxItem::ResolveApproval(ApprovalResolution {
-                id: approval.id,
-                decision: ApprovalDecision::Approve,
-                answer: None,
-            }),
+            &signed_approval(
+                &approval,
+                ApprovalDecision::Approve,
+                IPHONE_SIGNER,
+                cached.head().unwrap().epoch,
+                cluster.clock.now_ms(),
+            ),
         )
         .await
         .unwrap();
@@ -692,7 +773,7 @@ mod tests {
         );
         let mut vps = DurableEngine::new(
             vps_scope,
-            machine(),
+            machine(cluster.clock.clone()),
             cluster.clock.clone(),
             &vps_runner,
             LEASE_MS,
@@ -709,9 +790,8 @@ mod tests {
             before
         );
 
-        // The detached offer transfers authenticated ciphertext and merges through
-        // Siphon's non-fenced policy validation without disturbing the active lease.
-        cluster.pull(&cluster.iphone, vps_scope).await;
+        // Transfer the proposal ciphertext and admit its signals under the new lease.
+        assert_eq!(cluster.pull(&cluster.iphone, vps_scope).await, 2);
         let merged = vps_scope.reader().snapshot().await.unwrap();
         assert_eq!(merged.head().unwrap().lease.unwrap().epoch, 2);
         assert_eq!(
@@ -724,21 +804,35 @@ mod tests {
             drain_inbox(vps_scope, &mut vps, &cluster.clock)
                 .await
                 .unwrap(),
-            2
-        );
-        assert_eq!(
-            drain_inbox(vps_scope, &mut vps, &cluster.clock)
-                .await
-                .unwrap(),
             0
         );
-        for expected in [
-            Step::Signal,
-            Step::Signal,
-            Step::Effect,
-            Step::Effect,
-            Step::Idle,
-        ] {
+        assert_eq!(vps.step().await.unwrap(), Step::Signal);
+        assert_eq!(vps.step().await.unwrap(), Step::Signal);
+        assert_eq!(
+            read_record::<AgentState>(vps_scope, STATE)
+                .await
+                .pending_approval
+                .unwrap()
+                .id,
+            approval.id
+        );
+        cluster.pull(vps_scope, &cluster.iphone).await;
+        let current = cluster.iphone.reader().snapshot().await.unwrap();
+        submit_inbox(
+            &cluster.iphone,
+            cluster.at(1_063),
+            &signed_approval(
+                &approval,
+                ApprovalDecision::Approve,
+                IPHONE_SIGNER,
+                current.head().unwrap().epoch,
+                cluster.clock.now_ms(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cluster.pull(&cluster.iphone, vps_scope).await, 1);
+        for expected in [Step::Signal, Step::Effect, Step::Effect, Step::Idle] {
             assert_eq!(vps.step().await.unwrap(), expected);
         }
         assert_eq!(
@@ -751,7 +845,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             timeline.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            (0..timeline.len() as u64).collect::<Vec<_>>()
+            (1..=timeline.len() as u64).collect::<Vec<_>>()
         );
         assert_eq!(
             timeline
@@ -802,7 +896,11 @@ mod tests {
             assert_eq!(snapshot.ref_hash(), authoritative.ref_hash());
         }
         let view: DurableView = read_record(&cluster.iphone, &view_key("report")).await;
-        assert_eq!((view.kind(), view.revision), (ViewKind::Surface, 1));
+        assert_eq!(view.kind(), ViewKind::Surface);
+        assert!(timeline.iter().any(|(seq, event)| matches!(event,
+            ThreadEvent::ViewUpdated { view_id, revision, .. }
+                if view_id == "report" && seq == revision && *revision == view.revision
+        )));
         let manifest: ArtifactManifest =
             read_record(&cluster.iphone, &artifact_key("report-data")).await;
         let cap = manifest.files["report.txt"].blob.clone();
@@ -863,10 +961,11 @@ mod tests {
             },
             &trace,
         );
-        let machine = AgentMachine::new(BTreeMap::from([(
-            "watch".into(),
-            policy(crate::permissions::Effect::Calls),
-        )]));
+        let machine = AgentMachine::new(
+            SCOPE,
+            cluster.clock.clone(),
+            BTreeMap::from([("watch".into(), policy(crate::permissions::Effect::Calls))]),
+        );
         let mac_scope = &cluster.mac_executor;
         let mut mac = DurableEngine::new(
             mac_scope,
@@ -909,7 +1008,7 @@ mod tests {
         );
         let mut vps = DurableEngine::new(
             vps_scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             &vps_runner,
             LEASE_MS,
@@ -947,7 +1046,7 @@ mod tests {
         let mac_scope = &cluster.mac_executor;
         let mut mac = DurableEngine::new(
             mac_scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -991,7 +1090,7 @@ mod tests {
         );
         let mut vps = DurableEngine::new(
             vps_scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             &runner,
             LEASE_MS,
@@ -1069,13 +1168,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turns_keep_the_latest_native_checkpoints_at_capacity() {
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        engine.acquire().await.unwrap();
+        let mut turns = Vec::new();
+        for _ in 0..MAX_CHECKPOINTS + 2 {
+            send_input(
+                &cluster,
+                &mut engine,
+                InboxItem::SubmitMessage(user_message(scope.writer(), "make a checkpoint")),
+            )
+            .await;
+            let effect = engine.start_next_effect().await.unwrap().unwrap();
+            turns.push(decode::<LlmTurnInput>(effect.payload()).unwrap().turn_id);
+            engine
+                .finish_effect(effect, Ok(encode(&LlmResponse::default()).unwrap()))
+                .await
+                .unwrap();
+        }
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let mut retained: Vec<_> = ReadScopeCx::at(scope, &snapshot)
+            .checkpoints()
+            .map(|name| retained_turn_id(name).unwrap())
+            .collect();
+        retained.sort_unstable();
+        assert_eq!(retained, turns[2..]);
+        assert!(matches!(
+            revert_thread_checkpoint(scope, turns[0], 1, &cluster.clock).await,
+            Err(AgentError::UnknownCheckpoint(id)) if id == turns[0]
+        ));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_restore_preserves_current_inputs_alarms_and_event_cursors() {
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let mut engine = DurableEngine::new(
+            scope,
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
+            cluster.clock.clone(),
+            ManualRunner,
+            LEASE_MS,
+        );
+        cluster.at(1_001);
+        let epoch = engine.acquire().await.unwrap().unwrap();
+        let memory = working_memory_key("selection");
+        let view = DurableView {
+            id: "status".into(),
+            title: "Saved status".into(),
+            revision: 0,
+            open: true,
+            content: ViewPayload::Surface(SurfaceContent::Detail {
+                summary: None,
+                markdown: "This is the retained view".into(),
+                metadata: Vec::new(),
+            }),
+        };
+        let base = scope.begin().await.unwrap();
+        let mut cx = TurnCx::new(scope, &base);
+        cx.put(memory.clone(), encode(&"old").unwrap());
+        cx.put(view_key(&view.id), encode(&view).unwrap());
+        let turn = cx.into_commit();
+        commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
+            .await
+            .unwrap();
+        let item = |text| InboxItem::SubmitMessage(user_message(scope.writer(), text));
+        let consumed = submit_inbox(scope, cluster.at(1_002), &item("completed input"))
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_inbox(scope, &mut engine, &cluster.clock)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let effect = engine.start_next_effect().await.unwrap().unwrap();
+        let turn_id = decode::<LlmTurnInput>(effect.payload()).unwrap().turn_id;
+        assert!(matches!(
+            revert_thread_checkpoint(scope, turn_id, epoch, &cluster.clock).await,
+            Err(AgentError::RevertRequiresIdle)
+        ));
+        engine
+            .finish_effect(effect, Ok(encode(&LlmResponse::default()).unwrap()))
+            .await
+            .unwrap();
+        send_input(
+            &cluster,
+            &mut engine,
+            InboxItem::Watch(WatchControl::Update(WatchDirective::Register(
+                WatchRecord::automation(
+                    "future".into(),
+                    WatchTrigger::Interval {
+                        at: 1_035,
+                        every_ms: NonZeroU64::new(25).unwrap(),
+                    },
+                    "Future".into(),
+                    "Wake the agent".into(),
+                ),
+            ))),
+        )
+        .await;
+        let mut meta: ThreadMeta = read_record(scope, META).await;
+        meta.title = "Current title".into();
+        let base = scope.begin().await.unwrap();
+        let mut cx = TurnCx::new(scope, &base);
+        cx.put(memory.clone(), encode(&"new").unwrap());
+        cx.put(META, encode(&meta).unwrap());
+        let mut changed_view = view.clone();
+        changed_view.revision = cx.event_cursor().await.unwrap();
+        changed_view.title = "Current status".into();
+        cx.put(view_key(&view.id), encode(&changed_view).unwrap());
+        let mut extra_view = view.clone();
+        extra_view.id = "extra".into();
+        cx.put(view_key(&extra_view.id), encode(&extra_view).unwrap());
+        let turn = cx.into_commit();
+        commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
+            .await
+            .unwrap();
+        let pending = submit_inbox(scope, cluster.at(1_003), &item("pending input"))
+            .await
+            .unwrap();
+        let reader = scope.reader();
+        let before = reader.snapshot().await.unwrap();
+        let cursor = event_cursor(scope).await;
+        let completed = read_record::<AgentState>(scope, STATE).await.completed_turn;
+        assert!(matches!(
+            revert_thread_checkpoint(scope, turn_id, epoch + 1, &cluster.clock).await,
+            Err(AgentError::Durable(DurableError::EpochFenced))
+        ));
+        let receipt = revert_thread_checkpoint(scope, turn_id, epoch, &cluster.clock)
+            .await
+            .unwrap();
+        assert_eq!(receipt.epoch, epoch);
+        assert_eq!(receipt.seq, before.head().unwrap().seq + 1);
+        assert_eq!(receipt.event_cursor_range, Some(cursor + 1..=cursor + 2));
+        let current = reader.snapshot().await.unwrap();
+        assert!(reader.get(&current, &pending).await.unwrap().is_some());
+        assert!(reader.get(&current, &consumed).await.unwrap().is_none());
+        assert_eq!(read_record::<ThreadMeta>(scope, META).await, meta);
+        assert_eq!(read_record::<String>(scope, &memory).await, "old");
+        let restored: DurableView = read_record(scope, &view_key(&view.id)).await;
+        assert_eq!(restored.title, view.title);
+        assert!(restored.revision > changed_view.revision);
+        assert!(
+            reader
+                .get(&current, &view_key(&extra_view.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let state = read_record::<AgentState>(scope, STATE).await;
+        assert_eq!(state.completed_turn, completed);
+        assert!(state.active_watches.contains_key("future"));
+        let events = read_timeline(reader, &current).await.unwrap();
+        assert_eq!(events.len(), cursor as usize + 2);
+        assert!(matches!(events[cursor as usize].1,
+            ThreadEvent::CheckpointReverted { turn_id: id, through } if id == turn_id && through == turn_id - 1
+        ));
+        let window = Window::new(&events, 0);
+        assert_eq!(
+            window.entries().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            [cursor + 2]
+        );
+
+        assert_eq!(
+            drain_inbox(scope, &mut engine, &cluster.clock)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let pending_effect = engine.start_next_effect().await.unwrap().unwrap();
+        let next = decode::<LlmTurnInput>(pending_effect.payload())
+            .unwrap()
+            .turn_id;
+        assert!(next > cursor + 2);
+        engine
+            .finish_effect(pending_effect, Ok(encode(&LlmResponse::default()).unwrap()))
+            .await
+            .unwrap();
+        assert!(engine.start_next_effect().await.unwrap().is_none());
+        cluster.at(1_035);
+        assert_eq!(engine.step().await.unwrap(), Step::Alarm);
+        assert!(engine.start_next_effect().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn latest_automation_outcome_tracks_its_own_turn_across_repeats_and_takeover() {
         let cluster = SimCluster::new();
         cluster.initialize(Mode::Default).await;
         let scope = &cluster.mac_executor;
         let mut engine = DurableEngine::new(
             scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -1115,9 +1412,30 @@ mod tests {
             .finish_effect(first, Ok(encode(&LlmResponse::default()).unwrap()))
             .await
             .unwrap();
+        let boundary = scope.reader().snapshot().await.unwrap();
+        let completed: AgentState = read_record(scope, STATE).await;
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
         let second = engine.start_next_effect().await.unwrap().unwrap();
         let second_input: LlmTurnInput = decode(second.payload()).unwrap();
         assert_ne!(first_input.turn_id, second_input.turn_id);
+        assert!(matches!(
+            read_event(scope, second_input.turn_id).await,
+            ThreadEvent::WatchTriggered { id, .. } if id == "status"
+        ));
+        let current = scope.reader().snapshot().await.unwrap();
+        let pin = turn_checkpoint(second_input.turn_id).unwrap();
+        let (source, retained) = scope
+            .reader()
+            .retained_snapshot(&current, pin.name())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(source), boundary.ref_hash());
+        let base = scope.reader().get(&retained, STATE).await.unwrap().unwrap();
+        let base: AgentState = decode(base.as_ref()).unwrap();
+        assert_eq!(base.phase, AgentPhase::Idle);
+        assert_eq!(base.active_turn_id, None);
+        assert_eq!(base.completed_turn, completed.completed_turn);
         assert_eq!(
             latest_automation_run(scope, "status").await.status,
             AutomationRunStatus::Running {
@@ -1147,7 +1465,7 @@ mod tests {
         let vps_scope = &cluster.vps_executor;
         let mut vps = DurableEngine::new(
             vps_scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -1169,7 +1487,7 @@ mod tests {
         let scope = &cluster.mac_executor;
         let mut engine = DurableEngine::new(
             scope,
-            AgentMachine::default(),
+            AgentMachine::new(SCOPE, cluster.clock.clone(), BTreeMap::new()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -1236,13 +1554,7 @@ mod tests {
                 .unwrap()
                 .is_detached()
         );
-        cluster.pull(phone, scope).await;
-        assert_eq!(
-            drain_inbox(scope, &mut engine, &cluster.clock)
-                .await
-                .unwrap(),
-            count
-        );
+        assert_eq!(cluster.pull(phone, scope).await, count);
         for _ in 0..count {
             assert_eq!(engine.step().await.unwrap(), Step::Signal);
         }
@@ -1265,7 +1577,7 @@ mod tests {
         let steer = engine.start_next_effect().await.unwrap().unwrap();
         let steer_input: LlmTurnInput = decode(steer.payload()).unwrap();
         assert_eq!(first_input.turn_id, steer_input.turn_id);
-        let event: ThreadEvent = read_record(scope, &event_key(steer_input.through_seq)).await;
+        let event: ThreadEvent = read_event(scope, steer_input.through_seq).await;
         assert!(
             matches!(event, ThreadEvent::UserMessage { parts, sender_device, .. }
             if parts == [MessagePart::Content(InputContent::text("edited before promotion")), attachment]
@@ -1281,7 +1593,7 @@ mod tests {
             let queued = engine.start_next_effect().await.unwrap().unwrap();
             let input: LlmTurnInput = decode(queued.payload()).unwrap();
             assert_eq!(input.turn_id, input.through_seq);
-            let event: ThreadEvent = read_record(scope, &event_key(input.turn_id)).await;
+            let event: ThreadEvent = read_event(scope, input.turn_id).await;
             assert!(matches!(event, ThreadEvent::UserMessage { parts, .. }
                 if parts == [MessagePart::Content(InputContent::text(expected))]));
             engine
@@ -1319,13 +1631,18 @@ mod tests {
         }
     }
 
-    fn script_machine() -> AgentMachine {
-        AgentMachine::new(BTreeMap::from([
-            ("execute".into(), policy(Effect::Reads)),
-            ("read".into(), policy(Effect::Reads)),
-            ("question".into(), policy(Effect::Calls)),
-            ("publish".into(), policy(Effect::External)),
-        ]))
+    fn script_machine(clock: SimClock) -> AgentMachine {
+        AgentMachine::new(
+            SCOPE,
+            clock,
+            BTreeMap::from([
+                ("execute".into(), policy(Effect::Reads)),
+                ("read".into(), policy(Effect::Reads)),
+                ("question".into(), policy(Effect::Calls)),
+                ("publish".into(), policy(Effect::External)),
+            ]),
+        )
+        .with_approval_authorizer(is_human_device)
     }
 
     async fn begin_turn<'a>(
@@ -1337,7 +1654,7 @@ mod tests {
         let scope = &cluster.mac_executor;
         let mut engine = DurableEngine::new(
             scope,
-            script_machine(),
+            script_machine(cluster.clock.clone()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -1509,8 +1826,7 @@ mod tests {
             panic!("expected one batch");
         };
         assert_eq!(batch.time_ms, checkpoint.began_ms);
-        let denied: ThreadEvent =
-            read_record(scope, &event_key(batch.settlements[0].result_seq)).await;
+        let denied: ThreadEvent = read_event(scope, batch.settlements[0].result_seq).await;
         assert!(
             matches!(denied, ThreadEvent::ScriptToolResult { outer_call_id, is_error: true, .. } if outer_call_id == "b")
         );
@@ -1540,7 +1856,7 @@ mod tests {
         let scope = &cluster.vps_executor;
         let mut engine = DurableEngine::new(
             scope,
-            script_machine(),
+            script_machine(cluster.clock.clone()),
             cluster.clock.clone(),
             ManualRunner,
             LEASE_MS,
@@ -1560,7 +1876,7 @@ mod tests {
             batch.settlements.iter().zip([(2, "second"), (1, "first")])
         {
             assert_eq!(settlement.call_id, call_id);
-            let event: ThreadEvent = read_record(scope, &event_key(settlement.result_seq)).await;
+            let event: ThreadEvent = read_event(scope, settlement.result_seq).await;
             assert!(
                 matches!(event, ThreadEvent::ScriptToolResult { outer_call_id, output, is_error: false, .. }
                 if outer_call_id == A && output == json!(value))
@@ -1627,7 +1943,7 @@ mod tests {
             )
             .await;
         }
-        let state: AgentState = read_record(scope, STATE).await;
+        let before = event_cursor(scope).await;
         for _ in 0..2 {
             let review = engine.start_next_effect().await.unwrap().unwrap();
             assert_eq!(review.kind().as_ref(), REVIEW_EFFECT_KIND);
@@ -1637,19 +1953,44 @@ mod tests {
                 .unwrap();
         }
         let queued: AgentState = read_record(scope, STATE).await;
-        assert_eq!(queued.next_seq, state.next_seq);
+        assert_eq!(event_cursor(scope).await, before);
         assert_eq!(queued.next_approval_seq, 3);
+        let pending = queued.pending_approval.unwrap();
+        let epoch = engine.epoch().unwrap();
+        send_input(
+            &cluster,
+            &mut engine,
+            signed_approval(
+                &pending,
+                ApprovalDecision::Approve,
+                VPS_SIGNER,
+                epoch,
+                cluster.clock.now_ms(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            read_record::<AgentState>(scope, STATE)
+                .await
+                .pending_approval
+                .unwrap()
+                .id,
+            pending.id
+        );
         for expected in ["approval-0", "approval-1", "approval-2"] {
             let state: AgentState = read_record(scope, STATE).await;
-            assert_eq!(state.pending_approval.unwrap().id, expected);
+            let pending = state.pending_approval.unwrap();
+            assert_eq!(pending.id, expected);
             send_input(
                 &cluster,
                 &mut engine,
-                InboxItem::ResolveApproval(ApprovalResolution {
-                    id: expected.into(),
-                    decision: ApprovalDecision::Deny,
-                    answer: None,
-                }),
+                signed_approval(
+                    &pending,
+                    ApprovalDecision::Deny,
+                    MAC_SIGNER,
+                    epoch,
+                    cluster.clock.now_ms(),
+                ),
             )
             .await;
             if expected == "approval-1" {
@@ -1749,7 +2090,7 @@ mod tests {
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
         assert_no_checkpoint(scope, "a").await;
         let state: AgentState = read_record(scope, STATE).await;
-        let result: ThreadEvent = read_record(scope, &event_key(state.next_seq - 1)).await;
+        let result: ThreadEvent = read_event(scope, event_cursor(scope).await).await;
         assert!(
             matches!(result, ThreadEvent::ToolResult { call_id, is_error: true, output, .. }
             if call_id == "a" && output == json!({"error": "execute exhausted its durable checkpoint budget"}))

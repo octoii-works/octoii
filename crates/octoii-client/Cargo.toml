@@ -18,8 +18,9 @@ postcard.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siphon-db.workspace = true
-siphon-store.workspace = true
+siphon-db = { workspace = true, features = ["trigram-index", "gcs-index"] }
+siphon-durable.workspace = true
+siphon-store = { workspace = true, features = ["lz4"] }
 siphon-tokio.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

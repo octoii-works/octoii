@@ -6,7 +6,7 @@ use siphon_db::BlobCap;
 use siphon_durable::EffectId;
 use siphon_store::{DeviceId, ScopeId};
 
-use super::{WatchControl, WatchDirective, WatchRecord};
+use super::{SignedApprovalResolution, WatchControl, WatchDirective, WatchRecord};
 
 use crate::llm::{LlmResponse, ToolCall};
 use crate::routing::DeviceSelector;
@@ -27,7 +27,6 @@ pub enum AgentPhase {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct AgentState {
     pub phase: AgentPhase,
-    pub next_seq: u64,
     pub next_approval_seq: u64,
     pub active_window_start: u64,
     pub live_watermark: u64,
@@ -47,7 +46,7 @@ pub struct AgentState {
     #[serde(default)]
     pub(super) queued_messages: VecDeque<QueuedMessage>,
     pub(super) queued_approvals: VecDeque<ApprovalRequest>,
-    pub(super) wake_pending: bool,
+    pub(super) pending_wake: Option<u64>,
     pub(super) dormancy_requested: bool,
 }
 
@@ -174,7 +173,7 @@ pub enum InboxItem {
     Cancel,
     DiscardThread,
     CompactContext,
-    ResolveApproval(ApprovalResolution),
+    ResolveApproval(SignedApprovalResolution),
     Signal(InboxSignal),
     SetViewVisibility {
         id: ViewId,
@@ -188,12 +187,6 @@ pub enum InboxItem {
 pub enum ViewVisibility {
     Open,
     Closed,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct ViewInboxNotice {
-    pub key: Vec<u8>,
-    pub id: ViewId,
 }
 
 /// Product relay envelope; receipt IDs and deduplication remain Siphon's.
@@ -320,6 +313,10 @@ pub enum ThreadEvent {
     CompactionRecap {
         cut: crate::compaction::Cut,
         summary: String,
+    },
+    CheckpointReverted {
+        turn_id: u64,
+        through: u64,
     },
 }
 

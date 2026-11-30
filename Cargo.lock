@@ -104,6 +104,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -248,6 +249,9 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -674,6 +678,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -772,6 +777,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "calloop"
@@ -1219,7 +1227,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
- "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -4630,6 +4637,7 @@ dependencies = [
  "serde",
  "serde_json",
  "siphon-db",
+ "siphon-durable",
  "siphon-store",
  "siphon-tokio",
  "tempfile",
@@ -4654,9 +4662,11 @@ dependencies = [
  "http",
  "jiff",
  "octoii-ai",
+ "octoii-e2ee",
  "octoii-shell",
  "serde",
  "serde_json",
+ "siphon",
  "siphon-db",
  "siphon-durable",
  "siphon-store",
@@ -4672,6 +4682,7 @@ dependencies = [
  "axum",
  "blake3",
  "bytes",
+ "clap",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
@@ -4680,7 +4691,6 @@ dependencies = [
  "octoii-ai",
  "octoii-client",
  "octoii-core",
- "octoii-edge",
  "octoii-ext-host",
  "octoii-ext-std",
  "octoii-runtime",
@@ -4689,8 +4699,10 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "siphon",
  "siphon-db",
  "siphon-durable",
+ "siphon-hub",
  "siphon-sandbox",
  "siphon-store",
  "siphon-tokio",
@@ -4730,34 +4742,70 @@ dependencies = [
  "octoii-ui",
  "serde_json",
  "siphon-db",
+ "siphon-durable",
  "siphon-store",
  "tempfile",
  "tokio",
 ]
 
 [[package]]
-name = "octoii-edge"
+name = "octoii-durable-contract"
 version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b522792f3ea4d53f012136ff3d55a59fd8164b9c150a3f88fe5037355ab7424"
 dependencies = [
- "async-lock",
- "axum",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "octoii-durable-object"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0759ffbc700c4b1c7fd5d65c68de2e3104c93befda8fccc8dd7ccc3a165b74"
+dependencies = [
+ "octoii-durable-contract",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "octoii-durable-server"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "670258c82ebeb5ee05a57c059365f5cafed68862a6f9bd65e8ec502faba79f00"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "octoii-durable-contract",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "octoii-e2ee"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9af95914299dedc11d3016b3e1548920114704575459f96a7df91db807cb8f38"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm-siv",
  "blake3",
  "bytes",
- "clap",
+ "chacha20poly1305 0.10.1",
  "ed25519-dalek 2.2.0",
- "futures-util",
- "hex",
- "octoii-tunnel",
- "rand 0.8.8",
- "reqwest 0.12.28",
- "siphon-db",
- "siphon-durable",
- "siphon-sandbox",
- "siphon-store",
- "tempfile",
+ "lz4_flex",
+ "rand_core 0.6.4",
+ "smallvec",
+ "subtle",
  "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.29.0",
+ "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -4876,7 +4924,6 @@ dependencies = [
  "octoii-ai",
  "octoii-client",
  "octoii-core",
- "octoii-edge",
  "octoii-ext-std",
  "octoii-tunnel",
  "postcard",
@@ -4886,12 +4933,15 @@ dependencies = [
  "serde_json",
  "siphon-db",
  "siphon-durable",
+ "siphon-hub",
  "siphon-sandbox",
  "siphon-store",
+ "siphon-sync",
  "siphon-tokio",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "x25519-dalek 2.0.1",
 ]
@@ -4914,11 +4964,12 @@ dependencies = [
 
 [[package]]
 name = "octoii-tunnel"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b148fbd9965d00de5bc2a4dfb4d8a9fc0c07045b94932379f9075e40860d9c3a"
+checksum = "3e99b6853a6975260dc80cfaf74740a873d9e2eadc1f6c185559036ef1caf058"
 dependencies = [
  "bytes",
+ "ed25519-dalek 2.2.0",
  "futures-util",
  "getrandom 0.4.3",
  "iroh-base",
@@ -4927,6 +4978,7 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "noq-udp",
+ "octoii-e2ee",
  "octoii-net",
  "rustls-pki-types",
  "serde",
@@ -6322,15 +6374,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "ruzstd"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6720,14 +6763,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
-name = "siphon-db"
-version = "0.0.3"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.3#81b0ac4c5bd5e01472b861d2a1f0b3c6e65b6c5c"
+name = "siphon"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
 dependencies = [
+ "siphon-db",
+ "siphon-durable",
+ "siphon-kernel",
+ "siphon-node",
+ "siphon-octoii-bridge",
+ "siphon-sandbox",
+ "siphon-store",
+ "siphon-sync",
+ "siphon-tokio",
+]
+
+[[package]]
+name = "siphon-db"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "async-lock",
  "blake3",
  "bytes",
  "ed25519-dalek 2.2.0",
  "fastcdc",
+ "siphon-kernel",
  "siphon-store",
  "smallvec",
  "thiserror 2.0.21",
@@ -6735,8 +6796,8 @@ dependencies = [
 
 [[package]]
 name = "siphon-durable"
-version = "0.0.3"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.3#81b0ac4c5bd5e01472b861d2a1f0b3c6e65b6c5c"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
 dependencies = [
  "blake3",
  "bytes",
@@ -6747,51 +6808,121 @@ dependencies = [
 ]
 
 [[package]]
-name = "siphon-sandbox"
-version = "0.0.3"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.3#81b0ac4c5bd5e01472b861d2a1f0b3c6e65b6c5c"
+name = "siphon-hub"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
 dependencies = [
+ "async-lock",
+ "blake3",
+ "bytes",
+ "octoii-e2ee",
+ "siphon-store",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "siphon-kernel"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+
+[[package]]
+name = "siphon-node"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "blake3",
+ "bytes",
+ "octoii-e2ee",
+ "siphon-db",
+ "siphon-kernel",
+ "siphon-store",
+ "siphon-sync",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "siphon-octoii-bridge"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "async-channel",
+ "async-lock",
+ "blake3",
+ "bytes",
+ "futures-executor",
+ "octoii-durable-contract",
+ "octoii-durable-object",
+ "octoii-durable-server",
+ "octoii-e2ee",
+ "serde",
+ "serde_json",
+ "siphon-db",
+ "siphon-durable",
+ "siphon-store",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "siphon-sandbox"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "blake3",
  "bytes",
  "globset",
  "libc",
  "memchr",
+ "octoii-e2ee",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "siphon-store"
-version = "0.0.3"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.3#81b0ac4c5bd5e01472b861d2a1f0b3c6e65b6c5c"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
 dependencies = [
- "aes-gcm-siv",
  "async-lock",
  "blake3",
  "bytes",
- "chacha20poly1305 0.10.1",
- "ed25519-dalek 2.2.0",
  "futures-core",
- "getrandom 0.2.17",
  "libc",
- "lz4_flex",
  "memmap2",
+ "octoii-e2ee",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
- "ruzstd",
+ "siphon-kernel",
  "smallvec",
  "thiserror 2.0.21",
- "x25519-dalek 2.0.1",
- "zeroize",
+]
+
+[[package]]
+name = "siphon-sync"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+dependencies = [
+ "blake3",
+ "bytes",
+ "octoii-e2ee",
+ "siphon-db",
+ "siphon-store",
+ "smallvec",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "siphon-tokio"
-version = "0.0.3"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.3#81b0ac4c5bd5e01472b861d2a1f0b3c6e65b6c5c"
+version = "0.0.1"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
 dependencies = [
  "bytes",
+ "octoii-e2ee",
+ "octoii-tunnel",
  "siphon-db",
  "siphon-durable",
+ "siphon-node",
  "siphon-store",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -7603,12 +7734,6 @@ dependencies = [
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

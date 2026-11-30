@@ -1,8 +1,10 @@
 //! Embeddable local node: no host services or desktop capability dependencies.
+mod approval;
 mod coordination;
 mod embedding;
 mod executor;
 mod history;
+pub mod hub;
 mod operations;
 mod remote_paths;
 pub use executor::ExecutorHandle;
@@ -12,12 +14,15 @@ mod node;
 mod peer_sync;
 mod profile;
 mod remote;
+#[doc(hidden)]
+pub mod remote_exec;
 mod runner;
 mod services;
 mod session;
 mod sync;
 mod threads;
 pub mod workspace;
+mod workspace_registration;
 pub(crate) use coordination::ExecutionScope;
 pub use embedding::{RuntimeConfig, start};
 pub(crate) use node::Node;
@@ -28,8 +33,10 @@ pub mod hosting {
     pub use crate::node::{Node, ThreadWork};
     pub use crate::operations::execute_op;
 }
+pub use hub::HubClient;
 pub use profile::{LocalProfile, LocalScope};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
+pub use remote_exec::{EXEC_ALPN, SYNC_ALPN};
 pub use sync::sync_client;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -59,6 +66,8 @@ pub enum Error {
     Sandbox(#[from] siphon_sandbox::SandboxError),
     #[error(transparent)]
     Agent(#[from] octoii_core::agent::AgentError),
+    #[error(transparent)]
+    Approval(#[from] octoii_core::agent::ApprovalError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("initialize a local profile with octoii init")]
@@ -116,7 +125,13 @@ pub enum Error {
     #[error("no synchronization endpoint is configured")]
     MissingSyncEndpoint,
     #[error(transparent)]
-    Sync(#[from] octoii_edge::EdgeError),
+    Hub(#[from] siphon_hub::HubError),
+}
+
+impl From<siphon_store::E2eeError> for Error {
+    fn from(error: siphon_store::E2eeError) -> Self {
+        Self::Store(error.into())
+    }
 }
 
 impl From<octoii_client::Error> for Error {

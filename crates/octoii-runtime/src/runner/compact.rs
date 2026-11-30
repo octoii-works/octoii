@@ -204,9 +204,9 @@ mod tests {
         let TurnOutcome::Complete(events) = result else {
             panic!("compaction queued")
         };
-        assert!(events.iter().any(|(_,event)|matches!(event,ThreadEvent::CompactionRecap {cut,summary} if cut.from==2&&cut.through==1&&summary=="completed work recap")));
+        assert!(events.iter().any(|(_,event)|matches!(event,ThreadEvent::CompactionRecap {cut,summary} if cut.from==3&&cut.through==2&&summary=="completed work recap")));
         let current = state(&open.scope).await.unwrap();
-        assert_eq!(current.active_window_start, 2);
+        assert_eq!(current.active_window_start, 3);
         assert_eq!(current.phase, AgentPhase::Idle);
 
         let next = tokio::time::timeout(
@@ -221,9 +221,9 @@ mod tests {
         };
         assert!(events.iter().any(
             |(_, event)| matches!(event, ThreadEvent::CompactionRecap {cut,summary}
-                if cut.from == 4 && cut.through == 3 && summary == "second continuity summary")
+                if cut.from == 5 && cut.through == 4 && summary == "second continuity summary")
         ));
-        assert_eq!(state(&open.scope).await.unwrap().active_window_start, 4);
+        assert_eq!(state(&open.scope).await.unwrap().active_window_start, 5);
         let snapshot = open.scope.reader().snapshot().await.unwrap();
         for (key, bytes) in before {
             assert_eq!(

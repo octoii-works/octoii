@@ -39,6 +39,10 @@ enum Command {
     Chat(chat::Chat),
     /// List threads.
     Threads,
+    /// List retained turn IDs for a thread.
+    Checkpoints { thread: String },
+    /// Restore a thread's content and model context from before a turn.
+    RevertThread { thread: String, turn_id: u64 },
     /// List workspaces or configure RemoteExec for a workspace on another device.
     Workspaces(workspaces::Workspaces),
     /// Inspect a thread's durable views.
@@ -78,6 +82,14 @@ async fn run(cli: Cli) -> Result<()> {
         Command::New(args) => args.run(&directory).await,
         Command::Chat(args) => args.run(&directory).await,
         Command::Threads => threads::list(&directory).await,
+        Command::Checkpoints { thread } => threads::checkpoints(&directory, &thread).await,
+        Command::RevertThread { thread, turn_id } => {
+            connect(&directory)
+                .await?
+                .revert_thread_checkpoint(&thread, turn_id)
+                .await?;
+            Ok(())
+        }
         Command::Workspaces(args) => args.run(&directory).await,
         Command::Views(args) => args.run(&directory).await,
         Command::Search { query } => threads::search(&directory, &query).await,

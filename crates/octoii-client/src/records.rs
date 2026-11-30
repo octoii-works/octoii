@@ -1,4 +1,4 @@
-//! Validated reads of shared catalog and memory records.
+//! Validated reads of shared profile records.
 use std::collections::BTreeMap;
 
 use crate::{Error, Result};
@@ -6,9 +6,30 @@ use octoii_core::{
     catalog::{MCP, McpConfig, valid_mcp_server_name},
     memory::{MEMORY_ENTRIES, MemoryEntry},
     schema::decode,
+    secrets::SECRETS,
 };
 use siphon_db::{KeyRange, ScopeReader};
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
+
+pub async fn read_secret_names<C, R, A, K>(secrets: &ScopeReader<C, R, A, K>) -> Result<Vec<String>>
+where
+    C: ChunkStore,
+    R: RefStore,
+    A: AuthVerifier,
+    K: ScopeKeyResolver,
+{
+    let snapshot = secrets.snapshot().await?;
+    secrets
+        .range(&snapshot, KeyRange::prefix(SECRETS))
+        .await?
+        .into_keys()
+        .map(|key| {
+            str::from_utf8(&key[SECRETS.len()..])
+                .map(str::to_owned)
+                .map_err(|_| Error::InvalidService("secret name is not UTF-8"))
+        })
+        .collect()
+}
 
 pub async fn read_mcp_servers<C, R, A, K>(
     catalog: &ScopeReader<C, R, A, K>,

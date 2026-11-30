@@ -4,40 +4,43 @@ use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
 use crate::reactive::{ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS};
 use crate::{
     Error, Result,
-    profile::{CODEC, Identity, PADDING, ProfileMembership, SUITE, ScopeAuthority, ScopeVerifier},
+    profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use octoii_core::schema::{EVENTS, INBOX, META, STATE, event_key, inbox_key};
+use octoii_core::schema::{INBOX, META, STATE, event_key};
 use octoii_core::{
     agent::{AgentState, ThreadEvent, WatchRecord, read_timeline},
     catalog::{
-        DEVICES, DeviceProfile, McpConfig, PREFS, Preferences, SECRETS, THREADS, ThreadSummary,
-        WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
+        DEVICES, DeviceProfile, McpConfig, PREFS, Preferences, THREADS, ThreadSummary, WORKSPACES,
+        WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
     },
     index::{SearchIndex, SearchScope},
     memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_scope_id},
     schema::decode,
+    secrets::{SECRETS, secrets_scope_id},
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
-use siphon_db::{Commit, ScopeSnapshot};
-use siphon_db::{GcsParams, KeyDiff, KeyRange, NodeCache, ScopeConfig, ScopeReader};
+use siphon_db::{GcsParams, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot};
+use siphon_durable::{DurableReader, ReadScopeCx};
 use siphon_store::{
-    ChunkKind, ChunkStore, DeviceId, DeviceRoster, EncryptedChunkAccess, PersonalMembership,
-    RefHash, RefStore, ScopeId,
+    DeviceId, DeviceRoster, E2eeError, PersonalMembership, RefHash, RefStore, ScopeId,
 };
 use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
-use std::ops::Bound::{Excluded, Included};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, ErrorKind},
     path::{Path, PathBuf},
     sync::Arc,
 };
 #[cfg(unix)]
-use std::{fs, os::unix::fs::MetadataExt, sync::Mutex};
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    os::unix::fs::MetadataExt,
+    sync::Mutex,
+};
 
 pub type LocalReader =
     ScopeReader<TokioPackReader, TokioPackReader, ScopeVerifier, PersonalMembership>;
@@ -234,6 +237,9 @@ impl ReadProfile {
     pub fn catalog_id(&self) -> ScopeId {
         self.catalog_id
     }
+    pub(crate) fn secrets_id(&self) -> ScopeId {
+        secrets_scope_id(self.authority_id())
+    }
     pub fn current_rosters(&self) -> Result<Vec<DeviceRoster>> {
         self.membership.read(ProfileMembership::current_rosters)
     }
@@ -245,23 +251,11 @@ impl ReadProfile {
             .read(|membership| membership.existing_authority(id, &self.identity))
     }
     pub fn scope(&self, id: ScopeId) -> Result<LocalReader> {
-        let authority = self.scope_authority(id)?;
-        let mut config = ScopeConfig::new(id);
-        config.key_epoch = authority.roster.key_epoch;
-        config.auth_ref = Some(authority.roster.id()?);
-        Ok(ScopeReader::new(
-            EncryptedChunkAccess::new(
-                self.store.clone(),
-                authority.membership,
-                SUITE,
-                CODEC,
-                PADDING,
-            ),
+        self.scope_authority(id)?.into_reader(
             self.store.clone(),
-            authority.verifier,
-            config,
+            self.store.clone(),
             Arc::clone(&self.cache),
-        ))
+        )
     }
     pub async fn threads(&self) -> Result<Vec<ThreadSummary>> {
         self.catalog_values(THREADS).await
@@ -321,17 +315,7 @@ impl ReadProfile {
     }
     pub async fn secret_names(&self) -> Result<Vec<String>> {
         self.refresh().await?;
-        let scope = self.scope(self.catalog_id)?;
-        scope
-            .range(&scope.snapshot().await?, KeyRange::prefix(SECRETS))
-            .await?
-            .into_keys()
-            .map(|key| {
-                str::from_utf8(&key[SECRETS.len()..])
-                    .map(str::to_owned)
-                    .map_err(|error| io::Error::new(ErrorKind::InvalidData, error).into())
-            })
-            .collect()
+        crate::records::read_secret_names(&self.scope(self.secrets_id())?).await
     }
     pub async fn mcp_servers(&self) -> Result<BTreeMap<String, McpConfig>> {
         self.refresh().await?;
@@ -365,6 +349,17 @@ impl ReadProfile {
             .map(|bytes| Ok(decode(&bytes)?))
             .collect()
     }
+
+    pub async fn thread_checkpoints(&self, thread: &str) -> Result<Vec<u64>> {
+        let scope = self.scope(self.thread(thread).await?.scope_id)?;
+        let snapshot = scope.snapshot().await?;
+        let mut turns: Vec<_> = ReadScopeCx::at(&scope, &snapshot)
+            .checkpoints()
+            .filter_map(octoii_core::agent::retained_turn_id)
+            .collect();
+        turns.sort_unstable();
+        Ok(turns)
+    }
     pub async fn history(&self, thread: &str) -> Result<Vec<(u64, ThreadEvent)>> {
         let scope = self.scope(self.thread(thread).await?.scope_id)?;
         Ok(read_timeline(&scope, &scope.snapshot().await?).await?)
@@ -380,23 +375,15 @@ impl ReadProfile {
             .ok_or(Error::DaemonProtocol("invalid turn event range"))?;
         self.refresh().await?;
         let scope = self.scope(id)?;
-        let range = KeyRange {
-            lower: Included(event_key(first)),
-            upper: Included(event_key(last)),
-        };
-        let rows = scope.range(&scope.snapshot().await?, range).await?;
+        let snapshot = scope.snapshot().await?;
+        let rows = ReadScopeCx::at(&scope, &snapshot)
+            .read_events_range(first..=last)
+            .await?;
         if rows.len() as u64 != count {
             return Err(Error::DaemonProtocol("missing committed turn events"));
         }
         rows.into_iter()
-            .map(|(key, value)| {
-                let seq = key
-                    .strip_prefix(EVENTS)
-                    .and_then(|suffix| suffix.try_into().ok())
-                    .map(u64::from_be_bytes)
-                    .ok_or(Error::DaemonProtocol("invalid committed event key"))?;
-                Ok((seq, decode(&value)?))
-            })
+            .map(|(seq, value)| Ok((seq, decode(&value)?)))
             .collect()
     }
 
@@ -412,7 +399,7 @@ impl ReadProfile {
         let scope = self.scope(id)?;
         let next = scope.snapshot().await?;
         if let Some(head) = next.head() {
-            watermarks.observe(head)?;
+            watermarks.observe(head).map_err(StoreError::from)?;
         } else if watermarks.watermark(id).is_some() {
             return Err(StoreError::RollbackAttack.into());
         }
@@ -420,7 +407,8 @@ impl ReadProfile {
         let diffs = match (&previous.snapshot, source) {
             (Some(old), _) if old.ref_hash() == next.ref_hash() => Vec::new(),
             (Some(old), Source::Thread(thread))
-                if old.crypto().cache_domain() != next.crypto().cache_domain() =>
+                if old.head().map(|head| head.key_epoch)
+                    != next.head().map(|head| head.key_epoch) =>
             {
                 // Siphon's cross-epoch diff scans the entire scope. Read only
                 // the projected records and already-loaded event keys.
@@ -440,22 +428,22 @@ impl ReadProfile {
                 BTreeMap::new(),
                 scope.range(&next, KeyRange::default()).await?,
             ),
+            (None, Source::Secrets) => row_diffs(
+                BTreeMap::new(),
+                scope.range(&next, KeyRange::prefix(SECRETS)).await?,
+            ),
             (None, Source::Thread(_)) => {
-                let rows = thread_rows(&scope, &next).await?;
-                let end = rows
-                    .get(STATE)
-                    .map(|value| decode::<AgentState>(value))
-                    .transpose()?
-                    .map_or(0, |state| state.next_seq);
-                history = Some(history_page(&scope, &next, end).await?);
+                let read = ReadScopeCx::at(&scope, &next);
+                let rows = thread_rows(&read).await?;
+                history = Some(history_page(&read, read.event_cursor().await?).await?);
                 row_diffs(BTreeMap::new(), rows)
             }
         };
         let mut integrated = previous.integrated_inbox_proposal;
         let proposals = match source {
-            Source::Catalog => None,
+            Source::Catalog | Source::Secrets => None,
             Source::Thread(_) => Some(
-                self.proposed_message_inputs(&scope, &next, &mut integrated)
+                self.proposed_message_inputs(&scope, &mut integrated)
                     .await?,
             ),
         };
@@ -477,20 +465,20 @@ impl ReadProfile {
             .as_ref()
             .filter(|_| projected.is_verified())
             .ok_or(Error::Projection("thread snapshot is unavailable"))?;
-        history_page(&self.scope(id)?, snapshot, before).await
+        let scope = self.scope(id)?;
+        history_page(&ReadScopeCx::at(&scope, snapshot), before.saturating_sub(1)).await
     }
 
     async fn proposed_message_inputs(
         &self,
         scope: &LocalReader,
-        canonical: &ScopeSnapshot,
         integrated: &mut Option<RefHash>,
     ) -> Result<BTreeMap<Bytes, MessageInput>> {
         let device = self.device_id();
         let Some(head) = scope.refs().get_branch_ref(scope.id(), device).await? else {
             return Ok(BTreeMap::new());
         };
-        let hash = head.hash()?;
+        let hash = head.hash().map_err(StoreError::from)?;
         if *integrated == Some(hash) {
             return Ok(BTreeMap::new());
         }
@@ -499,29 +487,12 @@ impl ReadProfile {
             *integrated = Some(hash);
             return Ok(BTreeMap::new());
         }
-        let base = scope
-            .lowest_common_ancestor(canonical, &proposal)
+        ReadScopeCx::at(scope, &proposal)
+            .read_detached_inbox()
             .await?
-            .ok_or(Error::Projection("inbox proposal has no common base"))?;
-        // Detached writes retain their base's key epoch. Only inbox keys newer than
-        // the base belong to the proposal. Inherited rows may already be consumed.
-        let raw = scope
-            .chunks()
-            .get_batch(&[base.id])
-            .await?
-            .pop()
-            .flatten()
-            .ok_or(StoreError::MissingChunk(base.id))?;
-        let base = Commit::decode(&proposal.crypto().open(ChunkKind::Commit, &base, &raw)?)?;
-        let mut range = KeyRange::prefix(INBOX);
-        range.lower = Excluded(inbox_key(base.hlc, DeviceId([u8::MAX; 32])));
-        let mut inputs = BTreeMap::new();
-        for (key, bytes) in scope.range(&proposal, range).await? {
-            if let Some(input) = MessageInput::from_inbox(decode(&bytes)?) {
-                inputs.insert(key, input);
-            }
-        }
-        Ok(inputs)
+            .into_iter()
+            .filter_map(|signal| MessageInput::from_detached_signal(signal).transpose())
+            .collect()
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<ThreadSummary>> {
@@ -573,8 +544,10 @@ impl ReadProfile {
             match result {
                 Ok(bytes) => return Ok(bytes),
                 Err(Error::Db(siphon_db::DbError::Store(
-                    siphon_store::StoreError::DecryptionFailed
-                    | siphon_store::StoreError::IntegrityMismatch,
+                    StoreError::E2ee(
+                        E2eeError::DecryptionFailed | E2eeError::KeyCommitmentMismatch,
+                    )
+                    | StoreError::IntegrityMismatch,
                 ))) => {
                     last = result.err();
                 }
@@ -609,13 +582,10 @@ impl ReadProfile {
     }
 }
 
-async fn thread_rows(
-    scope: &LocalReader,
-    snapshot: &ScopeSnapshot,
-) -> Result<BTreeMap<Bytes, Bytes>> {
+async fn thread_rows(read: &ReadScopeCx<'_, impl DurableReader>) -> Result<BTreeMap<Bytes, Bytes>> {
     let mut rows = BTreeMap::new();
     for key in [META, STATE] {
-        if let Some(value) = scope.get(snapshot, key).await? {
+        if let Some(value) = read.get(key).await? {
             rows.insert(
                 Bytes::from_static(key),
                 Bytes::copy_from_slice(value.as_ref()),
@@ -623,7 +593,7 @@ async fn thread_rows(
         }
     }
     for prefix in [INBOX, VIEWS, ARTIFACTS] {
-        rows.extend(scope.range(snapshot, KeyRange::prefix(prefix)).await?);
+        rows.extend(read.range(KeyRange::prefix(prefix)).await?);
     }
     Ok(rows)
 }
@@ -633,10 +603,14 @@ async fn loaded_thread_rows(
     snapshot: &ScopeSnapshot,
     first: u64,
 ) -> Result<BTreeMap<Bytes, Bytes>> {
-    let mut rows = thread_rows(scope, snapshot).await?;
-    let mut events = KeyRange::prefix(EVENTS);
-    events.lower = Included(event_key(first));
-    rows.extend(scope.range(snapshot, events).await?);
+    let read = ReadScopeCx::at(scope, snapshot);
+    let mut rows = thread_rows(&read).await?;
+    rows.extend(
+        read.read_events_since(first.saturating_sub(1))
+            .await?
+            .into_iter()
+            .map(|(seq, value)| (event_key(seq), value)),
+    );
     Ok(rows)
 }
 
@@ -652,41 +626,112 @@ fn row_diffs(mut before: BTreeMap<Bytes, Bytes>, after: BTreeMap<Bytes, Bytes>) 
 }
 
 async fn history_page(
-    scope: &LocalReader,
-    snapshot: &ScopeSnapshot,
-    mut before: u64,
+    read: &ReadScopeCx<'_, impl DurableReader>,
+    mut end: u64,
 ) -> Result<HistoryPage> {
-    // Ordered numeric event keys let every page seek directly into a fixed span.
-    let first = before.saturating_sub(HISTORY_EVENT_BUDGET);
+    // Durable cursors start at one. Every page seeks into an inclusive bounded span.
+    let mut first = end.saturating_sub(HISTORY_EVENT_BUDGET - 1).max(1);
     let mut events = BTreeMap::new();
     let mut turns = 0;
-    'page: while before > first {
-        let batch_start = before.saturating_sub(HISTORY_READ_BATCH).max(first);
-        let range = KeyRange {
-            lower: Included(event_key(batch_start)),
-            upper: Excluded(event_key(before)),
-        };
-        let rows = scope.range(snapshot, range).await?;
-        before = batch_start;
-        for (key, value) in rows.into_iter().rev() {
-            let seq = key
-                .strip_prefix(EVENTS)
-                .and_then(|suffix| suffix.try_into().ok())
-                .map(u64::from_be_bytes)
-                .ok_or(Error::Projection("invalid history event key"))?;
+    'page: while end >= first {
+        let batch_start = end.saturating_sub(HISTORY_READ_BATCH - 1).max(first);
+        let rows = read.read_events_range(batch_start..=end).await?;
+        end = batch_start - 1;
+        for (seq, value) in rows.into_iter().rev() {
             let event = decode(&value)?;
             if matches!(event, ThreadEvent::UserMessage { .. }) {
                 turns += 1;
             }
             events.insert(seq, Arc::new(event));
             if turns == HISTORY_TURNS {
-                before = seq;
+                first = seq;
                 break 'page;
             }
         }
     }
     Ok(HistoryPage {
-        before: (before > 0).then_some(before),
+        before: (first > 1).then_some(first),
         events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use octoii_core::{agent::UserMessage, schema::encode};
+    use siphon_db::{InlineWorkPool, Scope, ScopeConfig};
+    use siphon_durable::{TurnCommit, claim_and_commit_turn};
+    use siphon_store::{
+        CipherSuite, Codec, EncryptedChunkAccess, MemStore, Padding, Permission, ScopeKey,
+        StaticMembership,
+    };
+    use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn history_pages_cap_event_reads_and_finish_at_cursor_one() {
+        let scope_id = ScopeId([3; 16]);
+        let signer = SigningKey::from_bytes(&[5; 32]);
+        let device = DeviceId(signer.verifying_key().to_bytes());
+        let mut membership = StaticMembership::new();
+        membership.insert_scope_key(scope_id, 0, ScopeKey([7; 32]));
+        membership.set_permissions(
+            scope_id,
+            device,
+            [Permission::Write, Permission::AcquireLease],
+        );
+        let membership = Arc::new(membership);
+        let chunks = Arc::new(MemStore::new());
+        let reader = ScopeReader::new(
+            EncryptedChunkAccess::new(
+                Arc::clone(&chunks),
+                Arc::clone(&membership),
+                CipherSuite::XChaCha20Poly1305,
+                Codec::None,
+                Padding::None,
+            ),
+            chunks,
+            membership,
+            ScopeConfig::new(scope_id),
+            Arc::new(NodeCache::new(32 * 1024)),
+        );
+        let scope = Scope::new(reader, signer, InlineWorkPool);
+        let message = encode(&ThreadEvent::from(UserMessage {
+            parts: Vec::new(),
+            active_view: None,
+            sender_device: device,
+        }))
+        .unwrap();
+        let tool_event = encode(&ThreadEvent::ThreadSignal(serde_json::Value::Null)).unwrap();
+        let end = HISTORY_TURNS as u64 + HISTORY_EVENT_BUDGET;
+        let mut event_appends = vec![message; HISTORY_TURNS];
+        event_appends.extend(vec![tool_event; HISTORY_EVENT_BUDGET as usize]);
+        claim_and_commit_turn(
+            &scope,
+            scope.begin().await.unwrap(),
+            1,
+            NonZeroU64::MIN,
+            TurnCommit {
+                event_appends,
+                ..TurnCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let read = ReadScopeCx::at(scope.reader(), &snapshot);
+        assert_eq!(read.event_cursor().await.unwrap(), end);
+        let page = history_page(&read, end).await.unwrap();
+        let before = page.before.unwrap();
+        assert_eq!(before, HISTORY_TURNS as u64 + 1);
+        assert_eq!(page.events.len(), HISTORY_EVENT_BUDGET as usize);
+        assert_eq!(page.events.first_key_value().unwrap().0, &before);
+        assert_eq!(page.events.last_key_value().unwrap().0, &end);
+
+        let oldest = history_page(&read, before - 1).await.unwrap();
+        assert_eq!(oldest.before, None);
+        assert_eq!(oldest.events.len(), HISTORY_TURNS);
+        assert_eq!(oldest.events.first_key_value().unwrap().0, &1);
+    }
 }

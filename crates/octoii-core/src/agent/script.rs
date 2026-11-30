@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
-use siphon_durable::Directive;
+use siphon_durable::{Directive, DurableScope};
 
 use super::AgentError;
 use super::state::*;
@@ -26,8 +26,8 @@ pub(super) fn script_parent(call_id: &str) -> Option<&str> {
     (suffix == id.to_string()).then_some(outer_id)
 }
 
-impl Transition<'_> {
-    pub(super) fn suspend_script(
+impl<S: DurableScope> Transition<'_, '_, S> {
+    pub(super) async fn suspend_script(
         &mut self,
         outer: ToolEffectInput,
         yielded: ScriptYield,
@@ -40,8 +40,9 @@ impl Transition<'_> {
                 outer.call.id,
                 outer.call.name,
                 "a script tool cannot start a nested checkpoint".into(),
-            ))?;
-            return self.advance_tools();
+            ))
+            .await?;
+            return self.advance_tools().await;
         }
 
         let outer_id = outer.call.id.clone();
@@ -54,13 +55,13 @@ impl Transition<'_> {
                 last_call_id.is_some_and(|last| call.id <= last) || !ids.insert(call.id)
             })
         {
-            return self.fail_script(outer, "invalid script call batch");
+            return self.fail_script(outer, "invalid script call batch").await;
         }
 
         match (active, yielded.checkpoint) {
             (None, Some(checkpoint)) if checkpoint.batches.is_empty() => {
                 let encoded = encode(&checkpoint)?;
-                self.tx.put(script_key(&outer_id), encoded);
+                self.cx.put(script_key(&outer_id), encoded);
                 self.state.active_scripts.insert(
                     outer_id.clone(),
                     ScriptSlot {
@@ -73,7 +74,11 @@ impl Transition<'_> {
                 );
             }
             (Some(slot), None) if slot.pending.is_empty() && slot.pending_batch.is_empty() => {}
-            _ => return self.fail_script(outer, "invalid script checkpoint transition"),
+            _ => {
+                return self
+                    .fail_script(outer, "invalid script checkpoint transition")
+                    .await;
+            }
         }
 
         let slot = self
@@ -99,9 +104,11 @@ impl Transition<'_> {
             self.append(ThreadEvent::ScriptToolCall {
                 outer_call_id: outer_id.clone(),
                 call: call.clone(),
-            })?;
+            })
+            .await?;
         }
         self.route_calls(calls, Invocation::Script, policies, bounds, grants)
+            .await
     }
 
     pub(super) fn note_script_completion(&mut self, call_id: &str, completed_ms: i64) {
@@ -113,7 +120,10 @@ impl Transition<'_> {
         }
     }
 
-    pub(super) fn record_tool_result(&mut self, event: ThreadEvent) -> Result<(), AgentError> {
+    pub(super) async fn record_tool_result(
+        &mut self,
+        event: ThreadEvent,
+    ) -> Result<(), AgentError> {
         if let ThreadEvent::ToolResult {
             call_id,
             output,
@@ -124,48 +134,40 @@ impl Transition<'_> {
             && let Some(slot) = self.state.active_scripts.get_mut(outer_id)
             && let Some(id) = slot.pending.remove(call_id)
         {
-            slot.pending_batch.push(SettledCall {
-                call_id: id,
-                result_seq: self.state.next_seq,
-            });
             if slot.pending.is_empty() {
                 self.ready_scripts.push(outer_id.to_owned());
             }
-            self.append(ThreadEvent::ScriptToolResult {
-                outer_call_id: outer_id.to_owned(),
-                call_id: call_id.clone(),
-                output: output.clone(),
-                is_error: *is_error,
-            })?;
+            let result_seq = self
+                .cx
+                .emit(encode(&ThreadEvent::ScriptToolResult {
+                    outer_call_id: outer_id.to_owned(),
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                    is_error: *is_error,
+                })?)
+                .await?;
+            slot.pending_batch.push(SettledCall {
+                call_id: id,
+                result_seq,
+            });
         } else {
-            self.append(event)?;
+            self.append(event).await?;
         }
         Ok(())
     }
 
-    pub(super) fn queue_script_resumes(&mut self) -> Result<(), AgentError> {
-        if self.ready_scripts.is_empty() {
-            return Ok(());
-        }
-        let scope_id = self
-            .tx
-            .snapshot()
-            .head()
-            .ok_or(AgentError::Invalid("script resume requires a thread head"))?
-            .scope_id;
-        // The signal supplies the key to prefetch in Siphon's next transaction.
-        // It is queued atomically with the last settlement and can survive lease handoff.
+    pub(super) fn queue_script_resumes(&mut self) {
+        // Resume is queued atomically with the last settlement and survives lease handoff.
         for outer_id in self.ready_scripts.drain(..) {
-            self.directives.push(Directive::SendSignal {
-                target: scope_id,
+            self.cx.directive(Directive::SendSignal {
+                target: self.scope_id,
                 topic: Bytes::from_static(SCRIPT_RESUME_TOPIC),
                 payload: Bytes::from(outer_id),
             });
         }
-        Ok(())
     }
 
-    pub(super) fn resume_script(&mut self, outer_id: &str) -> Result<(), AgentError> {
+    pub(super) async fn resume_script(&mut self, outer_id: &str) -> Result<(), AgentError> {
         let Some(slot) = self
             .state
             .active_scripts
@@ -176,8 +178,8 @@ impl Transition<'_> {
         };
         let outer = slot.outer.clone();
         let key = script_key(outer_id);
-        let Some(mut checkpoint) = get::<ScriptCheckpoint>(self.tx, &key)? else {
-            return self.fail_script(outer, "script checkpoint missing");
+        let Some(mut checkpoint) = get::<ScriptCheckpoint>(self.cx, &key).await? else {
+            return self.fail_script(outer, "script checkpoint missing").await;
         };
         checkpoint.batches.push(SettledBatch {
             time_ms: slot.now_ms,
@@ -185,23 +187,30 @@ impl Transition<'_> {
         });
         let encoded = encode(&checkpoint)?;
         if encoded.len() > MAX_CHECKPOINT_BYTES {
-            return self.fail_script(outer, "execute exhausted its durable checkpoint budget");
+            return self
+                .fail_script(outer, "execute exhausted its durable checkpoint budget")
+                .await;
         }
 
-        self.tx.put(key, encoded);
-        self.schedule_tools(vec![outer])?;
-        self.advance_tools()
+        self.cx.put(key, encoded);
+        self.schedule_tools(vec![outer]).await?;
+        self.advance_tools().await
     }
 
-    fn fail_script(&mut self, outer: ToolEffectInput, summary: &str) -> Result<(), AgentError> {
+    async fn fail_script(
+        &mut self,
+        outer: ToolEffectInput,
+        summary: &str,
+    ) -> Result<(), AgentError> {
         self.close_script(&outer.call.id);
-        self.record_tool_result(failed_tool(outer.call.id, outer.call.name, summary.into()))?;
-        self.advance_tools()
+        self.record_tool_result(failed_tool(outer.call.id, outer.call.name, summary.into()))
+            .await?;
+        self.advance_tools().await
     }
 
     pub(super) fn close_script(&mut self, outer_id: &str) {
         if self.state.active_scripts.remove(outer_id).is_some() {
-            self.tx.delete(script_key(outer_id));
+            self.cx.delete(script_key(outer_id));
         }
     }
 }

@@ -4,18 +4,20 @@ use bytes::Bytes;
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
     agent::{
-        AgentPhase, AgentState, ApprovalRequest, InboxItem, QueuedMessage, QueuedMessageAction,
-        ThreadEvent, UserMessage, WatchRecord,
+        AgentPhase, AgentState, ApprovalRequest, INBOX_TOPIC, InboxItem, QueuedMessage,
+        QueuedMessageAction, ThreadEvent, UserMessage, WatchRecord,
     },
     catalog::{
-        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, SECRETS, THREADS,
-        ThreadSummary, WORKSPACES, WorkspaceSpec,
+        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, THREADS, ThreadSummary,
+        WORKSPACES, WorkspaceSpec,
     },
     schema::{EVENTS, INBOX, META, STATE, ThreadMeta, WatchId, decode},
+    secrets::SECRETS,
     view::{ArtifactManifest, DurableView},
 };
 use serde::{Deserialize, Serialize};
 use siphon_db::{DerivedIndex, GcsParams, KeyDiff};
+use siphon_durable::RoutedSignal;
 use siphon_store::DeviceId;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -46,6 +48,7 @@ pub enum PeerRoute {
     Direct,
     Ice,
     Relay,
+    Custom(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +104,7 @@ pub(crate) enum MessageInput {
 }
 
 impl MessageInput {
-    pub(crate) fn from_inbox(item: InboxItem) -> Option<Self> {
+    fn from_inbox(item: InboxItem) -> Option<Self> {
         match item {
             InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => {
                 Some(Self::Waiting(message))
@@ -110,15 +113,22 @@ impl MessageInput {
             _ => None,
         }
     }
+
+    pub(crate) fn from_detached_signal(signal: RoutedSignal) -> Result<Option<(Bytes, Self)>> {
+        if signal.topic.as_ref() != INBOX_TOPIC {
+            return Ok(None);
+        }
+        Ok(Self::from_inbox(decode(&signal.payload)?)
+            .map(|input| (Bytes::copy_from_slice(&signal.id.0), input)))
+    }
 }
 
 impl MessageInputProjection {
     fn messages(&self) -> (Vec<QueuedMessage>, Vec<PendingInboxMessage>) {
         let mut queued = self.queued.clone();
         let mut pending = Vec::new();
-        let mut actions: BTreeMap<_, _> = self.proposals.iter().collect();
-        actions.extend(&self.inbox);
-        for (key, action) in actions {
+        // Pending local actions overlay the canonical inbox in native signal order.
+        for (key, action) in self.inbox.iter().chain(&self.proposals) {
             match action {
                 MessageInput::Waiting(message) => pending.push(PendingInboxMessage {
                     key: key.clone(),
@@ -144,6 +154,7 @@ pub struct Projection {
 #[derive(Clone, Debug)]
 pub enum Source {
     Catalog,
+    Secrets,
     Thread(String),
 }
 
@@ -301,6 +312,27 @@ impl ReactiveStore {
                 projection.catalog = catalog;
                 Ok(true)
             }
+            Source::Secrets => {
+                let mut names = projection.catalog.secret_names.clone();
+                for diff in diffs {
+                    let (key, value) = split_diff(diff);
+                    let Some(name) = key.strip_prefix(SECRETS) else {
+                        continue;
+                    };
+                    let name = str::from_utf8(name)
+                        .map_err(|_| Error::InvalidService("secret name is not UTF-8"))?;
+                    if value.is_some() {
+                        names.insert(name.into());
+                    } else {
+                        names.remove(name);
+                    }
+                }
+                if names == projection.catalog.secret_names {
+                    return Ok(false);
+                }
+                Arc::make_mut(&mut Arc::make_mut(projection).catalog).secret_names = names;
+                Ok(true)
+            }
             Source::Thread(id) => {
                 let current = projection.threads.get(id);
                 let history_before = match &initial_history {
@@ -428,7 +460,7 @@ fn catalog_index() -> SearchIndex {
 
 fn is_catalog_key(key: &[u8]) -> bool {
     key == PREFS
-        || [THREADS, DEVICES, WORKSPACES, SECRETS, MCP]
+        || [THREADS, DEVICES, WORKSPACES, MCP]
             .iter()
             .any(|prefix| key.starts_with(prefix))
 }
@@ -452,14 +484,6 @@ impl CatalogProjection {
                 change_record(&mut self.devices, id, value)?;
             } else if let Some(id) = key.strip_prefix(WORKSPACES) {
                 change_record(&mut self.workspaces, id, value)?;
-            } else if let Some(name) = key.strip_prefix(SECRETS) {
-                let name = str::from_utf8(name)
-                    .map_err(|_| Error::InvalidService("secret name is not UTF-8"))?;
-                if value.is_some() {
-                    self.secret_names.insert(name.into());
-                } else {
-                    self.secret_names.remove(name);
-                }
             } else if let Some(name) = key.strip_prefix(MCP) {
                 let name = str::from_utf8(name)
                     .map_err(|_| Error::InvalidService("MCP name is not UTF-8"))?;
@@ -648,12 +672,44 @@ mod tests {
         schema::{Audience, encode, event_key, view_key},
         view::{ViewPayload, ViewTarget},
     };
+    use siphon_durable::SignalId;
+    use siphon_store::ScopeId;
 
     fn put(key: impl Into<Bytes>, record: &impl serde::Serialize) -> KeyDiff {
         KeyDiff::Put {
             key: key.into(),
             value: encode(record).unwrap(),
         }
+    }
+
+    #[test]
+    fn secret_names_follow_the_secrets_scope() {
+        use octoii_core::secrets::secret_key;
+
+        let store = ReactiveStore::default();
+        let key = secret_key("provider");
+        let diff = put(key.clone(), &"first value");
+        store
+            .durable(&Source::Catalog, std::slice::from_ref(&diff))
+            .unwrap();
+        assert!(store.snapshot().catalog.secret_names.is_empty());
+
+        store.durable(&Source::Secrets, &[diff]).unwrap();
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.catalog.secret_names,
+            BTreeSet::from(["provider".into()])
+        );
+
+        store
+            .durable(&Source::Secrets, &[put(key.clone(), &"second value")])
+            .unwrap();
+        assert!(Arc::ptr_eq(&store.snapshot(), &snapshot));
+
+        store
+            .durable(&Source::Secrets, &[KeyDiff::Delete { key }])
+            .unwrap();
+        assert!(store.snapshot().catalog.secret_names.is_empty());
     }
 
     #[test]
@@ -667,7 +723,7 @@ mod tests {
             sender_device: siphon_store::DeviceId([1; 32]),
         };
         let add = Bytes::from_static(b"inbox/a");
-        let edit = Bytes::from_static(b"inbox/b");
+        let edit = Bytes::from_static(&[1; 16]);
         let pending = InboxItem::QueuedMessage(QueuedMessageAction::Add(QueuedMessage {
             id,
             message: message("initial"),
@@ -713,10 +769,9 @@ mod tests {
     }
 
     #[test]
-    fn inbox_message_keeps_its_identity_through_proposal_merge_and_consumption() {
+    fn detached_inbox_projects_product_messages_until_acknowledged() {
         let store = ReactiveStore::default();
         let source = Source::Thread("thread".into());
-        let key = Bytes::from_static(b"inbox/a");
         let message = UserMessage {
             parts: vec![MessagePart::Content(InputContent::text(
                 "waiting for my host",
@@ -724,30 +779,39 @@ mod tests {
             active_view: None,
             sender_device: siphon_store::DeviceId([1; 32]),
         };
-        let proposals = || [(key.clone(), MessageInput::Waiting(message.clone()))].into();
+        let signal = RoutedSignal {
+            id: SignalId([11; 16]),
+            target: ScopeId([5; 16]),
+            topic: Bytes::from_static(INBOX_TOPIC),
+            payload: encode(&InboxItem::Steer(message.clone())).unwrap(),
+        };
+        assert!(
+            MessageInput::from_detached_signal(RoutedSignal {
+                topic: Bytes::from_static(b"thread.signal"),
+                payload: Bytes::from_static(b"arbitrary signal bytes"),
+                ..signal.clone()
+            })
+            .unwrap()
+            .is_none()
+        );
+        let (key, input) = MessageInput::from_detached_signal(signal).unwrap().unwrap();
+        assert_eq!(key.as_ref(), &[11; 16]);
+        let proposals = BTreeMap::from([(key.clone(), input)]);
         store
-            .project_durable(&source, &[], Some(proposals()), None)
+            .project_durable(&source, &[], Some(proposals.clone()), None)
             .unwrap();
         let pending = Arc::clone(&store.snapshot().threads["thread"].pending_inbox_messages);
-        assert_eq!(
-            pending.as_slice(),
-            [PendingInboxMessage {
-                key: key.clone(),
-                message: message.clone()
-            }]
-        );
-        let canonical = put(key.clone(), &InboxItem::Steer(message.clone()));
+        assert_eq!(pending.as_slice(), [PendingInboxMessage { key, message }]);
         store
-            .project_durable(&source, &[canonical], Some(proposals()), None)
-            .unwrap();
-        store
-            .project_durable(&source, &[], Some(BTreeMap::new()), None)
+            .project_durable(&source, &[], Some(proposals), None)
             .unwrap();
         assert!(Arc::ptr_eq(
             &pending,
             &store.snapshot().threads["thread"].pending_inbox_messages
         ));
-        store.durable(&source, &[KeyDiff::Delete { key }]).unwrap();
+        store
+            .project_durable(&source, &[], Some(BTreeMap::new()), None)
+            .unwrap();
         assert!(
             store.snapshot().threads["thread"]
                 .pending_inbox_messages

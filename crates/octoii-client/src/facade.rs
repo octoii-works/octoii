@@ -7,7 +7,7 @@ use std::{future::Future, path::PathBuf, pin::Pin, rc::Rc, sync::Arc};
 use futures_util::Stream;
 use octoii_core::{
     agent::{
-        ApprovalResolution, InboxItem, QueuedMessage, QueuedMessageAction, QueuedMessageId,
+        ApprovalIntent, InboxItem, QueuedMessage, QueuedMessageAction, QueuedMessageId,
         UserMessage, ViewVisibility, WatchControl, WatchDirective, WatchRecord, WatchTrigger,
     },
     catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
@@ -214,6 +214,15 @@ impl RuntimeHandle {
         let thread = thread.to_owned();
         self.invoke(move |connection| async move { connection.delete_thread(&thread).await })
             .await
+    }
+
+    /// Restore the content and model context from before the selected turn.
+    pub async fn revert_thread_checkpoint(&self, thread: &str, turn_id: u64) -> Result<()> {
+        self.ack(RuntimeOp::RevertThreadCheckpoint {
+            thread: thread.into(),
+            turn_id,
+        })
+        .await
     }
 
     pub async fn configure_thread(&self, thread: &str, model: String, mode: Mode) -> Result<()> {
@@ -501,10 +510,27 @@ impl RuntimeHandle {
     pub async fn resolve_approval(
         &self,
         thread: &str,
-        resolution: ApprovalResolution,
+        intent: ApprovalIntent,
     ) -> Result<TurnOutcome> {
-        self.turn(thread, InboxItem::ResolveApproval(resolution))
+        let thread = thread.to_owned();
+        let op = RuntimeOp::ResolveApproval {
+            thread: thread.clone(),
+            intent,
+            options: self.turn_options.clone(),
+        };
+        self.invoke(move |connection| async move { connection.turn(&thread, op).await })
             .await
+    }
+
+    pub async fn queue_approval(&self, thread: &str, intent: ApprovalIntent) -> Result<()> {
+        let thread = thread.to_owned();
+        let op = RuntimeOp::QueueApproval {
+            thread: thread.clone(),
+            intent,
+        };
+        self.invoke(move |connection| async move { connection.turn(&thread, op).await })
+            .await?;
+        Ok(())
     }
 
     pub async fn set_view_visibility(

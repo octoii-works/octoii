@@ -1,19 +1,31 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::{self, Write as _};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use octoii_tunnel::ProtocolHandler;
-use siphon_sandbox::{LocalExecutor, LocalProcess, LocalPtyControl, LocalPtyReader};
+use octoii_runtime::remote_exec::{
+    HANDSHAKE_ID, MAX_WORKSPACE_ID_LEN, frame_error, framed, io_timeout, read_frame,
+    validate_workspace_id,
+};
+use octoii_tunnel::{FramedStream, ProtocolHandler, RecvStream, SendStream, Session};
+use siphon_sandbox::remote::{
+    RemoteError, RemoteFrame, RemoteOutput, RemoteRequest, RemoteResponse,
+};
+use siphon_sandbox::{
+    ChildProcess, Executor, LocalExecutor, LocalProcess, LocalPtyControl, LocalPtyReader,
+    ProcessExit, ProcessIdentity, PtyControl, PtyReader, Result, SandboxError,
+};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio::task::JoinSet;
-
-use super::*;
+use tokio::{runtime::Handle, task::JoinSet};
 
 const MAX_PROCESSES: usize = 64;
 const MAX_WORKSPACE_STREAMS: usize = 64;
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Resolves a registered workspace ID into its local, sandboxed executor.
-pub trait WorkspaceResolver: Send + Sync + 'static {
+pub(crate) trait WorkspaceResolver: Send + Sync + 'static {
     fn resolve<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Result<LocalExecutor>>;
 }
 
@@ -21,13 +33,13 @@ pub trait WorkspaceResolver: Send + Sync + 'static {
 ///
 /// A stream starts with a framed UTF-8 workspace ID. The host acknowledges it
 /// with response ID zero, then handles one execution request at a time.
-pub struct RemoteExecHandler {
+pub(crate) struct RemoteExecHandler {
     resolver: Arc<dyn WorkspaceResolver>,
     capacity: Arc<Semaphore>,
 }
 
 impl RemoteExecHandler {
-    pub fn new(resolver: impl WorkspaceResolver) -> Self {
+    pub(crate) fn new(resolver: impl WorkspaceResolver) -> Self {
         Self {
             resolver: Arc::new(resolver),
             capacity: Arc::new(Semaphore::new(MAX_WORKSPACE_STREAMS)),
@@ -139,7 +151,7 @@ async fn send_response(stream: &mut FramedStream, id: u64, response: RemoteRespo
         }
         .encode()
     })?;
-    io_timeout(async { stream.send(&wire).await.map_err(frame_error) }).await
+    io_timeout(async { stream.send(wire).await.map_err(frame_error) }).await
 }
 
 type ProcessKey = (u32, u64);
@@ -165,7 +177,7 @@ impl Process {
         match self {
             Self::Pty(_, pty) => Ok(pty),
             Self::Command(_) => Err(SandboxError::Unsupported(
-                "piped command I/O is unavailable in Siphon v0.0.3",
+                "piped command I/O is unavailable",
             )),
         }
     }
@@ -307,7 +319,7 @@ impl ProcessSession {
                 Ok(RemoteResponse::Output(output.into()))
             }
             RemoteRequest::ReadOutput { .. } | RemoteRequest::CloseInput(_) => Err(
-                SandboxError::Unsupported("piped command I/O is unavailable in Siphon v0.0.3"),
+                SandboxError::Unsupported("piped command I/O is unavailable"),
             ),
             RemoteRequest::WriteInput { process, bytes } => {
                 let count = self.process(process)?.pty()?.write(&bytes)?;
@@ -344,6 +356,12 @@ impl ProcessSession {
                 self.process(process)?.pty()?.resize(size)?;
                 Ok(RemoteResponse::Ack)
             }
+            RemoteRequest::StartManaged { .. }
+            | RemoteRequest::Attach { .. }
+            | RemoteRequest::Poll { .. }
+            | RemoteRequest::Reap { .. } => Err(SandboxError::Unsupported(
+                "managed execution requires a leased scope",
+            )),
         }
     }
 
@@ -370,18 +388,23 @@ impl ProcessSession {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use bytes::Bytes;
     use ed25519_dalek::SigningKey;
-    use octoii_tunnel::{Keypair, Router, Via};
-    use siphon_sandbox::{PathPolicy, PlatformSandbox};
+    use octoii_runtime::{
+        EXEC_ALPN,
+        remote_exec::{RemoteExecutor, RosterAuthorizer},
+    };
+    use octoii_tunnel::{Keypair, Router, Tunnel, Via};
+    use siphon_sandbox::{CommandSpec, PathPolicy, PlatformSandbox, PtySize};
     use siphon_store::{DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode};
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::RosterAuthorizer;
 
     const WORKSPACE: &str = "registered-workspace";
     const SIZE: PtySize = PtySize { rows: 20, cols: 80 };
@@ -406,7 +429,7 @@ mod tests {
         host: Tunnel,
         client: Tunnel,
         authority: SigningKey,
-        roster: DeviceRoster,
+        roster_history: Vec<DeviceRoster>,
         authorizer: RosterAuthorizer,
         server: JoinHandle<()>,
     }
@@ -418,21 +441,30 @@ mod tests {
             let authority = SigningKey::from_bytes(&[9; 32]);
             let host_key = Keypair::from_bytes([3; 32]);
             let client_key = Keypair::from_bytes([4; 32]);
-            let mut roster = DeviceRoster::new(ScopeId([1; 16]), 1, 1, ScopeKeyMode::Enveloped);
+            let mut roster = DeviceRoster::new(ScopeId([1; 16]), 0, 1, ScopeKeyMode::Enveloped);
             for key in [&host_key, &client_key] {
                 roster.devices.insert(
-                    DeviceId(*key.peer_id().as_bytes()),
+                    DeviceId(key.peer_id().to_bytes()),
                     RosterDevice {
                         agreement_key: [6; 32],
                         permissions: [Permission::Read, Permission::Write].into(),
                     },
                 );
             }
+            let reader = Keypair::from_bytes([6; 32]);
+            roster.devices.insert(
+                DeviceId(reader.peer_id().to_bytes()),
+                RosterDevice {
+                    agreement_key: [7; 32],
+                    permissions: [Permission::Read].into(),
+                },
+            );
             roster.sign(&authority).unwrap();
+            let roster_history = vec![roster];
             let authorizer =
-                RosterAuthorizer::new(authority.verifying_key(), roster.clone()).unwrap();
+                RosterAuthorizer::new(authority.verifying_key(), roster_history.clone()).unwrap();
             let router = Router::builder()
-                .authorizer(authorizer.clone())
+                .admission_policy(authorizer.clone())
                 .route(EXEC_ALPN, RemoteExecHandler::new(Workspace(root.clone())))
                 .build();
             let host = Tunnel::builder(host_key)
@@ -454,7 +486,7 @@ mod tests {
                 host,
                 client,
                 authority,
-                roster,
+                roster_history,
                 authorizer,
                 server,
             }
@@ -476,14 +508,17 @@ mod tests {
         }
 
         fn revoke_client(&mut self) {
-            self.roster.revision += 1;
-            self.roster.key_epoch += 1;
-            self.roster
+            let mut roster = self.roster_history.last().unwrap().clone();
+            roster.prev_roster_id = Some(roster.id().unwrap());
+            roster.revision += 1;
+            roster.key_epoch += 1;
+            roster
                 .devices
-                .remove(&DeviceId(*self.client.peer_id().as_bytes()));
-            self.roster.sign(&self.authority).unwrap();
+                .remove(&DeviceId(self.client.peer_id().to_bytes()));
+            roster.sign(&self.authority).unwrap();
+            self.roster_history.push(roster);
             self.authorizer
-                .refresh(&self.host, self.roster.clone())
+                .refresh(&self.host, self.roster_history.clone())
                 .unwrap();
         }
 
@@ -580,7 +615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unknown_workspace_and_unlisted_peer() {
+    async fn rejects_unknown_workspace_and_peers_without_write_permission() {
         let fixture = Fixture::new().await;
         let error = RemoteExecutor::connect_tunnel(
             &fixture.client,
@@ -592,18 +627,27 @@ mod tests {
             matches!(error, Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
         );
 
-        let outsider = Tunnel::builder(Keypair::from_bytes([5; 32]))
-            .without_ice()
-            .bind()
-            .await
-            .unwrap();
-        assert!(
-            RemoteExecutor::connect_tunnel(&outsider, fixture.host.addr(), WORKSPACE)
+        for seed in [[5; 32], [6; 32]] {
+            let peer = Tunnel::builder(Keypair::from_bytes(seed))
+                .without_ice()
+                .bind()
                 .await
-                .is_err()
-        );
-        outsider.close().await;
+                .unwrap();
+            assert!(
+                RemoteExecutor::connect_tunnel(&peer, fixture.host.addr(), WORKSPACE)
+                    .await
+                    .is_err()
+            );
+            peer.close().await;
+        }
         fixture.close().await;
+    }
+
+    async fn read_response(stream: &mut FramedStream, expected: u64) -> Result<RemoteResponse> {
+        match read_frame(stream).await? {
+            Some(RemoteFrame::Response { id, response }) if id == expected => Ok(response),
+            _ => Err(SandboxError::Invalid("missing or mismatched response")),
+        }
     }
 
     #[tokio::test]
@@ -630,7 +674,7 @@ mod tests {
 
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
-        stream.send(&[0xff]).await.unwrap();
+        stream.send(Bytes::from_static(&[0xff])).await.unwrap();
         assert!(matches!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
             RemoteResponse::Error(RemoteError::Invalid(_))
@@ -638,7 +682,10 @@ mod tests {
 
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
-        stream.send(WORKSPACE.as_bytes()).await.unwrap();
+        stream
+            .send(Bytes::from_static(WORKSPACE.as_bytes()))
+            .await
+            .unwrap();
         assert_eq!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
             RemoteResponse::Ack
@@ -652,12 +699,12 @@ mod tests {
         }
         .encode()
         .unwrap();
-        stream.send(&request).await.unwrap();
+        stream.send(request.clone()).await.unwrap();
         assert_eq!(
             read_response(&mut stream, 1).await.unwrap(),
             RemoteResponse::Paths(Vec::new())
         );
-        stream.send(&request).await.unwrap();
+        stream.send(request).await.unwrap();
         assert!(io_timeout(read_response(&mut stream, 1)).await.is_err());
         fixture.close().await;
     }
@@ -691,17 +738,41 @@ mod tests {
     async fn cancels_in_flight_wait_and_reaps_the_workspace() {
         let fixture = Fixture::new().await;
         let executor = fixture.executor().await;
-        let child = executor
-            .spawn_cmd(fixture.shell("exec /bin/sleep 60"))
+        let session = executor.session();
+        let (send, recv) = session.open_bi().await.unwrap();
+        let mut stream = framed(send, recv).unwrap();
+        stream
+            .send(Bytes::from_static(WORKSPACE.as_bytes()))
             .await
             .unwrap();
-        let id = child.identity();
-        let mut wait = Box::pin(executor.request(RemoteRequest::Wait(id)));
-        assert!(timeout(Duration::from_millis(50), &mut wait).await.is_err());
-
-        drop(wait);
-        assert!(!executor.is_connected());
-        assert_reaped(id.pid).await;
+        assert_eq!(
+            read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
+            RemoteResponse::Ack
+        );
+        let request = RemoteFrame::Request {
+            id: 1,
+            request: RemoteRequest::SpawnCmd(fixture.shell("exec /bin/sleep 60")),
+        }
+        .encode()
+        .unwrap();
+        stream.send(request).await.unwrap();
+        let RemoteResponse::Started(waited) = read_response(&mut stream, 1).await.unwrap() else {
+            panic!("expected a process");
+        };
+        let request = RemoteFrame::Request {
+            id: 2,
+            request: RemoteRequest::Wait(waited),
+        }
+        .encode()
+        .unwrap();
+        stream.send(request).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), read_response(&mut stream, 2))
+                .await
+                .is_err()
+        );
+        drop(stream);
+        assert_reaped(waited.pid).await;
         fixture.close().await;
     }
 

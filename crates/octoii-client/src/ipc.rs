@@ -10,7 +10,7 @@ use std::{
 };
 
 use octoii_core::{
-    agent::InboxItem,
+    agent::{ApprovalIntent, InboxItem},
     catalog::McpConfig,
     llm::ReasoningEffort,
     permissions::Mode,
@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +118,19 @@ pub enum RuntimeOp {
     SetModelDefaults {
         model: String,
         reasoning: Option<ReasoningEffort>,
+    },
+    ResolveApproval {
+        thread: String,
+        intent: ApprovalIntent,
+        options: TurnOptions,
+    },
+    QueueApproval {
+        thread: String,
+        intent: ApprovalIntent,
+    },
+    RevertThreadCheckpoint {
+        thread: String,
+        turn_id: u64,
     },
 }
 
@@ -262,8 +275,8 @@ mod tests {
     use crate::reactive::PeerRoute;
     use octoii_core::{
         agent::{
-            InboxSignal, MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId,
-            UserMessage,
+            ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResolution, InboxSignal,
+            MessagePart, QueuedMessage, QueuedMessageAction, QueuedMessageId, UserMessage,
         },
         catalog::McpTransport,
         llm::{FileRef, InputContent},
@@ -279,6 +292,48 @@ mod tests {
         let (sent, received) = tokio::join!(write_frame(&mut writer, &message), received);
         sent.unwrap();
         received
+    }
+
+    #[tokio::test]
+    async fn roundtrips_the_local_approval_intent() {
+        let request = ApprovalRequest {
+            id: "approval-0".into(),
+            kind: ApprovalKind::Question {
+                call_id: "call".into(),
+                tool_name: "ask".into(),
+                prompt: "Continue?".into(),
+            },
+            review_reason: None,
+        };
+        let intent = ApprovalIntent::new(
+            &request,
+            ApprovalResolution {
+                id: request.id.clone(),
+                decision: ApprovalDecision::Approve,
+                answer: Some("yes".into()),
+            },
+        )
+        .unwrap();
+        let expected = to_value(&intent).unwrap();
+        let RuntimeOp::ResolveApproval {
+            thread,
+            intent,
+            options,
+        } = roundtrip(RuntimeOp::ResolveApproval {
+            thread: "thread".into(),
+            intent,
+            options: TurnOptions {
+                hub: None,
+                reviewer_model: Some("test/reviewer".into()),
+            },
+        })
+        .await
+        else {
+            panic!("expected a local approval");
+        };
+        assert_eq!(thread, "thread");
+        assert_eq!(to_value(&intent).unwrap(), expected);
+        assert_eq!(options.reviewer_model.as_deref(), Some("test/reviewer"));
     }
 
     #[tokio::test]

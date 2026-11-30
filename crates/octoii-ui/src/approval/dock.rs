@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
 use octara::prelude::*;
 use octara_icons as icons;
@@ -6,7 +6,10 @@ use octara_kit::{
     ButtonVariant, PopupOptions, Size, button, parts::button_part, popover, text_area, text_field,
 };
 use octara_markdown::markdown;
-use octoii_core::agent::{ApprovalDecision, ApprovalKind, ApprovalRequest, ToolEffectInput};
+use octoii_core::agent::{
+    ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ApprovalResolution,
+    ToolEffectInput,
+};
 
 use super::{
     RequestKey, answer_text, arguments_json, can_always, nonblank_argument, shortcut_decision,
@@ -28,18 +31,22 @@ pub(crate) fn ask_dock(
     thread: &str,
     request: ApprovalRequest,
 ) -> El {
+    let request = Rc::new(request);
     let approval = Approval {
         app,
         key: RequestKey {
             thread: thread.to_owned(),
-            request: request.id,
+            request: request.id.clone(),
         },
+        request: Rc::clone(&request),
         text: b.signal(String::new()),
         submitting: b.signal(false),
     };
-    match request.kind {
-        ApprovalKind::Question { prompt, .. } => question(b, approval, &prompt),
-        ApprovalKind::ToolCalls(calls) => permission(b, approval, &calls, request.review_reason),
+    match &request.kind {
+        ApprovalKind::Question { prompt, .. } => question(b, approval, prompt),
+        ApprovalKind::ToolCalls(calls) => {
+            permission(b, approval, calls, request.review_reason.clone())
+        }
     }
 }
 
@@ -47,6 +54,7 @@ pub(crate) fn ask_dock(
 struct Approval {
     app: App,
     key: RequestKey,
+    request: Rc<ApprovalRequest>,
     text: Signal<String>,
     submitting: Signal<bool>,
 }
@@ -71,9 +79,23 @@ impl Approval {
         if matches!(content, Answer::Required) && answer.is_none() {
             return false;
         }
+        let intent = match ApprovalIntent::new(
+            &self.request,
+            ApprovalResolution {
+                id: self.request.id.clone(),
+                decision,
+                answer,
+            },
+        ) {
+            Ok(intent) => intent,
+            Err(error) => {
+                self.app.report(w, error);
+                return false;
+            }
+        };
         w.set(self.submitting, true);
         let submitting = self.submitting;
-        self.key.dispatch(w, self.app, decision, answer, move |w| {
+        self.key.dispatch(w, self.app, intent, move |w| {
             if w.try_get(submitting).is_some() {
                 w.set(submitting, false);
             }

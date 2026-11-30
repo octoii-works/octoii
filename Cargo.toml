@@ -6,7 +6,6 @@ members = [
     "crates/octoii-core",
     "crates/octoii-ext-std",
     "crates/octoii-ext-host",
-    "crates/octoii-edge",
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
@@ -25,18 +24,22 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Siphon v0.0.3 substrate (standard Cargo git tag; never vendored)
-siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
-siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
-siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
-siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
-siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.3" }
+# Siphon v0.0.1 substrate
+siphon = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["client-crypto"] }
+siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["remote"] }
+siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["pack"] }
+siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
 
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"
 
 # Key-addressed peer transport
-octoii-tunnel = "0.0.1"
+octoii-tunnel = { version = "0.0.2", default-features = false, features = ["e2ee"] }
+octoii-e2ee = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
 octara = "0.0.12"
@@ -54,7 +57,6 @@ octoii-shell = { path = "crates/octoii-shell" }
 octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-ext-std = { path = "crates/octoii-ext-std" }
-octoii-edge = { path = "crates/octoii-edge", default-features = false }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }

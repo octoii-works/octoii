@@ -5,25 +5,25 @@ use bytes::Bytes;
 use octoii_client::TurnOutcome;
 use octoii_core::{
     agent::{
-        AgentMachine, AgentPhase, AgentState, InboxItem, ThreadEvent, forward_inbox, submit_inbox,
+        AgentMachine, AgentPhase, AgentState, ApprovalError, ApprovalIntent, InboxItem,
+        ThreadEvent, forward_inbox, submit_inbox,
     },
     catalog::ThreadSummary,
     permissions::Mode,
-    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, decode, encode, event_key, thread_policies},
+    schema::{INBOX, META, STATE, ThreadMeta, decode, encode, thread_policies},
     stream::LiveEventBus,
 };
-use siphon_db::{DbError, KeyRange, ScopeSnapshot, ScopeTx, Value};
+use siphon_db::{DbError, KeyRange, ScopeSnapshot, Value};
 use siphon_durable::{
-    Clock, Directive, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableScope,
-    EffectId, EffectRunner, HandlerError, SignalRouter,
+    Clock, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableReader, DurableScope,
+    EffectId, EffectRunner, HandlerError, ReadScopeCx, SignalRouter, TurnCx,
 };
 use siphon_store::{ChunkId, Durability, RefStore, ScopeId, StoreError};
 use siphon_tokio::TokioClock;
 
 use crate::{Error, ExecutionScope, Node, Result, runner::ThreadRunner};
 
-// Siphon v0.0.3 has no read-only work inspector. These ranges only inspect
-// its durable queues. All mutations run through DurableEngine.
+// These ranges inspect the durable queues. All mutations run through DurableEngine.
 const SIGNALS: &[u8] = b"\x00siphon/signal/";
 const ALARMS: &[u8] = b"\x00siphon/alarm/";
 const OUTBOX: &[u8] = b"\x00siphon/outbox/";
@@ -39,13 +39,13 @@ const UNPREPARED: &str = "thread execution resources are not prepared";
 
 struct Prepared {
     raw_metadata: Bytes,
-    machine: AgentMachine,
     runner: Rc<ThreadRunner>,
 }
 
 #[derive(Clone, Default)]
 struct Resources {
     prepared: Rc<RefCell<Option<Prepared>>>,
+    machine: Rc<tokio::sync::Mutex<Option<AgentMachine>>>,
 }
 
 impl Resources {
@@ -58,24 +58,16 @@ impl Resources {
 }
 
 impl DurableHandler for Resources {
-    fn read_keys(&self, event: &DurableEvent) -> Vec<Bytes> {
-        self.prepared
-            .borrow()
-            .as_ref()
-            .map(|prepared| prepared.machine.read_keys(event))
-            .unwrap_or_default()
-    }
-
-    fn handle(
+    async fn handle<S: DurableScope>(
         &mut self,
-        tx: &mut ScopeTx,
+        turn: &mut TurnCx<'_, S>,
         event: DurableEvent,
-    ) -> std::result::Result<Vec<Directive>, HandlerError> {
-        let mut resources = self.prepared.borrow_mut();
-        let prepared = resources
+    ) -> siphon_durable::Result<()> {
+        let mut resources = self.machine.lock().await;
+        let machine = resources
             .as_mut()
             .ok_or_else(|| HandlerError::new(UNPREPARED))?;
-        prepared.machine.handle(tx, event)
+        machine.handle(turn, event).await
     }
 }
 
@@ -130,29 +122,31 @@ impl<'a> ThreadSession<'a> {
                 let grants = node.profile().grants(project).await?;
                 self.engine
                     .handler()
-                    .prepared
-                    .borrow_mut()
+                    .machine
+                    .lock()
+                    .await
                     .as_mut()
                     .expect("selected prepared session")
-                    .machine
                     .replace_grants(grants);
             }
             return Ok(());
         }
         self.close().await;
         let metadata = decode(raw_metadata.as_ref())?;
-        let (machine, runner) = node
+        let (mut machine, runner) = node
             .prepare_resources(self.open, metadata, reviewer)
             .await?;
+        machine.set_approval_epoch(self.engine.epoch());
+        *self.engine.handler().machine.lock().await = Some(machine);
         self.engine.handler().prepared.replace(Some(Prepared {
             raw_metadata: Bytes::copy_from_slice(raw_metadata.as_ref()),
-            machine,
             runner: Rc::new(runner),
         }));
         Ok(())
     }
 
     pub(crate) async fn close(&mut self) {
+        self.engine.handler().machine.lock().await.take();
         let prepared = self.engine.handler().prepared.take();
         if let Some(prepared) = prepared
             && let Err(error) = prepared.runner.registrar.session_closed().await
@@ -203,7 +197,9 @@ impl<'a> ThreadSession<'a> {
                 Err(error) => return Err(error),
             }
         }
-        let before = state(&self.open.scope).await?.next_seq;
+        let reader = self.open.scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let before = ReadScopeCx::at(reader, &snapshot).event_cursor().await?;
         self.queue(node, item).await?;
         Ok(self.acquire_for_turn().await?.map(|_| before))
     }
@@ -224,14 +220,41 @@ impl<'a> ThreadSession<'a> {
         Ok(self.engine.acquire().await?)
     }
 
+    pub(crate) async fn stage_approval(
+        &mut self,
+        node: &Node,
+        intent: ApprovalIntent,
+    ) -> Result<Option<u64>> {
+        let owned = self.acquire_for_turn().await?;
+        let scope = &*self.open.scope;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let read = ReadScopeCx::at(reader, &snapshot);
+        let lease = snapshot
+            .head()
+            .and_then(|head| head.lease)
+            .filter(|lease| lease.expires_at.physical_ms > self.clock.now_ms())
+            .ok_or(ApprovalError::NoActiveEpoch)?;
+        if owned.is_some_and(|epoch| lease.epoch != epoch || lease.owner != scope.writer()) {
+            return Err(DurableError::EpochFenced.into());
+        }
+        let cursor = read.event_cursor().await?;
+        let item =
+            crate::approval::sign_approval(node.profile(), scope, &snapshot, lease.epoch, intent)
+                .await?;
+        submit_inbox(scope, node.profile().timestamp(), &item).await?;
+        Ok(owned.map(|_| cursor))
+    }
+
     pub(crate) async fn finish_turn(
         &mut self,
         node: &Rc<Node>,
         before: u64,
     ) -> Result<TurnOutcome> {
         self.drive(node).await?;
-        let snapshot = self.open.scope.reader().snapshot().await?;
-        let events = events_from(&self.open.scope, &snapshot, before).await?;
+        let reader = self.open.scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let events = events_since(&ReadScopeCx::at(reader, &snapshot), before).await?;
         Ok(TurnOutcome::Complete(events))
     }
 
@@ -250,6 +273,23 @@ impl<'a> ThreadSession<'a> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(crate) async fn revert_checkpoint(&mut self, turn_id: u64) -> Result<()> {
+        let open = self.open;
+        let scope = &open.scope;
+        let snapshot = scope.reader().snapshot().await?;
+        state_at(scope, &snapshot).await?.ensure_revert_ready()?;
+        let pin = octoii_core::agent::turn_checkpoint(turn_id)?;
+        if !snapshot.retained_roots().contains_key(pin.name()) {
+            return Err(octoii_core::agent::AgentError::UnknownCheckpoint(turn_id).into());
+        }
+        let epoch = self
+            .acquire_for_turn()
+            .await?
+            .ok_or(DurableError::LeaseUnavailable)?;
+        octoii_core::agent::revert_thread_checkpoint(scope, turn_id, epoch, &self.clock).await?;
+        Ok(())
     }
 
     pub(crate) async fn configure(&mut self, node: &Node, model: String, mode: Mode) -> Result<()> {
@@ -338,7 +378,9 @@ impl<'a> ThreadSession<'a> {
             profile.merge_thread_proposals(scope, hub).await?;
         }
         let clock = self.clock;
-        let next_seq = state(scope).await?.next_seq;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let cursor = ReadScopeCx::at(reader, &snapshot).event_cursor().await?;
         let mut watch = scope.reader().watch_range(KeyRange::prefix(INBOX)).await?;
         forward_inbox(scope, &clock).await?;
         let forwarding = async {
@@ -347,10 +389,11 @@ impl<'a> ThreadSession<'a> {
                 forward_inbox(scope, &clock).await?;
             }
         };
+        // Keep the durable runner's state on the heap while the session waits on other work.
         tokio::select! {
-            result = self.engine.run() => result?,
+            result = Box::pin(self.engine.run()) => result?,
             result = forwarding => { let result: Result<()> = result; result?; },
-            result = await_quiescence(scope, clock, &self.open.live, next_seq) => result?,
+            result = await_quiescence(scope, clock, &self.open.live, cursor) => result?,
         }
         let router = ProfileRouter(node);
         match self.engine.flush_signals(&router).await {
@@ -394,30 +437,14 @@ async fn local_lease_expires_at<R: RefStore>(scope: &ExecutionScope<R>) -> Resul
         .map(|lease| lease.expires_at.physical_ms))
 }
 
-async fn events_from(
-    scope: &ExecutionScope,
-    snapshot: &ScopeSnapshot,
-    from: u64,
+async fn events_since<S: DurableReader>(
+    read: &ReadScopeCx<'_, S>,
+    cursor: u64,
 ) -> Result<Vec<(u64, ThreadEvent)>> {
-    scope
-        .reader()
-        .range(
-            snapshot,
-            KeyRange {
-                lower: Bound::Included(event_key(from)),
-                upper: KeyRange::prefix(EVENTS).upper,
-            },
-        )
+    read.read_events_since(cursor)
         .await?
         .into_iter()
-        .map(|(key, value)| {
-            let seq = key
-                .strip_prefix(EVENTS)
-                .and_then(|suffix| suffix.try_into().ok())
-                .map(u64::from_be_bytes)
-                .ok_or(Error::InvalidService("invalid timeline key"))?;
-            Ok((seq, decode(&value)?))
-        })
+        .map(|(seq, value)| Ok((seq, decode(&value)?)))
         .collect()
 }
 
@@ -426,7 +453,7 @@ pub(crate) async fn state<R: RefStore>(scope: &ExecutionScope<R>) -> Result<Agen
     state_at(scope, &snapshot).await
 }
 
-async fn state_at<R: RefStore>(
+pub(crate) async fn state_at<R: RefStore>(
     scope: &ExecutionScope<R>,
     snapshot: &ScopeSnapshot,
 ) -> Result<AgentState> {
@@ -540,19 +567,22 @@ async fn await_quiescence(
     scope: &ExecutionScope,
     clock: TokioClock,
     live: &LiveEventBus,
-    mut next_seq: u64,
+    mut cursor: u64,
 ) -> Result<()> {
     let mut watch = scope.watch_refs();
     loop {
-        let snapshot = scope.reader().snapshot().await?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let read = ReadScopeCx::at(reader, &snapshot);
         let state = state_at(scope, &snapshot).await?;
-        if state.next_seq > next_seq {
-            for (seq, event) in events_from(scope, &snapshot, next_seq).await? {
+        let head_cursor = read.event_cursor().await?;
+        if head_cursor > cursor {
+            for (seq, event) in events_since(&read, cursor).await? {
                 if let Some((generation, watermark)) = event.live_commit(seq) {
                     live.commit_turn(generation, watermark);
                 }
             }
-            next_seq = state.next_seq;
+            cursor = head_cursor;
         }
         if !has_inbound_work(scope, &snapshot, &state, clock.now_ms()).await? {
             return Ok(());
@@ -671,32 +701,24 @@ mod tests {
             .physical_ms;
         assert!(node.profile().clock().now_ms() < expires_at);
         let mut resumed = node.thread_session(&thread).await.unwrap();
-        let resolution = InboxItem::ResolveApproval(ApprovalResolution {
-            id: approval.id,
-            decision: ApprovalDecision::Always,
-            answer: None,
-        });
-        let before = {
-            let mut inbox = reader.watch_range(KeyRange::prefix(INBOX)).await.unwrap();
-            let mut begin = std::pin::pin!(resumed.begin_turn(&node, &resolution));
-            tokio::select! {
-                result = &mut begin => panic!("cold turn acquired before inbox notification: {result:?}"),
-                change = inbox.recv() => assert!(change.unwrap().is_some()),
-            }
-            assert!(node.profile().clock().now_ms() < expires_at);
-            assert!(
-                state(&thread.scope)
-                    .await
-                    .unwrap()
-                    .pending_approval
-                    .is_some()
-            );
-            tokio::time::timeout(std::time::Duration::from_secs(5), begin)
-                .await
-                .unwrap()
-                .unwrap()
-                .expect("cold turn queued")
-        };
+        let intent = ApprovalIntent::new(
+            &approval,
+            ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Always,
+                answer: None,
+            },
+        )
+        .unwrap();
+        let before = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resumed.stage_approval(&node, intent),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("cold approval queued");
+        assert_ne!(resumed.epoch(), snapshot.head().map(|head| head.epoch));
         let completion = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             resumed.finish_turn(&node, before),
@@ -814,7 +836,7 @@ mod tests {
             );
         }
 
-        let first_approval = suspended.pending_approval.unwrap().id;
+        let first_approval = suspended.pending_approval.unwrap();
         let epoch = session.epoch().unwrap();
         let runner = session.runner().unwrap();
         session.prepare(&node, None).await.unwrap();
@@ -830,17 +852,25 @@ mod tests {
         let reloaded = session.runner().unwrap();
         assert_eq!(reloaded.reviewer.as_deref(), Some(references[0].as_str()));
         assert_eq!(session.epoch(), Some(epoch));
-        let approve = |id| {
-            InboxItem::ResolveApproval(ApprovalResolution {
-                id,
-                decision: ApprovalDecision::Approve,
-                answer: None,
-            })
+        let approve = |request: &octoii_core::agent::ApprovalRequest| {
+            ApprovalIntent::new(
+                request,
+                ApprovalResolution {
+                    id: request.id.clone(),
+                    decision: ApprovalDecision::Approve,
+                    answer: None,
+                },
+            )
+            .unwrap()
         };
-        let first = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            session.submit(&node, approve(first_approval.clone())),
-        )
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let before = session
+                .stage_approval(&node, approve(&first_approval))
+                .await
+                .unwrap()
+                .unwrap();
+            session.finish_turn(&node, before).await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -864,8 +894,8 @@ mod tests {
         assert_eq!(waiting.active_scripts.len(), 1);
         assert!(!waiting.active_scripts.contains_key(first_script));
         assert!(workspace.join(first_script).is_dir());
-        let second_approval = waiting.pending_approval.unwrap().id;
-        assert_ne!(first_approval, second_approval);
+        let second_approval = waiting.pending_approval.unwrap();
+        assert_ne!(first_approval.id, second_approval.id);
         let snapshot = reader.snapshot().await.unwrap();
         assert!(
             reader
@@ -882,10 +912,14 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let second = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            session.submit(&node, approve(second_approval)),
-        )
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let before = session
+                .stage_approval(&node, approve(&second_approval))
+                .await
+                .unwrap()
+                .unwrap();
+            session.finish_turn(&node, before).await
+        })
         .await
         .unwrap()
         .unwrap();

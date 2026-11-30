@@ -45,6 +45,9 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
             return Ok(RuntimeReply::Thread(profile.thread(&thread).await?.id));
         }
         RuntimeOp::DeleteThread(thread) => node.delete_thread(&thread).await?,
+        RuntimeOp::RevertThreadCheckpoint { thread, turn_id } => {
+            node.revert_thread_checkpoint(&thread, turn_id).await?
+        }
         RuntimeOp::ConfigureThread {
             thread,
             model,
@@ -84,18 +87,28 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
                     options.reviewer_model,
                 )
                 .await?;
-            let receipt = match outcome {
-                TurnOutcome::Queued => TurnReceipt::Queued,
-                TurnOutcome::Complete(events) => TurnReceipt::Complete(
-                    events
-                        .first()
-                        .zip(events.last())
-                        .map(|(first, last)| (first.0, last.0)),
-                ),
-            };
-            return Ok(RuntimeReply::Turn(receipt));
+            return Ok(turn_reply(outcome));
         }
         RuntimeOp::Queue { thread, item } => node.queue(&thread, &item).await?,
+        RuntimeOp::ResolveApproval {
+            thread,
+            intent,
+            options,
+        } => {
+            let outcome = node
+                .resolve_approval(
+                    &thread,
+                    intent,
+                    options.hub.as_deref(),
+                    options.reviewer_model,
+                )
+                .await?;
+            return Ok(turn_reply(outcome));
+        }
+        RuntimeOp::QueueApproval { thread, intent } => {
+            node.queue_approval(&thread, intent).await?;
+            return Ok(turn_reply(TurnOutcome::Queued));
+        }
         RuntimeOp::SyncNow {
             endpoint: Some(endpoint),
         } => node.sync_with(&sync_client(&endpoint)?).await?,
@@ -124,9 +137,7 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
         }
         RuntimeOp::PublishRosters(endpoint) => {
             let hub = sync_client(&endpoint)?;
-            for roster in profile.current_rosters()? {
-                hub.publish_roster(&roster).await?;
-            }
+            profile.publish_hub_rosters(&hub).await?;
         }
         RuntimeOp::ReadArtifact {
             thread,
@@ -154,4 +165,17 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp) -> Result<RuntimeReply> {
         }
     }
     Ok(RuntimeReply::Ack)
+}
+
+fn turn_reply(outcome: TurnOutcome) -> RuntimeReply {
+    let receipt = match outcome {
+        TurnOutcome::Queued => TurnReceipt::Queued,
+        TurnOutcome::Complete(events) => TurnReceipt::Complete(
+            events
+                .first()
+                .zip(events.last())
+                .map(|(first, last)| (first.0, last.0)),
+        ),
+    };
+    RuntimeReply::Turn(receipt)
 }

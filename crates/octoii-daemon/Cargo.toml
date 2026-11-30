@@ -7,7 +7,8 @@ license.workspace = true
 description = "Octoii v2 always-on headless execution node and RemoteExec host."
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+clap.workspace = true
 url = "2.5"
 async-trait = "0.1"
 blake3.workspace = true
@@ -20,7 +21,6 @@ octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-runtime.workspace = true
 octoii-ext-host.workspace = true
-octoii-edge = { workspace = true, features = ["host"] }
 octoii-ext-std.workspace = true
 octoii-tunnel.workspace = true
 rand.workspace = true
@@ -29,6 +29,8 @@ serde.workspace = true
 serde_json.workspace = true
 siphon-db.workspace = true
 siphon-durable.workspace = true
+siphon-hub = { workspace = true, features = ["native"] }
+siphon = { workspace = true, features = ["preset-desktop"] }
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
 siphon-tokio.workspace = true

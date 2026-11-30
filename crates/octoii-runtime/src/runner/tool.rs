@@ -21,6 +21,7 @@ impl ThreadRunner {
             .ok_or(Error::InvalidService("persistent grants require a project"))?;
         let mut grants = Grants::default();
         for call in calls {
+            self.check_tool_target(&call)?;
             let tool = self
                 .registrar
                 .tools
@@ -37,14 +38,7 @@ impl ThreadRunner {
     }
     pub(super) async fn tool(&self, id: EffectId, payload: &[u8]) -> Result<Bytes> {
         let input: ToolEffectInput = decode(payload)?;
-        if input.workspace_id != self.metadata.workspace_id
-            || input.audience != self.metadata.audience
-        {
-            return Err(Error::UnsupportedTarget);
-        }
-        if input.selector != selector(&input.call.name, self.metadata.workspace_id.as_deref()) {
-            return Err(Error::UnsupportedTarget);
-        }
+        self.check_tool_target(&input)?;
         if let Some(project) = &self.metadata.workspace_id {
             let workspace = self.profile.workspace(project).await?;
             if workspace.host_device_id != self.workspace_host {
@@ -66,6 +60,16 @@ impl ThreadRunner {
                 .await?;
         }
         Ok(encode(&output)?)
+    }
+
+    fn check_tool_target(&self, input: &ToolEffectInput) -> Result<()> {
+        if input.workspace_id != self.metadata.workspace_id
+            || input.audience != self.metadata.audience
+            || input.selector != selector(&input.call.name, self.metadata.workspace_id.as_deref())
+        {
+            return Err(Error::UnsupportedTarget);
+        }
+        Ok(())
     }
 }
 

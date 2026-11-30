@@ -2,34 +2,41 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use serde_json::json;
-use siphon_durable::{Directive, EffectId, EffectOutcome};
+use siphon_durable::{Directive, DurableError, DurableScope, EffectId, EffectOutcome, TurnCx};
 
 use super::state::*;
 use super::transition::{Transition, get};
-use super::{AgentError, GRANT_EFFECT_KIND, REVIEW_EFFECT_KIND, TOOL_EFFECT_PREFIX};
+use super::{
+    AgentError, GRANT_EFFECT_KIND, REVIEW_EFFECT_KIND, SignedApprovalResolution, TOOL_EFFECT_PREFIX,
+};
 use crate::llm::ToolCall;
 use crate::permissions::{Bounds, Grants, Verdict, Writes, weigh};
 use crate::schema::{ARTIFACT_INDEX, VIEW_INDEX, artifact_key, decode, encode, view_key};
 use crate::view::{ArtifactIndex, ArtifactSummary, DurableView, ViewIndex, ViewSummary};
 
-impl Transition<'_> {
-    pub(super) fn schedule_tools(&mut self, calls: Vec<ToolEffectInput>) -> Result<(), AgentError> {
+impl<S: DurableScope> Transition<'_, '_, S> {
+    pub(super) async fn schedule_tools(
+        &mut self,
+        calls: Vec<ToolEffectInput>,
+    ) -> Result<(), AgentError> {
         for call in calls {
             let kind = Bytes::from(format!("{TOOL_EFFECT_PREFIX}{}", call.call.name));
-            let id = self.effect_id("octoii/v2/tool-effect", call.call.id.as_bytes());
+            let id = self
+                .effect_id("octoii/v2/tool-effect", call.call.id.as_bytes())
+                .await?;
             let payload = encode(&call)?;
             let mut input = call;
             input.call.arguments = serde_json::Value::Null;
             self.state
                 .pending_effects
                 .insert(id, PendingEffectMeta::Tool { input });
-            self.directives
-                .push(Directive::ScheduleEffect { id, kind, payload });
+            self.cx
+                .directive(Directive::ScheduleEffect { id, kind, payload });
         }
         Ok(())
     }
 
-    pub(super) fn route_calls(
+    pub(super) async fn route_calls(
         &mut self,
         calls: Vec<ToolCall>,
         invocation: Invocation,
@@ -48,7 +55,8 @@ impl Transition<'_> {
                     call.id,
                     call.name,
                     "tool unavailable for this thread".into(),
-                ))?;
+                ))
+                .await?;
                 continue;
             };
             let mut input = ToolEffectInput {
@@ -83,36 +91,40 @@ impl Transition<'_> {
                         input.call.id,
                         input.call.name,
                         "effect denied for this audience or invalid arguments".into(),
-                    ))?;
+                    ))
+                    .await?;
                 }
             }
         }
         if !reviews.is_empty() {
-            let id = self.effect_id("octoii/v2/review", REVIEW_EFFECT_KIND);
+            let id = self
+                .effect_id("octoii/v2/review", REVIEW_EFFECT_KIND)
+                .await?;
             let payload = encode(&ReviewInput {
                 calls: reviews.clone(),
             })?;
             self.state
                 .pending_effects
                 .insert(id, PendingEffectMeta::Review { calls: reviews });
-            self.directives.push(Directive::ScheduleEffect {
+            self.cx.directive(Directive::ScheduleEffect {
                 id,
                 kind: Bytes::from_static(REVIEW_EFFECT_KIND),
                 payload,
             });
         }
         if !gated.is_empty() {
-            self.request_approval(ApprovalKind::ToolCalls(gated))?;
+            self.request_approval(ApprovalKind::ToolCalls(gated))
+                .await?;
         }
-        self.schedule_tools(automatic)?;
-        self.advance_tools()
+        self.schedule_tools(automatic).await?;
+        self.advance_tools().await
     }
 
-    pub(super) fn request_approval(&mut self, kind: ApprovalKind) -> Result<(), AgentError> {
-        self.request_reviewed_approval(kind, None)
+    pub(super) async fn request_approval(&mut self, kind: ApprovalKind) -> Result<(), AgentError> {
+        self.request_reviewed_approval(kind, None).await
     }
 
-    pub(super) fn request_reviewed_approval(
+    pub(super) async fn request_reviewed_approval(
         &mut self,
         kind: ApprovalKind,
         review_reason: Option<String>,
@@ -126,44 +138,53 @@ impl Transition<'_> {
             kind,
             review_reason,
         })
+        .await
     }
 
-    fn offer_approval(&mut self, request: ApprovalRequest) -> Result<(), AgentError> {
+    async fn offer_approval(&mut self, request: ApprovalRequest) -> Result<(), AgentError> {
         if self.state.pending_approval.is_some() {
             self.state.queued_approvals.push_back(request);
         } else {
-            self.append(ThreadEvent::ApprovalRequested(request.clone()))?;
+            self.append(ThreadEvent::ApprovalRequested(request.clone()))
+                .await?;
             self.state.pending_approval = Some(request);
         }
         Ok(())
     }
 
-    pub(super) fn resolve_approval(
+    pub(super) async fn resolve_approval(
         &mut self,
-        resolution: ApprovalResolution,
+        signed: SignedApprovalResolution,
         policies: &BTreeMap<String, AgentToolPolicy>,
     ) -> Result<(), AgentError> {
-        let Some(approval) = self
-            .state
-            .pending_approval
-            .as_ref()
-            .filter(|request| request.id == resolution.id)
-            .cloned()
+        let (Some(epoch), Some(approval)) = (self.approval_epoch, &self.state.pending_approval)
         else {
             return Ok(());
         };
+        let Ok(resolution) = signed.verify(
+            approval,
+            self.scope_id,
+            epoch,
+            (self.now_ms)(),
+            self.authorize_approval,
+        ) else {
+            // Consume a rejected credential without changing the pending decision.
+            return Ok(());
+        };
+        let approval = approval.clone();
         let decision = resolution.decision;
         let answer = resolution.answer.clone();
-        self.append(ThreadEvent::ApprovalResolved(resolution))?;
+        self.append(ThreadEvent::ApprovalResolved(resolution))
+            .await?;
         self.state.pending_approval = None;
         match approval.kind {
             ApprovalKind::ToolCalls(calls) if decision == ApprovalDecision::Always => {
-                let id = self.effect_id("octoii/v2/grant", GRANT_EFFECT_KIND);
+                let id = self.effect_id("octoii/v2/grant", GRANT_EFFECT_KIND).await?;
                 let payload = encode(&calls)?;
                 self.state
                     .pending_effects
                     .insert(id, PendingEffectMeta::Grant { calls });
-                self.directives.push(Directive::ScheduleEffect {
+                self.cx.directive(Directive::ScheduleEffect {
                     id,
                     kind: Bytes::from_static(GRANT_EFFECT_KIND),
                     payload,
@@ -186,7 +207,7 @@ impl Transition<'_> {
                         }
                     }
                 }
-                self.schedule_tools(authorize(calls))?;
+                self.schedule_tools(authorize(calls)).await?;
             }
             ApprovalKind::ToolCalls(calls) => {
                 for call in calls {
@@ -197,7 +218,7 @@ impl Transition<'_> {
                         is_error: true,
                         interrupted: false,
                         view_id: None,
-                    })?;
+                    }).await?;
                 }
             }
             ApprovalKind::Question {
@@ -227,17 +248,18 @@ impl Transition<'_> {
                     is_error,
                     interrupted: false,
                     view_id: None,
-                })?;
+                })
+                .await?;
             }
         }
         if let Some(next) = self.state.queued_approvals.pop_front() {
-            self.offer_approval(next)?;
+            self.offer_approval(next).await?;
         }
-        self.advance_tools()
+        self.advance_tools().await
     }
 
-    pub(super) fn advance_tools(&mut self) -> Result<(), AgentError> {
-        self.queue_script_resumes()?;
+    pub(super) async fn advance_tools(&mut self) -> Result<(), AgentError> {
+        self.queue_script_resumes();
         let script_ready = self
             .state
             .active_scripts
@@ -248,20 +270,21 @@ impl Transition<'_> {
         } else if script_ready || !self.state.pending_effects.is_empty() {
             self.state.phase = AgentPhase::RunningTools;
         } else if self.state.dormancy_requested
-            && !self.state.wake_pending
+            && self.state.pending_wake.is_none()
             && self.state.queued_inputs.is_empty()
         {
             self.state.phase = AgentPhase::Dormant;
-            self.mark_turn_completed(super::AutomationRunOutcome::Succeeded);
+            self.mark_turn_completed(super::AutomationRunOutcome::Succeeded)
+                .await?;
             self.state.dormancy_requested = false;
-            self.start_pending_turn()?;
+            self.defer_pending_turn();
         } else {
-            self.schedule_llm()?;
+            self.schedule_llm().await?;
         }
         Ok(())
     }
 
-    pub(super) fn finish_tool(
+    pub(super) async fn finish_tool(
         &mut self,
         id: EffectId,
         input: ToolEffectInput,
@@ -276,9 +299,11 @@ impl Transition<'_> {
             EffectOutcome::Completed(data) => match decode::<ToolEffectOutput>(&data) {
                 Ok(mut output) => {
                     if let Some(yielded) = output.script.take() {
-                        return self.suspend_script(input, yielded, policies, bounds, grants);
+                        return self
+                            .suspend_script(input, yielded, policies, bounds, grants)
+                            .await;
                     }
-                    self.apply_tool_output(call_id, tool_name, output)?
+                    self.apply_tool_output(call_id, tool_name, output).await?
                 }
                 Err(error) => Some(failed_tool(
                     call_id,
@@ -301,19 +326,20 @@ impl Transition<'_> {
                     is_error: true,
                     interrupted: true,
                     view_id: None,
-                })?;
-                self.interrupt(id, started_epoch, &summary)?;
+                })
+                .await?;
+                self.interrupt(id, started_epoch, &summary).await?;
                 None
             }
         };
         self.close_script(&input.call.id);
         if let Some(event) = event {
-            self.record_tool_result(event)?;
+            self.record_tool_result(event).await?;
         }
-        self.advance_tools()
+        self.advance_tools().await
     }
 
-    fn apply_tool_output(
+    async fn apply_tool_output(
         &mut self,
         call_id: String,
         tool_name: String,
@@ -326,13 +352,13 @@ impl Transition<'_> {
             .views
             .first()
             .map(|mutation| mutation.id().to_owned());
-        self.apply_views(output.views)?;
-        self.apply_artifacts(output.artifacts)?;
+        self.apply_views(output.views).await?;
+        self.apply_artifacts(output.artifacts).await?;
         for directive in output.watches {
-            self.apply_watch(directive)?;
+            self.apply_watch(directive).await?;
         }
         for signal in output.signals {
-            self.directives.push(Directive::SendSignal {
+            self.cx.directive(Directive::SendSignal {
                 target: signal.target,
                 topic: Bytes::from(signal.topic),
                 payload: encode(&signal.payload)?,
@@ -345,7 +371,8 @@ impl Transition<'_> {
                     call_id,
                     tool_name,
                     prompt,
-                })?;
+                })
+                .await?;
                 return Ok(None);
             }
             None => {}
@@ -360,18 +387,20 @@ impl Transition<'_> {
         }))
     }
 
-    pub(super) fn apply_views(&mut self, mutations: Vec<ViewMutation>) -> Result<(), AgentError> {
+    pub(super) async fn apply_views(
+        &mut self,
+        mutations: Vec<ViewMutation>,
+    ) -> Result<(), AgentError> {
         if mutations.is_empty() {
             return Ok(());
         }
-        let mut index: ViewIndex = get(self.tx, VIEW_INDEX)?.unwrap_or_default();
+        let mut index: ViewIndex = get(self.cx, VIEW_INDEX).await?.unwrap_or_default();
         for mutation in mutations {
             let key = view_key(mutation.id());
-            let current: Option<DurableView> = get(self.tx, &key)?;
-            let revision = current.as_ref().map_or(0, |view| view.revision);
-            let mut view = match mutation {
+            let view = match mutation {
                 ViewMutation::Put(view) => view,
                 ViewMutation::Close(_) => {
+                    let current: Option<DurableView> = get(self.cx, &key).await?;
                     let Some(mut view) = current.filter(|view| view.open) else {
                         continue;
                     };
@@ -379,38 +408,55 @@ impl Transition<'_> {
                     view
                 }
             };
-            view.revision = revision
-                .checked_add(1)
-                .ok_or(AgentError::Invalid("view revision overflow"))?;
-            index
-                .views
-                .insert(view.id.clone(), ViewSummary::from(&view));
-            self.tx.put(key, encode(&view)?);
-            self.append(ThreadEvent::ViewUpdated {
-                view_id: view.id.clone(),
-                kind: view.kind(),
-                revision: view.revision,
-                title: view.title,
-            })?;
+            write_view(self.cx, &mut index, view).await?;
         }
-        self.tx.put(VIEW_INDEX, encode(&index)?);
+        self.cx.put(VIEW_INDEX, encode(&index)?);
         Ok(())
     }
 
-    fn apply_artifacts(&mut self, mutations: Vec<ArtifactMutation>) -> Result<(), AgentError> {
+    async fn apply_artifacts(
+        &mut self,
+        mutations: Vec<ArtifactMutation>,
+    ) -> Result<(), AgentError> {
         if mutations.is_empty() {
             return Ok(());
         }
-        let mut index: ArtifactIndex = get(self.tx, ARTIFACT_INDEX)?.unwrap_or_default();
+        let mut index: ArtifactIndex = get(self.cx, ARTIFACT_INDEX).await?.unwrap_or_default();
         for ArtifactMutation::Put(artifact) in mutations {
             index
                 .artifacts
                 .insert(artifact.id.clone(), ArtifactSummary::from(&artifact));
-            self.tx.put(artifact_key(&artifact.id), encode(&artifact)?);
+            self.cx.put(artifact_key(&artifact.id), encode(&artifact)?);
         }
-        self.tx.put(ARTIFACT_INDEX, encode(&index)?);
+        self.cx.put(ARTIFACT_INDEX, encode(&index)?);
         Ok(())
     }
+}
+
+pub(super) async fn write_view(
+    cx: &mut TurnCx<'_, impl DurableScope>,
+    index: &mut ViewIndex,
+    mut view: DurableView,
+) -> Result<(), AgentError> {
+    // A checkpoint can delete and later recreate a view. The durable cursor
+    // gives each incarnation a fresh revision for the same view ID.
+    view.revision = cx
+        .event_cursor()
+        .await?
+        .checked_add(1)
+        .ok_or(DurableError::Overflow)?;
+    cx.put(view_key(&view.id), encode(&view)?);
+    index
+        .views
+        .insert(view.id.clone(), ViewSummary::from(&view));
+    cx.emit(encode(&ThreadEvent::ViewUpdated {
+        view_id: view.id.clone(),
+        kind: view.kind(),
+        revision: view.revision,
+        title: view.title,
+    })?)
+    .await?;
+    Ok(())
 }
 
 pub(super) fn authorize(calls: Vec<ToolEffectInput>) -> Vec<ToolEffectInput> {

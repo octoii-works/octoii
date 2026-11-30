@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp};
 
+pub use siphon_durable::EVENT_PREFIX as EVENTS;
+
 pub type ThreadId = String;
 pub type WorkspaceId = String;
 pub type ViewId = String;
@@ -13,7 +15,6 @@ pub const META: &[u8] = b"meta";
 pub const STATE: &[u8] = b"state";
 pub const VIEW_INDEX: &[u8] = b"views/index";
 pub const ARTIFACT_INDEX: &[u8] = b"artifacts/index";
-pub const EVENTS: &[u8] = b"e/";
 pub const INBOX: &[u8] = b"inbox/";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -69,6 +69,17 @@ pub(crate) async fn list(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn checkpoints(directory: &Path, thread: &str) -> Result<()> {
+    for turn in ReadProfile::open(directory)
+        .await?
+        .thread_checkpoints(thread)
+        .await?
+    {
+        println!("{turn}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn search(directory: &Path, query: &str) -> Result<()> {
     print_threads(ReadProfile::open(directory).await?.search(query).await?);
     Ok(())

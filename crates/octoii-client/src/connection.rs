@@ -47,6 +47,7 @@ pub(crate) struct Connection {
 struct ReadState {
     profile: Rc<ReadProfile>,
     catalog: ProjectedScope,
+    secrets: ProjectedScope,
     threads: BTreeMap<ScopeId, BoundThread>,
     // Keep authenticated ref coordinates after releasing cold snapshots.
     watermarks: WatermarkTracker,
@@ -152,11 +153,13 @@ impl ReadState {
         let mut state = Self {
             profile: Rc::new(profile),
             catalog: ProjectedScope::default(),
+            secrets: ProjectedScope::default(),
             threads: BTreeMap::new(),
             watermarks: WatermarkTracker::default(),
             activity: 0,
         };
         state.update_catalog(store).await?;
+        state.update_secrets(store).await?;
         Ok(state)
     }
 }
@@ -339,6 +342,8 @@ impl Connection {
                 let mut state = self.state.lock().await;
                 if id == state.profile.catalog_id() {
                     state.update_catalog(&self.store).await?;
+                } else if id == state.profile.secrets_id() {
+                    state.update_secrets(&self.store).await?;
                 } else {
                     state.update_thread(id, &self.store).await?;
                 }
@@ -363,6 +368,19 @@ fn thread_id(response: RuntimeReply) -> Result<String> {
     }
 }
 impl ReadState {
+    async fn update_secrets(&mut self, store: &ReactiveStore) -> Result<()> {
+        self.profile.refresh().await?;
+        self.profile
+            .project_scope(
+                self.profile.secrets_id(),
+                &Source::Secrets,
+                &mut self.secrets,
+                &mut self.watermarks,
+                store,
+            )
+            .await
+    }
+
     fn access_bound_thread(
         &mut self,
         thread: &str,

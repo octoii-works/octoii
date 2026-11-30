@@ -231,7 +231,8 @@ impl History {
             | ThreadEvent::TurnCancelled
             | ThreadEvent::TurnFailed { .. }
             | ThreadEvent::InterruptNotice { .. }
-            | ThreadEvent::CompactionRecap { .. } => {
+            | ThreadEvent::CompactionRecap { .. }
+            | ThreadEvent::CheckpointReverted { .. } => {
                 self.stretch = None;
                 self.add_row(seq, TimelineRow::Event(row()));
                 None

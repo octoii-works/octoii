@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
+use crate::HubClient;
 use futures_util::stream;
 use octoii_ai::models::Models;
 use octoii_client::{
@@ -9,7 +10,6 @@ use octoii_client::{
     ipc::OperationError,
 };
 use octoii_core::stream::LiveSubscription;
-use octoii_edge::EdgeSyncClient;
 use tokio::task::JoinSet;
 
 use crate::{ExecutionHost, LocalProfile, Node, NodeConfig, operations::execute_op};
@@ -17,7 +17,7 @@ use crate::{ExecutionHost, LocalProfile, Node, NodeConfig, operations::execute_o
 pub struct RuntimeConfig {
     pub directory: PathBuf,
     pub node: NodeConfig,
-    pub hub: Option<EdgeSyncClient>,
+    pub hub: Option<HubClient>,
     pub models: Option<Arc<Models>>,
 }
 
@@ -115,7 +115,7 @@ mod tests {
     use octoii_client::{Error, NewThread, TurnOutcome};
     use octoii_core::permissions::Mode;
     use octoii_core::{
-        agent::{AgentPhase, ApprovalDecision, ApprovalResolution, ThreadEvent},
+        agent::{AgentPhase, ApprovalDecision, ApprovalIntent, ApprovalResolution, ThreadEvent},
         llm::{MockTransport, Transport},
         permissions::Sandbox,
     };
@@ -445,7 +445,6 @@ mod tests {
                 .pending_approval
                 .as_ref()
                 .unwrap()
-                .id
                 .clone()
         };
         let resolve = tokio::spawn({
@@ -455,11 +454,15 @@ mod tests {
                 runtime
                     .resolve_approval(
                         &thread,
-                        ApprovalResolution {
-                            id: approval,
-                            decision: ApprovalDecision::Approve,
-                            answer: Some("yes".into()),
-                        },
+                        ApprovalIntent::new(
+                            &approval,
+                            ApprovalResolution {
+                                id: approval.id.clone(),
+                                decision: ApprovalDecision::Approve,
+                                answer: Some("yes".into()),
+                            },
+                        )
+                        .unwrap(),
                     )
                     .await
             }
@@ -612,6 +615,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_checkpoint_revert_preserves_history_and_restores_model_context() {
+        use crate::node::tests::models;
+        use octoii_client::ReadProfile;
+
+        let directory = tempfile::tempdir().unwrap();
+        drop(LocalProfile::init(directory.path()).await.unwrap());
+        let (models, transport, references) = models(vec![
+            response(words("baseline response")),
+            response(words("discarded response")),
+            response(words("continued response")),
+        ]);
+        let mut config = RuntimeConfig::new(directory.path().to_owned());
+        config.models = Some(models);
+        let runtime = start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let thread = runtime
+            .create_thread(NewThread {
+                title: "Revert to a turn".into(),
+                model: references[0].clone(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let device = runtime.device_id();
+        for text in ["baseline message", "discarded message"] {
+            assert!(matches!(
+                runtime
+                    .submit(&thread.id, user_message(device, text))
+                    .await
+                    .unwrap(),
+                TurnOutcome::Complete(_)
+            ));
+        }
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        let before = reader.history(&thread.id).await.unwrap();
+        let checkpoints = reader.thread_checkpoints(&thread.id).await.unwrap();
+        let [first, second] = checkpoints.as_slice() else {
+            panic!("expected two turn checkpoints, got {checkpoints:?}");
+        };
+        assert!(first < second);
+        runtime
+            .revert_thread_checkpoint(&thread.id, *second)
+            .await
+            .unwrap();
+        assert_eq!(transport.requests.lock().unwrap().len(), 2);
+
+        let after = reader.history(&thread.id).await.unwrap();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            serde_json::to_vec(&after[..before.len()]).unwrap(),
+            serde_json::to_vec(&before).unwrap()
+        );
+        assert!(matches!(after.last().unwrap().1,
+            ThreadEvent::CheckpointReverted { turn_id, through }
+                if turn_id == *second && through == *second - 1
+        ));
+        assert!(matches!(
+            runtime
+                .submit(&thread.id, user_message(device, "continue from baseline"))
+                .await
+                .unwrap(),
+            TurnOutcome::Complete(_)
+        ));
+        let request = transport
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .body()
+            .clone();
+        let context = std::str::from_utf8(&request).unwrap();
+        assert!(context.contains("baseline message"));
+        assert!(context.contains("baseline response"));
+        assert!(context.contains("continue from baseline"));
+        assert!(!context.contains("discarded message"));
+        assert!(!context.contains("discarded response"));
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn embedded_client_projects_open_threads_and_committed_updates() {
         let directory = tempfile::tempdir().unwrap();
         drop(LocalProfile::init(directory.path()).await.unwrap());
@@ -676,7 +766,9 @@ mod tests {
             agent::AgentState,
             schema::{STATE, encode, event_key},
         };
-        use siphon_store::{ChunkStore, Durability};
+        use siphon_durable::{KvOp, TurnCommit, claim_and_commit_turn};
+        use siphon_store::ChunkStore;
+        use std::num::NonZeroU64;
 
         let fixture = Arc::new(MockTransport::default());
         fixture
@@ -701,17 +793,36 @@ mod tests {
         let end = 2048;
         let message = encode(&ThreadEvent::from(user_message(device, "Older message"))).unwrap();
         let signal = encode(&ThreadEvent::ThreadSignal(json!("settled"))).unwrap();
-        let mut tx = scope.begin().await.unwrap();
         let mut state = AgentState::default();
-        state.next_seq = end;
         state.active_window_start = end - 16;
-        tx.put(STATE, encode(&state).unwrap());
-        for seq in 0..end {
-            let event = if seq % 2 == 0 { &message } else { &signal };
-            tx.put(event_key(seq), event.clone());
-        }
-        let at = profile.commit_time(tx.snapshot()).unwrap();
-        scope.commit(tx, at, Durability::FullSync).await.unwrap();
+        let event_appends = (1..=end)
+            .map(|seq| {
+                if seq % 2 == 1 {
+                    message.clone()
+                } else {
+                    signal.clone()
+                }
+            })
+            .collect();
+        let base = scope.begin().await.unwrap();
+        let at = profile.commit_time(base.snapshot()).unwrap();
+        let receipt = claim_and_commit_turn(
+            &scope,
+            base,
+            at.physical_ms,
+            NonZeroU64::new(1).unwrap(),
+            TurnCommit {
+                kv_ops: vec![KvOp::Put {
+                    key: Bytes::from_static(STATE),
+                    value: encode(&state).unwrap(),
+                }],
+                event_appends,
+                ..TurnCommit::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_cursor_range, Some(1..=end));
         let export = ReadProfile::open(directory.path()).await.unwrap();
         assert_eq!(
             export.history(&thread.id).await.unwrap().len(),
@@ -736,7 +847,7 @@ mod tests {
         let recent = Arc::clone(&store.snapshot().threads[&thread.id]);
         assert_eq!(recent.events.len(), 96);
         let before = recent.history_before.unwrap();
-        assert_eq!(before, end - 96);
+        assert_eq!(before, end - 95);
         let (first, duplicate) = tokio::join!(
             runtime.load_older_history(&thread.id, before),
             runtime.load_older_history(&thread.id, before),
@@ -744,7 +855,7 @@ mod tests {
         first.unwrap();
         duplicate.unwrap();
         let loaded = Arc::clone(&store.snapshot().threads[&thread.id]);
-        assert_eq!(loaded.history_before, Some(end - 192));
+        assert_eq!(loaded.history_before, Some(end - 191));
         assert_eq!(loaded.events.len(), 192);
         assert!(Arc::ptr_eq(
             &recent.events[&before],
@@ -840,14 +951,14 @@ mod tests {
         let recent = Arc::clone(&store.snapshot().threads[&thread.id]);
         assert_eq!(recent.events.len(), 96);
         let before = recent.history_before.unwrap();
-        assert_eq!(before, end - 94);
+        assert_eq!(before, end - 93);
         runtime
             .load_older_history(&thread.id, before)
             .await
             .unwrap();
         assert_eq!(
             store.snapshot().threads[&thread.id].history_before,
-            Some(end - 190)
+            Some(end - 189)
         );
         runtime.shutdown().await.unwrap();
     }

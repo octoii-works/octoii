@@ -14,7 +14,7 @@ use octoii_ai::models::Models;
 use octoii_client::PeerTunnelConfig;
 use octoii_core::{
     agent::{AgentMachine, AgentToolPolicy},
-    catalog::{ThreadSummary, mcp_key, secret_key, workspace_key},
+    catalog::{ThreadSummary, mcp_key, workspace_key},
     extension::{LocalFuture, Registrar},
     permissions::{Bounds, Grants, Sandbox},
     schema::ThreadMeta,
@@ -84,7 +84,7 @@ pub struct Node {
     turns: RefCell<BTreeMap<String, Weak<Mutex<()>>>>,
     sessions: sessions::Sessions,
     pending_proposals: RefCell<BTreeSet<ScopeId>>,
-    hub: Option<octoii_edge::EdgeSyncClient>,
+    hub: Option<crate::HubClient>,
     host: Rc<dyn ExecutionHost>,
     models: Option<Arc<Models>>,
 }
@@ -106,7 +106,7 @@ impl Node {
         self.models = Some(models);
         self
     }
-    pub fn with_hub(mut self, hub: octoii_edge::EdgeSyncClient) -> Self {
+    pub fn with_hub(mut self, hub: crate::HubClient) -> Self {
         self.hub = Some(hub);
         self
     }
@@ -118,7 +118,7 @@ impl Node {
         self.profile.clone()
     }
 
-    pub(crate) fn hub_client(&self) -> Option<&octoii_edge::EdgeSyncClient> {
+    pub(crate) fn hub_client(&self) -> Option<&crate::HubClient> {
         self.hub.as_ref()
     }
     pub fn live(&self, thread: &str) -> LiveEventBus {
@@ -314,8 +314,14 @@ impl Node {
             openrouter_catalogue: Rc::default(),
             reviewer,
         };
+        let approvals_profile = Rc::clone(&self.profile);
+        let scope = thread.scope.id();
         Ok((
-            AgentMachine::new(policies).with_permissions(bounds, grants),
+            AgentMachine::new(scope, self.profile.clock(), policies)
+                .with_permissions(bounds, grants)
+                .with_approval_authorizer(move |signer| {
+                    crate::approval::authorize_signer(&approvals_profile, scope, signer)
+                }),
             runner,
         ))
     }
@@ -397,7 +403,7 @@ impl Node {
         self.sync_with(hub).await
     }
 
-    pub async fn sync_with(&self, client: &octoii_edge::EdgeSyncClient) -> Result<()> {
+    pub async fn sync_with(&self, client: &crate::HubClient) -> Result<()> {
         self.sync_configuration(self.profile.sync(client)).await
     }
 
@@ -408,25 +414,40 @@ impl Node {
 
     async fn sync_configuration(&self, sync: impl Future<Output = Result<()>>) -> Result<()> {
         let before = self.profile.catalog().reader().snapshot().await?;
-        sync.await?;
-        let catalog = self.profile.catalog();
-        let after = catalog.reader().snapshot().await?;
-        let mcp = mcp_key("");
-        let secrets = secret_key("");
-        let workspaces = workspace_key("");
-        for change in catalog.reader().diff(&before, &after).await? {
-            let key = change.key();
-            if key.starts_with(&mcp) || key.starts_with(&secrets) {
+        let secrets_before = self
+            .profile
+            .secrets()?
+            .reader()
+            .snapshot()
+            .await?
+            .ref_hash();
+        let synced = sync.await;
+        let refreshed = async {
+            let secrets = self.profile.secrets()?;
+            if secrets_before != secrets.reader().snapshot().await?.ref_hash() {
                 self.sessions.invalidate(None);
-                break;
+                return Ok(());
             }
-            if let Some(id) = key.strip_prefix(workspaces.as_ref())
-                && let Ok(id) = std::str::from_utf8(id)
-            {
-                self.sessions.invalidate(Some(id));
+            let catalog = self.profile.catalog();
+            let after = catalog.reader().snapshot().await?;
+            let mcp = mcp_key("");
+            let workspaces = workspace_key("");
+            for change in catalog.reader().diff(&before, &after).await? {
+                let key = change.key();
+                if key.starts_with(&mcp) {
+                    self.sessions.invalidate(None);
+                    break;
+                }
+                if let Some(id) = key.strip_prefix(workspaces.as_ref())
+                    && let Ok(id) = std::str::from_utf8(id)
+                {
+                    self.sessions.invalidate(Some(id));
+                }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        synced.and(refreshed)
     }
 
     /// Synchronize the mirror and return scopes whose detached proposal status changed.
@@ -656,9 +677,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn detached_approval_wakes_an_idle_peer_and_loads_script_blobs_from_the_hub() {
-        use octoii_edge::{EdgeSyncClient, HubRosterVerifier, SyncHubHandler, serve_sync_tcp};
-        use siphon_store::MemStore;
+    async fn detached_approval_wakes_a_peer_and_requires_fresh_approval_after_lease_handoff() {
+        use crate::hub::tests::{TestHub, serve_sync_tcp};
+        use octoii_core::agent::ApprovalIntent;
         use std::time::Duration;
         use tokio::net::TcpListener;
 
@@ -697,19 +718,10 @@ pub(crate) mod tests {
         let peer = LocalProfile::join(&peer_dir, peer_grant, authority)
             .await
             .unwrap();
-        let auth = HubRosterVerifier::open(
-            root.path().join("hub"),
-            ed25519_dalek::VerifyingKey::from_bytes(&authority.0).unwrap(),
-            [],
-        )
-        .unwrap();
-        let hub = SyncHubHandler::with_rosters(MemStore::new(), auth);
+        let hub = TestHub::provision(&owner).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = EdgeSyncClient::tcp(listener.local_addr().unwrap());
+        let client = crate::HubClient::tcp(listener.local_addr().unwrap());
         let exercise = async {
-            for roster in owner.current_rosters().unwrap() {
-                client.publish_roster(&roster).await.unwrap();
-            }
             owner.sync(&client).await.unwrap();
             let owner = Rc::new(
                 Node::new(
@@ -723,13 +735,12 @@ pub(crate) mod tests {
                 .with_hub(client.clone())
                 .with_models(owner_models),
             );
-            let result = owner
-                .submit(
-                    &thread.id,
-                    message(owner.profile().device_id(), "pause after reaching approval"),
-                )
-                .await
-                .unwrap();
+            let result = Box::pin(owner.submit(
+                &thread.id,
+                message(owner.profile().device_id(), "pause after reaching approval"),
+            ))
+            .await
+            .unwrap();
             assert!(matches!(result, TurnOutcome::Complete(_)));
             sender.sync(&client).await.unwrap();
             let sender_scope = sender.scope(thread.scope_id).unwrap();
@@ -751,26 +762,35 @@ pub(crate) mod tests {
                     .with_hub(client.clone())
                     .with_models(peer_models),
             );
-            peer.sync_for_scheduler().await.unwrap();
+            Box::pin(peer.sync_for_scheduler()).await.unwrap();
             assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Idle);
 
-            sender
-                .enqueue(
-                    &thread.id,
-                    &InboxItem::ResolveApproval(ApprovalResolution {
-                        id: approval.id,
-                        decision: ApprovalDecision::Approve,
-                        answer: None,
-                    }),
-                )
-                .await
-                .unwrap();
-            sender.sync(&client).await.unwrap();
+            let intent = ApprovalIntent::new(
+                &approval,
+                ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision: ApprovalDecision::Approve,
+                    answer: None,
+                },
+            )
+            .unwrap();
+            let sender = Rc::new(Node::new(
+                sender,
+                NodeConfig::default(),
+                Rc::new(ApprovalProbe),
+            ));
+            assert!(matches!(
+                Box::pin(sender.resolve_approval(&thread.id, intent.clone(), None, None))
+                    .await
+                    .unwrap(),
+                TurnOutcome::Queued
+            ));
+            sender.profile().sync(&client).await.unwrap();
             tokio::time::sleep(Duration::from_millis(
                 deadline.saturating_sub(peer.profile().clock().now_ms()) + 5,
             ))
             .await;
-            peer.sync_for_scheduler().await.unwrap();
+            Box::pin(peer.sync_for_scheduler()).await.unwrap();
             let peer_scope = peer.profile().scope(thread.scope_id).unwrap();
             let snapshot = peer_scope.reader().snapshot().await.unwrap();
             let key = script_key("handoff");
@@ -788,7 +808,19 @@ pub(crate) mod tests {
             assert!(blobs.read_range(&checkpoint.source, 0, 1).await.is_err());
             assert!(blobs.read_range(&checkpoint.catalog, 0, 1).await.is_err());
             assert_eq!(peer.thread_work(&thread).await.unwrap(), ThreadWork::Ready);
-            peer.run_pending_thread(&thread.id).await.unwrap();
+            Box::pin(peer.run_pending_thread(&thread.id)).await.unwrap();
+            assert_eq!(
+                state(&peer_scope)
+                    .await
+                    .unwrap()
+                    .pending_approval
+                    .unwrap()
+                    .id,
+                approval.id
+            );
+            Box::pin(peer.resolve_approval(&thread.id, intent, None, None))
+                .await
+                .unwrap();
             let history = peer.profile().history(&thread.id).await.unwrap();
             assert!(history.iter().any(|(_, event)| matches!(event,
                 ThreadEvent::ToolResult { call_id, output, is_error: false, .. }

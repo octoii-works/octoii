@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     io::{self, BufRead, IsTerminal, Write},
     path::Path,
 };
@@ -8,8 +9,8 @@ use clap::Args;
 use octoii_client::{DeviceId, ReadProfile, RuntimeHandle, TurnOutcome, ipc::TurnOptions};
 use octoii_core::{
     agent::{
-        ApprovalDecision, ApprovalKind, ApprovalResolution, InboxItem, MessagePart, ThreadEvent,
-        UserMessage,
+        ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalResolution, InboxItem, MessagePart,
+        ThreadEvent, UserMessage,
     },
     stream::{LiveEvent, LiveRecvError, LiveSubscription},
 };
@@ -56,6 +57,7 @@ enum InteractionMode {
 
 enum Input {
     Item(InboxItem),
+    Approval(ApprovalResolution),
     Exit,
     Skip,
 }
@@ -128,11 +130,11 @@ fn parse_input(text: &str, device: DeviceId) -> Result<Input> {
                 "/always" => ApprovalDecision::Always,
                 _ => ApprovalDecision::Deny,
             };
-            InboxItem::ResolveApproval(ApprovalResolution {
+            return Ok(Input::Approval(ApprovalResolution {
                 id: id.into(),
                 decision,
                 answer: (!answer.is_empty()).then(|| answer.into()),
-            })
+            }));
         }
         _ => InboxItem::SubmitMessage(message(text)),
     };
@@ -145,17 +147,39 @@ async fn handle_input(
     input: Input,
     mode: &InteractionMode,
 ) -> Result<bool> {
-    let item = match input {
-        Input::Item(item) => item,
+    match input {
+        Input::Item(item) => match mode {
+            InteractionMode::Queued => {
+                runtime.queue(thread, item).await?;
+                println!("Queued");
+            }
+            InteractionMode::Live => {
+                stream_turn(runtime, thread, submit_item(runtime, thread, item)).await?;
+            }
+        },
+        Input::Approval(resolution) => {
+            runtime.open_thread(thread).await?;
+            let projection = runtime.reactive().snapshot();
+            let pending = projection
+                .threads
+                .get(thread)
+                .and_then(|thread| thread.pending_approval.as_ref())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "no pending approval")
+                })?;
+            let intent = ApprovalIntent::new(pending, resolution)?;
+            match mode {
+                InteractionMode::Queued => {
+                    runtime.queue_approval(thread, intent).await?;
+                    println!("Queued");
+                }
+                InteractionMode::Live => {
+                    stream_turn(runtime, thread, runtime.resolve_approval(thread, intent)).await?;
+                }
+            }
+        }
         Input::Exit => return Ok(false),
         Input::Skip => return Ok(true),
-    };
-    match mode {
-        InteractionMode::Queued => {
-            runtime.queue(thread, item).await?;
-            println!("Queued");
-        }
-        InteractionMode::Live => stream_turn(runtime, thread, item).await?,
     }
     Ok(true)
 }
@@ -240,32 +264,40 @@ impl StreamingOutput {
 #[error("{0}")]
 struct TurnFailed(String);
 
-async fn stream_turn(runtime: &RuntimeHandle, thread: &str, item: InboxItem) -> Result<()> {
+async fn submit_item(
+    runtime: &RuntimeHandle,
+    thread: &str,
+    item: InboxItem,
+) -> octoii_client::Result<TurnOutcome> {
+    match item {
+        InboxItem::SubmitMessage(message) => runtime.submit(thread, message).await,
+        InboxItem::Steer(message) => runtime.steer(thread, message).await,
+        InboxItem::Cancel => runtime.cancel(thread).await,
+        InboxItem::CompactContext => runtime.compact(thread).await,
+        InboxItem::SetViewVisibility { id, visibility } => {
+            runtime.set_view_visibility(thread, id, visibility).await
+        }
+        InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
+        InboxItem::ResolveApproval(_)
+        | InboxItem::Signal(_)
+        | InboxItem::QueuedMessage(_)
+        | InboxItem::DiscardThread => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this control is not accepted by chat",
+        )
+        .into()),
+    }
+}
+
+async fn stream_turn(
+    runtime: &RuntimeHandle,
+    thread: &str,
+    work: impl Future<Output = octoii_client::Result<TurnOutcome>>,
+) -> Result<()> {
     let LiveSubscription {
         receiver: mut live, ..
     } = runtime.subscribe_live(thread).await?;
-    let mut work = Box::pin(async {
-        match item {
-            InboxItem::SubmitMessage(message) => runtime.submit(thread, message).await,
-            InboxItem::Steer(message) => runtime.steer(thread, message).await,
-            InboxItem::Cancel => runtime.cancel(thread).await,
-            InboxItem::CompactContext => runtime.compact(thread).await,
-            InboxItem::ResolveApproval(resolution) => {
-                runtime.resolve_approval(thread, resolution).await
-            }
-            InboxItem::SetViewVisibility { id, visibility } => {
-                runtime.set_view_visibility(thread, id, visibility).await
-            }
-            InboxItem::Watch(control) => runtime.control_watch(thread, control).await,
-            InboxItem::Signal(_) | InboxItem::QueuedMessage(_) | InboxItem::DiscardThread => {
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "this control is not accepted by chat",
-                )
-                .into())
-            }
-        }
-    });
+    let mut work = std::pin::pin!(work);
     let mut output = StreamingOutput::default();
     let outcome = loop {
         tokio::select! {

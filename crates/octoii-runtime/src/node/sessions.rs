@@ -10,7 +10,7 @@ use std::{
 
 use octoii_client::{PeerTunnelConfig, TurnOutcome};
 use octoii_core::{
-    agent::{InboxItem, propose_inbox, submit_inbox},
+    agent::{AgentError, ApprovalIntent, InboxItem, propose_inbox, submit_inbox},
     catalog::{McpConfig, ThreadSummary},
     permissions::Mode,
 };
@@ -31,8 +31,11 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 
 enum Operation {
     Turn(InboxItem, Option<String>, Reply<TurnOutcome>),
+    ResolveApproval(ApprovalIntent, Option<String>, Reply<TurnOutcome>),
+    QueueApproval(ApprovalIntent, Reply<()>),
     Queue(InboxItem, Reply<()>),
     Configure(String, Mode, Reply<()>),
+    RevertCheckpoint(u64, Reply<()>),
     Drive(Reply<()>),
     Delete(Reply<()>),
 }
@@ -40,11 +43,13 @@ enum Operation {
 impl Operation {
     fn reject(self, error: Error) {
         match self {
-            Self::Turn(_, _, done) => {
+            Self::Turn(_, _, done) | Self::ResolveApproval(_, _, done) => {
                 let _ = done.send(Err(error));
             }
             Self::Queue(_, done)
+            | Self::QueueApproval(_, done)
             | Self::Configure(_, _, done)
+            | Self::RevertCheckpoint(_, done)
             | Self::Drive(done)
             | Self::Delete(done) => {
                 let _ = done.send(Err(error));
@@ -225,6 +230,16 @@ impl Node {
         hub: Option<&str>,
         reviewer: Option<String>,
     ) -> Result<TurnOutcome> {
+        self.require_hub(hub)?;
+        let Ok(turn) = self.turn_gate(thread).try_lock_owned() else {
+            self.queue(thread, &item).await?;
+            return Ok(TurnOutcome::Queued);
+        };
+        self.request(thread, turn, |reply| Operation::Turn(item, reviewer, reply))
+            .await
+    }
+
+    fn require_hub(&self, hub: Option<&str>) -> Result<()> {
         if let Some(endpoint) = hub {
             let requested = crate::sync_client(endpoint)?;
             if !self
@@ -237,12 +252,42 @@ impl Node {
                 ));
             }
         }
-        let Ok(turn) = self.turn_gate(thread).try_lock_owned() else {
-            self.queue(thread, &item).await?;
+        Ok(())
+    }
+
+    pub async fn resolve_approval(
+        self: &Rc<Self>,
+        thread: &str,
+        intent: ApprovalIntent,
+        hub: Option<&str>,
+        reviewer: Option<String>,
+    ) -> Result<TurnOutcome> {
+        self.require_hub(hub)?;
+        if self.propose_approval(thread, &intent).await? {
             return Ok(TurnOutcome::Queued);
-        };
-        self.request(thread, turn, |reply| Operation::Turn(item, reviewer, reply))
-            .await
+        }
+        let turn = self.turn_gate(thread).lock_owned().await;
+        self.request(thread, turn, |reply| {
+            Operation::ResolveApproval(intent, reviewer, reply)
+        })
+        .await
+    }
+
+    pub async fn queue_approval(
+        self: &Rc<Self>,
+        thread: &str,
+        intent: ApprovalIntent,
+    ) -> Result<()> {
+        if self.propose_approval(thread, &intent).await? {
+            return Ok(());
+        }
+        let turn = self.turn_gate(thread).lock_owned().await;
+        self.request(thread, turn, |reply| {
+            Operation::QueueApproval(intent, reply)
+        })
+        .await?;
+        self.wake_after_turn(thread);
+        Ok(())
     }
 
     pub async fn queue(self: &Rc<Self>, thread: &str, item: &InboxItem) -> Result<()> {
@@ -385,6 +430,21 @@ impl Node {
         self.request(thread, turn, Operation::Delete).await?;
         self.forget_live(thread);
         Ok(())
+    }
+
+    pub async fn revert_thread_checkpoint(
+        self: &Rc<Self>,
+        thread: &str,
+        turn_id: u64,
+    ) -> Result<()> {
+        let turn = self
+            .turn_gate(thread)
+            .try_lock_owned()
+            .map_err(|_| AgentError::RevertRequiresIdle)?;
+        self.request(thread, turn, |reply| {
+            Operation::RevertCheckpoint(turn_id, reply)
+        })
+        .await
     }
 
     pub async fn run_pending_thread(self: &Rc<Self>, thread: &str) -> Result<()> {
@@ -570,8 +630,35 @@ async fn execute(node: &Rc<Node>, session: &mut ThreadSession<'_>, operation: Op
             .await;
             let _ = done.send(result);
         }
+        Operation::ResolveApproval(intent, reviewer, done) => {
+            let result = async {
+                session.prepare(node, reviewer.or_else(default)).await?;
+                match session.stage_approval(node, intent).await? {
+                    Some(cursor) => session.finish_turn(node, cursor).await,
+                    None => Ok(TurnOutcome::Queued),
+                }
+            }
+            .await;
+            let _ = done.send(result);
+        }
+        Operation::QueueApproval(intent, done) => {
+            let result = async {
+                session.prepare(node, default()).await?;
+                session.stage_approval(node, intent).await.map(|_| ())
+            }
+            .await;
+            let _ = done.send(result);
+        }
         Operation::Configure(model, mode, done) => {
             let _ = done.send(session.configure(node, model, mode).await);
+        }
+        Operation::RevertCheckpoint(turn_id, done) => {
+            let result = async {
+                session.prepare(node, default()).await?;
+                session.revert_checkpoint(turn_id).await
+            }
+            .await;
+            let _ = done.send(result);
         }
         Operation::Drive(done) => {
             let result = async {

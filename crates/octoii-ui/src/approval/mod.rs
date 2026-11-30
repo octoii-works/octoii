@@ -5,7 +5,7 @@ pub(crate) use dock::ask_dock;
 use std::fmt;
 
 use octara::prelude::*;
-use octoii_core::agent::{ApprovalDecision, ApprovalRequest, ApprovalResolution, ToolEffectInput};
+use octoii_core::agent::{ApprovalDecision, ApprovalIntent, ApprovalRequest, ToolEffectInput};
 
 use crate::App;
 
@@ -44,20 +44,14 @@ impl RequestKey {
         &self,
         w: &mut WriteCx<'_>,
         app: App,
-        decision: ApprovalDecision,
-        answer: Option<String>,
+        intent: ApprovalIntent,
         on_failure: impl FnOnce(&mut WriteCx<'_>) + 'static,
     ) {
         let runtime = app.runtime(w);
-        let resolution = ApprovalResolution {
-            id: self.request.clone(),
-            decision,
-            answer,
-        };
         let thread = self.thread.clone();
         w.set(app.activity.resolved_approval, Some(thread.clone()));
         w.spawn_in(app.scope, "Resolve approval", move |task| async move {
-            if let Err(error) = runtime.resolve_approval(&thread, resolution).await {
+            if let Err(error) = runtime.resolve_approval(&thread, intent).await {
                 task.write(move |w| {
                     if w.with(app.activity.resolved_approval, |id| {
                         id.as_ref() == Some(&thread)
