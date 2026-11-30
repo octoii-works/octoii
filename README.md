@@ -1,23 +1,27 @@
-# Octoii (v2 Architecture)
+# Octoii
 
-A local-first, end-to-end encrypted, multi-device native personal AI Agent built on **Siphon `v0.0.3`**, **`octoii-ai 0.0.2`**, **`octoii-tunnel 0.0.1`**, **QuickJS-NG `v0.18.0`**, and **Octara `0.0.12`**.
+Octoii is a local-first, end-to-end encrypted agent for native desktop and mobile hosts. The desktop app and CLI read durable state directly. A resident daemon owns execution and sync, so closing the desktop window leaves active work running.
 
-## Baseline Targets
+## v4 architecture
 
-- **Rust Toolchain**: Edition `2024`, MSRV `1.100`
-- **State, Sync, Durable & Sandbox**: `siphon` **`v0.0.3`** (standard Cargo git tag `v0.0.3` from private `devxiyang/siphon`, **not** vendored; local `[patch]` for co-development)
-- **Models & Multimodal AI**: `octoii-ai` **`0.0.2`** (public `crates.io` — unified vocabulary, multimodal `InputContent`, model catalogue, credentials, provider drivers)
-- **P2P + Relay + ICE Transport**: `octoii-tunnel` **`0.0.1`** (public `crates.io` — key-addressed QUIC multi-ALPN transport over Direct / ICE / Relay, reusing Siphon Ed25519 `DeviceId`)
-- **Deterministic Script Sandbox**: `quickjs-ng` **`v0.18.0`** (isolated inside `octoii-script` for bounded, seeded, replayable `execute` JavaScript)
-- **Native UI (O3–O4)**. Octara **`0.0.12`** supplies the layout kernel, editor protocol, native scrolling, and direct Apple Metal rendering. The Apple targets are macOS 15.4+ and iOS 18.4+. [Published crate](https://crates.io/crates/octara/0.0.12) · [Release source](https://github.com/octoii-works/octara/commit/1834cac2fe06d76be69af9eae0c2f1004308f9d0)
+| Dependency | Target version |
+| --- | --- |
+| Siphon from private Git `devxiyang/siphon` | Tag `v0.0.1` at `96d4a65` |
+| Octara from private Git `devxiyang/octara` | Tag `0.1.4` at `ad21f03f` |
+| `octoii-e2ee` and `octoii-durable` from crates.io | `0.0.1` |
+| `octoii-tunnel` from crates.io | `0.0.2` |
+| `octoii-ai` from crates.io | `0.0.2` |
+| QuickJS-NG in `octoii-script` | `v0.18.0` |
 
-## Core Principles
+- **Durable agent.** Siphon owns scope snapshots, leases, native event and inbox streams, checkpoint retention and sync. Octoii owns the conversation state machine, model context, tool policy and replayable scripts.
+- **Local-first reads.** The client keeps one bounded transcript projection per opened thread, pages older events without losing the reading position, and reads through `TokioPackReader`. The v4 target archives cold event ranges and advances hot snapshots incrementally across pack rollovers.
+- **Authenticated lanes.** `siphon/sync/v1` carries control, `siphon/sync-bulk/v1` carries credit-bound bulk data and `octoii/exec/v1` carries confined workspace and PTY operations.
+- **Privacy.** Secrets have a dedicated encrypted scope. The v4 host design adds secure device key custody, local biometric confirmation, and typed UI redaction.
+- **Native presentation.** Four shared UI crates compose Octara views. The v4 design uses Liquid Glass for chrome, solid reading surfaces, Fluent Kit controls and borrowed sources for large workspace views.
 
-- **Native UI and resident background execution**. The portable app composes shared state and design, workspace views, and settings across four UI crates. On macOS, the desktop and CLI read encrypted state through `TokioPackReader` and exchange commands and live updates with the daemon over a binary local socket. The daemon continues running after `⌘W` or `⌘Q`. An iOS host embeds the runtime and Siphon in process.
-- **Paged transcripts and per-thread drafts**. The transcript opens near the latest message and loads earlier events as you scroll up. It keeps your reading position through streaming and thread switches. Drafts and caret positions follow each thread, and queued follow-ups survive interruption or restart.
-- **Local-First & Offline-Capable**: Every device (Mac, iPhone, Linux VPS, optional Cloudflare Durable Object) is a peer over encrypted per-Thread Siphon `Scope`s. Concurrent local readers (`TokioPackReader`) and offline non-fenced `inbox/` proposals (`commit_non_fenced`) let CLI, UI, and offline mobile devices read and queue messages even while another node holds the execution Lease.
-- **Battle-Tested Product Depth**: Full `octoii-ai` multimodal & catalogue integration, deterministic QuickJS-NG `execute` scripts with replayable settlements, Effect + Shell-AST permission engine (`default` / `auto` second-model review / `full-access` + persistent project `Grants`), zero-copy `Window`/`Compaction`, and clean `Extension`/`Registrar` composition.
-- **Zero-Trust E2EE by Default**: Conversations, Views, Artifacts, Memory, and Secrets sync end-to-end encrypted through untrusted relays / Cloudflare R2 + DO (`octoii-edge::SyncHubHandler`, `wasm32`-verified) or P2P transports.
+**Implementation status.** M1 and M2 are complete at baseline `1f2bbbe`. The current lockfile still uses Siphon `c46bd85` and Octara `0.0.12`. M2.5 will align the Siphon microkernel and storage integration. M3 will migrate Octara and deliver the native UI, privacy and packaging changes. This documentation update changes no code, lockfiles or disk formats.
+
+Rust edition 2024 and MSRV 1.100. The Apple deployment baselines are macOS 15.4 and iOS 18.4.
 
 ## Optional daemon control plane
 
@@ -33,5 +37,6 @@ Each thread request requires an `Authorization: Siphon <hex>` header containing 
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Complete 0→1 architecture: 4-foundation stack, Siphon Scope schemas, `AgentMachine`, `octoii-ai`, deterministic QuickJS `execute`, Effect permissions, `Window`/`Compaction`, `Extension`/`Registrar`, `octoii-runtime` + `ReactiveStore`, unified `View`/`ViewRef`, and O1–O4 roadmap.
-- [docs/IMPLEMENTATION_SPEC.md](docs/IMPLEMENTATION_SPEC.md) — Detailed crate-by-crate engineering specification aligned to Siphon `v0.0.3`, `octoii-ai 0.0.2`, and `quickjs-ng v0.18.0`.
+- [Octoii v4 architecture](docs/ARCHITECTURE.md) covers the scope model, execution, storage, peer lanes, desktop and mobile boundaries, and the M2.5 and M3 acceptance gates.
+- [Repository instructions](AGENTS.md) defines dependency ownership and implementation constraints.
+- [Original implementation specification](docs/IMPLEMENTATION_SPEC.md) records the earlier architecture. Use the v4 architecture for current design decisions.
