@@ -102,6 +102,29 @@ pub(crate) enum ShellArgs {
     },
 }
 
+/// Build the same shell command used by the native executor for signing.
+pub fn managed_shell_command(
+    root: &Path,
+    arguments: &Value,
+) -> Result<Option<(CommandSpec, Duration)>> {
+    let ShellArgs::Run {
+        command,
+        cwd,
+        timeout_ms,
+    } = args(arguments.clone())?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        command_spec(root, cwd, Some(command)),
+        shell_wait(timeout_ms),
+    )))
+}
+
+fn shell_wait(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(10_000).min(60_000))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum TerminalArgs {
@@ -212,8 +235,7 @@ impl<P: ChildProcess + Send + 'static, T: PtyControl + Send + 'static> Processes
             handle: Arc::new(Mutex::new(child)),
             capture,
         });
-        let deadline =
-            Instant::now() + Duration::from_millis(timeout_ms.unwrap_or(10_000).min(60_000));
+        let deadline = Instant::now() + shell_wait(timeout_ms);
         while Instant::now() < deadline {
             match timeout_at(
                 deadline,

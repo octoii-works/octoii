@@ -6,9 +6,9 @@ use octoii_core::schema::{VIEW_INDEX, view_key};
 use octoii_core::view::{DurableView, ViewIndex, ViewPayload, ViewTarget};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,13 +33,14 @@ impl<E: Executor> Tool for ViewTool<E> {
     fn declaration(&self) -> ToolDeclaration {
         native(
             "view",
-            Exposure::Both,
+            ToolExposure::Platform,
+            ToolInvocation::Both,
             "Present, update, inspect, list, or close a durable view. Use the returned view_id in the system's Markdown view reference syntax.",
             view_schema(),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
         Ok(

@@ -210,7 +210,9 @@ struct WorkspaceDetails {
 
 fn workspace_details(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<WorkspaceDetails> {
     let workspace = app.data.workspace(r, thread)?;
-    let local = workspace.host_device_id == app.local_device(r);
+    let this_device = app.local_device(r);
+    let (host_device, checkout) = workspace.select_checkout(this_device)?;
+    let local = host_device == this_device;
     let host = host_name(r, app, &workspace);
     let connection = (!local)
         .then(|| {
@@ -218,13 +220,13 @@ fn workspace_details(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<Works
                 let (peer, _) = catalog
                     .devices
                     .iter()
-                    .find(|(_, device)| device.id == workspace.host_device_id)?;
+                    .find(|(_, device)| device.id == host_device)?;
                 let path = catalog.peer_paths.get(peer)?;
                 Some(format!("{:?} · {} ms", path.via, path.rtt_ms))
             })
         })
         .flatten();
-    let path = workspace_root(r, app, thread).unwrap_or(workspace.root_path);
+    let path = workspace_root(r, app, thread).unwrap_or_else(|| checkout.root_path.clone());
     Some(WorkspaceDetails {
         name: workspace.name,
         host,
@@ -234,14 +236,18 @@ fn workspace_details(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<Works
 }
 
 pub(crate) fn host_name(r: &mut ReadCx<'_>, app: App, workspace: &WorkspaceSpec) -> String {
-    if workspace.host_device_id == app.local_device(r) {
+    let local = app.local_device(r);
+    let Some((host, _)) = workspace.select_checkout(local) else {
+        return "No ready checkout".into();
+    };
+    if host == local {
         return "This device".into();
     }
     r.with(app.data.catalog, |catalog| {
         catalog
             .devices
             .values()
-            .find(|device| device.id == workspace.host_device_id)
+            .find(|device| device.id == host)
             .map(|device| device.name.clone())
             .unwrap_or_else(|| "Remote device".into())
     })
@@ -255,10 +261,8 @@ fn workspace_root(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<String> 
 
 pub(crate) fn local_workspace_path(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<PathBuf> {
     let workspace = app.data.workspace(r, thread)?;
-    if workspace.host_device_id != app.local_device(r) {
-        return None;
-    }
-    let root = workspace_root(r, app, thread).unwrap_or(workspace.root_path);
+    let checkout = workspace.checkout(app.local_device(r))?;
+    let root = workspace_root(r, app, thread).unwrap_or_else(|| checkout.root_path.clone());
     Some(PathBuf::from(root))
 }
 

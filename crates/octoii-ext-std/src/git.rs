@@ -1,8 +1,8 @@
 //! Git supplies context, diff views, and workspace preparation; never tools.git.
 use octoii_core::{
     extension::{
-        Context, Extension, LocalFuture, Registrar, Section, Teller, ThreadCleanup,
-        WorkspacePreparer,
+        Context, ContextContributor, Extension, ExtensionRegistrar, LocalFuture, Section,
+        ThreadCleanup, WorkspacePreparer,
     },
     view::{DurableView, ViewPayload, ViewTarget},
 };
@@ -97,16 +97,16 @@ impl Extension for GitExtension {
     fn description(&self) -> &str {
         "Repository context, isolated workspaces and diff views"
     }
-    fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String> {
+    fn build(self: Box<Self>, registrar: &mut ExtensionRegistrar<'_>) -> Result<(), String> {
         let git = Rc::new(*self);
-        registrar.teller(git.clone());
+        registrar.context_contributor(git.clone());
         registrar.workspace_preparer(git.clone());
         registrar.on_thread_deleted(git);
         Ok(())
     }
 }
-impl Teller for GitExtension {
-    fn tell<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+impl ContextContributor for GitExtension {
+    fn contribute<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
             let status = git(
                 context.workspace.unwrap_or(&self.root),
@@ -253,12 +253,12 @@ mod tests {
         .await
         .unwrap();
         let extension = GitExtension::new(root.clone());
-        let mut registrar = Registrar::default();
-        Box::new(extension.clone()).build(&mut registrar).unwrap();
+        let mut registrar = octoii_core::extension::Registrar::default();
+        registrar.extension(Box::new(extension.clone())).unwrap();
         let worktree = registrar.prepare_workspace("thread", &root).await.unwrap();
         assert_ne!(worktree, root);
         assert!(worktree.join(".git").is_file());
-        assert!(registrar.tools.is_empty());
+        assert!(registrar.tools().next().is_none());
         tokio::fs::write(worktree.join("file.txt"), "after\n")
             .await
             .unwrap();

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use siphon_hub::{ChunkResponse, HubOperation, HubResponse};
+use siphon_hub::{ChunkResponse, HubOperation, HubResponse, ReachabilityDigest};
 use siphon_store::{
     CasOutcome, ChunkId, DeviceId, DeviceRoster, Durability, RefHash, SignedRefHead, SignedRequest,
     StoreError,
@@ -17,6 +17,11 @@ pub struct HubRequest {
     operation: Operation,
 }
 
+pub enum HubRequestOperation<'a> {
+    Relay(HubOperation<'a>),
+    Reachability(&'a [u8]),
+}
+
 impl HubRequest {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (envelope, operation) = decode::<(Vec<u8>, WireOperation)>(bytes)?;
@@ -26,8 +31,8 @@ impl HubRequest {
         })
     }
 
-    pub fn operation(&self) -> HubOperation<'_> {
-        match &self.operation {
+    pub fn operation(&self) -> HubRequestOperation<'_> {
+        HubRequestOperation::Relay(match &self.operation {
             Operation::Head => HubOperation::Head,
             Operation::BranchHead(writer) => HubOperation::BranchHead { writer: *writer },
             Operation::Cas(expected, next, durability) => HubOperation::Cas {
@@ -46,7 +51,18 @@ impl HubRequest {
                 durability: *durability,
             },
             Operation::PublishRoster(roster) => HubOperation::PublishRoster { roster },
-        }
+            Operation::Reachability(bytes) => return HubRequestOperation::Reachability(bytes),
+        })
+    }
+
+    pub(super) fn encode_reachability(
+        request: &SignedRequest,
+        digest: &ReachabilityDigest,
+    ) -> Result<Bytes> {
+        encode(&(
+            request.encode()?,
+            WireOperation::Reachability(digest.encode()),
+        ))
     }
 
     pub(super) fn encode(request: &SignedRequest, operation: HubOperation<'_>) -> Result<Bytes> {
@@ -97,6 +113,7 @@ enum Operation {
     GetChunks(Vec<ChunkId>),
     PutChunks(Vec<(ChunkId, Bytes)>, Durability),
     PublishRoster(DeviceRoster),
+    Reachability(Vec<u8>),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +125,7 @@ enum WireOperation {
     GetChunks(Vec<[u8; 32]>),
     PutChunks(Vec<([u8; 32], Bytes)>, WireDurability),
     PublishRoster(Vec<u8>),
+    Reachability(Vec<u8>),
 }
 
 impl TryFrom<WireOperation> for Operation {
@@ -140,6 +158,7 @@ impl TryFrom<WireOperation> for Operation {
             WireOperation::PublishRoster(roster) => {
                 Operation::PublishRoster(DeviceRoster::decode(&roster)?)
             }
+            WireOperation::Reachability(bytes) => Operation::Reachability(bytes),
         })
     }
 }

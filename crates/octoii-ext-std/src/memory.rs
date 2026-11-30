@@ -4,12 +4,12 @@ use std::rc::Rc;
 
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use octoii_core::{
-    extension::{Context, Registrar, Section, Teller},
+    extension::{Context, ContextContributor, Extension, ExtensionRegistrar, Registrar, Section},
     memory::{MemoryEntry, SKILL_SCOPE_TAG},
 };
 use serde::Deserialize;
@@ -21,11 +21,32 @@ use crate::{Error, Result, args, tool_result};
 
 struct MemoryTool(Option<Rc<dyn MemoryHost>>);
 struct SkillsTool(Option<Rc<dyn MemoryHost>>);
+impl Extension for SkillsTool {
+    fn name(&self) -> &str {
+        "workflows"
+    }
+
+    fn title(&self) -> &str {
+        "Workflows"
+    }
+
+    fn description(&self) -> &str {
+        "Find reusable skills"
+    }
+
+    fn build(
+        self: Box<Self>,
+        registrar: &mut ExtensionRegistrar<'_>,
+    ) -> std::result::Result<(), String> {
+        registrar.tool(Rc::<Self>::from(self))
+    }
+}
 impl Tool for MemoryTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
             "memory",
-            Exposure::Both,
+            ToolExposure::Platform,
+            ToolInvocation::Both,
             "Read, search or write long-term user memory.",
             variants(vec![
                 action("read", json!({"query":text()}), &[]),
@@ -38,8 +59,8 @@ impl Tool for MemoryTool {
             ]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
         Ok(
@@ -65,14 +86,15 @@ impl Tool for MemoryTool {
 impl Tool for SkillsTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "skills",
-            Exposure::Both,
+            "workflows.skills",
+            ToolExposure::Platform,
+            ToolInvocation::Script,
             "Find reusable skills from memory.",
             object(json!({"query":text()}), &[]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)
@@ -164,14 +186,14 @@ pub(crate) fn register(
     registrar: &mut Registrar,
     host: Option<Rc<dyn MemoryHost>>,
 ) -> std::result::Result<(), String> {
-    registrar.tool(Rc::new(MemoryTool(host.clone())))?;
-    registrar.tool(Rc::new(SkillsTool(host.clone())))?;
+    registrar.system_tool(Rc::new(MemoryTool(host.clone())))?;
+    registrar.extension(Box::new(SkillsTool(host.clone())))?;
     if let Some(host) = host {
-        registrar.teller(Rc::new(Recall {
+        registrar.context_contributor(Rc::new(Recall {
             host: host.clone(),
             scope: "user",
         }));
-        registrar.teller(Rc::new(Recall {
+        registrar.context_contributor(Rc::new(Recall {
             host,
             scope: "skill",
         }));
@@ -183,8 +205,8 @@ struct Recall {
     host: Rc<dyn MemoryHost>,
     scope: &'static str,
 }
-impl Teller for Recall {
-    fn tell<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+impl ContextContributor for Recall {
+    fn contribute<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
             let entries = self.host.search("").await?;
             let text = entries

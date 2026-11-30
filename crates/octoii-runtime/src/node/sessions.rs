@@ -16,7 +16,8 @@ use octoii_core::{
 };
 use siphon_durable::Clock;
 use siphon_node::{
-    AlarmRecord, LeaseState, NodeHost, NodeScheduler, ScopeSlot, ScopeState, WakeEvent,
+    AlarmRecord, LeaseState, NodeHost, NodeScheduler, Notification, ScopeSlot, ScopeState,
+    TickBudget,
 };
 use siphon_store::{AuthVerifier, ChunkId, Lease, Permission, RefStore, ScopeId, WatchFilter};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
@@ -24,8 +25,11 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
 use super::{Node, ScheduleChanges, ThreadWork};
 use crate::{
     Error, ExecutionScope, Result,
+    history::{ArchiveWork, ThreadArchive},
     session::{ThreadSession, expired_local_lease, inspect_work},
 };
+
+const ARCHIVE_IDLE_DELAY: Duration = Duration::from_millis(250);
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
@@ -164,7 +168,6 @@ impl Host {
 #[derive(Default)]
 pub(super) struct Sessions {
     host: RefCell<Host>,
-    stopped: Cell<bool>,
 }
 
 impl Sessions {
@@ -176,7 +179,7 @@ impl Sessions {
         let now = || node.profile.clock().now_ms();
         let scope = summary.scope_id;
         loop {
-            if self.stopped.get() {
+            if !node.supervisor.accepts_new_work() {
                 return Err(Error::RuntimeStopped);
             }
             let authority = node.profile.roster_stamp(scope)?;
@@ -654,26 +657,44 @@ impl Node {
         Ok(())
     }
 
-    pub fn take_scheduled_wakes(
+    pub fn notify_scheduled_scope(
+        &self,
+        scheduler: &mut NodeScheduler,
+        scope: ScopeId,
+        notification: Notification,
+    ) {
+        if let Some(slot) = self.scheduled_slot(scope) {
+            scheduler.notify(slot, notification);
+        }
+    }
+
+    pub fn take_scheduled_work(
         &self,
         scheduler: &mut NodeScheduler,
         now_ms: u64,
     ) -> Result<Vec<ScopeId>> {
         let mut host = self.sessions.host.borrow_mut();
-        let mut scheduled = Vec::new();
-        for wake in scheduler.take_due(&mut host.scopes, now_ms)? {
-            let slot = match wake {
-                WakeEvent::Near { slot, .. } | WakeEvent::Alarm { slot, .. } => slot,
-            };
-            let Some(core) = host.scopes.core(slot) else {
-                continue;
-            };
-            let scope = core.scope_id();
+        const DISPATCHES: usize = 32;
+        let budget = TickBudget {
+            dispatches: DISPATCHES,
+            ..TickBudget::default()
+        };
+        let mut tick = scheduler.begin_tick(&mut host.scopes, now_ms, budget)?;
+        let mut batch = tick.dispatch::<_, DISPATCHES>(&mut host.scopes)?;
+        let mut scheduled = Vec::with_capacity(DISPATCHES);
+        for dispatch in batch.jobs_mut() {
+            let slot = dispatch.work().slot;
+            let scope = host
+                .scopes
+                .core(slot)
+                .expect("scheduler returned live slot")
+                .scope_id();
             if host.scheduled.contains(&scope) {
                 scheduled.push(scope);
             } else {
                 host.remove_unscheduled(slot, now_ms)?;
             }
+            dispatch.complete();
         }
         Ok(scheduled)
     }
@@ -692,7 +713,7 @@ impl Node {
     }
 
     pub async fn close_sessions(&self) {
-        self.sessions.stopped.set(true);
+        self.supervisor.begin_drain();
         let closed = {
             let mut host = self.sessions.host.borrow_mut();
             let active = host.active.iter().copied().collect::<Vec<_>>();
@@ -736,6 +757,7 @@ async fn serve(
     let thread = &open.summary.id;
     drop(owner);
     let mut session = ThreadSession::new(&open, clock, lease);
+    let mut history = ThreadArchive::default();
     loop {
         let Some(node) = lifetime.node.upgrade() else {
             request.operation.reject(Error::RuntimeStopped);
@@ -765,6 +787,9 @@ async fn serve(
         completed.reply();
         let idle = tokio::time::sleep(Duration::from_millis(lease.get()));
         tokio::pin!(idle);
+        let archive = tokio::time::sleep(ARCHIVE_IDLE_DELAY);
+        tokio::pin!(archive);
+        let mut archive_epoch = lease_state.map(|lease| lease.epoch);
         let next = loop {
             tokio::select! {
                 biased;
@@ -792,6 +817,30 @@ async fn serve(
                     }
                     incoming.close();
                     break incoming.recv().await;
+                }
+                () = &mut archive, if archive_epoch.is_some() => {
+                    // The idle session owns the existing lease and yields to foreground
+                    // requests between segments. Direct inbox writers can race the CAS.
+                    let result = async {
+                        let reader = open.scope.reader();
+                        let mirrored = reader.chunks().get_ref(open.scope.id()).await?;
+                        let snapshot = reader.snapshot_at(mirrored).await?;
+                        history.step(
+                            &*open.scope,
+                            &snapshot,
+                            archive_epoch.expect("enabled archive timer"),
+                            &clock,
+                        ).await
+                    };
+                    match Box::pin(result).await {
+                        Ok(ArchiveWork::Pending) => {}
+                        Ok(ArchiveWork::Idle) => archive_epoch = None,
+                        Err(error) => {
+                            tracing::warn!(%thread, %error, "could not archive thread events");
+                            archive_epoch = None;
+                        }
+                    }
+                    archive.as_mut().reset(tokio::time::Instant::now() + ARCHIVE_IDLE_DELAY);
                 }
             }
         };
@@ -882,7 +931,12 @@ async fn execute(
             let result = async {
                 let scope = session.scope();
                 let id = scope.id();
-                let work = inspect_work(scope, node.profile.clock().now_ms()).await?;
+                let work = inspect_work(
+                    scope,
+                    node.profile.clock().now_ms(),
+                    &siphon::kernel::NoopMetrics,
+                )
+                .await?;
                 if node.worker_demand(id, &work, session.epoch()) == ThreadWork::Ready {
                     session.prepare(node, default()).await?;
                     session.drive(node).await?;

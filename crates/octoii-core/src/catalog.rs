@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
-use crate::schema::{
-    ThreadId, ViewId, WorkspaceId, device_id, hlc, named_key, optional_scope_id, scope_id,
+use crate::{
+    advisory::ADVISORIES,
+    driver::HarnessInstanceRef,
+    schema::{ThreadId, ViewId, WorkspaceId, device_id, hlc, named_key, scope_id},
 };
 
 pub const GRANTS: &[u8] = b"grant/";
@@ -19,6 +21,7 @@ pub fn grant_key(project_id: &str) -> Bytes {
 pub const THREADS: &[u8] = b"t/";
 pub const WORKSPACES: &[u8] = b"w/";
 pub const DEVICES: &[u8] = b"d/";
+pub const HARNESS_INSTANCES: &[u8] = b"harness/";
 pub const PROVIDERS: &[u8] = b"cfg/providers/";
 pub const MCP: &[u8] = b"cfg/mcp/";
 pub const PREFS: &[u8] = b"cfg/prefs";
@@ -55,14 +58,100 @@ pub struct ThreadSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
     pub id: WorkspaceId,
     pub name: String,
+    #[serde(with = "checkout_map")]
+    pub host_bindings: BTreeMap<DeviceId, HostCheckout>,
+}
+
+impl WorkspaceSpec {
+    pub fn checkout(&self, host: DeviceId) -> Option<&HostCheckout> {
+        self.host_bindings
+            .get(&host)
+            .filter(|checkout| checkout.state == CheckoutState::Ready)
+    }
+
+    /// Use the local checkout if present. Remote execution requires a single
+    /// eligible target until the caller selects a specific host.
+    pub fn select_checkout(&self, local: DeviceId) -> Option<(DeviceId, &HostCheckout)> {
+        if let Some(checkout) = self.checkout(local) {
+            return Some((local, checkout));
+        }
+        let mut ready = self
+            .host_bindings
+            .iter()
+            .filter(|(_, checkout)| checkout.state == CheckoutState::Ready);
+        let (&host, checkout) = ready.next()?;
+        ready.next().is_none().then_some((host, checkout))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCheckout {
     pub root_path: String,
-    #[serde(with = "device_id")]
-    pub host_device_id: DeviceId,
-    #[serde(with = "optional_scope_id")]
-    pub sync_scope_id: Option<ScopeId>,
+    pub git_common_id: Option<String>,
+    pub state: CheckoutState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutState {
+    Ready,
+    Unavailable,
+}
+
+mod checkout_map {
+    use serde::{Deserializer, Serializer};
+
+    use super::*;
+
+    #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Key(#[serde(with = "device_id")] DeviceId);
+
+    pub(super) fn serialize<S: Serializer>(
+        bindings: &BTreeMap<DeviceId, HostCheckout>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            bindings
+                .iter()
+                .map(|(&host, checkout)| (Key(host), checkout)),
+        )
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<DeviceId, HostCheckout>, D::Error> {
+        Ok(BTreeMap::<Key, HostCheckout>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(Key(host), checkout)| (host, checkout))
+            .collect())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessInstanceDescriptor {
+    pub identity: HarnessInstanceRef,
+    pub name: String,
+    pub notes: String,
+    pub capabilities: BTreeSet<HarnessCapability>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessCapability {
+    Resume,
+    Fork,
+    InSessionModelSwitch,
+    ApprovalRequests,
+    Questions,
+    StepLists,
+    Exploration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -157,7 +246,11 @@ pub(crate) fn personal_scope_id(domain: &str, authority: DeviceId) -> ScopeId {
 }
 
 pub fn catalog_policies() -> MergePolicies {
-    MergePolicies::new(MergePolicy::LwwHlc)
+    let mut policies = MergePolicies::new(MergePolicy::LwwHlc);
+    for prefix in [WORKSPACES, ADVISORIES] {
+        policies.set_prefix(Bytes::from_static(prefix), MergePolicy::FencedOnly);
+    }
+    policies
 }
 
 pub fn thread_key(id: &str) -> Bytes {
@@ -166,6 +259,18 @@ pub fn thread_key(id: &str) -> Bytes {
 
 pub fn workspace_key(id: &str) -> Bytes {
     named_key("w/", id)
+}
+
+pub fn harness_instance_key(instance: &HarnessInstanceRef) -> Bytes {
+    named_key(
+        "harness/",
+        &format!(
+            "{}/{}/{}",
+            hex::encode(instance.host.0),
+            instance.driver.as_str(),
+            hex::encode(instance.instance_id.as_bytes())
+        ),
+    )
 }
 
 pub fn device_key(id: DeviceId) -> Bytes {
@@ -180,18 +285,42 @@ pub fn mcp_key(name: &str) -> Bytes {
     named_key("cfg/mcp/", name)
 }
 
-pub fn valid_mcp_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::HarnessDriverKind;
     use crate::schema::{decode, encode};
+
+    #[test]
+    fn workspace_bindings_round_trip_and_reject_ambiguous_remote_routing() {
+        let local = DeviceId([1; 32]);
+        let peer = DeviceId([2; 32]);
+        let primary = HostCheckout {
+            root_path: "/work/project".into(),
+            git_common_id: Some("git-id".into()),
+            state: CheckoutState::Ready,
+        };
+        let secondary = HostCheckout {
+            root_path: "/projects/test".into(),
+            ..primary.clone()
+        };
+        let mut project = WorkspaceSpec {
+            id: "project".into(),
+            name: "Project".into(),
+            host_bindings: BTreeMap::from([(local, primary), (peer, secondary)]),
+        };
+        let encoded = encode(&project).unwrap();
+        let value: serde_json::Value = decode(&encoded).unwrap();
+        assert_eq!(
+            value["host_bindings"][hex::encode(local.0)]["state"],
+            "ready"
+        );
+        assert_eq!(decode::<WorkspaceSpec>(&encoded).unwrap(), project);
+        assert_eq!(project.select_checkout(local).unwrap().0, local);
+        assert_eq!(project.select_checkout(DeviceId([3; 32])), None);
+        project.host_bindings.get_mut(&local).unwrap().state = CheckoutState::Unavailable;
+        assert_eq!(project.select_checkout(local).unwrap().0, peer);
+    }
 
     #[test]
     fn device_records_and_keys_use_canonical_hex() {
@@ -212,13 +341,33 @@ mod tests {
     }
 
     #[test]
-    fn mcp_server_names_fit_one_tool_namespace_segment() {
-        assert!(valid_mcp_server_name("My_server-42"));
-        assert!(valid_mcp_server_name(&"m".repeat(128)));
-        for name in ["", "server.name", "a/b", "a b", "工具"] {
-            assert!(!valid_mcp_server_name(name));
-        }
-        assert!(!valid_mcp_server_name(&"m".repeat(129)));
+    fn harness_catalog_items_are_host_scoped_and_reject_private_profile_fields() {
+        let descriptor = HarnessInstanceDescriptor {
+            identity: HarnessInstanceRef {
+                driver: HarnessDriverKind::Claude,
+                host: DeviceId([1; 32]),
+                instance_id: "work".into(),
+            },
+            name: "Claude work".into(),
+            notes: "Use for review.".into(),
+            capabilities: BTreeSet::from([HarnessCapability::Resume]),
+        };
+        let key = harness_instance_key(&descriptor.identity);
+        assert!(key.starts_with(HARNESS_INSTANCES));
+        assert_ne!(
+            key,
+            harness_instance_key(&HarnessInstanceRef {
+                host: DeviceId([2; 32]),
+                ..descriptor.identity.clone()
+            })
+        );
+        let mut wire = serde_json::to_value(&descriptor).unwrap();
+        assert_eq!(
+            serde_json::from_value::<HarnessInstanceDescriptor>(wire.clone()).unwrap(),
+            descriptor
+        );
+        wire["profile_dir"] = serde_json::json!("/private/work");
+        assert!(serde_json::from_value::<HarnessInstanceDescriptor>(wire).is_err());
     }
 
     #[test]

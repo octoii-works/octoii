@@ -51,7 +51,7 @@ fn read(directory: &Path) -> Result<BTreeMap<String, String>> {
 
 #[cfg(test)]
 mod tests {
-    use octoii_core::catalog::{WorkspaceSpec, workspace_key};
+    use octoii_core::catalog::{CheckoutState, HostCheckout, WorkspaceSpec, workspace_key};
 
     use super::*;
     use crate::LocalProfile;
@@ -69,9 +69,14 @@ mod tests {
         let forged = WorkspaceSpec {
             id: "forged".into(),
             name: "forged".into(),
-            root_path: root.canonicalize().unwrap().to_str().unwrap().into(),
-            host_device_id: profile.device_id(),
-            sync_scope_id: None,
+            host_bindings: BTreeMap::from([(
+                profile.device_id(),
+                HostCheckout {
+                    root_path: root.canonicalize().unwrap().to_str().unwrap().into(),
+                    git_common_id: None,
+                    state: CheckoutState::Ready,
+                },
+            )]),
         };
         profile
             .set_catalog(workspace_key(&forged.id), &forged)
@@ -95,10 +100,12 @@ mod tests {
             profile.workspace_root(&workspace.id).await.unwrap(),
             root.canonicalize().unwrap()
         );
-        let modified = WorkspaceSpec {
-            root_path: other.canonicalize().unwrap().to_str().unwrap().into(),
-            ..workspace
-        };
+        let mut modified = workspace;
+        modified
+            .host_bindings
+            .get_mut(&profile.device_id())
+            .unwrap()
+            .root_path = other.canonicalize().unwrap().to_str().unwrap().into();
         profile
             .set_catalog(workspace_key(&modified.id), &modified)
             .await

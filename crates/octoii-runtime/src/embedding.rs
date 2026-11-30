@@ -362,7 +362,7 @@ mod tests {
         };
         fixture.transport.responses.lock().unwrap().extend([
             vec![response(call(
-                "question",
+                "thread.ask",
                 "question",
                 json!({"prompt":"Continue?"}),
             ))],

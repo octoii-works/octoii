@@ -6,10 +6,71 @@ use octoii_core::{
     llm::{InputContent, LlmMessage},
     view::ViewEvidence,
 };
+use serde::Deserialize;
+use siphon_db::{DbError, ScopeSnapshot};
+use siphon_durable::{ArchivableScope, Clock, DurableError, ReadScopeCx, archive_events};
 
-fn result_content(value: &serde_json::Value) -> Vec<InputContent> {
+use crate::Result;
+
+const HOT_EVENT_WINDOW: u64 = 768;
+const ARCHIVE_INCREMENT: u64 = 256;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveWork {
+    Idle,
+    Pending,
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadArchive {
+    archived_through: u64,
+}
+
+impl ThreadArchive {
+    /// Archive at most one Siphon segment under the session's existing lease.
+    pub(crate) async fn step(
+        &mut self,
+        scope: &impl ArchivableScope,
+        snapshot: &ScopeSnapshot,
+        epoch: u64,
+        clock: &impl Clock,
+    ) -> Result<ArchiveWork> {
+        if !snapshot
+            .head()
+            .and_then(|head| head.lease)
+            .is_some_and(|lease| {
+                lease.owner == scope.writer()
+                    && lease.epoch == epoch
+                    && lease.expires_at.physical_ms > clock.now_ms()
+            })
+        {
+            return Ok(ArchiveWork::Idle);
+        }
+        let end = ReadScopeCx::at(scope, snapshot).event_cursor().await?;
+        // Move the target in increments so a short turn does not seal a tiny segment.
+        let through = end.saturating_sub(HOT_EVENT_WINDOW) / ARCHIVE_INCREMENT * ARCHIVE_INCREMENT;
+        if through <= self.archived_through {
+            return Ok(ArchiveWork::Idle);
+        }
+        let archived = match archive_events(scope, through + 1, epoch, clock.now_ms()).await {
+            Ok(Some(receipt)) => receipt.segment.end_seq,
+            Ok(None) => through,
+            Err(DurableError::Db(DbError::Conflict)) => return Ok(ArchiveWork::Pending),
+            Err(DurableError::EpochFenced) => return Ok(ArchiveWork::Idle),
+            Err(error) => return Err(error.into()),
+        };
+        self.archived_through = archived;
+        Ok(if archived < through {
+            ArchiveWork::Pending
+        } else {
+            ArchiveWork::Idle
+        })
+    }
+}
+
+pub(crate) fn result_media(value: &serde_json::Value) -> Vec<InputContent> {
     fn images(value: &serde_json::Value, output: &mut Vec<InputContent>) {
-        if let Ok(content) = serde_json::from_value::<InputContent>(value.clone())
+        if let Ok(content) = InputContent::deserialize(value)
             && !matches!(content, InputContent::InputText { .. })
         {
             output.push(content);
@@ -39,6 +100,11 @@ fn result_content(value: &serde_json::Value) -> Vec<InputContent> {
     }
     let mut output = Vec::new();
     images(value, &mut output);
+    output
+}
+
+fn result_content(value: &serde_json::Value) -> Vec<InputContent> {
+    let mut output = result_media(value);
     if output.is_empty() {
         return vec![InputContent::text(value.to_string())];
     }
@@ -152,9 +218,153 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
+
+    use octoii_client::NewThread;
     use octoii_core::{agent::UserMessage, llm::Usage};
     use serde_json::json;
+    use siphon_durable::{TurnCommit, claim_and_commit_turn};
     use siphon_store::DeviceId;
+
+    #[tokio::test]
+    async fn archive_keeps_the_hot_window_and_paged_cursors_across_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(dir.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Long session".into(),
+                model: "openai/gpt-4.1-mini".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let clock = profile.clock();
+        let events: Vec<_> = (1_u64..=2200)
+            .map(|seq| bytes::Bytes::copy_from_slice(&seq.to_be_bytes()))
+            .collect();
+        let claim = claim_and_commit_turn(
+            &scope,
+            scope.begin().await.unwrap(),
+            clock.now_ms(),
+            NonZeroU64::new(60_000).unwrap(),
+            TurnCommit {
+                event_appends: events,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await.unwrap();
+        let mut archive = ThreadArchive::default();
+        assert!(matches!(
+            archive
+                .step(&scope, &snapshot, claim.epoch + 1, &clock)
+                .await
+                .unwrap(),
+            ArchiveWork::Idle
+        ));
+        assert_eq!(
+            reader.snapshot().await.unwrap().ref_hash(),
+            snapshot.ref_hash()
+        );
+
+        for (expected_hot_start, progress) in
+            [(1025, ArchiveWork::Pending), (1281, ArchiveWork::Idle)]
+        {
+            let snapshot = reader.snapshot().await.unwrap();
+            assert_eq!(
+                archive
+                    .step(&scope, &snapshot, claim.epoch, &clock)
+                    .await
+                    .unwrap(),
+                progress,
+            );
+            let snapshot = reader.snapshot().await.unwrap();
+            let read = ReadScopeCx::at(reader, &snapshot);
+            assert_eq!(read.event_cursor().await.unwrap(), 2200);
+            assert_eq!(
+                read.read_latest_events(2200).await.unwrap()[0].0,
+                expected_hot_start
+            );
+            let start = expected_hot_start - 2;
+            let end = expected_hot_start + 2;
+            let page = read.read_events_range(start..=end).await.unwrap();
+            let expected: Vec<_> = (start..=end)
+                .map(|seq| (seq, bytes::Bytes::copy_from_slice(&seq.to_be_bytes())))
+                .collect();
+            assert_eq!(page, expected);
+        }
+
+        let snapshot = reader.snapshot().await.unwrap();
+        assert!(matches!(
+            archive
+                .step(&scope, &snapshot, claim.epoch, &clock)
+                .await
+                .unwrap(),
+            ArchiveWork::Idle
+        ));
+        assert_eq!(
+            reader.snapshot().await.unwrap().ref_hash(),
+            snapshot.ref_hash()
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn idle_thread_session_archives_history_under_its_lease() {
+        use std::{rc::Rc, time::Duration};
+
+        use octoii_client::TurnOutcome;
+        use octoii_core::{agent::InboxItem, permissions::Sandbox, schema::encode};
+        use siphon_db::KeyRange;
+        use siphon_durable::EVENT_ARCHIVE_PREFIX;
+
+        use crate::{LocalProfile, Node, NodeConfig, node::tests::TestHost};
+
+        tokio::task::LocalSet::new()
+            .run_until(Box::pin(async {
+                let dir = tempfile::tempdir().unwrap();
+                let profile = LocalProfile::init(dir.path()).await.unwrap();
+                let thread = profile
+                    .create_thread(NewThread {
+                        title: "Idle archive".into(),
+                        model: "openai/gpt-4.1-mini".into(),
+                        workspace: None,
+                        mode: octoii_core::permissions::Mode::Default,
+                    })
+                    .await
+                    .unwrap();
+                let scope = profile.scope(thread.scope_id).unwrap();
+                let clock = profile.clock();
+                let seed = claim_and_commit_turn(
+                    &scope,
+                    scope.begin().await.unwrap(),
+                    clock.now_ms(),
+                    NonZeroU64::MIN,
+                    TurnCommit {
+                        event_appends: vec![encode(&ThreadEvent::TurnCancelled).unwrap(); 1024],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let reader = scope.reader();
+                let mut changes = reader.watch_range(KeyRange::prefix(EVENT_ARCHIVE_PREFIX)).await.unwrap();
+                let node = Rc::new(Node::new(profile, NodeConfig::default(), Rc::new(TestHost { sandbox: Sandbox::Confined })));
+                let outcome = node.submit(&thread.id, InboxItem::Cancel).await.unwrap();
+                assert!(matches!(outcome, TurnOutcome::Complete(events) if events.len() == 1 && events[0].0 == 1025));
+
+                tokio::time::timeout(Duration::from_secs(5), changes.recv()).await.unwrap().unwrap().unwrap();
+                let snapshot = reader.snapshot().await.unwrap();
+                assert_eq!(snapshot.head().unwrap().epoch, seed.epoch + 1);
+                assert_eq!(ReadScopeCx::at(reader, &snapshot).read_latest_events(1025).await.unwrap()[0].0, 257);
+                node.close_sessions().await;
+            }))
+            .await;
+    }
 
     #[test]
     fn history_defers_steers_until_all_parallel_tool_results_are_paired() {

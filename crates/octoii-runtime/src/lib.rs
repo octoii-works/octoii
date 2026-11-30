@@ -8,10 +8,12 @@ pub mod hub;
 mod operations;
 mod remote_paths;
 pub use executor::ExecutorHandle;
+mod managed_tools;
 mod membership;
 mod memory;
 mod node;
-mod peer_sync;
+#[doc(hidden)]
+pub mod peer_sync;
 mod profile;
 mod remote;
 #[doc(hidden)]
@@ -19,6 +21,7 @@ pub mod remote_exec;
 mod runner;
 mod services;
 mod session;
+mod spi;
 mod storage_gc;
 mod sync;
 mod threads;
@@ -29,12 +32,14 @@ pub use embedding::{RuntimeConfig, start};
 pub(crate) use node::Node;
 pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
 pub use siphon_store::DeviceId;
+pub use spi::{ProcessSupervisor, RuntimeObserver};
 pub mod hosting {
     //! Local execution controls for the headless host.
     pub use crate::node::{Node, ScheduleChanges, ThreadInspection, ThreadWork};
     pub use crate::operations::execute_op;
 }
 pub use hub::HubClient;
+pub use managed_tools::managed_idempotency_key;
 pub use profile::{LocalProfile, LocalScope};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
 pub use remote_exec::EXEC_ALPN;
@@ -91,7 +96,9 @@ pub enum Error {
     RemoteWorkspace(String),
     #[error("workspace {0} is already local")]
     LocalWorkspace(String),
-    #[error("workspace {0} changed hosts; configure its RemoteExec binding again")]
+    #[error("workspace {0} has no unambiguous ready checkout")]
+    WorkspaceCheckoutUnavailable(String),
+    #[error("workspace {0} changed its execution binding")]
     WorkspaceBindingChanged(String),
     #[error("workspace host {0} is not an authorized member")]
     UnauthorizedWorkspaceHost(String),

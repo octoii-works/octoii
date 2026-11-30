@@ -78,20 +78,24 @@ fn page_choices(r: &mut ReadCx<'_>, app: App, page: PalettePage) -> Choices {
             .into_iter()
             .map(|(id, label, _)| (format!("mode/{id}"), Choice::new(label)))
             .collect(),
-        PalettePage::Workspaces => r.with(app.data.catalog, |catalog| {
-            let mut rows = catalog
-                .workspaces
-                .values()
-                .map(|workspace| {
-                    (
-                        format!("workspace/{}", workspace.id),
-                        Choice::new(&workspace.name).description(&workspace.root_path),
-                    )
-                })
-                .collect::<Choices>();
-            rows.sort_by(|(_, left), (_, right)| left.label.cmp(&right.label));
-            rows
-        }),
+        PalettePage::Workspaces => {
+            let local = app.local_device(r);
+            r.with(app.data.catalog, |catalog| {
+                let mut rows = catalog
+                    .workspaces
+                    .values()
+                    .filter_map(|workspace| {
+                        let (_, checkout) = workspace.select_checkout(local)?;
+                        Some((
+                            format!("workspace/{}", workspace.id),
+                            Choice::new(&workspace.name).description(&checkout.root_path),
+                        ))
+                    })
+                    .collect::<Choices>();
+                rows.sort_by(|(_, left), (_, right)| left.label.cmp(&right.label));
+                rows
+            })
+        }
     }
 }
 

@@ -314,11 +314,12 @@ fn activate_link(
         _ => w
             .read(|r| {
                 let workspace = app.data.workspace(r, thread)?;
+                let (_, checkout) = workspace.select_checkout(app.local_device(r))?;
                 r.with(app.workspace_info, |workspaces| {
                     let root = workspaces
                         .get(thread)
                         .and_then(|info| info.root.as_deref())
-                        .unwrap_or(&workspace.root_path);
+                        .unwrap_or(&checkout.root_path);
                     workspace_file(url, Some(Path::new(root)))
                 })
             })

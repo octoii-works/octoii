@@ -25,7 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 siphon-db = { workspace = true, features = ["gcs-index"] }
 siphon-hub.workspace = true
-siphon = { workspace = true, features = ["node"] }
+siphon = { workspace = true, features = ["kernel", "node"] }
 siphon-node = { workspace = true, features = ["pack-gc"] }
 siphon-net = { workspace = true, features = ["multipath", "transport"] }
 siphon-sync = { workspace = true, features = ["negentropy", "snap-sync"] }

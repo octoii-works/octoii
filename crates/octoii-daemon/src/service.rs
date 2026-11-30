@@ -13,7 +13,8 @@ use octoii_runtime::{
     hosting::{Node, ThreadWork},
 };
 use siphon::durable::Clock;
-use siphon_node::{NEAR_TIMER_HORIZON_MS, NearTimerId, NearTimerKind, NodeScheduler, ScopeSlot};
+use siphon::kernel::timing_wheel::TimerId;
+use siphon_node::{NEAR_TIMER_HORIZON_MS, NearTimerKind, NodeScheduler, Notification, ScopeSlot};
 use siphon_store::ScopeId;
 use siphon_tokio::TokioClock;
 use std::{
@@ -55,7 +56,7 @@ struct Timeout {
     at_ms: u64,
     kind: NearTimerKind,
     failures: u32,
-    timer: Option<NearTimerId>,
+    timer: Option<TimerId>,
 }
 
 impl Schedule {
@@ -68,14 +69,8 @@ impl Schedule {
         }
     }
 
-    fn take_due(
-        &mut self,
-        node: &Node,
-        now_ms: u64,
-        inspect: &mut BTreeSet<ScopeId>,
-    ) -> Result<()> {
+    fn take_due(&mut self, node: &Node, now_ms: u64) -> Result<Vec<ScopeId>> {
         self.now_ms = now_ms;
-        inspect.extend(node.take_scheduled_wakes(&mut self.scheduler, now_ms)?);
         if self.next_timeout_ms.is_some_and(|at| at <= now_ms) {
             self.next_timeout_ms = None;
             for work in self.work.values() {
@@ -87,11 +82,15 @@ impl Schedule {
                     *earliest = (*earliest).min(timeout.at_ms);
                 } else if timeout.timer.is_none() {
                     // An unusually long lease or backoff can exceed the near timer horizon.
-                    inspect.insert(timeout.scope);
+                    let priority = match timeout.kind {
+                        NearTimerKind::Lease => Notification::Interactive,
+                        _ => Notification::Effect,
+                    };
+                    node.notify_scheduled_scope(&mut self.scheduler, timeout.scope, priority);
                 }
             }
         }
-        Ok(())
+        node.take_scheduled_work(&mut self.scheduler, now_ms)
     }
 
     fn next_wake(&mut self) -> Option<u64> {
@@ -268,6 +267,7 @@ impl Daemon {
             result = tunnel.serve(self.profile()) => result,
             () = self.sync(sync_updates) => Ok(()),
             () = Box::pin(self.profile().run_storage_maintenance()) => Ok(()),
+            () = Box::pin(self.node.run_hub_gc_maintenance()) => Ok(()),
             result = stop_on_shutdown => result,
         };
         self.node.close_sessions().await;
@@ -304,10 +304,17 @@ impl Daemon {
         let mut pollers = JoinSet::new();
         let observer = GitHubObserver::new()?;
         let mut poll = tokio::time::interval(Duration::from_secs(30));
-        let mut inspect = self.refresh_schedule(&mut schedule).await?;
+        for scope in self.refresh_schedule(&mut schedule).await? {
+            self.node.notify_scheduled_scope(
+                &mut schedule.scheduler,
+                scope,
+                Notification::Maintenance,
+            );
+        }
         'run: loop {
-            schedule.take_due(&self.node, clock.now_ms(), &mut inspect)?;
-            for scope in std::mem::take(&mut inspect) {
+            let ready = schedule.take_due(&self.node, clock.now_ms())?;
+            let dispatch_more = !ready.is_empty() && schedule.scheduler.is_ready();
+            for scope in ready {
                 tokio::select! {
                     biased;
                     _ = stopping.changed() => break 'run,
@@ -324,7 +331,7 @@ impl Daemon {
             tokio::select! {
                 _ = stopping.changed() => break,
                 head = refs.recv() => {
-                    inspect.insert(head.ok_or(Error::RuntimeStopped)?.scope_id);
+                    let mut inspect = BTreeSet::from([head.ok_or(Error::RuntimeStopped)?.scope_id]);
                     // Coalesce the ref burst produced by a turn without starving other work.
                     for _ in 0..63 {
                         let Some(Some(head)) = refs.recv().now_or_never() else { break };
@@ -333,10 +340,16 @@ impl Daemon {
                     if inspect.remove(&catalog) {
                         inspect.extend(self.refresh_schedule(&mut schedule).await?);
                     }
+                    for scope in inspect {
+                        self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Interactive);
+                    }
                 },
+                () = tokio::task::yield_now(), if dispatch_more => {},
                 () = sleep_until(clock, next_wake) => {},
                 Some(scopes) = synced.recv() => {
-                    inspect.extend(scopes);
+                    for scope in scopes {
+                        self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Maintenance);
+                    }
                 },
                 _ = poll.tick(), if pollers.is_empty() => {
                     pollers.spawn_local(poll_watches(Rc::clone(&self.node), observer.clone()));
@@ -359,7 +372,7 @@ impl Daemon {
                         continue;
                     }
                     match result {
-                        Ok(()) => { inspect.insert(scope); }
+                        Ok(()) => self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Effect),
                         Err(Error::UnknownThread(_) | Error::RuntimeStopped) => {}
                         Err(_) => schedule.retry(slot, scope, failures, clock.now_ms())?,
                     }
@@ -630,17 +643,10 @@ mod tests {
         schedule.retry(retry_slot, retry, 0, now).unwrap();
         assert_eq!(schedule.next_wake(), current.next_at_ms);
 
-        let mut inspect = BTreeSet::new();
         tokio::time::advance(Duration::from_millis(250)).await;
-        schedule
-            .take_due(&node, clock.now_ms(), &mut inspect)
-            .unwrap();
-        assert!(inspect.is_empty());
+        assert!(schedule.take_due(&node, clock.now_ms()).unwrap().is_empty());
         tokio::time::advance(Duration::from_millis(250)).await;
-        schedule
-            .take_due(&node, clock.now_ms(), &mut inspect)
-            .unwrap();
-        assert_eq!(std::mem::take(&mut inspect), [alarm].into());
+        assert_eq!(schedule.take_due(&node, clock.now_ms()).unwrap(), [alarm]);
         node.index_scheduled_alarm(&mut schedule.scheduler, record(3, None))
             .unwrap();
 
@@ -648,17 +654,37 @@ mod tests {
         assert_eq!(retry_at % 100, 0);
         assert!((now + 1_000..now + 1_100).contains(&retry_at));
         tokio::time::advance(Duration::from_millis(retry_at - clock.now_ms() - 1)).await;
-        schedule
-            .take_due(&node, clock.now_ms(), &mut inspect)
-            .unwrap();
-        assert!(inspect.is_empty());
+        assert!(schedule.take_due(&node, clock.now_ms()).unwrap().is_empty());
         assert_eq!(schedule.inspect(retry_slot, clock.now_ms()), None);
         tokio::time::advance(Duration::from_millis(1)).await;
-        schedule
-            .take_due(&node, clock.now_ms(), &mut inspect)
-            .unwrap();
-        assert_eq!(inspect, [retry].into());
+        assert_eq!(schedule.take_due(&node, clock.now_ms()).unwrap(), [retry]);
         assert_eq!(schedule.inspect(retry_slot, clock.now_ms()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn scope_inspections_follow_siphon_service_classes() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(home.path()).await.unwrap();
+        let node = Node::new(profile, NodeConfig::default(), Rc::new(HostExecution));
+        let maintenance = ScopeId([1; 16]);
+        let effect = ScopeId([2; 16]);
+        let interactive = ScopeId([3; 16]);
+        node.refresh_scheduled_scopes([maintenance, effect, interactive].into())
+            .unwrap();
+        let now = node.profile().clock().now_ms();
+        let mut schedule = Schedule::new(now);
+        for (scope, class) in [
+            (maintenance, Notification::Maintenance),
+            (effect, Notification::Effect),
+            (interactive, Notification::Interactive),
+        ] {
+            node.notify_scheduled_scope(&mut schedule.scheduler, scope, class);
+        }
+        assert_eq!(
+            schedule.take_due(&node, now).unwrap(),
+            [interactive, effect, maintenance]
+        );
+        assert!(!schedule.scheduler.is_ready());
     }
 
     #[tokio::test]
@@ -744,6 +770,9 @@ mod tests {
                 let policy = AgentToolPolicy {
                     selector: DeviceSelector::Local,
                     effect: Rc::new(|_| Ok(Effect::Reads)),
+                    access: octoii_core::permissions::ToolAccess::All,
+                    exposure: octoii_core::declarations::ToolExposure::Platform,
+                    invocation: octoii_core::declarations::ToolInvocation::Both,
                 };
                 let machine =
                     AgentMachine::new(timer.scope_id, clock, [("watch".into(), policy)].into());

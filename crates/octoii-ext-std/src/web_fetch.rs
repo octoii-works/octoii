@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use scraper::{Html, Node};
@@ -22,14 +22,15 @@ pub(crate) struct WebFetchTool;
 impl Tool for WebFetchTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "web_fetch",
-            Exposure::Both,
+            "web.fetch",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Fetch a public HTTP(S) text resource with validated redirects and a byte limit.",
             object(json!({ "url": text(), "max_bytes": integer() }), &["url"]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)

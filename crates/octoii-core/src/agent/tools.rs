@@ -7,10 +7,12 @@ use siphon_durable::{Directive, DurableError, DurableScope, EffectId, EffectOutc
 use super::state::*;
 use super::transition::{Transition, get};
 use super::{
-    AgentError, GRANT_EFFECT_KIND, REVIEW_EFFECT_KIND, SignedApprovalResolution, TOOL_EFFECT_PREFIX,
+    AgentError, GRANT_EFFECT_KIND, MANAGED_RECONCILE_EFFECT_KIND, REVIEW_EFFECT_KIND,
+    SignedApprovalResolution, TOOL_EFFECT_PREFIX,
 };
+use crate::declarations::ToolCaller;
 use crate::llm::ToolCall;
-use crate::permissions::{Bounds, Grants, Verdict, Writes, weigh};
+use crate::permissions::{Bounds, Grants, Verdict, Writes};
 use crate::schema::{ARTIFACT_INDEX, VIEW_INDEX, artifact_key, decode, encode, view_key};
 use crate::view::{ArtifactIndex, ArtifactSummary, DurableView, ViewIndex, ViewSummary};
 
@@ -26,7 +28,9 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 .await?;
             let payload = encode(&call)?;
             let mut input = call;
-            input.call.arguments = serde_json::Value::Null;
+            if input.managed_approval.is_none() {
+                input.call.arguments = serde_json::Value::Null;
+            }
             self.state
                 .pending_effects
                 .insert(id, PendingEffectMeta::Tool { input });
@@ -36,9 +40,29 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         Ok(())
     }
 
+    pub(super) async fn reconcile_managed_tool(
+        &mut self,
+        input: ToolEffectInput,
+    ) -> Result<(), AgentError> {
+        let id = self
+            .effect_id("octoii/v2/tool-reconcile-managed", input.call.id.as_bytes())
+            .await?;
+        let payload = encode(&input)?;
+        self.state
+            .pending_effects
+            .insert(id, PendingEffectMeta::ManagedReconciliation { input });
+        self.cx.directive(Directive::ScheduleEffect {
+            id,
+            kind: Bytes::from_static(MANAGED_RECONCILE_EFFECT_KIND),
+            payload,
+        });
+        self.advance_tools().await
+    }
+
     pub(super) async fn route_calls(
         &mut self,
         calls: Vec<ToolCall>,
+        caller: ToolCaller,
         invocation: Invocation,
         policies: &BTreeMap<String, AgentToolPolicy>,
         bounds: &Bounds,
@@ -50,7 +74,10 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         let mut gated = Vec::new();
         let mut reviews = Vec::new();
         for call in calls {
-            let Some(policy) = policies.get(&call.name) else {
+            let Some(policy) = policies.get(&call.name).filter(|policy| {
+                caller == ToolCaller::from(&self.meta.driver_binding)
+                    && policy.permits(caller, invocation, self.meta.audience)
+            }) else {
                 self.record_tool_result(failed_tool(
                     call.id,
                     call.name,
@@ -60,9 +87,12 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 continue;
             };
             let mut input = ToolEffectInput {
+                caller,
                 invocation,
                 call,
                 writes: Writes::Workspace,
+                mode: self.meta.mode,
+                managed_approval: None,
                 selector: policy.selector.clone(),
                 audience: self.meta.audience,
                 workspace_id: self.meta.workspace_id.clone(),
@@ -70,14 +100,14 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             let verdict = (policy.effect)(&input.call.arguments)
                 .ok()
                 .and_then(|effect| {
-                    weigh(
+                    super::interceptor::admission(
                         &effect,
                         self.meta.mode,
                         self.meta.audience,
                         &effective_grants,
                         bounds,
+                        self.interceptor,
                     )
-                    .ok()
                 });
             match verdict {
                 Some(Verdict::Go(writes)) => {
@@ -161,7 +191,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         else {
             return Ok(());
         };
-        let Ok(resolution) = signed.verify(
+        let Ok(verified) = signed.verify(
             approval,
             self.scope_id,
             epoch,
@@ -171,6 +201,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             // Consume a rejected credential without changing the pending decision.
             return Ok(());
         };
+        let resolution = verified.resolution;
+        let mut managed_approvals = verified.managed_approvals;
         let approval = approval.clone();
         let decision = resolution.decision;
         let answer = resolution.answer.clone();
@@ -178,9 +210,10 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             .await?;
         self.state.pending_approval = None;
         match approval.kind {
-            ApprovalKind::ToolCalls(calls) if decision == ApprovalDecision::Always => {
+            ApprovalKind::ToolCalls(mut calls) if decision == ApprovalDecision::Always => {
                 let id = self.effect_id("octoii/v2/grant", GRANT_EFFECT_KIND).await?;
                 let payload = encode(&calls)?;
+                attach_managed_approvals(&mut calls, &mut managed_approvals);
                 self.state
                     .pending_effects
                     .insert(id, PendingEffectMeta::Grant { calls });
@@ -190,12 +223,13 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     payload,
                 });
             }
-            ApprovalKind::ToolCalls(calls)
+            ApprovalKind::ToolCalls(mut calls)
                 if matches!(
                     decision,
                     ApprovalDecision::Approve | ApprovalDecision::ForThread
                 ) =>
             {
+                attach_managed_approvals(&mut calls, &mut managed_approvals);
                 if decision == ApprovalDecision::ForThread {
                     for call in &calls {
                         if let Some(policy) = policies.get(&call.call.name)
@@ -303,7 +337,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                             .suspend_script(input, yielded, policies, bounds, grants)
                             .await;
                     }
-                    self.apply_tool_output(call_id, tool_name, output).await?
+                    self.apply_tool_output(&input, output).await?
                 }
                 Err(error) => Some(failed_tool(
                     call_id,
@@ -341,10 +375,34 @@ impl<S: DurableScope> Transition<'_, '_, S> {
 
     async fn apply_tool_output(
         &mut self,
-        call_id: String,
-        tool_name: String,
+        input: &ToolEffectInput,
         output: ToolEffectOutput,
     ) -> Result<Option<ThreadEvent>, AgentError> {
+        let call_id = input.call.id.clone();
+        let tool_name = input.call.name.clone();
+        if let Some(dispatch) = output.dispatch {
+            if output.is_error
+                || !matches!(tool_name.as_str(), "thread.send" | "thread.delegate")
+                || input.mode != self.meta.mode
+                || self.meta.mode == crate::permissions::Mode::Plan
+                || self.meta.audience == crate::schema::Audience::Explorer
+            {
+                return Ok(Some(failed_tool(
+                    call_id,
+                    tool_name,
+                    "thread dispatch denied".into(),
+                )));
+            }
+            self.cx.directive(Directive::SendSignal {
+                target: dispatch.target,
+                topic: Bytes::from_static(super::THREAD_SIGNAL_TOPIC),
+                payload: encode(&ThreadSignal {
+                    sender: self.scope_id,
+                    caller_mode: self.meta.mode,
+                    text: dispatch.text,
+                })?,
+            });
+        }
         if let Some(at) = output.completed_ms {
             self.note_script_completion(&call_id, at);
         }
@@ -356,13 +414,6 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         self.apply_artifacts(output.artifacts).await?;
         for directive in output.watches {
             self.apply_watch(directive).await?;
-        }
-        for signal in output.signals {
-            self.cx.directive(Directive::SendSignal {
-                target: signal.target,
-                topic: Bytes::from(signal.topic),
-                payload: encode(&signal.payload)?,
-            });
         }
         match output.wait {
             Some(ToolWait::Dormant) => self.state.dormancy_requested = true,
@@ -430,6 +481,15 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         }
         self.cx.put(ARTIFACT_INDEX, encode(&index)?);
         Ok(())
+    }
+}
+
+fn attach_managed_approvals(
+    calls: &mut [ToolEffectInput],
+    approvals: &mut BTreeMap<String, ManagedToolApproval>,
+) {
+    for call in calls {
+        call.managed_approval = approvals.remove(&call.call.id);
     }
 }
 

@@ -1,4 +1,6 @@
-use octoii_core::extension::{Context, Extension, LocalFuture, Registrar, Section, Teller};
+use octoii_core::extension::{
+    Context, ContextContributor, Extension, ExtensionRegistrar, LocalFuture, Section,
+};
 use std::rc::Rc;
 #[derive(Default)]
 pub struct BaseExtension;
@@ -12,13 +14,13 @@ impl Extension for BaseExtension {
     fn description(&self) -> &str {
         "Environment and workspace instructions"
     }
-    fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String> {
-        registrar.teller(Rc::new(*self));
+    fn build(self: Box<Self>, registrar: &mut ExtensionRegistrar<'_>) -> Result<(), String> {
+        registrar.context_contributor(Rc::new(*self));
         Ok(())
     }
 }
-impl Teller for BaseExtension {
-    fn tell<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+impl ContextContributor for BaseExtension {
+    fn contribute<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
             let mut sections = vec![Section {
                 order: 0,

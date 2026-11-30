@@ -37,6 +37,7 @@ pub(super) struct Transition<'a, 'scope, S> {
     pub(super) now_ms: &'a dyn Fn() -> u64,
     pub(super) approval_epoch: Option<u64>,
     pub(super) authorize_approval: &'a dyn Fn(DeviceId) -> bool,
+    pub(super) interceptor: Option<&'a dyn super::TurnInterceptor>,
     pub(super) meta: ThreadMeta,
     pub(super) state: AgentState,
     pub(super) ready_scripts: Vec<String>,
@@ -49,6 +50,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         now_ms: &'a dyn Fn() -> u64,
         approval_epoch: Option<u64>,
         authorize_approval: &'a dyn Fn(DeviceId) -> bool,
+        interceptor: Option<&'a dyn super::TurnInterceptor>,
     ) -> Result<Self, AgentError> {
         let meta = get(cx, META)
             .await?
@@ -60,6 +62,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             now_ms,
             approval_epoch,
             authorize_approval,
+            interceptor,
             meta,
             state,
             ready_scripts: Vec::new(),
@@ -99,8 +102,18 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             }
             WATCH_TOPIC => self.trigger_external(decode(&payload)?).await?,
             THREAD_SIGNAL_TOPIC => {
+                let Ok(signal) = decode::<ThreadSignal>(&payload) else {
+                    return Ok(());
+                };
+                // Metadata and delivery share the leased target transaction.
+                if !signal.caller_mode.permits_target(self.meta.mode) {
+                    return Ok(());
+                }
                 let seq = self
-                    .append(ThreadEvent::ThreadSignal(decode(&payload)?))
+                    .append(ThreadEvent::ThreadSignal(json!({
+                        "sender": hex::encode(signal.sender.0),
+                        "text": signal.text,
+                    })))
                     .await?;
                 self.wake(seq).await?;
             }
@@ -217,7 +230,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         for (id, effect) in effects {
             self.cx.directive(Directive::CancelEffect { id });
             match effect {
-                PendingEffectMeta::Tool { input } => {
+                PendingEffectMeta::Tool { input }
+                | PendingEffectMeta::ManagedReconciliation { input } => {
                     cancelled.insert(input.call.id.clone());
                     self.cancelled_tool(input.call.id, input.call.name).await?;
                 }
@@ -440,7 +454,14 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 }
                 self.advance_tools().await
             }
-            PendingEffectMeta::Tool { input } => {
+            PendingEffectMeta::Tool { input }
+                if input.managed_approval.is_some()
+                    && matches!(outcome, EffectOutcome::Interrupted { .. }) =>
+            {
+                self.reconcile_managed_tool(input).await
+            }
+            PendingEffectMeta::Tool { input }
+            | PendingEffectMeta::ManagedReconciliation { input } => {
                 self.finish_tool(id, input, outcome, policies, bounds, grants)
                     .await
             }
@@ -547,8 +568,15 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         for call in &calls {
             self.append(ThreadEvent::ToolCall(call.clone())).await?;
         }
-        self.route_calls(calls, Invocation::Direct, policies, bounds, grants)
-            .await
+        self.route_calls(
+            calls,
+            crate::declarations::ToolCaller::from(&self.meta.driver_binding),
+            Invocation::Direct,
+            policies,
+            bounds,
+            grants,
+        )
+        .await
     }
 
     async fn llm_failed(&mut self, summary: String) -> Result<(), AgentError> {

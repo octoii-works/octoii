@@ -2,7 +2,7 @@
 use crate::workspace_executor::HostWorkspace;
 use octoii_core::{
     catalog::{PREFS, Preferences},
-    extension::{Extension, LocalFuture, Registrar},
+    extension::{LocalFuture, Registrar},
     permissions::Sandbox,
     schema::ThreadMeta,
 };
@@ -20,8 +20,13 @@ impl ExecutionHost for HostExecution {
         prepared: Option<&'a Path>,
     ) -> LocalFuture<'a, WorkspaceTools> {
         Box::pin(async move {
+            let scope = profile
+                .thread(&metadata.thread_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .scope_id;
             let workspace =
-                HostWorkspace::resolve(profile, metadata.workspace_id.as_deref(), prepared)
+                HostWorkspace::resolve(profile, scope, metadata.workspace_id.as_deref(), prepared)
                     .await
                     .map_err(|e| e.to_string())?;
             let unrestricted_executor = if workspace.host == profile.device_id() {
@@ -72,23 +77,22 @@ impl ExecutionHost for HostExecution {
                         ) => Some(page),
                         _ => None,
                     });
-                Box::new(
+                registrar.extension(Box::new(
                     BrowserExtension::new(Rc::new(driver))
                         .with_artifacts(Rc::new(ProfileArtifacts {
                             profile: Rc::clone(&profile),
                             thread: metadata.thread_id.clone(),
                         }))
                         .with_pages(pages),
-                )
-                .build(registrar)?;
+                ))?;
             }
             if let Some(workspace) = &metadata.workspace_id {
                 if profile
                     .workspace(workspace)
                     .await
                     .map_err(|e| e.to_string())?
-                    .host_device_id
-                    != profile.device_id()
+                    .checkout(profile.device_id())
+                    .is_none()
                 {
                     return Ok(());
                 }
@@ -97,7 +101,7 @@ impl ExecutionHost for HostExecution {
                     .await
                     .map_err(|e| e.to_string())?;
                 if root.join(".git").exists() {
-                    Box::new(octoii_ext_std::GitExtension::new(root)).build(registrar)?;
+                    registrar.extension(Box::new(octoii_ext_std::GitExtension::new(root)))?;
                 }
             }
             Ok(())

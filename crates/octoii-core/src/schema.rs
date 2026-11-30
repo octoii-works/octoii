@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp};
 
+use crate::driver::DriverBinding;
+
 pub use siphon_durable::EVENT_PREFIX as EVENTS;
 
 pub type ThreadId = String;
@@ -16,6 +18,8 @@ pub const STATE: &[u8] = b"state";
 pub const VIEW_INDEX: &[u8] = b"views/index";
 pub const ARTIFACT_INDEX: &[u8] = b"artifacts/index";
 pub const INBOX: &[u8] = b"inbox/";
+pub const PROVIDER_HANDLE_CHAIN: &[u8] = b"provider_handles";
+pub const HANDOFF: &[u8] = b"handoff";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,10 +30,12 @@ pub enum Audience {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadMeta {
     pub thread_id: ThreadId,
     pub title: String,
     pub model: String,
+    pub driver_binding: DriverBinding,
     pub mode: crate::permissions::Mode,
     pub workspace_id: Option<WorkspaceId>,
     pub parent_thread_id: Option<ThreadId>,
@@ -216,6 +222,9 @@ mod tests {
             STATE,
             VIEW_INDEX,
             ARTIFACT_INDEX,
+            PROVIDER_HANDLE_CHAIN,
+            HANDOFF,
+            crate::advisory::ADVISORIES,
             EVENTS,
             b"script/",
             b"v/",

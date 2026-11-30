@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    declarations::{Exposure, ToolDeclaration, script_tools},
+    declarations::{ToolDeclaration, ToolInvocation, script_tools},
     stream::{LiveEvent, LiveEventBus},
 };
 
@@ -69,7 +69,7 @@ impl LlmRequest {
         let instructions = if self
             .tools
             .iter()
-            .any(|tool| tool.name == "execute" && tool.exposure != Exposure::Script)
+            .any(|tool| tool.name == "execute" && tool.invocation == ToolInvocation::Direct)
         {
             format!("{}\n\n{}", self.system, script_tools(&self.tools))
         } else {
@@ -125,7 +125,7 @@ impl LlmRequest {
             tools: self
                 .tools
                 .into_iter()
-                .filter(|tool| tool.exposure != Exposure::Script)
+                .filter(|tool| tool.invocation == ToolInvocation::Direct)
                 .map(|tool| Tool::Function {
                     name: tool.name,
                     description: tool.description,

@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
 };
@@ -29,8 +29,9 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "shell",
-            Exposure::Both,
+            "shell.process",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Run a sandboxed shell command. A timed-out process can be queried or cancelled by ID. Captured stdout and stderr have independent byte cursors.",
             variants(vec![
                 action(
@@ -49,7 +50,7 @@ where
                 ShellArgs::Run { command, cwd, .. } => Effect::Runs { line: command, cwd },
                 ShellArgs::Status { .. } => Effect::Reads,
                 ShellArgs::Cancel { .. } => Effect::Acts {
-                    tool: "shell".into(),
+                    tool: "shell.process".into(),
                 },
             },
         )

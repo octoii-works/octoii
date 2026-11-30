@@ -1,10 +1,13 @@
 //! Octoii product state, agent execution, and provider contracts.
 
+pub mod advisory;
 pub mod agent;
 pub mod catalog;
 pub mod compaction;
 pub mod declarations;
+pub mod driver;
 pub mod extension;
+pub mod handoff;
 pub mod index;
 pub mod llm;
 pub mod memory;

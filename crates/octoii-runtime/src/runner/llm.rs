@@ -16,7 +16,7 @@ use octoii_core::{
         AiProvider, Credential, CredentialStore, Credentials, LlmError, LlmMessage, LlmProvider,
         LlmRequest, ReasoningEffort,
     },
-    schema::{decode, encode},
+    schema::encode,
     stream::LiveEvent,
 };
 
@@ -213,8 +213,7 @@ impl ThreadRunner {
             provider: name.into(),
         })
     }
-    pub(super) async fn llm(&self, payload: &[u8]) -> Result<Bytes> {
-        let input: LlmTurnInput = decode(payload)?;
+    pub(crate) async fn native_reason(&self, input: LlmTurnInput) -> Result<Bytes> {
         if let Some(root) = self.effective_root.as_deref()
             && self.workspace_host == self.profile.device_id()
             && let Err(error) = self
@@ -267,10 +266,8 @@ impl ThreadRunner {
             .map_err(Error::Extension)?;
         let tools = self
             .registrar
-            .tools
-            .values()
-            .filter(|tool| tool.audience().admits(input.audience))
-            .map(|tool| tool.declaration())
+            .tool_declarations((&self.metadata.driver_binding).into(), input.audience)
+            .cloned()
             .collect();
         let turn_live = self.live.for_generation(input.through_seq);
         turn_live.publish(LiveEvent::TurnStateChanged {

@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use async_trait::async_trait;
 use bytes::Bytes;
 use octoii_core::{
-    agent::{ToolEffectOutput, ViewMutation, read_timeline},
+    agent::{ThreadEvent, ToolEffectOutput, ViewMutation},
     extension::LocalFuture,
     schema::decode,
     view::{DurableView, ViewPayload, ViewTarget},
@@ -11,7 +11,7 @@ use octoii_core::{
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use siphon_db::{BlobCap, BlobStore, Scope, ScopeSnapshot, WorkPool};
-use siphon_durable::EffectId;
+use siphon_durable::{EffectId, ReadScopeCx};
 use siphon_store::{
     AuthVerifier, ChunkPin, ChunkStore, Durability, RefStore, ScopeId, ScopeKeyResolver,
 };
@@ -90,14 +90,14 @@ where
     }
 
     async fn timeline(&self, limit: usize) -> Result<Value> {
-        let events = read_timeline(self.storage.scope.reader(), &self.snapshot)
+        let events = ReadScopeCx::at(self.storage.scope.reader(), &self.snapshot)
+            .read_latest_events(limit)
             .await
             .map_err(Error::external)?;
-        let start = events.len().saturating_sub(limit);
-        let events: Vec<_> = events[start..]
-            .iter()
-            .map(|(seq, event)| json!({ "seq": seq, "event": event }))
-            .collect();
+        let events = events
+            .into_iter()
+            .map(|(seq, raw)| Ok(json!({ "seq": seq, "event": decode::<ThreadEvent>(&raw)? })))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Value::Array(events))
     }
 

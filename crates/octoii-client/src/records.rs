@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result};
 use octoii_core::{
-    catalog::{MCP, McpConfig, valid_mcp_server_name},
+    catalog::{MCP, McpConfig},
+    extension::validate_extension_id,
     memory::{MEMORY_ENTRIES, MemoryEntry},
     schema::decode,
     secrets::SECRETS,
@@ -48,9 +49,8 @@ where
         .map(|(key, bytes)| {
             let name = str::from_utf8(&key[MCP.len()..])
                 .map_err(|_| Error::InvalidService("MCP server name is not UTF-8"))?;
-            if !valid_mcp_server_name(name) {
-                return Err(Error::InvalidService("invalid MCP server name"));
-            }
+            validate_extension_id(name)
+                .map_err(|_| Error::InvalidService("invalid or reserved MCP server name"))?;
             Ok((name.into(), decode(&bytes)?))
         })
         .collect()

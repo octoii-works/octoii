@@ -1,16 +1,14 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
-use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
-use octoii_tunnel::{PeerAddr, SendStream, Session, StreamPriority, Tunnel};
+use futures_util::{SinkExt as _, StreamExt as _};
 use rand::{RngCore, rngs::OsRng};
 use reqwest::Url;
-use siphon_hub::{HubOperation, HubResponse};
-use siphon_store::{ChunkId, DeviceId, ScopeId, SignedRequest, StoreError};
+use siphon_hub::{HubOperation, HubResponse, ReachabilityDigest};
+use siphon_store::{ChunkId, DeviceId, RequestContext, ScopeId, SignedRequest, StoreError};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     net::TcpStream,
@@ -18,9 +16,7 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
-use super::{
-    AUDIENCE_REQUEST, HubReply, HubRequest, MAX_HUB_MESSAGE, PEER_HUB_ALPN, wire::check_size,
-};
+use super::{AUDIENCE_REQUEST, HubReply, HubRequest, MAX_HUB_MESSAGE, wire::check_size};
 
 type Result<T> = std::result::Result<T, StoreError>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +32,6 @@ enum Endpoint {
     Http { client: reqwest::Client, url: Url },
     WebSocket(Url),
     Tcp(SocketAddr),
-    Tunnel(Arc<TunnelEndpoint>),
 }
 
 impl Endpoint {
@@ -45,7 +40,6 @@ impl Endpoint {
             Self::Http { url, .. } => url.scheme() == "https" || is_loopback(url),
             Self::WebSocket(url) => url.scheme() == "wss" || is_loopback(url),
             Self::Tcp(address) => address.ip().is_loopback(),
-            Self::Tunnel(_) => true,
         }
     }
 }
@@ -60,35 +54,12 @@ fn is_loopback(url: &Url) -> bool {
     })
 }
 
-struct TunnelEndpoint {
-    tunnel: Arc<Tunnel>,
-    peer: PeerAddr,
-    session: Mutex<Option<Session>>,
-}
-
-impl TunnelEndpoint {
-    async fn session(&self) -> Result<Session> {
-        let mut cached = self.session.lock().await;
-        if let Some(session) = &*cached
-            && session.closed().now_or_never().is_none()
-        {
-            return Ok(session.clone());
-        }
-        let session = Box::pin(self.tunnel.connect(self.peer.clone(), PEER_HUB_ALPN))
-            .await
-            .map_err(io::Error::other)?;
-        *cached = Some(session.clone());
-        Ok(session)
-    }
-}
-
 impl HubClient {
     pub fn same_endpoint(&self, other: &Self) -> bool {
         match (&self.endpoint, &other.endpoint) {
             (Endpoint::Http { url: left, .. }, Endpoint::Http { url: right, .. })
             | (Endpoint::WebSocket(left), Endpoint::WebSocket(right)) => left == right,
             (Endpoint::Tcp(left), Endpoint::Tcp(right)) => left == right,
-            (Endpoint::Tunnel(left), Endpoint::Tunnel(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
@@ -126,29 +97,6 @@ impl HubClient {
         }
     }
 
-    pub fn tunnel(tunnel: Arc<Tunnel>, peer: PeerAddr) -> Self {
-        Self {
-            endpoint: Endpoint::Tunnel(Arc::new(TunnelEndpoint {
-                tunnel,
-                peer,
-                session: Mutex::new(None),
-            })),
-        }
-    }
-
-    pub fn is_tunnel(&self) -> bool {
-        matches!(self.endpoint, Endpoint::Tunnel(_))
-    }
-
-    pub async fn tunnel_session(&self) -> Result<Option<Session>> {
-        let Endpoint::Tunnel(endpoint) = &self.endpoint else {
-            return Ok(None);
-        };
-        with_timeout(CONNECT_TIMEOUT, endpoint.session())
-            .await
-            .map(Some)
-    }
-
     pub(crate) async fn hub(
         &self,
         scope: ScopeId,
@@ -157,7 +105,7 @@ impl HubClient {
         if !self.endpoint.is_authenticated() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "remote Hub connections require HTTPS, WSS, or a keyed tunnel",
+                "remote Hub connections require HTTPS or WSS",
             )
             .into());
         }
@@ -185,15 +133,11 @@ impl HubClient {
                     socket.set_nodelay(true)?;
                     Ok(Connection::Tcp(socket))
                 }
-                Endpoint::Tunnel(endpoint) => Ok(Connection::Tunnel(endpoint.session().await?)),
             }
         })
         .await?;
         let reply = connection
-            .exchange(
-                Bytes::from_static(AUDIENCE_REQUEST),
-                StreamPriority::Interactive,
-            )
+            .exchange(Bytes::from_static(AUDIENCE_REQUEST))
             .await?;
         let audience = reply
             .as_ref()
@@ -237,8 +181,28 @@ impl HubSession {
         &self,
         operation: HubOperation<'_>,
     ) -> siphon_hub::Result<HubResponse> {
-        let mut connection = self.connection.lock().await;
         let context = operation.request_context(self.scope, &self.audience)?;
+        self.signed_exchange(context, |request| HubRequest::encode(request, operation))
+            .await
+    }
+
+    pub(super) async fn propose_reachability(
+        &self,
+        digest: &ReachabilityDigest,
+    ) -> siphon_hub::Result<HubResponse> {
+        let context = digest.request_context(&self.audience);
+        self.signed_exchange(context, |request| {
+            HubRequest::encode_reachability(request, digest)
+        })
+        .await
+    }
+
+    async fn signed_exchange(
+        &self,
+        context: RequestContext,
+        encode: impl FnOnce(&SignedRequest) -> Result<Bytes>,
+    ) -> siphon_hub::Result<HubResponse> {
+        let mut connection = self.connection.lock().await;
         let mut nonce = [0; 16];
         OsRng.fill_bytes(&mut nonce);
         let mut request = SignedRequest {
@@ -254,12 +218,8 @@ impl HubSession {
             signature: [0; 64],
         };
         request.sign(&self.credential.signer)?;
-        let priority = match operation {
-            HubOperation::PutChunks { .. } => StreamPriority::Bulk,
-            _ => StreamPriority::Interactive,
-        };
-        let message = HubRequest::encode(&request, operation)?;
-        let response = connection.exchange(message, priority).await?;
+        let message = encode(&request)?;
+        let response = connection.exchange(message).await?;
         Ok(HubReply::decode(&response, nonce)?)
     }
 }
@@ -268,11 +228,10 @@ enum Connection {
     Http { client: reqwest::Client, url: Url },
     WebSocket(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     Tcp(TcpStream),
-    Tunnel(Session),
 }
 
 impl Connection {
-    async fn exchange(&mut self, message: Bytes, priority: StreamPriority) -> Result<Bytes> {
+    async fn exchange(&mut self, message: Bytes) -> Result<Bytes> {
         check_size(message.len())?;
         with_timeout(REQUEST_TIMEOUT, async {
             match self {
@@ -326,14 +285,6 @@ impl Connection {
                             "Hub TCP connection closed before response",
                         ))
                 }
-                Self::Tunnel(session) => {
-                    let (mut send, mut recv) = session
-                        .open_bi_with_priority(priority)
-                        .await
-                        .map_err(io::Error::other)?;
-                    send_peer_message(&mut send, message).await?;
-                    receive_peer_message(&mut recv).await
-                }
             }
         })
         .await
@@ -378,31 +329,6 @@ pub async fn read_hub_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<O
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated Hub message").into());
     }
     Ok(Some(body.into()))
-}
-
-/// A Hub length frame followed by FIN on the sending half of a peer RPC.
-pub async fn send_peer_message(stream: &mut SendStream, message: Bytes) -> Result<()> {
-    if message.is_empty() {
-        return Err(StoreError::InvalidFormat("missing Hub peer message"));
-    }
-    write_hub_length(stream, message.len()).await?;
-    stream
-        .write_chunk(message)
-        .await
-        .map_err(io::Error::other)?;
-    stream.finish().map_err(io::Error::other)?;
-    Ok(())
-}
-
-pub async fn receive_peer_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<Bytes> {
-    let message = read_hub_message(stream)
-        .await?
-        .filter(|message| !message.is_empty())
-        .ok_or(StoreError::InvalidFormat("missing Hub peer message"))?;
-    if stream.read(&mut [0]).await? != 0 {
-        return Err(StoreError::InvalidFormat("trailing Hub peer message bytes"));
-    }
-    Ok(message)
 }
 
 async fn write_hub_length(stream: &mut (impl AsyncWrite + Unpin), len: usize) -> Result<()> {
@@ -455,17 +381,6 @@ mod tests {
         assert!(matches!(
             read_hub_message(&mut truncated).await,
             Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
-        ));
-    }
-
-    #[tokio::test]
-    async fn peer_frame_requires_fin_after_the_payload() {
-        let mut terminated = &b"\0\0\0\x01a"[..];
-        assert_eq!(receive_peer_message(&mut terminated).await.unwrap(), "a");
-        let mut trailing = &b"\0\0\0\x01ab"[..];
-        assert!(matches!(
-            receive_peer_message(&mut trailing).await,
-            Err(StoreError::InvalidFormat("trailing Hub peer message bytes"))
         ));
     }
 }

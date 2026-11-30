@@ -3,6 +3,7 @@
 mod hub;
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -22,6 +23,9 @@ struct Options {
     /// Bootstrap one scope from a trusted binary signed roster. Repeat per scope.
     #[arg(long = "roster")]
     rosters: Vec<PathBuf>,
+    /// Enable storage collection with this grace in milliseconds (greater than 60000).
+    #[arg(long)]
+    gc_grace_ms: Option<NonZeroU64>,
     /// Address and port to bind.
     #[arg(long)]
     listen: SocketAddr,
@@ -50,7 +54,13 @@ async fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<()> {
-    let hub = hub::NativeHub::open(&options.pack, options.authority, &options.rosters).await?;
+    let hub = hub::NativeHub::open(
+        &options.pack,
+        options.authority,
+        &options.rosters,
+        options.gc_grace_ms,
+    )
+    .await?;
     let listener = TcpListener::bind(options.listen).await?;
     eprintln!("Octoii sync hub listening on {}", listener.local_addr()?);
     match options.transport {

@@ -506,11 +506,16 @@ impl App {
         let Some(workspace) = self.data.workspace(r, thread) else {
             return false;
         };
-        workspace.host_device_id != self.local_device(r)
+        let local = self.local_device(r);
+        let Some((host, _)) = workspace.select_checkout(local) else {
+            return false;
+        };
+        host != local
             && r.with(self.data.catalog, |catalog| {
-                !catalog.devices.iter().any(|(id, device)| {
-                    device.id == workspace.host_device_id && catalog.peer_paths.contains_key(id)
-                })
+                !catalog
+                    .devices
+                    .iter()
+                    .any(|(id, device)| device.id == host && catalog.peer_paths.contains_key(id))
             })
     }
 

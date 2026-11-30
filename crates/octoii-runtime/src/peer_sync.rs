@@ -7,7 +7,13 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use octoii_tunnel::{AdmissionPolicy, AuthDecision, ICE_ALPN, Keypair, PeerId, Tunnel};
 use siphon_store::{DeviceId, DeviceRoster, Permission, PersonalVerifier, ScopeId, StoreError};
 
-use crate::{EXEC_ALPN, Error, Result, hub::PEER_HUB_ALPN};
+use crate::{EXEC_ALPN, Error, Result};
+pub use siphon_node::transport::{SYNC_ALPN, SYNC_BULK_ALPN};
+
+mod transfer;
+mod wire;
+pub use wire::PeerSyncInbox;
+pub(crate) use wire::{SyncScopes, sync_peer};
 
 pub fn keypair(key: &SigningKey) -> Keypair {
     Keypair::from_bytes(key.to_bytes())
@@ -97,7 +103,7 @@ impl RosterAuthorizer {
 impl AdmissionPolicy for RosterAuthorizer {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
         let allowed = self.state.current.read().is_ok_and(|current| match alpn {
-            PEER_HUB_ALPN | ICE_ALPN => current.readers.contains(&peer),
+            SYNC_ALPN | SYNC_BULK_ALPN | ICE_ALPN => current.readers.contains(&peer),
             EXEC_ALPN => current.executors.contains(&peer),
             _ => false,
         });
@@ -141,71 +147,22 @@ fn verify_membership(
     })
 }
 
+#[cfg(test)]
 impl crate::LocalProfile {
-    /// Verify ciphertext and pin it until the caller publishes the peer ref.
-    pub async fn verify_peer_head(
-        &self,
-        head: &siphon_store::SignedRefHead,
-    ) -> Result<siphon_store::ChunkPin> {
-        self.peer_roster_history(head.scope_id)?;
-        let scope = self.scope(head.scope_id)?;
-        let authority = self.scope_authority(head.scope_id)?;
-        crate::hub::verify_local_graph(
-            head,
-            scope.reader().chunks(),
-            &authority.verifier,
-            &authority.membership,
-        )
-        .await
-    }
-
-    /// Resolve the ciphertext addresses reachable from trusted refs in one scope.
-    pub async fn peer_chunk_ids(
+    /// Resolve the ciphertext reachable from the authenticated scope.
+    pub(crate) async fn peer_chunk_ids(
         &self,
         id: ScopeId,
     ) -> Result<std::collections::HashSet<siphon_store::ChunkId>> {
-        use siphon_db::{BlobStore, DbError};
-
         self.peer_roster_history(id)?;
         let scope = self.scope(id)?;
         let reader = scope.reader();
-        let store = reader.chunks();
-        let epoch = store.begin_gc()?;
-        let authority = self.scope_authority(id)?;
+        let epoch = reader.chunks().begin_gc()?;
         let mut ids = std::collections::HashSet::new();
         for head in epoch.heads().iter().filter(|head| head.scope_id == id) {
-            let _retention = crate::hub::verify_local_graph(
-                head,
-                store,
-                &authority.verifier,
-                &authority.membership,
-            )
-            .await?;
             ids.extend(reader.reachable_retained_head_ids(head, usize::MAX).await?);
             let snapshot = reader.snapshot_at(Some(head.clone())).await?;
-            for cap in crate::sync::blob_references(&scope, &snapshot).await? {
-                for key_epoch in (0..=authority.roster.key_epoch).rev() {
-                    let Ok(crypto) = authority.crypto(key_epoch) else {
-                        continue;
-                    };
-                    let verified = async {
-                        let blobs = BlobStore::new(store, &crypto);
-                        let mut stream = blobs.reader(&cap).await?;
-                        while stream.next_chunk().await?.is_some() {}
-                        blobs.reachable_ids(&cap).await
-                    }
-                    .await;
-                    match verified {
-                        Ok(blob_ids) => {
-                            ids.extend(blob_ids);
-                            break;
-                        }
-                        Err(DbError::Store(StoreError::MissingChunk(_))) => {}
-                        Err(error) if crate::sync::wrong_epoch(&error) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
+            transfer::mark_blobs(self, &scope, &snapshot, &mut ids).await?;
         }
         Ok(ids)
     }

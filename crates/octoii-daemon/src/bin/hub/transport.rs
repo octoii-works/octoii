@@ -35,7 +35,7 @@ pub(in super::super) async fn serve_http(listener: TcpListener, hub: NativeHub) 
         .with_state(proxy);
     tokio::select! {
         result = axum::serve(listener, router).into_future() => result,
-        () = handle_requests(hub, requests) => Ok(()),
+        result = run_handler(hub, requests) => result,
     }
 }
 
@@ -43,8 +43,26 @@ pub(in super::super) async fn serve_tcp(listener: TcpListener, hub: NativeHub) -
     let (proxy, requests) = mpsc::channel(QUEUE_SIZE);
     tokio::select! {
         result = accept_tcp(listener, proxy) => result,
-        () = handle_requests(hub, requests) => Ok(()),
+        result = run_handler(hub, requests) => result,
     }
+}
+
+async fn run_handler(hub: NativeHub, requests: mpsc::Receiver<Request>) -> io::Result<()> {
+    // The native Hub GC backend uses blocking pack I/O. Keep its authority
+    // serialized on one worker while listeners drive connections independently.
+    let (stop, stopped) = oneshot::channel::<()>();
+    let runtime = tokio::runtime::Handle::current();
+    let worker = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = stopped => {}
+                () = handle_requests(hub, requests) => {}
+            }
+        });
+    });
+    let result = worker.await.map_err(io::Error::other);
+    drop(stop);
+    result
 }
 
 async fn accept_tcp(listener: TcpListener, proxy: Proxy) -> io::Result<()> {
@@ -80,7 +98,19 @@ async fn serve_tcp_connection(mut stream: TcpStream, proxy: &Proxy) -> Result<()
 }
 
 async fn handle_requests(mut hub: NativeHub, mut requests: mpsc::Receiver<Request>) {
-    while let Some((message, response)) = requests.recv().await {
+    let mut gc = tokio::time::interval(Duration::from_secs(1));
+    gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let (message, response) = tokio::select! {
+            next = requests.recv() => {
+                let Some(next) = next else { return };
+                next
+            }
+            _ = gc.tick() => {
+                hub.sweep().await;
+                continue;
+            }
+        };
         if !response.is_closed() {
             let result = hub.handle(message).await;
             let _ = response.send(result);

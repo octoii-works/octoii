@@ -8,7 +8,7 @@ use octoii_core::{
 };
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
 };
@@ -35,8 +35,9 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "terminal",
-            Exposure::Script,
+            "shell.terminal",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Script,
             "Open or manage a sandboxed terminal session.",
             variants(vec![
                 action(
@@ -70,7 +71,7 @@ where
                 TerminalArgs::Write { .. }
                 | TerminalArgs::Resize { .. }
                 | TerminalArgs::Close { .. } => Effect::Acts {
-                    tool: "terminal".into(),
+                    tool: "shell.terminal".into(),
                 },
             },
         )
@@ -91,7 +92,7 @@ where
 impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
     pub(crate) fn register(self, registrar: &mut Registrar) -> std::result::Result<(), String> {
         let terminal = Rc::new(self);
-        registrar.tool(terminal.clone())?;
+        registrar.system_tool(terminal.clone())?;
         registrar.on_session_closed(terminal.clone());
         registrar.on_thread_deleted(terminal);
         Ok(())

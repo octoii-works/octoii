@@ -6,9 +6,9 @@ use bytes::Bytes;
 use image::ImageReader;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,8 +29,9 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "read",
-            Exposure::Both,
+            "fs.read",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Read workspace text (1-based lines), an image, or PDF pages.",
             object(
                 json!({ "path": text(), "offset": integer(), "limit": integer(), "page": integer(), "pages": integer() }),
@@ -38,8 +39,8 @@ where
             ),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)
@@ -77,8 +78,9 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "write",
-            Exposure::Both,
+            "fs.write",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Write UTF-8 text to a workspace file.",
             object(
                 json!({ "path": text(), "content": text() }),
@@ -119,8 +121,9 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "edit",
-            Exposure::Both,
+            "fs.edit",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Replace the single exact occurrence of old text in a workspace file.",
             object(
                 json!({ "path": text(), "old": text(), "new": text() }),
@@ -161,14 +164,15 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "glob",
-            Exposure::Both,
+            "fs.glob",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Find workspace paths matching a glob pattern.",
             search_schema(),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)
@@ -199,14 +203,15 @@ where
 {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "grep",
-            Exposure::Both,
+            "fs.grep",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Find lines containing a literal string in workspace files.",
             search_schema(),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)

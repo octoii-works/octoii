@@ -4,7 +4,6 @@ mod control_plane;
 mod host;
 mod ipc;
 mod observer;
-mod peer_sync;
 mod remote_exec;
 mod sandbox;
 mod service;

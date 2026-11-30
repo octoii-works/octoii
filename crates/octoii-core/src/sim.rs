@@ -192,6 +192,7 @@ mod tests {
                     thread_id: "thread".into(),
                     title: "Recovery".into(),
                     model: "mock".into(),
+                    driver_binding: crate::driver::DriverBinding::OctoiiNative,
                     mode,
                     workspace_id: None,
                     parent_thread_id: None,
@@ -504,6 +505,9 @@ mod tests {
         AgentToolPolicy {
             selector: DeviceSelector::Local,
             effect: Rc::new(move |_| Ok(effect.clone())),
+            access: crate::permissions::ToolAccess::All,
+            exposure: crate::declarations::ToolExposure::Platform,
+            invocation: crate::declarations::ToolInvocation::Both,
         }
     }
 
@@ -591,6 +595,68 @@ mod tests {
             .unwrap();
         assert_eq!(actual, seq);
         decode(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn queued_thread_dispatch_rechecks_live_target_mode_under_the_lease() {
+        use crate::agent::{THREAD_SIGNAL_TOPIC, ThreadSignal};
+        use siphon_durable::{RoutedSignal, SignalId};
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let runner = ScriptedRunner::new(
+            LlmResponse::default(),
+            ToolEffectOutput::default(),
+            &Rc::default(),
+        );
+        let mut engine = DurableEngine::new(
+            scope,
+            machine(cluster.clock.clone()),
+            cluster.clock.clone(),
+            &runner,
+            LEASE_MS,
+        );
+        let epoch = engine.acquire().await.unwrap().unwrap();
+        let dispatch = |id, caller_mode| RoutedSignal {
+            id: SignalId([id; 16]),
+            target: SCOPE,
+            topic: Bytes::from_static(THREAD_SIGNAL_TOPIC),
+            payload: encode(&ThreadSignal {
+                sender: ScopeId([29; 16]),
+                caller_mode,
+                text: "queued before a mode change".into(),
+            })
+            .unwrap(),
+        };
+        engine
+            .accept_signal(dispatch(1, Mode::Default))
+            .await
+            .unwrap();
+
+        let mut target: ThreadMeta = read_record(scope, META).await;
+        target.mode = Mode::FullAccess;
+        let base = scope.begin().await.unwrap();
+        let mut cx = TurnCx::new(scope, &base);
+        cx.put(META, encode(&target).unwrap());
+        let turn = cx.into_commit();
+        commit_turn(scope, base, epoch, cluster.clock.now_ms(), turn)
+            .await
+            .unwrap();
+
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        assert_eq!(event_cursor(scope).await, 0);
+        assert_eq!(engine.step().await.unwrap(), Step::Idle);
+
+        engine
+            .accept_signal(dispatch(2, Mode::FullAccess))
+            .await
+            .unwrap();
+        assert_eq!(engine.step().await.unwrap(), Step::Signal);
+        let event = read_event(scope, 1).await;
+        assert!(
+            matches!(event, ThreadEvent::ThreadSignal(payload) if payload["text"] == "queued before a mode change")
+        );
     }
 
     #[tokio::test]
@@ -1780,6 +1846,109 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn signed_managed_calls_reconcile_once_after_interruption() {
+        use crate::agent::{GRANT_EFFECT_KIND, MANAGED_RECONCILE_EFFECT_KIND, ManagedToolApproval};
+
+        for decision in [
+            ApprovalDecision::Approve,
+            ApprovalDecision::ForThread,
+            ApprovalDecision::Always,
+        ] {
+            let cluster = SimCluster::new();
+            let scope = &cluster.mac_executor;
+            let mut engine = begin_turn(
+                &cluster,
+                Mode::Default,
+                &[("managed", "publish"), ("local", "publish")],
+            )
+            .await;
+            let state: AgentState = read_record(scope, STATE).await;
+            let request = state.pending_approval.unwrap();
+            let intent = ApprovalIntent::new(
+                &request,
+                ApprovalResolution {
+                    id: request.id.clone(),
+                    decision,
+                    answer: None,
+                },
+            )
+            .unwrap();
+            let proof = ManagedToolApproval {
+                target: DeviceId([51; 32]),
+                frame: vec![5, 6, 7],
+            };
+            let resolution = SignedApprovalResolution::issue_managed(
+                intent,
+                &request,
+                SCOPE,
+                1,
+                cluster.clock.now_ms(),
+                &signing_key(MAC_SIGNER),
+                BTreeMap::from([("managed".into(), proof.clone())]),
+            )
+            .unwrap();
+            send_input(
+                &cluster,
+                &mut engine,
+                InboxItem::ResolveApproval(resolution),
+            )
+            .await;
+            if decision == ApprovalDecision::Always {
+                let grant = engine.start_next_effect().await.unwrap().unwrap();
+                assert_eq!(grant.kind().as_ref(), GRANT_EFFECT_KIND);
+                engine
+                    .finish_effect(
+                        grant,
+                        Ok(encode(&crate::permissions::Grants::default()).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let started = start_tools(&mut engine, 2).await;
+            let local: ToolEffectInput = decode(started["local"].payload()).unwrap();
+            let initial: ToolEffectInput = decode(started["managed"].payload()).unwrap();
+            assert!(local.managed_approval.is_none());
+            assert_eq!(initial.managed_approval.as_ref(), Some(&proof));
+            let original_id = started["managed"].id();
+            drop(engine);
+
+            cluster.at(1_060);
+            let mut recovered = DurableEngine::new(
+                scope,
+                script_machine(cluster.clock.clone()),
+                cluster.clock.clone(),
+                ManualRunner,
+                LEASE_MS,
+            );
+            assert_eq!(recovered.acquire().await.unwrap(), Some(2));
+            let reconcile = recovered.start_next_effect().await.unwrap().unwrap();
+            assert_eq!(reconcile.kind().as_ref(), MANAGED_RECONCILE_EFFECT_KIND);
+            assert_ne!(reconcile.id(), original_id);
+            assert_eq!(reconcile.payload(), started["managed"].payload(),);
+            drop(recovered);
+
+            cluster.at(1_120);
+            let mut final_engine = DurableEngine::new(
+                scope,
+                script_machine(cluster.clock.clone()),
+                cluster.clock.clone(),
+                ManualRunner,
+                LEASE_MS,
+            );
+            assert_eq!(final_engine.acquire().await.unwrap(), Some(3));
+            let next = final_engine.start_next_effect().await.unwrap().unwrap();
+            assert_eq!(next.kind().as_ref(), LLM_EFFECT_KIND);
+            let events = read_timeline(scope.reader(), &scope.reader().snapshot().await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(events.iter().filter(|(_, event)| matches!(
+                event,
+                ThreadEvent::ToolResult { call_id, interrupted: true, .. } if call_id == "managed"
+            )).count(), 1);
+        }
     }
 
     #[tokio::test]

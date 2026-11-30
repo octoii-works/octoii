@@ -9,9 +9,9 @@ use octoii_core::schema::{ARTIFACT_INDEX, artifact_key};
 use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,7 +40,8 @@ impl<E: Executor> Tool for ArtifactTool<E> {
     fn declaration(&self) -> ToolDeclaration {
         native(
             "artifact",
-            Exposure::Both,
+            ToolExposure::Platform,
+            ToolInvocation::Both,
             "Publish, update, or read immutable artifact files stored as Siphon blobs.",
             variants(vec![
                 action(
@@ -62,8 +63,8 @@ impl<E: Executor> Tool for ArtifactTool<E> {
             ]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
         Ok(

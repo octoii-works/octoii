@@ -11,27 +11,28 @@ use crate::{
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
-use octoii_core::schema::{INBOX, META, STATE};
 use octoii_core::{
+    advisory::ADVISORIES,
     agent::{AgentState, ThreadEvent, WatchRecord, read_timeline},
     catalog::{
-        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, THREADS, ThreadSummary,
-        WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
+        DEVICES, DeviceProfile, HARNESS_INSTANCES, MCP, McpConfig, PREFS, Preferences, THREADS,
+        ThreadSummary, WORKSPACES, WorkspaceSpec, catalog_scope_id, thread_key, workspace_key,
     },
     index::{SearchIndex, SearchScope},
     memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_scope_id},
-    schema::decode,
+    schema::{HANDOFF, INBOX, META, PROVIDER_HANDLE_CHAIN, STATE, decode},
     secrets::{SECRETS, secrets_scope_id},
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
 use siphon_db::{
-    GcsParams, KeyChange, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot, WatchUpdate,
+    DbError, GcsParams, KeyChange, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot,
+    WatchUpdate,
 };
-use siphon_durable::{DurableReader, ReadScopeCx};
+use siphon_durable::{DurableReader, EVENT_ARCHIVE_PREFIX, ReadScopeCx};
 use siphon_store::{
     DeviceId, DeviceRoster, E2eeError, PersonalMembership, RefHash, RefStore, RefWatch,
-    RefWatchUpdate, ScopeId, WatchFilter,
+    RefWatchUpdate, ScopeId, SignedRefHead, WatchFilter,
 };
 use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
@@ -93,6 +94,14 @@ pub(crate) struct ScopeNotice {
 pub(crate) enum ScopeUpdate {
     Changes(Arc<ScopeSnapshot>, Vec<KeyChange>),
     Reset(Arc<ScopeSnapshot>),
+}
+
+impl ScopeUpdate {
+    fn snapshot(&self) -> &Arc<ScopeSnapshot> {
+        match self {
+            Self::Changes(snapshot, _) | Self::Reset(snapshot) => snapshot,
+        }
+    }
 }
 
 impl ProjectedScope {
@@ -386,7 +395,7 @@ impl ReadProfile {
     ) -> Result<ThreadSummary> {
         self.refresh().await?;
         let scope = self.scope(self.catalog_id)?;
-        let snapshot = scope.snapshot().await?;
+        let snapshot = canonical_snapshot(&scope, projected.snapshot.as_deref()).await?;
         let key = thread_key(id);
         let value = scope
             .get(&snapshot, &key)
@@ -485,15 +494,13 @@ impl ReadProfile {
         let task = tokio::task::spawn_local(watch_scope(
             scope,
             prefix,
+            projected.snapshot.clone(),
             Rc::clone(&subscription),
             notices.clone(),
             ready,
         ));
         let watch = ScopeSubscription { subscription, task };
         let snapshot = initial.await.map_err(|_| Error::RuntimeStopped)??;
-        if let Some(head) = snapshot.head() {
-            watermarks.check(head).map_err(StoreError::from)?;
-        }
         self.project_scope(
             id,
             source,
@@ -521,23 +528,22 @@ impl ReadProfile {
             ScopeUpdate::Changes(snapshot, changes) => (snapshot, Some(changes)),
             ScopeUpdate::Reset(snapshot) => (snapshot, None),
         };
-        let position = next.head().map(|head| (head.epoch, head.seq));
-        if let (Some(current), Some(incoming)) = (
-            projected
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.head()),
+        check_head_advance(
+            projected.snapshot.as_deref().and_then(ScopeSnapshot::head),
             next.head(),
-        ) && (incoming.epoch, incoming.seq) < (current.epoch, current.seq)
-        {
-            return Ok(());
-        }
-
-        if let Some(head) = next.head() {
-            watermarks.observe(head).map_err(StoreError::from)?;
-        } else if watermarks.watermark(id).is_some() {
+        )?;
+        let position = next.head().map(head_position);
+        if watermarks.watermark(id) > position {
             return Err(StoreError::RollbackAttack.into());
         }
+        if let Some(head) = next.head() {
+            watermarks.check(head).map_err(StoreError::from)?;
+        }
+        // Archiving removes hot rows and publishes their immutable archive
+        // index together. Reconcile logical history across both tiers.
+        let changes = changes.filter(|changes| {
+            !matches!(source, Source::Thread(_)) || !archive_rows_changed(changes)
+        });
         let mut integrated = projected.integrated_inbox_proposal;
         let proposals = match source {
             Source::Catalog | Source::Secrets => None,
@@ -603,6 +609,9 @@ impl ReadProfile {
                 }
             };
             store.reset_durable(source, rows, proposals, history)?;
+        }
+        if let Some(head) = next.head() {
+            watermarks.observe(head).map_err(StoreError::from)?;
         }
         projected.snapshot = Some(next);
         projected.integrated_inbox_proposal = integrated;
@@ -759,7 +768,7 @@ impl ReadProfile {
 
 async fn thread_rows(read: &ReadScopeCx<'_, impl DurableReader>) -> Result<BTreeMap<Bytes, Bytes>> {
     let mut rows = BTreeMap::new();
-    for key in [META, STATE] {
+    for key in [META, STATE, HANDOFF, PROVIDER_HANDLE_CHAIN] {
         if let Some(value) = read.get(key).await? {
             rows.insert(
                 Bytes::from_static(key),
@@ -767,7 +776,7 @@ async fn thread_rows(read: &ReadScopeCx<'_, impl DurableReader>) -> Result<BTree
             );
         }
     }
-    for prefix in [INBOX, VIEWS, ARTIFACTS] {
+    for prefix in [INBOX, VIEWS, ARTIFACTS, ADVISORIES] {
         rows.extend(read.range(KeyRange::prefix(prefix)).await?);
     }
     Ok(rows)
@@ -776,74 +785,139 @@ async fn thread_rows(read: &ReadScopeCx<'_, impl DurableReader>) -> Result<BTree
 async fn watch_scope(
     scope: LocalReader,
     prefix: &'static [u8],
+    mut previous: Option<Arc<ScopeSnapshot>>,
     subscription: Rc<()>,
     notices: mpsc::Sender<ScopeNotice>,
     ready: oneshot::Sender<Result<Arc<ScopeSnapshot>>>,
 ) {
-    // ScopeWatch provides keys and a ref hash. The native ref cursor supplies the
-    // signed head for that hash when a pack refresh exposes multiple transitions.
-    let mut refs = scope.refs().watch_refs(WatchFilter::Scope(scope.id()));
-    let mut watch = match scope.watch_prefix(prefix).await {
-        Ok(watch) => watch,
-        Err(error) => {
-            let _ = ready.send(Err(error.into()));
-            return;
-        }
+    let mut ready = Some(ready);
+    let notice = |update| ScopeNotice {
+        id: scope.id(),
+        subscription: Rc::clone(&subscription),
+        update,
     };
-    let initial = scope.snapshot().await.map(Arc::new).map_err(Error::from);
-    let failed = initial.is_err();
-    if ready.send(initial).is_err() || failed {
-        return;
-    }
-
-    loop {
-        let update = match watch.recv().await {
-            Ok(Some(WatchUpdate::Changes { cursor, changes })) => {
-                watch_snapshot(&scope, &mut refs, cursor.ref_hash(), changes).await
+    let result: Result<()> = async {
+        'rebase: loop {
+            // The key watch gives us deltas and their hashes. The native ref
+            // cursor supplies the exact signed heads, which can arrive together.
+            let mut refs = scope.refs().watch_refs(WatchFilter::Scope(scope.id()));
+            let mut watch = scope.watch_prefix(prefix).await?;
+            let mut snapshot = Arc::new(canonical_snapshot(&scope, previous.as_deref()).await?);
+            if watch.cursor()?.ref_hash() != snapshot.ref_hash() {
+                // A refresh raced subscription. Start both cursors at one base.
+                continue;
             }
-            Ok(Some(WatchUpdate::Reset { snapshot, .. })) => Ok(ScopeUpdate::Reset(snapshot)),
-            Ok(None) => Err(Error::Projection("scope watch closed")),
-            Err(error) => Err(error.into()),
-        };
-        let failed = update.is_err();
-        if notices
-            .send(ScopeNotice {
-                id: scope.id(),
-                subscription: Rc::clone(&subscription),
-                update,
-            })
-            .await
-            .is_err()
-            || failed
-        {
-            return;
+            if let Some(ready) = ready.take() {
+                if ready.send(Ok(Arc::clone(&snapshot))).is_err() {
+                    return Ok(());
+                }
+            } else if notices
+                .send(notice(Ok(ScopeUpdate::Reset(Arc::clone(&snapshot)))))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+
+            while let Some(update) = watch.recv().await? {
+                let update = match update {
+                    WatchUpdate::Changes { cursor, changes } => {
+                        let Some(next) =
+                            watch_snapshot(&scope, &mut refs, &snapshot, cursor.ref_hash()).await?
+                        else {
+                            previous = Some(snapshot);
+                            continue 'rebase;
+                        };
+                        ScopeUpdate::Changes(next, changes)
+                    }
+                    WatchUpdate::Reset { snapshot, .. } => ScopeUpdate::Reset(snapshot),
+                };
+                check_head_advance(snapshot.head(), update.snapshot().head())?;
+                snapshot = Arc::clone(update.snapshot());
+                if notices.send(notice(Ok(update))).await.is_err() {
+                    return Ok(());
+                }
+            }
+            return Err(Error::Projection("scope watch closed"));
         }
     }
+    .await;
+    if let Err(error) = result {
+        if let Some(ready) = ready {
+            let _ = ready.send(Err(error));
+        } else {
+            let _ = notices.send(notice(Err(error))).await;
+        }
+    }
+}
+
+async fn canonical_snapshot(
+    scope: &LocalReader,
+    previous: Option<&ScopeSnapshot>,
+) -> Result<ScopeSnapshot> {
+    let head = scope.refs().get_ref(scope.id()).await?;
+    check_head_advance(previous.and_then(ScopeSnapshot::head), head.as_ref())?;
+    match (previous, head) {
+        (Some(previous), Some(head)) => Ok(scope.snapshot_advance(previous, head).await?),
+        (_, head) => Ok(scope.snapshot_at(head).await?),
+    }
+}
+
+fn head_position(head: &SignedRefHead) -> (u64, u64) {
+    (head.epoch, head.seq)
+}
+
+fn check_head_advance(
+    previous: Option<&SignedRefHead>,
+    next: Option<&SignedRefHead>,
+) -> Result<()> {
+    if let Some(next) = next {
+        next.validate_canonical().map_err(StoreError::from)?;
+    }
+    if let Some(previous) = previous
+        && next.is_none_or(|next| {
+            next.key_epoch < previous.key_epoch
+                || head_position(next) < head_position(previous)
+                || (head_position(next) == head_position(previous) && next != previous)
+        })
+    {
+        return Err(StoreError::RollbackAttack.into());
+    }
+    Ok(())
 }
 
 async fn watch_snapshot(
     scope: &LocalReader,
     refs: &mut RefWatch,
+    previous: &ScopeSnapshot,
     hash: Option<RefHash>,
-    changes: Vec<KeyChange>,
-) -> Result<ScopeUpdate> {
+) -> Result<Option<Arc<ScopeSnapshot>>> {
     // RefWatch reads its in-memory journal without performing pack I/O.
     while let Some(Some(update)) = refs.recv_update().now_or_never() {
         match update {
             RefWatchUpdate::Head(head) if Some(head.hash().map_err(StoreError::from)?) == hash => {
-                let snapshot = scope.snapshot_at(Some(Arc::unwrap_or_clone(head))).await?;
-                return Ok(ScopeUpdate::Changes(Arc::new(snapshot), changes));
+                check_head_advance(previous.head(), Some(&head))?;
+                return match scope
+                    .snapshot_advance(previous, Arc::unwrap_or_clone(head))
+                    .await
+                {
+                    Ok(snapshot) => Ok(Some(Arc::new(snapshot))),
+                    // A concurrent GC can retire superseded journal chunks.
+                    Err(DbError::Store(StoreError::MissingChunk(_))) => Ok(None),
+                    Err(error) => Err(error.into()),
+                };
             }
             RefWatchUpdate::Head(_) => {}
             RefWatchUpdate::Reset => break,
         }
     }
-    let snapshot = Arc::new(scope.snapshot().await?);
-    if snapshot.ref_hash() == hash {
-        Ok(ScopeUpdate::Changes(snapshot, changes))
-    } else {
-        Ok(ScopeUpdate::Reset(snapshot))
-    }
+    Ok(None)
+}
+
+fn archive_rows_changed(changes: &[KeyChange]) -> bool {
+    changes
+        .iter()
+        .any(|change| change.key().starts_with(EVENT_ARCHIVE_PREFIX))
 }
 
 async fn changed_value(
@@ -876,7 +950,14 @@ async fn catalog_rows(
             Bytes::copy_from_slice(preferences.as_ref()),
         );
     }
-    for prefix in [THREADS, WORKSPACES, DEVICES, MCP] {
+    for prefix in [
+        THREADS,
+        WORKSPACES,
+        DEVICES,
+        MCP,
+        ADVISORIES,
+        HARNESS_INSTANCES,
+    ] {
         rows.extend(scope.range(snapshot, KeyRange::prefix(prefix)).await?);
     }
     Ok(rows)
@@ -952,15 +1033,315 @@ async fn history_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{DeviceGrant, ScopeGrant, personal_scopes};
     use ed25519_dalek::SigningKey;
     use octoii_core::{agent::UserMessage, schema::encode};
-    use siphon_db::{InlineWorkPool, Scope, ScopeConfig};
-    use siphon_durable::{TurnCommit, claim_and_commit_turn};
+    use siphon_db::{DeltaPolicy, InlineWorkPool, Scope, ScopeConfig};
+    use siphon_durable::{TurnCommit, archive_events, claim_and_commit_turn, commit_turn};
     use siphon_store::{
-        CipherSuite, Codec, EncryptedChunkAccess, MemStore, Padding, Permission, ScopeKey,
-        StaticMembership,
+        CipherSuite, Codec, EncryptedChunkAccess, MemStore, PackStoreConfig, Padding, Permission,
+        RosterDevice, ScopeKey, ScopeKeyMode, StaticMembership,
     };
-    use std::num::NonZeroU64;
+    use siphon_tokio::TokioPackStore;
+    use std::{
+        num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+        time::Duration,
+    };
+
+    const THREAD_SCOPE: ScopeId = ScopeId([7; 16]);
+    type TestWriter =
+        Scope<TokioPackStore, TokioPackStore, ScopeVerifier, PersonalMembership, InlineWorkPool>;
+
+    fn write_membership(path: &Path) {
+        use crate::profile::{AUTHORITY_FILE, IDENTITY_FILE, MEMBERSHIP_FILE};
+
+        let identity = Identity {
+            signer: SigningKey::from_bytes(&[5; 32]),
+            agreement: [6; 32].into(),
+        };
+        let device = identity.id();
+        let write_secret = |file, second: [u8; 32]| {
+            let bytes = [identity.signer.to_bytes(), second].concat();
+            std::fs::write(path.join(file), bytes).unwrap();
+        };
+        write_secret(IDENTITY_FILE, identity.agreement.to_bytes());
+        write_secret(AUTHORITY_FILE, [7; 32]);
+        let scopes = personal_scopes(device)
+            .into_iter()
+            .chain([THREAD_SCOPE])
+            .map(|id| {
+                let mut roster = DeviceRoster::new(id, 0, 0, ScopeKeyMode::Enveloped);
+                roster.devices.insert(
+                    device,
+                    RosterDevice {
+                        agreement_key: identity.agreement_key(),
+                        permissions: [
+                            Permission::Read,
+                            Permission::Write,
+                            Permission::AcquireLease,
+                        ]
+                        .into(),
+                    },
+                );
+                roster.sign(&identity.signer).unwrap();
+                let mut grant = ScopeGrant {
+                    rosters: Vec::new(),
+                    envelopes: Vec::new(),
+                };
+                grant.append(&roster).unwrap();
+                grant
+            })
+            .collect();
+        let grant = DeviceGrant {
+            authority: device,
+            scopes,
+        };
+        std::fs::write(
+            path.join(MEMBERSHIP_FILE),
+            serde_json::to_vec(&grant).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn journal_writer(profile: &ReadProfile, pack: TokioPackStore) -> TestWriter {
+        let authority = profile.scope_authority(THREAD_SCOPE).unwrap();
+        let mut config = ScopeConfig::new(THREAD_SCOPE);
+        config.auth_ref = Some(authority.roster.id().unwrap());
+        config.deltas = DeltaPolicy::Journal {
+            rollup_threshold: NonZeroU32::new(16).unwrap(),
+            max_edits: NonZeroUsize::new(8).unwrap(),
+        };
+        let access = EncryptedChunkAccess::new(
+            pack.clone(),
+            authority.membership,
+            CipherSuite::XChaCha20Poly1305,
+            Codec::Lz4,
+            Padding::Padme,
+        );
+        let reader = ScopeReader::new(
+            access,
+            pack,
+            authority.verifier,
+            config,
+            profile.cache.clone(),
+        );
+        Scope::new(reader, profile.identity.signer.clone(), InlineWorkPool)
+    }
+
+    #[tokio::test]
+    async fn projected_pack_catches_up_and_preserves_history_across_rollover() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let directory = tempfile::tempdir().unwrap();
+                let pack_path = directory.path().join("pack");
+                write_membership(directory.path());
+                let pack = TokioPackStore::open(&pack_path).await.unwrap();
+                let profile = ReadProfile::open(directory.path()).await.unwrap();
+                let writer = journal_writer(&profile, pack);
+                let event = encode(&ThreadEvent::ThreadSignal(serde_json::Value::Null)).unwrap();
+                let first = claim_and_commit_turn(
+                    &writer,
+                    writer.begin().await.unwrap(),
+                    1,
+                    NonZeroU64::new(1_000).unwrap(),
+                    TurnCommit {
+                        event_appends: vec![event.clone(); 300],
+                        ..TurnCommit::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+                let store = ReactiveStore::default();
+                let source = Source::Thread("thread".into());
+                let mut projected = ProjectedScope::default();
+                let mut watermarks = WatermarkTracker::default();
+                let (notices, mut receiver) = mpsc::channel(8);
+                profile.refresh().await.unwrap();
+                profile
+                    .subscribe_scope(
+                        THREAD_SCOPE,
+                        &source,
+                        &mut projected,
+                        &notices,
+                        &mut watermarks,
+                        &store,
+                    )
+                    .await
+                    .unwrap();
+                store.focus_thread(Some("thread".into())).unwrap();
+                let initial = store.snapshot();
+                let before = initial.threads["thread"].history_before.unwrap();
+                assert_eq!(before, 45);
+                let base = Arc::clone(projected.snapshot.as_ref().unwrap());
+
+                let append = async |writer: &TestWriter, now_ms| {
+                    commit_turn(
+                        writer,
+                        writer.begin().await.unwrap(),
+                        first.epoch,
+                        now_ms,
+                        TurnCommit {
+                            event_appends: vec![event.clone()],
+                            ..TurnCommit::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                };
+                let recv = async |receiver: &mut mpsc::Receiver<ScopeNotice>| {
+                    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .update
+                        .unwrap()
+                };
+
+                let a = append(&writer, 2).await;
+                let b = append(&writer, 3).await;
+                profile.refresh().await.unwrap();
+                for (seq, hash) in [(301, a.ref_hash), (302, b.ref_hash)] {
+                    let update = recv(&mut receiver).await;
+                    assert!(matches!(update, ScopeUpdate::Changes(_, _)));
+                    let snapshot = update.snapshot();
+                    assert_eq!(snapshot.ref_hash(), Some(hash));
+                    assert_eq!(snapshot.root(), base.root());
+                    assert!(matches!(
+                        profile
+                            .scope(THREAD_SCOPE)
+                            .unwrap()
+                            .get(snapshot, &octoii_core::schema::event_key(seq))
+                            .await
+                            .unwrap(),
+                        Some(siphon_db::Value::Delta(_))
+                    ));
+                    profile
+                        .project_scope(
+                            THREAD_SCOPE,
+                            &source,
+                            &mut projected,
+                            update,
+                            &mut watermarks,
+                            &store,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        store.snapshot().threads["thread"]
+                            .events
+                            .last_key_value()
+                            .unwrap()
+                            .0,
+                        &seq
+                    );
+                }
+
+                let mut latest = b;
+                for time in 4..=70 {
+                    latest = append(&writer, time).await;
+                }
+                profile.refresh().await.unwrap();
+                let reset = recv(&mut receiver).await;
+                assert!(matches!(reset, ScopeUpdate::Reset(_)));
+                assert_eq!(reset.snapshot().ref_hash(), Some(latest.ref_hash));
+                assert_ne!(reset.snapshot().root(), base.root());
+                profile
+                    .project_scope(
+                        THREAD_SCOPE,
+                        &source,
+                        &mut projected,
+                        reset,
+                        &mut watermarks,
+                        &store,
+                    )
+                    .await
+                    .unwrap();
+
+                drop(writer);
+                let pack = TokioPackStore::open_with_config(
+                    &pack_path,
+                    PackStoreConfig {
+                        segment_target_bytes: 1,
+                        ..PackStoreConfig::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let writer = journal_writer(&profile, pack);
+                archive_events(&writer, 201, first.epoch, 71)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let latest = append(&writer, 72).await;
+                profile.refresh().await.unwrap();
+                loop {
+                    let update = recv(&mut receiver).await;
+                    let reached = update.snapshot().ref_hash() == Some(latest.ref_hash);
+                    profile
+                        .project_scope(
+                            THREAD_SCOPE,
+                            &source,
+                            &mut projected,
+                            update,
+                            &mut watermarks,
+                            &store,
+                        )
+                        .await
+                        .unwrap();
+                    if reached {
+                        break;
+                    }
+                }
+                assert_eq!(store.snapshot().foreground.as_deref(), Some("thread"));
+                let durable = store.snapshot();
+                let thread = &durable.threads["thread"];
+                assert_eq!(thread.history_before, Some(before));
+                assert!(Arc::ptr_eq(
+                    &thread.events[&before],
+                    &initial.threads["thread"].events[&before]
+                ));
+                assert_eq!(
+                    thread.events.keys().copied().collect::<Vec<_>>(),
+                    (before..=370).collect::<Vec<_>>()
+                );
+                let cold = profile
+                    .older_history(THREAD_SCOPE, &projected, before)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cold.events.keys().copied().collect::<Vec<_>>(),
+                    (1..before).collect::<Vec<_>>()
+                );
+
+                let mut fork = projected.snapshot.as_ref().unwrap().head().unwrap().clone();
+                fork.parents.clear();
+                fork.sign(&profile.identity.signer).unwrap();
+                let fork = profile
+                    .scope(THREAD_SCOPE)
+                    .unwrap()
+                    .snapshot_at(Some(fork))
+                    .await
+                    .unwrap();
+                for invalid in [base, Arc::new(fork)] {
+                    assert!(matches!(
+                        profile
+                            .project_scope(
+                                THREAD_SCOPE,
+                                &source,
+                                &mut projected,
+                                ScopeUpdate::Reset(invalid),
+                                &mut watermarks,
+                                &store
+                            )
+                            .await,
+                        Err(Error::Store(StoreError::RollbackAttack))
+                    ));
+                    assert!(Arc::ptr_eq(&store.snapshot(), &durable));
+                }
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn history_pages_cap_event_reads_and_finish_at_cursor_one() {

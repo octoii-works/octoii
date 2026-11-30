@@ -13,18 +13,21 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 use bytes::Bytes;
 use octoii_ai::models::Models;
 use octoii_core::{
-    agent::{GRANT_EFFECT_KIND, LLM_EFFECT_KIND, REVIEW_EFFECT_KIND},
+    agent::{
+        GRANT_EFFECT_KIND, LLM_EFFECT_KIND, MANAGED_RECONCILE_EFFECT_KIND, REVIEW_EFFECT_KIND,
+    },
+    catalog::HostCheckout,
     compaction::{COMPACT_EFFECT_KIND, CONTEXT_OVERFLOW},
     extension::Registrar,
     llm::LlmError,
-    schema::ThreadMeta,
+    schema::{ThreadMeta, decode},
     stream::LiveEventBus,
 };
 use octoii_ext_std::BlobStager;
 use siphon_durable::{EffectId, EffectRunner};
 use siphon_store::{DeviceId, ScopeId};
 
-use crate::{Error, ExecutionScope, LocalProfile};
+use crate::{Error, ExecutionScope, LocalProfile, managed_tools::ManagedDispatch, spi::StepDriver};
 
 const CONTROL_BUDGET: usize = 48 * 1024;
 const EFFECT_RECORD_OVERHEAD: usize = 32;
@@ -36,6 +39,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) metadata: ThreadMeta,
     pub(crate) effective_root: Option<PathBuf>,
     pub(crate) workspace_host: DeviceId,
+    pub(crate) workspace_checkout: Option<HostCheckout>,
     pub(crate) remote_host: Option<DeviceId>,
     pub(crate) blobs: Rc<BlobStager>,
     pub(crate) registrar: Rc<Registrar>,
@@ -44,6 +48,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) models: Option<Arc<Models>>,
     pub(crate) openrouter_catalogue: Rc<tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>>,
     pub(crate) reviewer: Option<String>,
+    pub(crate) driver: Rc<dyn StepDriver>,
 }
 
 impl EffectRunner for ThreadRunner {
@@ -55,11 +60,19 @@ impl EffectRunner for ThreadRunner {
         payload: Bytes,
     ) -> std::result::Result<Bytes, Bytes> {
         let result = match kind.as_ref() {
-            LLM_EFFECT_KIND => self.llm(&payload).await,
+            LLM_EFFECT_KIND => match decode(&payload) {
+                Ok(input) => self.driver.reason(self, input).await,
+                Err(error) => Err(error.into()),
+            },
             COMPACT_EFFECT_KIND => self.compact(&payload).await,
             REVIEW_EFFECT_KIND => self.review(&payload).await,
             GRANT_EFFECT_KIND => self.grant(&payload).await,
-            _ if kind.starts_with(b"tool.") => self.tool(id, &payload).await,
+            MANAGED_RECONCILE_EFFECT_KIND => {
+                self.tool(id, &payload, ManagedDispatch::Reconcile).await
+            }
+            _ if kind.starts_with(b"tool.") => {
+                self.tool(id, &payload, ManagedDispatch::Start).await
+            }
             _ => Err(Error::UnsupportedTarget),
         };
         let result = result.map_err(|error| {

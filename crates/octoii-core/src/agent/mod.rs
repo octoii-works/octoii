@@ -1,5 +1,6 @@
 mod approval;
 mod checkpoint;
+mod interceptor;
 mod io;
 mod script;
 mod state;
@@ -18,6 +19,7 @@ use thiserror::Error;
 
 pub use approval::{ApprovalError, ApprovalIntent, SignedApprovalResolution};
 pub use checkpoint::{retained_turn_id, revert_thread_checkpoint, turn_checkpoint};
+pub use interceptor::{ActDecision, TurnInterceptor};
 pub use io::{
     drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline, submit_inbox,
 };
@@ -41,6 +43,7 @@ pub const REVIEW_EFFECT_KIND: &[u8] = b"llm.review";
 pub const GRANT_EFFECT_KIND: &[u8] = b"catalog.grant";
 pub const LLM_EFFECT_KIND: &[u8] = b"llm.turn";
 pub const TOOL_EFFECT_PREFIX: &str = "tool.";
+pub const MANAGED_RECONCILE_EFFECT_KIND: &[u8] = b"tool.reconcile_managed";
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -69,6 +72,7 @@ pub struct AgentMachine {
     policies: BTreeMap<String, AgentToolPolicy>,
     bounds: Bounds,
     grants: Grants,
+    interceptor: Option<Box<dyn TurnInterceptor>>,
 }
 
 impl AgentMachine {
@@ -85,6 +89,7 @@ impl AgentMachine {
             policies,
             bounds: Bounds::default(),
             grants: Grants::default(),
+            interceptor: None,
         }
     }
 
@@ -96,6 +101,11 @@ impl AgentMachine {
 
     pub fn replace_grants(&mut self, grants: Grants) {
         self.grants = grants;
+    }
+
+    pub fn with_turn_interceptor(mut self, policy: Option<Box<dyn TurnInterceptor>>) -> Self {
+        self.interceptor = policy;
+        self
     }
 
     pub fn with_approval_authorizer(
@@ -133,6 +143,7 @@ impl AgentMachine {
             self.now_ms.as_ref(),
             self.approval_epoch,
             self.authorize_approval.as_ref(),
+            self.interceptor.as_deref(),
         )
         .await?;
         match event {

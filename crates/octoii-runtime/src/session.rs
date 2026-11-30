@@ -13,6 +13,7 @@ use octoii_core::{
     schema::{INBOX, META, STATE, ThreadMeta, decode, encode, thread_policies},
     stream::LiveEventBus,
 };
+use siphon::kernel::MetricsSink;
 use siphon_db::{DbError, KeyRange, ScopeSnapshot, Value};
 use siphon_durable::{
     Clock, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableReader, DurableScope,
@@ -107,18 +108,21 @@ impl<'a> ThreadSession<'a> {
     pub(crate) async fn prepare(&mut self, node: &Node, reviewer: Option<String>) -> Result<()> {
         let snapshot = self.open.scope.reader().snapshot().await?;
         let raw_metadata = metadata_at(self.open, &snapshot).await?;
-        if self
+        let cached = self
             .engine
             .handler()
             .prepared
             .borrow()
             .as_ref()
-            .is_some_and(|prepared| {
+            .filter(|prepared| {
                 prepared.raw_metadata.as_ref() == raw_metadata.as_ref()
                     && prepared.runner.reviewer == reviewer
             })
+            .map(|prepared| Rc::clone(&prepared.runner));
+        if let Some(runner) = cached
+            && runner.check_workspace_binding().await.is_ok()
         {
-            if let Some(project) = &self.runner()?.metadata.workspace_id {
+            if let Some(project) = &runner.metadata.workspace_id {
                 let grants = node.profile().grants(project).await?;
                 self.engine
                     .handler()
@@ -259,7 +263,7 @@ impl<'a> ThreadSession<'a> {
     }
 
     pub(crate) async fn queue(&mut self, node: &Node, item: &InboxItem) -> Result<()> {
-        let scope = &self.open.scope;
+        let scope = self.open.scope.as_ref();
         let profile = node.profile();
         match submit_inbox(scope, profile.timestamp(), item).await {
             Ok(_) => Ok(()),
@@ -277,7 +281,7 @@ impl<'a> ThreadSession<'a> {
 
     pub(crate) async fn revert_checkpoint(&mut self, turn_id: u64) -> Result<()> {
         let open = self.open;
-        let scope = &open.scope;
+        let scope = open.scope.as_ref();
         let snapshot = scope.reader().snapshot().await?;
         state_at(scope, &snapshot).await?.ensure_revert_ready()?;
         let pin = octoii_core::agent::turn_checkpoint(turn_id)?;
@@ -296,7 +300,7 @@ impl<'a> ThreadSession<'a> {
         if octoii_ai::catalogue::split_reference(&model).is_none() {
             return Err(Error::UnknownModel(model));
         }
-        let scope = &self.open.scope;
+        let scope = self.open.scope.as_ref();
         loop {
             let mut tx = scope.begin().await?;
             let state = state_at(scope, tx.snapshot()).await?;
@@ -453,13 +457,12 @@ pub(crate) async fn state<R: RefStore>(scope: &ExecutionScope<R>) -> Result<Agen
     state_at(scope, &snapshot).await
 }
 
-pub(crate) async fn state_at<R: RefStore>(
-    scope: &ExecutionScope<R>,
+pub(crate) async fn state_at(
+    scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
 ) -> Result<AgentState> {
     Ok(scope
-        .reader()
-        .get(snapshot, STATE)
+        .get_at(snapshot, STATE)
         .await?
         .map(|v| decode(v.as_ref()))
         .transpose()?
@@ -482,8 +485,8 @@ pub(crate) async fn expired_local_lease<R: RefStore>(
         .is_some_and(|expires_at| expires_at <= clock.now_ms()))
 }
 
-async fn has_inbound_work<R: RefStore>(
-    scope: &ExecutionScope<R>,
+async fn has_inbound_work(
+    scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
     state: &AgentState,
     now_ms: u64,
@@ -498,8 +501,8 @@ async fn has_inbound_work<R: RefStore>(
     has_rows(scope, snapshot, due).await
 }
 
-async fn has_pending_input<R: RefStore>(
-    scope: &ExecutionScope<R>,
+async fn has_pending_input(
+    scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
     state: &AgentState,
 ) -> Result<bool> {
@@ -519,12 +522,12 @@ async fn has_pending_input<R: RefStore>(
     Ok(false)
 }
 
-async fn has_rows<R: RefStore>(
-    scope: &ExecutionScope<R>,
+async fn has_rows(
+    scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
     range: KeyRange,
 ) -> Result<bool> {
-    Ok(!scope.reader().range(snapshot, range).await?.is_empty())
+    Ok(!scope.range_at(snapshot, range).await?.is_empty())
 }
 
 pub(crate) struct WorkInspection {
@@ -536,8 +539,9 @@ pub(crate) struct WorkInspection {
 pub(crate) async fn inspect_work<R: RefStore>(
     scope: &ExecutionScope<R>,
     now_ms: u64,
+    metrics: &impl MetricsSink,
 ) -> Result<WorkInspection> {
-    let snapshot = scope.reader().snapshot().await?;
+    let snapshot = scope.reader().snapshot_measured(metrics).await?;
     let state = state_at(scope, &snapshot).await?;
     let next_alarm = scope
         .reader()
@@ -631,12 +635,12 @@ mod tests {
         let workspace = root.path().join("work");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join("input.txt"), "payload").unwrap();
-        let code = "const initial = [Math.random(),Date.now()]; await tools.shell({action:'run',command:'mkdir once'}); const file=await tools.read({path:'input.txt'}); text(initial); return file.text;";
+        let code = "const initial = [Math.random(),Date.now()]; await tools.shell.process({action:'run',command:'mkdir once'}); const file=await tools.fs.read({path:'input.txt'}); text(initial); return file.text;";
         let (models, transport, references) = models(vec![
             response(call("execute", "script", json!({"code":code}))),
             response(words("done")),
             response(call(
-                "shell",
+                "shell.process",
                 "next",
                 json!({"action":"run","command":"mkdir twice"}),
             )),
@@ -778,7 +782,7 @@ mod tests {
                 "execute",
                 id,
                 json!({"code":format!(
-                    "await tools.shell({{action:'run',command:'mkdir {id}'}}); return '{id}';"
+                    "await tools.shell.process({{action:'run',command:'mkdir {id}'}}); return '{id}';"
                 )}),
             )[0]
             .clone()

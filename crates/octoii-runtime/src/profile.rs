@@ -8,13 +8,17 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
 use octoii_core::catalog::{
-    DEVICES, DeviceCapability, DeviceProfile, McpConfig, McpTransport, PREFS, Preferences,
-    ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES, WorkspaceSpec,
-    catalog_scope_id, device_key, mcp_key, provider_key, thread_key, valid_mcp_server_name,
-    workspace_key,
+    CheckoutState, DEVICES, DeviceCapability, DeviceProfile, HostCheckout, McpConfig, McpTransport,
+    PREFS, Preferences, ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
+    WorkspaceSpec, catalog_scope_id, device_key, mcp_key, provider_key, thread_key, workspace_key,
 };
+use octoii_core::driver::{DriverBinding, ProviderHandleChain};
+use octoii_core::extension::validate_extension_id;
+use octoii_core::handoff::Handoff;
 use octoii_core::llm::ReasoningEffort;
-use octoii_core::schema::{Audience, META, ThreadMeta, decode, encode};
+use octoii_core::schema::{
+    Audience, HANDOFF, META, PROVIDER_HANDLE_CHAIN, ThreadMeta, decode, encode,
+};
 use octoii_core::secrets::{SecretRecord, secret_key, secrets_scope_id};
 use octoii_core::view::DurableView;
 use octoii_core::{
@@ -299,6 +303,7 @@ impl LocalProfile {
             thread_id: String::new(),
             title,
             model,
+            driver_binding: DriverBinding::OctoiiNative,
             mode,
             workspace_id,
             parent_thread_id: None,
@@ -306,10 +311,14 @@ impl LocalProfile {
             system_prompt_hash: [0; 32],
             created_hlc: self.timestamp(),
         };
-        self.publish_thread(metadata).await
+        self.publish_thread(metadata, None).await
     }
 
-    pub async fn publish_thread(&self, mut metadata: ThreadMeta) -> Result<ThreadSummary> {
+    pub(crate) async fn publish_thread(
+        &self,
+        mut metadata: ThreadMeta,
+        handoff: Option<&Handoff>,
+    ) -> Result<ThreadSummary> {
         let scope_id = random_scope();
         let id = hex::encode(scope_id.0);
         let scope = self.scope(scope_id)?;
@@ -318,6 +327,13 @@ impl LocalProfile {
         metadata.thread_id.clone_from(&id);
         metadata.created_hlc = at;
         tx.put(META, encode(&metadata)?);
+        tx.put(
+            PROVIDER_HANDLE_CHAIN,
+            encode(&ProviderHandleChain::new(scope_id))?,
+        );
+        if let Some(handoff) = handoff {
+            tx.put(HANDOFF, encode(handoff)?);
+        }
         scope.commit(tx, at, Durability::FullSync).await?;
         let summary = ThreadSummary {
             id,
@@ -352,29 +368,47 @@ impl LocalProfile {
         let id = crate::workspace_registration::register(&self.directory, root_path, || {
             hex::encode(random_scope().0)
         })?;
-        if let Some(existing) = self
-            .catalog_value::<WorkspaceSpec>(workspace_key(&id))
-            .await?
-            && existing.id == id
-            && existing.host_device_id == self.device_id()
-            && existing.root_path == root_path
-        {
-            return Ok(existing);
-        }
-        let workspace = WorkspaceSpec {
-            id,
-            name: path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("/")
-                .into(),
+        let checkout = HostCheckout {
             root_path: root_path.into(),
-            host_device_id: self.device_id(),
-            sync_scope_id: None,
+            git_common_id: None,
+            state: CheckoutState::Ready,
         };
-        self.set_catalog(workspace_key(&workspace.id), &workspace)
-            .await?;
-        Ok(workspace)
+        let key = workspace_key(&id);
+        loop {
+            let catalog = self.catalog();
+            let mut tx = catalog.begin().await?;
+            let mut workspace = match catalog.get_in(&tx, &key).await? {
+                Some(stored) => decode::<WorkspaceSpec>(stored.as_ref())?,
+                None => WorkspaceSpec {
+                    id: id.clone(),
+                    name: path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("/")
+                        .into(),
+                    host_bindings: BTreeMap::new(),
+                },
+            };
+            if workspace.id != id {
+                return Err(Error::UnknownWorkspace(id));
+            }
+            if workspace
+                .checkout(self.device_id())
+                .is_some_and(|binding| binding.root_path == root_path)
+            {
+                return Ok(workspace);
+            }
+            workspace
+                .host_bindings
+                .insert(self.device_id(), checkout.clone());
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(key.clone(), encode(&workspace)?);
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(workspace),
+                Err(siphon_db::DbError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub async fn thread(&self, id: &str) -> Result<ThreadSummary> {
@@ -388,8 +422,9 @@ impl LocalProfile {
     }
 
     pub async fn workspace(&self, id: &str) -> Result<WorkspaceSpec> {
-        self.catalog_value(workspace_key(id))
+        self.catalog_value::<WorkspaceSpec>(workspace_key(id))
             .await?
+            .filter(|workspace| workspace.id == id)
             .ok_or_else(|| Error::UnknownWorkspace(id.to_owned()))
     }
 
@@ -401,18 +436,21 @@ impl LocalProfile {
         &self.directory
     }
 
-    pub async fn workspace_root(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) async fn workspace_checkout(&self, id: &str) -> Result<(DeviceId, HostCheckout)> {
         let workspace = self.workspace(id).await?;
-        if workspace.host_device_id != self.device_id() {
-            return Err(Error::RemoteWorkspace(hex::encode(
-                workspace.host_device_id.0,
-            )));
+        let (host, checkout) = workspace
+            .select_checkout(self.device_id())
+            .ok_or_else(|| Error::WorkspaceCheckoutUnavailable(id.to_owned()))?;
+        Ok((host, checkout.clone()))
+    }
+
+    pub async fn workspace_root(&self, id: &str) -> Result<PathBuf> {
+        let (host, checkout) = self.workspace_checkout(id).await?;
+        if host != self.device_id() {
+            return Err(Error::RemoteWorkspace(hex::encode(host.0)));
         }
-        if workspace.id != id {
-            return Err(Error::UnknownWorkspace(id.to_owned()));
-        }
-        crate::workspace_registration::verify(&self.directory, id, &workspace.root_path)?;
-        let registered = PathBuf::from(workspace.root_path);
+        crate::workspace_registration::verify(&self.directory, id, &checkout.root_path)?;
+        let registered = PathBuf::from(checkout.root_path);
         let path = registered.canonicalize()?;
         if path != registered
             || !path.is_dir()
@@ -726,9 +764,8 @@ async fn scope_value<T: DeserializeOwned>(scope: &LocalScope, key: &[u8]) -> Res
 }
 
 fn checked_mcp_key(name: &str) -> Result<Bytes> {
-    if !valid_mcp_server_name(name) {
-        return Err(Error::InvalidService("invalid MCP server name"));
-    }
+    validate_extension_id(name)
+        .map_err(|_| Error::InvalidService("invalid or reserved MCP server name"))?;
     Ok(mcp_key(name))
 }
 

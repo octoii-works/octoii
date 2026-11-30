@@ -33,7 +33,8 @@ async fn workspace_browse_requests_one_native_directory_and_registers_it() {
                 .catalog
                 .workspaces
                 .values()
-                .any(|entry| Path::new(&entry.root_path) == workspace)
+                .filter_map(|entry| entry.checkout(runtime.device_id()))
+                .any(|checkout| Path::new(&checkout.root_path) == workspace)
         );
         ui.audit("workspace settings");
         ui.close();

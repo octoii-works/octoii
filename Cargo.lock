@@ -6782,7 +6782,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 [[package]]
 name = "siphon"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "siphon-db",
  "siphon-durable",
@@ -6798,7 +6798,7 @@ dependencies = [
 [[package]]
 name = "siphon-db"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6814,12 +6814,13 @@ dependencies = [
 [[package]]
 name = "siphon-durable"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "blake3",
  "bytes",
  "futures-util",
  "siphon-db",
+ "siphon-kernel",
  "siphon-store",
  "thiserror 2.0.21",
 ]
@@ -6827,12 +6828,13 @@ dependencies = [
 [[package]]
 name = "siphon-hub"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "async-lock",
  "blake3",
  "bytes",
  "octoii-e2ee",
+ "siphon-kernel",
  "siphon-store",
  "thiserror 2.0.21",
 ]
@@ -6840,12 +6842,12 @@ dependencies = [
 [[package]]
 name = "siphon-kernel"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 
 [[package]]
 name = "siphon-net"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "blake3",
  "bytes",
@@ -6858,10 +6860,11 @@ dependencies = [
 [[package]]
 name = "siphon-node"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "blake3",
  "bytes",
+ "futures-util",
  "octoii-e2ee",
  "siphon-db",
  "siphon-kernel",
@@ -6873,7 +6876,7 @@ dependencies = [
 [[package]]
 name = "siphon-octoii-bridge"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -6896,7 +6899,7 @@ dependencies = [
 [[package]]
 name = "siphon-sandbox"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "blake3",
  "bytes",
@@ -6910,7 +6913,7 @@ dependencies = [
 [[package]]
 name = "siphon-store"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "async-lock",
  "blake3",
@@ -6929,7 +6932,7 @@ dependencies = [
 [[package]]
 name = "siphon-sync"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "blake3",
  "bytes",
@@ -6943,7 +6946,7 @@ dependencies = [
 [[package]]
 name = "siphon-tokio"
 version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#c46bd85d0c82d98f03770a8b2a946e426c994d82"
+source = "git+ssh://git@github.com/devxiyang/siphon.git?tag=v0.0.1#96d4a655c98b105c455847258710c194a1ac6f2b"
 dependencies = [
  "bytes",
  "octoii-e2ee",

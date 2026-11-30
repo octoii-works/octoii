@@ -32,6 +32,7 @@ pub use capture::ShellCapture;
 pub use git::GitExtension;
 pub use image_input::prepare_image;
 pub use memory::MemoryHost;
+pub use process::managed_shell_command;
 pub use services::ToolServices;
 pub use storage::{BlobLoader, BlobStager};
 pub use thread::ThreadHost;
@@ -136,9 +137,9 @@ mod tests {
             ArtifactMutation, Invocation, ScriptCheckpoint, SettledBatch, SettledCall, ThreadEvent,
             ToolEffectInput, script_key,
         },
-        declarations::ToolDeclaration,
-        extension::{Extension, LocalFuture, Registrar, Tool, ToolAudience},
-        permissions::Effect,
+        declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation},
+        extension::{Extension, ExtensionRegistrar, LocalFuture, Registrar, Tool},
+        permissions::{Effect, Mode, ToolAccess},
         schema::Audience,
     };
     use siphon_db::{BlobStore, InlineWorkPool, Scope, ScopeConfig};
@@ -234,6 +235,9 @@ mod tests {
                 arguments,
             },
             selector: DeviceSelector::Local,
+            caller: ToolCaller::OctoiiNative,
+            mode: Mode::Default,
+            managed_approval: None,
             invocation: Invocation::Direct,
             writes: octoii_core::permissions::Writes::Workspace,
             audience,
@@ -334,8 +338,7 @@ mod tests {
         let scope = test_scope();
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
-        let code =
-            json!({"code":"await tools.write({path:'created.txt',content:'example'}); return 7;"});
+        let code = json!({"code":"await tools.fs.write({path:'created.txt',content:'example'}); return 7;"});
         let denied = tools
             .run(
                 EffectId([1; 16]),
@@ -353,7 +356,7 @@ mod tests {
         assert!(!yielded.is_error, "{}", yielded.result);
         let script = yielded.script.unwrap();
         assert_eq!(script.calls.len(), 1);
-        assert_eq!(script.calls[0].function, "write");
+        assert_eq!(script.calls[0].function, "fs.write");
         assert_eq!(script.checkpoint.unwrap().began_ms, 1000);
         assert!(!temp.path().join("created.txt").exists());
     }
@@ -370,7 +373,10 @@ mod tests {
         fn description(&self) -> &str {
             "Extension supplied by the host"
         }
-        fn build(self: Box<Self>, registrar: &mut Registrar) -> std::result::Result<(), String> {
+        fn build(
+            self: Box<Self>,
+            registrar: &mut ExtensionRegistrar<'_>,
+        ) -> std::result::Result<(), String> {
             registrar.tool(Rc::new(*self))
         }
     }
@@ -378,8 +384,9 @@ mod tests {
     impl Tool for HostProbe {
         fn declaration(&self) -> ToolDeclaration {
             tool_schema::native(
-                "host_probe",
-                octoii_core::declarations::Exposure::Script,
+                "host_probe.read",
+                ToolExposure::Platform,
+                ToolInvocation::Script,
                 "Read host probe information",
                 json!({"type":"object"}),
             )
@@ -387,8 +394,8 @@ mod tests {
         fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
             Ok(Effect::Reads)
         }
-        fn audience(&self) -> ToolAudience {
-            ToolAudience::All
+        fn access(&self) -> ToolAccess {
+            ToolAccess::All
         }
         fn exec<'a>(
             &'a self,
@@ -450,8 +457,8 @@ mod tests {
         let services = test_services(&temp, scope.clone());
         let calls = Rc::new(std::cell::Cell::new(0));
         let mut registrar = Registrar::default();
-        Box::new(HostProbe(calls.clone()))
-            .build(&mut registrar)
+        registrar
+            .extension(Box::new(HostProbe(calls.clone())))
             .unwrap();
         let tools = RegisteredTools::with_registrar(&services, registrar);
         let source = format!(
@@ -460,10 +467,11 @@ mod tests {
             r#"
             const before = Date.now();
             const [found] = search('host_probe');
-            const p1 = tools[found.name]({value:'first'});
-            const p2 = tools.host_probe({value:'second'});
+            const probe = found.name.split('.').reduce((object, part) => object[part], tools);
+            const p1 = probe({value:'first'});
+            const p2 = tools.host_probe.read({value:'second'});
             const first = await p1;
-            const third = await tools.host_probe({value:'third', before, after:Date.now()});
+            const third = await tools.host_probe.read({value:'third', before, after:Date.now()});
             try {
                 await p2;
             } catch (error) {
@@ -483,7 +491,7 @@ mod tests {
             initial.calls.iter().map(|call| call.id).collect::<Vec<_>>(),
             [1, 2]
         );
-        assert_eq!(initial.calls[0].function, "host_probe");
+        assert_eq!(initial.calls[0].function, "host_probe.read");
         assert_eq!(calls.get(), 0);
         let mut checkpoint = initial.checkpoint.unwrap();
         assert!(checkpoint.batches.is_empty());
@@ -536,7 +544,7 @@ mod tests {
                 "third",
                 "tool access denied: denied by approval",
                 4000,
-                "host_probe"
+                "host_probe.read"
             ]),
         );
         assert!(finished.script.is_none());
@@ -550,11 +558,11 @@ mod tests {
         let tools = RegisteredTools::new(&test_services(&temp, scope));
         for (code, expected) in [
             (
-                "await Promise.all(Array.from({length:33}, () => tools.read({path:'a'})));",
+                "await Promise.all(Array.from({length:33}, () => tools.fs.read({path:'a'})));",
                 "at most 32",
             ),
             (
-                "await tools.write({path:'a',content:'x'.repeat(48*1024)});",
+                "await tools.fs.write({path:'a',content:'x'.repeat(48*1024)});",
                 "durable payload budget",
             ),
         ] {
@@ -586,6 +594,7 @@ mod tests {
                     name: "display.name".to_owned(),
                     description: "Format a display name".to_owned(),
                     input_schema: json!({"type": "object"}),
+                    output_schema: None,
                 }])
             }
 
@@ -611,11 +620,8 @@ mod tests {
         let output = tools.run(EffectId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
-        assert_eq!(yielded.calls[0].function, "mcp.format.display.name");
-        assert_eq!(
-            yielded.calls[0].arguments["name"],
-            "mcp.format.display.name"
-        );
+        assert_eq!(yielded.calls[0].function, "format.display-name");
+        assert_eq!(yielded.calls[0].arguments["name"], "format.display-name");
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
             .read_range(
@@ -626,11 +632,7 @@ mod tests {
             .await
             .unwrap();
         let catalog: Vec<ToolDeclaration> = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            !catalog
-                .iter()
-                .any(|tool| tool.name == "mcp.format.unlisted")
-        );
+        assert!(!catalog.iter().any(|tool| tool.name == "format.unlisted"));
     }
 
     #[test]
@@ -640,13 +642,16 @@ mod tests {
         let tools = RegisteredTools::new(&test_services(&temp, scope));
         for invocation in [Invocation::Direct, Invocation::Script] {
             for (name, arguments) in [
-                ("write", json!({"path":"a", "content":"b"})),
-                ("edit", json!({"path":"a", "old":"b", "new":"c"})),
-                ("shell", json!({"action":"run", "command":"pwd"})),
-                ("terminal", json!({"action":"open"})),
-                ("watch", json!({"action":"cancel", "id":"watch"})),
-                ("delegate", json!({"title":"child", "prompt":"go"})),
-                ("question", json!({"prompt":"proceed?"})),
+                ("fs.write", json!({"path":"a", "content":"b"})),
+                ("fs.edit", json!({"path":"a", "old":"b", "new":"c"})),
+                ("shell.process", json!({"action":"run", "command":"pwd"})),
+                ("shell.terminal", json!({"action":"open"})),
+                ("schedule.watch", json!({"action":"cancel", "id":"watch"})),
+                (
+                    "thread.delegate",
+                    json!({"title":"child", "handoff":{"narrative":"go"}}),
+                ),
+                ("thread.ask", json!({"prompt":"proceed?"})),
                 ("artifact", json!({"action":"create", "title":"example"})),
                 ("artifact", json!({"action":"update", "id":"artifact"})),
                 ("view", json!({"action":"close", "id":"view"})),
@@ -655,8 +660,8 @@ mod tests {
                     json!({"action":"write", "id":"memo", "title":"memo", "body":"text"}),
                 ),
                 (
-                    "thread",
-                    json!({"action":"send", "scope_id":hex::encode([0;16]), "message":"text"}),
+                    "thread.send",
+                    json!({ "scope_id":hex::encode([0;16]), "message":"text"}),
                 ),
             ] {
                 let mut input = test_input(Audience::Explorer, name, arguments);
@@ -668,7 +673,7 @@ mod tests {
             }
             for (name, arguments) in [
                 ("artifact", json!({"action":"read","id":"artifact"})),
-                ("read", json!({"path":"a"})),
+                ("fs.read", json!({"path":"a"})),
                 ("view", json!({"action":"show","id":"view"})),
                 ("memory", json!({"action":"read"})),
             ] {
@@ -685,12 +690,28 @@ mod tests {
                 );
             }
         }
-        let mut input = test_input(Audience::Root, "thread", json!({"action":"read"}));
+        let mut input = test_input(Audience::Root, "thread.read", json!({}));
         assert!(tools.registrar.tool_for(&input).is_err());
         input.invocation = Invocation::Script;
         assert!(tools.registrar.tool_for(&input).is_ok());
         input.call.name = "execute".into();
         assert!(tools.registrar.tool_for(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn external_codemode_only_discovers_platform_tools() {
+        let scope = test_scope();
+        let temp = tempfile::tempdir().unwrap();
+        let tools = RegisteredTools::new(&test_services(&temp, scope));
+        let code = json!({"code":"return [typeof tools.fs, search('fs.'), typeof tools.thread.read, search('thread.read')[0].name];"});
+        let mut input = test_input(Audience::Working, "execute", code);
+        input.caller = ToolCaller::ExternalHarness;
+        let output = tools.run(EffectId([1; 16]), input).await;
+        assert!(!output.is_error, "{}", output.result);
+        assert_eq!(
+            output.result["return"],
+            json!(["undefined", [], "function", "thread.read"])
+        );
     }
 
     #[tokio::test]
@@ -702,7 +723,7 @@ mod tests {
         let output = tools
             .run(
                 EffectId([31; 16]),
-                test_input(Audience::Working, "read", json!({"path":"large.txt"})),
+                test_input(Audience::Working, "fs.read", json!({"path":"large.txt"})),
             )
             .await;
         assert!(!output.is_error, "{}", output.result);
@@ -731,6 +752,7 @@ mod tests {
                         name: format!("tool{i}"),
                         description: "catalogue description ".repeat(100),
                         input_schema: json!({"type":"object"}),
+                        output_schema: None,
                     })
                     .collect())
             }
@@ -753,7 +775,7 @@ mod tests {
                     Audience::Working,
                     "execute",
                     json!({
-                        "code":"text(search('tool9')); return await tools.mcp.catalog.tool9({});"
+                        "code":"text(search('tool9')); return await tools.catalog.tool9({});"
                     }),
                 ),
             )
@@ -761,7 +783,7 @@ mod tests {
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
         assert!(serde_json::to_vec(&yielded.checkpoint).unwrap().len() < 4 * 1024);
-        assert_eq!(yielded.calls[0].function, "mcp.catalog.tool9");
+        assert_eq!(yielded.calls[0].function, "catalog.tool9");
         let snapshot = scope.reader().snapshot().await.unwrap();
         let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
             .read_range(

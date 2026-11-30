@@ -27,6 +27,46 @@ impl std::str::FromStr for Mode {
     }
 }
 
+impl Mode {
+    // The delegation ceiling ranks authority to act without the user. Auto
+    // may approve reviewed effects which Default would submit to the user.
+    const fn authority(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Default => 1,
+            Self::Auto => 2,
+            Self::FullAccess => 3,
+        }
+    }
+
+    pub fn permits_target(self, target: Self) -> bool {
+        target.authority() <= self.authority()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolAccess {
+    All,
+    #[default]
+    Working,
+    Root,
+}
+
+impl ToolAccess {
+    pub fn admits(self, audience: Audience) -> bool {
+        match self {
+            Self::All => true,
+            Self::Working => audience != Audience::Explorer,
+            Self::Root => audience == Audience::Root,
+        }
+    }
+
+    pub fn permits_effect(audience: Audience, mode: Mode, effect: &Effect) -> bool {
+        (audience != Audience::Explorer && mode != Mode::Plan) || matches!(effect, Effect::Reads)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
@@ -190,7 +230,7 @@ pub fn weigh(
     bounds: &Bounds,
 ) -> Result<Verdict, ExplorerDenied> {
     if audience == Audience::Explorer || mode == Mode::Plan {
-        return if matches!(effect, Effect::Reads) {
+        return if ToolAccess::permits_effect(audience, mode, effect) {
             Ok(Verdict::Go(Writes::Workspace))
         } else {
             Err(ExplorerDenied)
@@ -230,6 +270,16 @@ pub fn weigh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_mode_cannot_exceed_the_callers_authority() {
+        let modes = [Mode::Plan, Mode::Default, Mode::Auto, Mode::FullAccess];
+        for (caller, caller_mode) in modes.into_iter().enumerate() {
+            for (target, target_mode) in modes.into_iter().enumerate() {
+                assert_eq!(caller_mode.permits_target(target_mode), target <= caller);
+            }
+        }
+    }
 
     #[test]
     fn plan_mode_stays_read_only_even_with_existing_grants() {

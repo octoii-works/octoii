@@ -13,7 +13,7 @@ use std::{
 use octoii_ai::models::Models;
 use octoii_client::PeerTunnelConfig;
 use octoii_core::{
-    agent::{AgentMachine, AgentToolPolicy},
+    agent::{AgentMachine, AgentToolPolicy, TurnInterceptor},
     catalog::{ThreadSummary, mcp_key, workspace_key},
     extension::{LocalFuture, Registrar},
     permissions::{Bounds, Grants, Sandbox},
@@ -21,6 +21,7 @@ use octoii_core::{
     stream::LiveEventBus,
 };
 use octoii_ext_std::{BlobLoader, ToolServices};
+use siphon::kernel::NoopMetrics;
 use siphon_durable::Clock;
 use siphon_node::{AlarmRecord, ScopeSlot};
 use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
@@ -30,6 +31,10 @@ use crate::{
     Error, ExecutorHandle, LocalProfile, Result,
     runner::{ThreadRunner, selector},
     session::{OpenThread, WorkInspection, inspect_work, state},
+    spi::{
+        GracefulDrain, ObservedMetrics, OctoiiNative, ProcessSupervisor, RemoteCommandPolicy,
+        RuntimeObserver,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +92,10 @@ pub trait ExecutionHost {
     ) -> LocalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+
+    fn turn_interceptor(&self) -> Option<Box<dyn TurnInterceptor>> {
+        None
+    }
 }
 pub struct Node {
     profile: Rc<LocalProfile>,
@@ -98,6 +107,8 @@ pub struct Node {
     hub: Option<crate::HubClient>,
     host: Rc<dyn ExecutionHost>,
     models: Option<Arc<Models>>,
+    supervisor: Rc<dyn ProcessSupervisor>,
+    metrics: Option<ObservedMetrics>,
 }
 impl Node {
     pub fn new(profile: LocalProfile, config: NodeConfig, host: Rc<dyn ExecutionHost>) -> Self {
@@ -111,7 +122,18 @@ impl Node {
             hub: None,
             host,
             models: None,
+            supervisor: Rc::new(GracefulDrain::default()),
+            metrics: None,
         }
+    }
+    pub fn with_process_supervisor(mut self, supervisor: Rc<dyn ProcessSupervisor>) -> Self {
+        self.supervisor = supervisor;
+        self
+    }
+
+    pub fn with_observer(mut self, observer: &impl RuntimeObserver) -> Self {
+        self.metrics = Some(ObservedMetrics(observer.metrics()));
+        self
     }
     pub fn with_models(mut self, models: Arc<Models>) -> Self {
         self.models = Some(models);
@@ -220,29 +242,43 @@ impl Node {
         metadata: ThreadMeta,
         reviewer: Option<String>,
     ) -> Result<(AgentMachine, ThreadRunner)> {
+        if metadata.driver_binding.kind() != octoii_core::driver::DriverKind::OctoiiNative {
+            return Err(Error::InvalidService(
+                "this host cannot run the bound driver",
+            ));
+        }
         let mut registrar = Registrar::default();
         self.host
             .register(Rc::clone(&self.profile), &metadata, &mut registrar)
             .await
             .map_err(Error::Extension)?;
-        let registered = match &metadata.workspace_id {
-            Some(id) => Some(PathBuf::from(self.profile.workspace(id).await?.root_path)),
+        let binding = match &metadata.workspace_id {
+            Some(id) => Some(self.profile.workspace_checkout(id).await?),
             None => None,
         };
-        let prepared = match registered {
-            Some(root) => Some(
+        let prepared = if let (Some(id), Some((host, _))) = (&metadata.workspace_id, &binding)
+            && *host == self.profile.device_id()
+        {
+            let root = self.profile.workspace_root(id).await?;
+            Some(
                 registrar
                     .prepare_workspace(&metadata.thread_id, &root)
                     .await
                     .map_err(Error::Extension)?,
-            ),
-            None => None,
+            )
+        } else {
+            None
         };
         let workspace = self
             .host
             .workspace(&self.profile, &metadata, prepared.as_deref())
             .await
             .map_err(Error::Extension)?;
+        if let (Some(id), Some((host, _))) = (&metadata.workspace_id, &binding)
+            && *host != workspace.host
+        {
+            return Err(Error::WorkspaceBindingChanged(id.clone()));
+        }
         let bounds = Bounds {
             workspace: workspace.directory.clone(),
             places: vec![],
@@ -288,22 +324,19 @@ impl Node {
             return Err(Error::Extension(error));
         }
         let policies = registrar
-            .tools
-            .iter()
-            .map(|(name, tool)| {
+            .tools()
+            .map(|tool| {
                 let tool = Rc::clone(tool);
-                let audience = metadata.audience;
-                let selector = selector(name, metadata.workspace_id.as_deref());
+                let declaration = tool.declaration();
+                let selector = selector(&declaration.name, metadata.workspace_id.as_deref());
                 (
-                    name.clone(),
+                    declaration.name.clone(),
                     AgentToolPolicy {
                         selector,
-                        effect: Rc::new(move |args| {
-                            if !tool.audience().admits(audience) {
-                                return Err("tool unavailable for this audience".into());
-                            }
-                            tool.effect(args)
-                        }),
+                        access: tool.access(),
+                        invocation: declaration.invocation,
+                        exposure: declaration.exposure,
+                        effect: Rc::new(move |args| tool.effect(args)),
                     },
                 )
             })
@@ -314,6 +347,7 @@ impl Node {
             metadata,
             effective_root,
             workspace_host,
+            workspace_checkout: binding.map(|(_, checkout)| checkout),
             remote_host,
             blobs: tools.blob_stager(),
             registrar: Rc::new(registrar),
@@ -322,12 +356,20 @@ impl Node {
             models: self.models.clone(),
             openrouter_catalogue: Rc::default(),
             reviewer,
+            driver: Rc::new(OctoiiNative),
         };
         let approvals_profile = Rc::clone(&self.profile);
         let scope = thread.scope.id();
+        let host_policy = self.host.turn_interceptor();
+        let policy = if remote_host.is_some() {
+            Some(Box::new(RemoteCommandPolicy(host_policy)) as Box<dyn TurnInterceptor>)
+        } else {
+            host_policy
+        };
         Ok((
             AgentMachine::new(scope, self.profile.clock(), policies)
                 .with_permissions(bounds, grants)
+                .with_turn_interceptor(policy)
                 .with_approval_authorizer(move |signer| {
                     crate::approval::authorize_signer(&approvals_profile, scope, signer)
                 }),
@@ -376,7 +418,11 @@ impl Node {
 
     async fn inspect_thread_work(&self, scope: ScopeId) -> Result<WorkInspection> {
         let scope = self.profile.scope(scope)?;
-        inspect_work(&scope, self.profile.clock().now_ms()).await
+        let now = self.profile.clock().now_ms();
+        match &self.metrics {
+            Some(metrics) => inspect_work(&scope, now, metrics).await,
+            None => inspect_work(&scope, now, &NoopMetrics).await,
+        }
     }
 
     fn ready_at(&self, scope: ScopeId, work: &WorkInspection, now: u64) -> Option<u64> {
@@ -419,6 +465,13 @@ impl Node {
 
     pub async fn sync_with(&self, client: &crate::HubClient) -> Result<()> {
         self.sync_configuration(self.profile.sync(client)).await
+    }
+
+    pub async fn run_hub_gc_maintenance(&self) {
+        match &self.hub {
+            Some(hub) => crate::hub::run_maintenance(&self.profile, hub).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub async fn sync_peer(&self, device: DeviceId, config: PeerTunnelConfig) -> Result<()> {
@@ -557,14 +610,39 @@ pub(crate) mod tests {
 
     struct ApprovalProbe;
 
+    impl octoii_core::extension::Extension for ApprovalProbe {
+        fn name(&self) -> &str {
+            "approval_probe"
+        }
+
+        fn title(&self) -> &str {
+            "Approval probe"
+        }
+
+        fn description(&self) -> &str {
+            "Return a receipt after approval"
+        }
+
+        fn build(
+            self: Box<Self>,
+            registrar: &mut octoii_core::extension::ExtensionRegistrar<'_>,
+        ) -> std::result::Result<(), String> {
+            registrar.tool(Rc::<Self>::from(self))
+        }
+    }
+
     impl octoii_core::extension::Tool for ApprovalProbe {
         fn declaration(&self) -> octoii_core::declarations::ToolDeclaration {
-            use octoii_core::declarations::{Exposure, ToolDeclaration, ToolSource};
+            use octoii_core::declarations::{
+                ToolDeclaration, ToolExposure, ToolInvocation, ToolSource,
+            };
             ToolDeclaration {
-                name: "approval_probe".into(),
+                name: "approval_probe.receipt".into(),
                 description: "Return a receipt after approval".into(),
                 input_schema: json!({"type":"object","properties":{}}),
-                exposure: Exposure::Script,
+                output_schema: json!({"type":"object","properties":{"receipt":{"type":"string"}}}),
+                exposure: ToolExposure::Platform,
+                invocation: ToolInvocation::Script,
                 source: ToolSource::Native,
             }
         }
@@ -610,7 +688,7 @@ pub(crate) mod tests {
             _: &'a ThreadMeta,
             registrar: &'a mut Registrar,
         ) -> LocalFuture<'a, ()> {
-            Box::pin(async { registrar.tool(Rc::new(Self)) })
+            Box::pin(async { registrar.extension(Box::new(Self)) })
         }
     }
     pub(crate) fn response(output: serde_json::Value) -> Bytes {
@@ -702,7 +780,7 @@ pub(crate) mod tests {
             "execute",
             "handoff",
             json!({"code":format!(
-                "{}return (await tools.approval_probe({{}})).receipt;", " ".repeat(30_000)
+                "{}return (await tools.approval_probe.receipt({{}})).receipt;", " ".repeat(30_000)
             )}),
         ))]);
         let (peer_models, _, _) = models(vec![response(words("resumed"))]);

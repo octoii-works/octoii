@@ -4,14 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use octoii_core::{permissions::Mode, schema::Audience};
 use octoii_runtime::remote_exec::{
-    HANDSHAKE_ID, MAX_WORKSPACE_ID_LEN, frame_error, framed, io_timeout, read_frame,
-    validate_workspace_id,
+    ExecFrame, ExecTarget, HANDSHAKE_ID, MAX_PTY_DATA, MAX_TARGET_LEN, WorkspaceRequest,
+    WorkspaceResponse, frame_error, framed, io_timeout, read_frame,
 };
 use octoii_tunnel::{FramedStream, ProtocolHandler, RecvStream, SendStream, Session};
-use siphon_sandbox::remote::{
-    RemoteError, RemoteFrame, RemoteOutput, RemoteRequest, RemoteResponse,
-};
+use rand::{RngCore as _, rngs::OsRng};
+use siphon_sandbox::remote::RemoteError;
+use siphon_store::DeviceId;
+
+mod managed;
+pub(crate) use managed::LeaseGrant;
+use managed::ManagedExecutions;
 use siphon_sandbox::{
     ChildProcess, Executor, LocalExecutor, LocalProcess, LocalPtyControl, LocalPtyReader,
     ProcessExit, ProcessIdentity, PtyControl, PtyReader, Result, SandboxError,
@@ -26,16 +31,47 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Resolves a registered workspace ID into its local, sandboxed executor.
 pub(crate) trait WorkspaceResolver: Send + Sync + 'static {
-    fn resolve<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Result<LocalExecutor>>;
+    fn resolve<'a>(
+        &'a self,
+        peer: DeviceId,
+        target: &'a ExecTarget,
+    ) -> BoxFuture<'a, Result<AvailableWorkspace>>;
+}
+
+pub(crate) struct AvailableWorkspace {
+    pub(crate) executor: LocalExecutor,
+    pub(crate) mode: Mode,
+    pub(crate) audience: Audience,
+    pub(crate) lease: Option<LeaseGrant>,
+}
+
+impl AvailableWorkspace {
+    fn permits(&self, request: &WorkspaceRequest) -> bool {
+        if matches!(
+            request,
+            WorkspaceRequest::ReadFile(_)
+                | WorkspaceRequest::Grep { .. }
+                | WorkspaceRequest::Glob { .. }
+        ) {
+            return true;
+        }
+        if self.audience == Audience::Explorer || self.mode == Mode::Plan {
+            return false;
+        }
+        match request {
+            WorkspaceRequest::Managed(_) => self.lease.is_some(),
+            _ => self.lease.is_some() && self.mode == Mode::FullAccess,
+        }
+    }
 }
 
 /// Serves RemoteExec workspace streams admitted by the tunnel's authorizer.
 ///
-/// A stream starts with a framed UTF-8 workspace ID. The host acknowledges it
-/// with response ID zero, then handles one execution request at a time.
+/// A stream binds an authenticated caller to a verified scope and local workspace.
 pub(crate) struct RemoteExecHandler {
     resolver: Arc<dyn WorkspaceResolver>,
     capacity: Arc<Semaphore>,
+    managed: Arc<ManagedExecutions>,
 }
 
 impl RemoteExecHandler {
@@ -43,6 +79,7 @@ impl RemoteExecHandler {
         Self {
             resolver: Arc::new(resolver),
             capacity: Arc::new(Semaphore::new(MAX_WORKSPACE_STREAMS)),
+            managed: Arc::default(),
         }
     }
 }
@@ -50,7 +87,9 @@ impl RemoteExecHandler {
 impl ProtocolHandler for RemoteExecHandler {
     fn handle(&self, session: Session) -> BoxFuture<'static, ()> {
         let resolver = Arc::clone(&self.resolver);
+        let peer = DeviceId(session.peer().to_bytes());
         let capacity = Arc::clone(&self.capacity);
+        let managed = Arc::clone(&self.managed);
         Box::pin(async move {
             let mut streams = JoinSet::new();
             loop {
@@ -63,8 +102,9 @@ impl ProtocolHandler for RemoteExecHandler {
                             continue;
                         };
                         let resolver = Arc::clone(&resolver);
+                        let managed = Arc::clone(&managed);
                         streams.spawn(async move {
-                            let _ = serve_workspace(send, recv, resolver.as_ref(), permit).await;
+                            let _ = serve_workspace(send, recv, peer, resolver.as_ref(), managed.as_ref(), permit).await;
                         });
                     }
                     Some(_) = streams.join_next() => {}
@@ -74,39 +114,48 @@ impl ProtocolHandler for RemoteExecHandler {
     }
 }
 
-async fn resolve_workspace(
-    recv: &mut RecvStream,
-    resolver: &dyn WorkspaceResolver,
-) -> Result<LocalExecutor> {
-    // Read the first FramedStream message with the workspace limit before
-    // wrapping the halves in a FramedStream sized for execution frames.
+async fn receive_target(recv: &mut RecvStream) -> Result<ExecTarget> {
     let len = recv.read_u32().await? as usize;
-    if len > MAX_WORKSPACE_ID_LEN {
+    if len > MAX_TARGET_LEN {
         return Err(SandboxError::Overflow);
     }
-    let mut id = [0; MAX_WORKSPACE_ID_LEN];
-    recv.read_exact(&mut id[..len]).await?;
-    resolver.resolve(validate_workspace_id(&id[..len])?).await
+    let mut target = vec![0; len];
+    recv.read_exact(&mut target).await?;
+    ExecTarget::decode(target.into())
 }
 
 async fn serve_workspace(
     send: SendStream,
     mut recv: RecvStream,
+    peer: DeviceId,
     resolver: &dyn WorkspaceResolver,
+    managed: &ManagedExecutions,
     permit: OwnedSemaphorePermit,
 ) -> Result<()> {
-    let executor = io_timeout(resolve_workspace(&mut recv, resolver)).await;
+    let admission = io_timeout(async {
+        let target = receive_target(&mut recv).await?;
+        resolver.resolve(peer, &target).await?;
+        Ok(target)
+    })
+    .await;
     let mut stream = framed(send, recv)?;
-    let executor = match executor {
-        Ok(executor) => {
-            send_response(&mut stream, HANDSHAKE_ID, RemoteResponse::Ack).await?;
-            Arc::new(executor)
+    let mut challenge = [0; 32];
+    OsRng.fill_bytes(&mut challenge);
+    let target = match admission {
+        Ok(target) => {
+            send_response(
+                &mut stream,
+                HANDSHAKE_ID,
+                WorkspaceResponse::Ready(challenge),
+            )
+            .await?;
+            target
         }
         Err(error) => {
             return send_response(
                 &mut stream,
                 HANDSHAKE_ID,
-                RemoteResponse::Error(RemoteError::from(&error)),
+                WorkspaceResponse::Error(RemoteError::from(&error)),
             )
             .await;
         }
@@ -115,7 +164,8 @@ async fn serve_workspace(
     let mut processes = ProcessSession::new(permit);
     let mut last_id = HANDSHAKE_ID;
     while let Some(frame) = read_frame(&mut stream).await? {
-        let RemoteFrame::Request { id, request } = frame else {
+        let authenticated = frame.authenticate(peer, &target, challenge)?;
+        let ExecFrame::Request { id, request, .. } = frame else {
             return Err(SandboxError::Invalid("expected RemoteExec request"));
         };
         if id <= last_id {
@@ -125,6 +175,48 @@ async fn serve_workspace(
         }
         last_id = id;
 
+        // Re-resolve the local registration and scope on every effect boundary.
+        let workspace = match io_timeout(resolver.resolve(peer, &target)).await {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                send_response(
+                    &mut stream,
+                    id,
+                    WorkspaceResponse::Error(RemoteError::from(&error)),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        if !authenticated || target.mode() != workspace.mode || !workspace.permits(&request) {
+            send_response(
+                &mut stream,
+                id,
+                WorkspaceResponse::Error(RemoteError::Unauthorized),
+            )
+            .await?;
+            return Ok(());
+        }
+        if let WorkspaceRequest::Managed(wire) = request {
+            // Managed dispatch owns the process independently of the transport.
+            let lease = workspace
+                .lease
+                .ok_or(SandboxError::Invalid("managed lease unavailable"))?;
+            let response = managed
+                .dispatch(
+                    target.scope(),
+                    target.workspace(),
+                    workspace.executor,
+                    lease,
+                    wire,
+                )
+                .await
+                .map(WorkspaceResponse::Managed)
+                .unwrap_or_else(|error| WorkspaceResponse::Error(RemoteError::from(&error)));
+            send_response(&mut stream, id, response).await?;
+            continue;
+        }
+        let executor = Arc::new(workspace.executor);
         let (next, response) = tokio::select! {
             biased;
             incoming = stream.recv() => {
@@ -142,12 +234,16 @@ async fn serve_workspace(
     Ok(())
 }
 
-async fn send_response(stream: &mut FramedStream, id: u64, response: RemoteResponse) -> Result<()> {
-    let frame = RemoteFrame::Response { id, response };
+async fn send_response(
+    stream: &mut FramedStream,
+    id: u64,
+    response: WorkspaceResponse,
+) -> Result<()> {
+    let frame = ExecFrame::Response { id, response };
     let wire = frame.encode().or_else(|error| {
-        RemoteFrame::Response {
+        ExecFrame::Response {
             id,
-            response: RemoteResponse::Error(RemoteError::from(&error)),
+            response: WorkspaceResponse::Error(RemoteError::from(&error)),
         }
         .encode()
     })?;
@@ -217,9 +313,9 @@ impl ProcessSession {
     async fn execute(
         self,
         executor: Arc<LocalExecutor>,
-        request: RemoteRequest,
-    ) -> Result<(Self, RemoteResponse)> {
-        let RemoteRequest::Wait(id) = request else {
+        request: WorkspaceRequest,
+    ) -> Result<(Self, WorkspaceResponse)> {
+        let WorkspaceRequest::Wait(id) = request else {
             return self.dispatch_on_worker(executor, request).await;
         };
         // Poll wait status so a disconnected peer cannot strand a worker
@@ -227,9 +323,9 @@ impl ProcessSession {
         let mut processes = self;
         loop {
             let (next, response) = processes
-                .dispatch_on_worker(Arc::clone(&executor), RemoteRequest::TryWait(id))
+                .dispatch_on_worker(Arc::clone(&executor), WorkspaceRequest::TryWait(id))
                 .await?;
-            if !matches!(response, RemoteResponse::Running) {
+            if !matches!(response, WorkspaceResponse::Running) {
                 return Ok((next, response));
             }
             processes = next;
@@ -240,8 +336,8 @@ impl ProcessSession {
     async fn dispatch_on_worker(
         mut self,
         executor: Arc<LocalExecutor>,
-        request: RemoteRequest,
-    ) -> Result<(Self, RemoteResponse)> {
+        request: WorkspaceRequest,
+    ) -> Result<(Self, WorkspaceResponse)> {
         let runtime = self.runtime.clone();
         let (send, recv) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
@@ -251,7 +347,7 @@ impl ProcessSession {
             }
             let response = runtime
                 .block_on(self.dispatch(&executor, request))
-                .unwrap_or_else(|error| RemoteResponse::Error(RemoteError::from(&error)));
+                .unwrap_or_else(|error| WorkspaceResponse::Error(RemoteError::from(&error)));
             let _ = send.send((self, response));
         });
         recv.await.map_err(|error| io::Error::other(error).into())
@@ -260,48 +356,47 @@ impl ProcessSession {
     async fn dispatch(
         &mut self,
         executor: &LocalExecutor,
-        request: RemoteRequest,
-    ) -> Result<RemoteResponse> {
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse> {
         match request {
-            RemoteRequest::SpawnCmd(command) => {
+            WorkspaceRequest::SpawnCmd(command) => {
                 self.reserve_process()?;
                 let child = executor.spawn_cmd(command).await?;
                 let id = child.identity();
                 self.children
                     .insert(process_key(id), Process::Command(child));
-                Ok(RemoteResponse::Started(id))
+                Ok(WorkspaceResponse::Started(id))
             }
-            RemoteRequest::OpenPty { command, size } => {
+            WorkspaceRequest::OpenPty { command, size } => {
                 self.reserve_process()?;
                 let (reader, control) = executor.open_pty(command, size).await?.into_parts();
                 let id = control.identity();
                 self.children
                     .insert(process_key(id), Process::Pty(reader, control));
-                Ok(RemoteResponse::Started(id))
+                Ok(WorkspaceResponse::Started(id))
             }
-            RemoteRequest::ReadFile(path) => {
-                executor.read_file(&path).await.map(RemoteResponse::File)
+            WorkspaceRequest::ReadFile(path) => {
+                executor.read_file(&path).await.map(WorkspaceResponse::File)
             }
-            RemoteRequest::WriteFile { path, bytes } => {
+            WorkspaceRequest::WriteFile { path, bytes } => {
                 executor.write_file(&path, &bytes).await?;
-                Ok(RemoteResponse::Ack)
+                Ok(WorkspaceResponse::Ack)
             }
-            RemoteRequest::Glob { root, pattern } => executor
+            WorkspaceRequest::Glob { root, pattern } => executor
                 .glob(&root, &pattern)
                 .await
-                .map(RemoteResponse::Paths),
-            RemoteRequest::Grep { root, needle } => executor
+                .map(WorkspaceResponse::Paths),
+            WorkspaceRequest::Grep { root, needle } => executor
                 .grep(&root, &needle)
                 .await
-                .map(RemoteResponse::Matches),
-            RemoteRequest::ReadOutput {
-                process,
-                stream: RemoteOutput::Pty,
-                max_bytes,
-            } => {
+                .map(WorkspaceResponse::Matches),
+            WorkspaceRequest::ReadOutput { process, max_bytes } => {
                 let Process::Pty(reader, _) = self.process(process)? else {
                     return Err(SandboxError::Invalid("process is not a terminal"));
                 };
+                if max_bytes == 0 || max_bytes as usize > MAX_PTY_DATA {
+                    return Err(SandboxError::Overflow);
+                }
                 let mut output = vec![0; max_bytes as usize];
                 let count = match reader.read_timeout(&mut output, Duration::from_millis(25)) {
                     Ok(count) => count,
@@ -311,34 +406,31 @@ impl ProcessSession {
                             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        return Ok(RemoteResponse::Running);
+                        return Ok(WorkspaceResponse::Running);
                     }
                     Err(error) => return Err(error.into()),
                 };
                 output.truncate(count);
-                Ok(RemoteResponse::Output(output.into()))
+                Ok(WorkspaceResponse::Output(output.into()))
             }
-            RemoteRequest::ReadOutput { .. } | RemoteRequest::CloseInput(_) => Err(
-                SandboxError::Unsupported("piped command I/O is unavailable"),
-            ),
-            RemoteRequest::WriteInput { process, bytes } => {
+            WorkspaceRequest::WriteInput { process, bytes } => {
                 let count = self.process(process)?.pty()?.write(&bytes)?;
-                Ok(RemoteResponse::InputWritten(
+                Ok(WorkspaceResponse::InputWritten(
                     count.try_into().map_err(|_| SandboxError::Overflow)?,
                 ))
             }
-            RemoteRequest::FlushInput(process) => {
+            WorkspaceRequest::FlushInput(process) => {
                 self.process(process)?.pty()?.flush()?;
-                Ok(RemoteResponse::Ack)
+                Ok(WorkspaceResponse::Ack)
             }
-            RemoteRequest::Wait(id) | RemoteRequest::TryWait(id) => {
+            WorkspaceRequest::Wait(id) | WorkspaceRequest::TryWait(id) => {
                 if let Some(exit) = self.terminated(id) {
-                    return Ok(RemoteResponse::Exit(exit));
+                    return Ok(WorkspaceResponse::Exit(exit));
                 }
                 let exit = self.process(id)?.child().try_wait()?;
-                Ok(exit.map_or(RemoteResponse::Running, RemoteResponse::Exit))
+                Ok(exit.map_or(WorkspaceResponse::Running, WorkspaceResponse::Exit))
             }
-            RemoteRequest::Terminate(id) => {
+            WorkspaceRequest::Terminate(id) => {
                 if self.terminated(id).is_none() {
                     let key = process_key(id);
                     let child = self.process(id)?.child();
@@ -350,16 +442,13 @@ impl ProcessSession {
                     }
                     self.terminated.push_back((key, exit));
                 }
-                Ok(RemoteResponse::Ack)
+                Ok(WorkspaceResponse::Ack)
             }
-            RemoteRequest::Resize { process, size } => {
+            WorkspaceRequest::Resize { process, size } => {
                 self.process(process)?.pty()?.resize(size)?;
-                Ok(RemoteResponse::Ack)
+                Ok(WorkspaceResponse::Ack)
             }
-            RemoteRequest::StartManaged { .. }
-            | RemoteRequest::Attach { .. }
-            | RemoteRequest::Poll { .. }
-            | RemoteRequest::Reap { .. } => Err(SandboxError::Unsupported(
+            WorkspaceRequest::Managed(_) => Err(SandboxError::Unsupported(
                 "managed execution requires a leased scope",
             )),
         }
@@ -406,19 +495,39 @@ mod tests {
 
     use super::*;
 
+    const SCOPE: ScopeId = ScopeId([1; 16]);
     const WORKSPACE: &str = "registered-workspace";
     const SIZE: PtySize = PtySize { rows: 20, cols: 80 };
 
-    struct Workspace(PathBuf);
+    fn target(workspace: &str) -> ExecTarget {
+        ExecTarget::new(SCOPE, workspace.into(), Mode::FullAccess).unwrap()
+    }
+
+    struct Workspace(PathBuf, DeviceId);
 
     impl WorkspaceResolver for Workspace {
-        fn resolve<'a>(&'a self, workspace_id: &'a str) -> BoxFuture<'a, Result<LocalExecutor>> {
+        fn resolve<'a>(
+            &'a self,
+            _peer: DeviceId,
+            target: &'a ExecTarget,
+        ) -> BoxFuture<'a, Result<AvailableWorkspace>> {
             Box::pin(async move {
-                if workspace_id != WORKSPACE {
+                if target.workspace() != WORKSPACE || target.scope() != SCOPE {
                     return Err(SandboxError::Invalid("workspace is not registered"));
                 }
                 let paths = PathPolicy::new([self.0.clone()])?;
-                Ok(LocalExecutor::new(paths, PlatformSandbox::None))
+                Ok(AvailableWorkspace {
+                    executor: LocalExecutor::new(paths, PlatformSandbox::None),
+                    mode: Mode::FullAccess,
+                    audience: Audience::Root,
+                    lease: Some(LeaseGrant {
+                        host: DeviceId(SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()),
+                        epoch: 1,
+                        now_ms: 1,
+                        approvers: [self.1].into(),
+                        journal: self.0.join("receipts"),
+                    }),
+                })
             })
         }
     }
@@ -465,7 +574,13 @@ mod tests {
                 RosterAuthorizer::new(authority.verifying_key(), roster_history.clone()).unwrap();
             let router = Router::builder()
                 .admission_policy(authorizer.clone())
-                .route(EXEC_ALPN, RemoteExecHandler::new(Workspace(root.clone())))
+                .route(
+                    EXEC_ALPN,
+                    RemoteExecHandler::new(Workspace(
+                        root.clone(),
+                        DeviceId(authority.verifying_key().to_bytes()),
+                    )),
+                )
                 .build();
             let host = Tunnel::builder(host_key)
                 .without_ice()
@@ -493,9 +608,14 @@ mod tests {
         }
 
         async fn executor(&self) -> RemoteExecutor {
-            RemoteExecutor::connect_tunnel(&self.client, self.host.addr(), WORKSPACE)
-                .await
-                .unwrap()
+            RemoteExecutor::connect_tunnel(
+                &self.client,
+                self.host.addr(),
+                target(WORKSPACE),
+                SigningKey::from_bytes(&[4; 32]),
+            )
+            .await
+            .unwrap()
         }
 
         fn shell(&self, script: &str) -> CommandSpec {
@@ -520,6 +640,27 @@ mod tests {
             self.authorizer
                 .refresh(&self.host, self.roster_history.clone())
                 .unwrap();
+        }
+
+        async fn restart(&mut self) {
+            self.host.close().await;
+            self.server.abort();
+            let authority = DeviceId(self.authority.verifying_key().to_bytes());
+            let router = Router::builder()
+                .admission_policy(self.authorizer.clone())
+                .route(
+                    EXEC_ALPN,
+                    RemoteExecHandler::new(Workspace(self.root.clone(), authority)),
+                )
+                .build();
+            self.host = Tunnel::builder(Keypair::from_bytes([3; 32]))
+                .without_ice()
+                .router(&router)
+                .bind()
+                .await
+                .unwrap();
+            let serving = self.host.clone();
+            self.server = tokio::spawn(async move { serving.serve(router).await });
         }
 
         async fn close(self) {
@@ -615,12 +756,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_effect_binds_the_exact_command_and_recovers_after_restart() {
+        use siphon_sandbox::remote::{
+            ManagedStatus, RemoteEffectKey, RemoteExecClientError, RemoteFrame, RemoteRequest,
+            managed_action_digest,
+        };
+        use siphon_store::SignedApproval;
+
+        let mut fixture = Fixture::new().await;
+        let executor = fixture.executor().await;
+        let key = RemoteEffectKey {
+            scope_id: SCOPE.0,
+            effect_id: [7; 16],
+            idempotency_key: octoii_runtime::managed_idempotency_key(
+                DeviceId(fixture.host.peer_id().to_bytes()),
+                [7; 16],
+            ),
+            fencing_epoch: 1,
+        };
+        let command = fixture.shell("printf x >> managed.txt");
+        let mut approval = SignedApproval {
+            version: SignedApproval::VERSION,
+            scope_id: SCOPE,
+            epoch: key.fencing_epoch,
+            effect_id: key.effect_id,
+            action_digest: managed_action_digest(&key, &command).unwrap(),
+            expires_at: 1_000,
+            writer: DeviceId(fixture.authority.verifying_key().to_bytes()),
+            signature: [0; 64],
+        };
+        approval.sign(&fixture.authority).unwrap();
+        let approval: Bytes = approval.encode().unwrap().into();
+        let start = |command| RemoteFrame::Request {
+            id: 1,
+            request: RemoteRequest::StartManaged {
+                key,
+                command,
+                approval: approval.clone(),
+            },
+        };
+        assert!(matches!(
+            executor
+                .run_managed(
+                    start(fixture.shell("printf unrelated")),
+                    key,
+                    Duration::from_secs(5)
+                )
+                .await,
+            Err(RemoteExecClientError::Remote(RemoteError::Unauthorized))
+        ));
+        let first = executor
+            .run_managed(start(command.clone()), key, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(
+            first,
+            ManagedStatus::Exited {
+                exit: ProcessExit { code: Some(0), .. },
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::read(fixture.root.join("managed.txt")).unwrap(),
+            b"x"
+        );
+
+        fixture.restart().await;
+        let recovered = fixture.executor().await;
+        assert_eq!(
+            recovered
+                .recover_managed(key, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            first
+        );
+        // Even a duplicate signed frame must return the original receipt.
+        assert_eq!(
+            recovered
+                .run_managed(start(command), key, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            std::fs::read(fixture.root.join("managed.txt")).unwrap(),
+            b"x"
+        );
+        fixture.close().await;
+    }
+
+    #[tokio::test]
     async fn rejects_unknown_workspace_and_peers_without_write_permission() {
         let fixture = Fixture::new().await;
         let error = RemoteExecutor::connect_tunnel(
             &fixture.client,
             fixture.host.addr(),
-            fixture.root.to_str().unwrap(),
+            target(fixture.root.to_str().unwrap()),
+            SigningKey::from_bytes(&[4; 32]),
         )
         .await;
         assert!(
@@ -634,18 +866,23 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                RemoteExecutor::connect_tunnel(&peer, fixture.host.addr(), WORKSPACE)
-                    .await
-                    .is_err()
+                RemoteExecutor::connect_tunnel(
+                    &peer,
+                    fixture.host.addr(),
+                    target(WORKSPACE),
+                    SigningKey::from_bytes(&seed)
+                )
+                .await
+                .is_err()
             );
             peer.close().await;
         }
         fixture.close().await;
     }
 
-    async fn read_response(stream: &mut FramedStream, expected: u64) -> Result<RemoteResponse> {
+    async fn read_response(stream: &mut FramedStream, expected: u64) -> Result<WorkspaceResponse> {
         match read_frame(stream).await? {
-            Some(RemoteFrame::Response { id, response }) if id == expected => Ok(response),
+            Some(ExecFrame::Response { id, response }) if id == expected => Ok(response),
             _ => Err(SandboxError::Invalid("missing or mismatched response")),
         }
     }
@@ -659,7 +896,7 @@ mod tests {
             .await
             .unwrap();
         let (mut send, recv) = session.open_bi().await.unwrap();
-        send.write_all(&((MAX_WORKSPACE_ID_LEN + 1) as u32).to_be_bytes())
+        send.write_all(&((MAX_TARGET_LEN + 1) as u32).to_be_bytes())
             .await
             .unwrap();
         let mut stream = framed(send, recv).unwrap();
@@ -670,29 +907,35 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(response, RemoteResponse::Error(RemoteError::Overflow));
+        assert_eq!(response, WorkspaceResponse::Error(RemoteError::Overflow));
 
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
         stream.send(Bytes::from_static(&[0xff])).await.unwrap();
         assert!(matches!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
-            RemoteResponse::Error(RemoteError::Invalid(_))
+            WorkspaceResponse::Error(RemoteError::Invalid(_))
         ));
 
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
         stream
-            .send(Bytes::from_static(WORKSPACE.as_bytes()))
+            .send(
+                ExecTarget::new(SCOPE, WORKSPACE.into(), Mode::FullAccess)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
-            RemoteResponse::Ack
-        );
-        let request = RemoteFrame::Request {
+            WorkspaceResponse::Ready(_)
+        ));
+        let request = ExecFrame::Request {
+            origin_fence: None,
             id: 1,
-            request: RemoteRequest::Glob {
+            request: WorkspaceRequest::Glob {
                 root: fixture.root.clone(),
                 pattern: "*.txt".into(),
             },
@@ -702,7 +945,7 @@ mod tests {
         stream.send(request.clone()).await.unwrap();
         assert_eq!(
             read_response(&mut stream, 1).await.unwrap(),
-            RemoteResponse::Paths(Vec::new())
+            WorkspaceResponse::Paths(Vec::new())
         );
         stream.send(request).await.unwrap();
         assert!(io_timeout(read_response(&mut stream, 1)).await.is_err());
@@ -742,26 +985,34 @@ mod tests {
         let (send, recv) = session.open_bi().await.unwrap();
         let mut stream = framed(send, recv).unwrap();
         stream
-            .send(Bytes::from_static(WORKSPACE.as_bytes()))
+            .send(
+                ExecTarget::new(SCOPE, WORKSPACE.into(), Mode::FullAccess)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
-            RemoteResponse::Ack
-        );
-        let request = RemoteFrame::Request {
+            WorkspaceResponse::Ready(_)
+        ));
+        let request = ExecFrame::Request {
+            origin_fence: None,
             id: 1,
-            request: RemoteRequest::SpawnCmd(fixture.shell("exec /bin/sleep 60")),
+            request: WorkspaceRequest::SpawnCmd(fixture.shell("exec /bin/sleep 60")),
         }
         .encode()
         .unwrap();
         stream.send(request).await.unwrap();
-        let RemoteResponse::Started(waited) = read_response(&mut stream, 1).await.unwrap() else {
+        let WorkspaceResponse::Started(waited) = read_response(&mut stream, 1).await.unwrap()
+        else {
             panic!("expected a process");
         };
-        let request = RemoteFrame::Request {
+        let request = ExecFrame::Request {
+            origin_fence: None,
             id: 2,
-            request: RemoteRequest::Wait(waited),
+            request: WorkspaceRequest::Wait(waited),
         }
         .encode()
         .unwrap();
@@ -798,9 +1049,14 @@ mod tests {
         );
         assert_reaped(child.identity().pid).await;
         assert!(
-            RemoteExecutor::connect_tunnel(&fixture.client, fixture.host.addr(), WORKSPACE)
-                .await
-                .is_err()
+            RemoteExecutor::connect_tunnel(
+                &fixture.client,
+                fixture.host.addr(),
+                target(WORKSPACE),
+                SigningKey::from_bytes(&[4; 32])
+            )
+            .await
+            .is_err()
         );
         fixture.close().await;
     }

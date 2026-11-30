@@ -1007,7 +1007,7 @@ mod tests {
     ) -> (Arc<Models>, String) {
         let terminal = json!({"type":"function_call","call_id":"terminal","name":"execute",
             "arguments":json!({"code": r#"
-                const terminal = await tools.terminal({action:'open',command:'printf terminal-data; exec /bin/sleep 1'});
+                const terminal = await tools.shell.terminal({action:'open',command:'printf terminal-data; exec /bin/sleep 1'});
                 const report = await tools.artifact({action:'create',title:'IPC report',files:{'report.txt':'persisted from daemon'}});
                 return {terminal, report};
             "#}).to_string(),"status":"completed"});

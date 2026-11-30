@@ -62,7 +62,7 @@ impl RosterCheckpoint {
         store: &impl ChunkStore,
         authority: VerifyingKey,
         bootstrap: Option<DeviceRoster>,
-    ) -> Result<PersonalVerifier> {
+    ) -> Result<(PersonalVerifier, u64)> {
         let mut verifier = PersonalVerifier::new(authority);
         if let Some(tip) = self.read()? {
             let chain = self.restore_chain(store, tip).await?;
@@ -75,17 +75,19 @@ impl RosterCheckpoint {
             }
             let mut chain = chain.into_iter();
             let anchor = chain.next().ok_or(StoreError::IntegrityMismatch)?;
+            let anchor_revision = anchor.revision;
             verifier.install_checkpoint(anchor, tip.anchor)?;
             for roster in chain {
                 verifier.install_roster(roster)?;
             }
-            return Ok(verifier);
+            return Ok((verifier, anchor_revision));
         }
         let roster = bootstrap.ok_or(StoreError::Unauthorized)?;
         if roster.scope_id != self.scope {
             return Err(StoreError::Unauthorized.into());
         }
         let id = roster.id()?;
+        let anchor_revision = roster.revision;
         let wire = Bytes::from(roster.encode()?);
         verifier.install_checkpoint(roster, id)?;
         store.put_batch(&[(id, wire)], Durability::FullSync).await?;
@@ -93,7 +95,7 @@ impl RosterCheckpoint {
             anchor: id,
             current: id,
         })?;
-        Ok(verifier)
+        Ok((verifier, anchor_revision))
     }
 
     async fn restore_chain(
@@ -151,13 +153,22 @@ impl RosterCheckpoint {
     }
 
     fn write(&self, tip: Tip) -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.write_all(&tip.anchor.0)?;
-        file.write_all(&tip.current.0)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|error| error.error)?;
-        fs::File::open(&self.directory)?.sync_all()
+        write_checkpoint(
+            &self.directory,
+            &self.path,
+            &[&tip.anchor.0, &tip.current.0],
+        )
     }
+}
+
+pub(super) fn write_checkpoint(directory: &Path, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    fs::File::open(directory)?.sync_all()
 }
 
 impl HubRosterCheckpoint for RosterCheckpoint {
@@ -213,10 +224,11 @@ mod tests {
         );
         anchor.sign(&authority).unwrap();
         let anchor_id = anchor.id().unwrap();
-        let verifier = checkpoint
+        let (verifier, anchor_revision) = checkpoint
             .open(&store, authority.verifying_key(), Some(anchor.clone()))
             .await
             .unwrap();
+        assert_eq!(anchor_revision, 7);
         let mut handler = SyncHubHandler::new(
             PublicRelayCx::new(scope, audience, 100, 64),
             store.clone(),
@@ -251,10 +263,11 @@ mod tests {
             RosterCheckpoint::scopes(directory.path()).unwrap(),
             [scope].into()
         );
-        let verifier = checkpoint
+        let (verifier, anchor_revision) = checkpoint
             .open(&store, authority.verifying_key(), Some(anchor))
             .await
             .unwrap();
+        assert_eq!(anchor_revision, 7);
         let context = HubOperation::Head
             .request_context(scope, &audience)
             .unwrap();

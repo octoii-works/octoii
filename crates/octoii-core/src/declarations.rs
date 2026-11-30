@@ -11,10 +11,51 @@ const SCRIPT_ACCESS: &str = "Tool paths are nested properties. To call a tool fo
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Exposure {
+pub enum ToolExposure {
+    Platform,
+    NativeDefault,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCaller {
+    OctoiiNative,
+    ExternalHarness,
+}
+
+impl From<&crate::driver::DriverBinding> for ToolCaller {
+    fn from(binding: &crate::driver::DriverBinding) -> Self {
+        match binding {
+            crate::driver::DriverBinding::OctoiiNative => Self::OctoiiNative,
+            crate::driver::DriverBinding::External { .. } => Self::ExternalHarness,
+        }
+    }
+}
+
+impl ToolExposure {
+    pub fn admits(self, caller: ToolCaller) -> bool {
+        self == Self::Platform || caller == ToolCaller::OctoiiNative
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolInvocation {
     Both,
     Direct,
     Script,
+}
+
+impl ToolInvocation {
+    pub fn permits(self, invocation: crate::agent::Invocation) -> bool {
+        use crate::agent::Invocation;
+        matches!(
+            (self, invocation),
+            (Self::Both, _)
+                | (Self::Direct, Invocation::Direct)
+                | (Self::Script, Invocation::Script)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +70,9 @@ pub struct ToolDeclaration {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
-    pub exposure: Exposure,
+    pub output_schema: Value,
+    pub exposure: ToolExposure,
+    pub invocation: ToolInvocation,
     pub source: ToolSource,
 }
 
@@ -38,7 +81,7 @@ pub fn script_tools(tools: &[ToolDeclaration]) -> String {
     let mut mcp = Vec::new();
     for tool in tools
         .iter()
-        .filter(|tool| tool.exposure != Exposure::Direct)
+        .filter(|tool| tool.invocation.permits(crate::agent::Invocation::Script))
     {
         match tool.source {
             ToolSource::Native => native.push(tool),
@@ -71,7 +114,7 @@ pub fn search<'a>(
     let query = query.to_lowercase();
     let mut matches = tools
         .iter()
-        .filter(|tool| tool.exposure != Exposure::Direct)
+        .filter(|tool| tool.invocation.permits(crate::agent::Invocation::Script))
         .filter_map(|tool| {
             let name = tool.name.to_lowercase();
             let rank = if name == query {
@@ -132,7 +175,8 @@ impl Generator {
                 write!(output, "[{}]", Value::String(part.into()))
                     .expect("writing to a String is infallible");
             }
-            writeln!(output, "(args:{args}):Promise<unknown>;")
+            let result = self.render_root(&tool.output_schema);
+            writeln!(output, "(args:{args}):Promise<{result}>;")
                 .expect("writing to a String is infallible");
         }
         output
@@ -279,7 +323,9 @@ mod tests {
             name,
             description: "Query the service".into(),
             input_schema,
-            exposure: Exposure::Script,
+            output_schema: json!({}),
+            exposure: ToolExposure::Platform,
+            invocation: ToolInvocation::Script,
             source: ToolSource::Mcp,
         }
     }
@@ -294,13 +340,15 @@ mod tests {
 
     #[test]
     fn script_catalogue_describes_the_callable_nested_path_of_a_search_result() {
-        let tool = mcp("mcp.fixture.lookup-name".into(), json!({"type":"object"}));
+        let mut tool = mcp("fixture.lookup-name".into(), json!({"type":"object"}));
+        tool.output_schema = json!({"type":"string"});
         let text = script_tools(std::slice::from_ref(&tool));
-        assert!(text.contains(r#"tools["mcp"]["fixture"]["lookup-name"]("#));
+        assert!(text.contains(r#"tools["fixture"]["lookup-name"]("#));
+        assert!(text.contains("):Promise<string>;"));
         assert!(text.contains("name.split('.').reduce"));
         assert_eq!(
             search(&[tool], "lookup-name", Some(1))[0].name,
-            "mcp.fixture.lookup-name"
+            "fixture.lookup-name"
         );
     }
 

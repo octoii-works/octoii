@@ -147,28 +147,6 @@ impl HubSession {
 }
 
 /// Verify the entire encrypted graph before it becomes visible to a peer.
-pub(crate) async fn verify_local_graph(
-    head: &SignedRefHead,
-    store: &impl ChunkStore,
-    auth: &impl AuthVerifier,
-    keys: &impl ScopeKeyResolver,
-) -> Result<ChunkPin> {
-    let (_, retention) = receive_verified_graph(
-        head.scope_id,
-        store,
-        (auth, keys),
-        head.clone(),
-        async |ids| {
-            let Some(&first) = ids.first() else {
-                return Err(StoreError::InvalidFormat("missing chunk batch is empty"));
-            };
-            Err(StoreError::MissingChunk(first))
-        },
-    )
-    .await?;
-    Ok(retention)
-}
-
 async fn receive_verified_graph(
     scope: ScopeId,
     store: &impl ChunkStore,
@@ -192,6 +170,7 @@ async fn receive_verified_graph(
             relay_salt,
         },
     )?;
+    session.set_receive_credit(siphon_sync::MAX_TRANSFER_WINDOW);
     let transfer = TransferId {
         scope,
         head: head.hash()?,
@@ -238,26 +217,46 @@ async fn receive_verified_graph(
                         plan: TransferPlan::Merkle { commit: None },
                     })?);
                 }
-                SyncFrame::Want { transfer, ids } => {
-                    for batch in ids.chunks(BATCH_SIZE) {
-                        let values = fetch_missing(batch).await?;
-                        if values.len() != batch.len() {
+                SyncFrame::Want { transfer, chunks } => {
+                    for requests in chunks.chunks(BATCH_SIZE) {
+                        let ids: Vec<_> = requests.iter().map(|request| request.id).collect();
+                        let values = fetch_missing(&ids).await?;
+                        if values.len() != ids.len() {
                             return Err(
                                 StoreError::InvalidFormat("invalid peer chunk batch").into()
                             );
                         }
-                        let chunks = batch
-                            .iter()
-                            .zip(values)
-                            .map(|(&id, wire)| {
-                                Ok(WireChunk {
-                                    id,
-                                    wire: wire.ok_or(StoreError::MissingChunk(id))?,
-                                })
-                            })
-                            .collect::<siphon_store::Result<Vec<_>>>()?;
-                        actions
-                            .extend(session.handle_frame(SyncFrame::Chunks { transfer, chunks })?);
+                        let mut accepted = Vec::new();
+                        let mut oversized = Vec::new();
+                        for (request, wire) in requests.iter().zip(values) {
+                            let wire = wire.ok_or(StoreError::MissingChunk(request.id))?;
+                            if wire.len() > request.bytes as usize {
+                                oversized.push(siphon_sync::ChunkBytes {
+                                    id: request.id,
+                                    bytes: wire
+                                        .len()
+                                        .try_into()
+                                        .map_err(|_| StoreError::Overflow)?,
+                                });
+                            } else {
+                                accepted.push(WireChunk {
+                                    id: request.id,
+                                    wire,
+                                });
+                            }
+                        }
+                        if !accepted.is_empty() {
+                            actions.extend(session.handle_frame(SyncFrame::Chunks {
+                                transfer,
+                                chunks: accepted,
+                            })?);
+                        }
+                        if !oversized.is_empty() {
+                            actions.extend(session.handle_frame(SyncFrame::ChunkSizes {
+                                transfer,
+                                chunks: oversized,
+                            })?);
+                        }
                     }
                 }
                 _ => {
@@ -285,6 +284,10 @@ impl<'a, S: ChunkStore + Clone> HubBlobAccess<'a, S> {
             hub,
             reader: TieredStore::new(local.clone(), HubReadStore(hub)),
         }
+    }
+
+    pub(super) fn chunks(&self) -> &impl ChunkStore {
+        &self.reader
     }
 
     pub(crate) async fn upload_blob(&self, cap: &BlobCap, crypto: &ChunkCrypto) -> Result<()> {

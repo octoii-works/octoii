@@ -376,17 +376,14 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         let local = app.local_device(r);
         let mut choices = vec![(String::new(), Choice::new("No workspace"))];
         r.with(app.data.catalog, |catalog| {
-            choices.extend(catalog.workspaces.values().map(|workspace| {
-                let place = if workspace.host_device_id == local {
-                    "Local"
-                } else {
-                    "Remote"
-                };
-                (
+            choices.extend(catalog.workspaces.values().filter_map(|workspace| {
+                let (host, checkout) = workspace.select_checkout(local)?;
+                let place = if host == local { "Local" } else { "Remote" };
+                Some((
                     workspace.id.clone(),
                     Choice::new(&workspace.name)
-                        .description(format!("{place} · {}", workspace.root_path)),
-                )
+                        .description(format!("{place} · {}", checkout.root_path)),
+                ))
             }));
         });
         choices
@@ -422,7 +419,9 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
     let info = b.memo(move |r| {
         let thread = r.get(app.layout.current)?;
         let workspace = app.data.workspace(r, &thread)?;
-        let local = workspace.host_device_id == app.local_device(r);
+        let this_device = app.local_device(r);
+        let (host_device, _) = workspace.select_checkout(this_device)?;
+        let local = host_device == this_device;
         let (branch, worktree) = r.with(app.workspace_info, |workspaces| {
             workspaces
                 .get(&thread)
@@ -493,16 +492,13 @@ fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) 
                     catalog
                         .workspaces
                         .values()
-                        .map(|workspace| {
-                            let location = if workspace.host_device_id == local {
-                                "Local"
-                            } else {
-                                "Remote"
-                            };
-                            (
+                        .filter_map(|workspace| {
+                            let (host, _) = workspace.select_checkout(local)?;
+                            let location = if host == local { "Local" } else { "Remote" };
+                            Some((
                                 workspace.id.clone(),
                                 format!("{} · {location}", workspace.name),
-                            )
+                            ))
                         })
                         .collect()
                 })

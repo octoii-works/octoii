@@ -46,6 +46,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         }
 
         let outer_id = outer.call.id.clone();
+        let caller = outer.caller;
         let active = self.state.active_scripts.get(&outer_id);
         let last_call_id = active.and_then(|slot| slot.last_call_id);
         let mut ids = BTreeSet::new();
@@ -107,7 +108,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             })
             .await?;
         }
-        self.route_calls(calls, Invocation::Script, policies, bounds, grants)
+        self.route_calls(calls, caller, Invocation::Script, policies, bounds, grants)
             .await
     }
 

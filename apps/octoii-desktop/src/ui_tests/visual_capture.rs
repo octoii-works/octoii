@@ -104,7 +104,7 @@ async fn capture_v2_screens() {
     let before = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    Ok(UnixStream::connect(path).await?)\n}\n";
     let after = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    let socket = UnixStream::connect(path).await?;\n    verify_peer_uid(&socket)?;\n    Ok(socket)\n}\n";
     let write = format!(
-        "return await tools.write({});",
+        "return await tools.fs.write({});",
         json!({"path":"ipc.rs","content":after})
     );
     let view = || {
@@ -131,7 +131,7 @@ async fn capture_v2_screens() {
                 "execute",
                 "approval-1",
                 json!({
-                    "code":"return await tools.terminal({action:'close', id:'cargo-test'})"
+                    "code":"return await tools.shell.terminal({action:'close', id:'cargo-test'})"
                 }),
             ),
         ]),

@@ -113,7 +113,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
     let write = tool_call(
         "execute",
         "change-notes",
-        json!({"code": "return await tools.write({path:'notes.txt', content:'updated notes\\n'});"}),
+        json!({"code": "return await tools.fs.write({path:'notes.txt', content:'updated notes\\n'});"}),
     );
     let (models, model) = fixture_models(mock([response(write), assistant_reply(reply)]));
     with_daemon(models, move |profile| async move {

@@ -408,12 +408,12 @@ fn call_failed(call: &Call) -> bool {
 fn tool_glyph(name: &str) -> icons::LucideIcon {
     match name {
         "execute" => icons::CODE,
-        "read" => icons::FILE_TEXT,
-        "write" | "edit" => icons::PENCIL,
-        "shell" => icons::TERMINAL,
-        "terminal" => icons::SQUARE_TERMINAL,
-        "web_search" | "search" => icons::SEARCH,
-        "web_fetch" | "browser" => icons::GLOBE,
+        "fs.read" => icons::FILE_TEXT,
+        "fs.write" | "fs.edit" => icons::PENCIL,
+        "shell.process" => icons::TERMINAL,
+        "shell.terminal" => icons::SQUARE_TERMINAL,
+        "web.search" => icons::SEARCH,
+        "web.fetch" | "browser.open" => icons::GLOBE,
         "view" | "surface" => icons::PANEL_TOP,
         _ => icons::WRENCH,
     }

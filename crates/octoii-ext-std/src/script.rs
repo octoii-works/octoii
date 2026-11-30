@@ -5,12 +5,12 @@ use bytes::Bytes;
 
 use octoii_core::{
     agent::{
-        ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
-        ToolEffectOutput, script_key,
+        Invocation, ScriptCall, ScriptCheckpoint, ScriptYield, SettledBatch, ThreadEvent,
+        ToolEffectInput, ToolEffectOutput, script_key,
     },
-    declarations::{Exposure, ToolDeclaration, search},
-    extension::{Extension, LocalFuture, Registrar, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation, search},
+    extension::{LocalFuture, Registrar, Tool},
+    permissions::{Effect, ToolAccess},
     schema::{Audience, event_key},
 };
 use octoii_script::{Call, Host, Limits, Progress, Script, Search, Settlement};
@@ -45,13 +45,13 @@ struct ExecuteArgs {
     code: String,
 }
 
-pub(crate) struct ExecuteExtension {
+pub(crate) struct ExecuteRegistration {
     storage: Rc<dyn Storage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
 }
 
-impl ExecuteExtension {
+impl ExecuteRegistration {
     pub(crate) fn new(
         storage: Rc<dyn Storage>,
         blobs: Rc<BlobStager>,
@@ -63,25 +63,19 @@ impl ExecuteExtension {
             clock,
         }
     }
-}
-
-impl Extension for ExecuteExtension {
-    fn name(&self) -> &str {
-        "execute"
-    }
-
-    fn title(&self) -> &str {
-        "Deterministic JavaScript"
-    }
-
-    fn description(&self) -> &str {
-        "Run JavaScript with authorized tools and deterministic replay"
-    }
-
-    fn build(self: Box<Self>, registrar: &mut Registrar) -> std::result::Result<(), String> {
-        let catalogs = [Audience::Root, Audience::Working, Audience::Explorer]
-            .map(|audience| Catalog(registrar.tool_declarations(audience)));
-        registrar.tool(Rc::new(ExecuteTool {
+    pub(crate) fn register(self, registrar: &mut Registrar) -> std::result::Result<(), String> {
+        let catalogs = [ToolCaller::OctoiiNative, ToolCaller::ExternalHarness].map(|caller| {
+            [Audience::Root, Audience::Working, Audience::Explorer].map(|audience| {
+                Catalog(
+                    registrar
+                        .tool_declarations(caller, audience)
+                        .filter(|tool| tool.invocation.permits(Invocation::Script))
+                        .cloned()
+                        .collect(),
+                )
+            })
+        });
+        registrar.system_tool(Rc::new(ExecuteTool {
             catalogs,
             storage: self.storage,
             blobs: self.blobs,
@@ -91,7 +85,7 @@ impl Extension for ExecuteExtension {
 }
 
 struct ExecuteTool {
-    catalogs: [Catalog; 3],
+    catalogs: [[Catalog; 3]; 2],
     storage: Rc<dyn Storage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
@@ -101,14 +95,15 @@ impl Tool for ExecuteTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
             "execute",
-            Exposure::Direct,
+            ToolExposure::Platform,
+            ToolInvocation::Direct,
             "Execute deterministic async JavaScript with tools.*, search(query, limit?), text(), image() and console.log(). Inner calls obey the thread's permissions.",
             object(json!({"code":text()}), &["code"]),
         )
     }
 
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
 
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
@@ -157,7 +152,7 @@ impl ExecuteTool {
         };
         let catalog = frozen_catalog
             .as_ref()
-            .unwrap_or_else(|| self.catalog(input.audience));
+            .unwrap_or_else(|| self.catalog(input.caller, input.audience));
         let functions = catalog
             .0
             .iter()
@@ -255,13 +250,17 @@ impl ExecuteTool {
         }
     }
 
-    fn catalog(&self, audience: Audience) -> &Catalog {
+    fn catalog(&self, caller: ToolCaller, audience: Audience) -> &Catalog {
+        let caller = match caller {
+            ToolCaller::OctoiiNative => 0,
+            ToolCaller::ExternalHarness => 1,
+        };
         let index = match audience {
             Audience::Root => 0,
             Audience::Working => 1,
             Audience::Explorer => 2,
         };
-        &self.catalogs[index]
+        &self.catalogs[caller][index]
     }
 }
 

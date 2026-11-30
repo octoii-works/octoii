@@ -196,7 +196,9 @@ fn header(
                     move |r| {
                         let id = r.get(app.layout.current)?;
                         let workspace = app.data.workspace(r, &id)?;
-                        let host = (workspace.host_device_id != app.local_device(r))
+                        let host = workspace
+                            .checkout(app.local_device(r))
+                            .is_none()
                             .then(|| details::host_name(r, app, &workspace));
                         Some((workspace.name, host))
                     },

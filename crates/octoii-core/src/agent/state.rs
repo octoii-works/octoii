@@ -72,6 +72,7 @@ pub enum PendingEffectMeta {
     Review { calls: Vec<ToolEffectInput> },
     // The durable effect payload owns the arguments. This is its routing metadata.
     Tool { input: ToolEffectInput },
+    ManagedReconciliation { input: ToolEffectInput },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -247,6 +248,12 @@ pub enum ApprovalDecision {
     ForThread,
 }
 
+impl ApprovalDecision {
+    pub fn approves(self) -> bool {
+        matches!(self, Self::Approve | Self::Always | Self::ForThread)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApprovalResolution {
     pub id: String,
@@ -349,6 +356,22 @@ pub type EffectResolver = std::rc::Rc<dyn Fn(&Value) -> Result<crate::permission
 pub struct AgentToolPolicy {
     pub selector: DeviceSelector,
     pub effect: EffectResolver,
+    pub access: crate::permissions::ToolAccess,
+    pub exposure: crate::declarations::ToolExposure,
+    pub invocation: crate::declarations::ToolInvocation,
+}
+
+impl AgentToolPolicy {
+    pub(super) fn permits(
+        &self,
+        caller: crate::declarations::ToolCaller,
+        invocation: Invocation,
+        audience: Audience,
+    ) -> bool {
+        self.exposure.admits(caller)
+            && self.invocation.permits(invocation)
+            && self.access.admits(audience)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -428,10 +451,30 @@ pub enum Invocation {
 pub struct ToolEffectInput {
     pub call: ToolCall,
     pub selector: DeviceSelector,
+    pub caller: crate::declarations::ToolCaller,
     pub invocation: Invocation,
     pub writes: crate::permissions::Writes,
+    pub mode: crate::permissions::Mode,
+    pub managed_approval: Option<ManagedToolApproval>,
     pub audience: Audience,
     pub workspace_id: Option<WorkspaceId>,
+}
+
+/// A host-specific proof for the exact managed request that the user approved.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManagedToolApproval {
+    #[serde(with = "crate::schema::device_id")]
+    pub target: DeviceId,
+    pub frame: Vec<u8>,
+}
+
+impl std::fmt::Debug for ManagedToolApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedToolApproval")
+            .field("target", &self.target)
+            .field("frame_len", &self.frame.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -443,7 +486,7 @@ pub struct ToolEffectOutput {
     pub views: Vec<ViewMutation>,
     pub artifacts: Vec<ArtifactMutation>,
     pub watches: Vec<WatchDirective>,
-    pub signals: Vec<CrossScopeSignal>,
+    pub dispatch: Option<ThreadDispatch>,
     pub wait: Option<ToolWait>,
 }
 
@@ -470,11 +513,18 @@ pub enum ArtifactMutation {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CrossScopeSignal {
+pub struct ThreadDispatch {
     #[serde(with = "crate::schema::scope_id")]
     pub target: ScopeId,
-    pub topic: String,
-    pub payload: Value,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ThreadSignal {
+    #[serde(with = "crate::schema::scope_id")]
+    pub sender: ScopeId,
+    pub caller_mode: crate::permissions::Mode,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

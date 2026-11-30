@@ -31,7 +31,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     });
     transport.transport.responses.lock().unwrap().extend([
         response(tool_call(
-            "question",
+            "thread.ask",
             "question-1",
             json!({"prompt": "Continue this turn?"}),
         )),
@@ -40,7 +40,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
             "execute",
             "execute-1",
             json!({
-                "code": "return await tools.terminal({action:'close', id:'fixture-terminal'})"
+                "code": "return await tools.shell.terminal({action:'close', id:'fixture-terminal'})"
             }),
         )),
         assistant_reply(STREAMED),

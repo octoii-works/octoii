@@ -3,15 +3,16 @@
 use std::{io, sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use octoii_runtime::{EXEC_ALPN, hub::PEER_HUB_ALPN};
+use octoii_runtime::{EXEC_ALPN, peer_sync::PeerSyncInbox, remote_exec::ExecTarget};
 use octoii_tunnel::{Router, STUN_SERVER, Tunnel};
-use siphon_sandbox::{LocalExecutor, SandboxError};
+use siphon_durable::Clock;
+use siphon_sandbox::SandboxError;
+use siphon_store::{DeviceId, Permission};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Error, LocalProfile, Result,
-    peer_sync::{PeerSyncHandler, PeerSyncInbox},
-    remote_exec::{RemoteExecHandler, WorkspaceResolver},
+    remote_exec::{AvailableWorkspace, LeaseGrant, RemoteExecHandler, WorkspaceResolver},
     sandbox,
 };
 
@@ -37,13 +38,13 @@ pub(crate) struct TunnelService {
 
 impl TunnelServeConfig {
     pub(crate) async fn bind(self, profile: &LocalProfile) -> Result<TunnelService> {
-        let (sync, inbox) = PeerSyncHandler::new();
         let (send, workspaces) = mpsc::channel(32);
-        let router = Router::builder()
-            .admission_policy(profile.tunnel_authorizer()?)
-            .route(PEER_HUB_ALPN, sync)
-            .route(EXEC_ALPN, RemoteExecHandler::new(LocalWorkspaces(send)))
-            .build();
+        let (router, inbox) = PeerSyncInbox::route(
+            Router::builder()
+                .admission_policy(profile.tunnel_authorizer()?)
+                .route(EXEC_ALPN, RemoteExecHandler::new(LocalWorkspaces(send))),
+        );
+        let router = router.build();
         let tunnel = profile
             .bind_tunnel(&router, &self.relays, &self.stun)
             .await?;
@@ -80,8 +81,9 @@ async fn maintain(profile: &LocalProfile, tunnel: &Tunnel) {
 }
 
 struct ResolveWorkspace {
-    id: String,
-    reply: oneshot::Sender<siphon_sandbox::Result<LocalExecutor>>,
+    peer: DeviceId,
+    target: ExecTarget,
+    reply: oneshot::Sender<siphon_sandbox::Result<AvailableWorkspace>>,
 }
 
 struct LocalWorkspaces(mpsc::Sender<ResolveWorkspace>);
@@ -89,13 +91,15 @@ struct LocalWorkspaces(mpsc::Sender<ResolveWorkspace>);
 impl WorkspaceResolver for LocalWorkspaces {
     fn resolve<'a>(
         &'a self,
-        workspace_id: &'a str,
-    ) -> BoxFuture<'a, siphon_sandbox::Result<LocalExecutor>> {
+        peer: DeviceId,
+        target: &'a ExecTarget,
+    ) -> BoxFuture<'a, siphon_sandbox::Result<AvailableWorkspace>> {
         Box::pin(async move {
             let (reply, resolved) = oneshot::channel();
             self.0
                 .send(ResolveWorkspace {
-                    id: workspace_id.into(),
+                    peer,
+                    target: target.clone(),
                     reply,
                 })
                 .await
@@ -108,19 +112,58 @@ impl WorkspaceResolver for LocalWorkspaces {
 }
 
 async fn serve_workspaces(profile: &LocalProfile, mut requests: mpsc::Receiver<ResolveWorkspace>) {
-    while let Some(ResolveWorkspace { id, reply }) = requests.recv().await {
+    while let Some(ResolveWorkspace {
+        peer,
+        target,
+        reply,
+    }) = requests.recv().await
+    {
         if !reply.is_closed() {
-            let _ = reply.send(workspace_executor(profile, &id).await);
+            let _ = reply.send(workspace_executor(profile, peer, &target).await);
         }
     }
 }
 
 async fn workspace_executor(
     profile: &LocalProfile,
-    id: &str,
-) -> siphon_sandbox::Result<LocalExecutor> {
+    peer: DeviceId,
+    target: &ExecTarget,
+) -> siphon_sandbox::Result<AvailableWorkspace> {
+    use octoii_core::schema::{META, ThreadMeta, decode};
+
+    let denied = || {
+        SandboxError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "peer cannot execute in this workspace scope",
+        ))
+    };
+    let roster = profile
+        .peer_roster_history(target.scope())
+        .map_err(|_| denied())?
+        .pop()
+        .ok_or_else(denied)?;
+    for device in [peer, profile.device_id()] {
+        if !roster.devices.get(&device).is_some_and(|member| {
+            member.permissions.contains(&Permission::Read)
+                && member.permissions.contains(&Permission::Write)
+        }) {
+            return Err(denied());
+        }
+    }
+    let scope = profile.scope(target.scope()).map_err(|_| denied())?;
+    let snapshot = scope.reader().snapshot().await.map_err(|_| denied())?;
+    let raw = scope
+        .reader()
+        .get(&snapshot, META)
+        .await
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    let meta: ThreadMeta = decode(raw.as_ref()).map_err(|_| denied())?;
+    if meta.workspace_id.as_deref() != Some(target.workspace()) {
+        return Err(denied());
+    }
     let root = profile
-        .workspace_root(id)
+        .workspace_root(target.workspace())
         .await
         .map_err(|error| match error {
             Error::UnknownWorkspace(_) | Error::RemoteWorkspace(_) => {
@@ -128,9 +171,40 @@ async fn workspace_executor(
             }
             error => SandboxError::Io(io::Error::other(error)),
         })?;
-    sandbox::executor(Some(&root)).map_err(|error| match error {
+    let executor = sandbox::executor(Some(&root)).map_err(|error| match error {
         Error::Sandbox(error) => error,
         error => SandboxError::Io(io::Error::other(error)),
+    })?;
+    let lease = snapshot
+        .head()
+        .and_then(|head| head.lease)
+        .filter(|lease| lease.owner == peer && profile.timestamp() < lease.expires_at)
+        .filter(|_| {
+            roster.devices[&peer]
+                .permissions
+                .contains(&Permission::AcquireLease)
+        })
+        .map(|lease| LeaseGrant {
+            host: profile.device_id(),
+            epoch: lease.epoch,
+            now_ms: profile.clock().now_ms(),
+            approvers: roster
+                .devices
+                .into_iter()
+                .filter_map(|(device, member)| {
+                    member
+                        .permissions
+                        .contains(&Permission::Write)
+                        .then_some(device)
+                })
+                .collect(),
+            journal: profile.directory().join("exec-receipts"),
+        });
+    Ok(AvailableWorkspace {
+        executor,
+        mode: meta.mode,
+        audience: meta.audience,
+        lease,
     })
 }
 
@@ -197,11 +271,10 @@ mod tests {
             .await
             .unwrap();
 
-        let (sync, inbox) = PeerSyncHandler::new();
-        let router = Router::builder()
-            .admission_policy(owner.tunnel_authorizer().unwrap())
-            .route(PEER_HUB_ALPN, sync)
-            .build();
+        let (router, inbox) = PeerSyncInbox::route(
+            Router::builder().admission_policy(owner.tunnel_authorizer().unwrap()),
+        );
+        let router = router.build();
         let tunnel = owner.bind_tunnel(&router, &[], &[]).await.unwrap();
         let address = tunnel.addr();
         assert_eq!(address.peer.to_bytes(), owner.device_id().0);
@@ -212,6 +285,46 @@ mod tests {
                 &thread.id,
                 &message(owner.device_id(), "initial thread bytes"),
             )
+            .await
+            .unwrap();
+
+        use octoii_core::{
+            schema::{artifact_key, encode},
+            view::{ArtifactEntry, ArtifactManifest},
+        };
+        use rand::{RngCore as _, SeedableRng as _, rngs::StdRng};
+        let mut content = vec![0; 2 * 1024 * 1024];
+        StdRng::seed_from_u64(22).fill_bytes(&mut content);
+        let scope = owner.scope(thread.scope_id).unwrap();
+        let mut transaction = scope.begin().await.unwrap();
+        let blob_store =
+            siphon_db::BlobStore::new(scope.reader().chunks(), transaction.snapshot().crypto());
+        let (blob, pin) = blob_store
+            .write(content.as_slice(), siphon_store::Durability::FullSync)
+            .await
+            .unwrap()
+            .into_parts();
+        transaction.retain(pin);
+        transaction.put(
+            artifact_key("bulk"),
+            encode(&ArtifactManifest {
+                id: "bulk".into(),
+                title: "Bulk".into(),
+                files: [(
+                    "data".into(),
+                    ArtifactEntry {
+                        media_type: "application/octet-stream".into(),
+                        size: content.len() as u64,
+                        blob,
+                    },
+                )]
+                .into(),
+            })
+            .unwrap(),
+        );
+        let at = owner.commit_time(transaction.snapshot()).unwrap();
+        scope
+            .commit(transaction, at, siphon_store::Durability::FullSync)
             .await
             .unwrap();
 
@@ -227,6 +340,11 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(peer.thread(&thread.id).await.unwrap().title, thread.title);
+            let received = peer
+                .read_artifact_file(&thread.id, "bulk", "data", (0, content.len()), None)
+                .await
+                .unwrap();
+            assert_eq!(received.as_ref(), content.as_slice());
             let advertised = peer
                 .catalog_value::<DeviceProfile>(device_key(owner.device_id()))
                 .await
@@ -307,11 +425,10 @@ mod tests {
         let peer = LocalProfile::join(peer_dir.path(), grant, owner.authority_id())
             .await
             .unwrap();
-        let (handler, inbox) = PeerSyncHandler::new();
-        let router = Router::builder()
-            .admission_policy(peer.tunnel_authorizer().unwrap())
-            .route(PEER_HUB_ALPN, handler)
-            .build();
+        let (router, inbox) = PeerSyncInbox::route(
+            Router::builder().admission_policy(peer.tunnel_authorizer().unwrap()),
+        );
+        let router = router.build();
         let peer_tunnel = peer.bind_tunnel(&router, &[], &[]).await.unwrap();
         let direct_addrs = peer_tunnel.addr().direct;
         assert!(!direct_addrs.is_empty());
@@ -391,12 +508,31 @@ mod tests {
         let two = root.path().join("two");
         std::fs::create_dir(&one).unwrap();
         std::fs::create_dir(&two).unwrap();
+        std::fs::write(one.join("retained.txt"), b"first workspace").unwrap();
         std::fs::write(two.join("protected.txt"), b"other workspace").unwrap();
         let owner = LocalProfile::init(&root.path().join("owner"))
             .await
             .unwrap();
-        let first = owner.register_workspace(one).await.unwrap();
-        let second = owner.register_workspace(two).await.unwrap();
+        let first_thread = owner
+            .create_thread(NewThread {
+                title: "First registered checkout".into(),
+                model: "fixture/unused".into(),
+                mode: Mode::FullAccess,
+                workspace: Some(one),
+            })
+            .await
+            .unwrap();
+        let second_thread = owner
+            .create_thread(NewThread {
+                title: "Second registered checkout".into(),
+                model: "fixture/unused".into(),
+                mode: Mode::FullAccess,
+                workspace: Some(two),
+            })
+            .await
+            .unwrap();
+        let first_id = first_thread.workspace_id.as_deref().unwrap();
+        let second_id = second_thread.workspace_id.as_deref().unwrap();
         let peer_directory = root.path().join("peer");
         let request = LocalProfile::device_request(&peer_directory, "Peer".into()).unwrap();
         let grant = owner.add_device(&request).await.unwrap();
@@ -435,25 +571,28 @@ mod tests {
             )
             .await
             .unwrap();
-            let first = peer.workspace(&first.id).await.unwrap();
-            let second = peer.workspace(&second.id).await.unwrap();
+            let first = peer.workspace(first_id).await.unwrap();
+            let second = peer.workspace(second_id).await.unwrap();
             let one = peer
-                .remote_workspace(&first)
+                .remote_workspace(first_thread.scope_id, &first)
                 .await
                 .unwrap()
                 .connect()
                 .await
                 .unwrap();
             let two = peer
-                .remote_workspace(&second)
+                .remote_workspace(second_thread.scope_id, &second)
                 .await
                 .unwrap()
                 .connect()
                 .await
                 .unwrap();
-            let source = std::path::Path::new(&first.root_path).join("received.txt");
-            let other = std::path::Path::new(&second.root_path).join("protected.txt");
-            one.write_file(&source, b"first workspace").await.unwrap();
+            let source =
+                std::path::Path::new(&first.checkout(owner.device_id()).unwrap().root_path)
+                    .join("retained.txt");
+            let other =
+                std::path::Path::new(&second.checkout(owner.device_id()).unwrap().root_path)
+                    .join("protected.txt");
             assert_eq!(
                 one.read_file(&source).await.unwrap(),
                 b"first workspace".as_slice()
@@ -466,6 +605,11 @@ mod tests {
                 two.read_file(&other).await.unwrap(),
                 b"other workspace".as_slice()
             );
+            assert!(matches!(
+                one.write_file(&source, b"denied write").await,
+                Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert_eq!(std::fs::read(&source).unwrap(), b"first workspace");
             assert_eq!(one.session().peer(), tunnel.peer_id());
             assert_eq!(two.session().peer(), tunnel.peer_id());
         };

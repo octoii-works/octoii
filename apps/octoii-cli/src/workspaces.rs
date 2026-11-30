@@ -54,13 +54,15 @@ impl Workspaces {
             }
             None => {
                 for workspace in ReadProfile::open(directory).await?.workspaces().await? {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        workspace.id,
-                        hex::encode(workspace.host_device_id.0),
-                        workspace.name,
-                        workspace.root_path
-                    );
+                    for (host, checkout) in workspace.host_bindings {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            workspace.id,
+                            hex::encode(host.0),
+                            workspace.name,
+                            checkout.root_path
+                        );
+                    }
                 }
             }
         }

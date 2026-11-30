@@ -319,9 +319,9 @@ mod tests {
         serde_json::from_value(json!({
             "id": "project",
             "name": name,
-            "root_path": "/work",
-            "host_device_id": "0".repeat(64),
-            "sync_scope_id": null,
+            "host_bindings": {
+                ("0".repeat(64)): { "root_path": "/work", "state": "ready" }
+            },
         }))
         .unwrap()
     }
@@ -609,7 +609,8 @@ mod tests {
         let mut catalog_only = moved.clone();
         let catalog = Arc::make_mut(&mut catalog_only.catalog);
         catalog.secret_names.insert("secret".into());
-        catalog.workspaces.get_mut("project").unwrap().root_path = "/moved".into();
+        let project = catalog.workspaces.get_mut("project").unwrap();
+        project.host_bindings.values_mut().next().unwrap().root_path = "/moved".into();
         let mut focus_only = catalog_only.clone();
         focus_only.focused_views.insert(id, "terminal".into());
 

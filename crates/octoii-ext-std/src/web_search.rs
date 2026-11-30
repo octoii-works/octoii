@@ -3,9 +3,9 @@ use std::rc::Rc;
 use octoii_core::extension::LocalFuture;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::Tool,
+    permissions::{Effect, ToolAccess},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,14 +19,15 @@ pub(crate) struct WebSearchTool(pub(crate) Option<Rc<dyn WebSearchProvider>>);
 impl Tool for WebSearchTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "web_search",
-            Exposure::Both,
+            "web.search",
+            ToolExposure::NativeDefault,
+            ToolInvocation::Both,
             "Search the web through the configured search provider.",
             object(json!({"query":text(),"limit":integer()}), &["query"]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::All
+    fn access(&self) -> ToolAccess {
+        ToolAccess::All
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Reads)

@@ -31,14 +31,32 @@ pub(crate) async fn sign_approval<R: RefStore>(
         .pending_approval
         .as_ref()
         .ok_or(ApprovalError::RequestChanged)?;
-    Ok(InboxItem::ResolveApproval(SignedApprovalResolution::issue(
-        intent,
-        pending,
+    let now = profile.clock().now_ms();
+    let lease = snapshot
+        .head()
+        .and_then(|head| head.lease)
+        .filter(|lease| lease.epoch == epoch && now < lease.expires_at.physical_ms)
+        .ok_or(ApprovalError::NoActiveEpoch)?;
+    let managed = crate::managed_tools::approvals(
+        profile,
         scope.id(),
-        epoch,
-        profile.clock().now_ms(),
-        &profile.sync_signer(),
-    )?))
+        lease,
+        now,
+        pending,
+        intent.decision(),
+    )
+    .await?;
+    Ok(InboxItem::ResolveApproval(
+        SignedApprovalResolution::issue_managed(
+            intent,
+            pending,
+            scope.id(),
+            epoch,
+            now,
+            &profile.sync_signer(),
+            managed,
+        )?,
+    ))
 }
 
 impl Node {

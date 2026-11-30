@@ -1,18 +1,15 @@
-//! Signed Siphon Hub RPC over HTTP, WebSocket, TCP and authenticated peer sessions.
+//! Signed blind Hub RPC over HTTP, WebSocket and TCP.
+mod gc;
 mod store;
 mod transport;
 mod wire;
 
-/// Signed Hub requests over a peer connection.
-pub const PEER_HUB_ALPN: &[u8] = b"octoii/hub/v1";
-
-pub(crate) use store::{HubBlobAccess, verify_local_graph};
-pub use transport::{
-    HubClient, new_audience, read_hub_message, receive_peer_message, send_peer_message,
-    unix_millis, write_hub_message,
-};
+pub use gc::HubGcProposal;
+pub(crate) use gc::run_maintenance;
+pub(crate) use store::HubBlobAccess;
+pub use transport::{HubClient, new_audience, read_hub_message, unix_millis, write_hub_message};
 pub(crate) use transport::{HubCredential, HubSession};
-pub use wire::{AUDIENCE_REQUEST, HubReply, HubRequest, MAX_HUB_MESSAGE};
+pub use wire::{AUDIENCE_REQUEST, HubReply, HubRequest, HubRequestOperation, MAX_HUB_MESSAGE};
 
 #[cfg(test)]
 pub(crate) mod tests;

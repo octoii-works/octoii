@@ -1,21 +1,16 @@
-use std::collections::HashSet;
-
 use crate::{
     HubClient,
     hub::{HubBlobAccess, HubCredential},
+    storage_gc::blob_references,
 };
 use bytes::Bytes;
 use octoii_client::profile::ScopeAuthority;
-use octoii_core::agent::{
-    AgentState, INBOX_TOPIC, InboxItem, MessagePart, QueuedMessageAction, ScriptCheckpoint,
-    ThreadEvent, read_timeline, retained_turn_id,
-};
 use octoii_core::catalog::catalog_policies;
 use octoii_core::memory::{memory_policies, memory_scope_id};
-use octoii_core::schema::{INBOX, STATE, artifact_key, decode, thread_policies};
+use octoii_core::schema::{artifact_key, decode, thread_policies};
 use octoii_core::secrets::secrets_policies;
-use octoii_core::view::{ArtifactManifest, ViewEvidence};
-use siphon_db::{BlobCap, BlobStore, DbError, KeyRange, MergePolicies, ScopeSnapshot};
+use octoii_core::view::ArtifactManifest;
+use siphon_db::{BlobCap, BlobStore, DbError, MergePolicies, ScopeSnapshot};
 use siphon_hub::{HubOperation, HubResponse};
 use siphon_store::{
     ChunkStore, Durability, E2eeError, HlcTimestamp, Permission, SignedRefHead, StoreError,
@@ -36,9 +31,7 @@ pub fn sync_client(endpoint: &str) -> Result<HubClient> {
 impl LocalProfile {
     pub async fn sync(&self, client: &HubClient) -> Result<()> {
         self.refresh_tunnel_roster()?;
-        if !client.is_tunnel() {
-            self.publish_hub_rosters(client).await?;
-        }
+        self.publish_hub_rosters(client).await?;
         self.sync_scope(client, &self.catalog(), &catalog_policies())
             .await?;
         let memory = self.scope(memory_scope_id(self.authority_id()))?;
@@ -169,11 +162,9 @@ impl LocalProfile {
                 .publish_proposal(scope, &credential, &authority)
                 .await?;
             let snapshot = scope.reader().snapshot().await?;
-            if !client.is_tunnel()
-                && snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
-                    lease.owner == self.device_id() && self.timestamp() < lease.expires_at
-                })
-            {
+            if snapshot.head().and_then(|h| h.lease).is_some_and(|lease| {
+                lease.owner == self.device_id() && self.timestamp() < lease.expires_at
+            }) {
                 let coordinated = self.execution_scope(scope.id(), Some(client))?;
                 self.merge_thread_proposals(&coordinated, client).await?;
             }
@@ -285,136 +276,6 @@ pub(crate) fn wrong_epoch(error: &DbError) -> bool {
                 | StoreError::IntegrityMismatch
         )
     )
-}
-
-pub(crate) async fn blob_references(
-    scope: &LocalScope,
-    snapshot: &ScopeSnapshot,
-) -> Result<Vec<BlobCap>> {
-    let mut blobs = Vec::new();
-    if snapshot.head().is_some_and(SignedRefHead::is_detached) {
-        for signal in siphon_durable::read_detached_inbox(scope.reader(), snapshot).await? {
-            if signal.topic.as_ref() == INBOX_TOPIC {
-                let item = decode(&signal.payload)
-                    .map_err(|_| StoreError::InvalidFormat("invalid detached inbox item"))?;
-                append_part_blobs(&mut blobs, inbox_parts(item))?;
-            }
-        }
-        return Ok(blobs);
-    }
-    for value in scope
-        .reader()
-        .range(snapshot, KeyRange::prefix(b"script/"))
-        .await?
-        .into_values()
-    {
-        let checkpoint: ScriptCheckpoint =
-            decode(&value).map_err(|_| StoreError::InvalidFormat("invalid script checkpoint"))?;
-        blobs.extend([checkpoint.source, checkpoint.catalog]);
-    }
-    append_artifact_blobs(scope, snapshot, &mut blobs).await?;
-    for name in snapshot.retained_roots().keys() {
-        if retained_turn_id(name).is_some()
-            && let Some((_, retained)) = scope.reader().retained_snapshot(snapshot, name).await?
-        {
-            append_artifact_blobs(scope, &retained, &mut blobs).await?;
-        }
-    }
-    let timeline = read_timeline(scope.reader(), snapshot)
-        .await
-        .map_err(|error| match error {
-            octoii_core::agent::AgentError::Db(error) => Error::Db(error),
-            _ => StoreError::InvalidFormat("invalid thread timeline").into(),
-        })?;
-    for (_, event) in timeline {
-        if let ThreadEvent::UserMessage { parts: message, .. } = event {
-            append_part_blobs(&mut blobs, message)?;
-        }
-    }
-    if let Some(raw) = scope.reader().get(snapshot, STATE).await? {
-        let state: AgentState =
-            decode(raw.as_ref()).map_err(|_| StoreError::InvalidFormat("invalid agent state"))?;
-        append_part_blobs(
-            &mut blobs,
-            state
-                .pending_messages()
-                .flat_map(|message| message.parts.iter().cloned()),
-        )?;
-    }
-    for bytes in scope
-        .reader()
-        .range(snapshot, KeyRange::prefix(INBOX))
-        .await?
-        .into_values()
-    {
-        let item = decode(&bytes).map_err(|_| StoreError::InvalidFormat("invalid inbox item"))?;
-        append_part_blobs(&mut blobs, inbox_parts(item))?;
-    }
-    let mut seen = HashSet::new();
-    blobs.retain(|cap| seen.insert(cap.clone()));
-    Ok(blobs)
-}
-
-async fn append_artifact_blobs(
-    scope: &LocalScope,
-    snapshot: &ScopeSnapshot,
-    blobs: &mut Vec<BlobCap>,
-) -> Result<()> {
-    for raw in scope
-        .reader()
-        .range(snapshot, KeyRange::prefix(b"a/"))
-        .await?
-        .into_values()
-    {
-        let manifest: ArtifactManifest =
-            decode(&raw).map_err(|_| StoreError::InvalidFormat("invalid artifact manifest"))?;
-        blobs.extend(manifest.files.into_values().map(|file| file.blob));
-    }
-    Ok(())
-}
-
-fn inbox_parts(item: InboxItem) -> Vec<MessagePart> {
-    match item {
-        InboxItem::SubmitMessage(message) | InboxItem::Steer(message) => message.parts,
-        InboxItem::QueuedMessage(QueuedMessageAction::Add(entry)) => entry.message.parts,
-        _ => Vec::new(),
-    }
-}
-
-fn append_part_blobs(
-    blobs: &mut Vec<BlobCap>,
-    parts: impl IntoIterator<Item = MessagePart>,
-) -> Result<()> {
-    for part in parts {
-        if let Some(cap) = part_blob(part)? {
-            blobs.push(cap);
-        }
-    }
-    Ok(())
-}
-
-fn part_blob(part: MessagePart) -> Result<Option<BlobCap>> {
-    match part {
-        MessagePart::ViewRef(reference) => Ok(match reference.evidence {
-            ViewEvidence::Snapshot { blob, .. } => Some(blob),
-            ViewEvidence::Text { .. } => None,
-        }),
-        MessagePart::Content(
-            octoii_core::llm::InputContent::InputImage { file, .. }
-            | octoii_core::llm::InputContent::InputFile { file },
-        ) => {
-            let reference =
-                file.reference
-                    .strip_prefix("blob:")
-                    .ok_or(StoreError::InvalidFormat(
-                        "file needs an encrypted blob capability",
-                    ))?;
-            let encoded = hex::decode(reference)
-                .map_err(|_| StoreError::InvalidFormat("invalid blob capability"))?;
-            Ok(Some(BlobCap::decode(&encoded)?))
-        }
-        _ => Ok(None),
-    }
 }
 
 impl HubClient {
@@ -638,8 +499,10 @@ async fn upload_retained_blob<S: ChunkStore + Clone>(
 #[cfg(test)]
 mod tests {
     use crate::hub::tests::{TestHub, serve_sync_tcp};
-    use octoii_core::schema::encode;
+    use octoii_core::agent::{InboxItem, MessagePart, ThreadEvent};
+    use octoii_core::schema::{STATE, encode};
     use octoii_core::view::ArtifactEntry;
+    use siphon_db::KeyRange;
     use siphon_store::{ChunkStore, Durability};
     use tokio::net::TcpListener;
 
@@ -1027,8 +890,12 @@ mod tests {
                 id: siphon_durable::SignalId([77; 16]),
                 target: thread.scope_id,
                 topic: Bytes::from_static(octoii_core::agent::THREAD_SIGNAL_TOPIC),
-                payload: encode(&serde_json::json!({"sender":"vps","text":"relayed exactly once"}))
-                    .unwrap(),
+                payload: encode(&octoii_core::agent::ThreadSignal {
+                    sender: thread.scope_id,
+                    caller_mode: octoii_core::permissions::Mode::FullAccess,
+                    text: "relayed exactly once".into(),
+                })
+                .unwrap(),
             };
             vps.route_signal(signal.clone(), Some(&client))
                 .await

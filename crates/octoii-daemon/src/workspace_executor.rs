@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use octoii_core::catalog::WorkspaceSpec;
 use octoii_ext_std::ShellCapture;
 use siphon_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, LocalExecutor, PtyControl, PtyProcess,
     PtyReader, PtySize,
 };
-use siphon_store::DeviceId;
+use siphon_store::{DeviceId, ScopeId};
 
 use crate::{LocalProfile, Result, sandbox};
 use octoii_runtime::{RemoteWorkspace, remote_workspace_root};
@@ -28,6 +27,7 @@ pub(crate) struct HostWorkspace {
 impl HostWorkspace {
     pub(crate) async fn resolve(
         profile: &LocalProfile,
+        scope: ScopeId,
         workspace: Option<&str>,
         prepared: Option<&Path>,
     ) -> Result<Self> {
@@ -42,7 +42,10 @@ impl HostWorkspace {
             });
         };
         let workspace = profile.workspace(id).await?;
-        if workspace.host_device_id == local {
+        let (host, checkout) = workspace
+            .select_checkout(local)
+            .ok_or(crate::Error::InvalidWorkspace)?;
+        if host == local {
             let directory = match prepared {
                 Some(path) => path.to_path_buf(),
                 None => profile.workspace_root(id).await?,
@@ -59,22 +62,17 @@ impl HostWorkspace {
                 shell_capture: Some(capture),
             })
         } else {
-            Self::remote(profile, workspace).await
+            let directory = remote_workspace_root(checkout)?;
+            let transport = profile.remote_workspace(scope, &workspace).await?;
+            let remote_host = transport.configured().then_some(host);
+            Ok(Self {
+                executor: WorkspaceExecutor::Remote(Box::new(transport)),
+                directory: Some(directory),
+                host,
+                remote_host,
+                shell_capture: None,
+            })
         }
-    }
-
-    async fn remote(profile: &LocalProfile, workspace: WorkspaceSpec) -> Result<Self> {
-        let directory = remote_workspace_root(&workspace)?;
-        let transport = profile.remote_workspace(&workspace).await?;
-        let host = workspace.host_device_id;
-        let remote_host = transport.configured().then_some(host);
-        Ok(Self {
-            executor: WorkspaceExecutor::Remote(Box::new(transport)),
-            directory: Some(directory),
-            host,
-            remote_host,
-            shell_capture: None,
-        })
     }
 }
 
@@ -178,9 +176,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let tools = HostWorkspace::resolve(&profile, thread.workspace_id.as_deref(), None)
-            .await
-            .unwrap();
+        let tools = HostWorkspace::resolve(
+            &profile,
+            thread.scope_id,
+            thread.workspace_id.as_deref(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(matches!(tools.executor, WorkspaceExecutor::Local(_)));
         let capture = tools.shell_capture.unwrap();
         assert!(matches!(
@@ -199,9 +202,12 @@ mod tests {
         let input = ToolEffectInput {
             call: ToolCall {
                 id: "capture".into(),
-                name: "shell".into(),
+                name: "shell.process".into(),
                 arguments: json!({"action": "run", "command": "printf success; printf diagnostic >&2"}),
             },
+            caller: octoii_core::declarations::ToolCaller::OctoiiNative,
+            mode: octoii_core::permissions::Mode::Default,
+            managed_approval: None,
             invocation: octoii_core::agent::Invocation::Direct,
             writes: octoii_core::permissions::Writes::Workspace,
             selector: DeviceSelector::WorkspaceHost(thread.workspace_id.clone().unwrap()),

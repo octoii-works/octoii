@@ -26,9 +26,6 @@ impl LocalProfile {
         id: ScopeId,
         hub: Option<&HubClient>,
     ) -> Result<ExecutionScope> {
-        if hub.is_some_and(HubClient::is_tunnel) {
-            return Err(Error::HubRequired);
-        }
         let authority = self.scope_authority(id)?;
         let signing_key = self.sync_signer();
         let local = self.scope(id)?;

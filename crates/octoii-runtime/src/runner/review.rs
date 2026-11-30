@@ -145,7 +145,7 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let (models, transport, references) = models(vec![
             response(call(
-                "shell",
+                "shell.process",
                 "cmd",
                 json!({"action":"run","command":"mkdir reviewed"}),
             )),

@@ -177,7 +177,7 @@ impl octoii_core::extension::Extension for BrowserExtension {
     }
     fn build(
         self: Box<Self>,
-        registrar: &mut octoii_core::extension::Registrar,
+        registrar: &mut octoii_core::extension::ExtensionRegistrar<'_>,
     ) -> std::result::Result<(), String> {
         let extension = std::rc::Rc::<Self>::from(self);
         registrar.tool(extension.clone())?;
@@ -188,10 +188,12 @@ impl octoii_core::extension::Extension for BrowserExtension {
 impl octoii_core::extension::Tool for BrowserExtension {
     fn declaration(&self) -> octoii_core::declarations::ToolDeclaration {
         octoii_core::declarations::ToolDeclaration {
-            name: "browser".into(),
+            name: "browser.open".into(),
             description: "Open an HTTP(S) URL or an artifact file in a browser View.".into(),
             input_schema: json!({"type":"object","properties":{"action":{"const":"open"},"url":{"type":"string"},"artifact":{"type":"string"},"path":{"type":"string"},"title":{"type":"string"}},"required":["action"],"additionalProperties":false}),
-            exposure: octoii_core::declarations::Exposure::Both,
+            output_schema: json!({}),
+            exposure: octoii_core::declarations::ToolExposure::Platform,
+            invocation: octoii_core::declarations::ToolInvocation::Script,
             source: octoii_core::declarations::ToolSource::Native,
         }
     }
@@ -295,7 +297,7 @@ mod tests {
     async fn deleting_a_thread_closes_owned_browser_pages() {
         use octoii_core::{
             agent::{Invocation, ToolEffectInput},
-            extension::{Extension, Registrar},
+            extension::Registrar,
             llm::ToolCall,
             permissions::Writes,
             routing::DeviceSelector,
@@ -315,18 +317,21 @@ mod tests {
         }
         let driver = std::rc::Rc::new(Driver(Default::default()));
         let mut registrar = Registrar::default();
-        Box::new(BrowserExtension::new(driver.clone()))
-            .build(&mut registrar)
+        registrar
+            .extension(Box::new(BrowserExtension::new(driver.clone())))
             .unwrap();
         let input = ToolEffectInput {
             call: ToolCall {
                 id: "call".into(),
-                name: "browser".into(),
+                name: "browser.open".into(),
                 arguments: json!({"action":"open","url":"https://example.invalid"}),
             },
             selector: DeviceSelector::Local,
+            caller: octoii_core::declarations::ToolCaller::OctoiiNative,
             invocation: Invocation::Script,
             writes: Writes::Workspace,
+            mode: octoii_core::permissions::Mode::Default,
+            managed_approval: None,
             audience: Audience::Root,
             workspace_id: None,
         };

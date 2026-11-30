@@ -8,9 +8,11 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    catalog::valid_mcp_server_name,
-    declarations::{Exposure, ToolDeclaration, ToolSource},
-    extension::{LocalFuture, Registrar, SessionCleanup, ThreadCleanup, Tool},
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
+    extension::{
+        Extension, ExtensionRegistrar, LocalFuture, Registrar, SessionCleanup, ThreadCleanup, Tool,
+        validate_extension_id,
+    },
     permissions::Effect,
 };
 use reqwest::{
@@ -40,6 +42,8 @@ pub struct McpTool {
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    #[serde(default, rename = "outputSchema")]
+    pub output_schema: Option<Value>,
 }
 
 #[async_trait(?Send)]
@@ -570,7 +574,7 @@ async fn sse_response(mut response: reqwest::Response, id: u64) -> SessionResult
 #[derive(Default)]
 pub(crate) struct McpRegistry {
     clients: BTreeMap<String, Rc<dyn McpClient>>,
-    bound: Option<Vec<Rc<McpToolBinding>>>,
+    bound: Option<BTreeMap<String, Vec<Rc<McpToolBinding>>>>,
 }
 
 impl McpRegistry {
@@ -580,26 +584,29 @@ impl McpRegistry {
     }
 
     pub(crate) async fn bind_catalog(&mut self) -> Result<()> {
-        let mut tools = BTreeMap::new();
+        let mut packages = BTreeMap::new();
         for (server, client) in &self.clients {
-            if !valid_mcp_server_name(server) {
-                return Err(Error::invalid("invalid MCP server name"));
-            }
+            validate_extension_id(server).map_err(Error::invalid)?;
+            let mut tools = BTreeMap::new();
             for tool in client.list_tools().await? {
                 let tool = Rc::new(McpToolBinding::new(server, tool, client.clone())?);
                 if tools.insert(tool.declaration.name.clone(), tool).is_some() {
                     return Err(Error::invalid("MCP catalog contains duplicate names"));
                 }
             }
+            packages.insert(server.clone(), tools.into_values().collect());
         }
-        self.bound = Some(tools.into_values().collect());
+        self.bound = Some(packages);
         Ok(())
     }
 
     pub(crate) fn register(&self, registrar: &mut Registrar) -> std::result::Result<(), String> {
-        if let Some(tools) = &self.bound {
-            for tool in tools {
-                registrar.tool(tool.clone())?;
+        if let Some(packages) = &self.bound {
+            for (id, tools) in packages {
+                registrar.extension(Box::new(McpPackage {
+                    id: id.clone(),
+                    tools: tools.clone(),
+                }))?;
             }
         } else if !self.clients.is_empty() {
             return Err("configured MCP clients require a bound catalog".into());
@@ -616,6 +623,35 @@ impl McpRegistry {
         McpCloseGroup {
             clients: self.clients.values().cloned().collect(),
         }
+    }
+}
+
+struct McpPackage {
+    id: String,
+    tools: Vec<Rc<McpToolBinding>>,
+}
+
+impl Extension for McpPackage {
+    fn name(&self) -> &str {
+        &self.id
+    }
+
+    fn title(&self) -> &str {
+        &self.id
+    }
+
+    fn description(&self) -> &str {
+        "Managed MCP tool package"
+    }
+
+    fn build(
+        self: Box<Self>,
+        registrar: &mut ExtensionRegistrar<'_>,
+    ) -> std::result::Result<(), String> {
+        for tool in self.tools {
+            registrar.tool(tool)?;
+        }
+        Ok(())
     }
 }
 
@@ -657,11 +693,13 @@ impl McpToolBinding {
             return Err(Error::invalid("invalid MCP tool name"));
         }
         let declaration = ToolDeclaration {
-            name: format!("mcp.{server}.{}", tool.name),
+            name: format!("{server}.{}", tool.name.replace('.', "-")),
             description: tool.description,
             input_schema: tool.input_schema,
+            output_schema: tool.output_schema.unwrap_or_else(|| json!({})),
             source: ToolSource::Mcp,
-            exposure: Exposure::Script,
+            exposure: ToolExposure::Platform,
+            invocation: ToolInvocation::Script,
         };
         Ok(Self {
             name: tool.name,
@@ -674,10 +712,6 @@ impl McpToolBinding {
 impl Tool for McpToolBinding {
     fn declaration(&self) -> ToolDeclaration {
         self.declaration.clone()
-    }
-
-    fn exposure(&self) -> Exposure {
-        self.declaration.exposure
     }
 
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
@@ -1060,7 +1094,7 @@ done
         registry.bind_catalog().await.unwrap();
         let mut registrar = Registrar::default();
         registry.register(&mut registrar).unwrap();
-        assert!(registrar.tools.is_empty());
+        assert!(registrar.tools().next().is_none());
         assert!(client.call("fail", json!({})).await.is_err());
         assert_eq!(
             client.call("inspect", json!({ "n": 42 })).await.unwrap(),

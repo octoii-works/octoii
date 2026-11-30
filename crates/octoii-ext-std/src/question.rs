@@ -1,7 +1,7 @@
 use octoii_core::agent::ToolWait;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
 };
@@ -16,8 +16,9 @@ pub(crate) struct QuestionTool;
 impl Tool for QuestionTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "question",
-            Exposure::Direct,
+            "thread.ask",
+            ToolExposure::Platform,
+            ToolInvocation::Both,
             "Ask the user for a response before continuing.",
             object(json!({ "prompt": text() }), &["prompt"]),
         )

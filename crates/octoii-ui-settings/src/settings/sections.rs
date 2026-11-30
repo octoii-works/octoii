@@ -93,16 +93,18 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         move |w, id: Option<String>| w.set(app.composer.workspace, id.filter(|id| !id.is_empty())),
     );
     let options = b.derive_list(move |r| {
+        let local = app.local_device(r);
         let mut choices = vec![(String::new(), Choice::new("No workspace"))];
         choices.extend(
             r.get(app.data.catalog)
                 .workspaces
                 .values()
-                .map(|workspace| {
-                    (
+                .filter_map(|workspace| {
+                    let (_, checkout) = workspace.select_checkout(local)?;
+                    Some((
                         workspace.id.clone(),
-                        Choice::new(&workspace.name).description(&workspace.root_path),
-                    )
+                        Choice::new(&workspace.name).description(&checkout.root_path),
+                    ))
                 }),
         );
         choices
@@ -136,8 +138,14 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
         .child(section_heading("Workspaces"))
         .child(each(list, move |_, _, entry| {
             text(bind(move |r| {
-                r.try_with(entry, |w| format!("{}  ·  {}", w.name, w.root_path))
-                    .unwrap_or_default()
+                let local = app.local_device(r);
+                r.try_with(entry, |workspace| {
+                    let path = workspace
+                        .select_checkout(local)
+                        .map_or("No ready checkout", |(_, checkout)| &checkout.root_path);
+                    format!("{}  ·  {path}", workspace.name)
+                })
+                .unwrap_or_default()
             }))
             .text_size(13.0)
             .text_color(ColorToken::TextMuted)
@@ -176,7 +184,8 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                     catalog
                         .workspaces
                         .get(&id)
-                        .is_some_and(|spec| spec.host_device_id != local)
+                        .and_then(|spec| spec.select_checkout(local))
+                        .is_some_and(|(host, _)| host != local)
                 })
             },
             move |_| {

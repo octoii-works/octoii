@@ -21,6 +21,8 @@ pub enum RoutingError {
     UnknownWorkspace(WorkspaceId),
     #[error("workspace host {0:?} is unavailable")]
     WorkspaceHostUnavailable(DeviceId),
+    #[error("workspace {0} has no unambiguous ready checkout")]
+    WorkspaceCheckoutUnavailable(WorkspaceId),
     #[error("no eligible device offers {0:?}")]
     UnavailableCapability(DeviceCapability),
 }
@@ -37,11 +39,12 @@ impl CapabilityRouter {
         match selector {
             DeviceSelector::Local => Ok(self.local),
             DeviceSelector::WorkspaceHost(id) => {
-                let host = self
+                let (host, _) = self
                     .workspaces
                     .get(id)
                     .ok_or_else(|| RoutingError::UnknownWorkspace(id.clone()))?
-                    .host_device_id;
+                    .select_checkout(self.local)
+                    .ok_or_else(|| RoutingError::WorkspaceCheckoutUnavailable(id.clone()))?;
                 if self.available(host) {
                     return Ok(host);
                 }

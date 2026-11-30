@@ -1,7 +1,7 @@
 //! Explicit workspace inspection and editing commands for interactive clients.
 
 use std::{
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     time::Duration,
 };
 
@@ -38,20 +38,27 @@ impl Node {
             .workspace_id
             .as_deref()
             .ok_or(Error::InvalidService("this thread has no workspace"))?;
-        let registered = profile.workspace(workspace).await?;
-        let local = registered.host_device_id == profile.device_id();
-        let registered_root = PathBuf::from(&registered.root_path);
-        let prepared = if local && registered_root.join(".git").exists() {
-            GitExtension::new(registered_root.clone())
-                .existing_worktree(&thread.id)
-                .await
-                .map_err(Error::Extension)?
+        let (host_device, _) = profile.workspace_checkout(workspace).await?;
+        let local = host_device == profile.device_id();
+        let prepared = if local {
+            let root = profile.workspace_root(workspace).await?;
+            if root.join(".git").exists() {
+                GitExtension::new(root)
+                    .existing_worktree(&thread.id)
+                    .await
+                    .map_err(Error::Extension)?
+            } else {
+                None
+            }
         } else {
             None
         };
         let worktree = prepared.is_some();
         let meta = profile.thread_metadata(thread.scope_id).await?;
         let host = self.workspace_for_ui(&meta, prepared.as_deref()).await?;
+        if host.host != host_device {
+            return Err(Error::WorkspaceBindingChanged(workspace.to_owned()));
+        }
         let root = host.directory.ok_or(Error::InvalidWorkspace)?;
         let executor = &host.executor;
         let repo = if local {
@@ -293,7 +300,7 @@ async fn branches(repo: &Repository<'_>) -> Result<Vec<String>> {
 }
 
 impl LocalProfile {
-    async fn thread_metadata(
+    pub(crate) async fn thread_metadata(
         &self,
         scope: siphon_store::ScopeId,
     ) -> Result<octoii_core::schema::ThreadMeta> {

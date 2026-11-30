@@ -446,11 +446,13 @@ fn working_directory(b: &mut BuildCx<'_>, app: App, input: &ToolEffectInput) -> 
     let cwd = nonblank_argument(input, "cwd");
     let root = input.workspace_id.as_ref().and_then(|id| {
         b.read(|r| {
+            let local = app.local_device(r);
             r.with(app.data.catalog, |catalog| {
                 catalog
                     .workspaces
                     .get(id)
-                    .map(|workspace| workspace.root_path.clone())
+                    .and_then(|workspace| workspace.select_checkout(local))
+                    .map(|(_, checkout)| checkout.root_path.clone())
             })
         })
     });

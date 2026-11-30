@@ -1,9 +1,6 @@
 use std::{num::NonZeroUsize, path::PathBuf, rc::Rc};
 
-use octoii_core::{
-    extension::{Extension, Registrar},
-    stream::LiveEventBus,
-};
+use octoii_core::{extension::Registrar, stream::LiveEventBus};
 use siphon_db::{Scope, WorkPool};
 use siphon_sandbox::Executor;
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
@@ -16,11 +13,11 @@ use crate::{
     mcp::{McpClient, McpCloseGroup, McpRegistry},
     process::Processes,
     question::QuestionTool,
-    script::ExecuteExtension,
+    script::ExecuteRegistration,
     shell::ShellTool,
     storage::{BlobLoader, BlobStager, ScopeStorage, Storage},
     terminal::TerminalTool,
-    thread::ThreadTool,
+    thread::{ThreadOperation, ThreadTool},
     view::ViewTool,
     watch::WatchTool,
     web_fetch::WebFetchTool,
@@ -149,49 +146,52 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             unrestricted: self.workspace.unrestricted.clone(),
         });
         let processes = Rc::new(Processes::default());
-        Box::new(BaseExtension).build(registrar)?;
-        registrar.tool(Rc::new(ReadTool {
+        registrar.extension(Box::new(BaseExtension))?;
+        registrar.system_tool(Rc::new(ReadTool {
             workspace: workspace.clone(),
             blobs: self.blobs.clone(),
         }))?;
-        registrar.tool(Rc::new(WriteTool {
+        registrar.system_tool(Rc::new(WriteTool {
             workspace: workspace.clone(),
         }))?;
-        registrar.tool(Rc::new(EditTool {
+        registrar.system_tool(Rc::new(EditTool {
             workspace: workspace.clone(),
         }))?;
-        registrar.tool(Rc::new(GlobTool {
+        registrar.system_tool(Rc::new(GlobTool {
             workspace: workspace.clone(),
         }))?;
-        registrar.tool(Rc::new(GrepTool {
+        registrar.system_tool(Rc::new(GrepTool {
             workspace: workspace.clone(),
         }))?;
-        registrar.tool(Rc::new(ShellTool {
+        registrar.system_tool(Rc::new(ShellTool {
             workspace: workspace.clone(),
             processes: processes.clone(),
             capture: self.capture.clone(),
         }))?;
-        registrar.tool(Rc::new(ArtifactTool {
+        registrar.system_tool(Rc::new(ArtifactTool {
             workspace: workspace.confined.clone(),
             storage: self.storage.clone(),
             blobs: self.blobs.clone(),
         }))?;
-        registrar.tool(Rc::new(ViewTool {
+        registrar.system_tool(Rc::new(ViewTool {
             workspace: workspace.confined.clone(),
             storage: self.storage.clone(),
         }))?;
-        registrar.tool(Rc::new(WebFetchTool))?;
-        registrar.tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
-        registrar.tool(Rc::new(WatchTool(self.clock.clone())))?;
-        registrar.tool(Rc::new(ThreadTool {
-            storage: self.storage.clone(),
-            host: self.thread_host.clone(),
-        }))?;
-        registrar.tool(Rc::new(DelegateTool {
+        registrar.system_tool(Rc::new(WebFetchTool))?;
+        registrar.system_tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
+        registrar.system_tool(Rc::new(WatchTool(self.clock.clone())))?;
+        for operation in [ThreadOperation::Read, ThreadOperation::Send] {
+            registrar.system_tool(Rc::new(ThreadTool {
+                operation,
+                storage: self.storage.clone(),
+                host: self.thread_host.clone(),
+            }))?;
+        }
+        registrar.system_tool(Rc::new(DelegateTool {
             parent: self.storage.scope_id(),
             host: self.thread_host.clone(),
         }))?;
-        registrar.tool(Rc::new(QuestionTool))?;
+        registrar.system_tool(Rc::new(QuestionTool))?;
         TerminalTool {
             workspace,
             processes,
@@ -200,11 +200,7 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
         .register(registrar)?;
         crate::memory::register(registrar, self.memory.clone())?;
         self.mcp.register(registrar)?;
-        Box::new(ExecuteExtension::new(
-            self.storage.clone(),
-            self.blobs.clone(),
-            self.clock.clone(),
-        ))
-        .build(registrar)
+        ExecuteRegistration::new(self.storage.clone(), self.blobs.clone(), self.clock.clone())
+            .register(registrar)
     }
 }

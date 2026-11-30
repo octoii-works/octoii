@@ -1,9 +1,10 @@
-use octoii_core::declarations::{Exposure, ToolDeclaration, ToolSource};
+use octoii_core::declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource};
 use serde_json::{Value, json};
 
 pub(crate) fn native(
     name: &str,
-    exposure: Exposure,
+    exposure: ToolExposure,
+    invocation: ToolInvocation,
     description: &str,
     input_schema: Value,
 ) -> ToolDeclaration {
@@ -11,8 +12,10 @@ pub(crate) fn native(
         name: name.into(),
         description: description.into(),
         exposure,
+        invocation,
         source: ToolSource::Native,
         input_schema,
+        output_schema: json!({}),
     }
 }
 

@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use siphon_db::{DbError, KeyRange, Scope, WorkPool};
+use siphon_db::{DbError, KeyRange};
 use siphon_durable::{
-    CheckpointPin, Clock, CommitReceipt, DurableError, DurableScope, ReadScopeCx, TurnCx,
-    commit_turn,
+    CheckpointPin, Clock, CommitReceipt, DurableError, DurableReader, DurableScope, ReadScopeCx,
+    RetainedScopeReader, TurnCx, commit_turn,
 };
-use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
 
 use super::tools::write_view;
 use super::{AgentError, AgentPhase, AgentState, ThreadEvent};
@@ -47,27 +46,19 @@ impl AgentState {
 
 /// Restore thread content and its model context in a forward Siphon commit.
 /// Live control records and input rows keep their current values.
-pub async fn revert_thread_checkpoint<C, R, A, K, W>(
-    scope: &Scope<C, R, A, K, W>,
+pub async fn revert_thread_checkpoint(
+    scope: &(impl DurableScope + RetainedScopeReader),
     turn_id: u64,
     epoch: u64,
     clock: &impl Clock,
-) -> Result<CommitReceipt, AgentError>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
+) -> Result<CommitReceipt, AgentError> {
     let pin = turn_checkpoint(turn_id)?;
-    let reader = scope.reader();
     loop {
         let base = scope.begin().await?;
         let current = ReadScopeCx::new(scope, &base);
         let mut state = read_state(&current).await?;
         state.ensure_revert_ready()?;
-        let (_, retained) = reader
+        let (_, retained) = scope
             .retained_snapshot(current.snapshot(), pin.name())
             .await?
             .ok_or(AgentError::UnknownCheckpoint(turn_id))?;
@@ -112,7 +103,9 @@ where
     }
 }
 
-async fn read_state(reader: &ReadScopeCx<'_, impl DurableScope>) -> Result<AgentState, AgentError> {
+async fn read_state(
+    reader: &ReadScopeCx<'_, impl DurableReader>,
+) -> Result<AgentState, AgentError> {
     Ok(reader
         .get(STATE)
         .await?

@@ -7,20 +7,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use crate::{
-    HubClient,
-    peer_sync::{RosterAuthorizer, keypair, peer_id},
-    remote_exec::RemoteExecutor,
+    peer_sync::{RosterAuthorizer, SyncScopes, keypair, peer_id},
+    remote_exec::{ExecTarget, RemoteExecutor},
 };
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use octoii_client::{PeerTunnelConfig, reactive::ReactiveStore};
-use octoii_core::catalog::{DeviceProfile, WorkspaceSpec, device_key};
+use octoii_core::catalog::{DeviceProfile, HostCheckout, WorkspaceSpec, device_key};
 use octoii_tunnel::{
     AdmissionPolicy, AuthDecision, PeerAddr, RelayEndpoint, Router, STUN_SERVER, Tunnel,
 };
 use serde::{Deserialize, Serialize};
 use siphon_net::{path::AdaptivePathScheduler, tuning::NetTuning};
 use siphon_sandbox::SandboxError;
-use siphon_store::{DeviceId, DeviceRoster, Permission};
+use siphon_store::{DeviceId, DeviceRoster, Permission, ScopeId};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 use crate::{Error, LocalProfile, Result, remote_paths::PeerPathBindings};
@@ -54,7 +53,8 @@ impl Drop for BoundTunnel {
 }
 
 pub struct RemoteWorkspace {
-    workspace: String,
+    identity: ExecTarget,
+    signer: SigningKey,
     target: PeerAddr,
     tunnel: Option<Arc<Tunnel>>,
     authorizer: RosterAuthorizer,
@@ -192,9 +192,9 @@ impl LocalProfile {
         endpoint: PeerTunnelConfig,
     ) -> Result<()> {
         let workspace = self.workspace(workspace_id).await?;
-        self.require_workspace_host(&workspace)?;
+        let (host, checkout) = self.require_workspace_host(&workspace)?;
         parse_relays(&endpoint.relays)?;
-        let root = remote_workspace_root(&workspace)?;
+        let root = remote_workspace_root(checkout)?;
         let directory = self.directory().join("remote");
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -203,7 +203,7 @@ impl LocalProfile {
         builder.create(&directory)?;
         let binding = WorkspaceBinding {
             workspace: workspace.id,
-            host: workspace.host_device_id,
+            host,
             root,
             endpoint,
         };
@@ -216,15 +216,19 @@ impl LocalProfile {
         Ok(())
     }
 
-    pub async fn remote_workspace(&self, workspace: &WorkspaceSpec) -> Result<RemoteWorkspace> {
-        self.require_workspace_host(workspace)?;
+    pub async fn remote_workspace(
+        &self,
+        scope: ScopeId,
+        workspace: &WorkspaceSpec,
+    ) -> Result<RemoteWorkspace> {
+        let (host, checkout) = self.require_workspace_host(workspace)?;
         let file = binding_path(&self.directory().join("remote"), &workspace.id);
         let overrides = match fs::File::open(file) {
             Ok(file) => {
                 let binding: WorkspaceBinding = serde_json::from_reader(BufReader::new(file))?;
                 if binding.workspace != workspace.id
-                    || binding.host != workspace.host_device_id
-                    || binding.root != Path::new(&workspace.root_path)
+                    || binding.host != host
+                    || binding.root != Path::new(&checkout.root_path)
                 {
                     return Err(Error::WorkspaceBindingChanged(workspace.id.clone()));
                 }
@@ -233,14 +237,25 @@ impl LocalProfile {
             Err(error) if error.kind() == ErrorKind::NotFound => PeerTunnelConfig::default(),
             Err(error) => return Err(error.into()),
         };
-        let target = self.peer_addr(workspace.host_device_id, overrides).await?;
+        let target = self.peer_addr(host, overrides).await?;
         let tunnel = if target.relays.is_empty() && target.direct.is_empty() {
             None
         } else {
             Some(self.client_tunnel(&target).await?)
         };
+        let thread = self.scope(scope)?;
+        let snapshot = thread.reader().snapshot().await?;
+        let metadata = thread
+            .reader()
+            .get(&snapshot, octoii_core::schema::META)
+            .await?
+            .ok_or(Error::InvalidService("thread metadata is missing"))?;
+        let metadata: octoii_core::schema::ThreadMeta =
+            octoii_core::schema::decode(metadata.as_ref())?;
+        let identity = ExecTarget::new(scope, workspace.id.clone(), metadata.mode)?;
         Ok(RemoteWorkspace {
-            workspace: workspace.id.clone(),
+            identity,
+            signer: self.sync_signer(),
             target,
             tunnel,
             authorizer: self.tunnel_authorizer()?,
@@ -263,20 +278,18 @@ impl LocalProfile {
             return Err(Error::MissingPeerAddress(hex::encode(device.0)));
         }
         let tunnel = self.client_tunnel(&target).await?;
-        let client = HubClient::tunnel(tunnel.clone(), target);
-        if let Some(session) = client.tunnel_session().await? {
-            let latest = self.signed_catalog_roster()?;
-            let allowed = require_member(&latest, self.device_id())
-                .and_then(|()| require_member(&latest, device));
-            if allowed.is_err() {
-                tunnel.disconnect(session.peer());
-            }
-            allowed?;
-            if let Some(paths) = &self.tunnel.paths {
-                paths.watch(session.peer(), session.watch_path());
-            }
-        }
-        self.sync(&client).await
+        Box::pin(crate::peer_sync::sync_peer(
+            self,
+            &tunnel,
+            target,
+            SyncScopes::All,
+            |session| {
+                if let Some(paths) = &self.tunnel.paths {
+                    paths.watch(session.peer(), session.watch_path());
+                }
+            },
+        ))
+        .await
     }
 
     async fn peer_addr(&self, id: DeviceId, config: PeerTunnelConfig) -> Result<PeerAddr> {
@@ -305,20 +318,48 @@ impl LocalProfile {
         })
     }
 
-    pub fn require_workspace_host(&self, workspace: &WorkspaceSpec) -> Result<()> {
-        if workspace.host_device_id == self.device_id() {
+    fn require_workspace_host<'a>(
+        &self,
+        workspace: &'a WorkspaceSpec,
+    ) -> Result<(DeviceId, &'a HostCheckout)> {
+        let (host, checkout) = workspace
+            .select_checkout(self.device_id())
+            .ok_or(Error::InvalidWorkspace)?;
+        if host == self.device_id() {
             return Err(Error::LocalWorkspace(workspace.id.clone()));
         }
         let roster = self.signed_catalog_roster()?;
         require_member(&roster, self.device_id())?;
-        require_member(&roster, workspace.host_device_id)
-            .map_err(|_| Error::UnauthorizedWorkspaceHost(hex::encode(workspace.host_device_id.0)))
+        require_member(&roster, host)
+            .map_err(|_| Error::UnauthorizedWorkspaceHost(hex::encode(host.0)))?;
+        Ok((host, checkout))
     }
 }
 
 impl RemoteWorkspace {
     pub fn configured(&self) -> bool {
         self.tunnel.is_some()
+    }
+
+    /// Publish the current verified scope directly to the registered execution
+    /// host so it can verify the same lease before dispatch.
+    pub(crate) async fn sync_scope(&self, profile: &LocalProfile) -> Result<()> {
+        let tunnel = self.tunnel.as_ref().ok_or(SandboxError::Unsupported(
+            "workspace host has no tunnel addresses",
+        ))?;
+        self.authorize(tunnel)?;
+        Box::pin(crate::peer_sync::sync_peer(
+            profile,
+            tunnel,
+            self.target.clone(),
+            SyncScopes::One(self.identity.scope()),
+            |session| {
+                if let Some(paths) = self.paths.upgrade() {
+                    paths.watch(session.peer(), session.watch_path());
+                }
+            },
+        ))
+        .await
     }
 
     pub async fn connect(&self) -> siphon_sandbox::Result<RemoteExecutor> {
@@ -332,8 +373,13 @@ impl RemoteWorkspace {
         {
             return Ok(client.clone());
         }
-        let client =
-            RemoteExecutor::connect_tunnel(tunnel, self.target.clone(), &self.workspace).await?;
+        let client = RemoteExecutor::connect_tunnel(
+            tunnel,
+            self.target.clone(),
+            self.identity.clone(),
+            self.signer.clone(),
+        )
+        .await?;
         self.authorize(tunnel)?;
         if let Some(paths) = self.paths.upgrade() {
             paths.watch(self.target.peer, client.session().watch_path());
@@ -380,8 +426,8 @@ fn binding_path(directory: &Path, workspace: &str) -> PathBuf {
     directory.join(blake3::hash(workspace.as_bytes()).to_hex().as_str())
 }
 
-pub fn remote_workspace_root(workspace: &WorkspaceSpec) -> Result<PathBuf> {
-    let path = PathBuf::from(&workspace.root_path);
+pub fn remote_workspace_root(checkout: &HostCheckout) -> Result<PathBuf> {
+    let path = PathBuf::from(&checkout.root_path);
     if !path.is_absolute()
         || path == Path::new("/")
         || path

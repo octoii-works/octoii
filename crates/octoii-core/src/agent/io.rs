@@ -1,8 +1,8 @@
 use bytes::Bytes;
-use siphon_db::{KeyRange, Scope, ScopeReader, ScopeSnapshot, ScopeTx, WorkPool};
+use siphon_db::{KeyRange, Scope, ScopeSnapshot, ScopeTx, WorkPool};
 use siphon_durable::{
-    Clock, DurableEngine, DurableError, EffectRunner, ReadScopeCx, RoutedSignal, SignalId,
-    SignalReceipt, enqueue_signal, post_detached_signal,
+    Clock, DetachedScope, DurableEngine, DurableError, DurableReader, EffectRunner, ReadScopeCx,
+    RoutedSignal, SignalId, SignalReceipt, enqueue_signal, post_detached_signal,
 };
 use siphon_store::{
     AuthVerifier, ChunkStore, DeviceId, Durability, HlcTimestamp, RefStore, ScopeKeyResolver,
@@ -12,18 +12,11 @@ use super::{AgentError, AgentMachine, INBOX_TOPIC, InboxItem, LOCAL_INBOX_TOPIC,
 use crate::schema::{INBOX, decode, encode, inbox_key};
 
 /// Publish an offline proposal even when the canonical head has another device's lease.
-pub async fn submit_inbox<C, R, A, K, W>(
-    scope: &Scope<C, R, A, K, W>,
+pub async fn submit_inbox(
+    scope: &impl DetachedScope,
     mut at: HlcTimestamp,
     item: &InboxItem,
-) -> Result<Bytes, AgentError>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
+) -> Result<Bytes, AgentError> {
     loop {
         let mut tx = scope.begin_non_fenced().await?;
         let key = stage_inbox(&mut tx, &mut at, scope.writer(), item)?;
@@ -34,7 +27,7 @@ where
                 Err(error) => return Err(error.into()),
             }
         } else {
-            scope.commit(tx, at, Durability::FullSync).await
+            scope.commit(tx, at).await
         };
         match published {
             Ok(_) => return Ok(key),
@@ -45,18 +38,11 @@ where
 }
 
 /// Write a detached inbox proposal using a cached foreign lease, without a canonical write.
-pub async fn propose_inbox<C, R, A, K, W>(
-    mirror: &Scope<C, R, A, K, W>,
+pub async fn propose_inbox(
+    mirror: &impl DetachedScope,
     mut at: HlcTimestamp,
     item: &InboxItem,
-) -> Result<Option<Bytes>, AgentError>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
+) -> Result<Option<Bytes>, AgentError> {
     loop {
         let mut tx = mirror.begin_non_fenced().await?;
         if !has_foreign_lease(&tx, mirror.writer()) {
@@ -71,18 +57,11 @@ where
     }
 }
 
-async fn post_offline<C, R, A, K, W>(
-    scope: &Scope<C, R, A, K, W>,
+async fn post_offline(
+    scope: &impl DetachedScope,
     at: HlcTimestamp,
     item: &InboxItem,
-) -> Result<(), DurableError>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
+) -> Result<(), DurableError> {
     let invalid = |error: AgentError| siphon_durable::HandlerError::new(error.to_string());
     let signal = if let InboxItem::Signal(signal) = item {
         signal.routed(scope.id()).map_err(invalid)?
@@ -259,16 +238,10 @@ pub fn inbox_signal(scope: siphon_store::ScopeId, key: Bytes) -> RoutedSignal {
     }
 }
 
-pub async fn read_timeline<C, R, A, K>(
-    scope: &ScopeReader<C, R, A, K>,
+pub async fn read_timeline(
+    scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
-) -> Result<Vec<(u64, ThreadEvent)>, AgentError>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-{
+) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
     ReadScopeCx::at(scope, snapshot)
         .read_events_since(0)
         .await

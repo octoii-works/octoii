@@ -4,9 +4,9 @@ use octoii_core::agent::ToolWait;
 use octoii_core::agent::{WatchDirective, WatchRecord, WatchTrigger};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    extension::{LocalFuture, Tool, ToolAudience},
-    permissions::Effect,
+    declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
+    extension::{LocalFuture, Tool},
+    permissions::{Effect, ToolAccess},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,8 +21,9 @@ pub(crate) struct WatchTool(pub(crate) Rc<dyn Fn() -> u64>);
 impl Tool for WatchTool {
     fn declaration(&self) -> ToolDeclaration {
         native(
-            "watch",
-            Exposure::Both,
+            "schedule.watch",
+            ToolExposure::Platform,
+            ToolInvocation::Both,
             "Suspend for a durable timer, GitHub pull request check, or webhook.",
             variants(vec![
                 action(
@@ -44,8 +45,8 @@ impl Tool for WatchTool {
             ]),
         )
     }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::Root
+    fn access(&self) -> ToolAccess {
+        ToolAccess::Root
     }
     fn effect(&self, _: &Value) -> std::result::Result<Effect, String> {
         Ok(Effect::Calls)

@@ -3,15 +3,22 @@ use crate::{Error, Result};
 use bytes::Bytes;
 use octoii_core::index::{SearchIndex, SearchScope};
 use octoii_core::{
+    advisory::{ADVISORIES, Advisory},
     agent::{
         AgentPhase, AgentState, ApprovalRequest, INBOX_TOPIC, InboxItem, QueuedMessage,
         QueuedMessageAction, ThreadEvent, UserMessage, WatchRecord,
     },
     catalog::{
-        DEVICES, DeviceProfile, MCP, McpConfig, PREFS, Preferences, THREADS, ThreadSummary,
-        WORKSPACES, WorkspaceSpec, mcp_key, thread_key, workspace_key,
+        DEVICES, DeviceProfile, HARNESS_INSTANCES, HarnessInstanceDescriptor, MCP, McpConfig,
+        PREFS, Preferences, THREADS, ThreadSummary, WORKSPACES, WorkspaceSpec, mcp_key, thread_key,
+        workspace_key,
     },
-    schema::{EVENTS, INBOX, META, STATE, ThreadMeta, WatchId, artifact_key, decode, view_key},
+    driver::ProviderHandleChain,
+    handoff::Handoff,
+    schema::{
+        EVENTS, HANDOFF, INBOX, META, PROVIDER_HANDLE_CHAIN, STATE, ThreadMeta, WatchId,
+        artifact_key, decode, view_key,
+    },
     secrets::{SECRETS, secret_key},
     view::{ArtifactManifest, DurableView},
 };
@@ -38,6 +45,8 @@ pub struct CatalogProjection {
     /// Devices currently authorized by the catalog's Siphon roster.
     pub paired_devices: BTreeSet<DeviceId>,
     pub workspaces: BTreeMap<String, WorkspaceSpec>,
+    pub harness_instances: BTreeMap<String, HarnessInstanceDescriptor>,
+    pub advisories: BTreeMap<String, Advisory>,
     pub peer_paths: BTreeMap<String, PeerPath>,
     pub secret_names: BTreeSet<String>,
     pub mcp_servers: BTreeMap<String, McpConfig>,
@@ -60,6 +69,9 @@ pub struct PeerPath {
 #[derive(Clone, Default)]
 pub struct ThreadProjection {
     pub meta: Option<ThreadMeta>,
+    pub handoff: Option<Arc<Handoff>>,
+    pub provider_handles: Option<Arc<ProviderHandleChain>>,
+    pub advisories: Arc<BTreeMap<String, Advisory>>,
     pub phase: AgentPhase,
     pub pending_approval: Option<ApprovalRequest>,
     pub queued_messages: Arc<Vec<QueuedMessage>>,
@@ -490,9 +502,16 @@ fn catalog_index() -> SearchIndex {
 
 pub(crate) fn catalog_key(key: &[u8]) -> bool {
     key == PREFS
-        || [THREADS, DEVICES, WORKSPACES, MCP]
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
+        || [
+            THREADS,
+            DEVICES,
+            WORKSPACES,
+            MCP,
+            HARNESS_INSTANCES,
+            ADVISORIES,
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 fn split_diff(diff: &KeyDiff) -> (&[u8], Option<&[u8]>) {
@@ -509,6 +528,12 @@ impl CatalogProjection {
         keys.extend(self.workspaces.keys().map(|id| workspace_key(id)));
         keys.extend(self.devices.keys().map(|id| prefix_key(DEVICES, id)));
         keys.extend(self.mcp_servers.keys().map(|name| mcp_key(name)));
+        keys.extend(
+            self.harness_instances
+                .keys()
+                .map(|id| prefix_key(HARNESS_INSTANCES, id)),
+        );
+        keys.extend(self.advisories.keys().map(|id| prefix_key(ADVISORIES, id)));
         keys
     }
 
@@ -523,6 +548,10 @@ impl CatalogProjection {
                 change_record(&mut self.devices, id, value)?;
             } else if let Some(id) = key.strip_prefix(WORKSPACES) {
                 change_record(&mut self.workspaces, id, value)?;
+            } else if let Some(id) = key.strip_prefix(HARNESS_INSTANCES) {
+                change_record(&mut self.harness_instances, id, value)?;
+            } else if let Some(id) = key.strip_prefix(ADVISORIES) {
+                change_record(&mut self.advisories, id, value)?;
             } else if let Some(name) = key.strip_prefix(MCP) {
                 let name = str::from_utf8(name)
                     .map_err(|_| Error::InvalidService("MCP name is not UTF-8"))?;
@@ -560,21 +589,27 @@ fn change_record<T: serde::de::DeserializeOwned>(
 
 enum ThreadKey<'a> {
     Meta,
+    Handoff,
+    ProviderHandleChain,
     State,
     Inbox(&'a [u8]),
     Event(u64),
     View(&'a [u8]),
     Artifact(&'a [u8]),
+    Advisory(&'a [u8]),
 }
 
 impl<'a> ThreadKey<'a> {
     fn parse(key: &'a [u8]) -> Option<Self> {
         Some(match key {
             META => ThreadKey::Meta,
+            HANDOFF => ThreadKey::Handoff,
+            PROVIDER_HANDLE_CHAIN => ThreadKey::ProviderHandleChain,
             STATE => ThreadKey::State,
             _ if key.starts_with(INBOX) => ThreadKey::Inbox(key),
             _ if key.starts_with(VIEWS) => ThreadKey::View(&key[VIEWS.len()..]),
             _ if key.starts_with(ARTIFACTS) => ThreadKey::Artifact(&key[ARTIFACTS.len()..]),
+            _ if key.starts_with(ADVISORIES) => ThreadKey::Advisory(&key[ADVISORIES.len()..]),
             _ => ThreadKey::Event(u64::from_be_bytes(
                 key.strip_prefix(EVENTS)?.try_into().ok()?,
             )),
@@ -599,10 +634,13 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
 
 impl ThreadProjection {
     fn record_keys(&self) -> Vec<Bytes> {
-        let mut keys = vec![Bytes::from_static(META), Bytes::from_static(STATE)];
+        let mut keys = [META, HANDOFF, PROVIDER_HANDLE_CHAIN, STATE]
+            .map(Bytes::from_static)
+            .to_vec();
         keys.extend(self.message_inputs.inbox.keys().cloned());
         keys.extend(self.views.keys().map(|id| view_key(id)));
         keys.extend(self.artifacts.keys().map(|id| artifact_key(id)));
+        keys.extend(self.advisories.keys().map(|id| prefix_key(ADVISORIES, id)));
         keys
     }
 
@@ -688,6 +726,15 @@ impl ThreadProjection {
         for (key, value) in records {
             match key {
                 ThreadKey::Meta => self.meta = value.map(decode).transpose()?,
+                ThreadKey::Handoff => {
+                    self.handoff = value.map(decode).transpose()?.map(Arc::new);
+                }
+                ThreadKey::ProviderHandleChain => {
+                    self.provider_handles = value.map(decode).transpose()?.map(Arc::new);
+                }
+                ThreadKey::Advisory(id) => {
+                    change_record(Arc::make_mut(&mut self.advisories), id, value)?;
+                }
                 ThreadKey::State => {
                     let state: AgentState = value.map(decode).transpose()?.unwrap_or_default();
                     if self.message_inputs.queued != *state.queued_messages() {
@@ -1087,6 +1134,7 @@ mod tests {
             thread_id: "thread".into(),
             title: "Build plan".into(),
             model: "model".into(),
+            driver_binding: octoii_core::driver::DriverBinding::OctoiiNative,
             mode: Mode::Default,
             workspace_id: Some("workspace".into()),
             parent_thread_id: None,

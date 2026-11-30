@@ -12,7 +12,8 @@ use tokio::{net::TcpListener, sync::Mutex};
 use crate::LocalProfile;
 
 use super::{
-    AUDIENCE_REQUEST, HubReply, HubRequest, new_audience, read_hub_message, write_hub_message,
+    AUDIENCE_REQUEST, HubReply, HubRequest, HubRequestOperation, new_audience, read_hub_message,
+    write_hub_message,
 };
 
 pub(crate) struct TestHub {
@@ -65,21 +66,27 @@ impl TestHub {
             return Ok(Bytes::copy_from_slice(&self.audience));
         }
         let signed = HubRequest::decode(&body)?;
-        let result = match self.scopes.get(&signed.request.scope_id) {
-            Some(scope) => {
+        let result = match (
+            self.scopes.get(&signed.request.scope_id),
+            signed.operation(),
+        ) {
+            (Some(scope), HubRequestOperation::Relay(operation)) => {
                 scope
                     .handler
                     .lock()
                     .await
                     .handle(
                         &signed.request,
-                        signed.operation(),
+                        operation,
                         self.clock.now_ms(),
                         &TestCheckpoint,
                     )
                     .await
             }
-            None => Err(StoreError::Unauthorized.into()),
+            (Some(_), HubRequestOperation::Reachability(_)) => {
+                Err(siphon_hub::HubError::GcDisabled)
+            }
+            (None, _) => Err(StoreError::Unauthorized.into()),
         };
         HubReply::encode(signed.request.nonce, result)
     }

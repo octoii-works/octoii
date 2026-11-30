@@ -1,14 +1,14 @@
 //! Product capabilities are composed here without concrete extension dependencies.
 use crate::{
-    agent::{Invocation, ToolEffectInput, ToolEffectOutput},
-    declarations::{Exposure, ToolDeclaration},
-    permissions::{Bounds, Effect, Grants, Mode, Writes, weigh},
+    agent::{ToolEffectInput, ToolEffectOutput},
+    declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation},
+    permissions::{Effect, Mode, ToolAccess, Writes},
     schema::Audience,
 };
 use octoii_ai::models::Provider;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -17,30 +17,26 @@ use std::{
 
 pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + 'a>>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ToolAudience {
-    All,
-    Working,
-    Root,
-}
-impl ToolAudience {
-    pub fn admits(self, audience: Audience) -> bool {
-        match self {
-            Self::All => true,
-            Self::Working => audience != Audience::Explorer,
-            Self::Root => audience == Audience::Root,
-        }
-    }
-}
+const SYSTEM_NAMESPACES: &[&str] = &[
+    "thread",
+    "memory",
+    "view",
+    "artifact",
+    "schedule",
+    "secret",
+    "workspace",
+    "mcp",
+    "fs",
+    "shell",
+    "web",
+    "execute",
+];
 
 pub trait Tool {
     fn declaration(&self) -> ToolDeclaration;
     fn effect(&self, arguments: &Value) -> Result<Effect, String>;
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::Working
-    }
-    fn exposure(&self) -> Exposure {
-        self.declaration().exposure
+    fn access(&self) -> ToolAccess {
+        ToolAccess::Working
     }
     fn exec<'a>(
         &'a self,
@@ -59,8 +55,8 @@ pub struct Section {
     pub name: String,
     pub text: String,
 }
-pub trait Teller {
-    fn tell<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>>;
+pub trait ContextContributor {
+    fn contribute<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>>;
 }
 pub trait WorkspacePreparer {
     fn prepare<'a>(&'a self, thread: &'a str, workspace: &'a Path) -> LocalFuture<'a, PathBuf>;
@@ -75,40 +71,212 @@ pub trait Extension {
     fn name(&self) -> &str;
     fn title(&self) -> &str;
     fn description(&self) -> &str;
-    fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String>;
+    fn build(self: Box<Self>, registrar: &mut ExtensionRegistrar<'_>) -> Result<(), String>;
+}
+
+pub fn validate_extension_id(id: &str) -> Result<(), String> {
+    if !valid_segment(id)
+        || SYSTEM_NAMESPACES
+            .iter()
+            .any(|name| id.eq_ignore_ascii_case(name))
+    {
+        return Err(format!("invalid or reserved extension ID {id:?}"));
+    }
+    Ok(())
+}
+
+fn valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !matches!(segment, "__proto__" | "prototype" | "constructor")
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub struct RegisteredTool {
+    declaration: ToolDeclaration,
+    access: ToolAccess,
+    tool: Rc<dyn Tool>,
+}
+
+impl RegisteredTool {
+    pub fn declaration(&self) -> &ToolDeclaration {
+        &self.declaration
+    }
+
+    pub fn access(&self) -> ToolAccess {
+        self.access
+    }
+
+    pub fn effect(&self, arguments: &Value) -> Result<Effect, String> {
+        self.tool.effect(arguments)
+    }
+}
+
+pub struct ExtensionRegistrar<'a> {
+    id: &'a str,
+    registrar: &'a mut Registrar,
+}
+
+impl ExtensionRegistrar<'_> {
+    pub fn tool(&mut self, tool: Rc<dyn Tool>) -> Result<(), String> {
+        let declaration = tool.declaration();
+        let Some((namespace, operation)) = declaration.name.split_once('.') else {
+            return Err(format!("expected tool path {}.<operation>", self.id));
+        };
+        if namespace != self.id || !valid_segment(operation) {
+            return Err(format!(
+                "invalid tool path {} for extension {}",
+                declaration.name, self.id
+            ));
+        }
+        if declaration.exposure != ToolExposure::Platform
+            || declaration.invocation != ToolInvocation::Script
+        {
+            return Err(format!(
+                "extension tool {} requires platform CodeMode exposure",
+                declaration.name
+            ));
+        }
+        self.registrar.register_tool(declaration, tool)
+    }
+
+    pub fn context_contributor(&mut self, contributor: Rc<dyn ContextContributor>) {
+        self.registrar.context_contributor(contributor);
+    }
+
+    pub fn provider(&mut self, provider: Provider) -> Result<(), String> {
+        self.registrar.provider(provider)
+    }
+
+    pub fn workspace_preparer(&mut self, preparer: Rc<dyn WorkspacePreparer>) {
+        self.registrar.workspace_preparer(preparer);
+    }
+
+    pub fn on_thread_deleted(&mut self, cleanup: Rc<dyn ThreadCleanup>) {
+        self.registrar.on_thread_deleted(cleanup);
+    }
+
+    pub fn on_session_closed(&mut self, cleanup: Rc<dyn SessionCleanup>) {
+        self.registrar.on_session_closed(cleanup);
+    }
 }
 
 #[derive(Default)]
 pub struct Registrar {
-    pub tools: BTreeMap<String, Rc<dyn Tool>>,
-    pub tellers: Vec<Rc<dyn Teller>>,
+    tools: BTreeMap<String, Rc<RegisteredTool>>,
+    extensions: BTreeSet<String>,
+    context_contributors: Vec<Rc<dyn ContextContributor>>,
     pub providers: Vec<Provider>,
     pub workspace_preparers: Vec<Rc<dyn WorkspacePreparer>>,
     pub on_thread_deleted: Vec<Rc<dyn ThreadCleanup>>,
     on_session_closed: Vec<Rc<dyn SessionCleanup>>,
 }
 impl Registrar {
-    pub fn tool(&mut self, tool: Rc<dyn Tool>) -> Result<(), String> {
-        let name = tool.declaration().name;
-        if self.tools.contains_key(&name) {
-            return Err(format!("duplicate tool {name}"));
+    pub fn extension(&mut self, extension: Box<dyn Extension>) -> Result<(), String> {
+        let id = extension.name().to_owned();
+        validate_extension_id(&id)?;
+        if self.extensions.contains(&id) {
+            return Err(format!("duplicate extension ID {id}"));
         }
-        self.tools.insert(name, tool);
+        let mut pending = Self::default();
+        extension.build(&mut ExtensionRegistrar {
+            id: &id,
+            registrar: &mut pending,
+        })?;
+        for name in pending.tools.keys() {
+            self.check_tool_path(name)?;
+        }
+        for provider in &pending.providers {
+            self.check_provider_id(&provider.id)?;
+        }
+        self.extensions.insert(id);
+        self.tools.append(&mut pending.tools);
+        self.context_contributors
+            .append(&mut pending.context_contributors);
+        self.providers.append(&mut pending.providers);
+        self.workspace_preparers
+            .append(&mut pending.workspace_preparers);
+        self.on_thread_deleted
+            .append(&mut pending.on_thread_deleted);
+        self.on_session_closed
+            .append(&mut pending.on_session_closed);
         Ok(())
     }
-    /// Script-visible declarations from the registered catalog for this audience.
-    pub fn tool_declarations(&self, audience: Audience) -> Vec<ToolDeclaration> {
+
+    pub fn system_tool(&mut self, tool: Rc<dyn Tool>) -> Result<(), String> {
+        let declaration = tool.declaration();
+        let name = declaration.name.as_str();
+        let namespace = name.split('.').next().unwrap_or_default();
+        if !SYSTEM_NAMESPACES.contains(&namespace)
+            || namespace == "mcp"
+            || !name.split('.').all(valid_segment)
+            || namespace == "execute"
+                && (name != "execute" || declaration.invocation != ToolInvocation::Direct)
+        {
+            return Err(format!("invalid system tool path {name}"));
+        }
+        if matches!(namespace, "fs" | "shell" | "web")
+            != (declaration.exposure == ToolExposure::NativeDefault)
+        {
+            return Err(format!("invalid exposure for system tool {name}"));
+        }
+        self.register_tool(declaration, tool)
+    }
+
+    fn register_tool(
+        &mut self,
+        declaration: ToolDeclaration,
+        tool: Rc<dyn Tool>,
+    ) -> Result<(), String> {
+        self.check_tool_path(&declaration.name)?;
+        self.tools.insert(
+            declaration.name.clone(),
+            Rc::new(RegisteredTool {
+                declaration,
+                access: tool.access(),
+                tool,
+            }),
+        );
+        Ok(())
+    }
+
+    fn check_tool_path(&self, name: &str) -> Result<(), String> {
+        let prefix = format!("{name}.");
+        let has_child = self
+            .tools
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(child, _)| child.starts_with(&prefix));
+        if has_child
+            || self.tools.contains_key(name)
+            || name
+                .match_indices('.')
+                .any(|(at, _)| self.tools.contains_key(&name[..at]))
+        {
+            return Err(format!(
+                "tool path {name} collides with an existing registration"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = &Rc<RegisteredTool>> {
+        self.tools.values()
+    }
+
+    pub fn tool_declarations(
+        &self,
+        caller: ToolCaller,
+        audience: Audience,
+    ) -> impl Iterator<Item = &ToolDeclaration> {
         self.tools
             .values()
-            .filter(|tool| tool.audience().admits(audience))
-            .filter_map(|tool| {
-                let exposure = tool.exposure();
-                (exposure != Exposure::Direct).then(|| ToolDeclaration {
-                    exposure,
-                    ..tool.declaration()
-                })
+            .filter(move |tool| {
+                tool.access.admits(audience) && tool.declaration.exposure.admits(caller)
             })
-            .collect()
+            .map(|tool| &tool.declaration)
     }
     /// Admit a scheduled effect against the local catalog before executing it.
     pub fn tool_for(&self, input: &ToolEffectInput) -> Result<&dyn Tool, String> {
@@ -117,42 +285,38 @@ impl Registrar {
             .tools
             .get(name)
             .ok_or_else(|| format!("unknown tool {name}"))?;
-        if !tool.audience().admits(input.audience) {
+        if !tool.access.admits(input.audience) {
             return Err(format!("{:?} cannot invoke {name}", input.audience));
         }
-        let exposure = tool.exposure();
-        if !matches!(
-            (exposure, input.invocation),
-            (Exposure::Both, _)
-                | (Exposure::Direct, Invocation::Direct)
-                | (Exposure::Script, Invocation::Script)
-        ) {
-            return Err(format!("{name} is exposed only through {exposure:?}"));
+        if !tool.declaration.exposure.admits(input.caller)
+            || !tool.declaration.invocation.permits(input.invocation)
+        {
+            return Err(format!(
+                "{name} is unavailable for this caller or invocation"
+            ));
         }
-        if input.audience == Audience::Explorer {
-            let effect = tool.effect(&input.call.arguments)?;
-            weigh(
-                &effect,
-                Mode::Default,
-                input.audience,
-                &Grants::default(),
-                &Bounds::default(),
-            )
-            .map_err(|error| error.to_string())?;
-            if input.writes != Writes::Workspace {
-                return Err("explorer audience requires a confined executor".into());
-            }
+        let effect = tool.effect(&input.call.arguments)?;
+        if !ToolAccess::permits_effect(input.audience, input.mode, &effect)
+            || (input.audience == Audience::Explorer || input.mode == Mode::Plan)
+                && input.writes != Writes::Workspace
+        {
+            return Err(format!("{name} exceeds the thread's effect authority"));
         }
-        Ok(tool.as_ref())
+        Ok(tool.tool.as_ref())
     }
-    pub fn teller(&mut self, teller: Rc<dyn Teller>) {
-        self.tellers.push(teller);
+    pub fn context_contributor(&mut self, contributor: Rc<dyn ContextContributor>) {
+        self.context_contributors.push(contributor);
     }
     pub fn provider(&mut self, provider: Provider) -> Result<(), String> {
-        if self.providers.iter().any(|p| p.id == provider.id) {
-            return Err(format!("duplicate provider {}", provider.id));
-        }
+        self.check_provider_id(&provider.id)?;
         self.providers.push(provider);
+        Ok(())
+    }
+
+    fn check_provider_id(&self, id: &str) -> Result<(), String> {
+        if self.providers.iter().any(|provider| provider.id == id) {
+            return Err(format!("duplicate provider {id}"));
+        }
         Ok(())
     }
     pub fn workspace_preparer(&mut self, preparer: Rc<dyn WorkspacePreparer>) {
@@ -166,8 +330,8 @@ impl Registrar {
     }
     pub async fn context(&self, context: &Context<'_>) -> Result<String, String> {
         let mut sections = Vec::new();
-        for teller in &self.tellers {
-            sections.extend(teller.tell(context).await?);
+        for contributor in &self.context_contributors {
+            sections.extend(contributor.contribute(context).await?);
         }
         sections.sort_by_key(|section| section.order);
         Ok(sections
@@ -209,22 +373,28 @@ mod tests {
     use std::cell::Cell;
     struct Probe {
         deleted: Rc<Cell<usize>>,
+        id: &'static str,
+        path: &'static str,
+        exposure: ToolExposure,
+        effect: Effect,
     }
     impl Tool for Probe {
         fn declaration(&self) -> ToolDeclaration {
             ToolDeclaration {
-                name: "probe".into(),
+                name: self.path.into(),
                 description: "read-only probe".into(),
                 input_schema: json!({"type":"object"}),
-                exposure: Exposure::Both,
+                output_schema: json!({}),
+                exposure: self.exposure,
+                invocation: ToolInvocation::Script,
                 source: ToolSource::Native,
             }
         }
         fn effect(&self, _: &Value) -> Result<Effect, String> {
-            Ok(Effect::Reads)
+            Ok(self.effect.clone())
         }
-        fn audience(&self) -> ToolAudience {
-            ToolAudience::All
+        fn access(&self) -> ToolAccess {
+            ToolAccess::All
         }
         fn exec<'a>(
             &'a self,
@@ -234,8 +404,8 @@ mod tests {
             Box::pin(async { Ok(ToolEffectOutput::default()) })
         }
     }
-    impl Teller for Probe {
-        fn tell<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
+    impl ContextContributor for Probe {
+        fn contribute<'a>(&'a self, _: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
             Box::pin(async {
                 Ok(vec![
                     Section {
@@ -267,7 +437,7 @@ mod tests {
     }
     impl Extension for Probe {
         fn name(&self) -> &str {
-            "probe"
+            self.id
         }
         fn title(&self) -> &str {
             "Probe"
@@ -275,10 +445,10 @@ mod tests {
         fn description(&self) -> &str {
             "Extension contract probe"
         }
-        fn build(self: Box<Self>, registrar: &mut Registrar) -> Result<(), String> {
+        fn build(self: Box<Self>, registrar: &mut ExtensionRegistrar<'_>) -> Result<(), String> {
             let probe = Rc::new(*self);
             registrar.tool(probe.clone())?;
-            registrar.teller(probe.clone());
+            registrar.context_contributor(probe.clone());
             registrar.workspace_preparer(probe.clone());
             registrar.on_thread_deleted(probe);
             let mut provider = Provider::of(std::sync::Arc::new(octoii_ai::drivers::OPENAI));
@@ -287,15 +457,108 @@ mod tests {
             registrar.provider(provider)
         }
     }
+
+    fn probe(path: &'static str) -> Probe {
+        Probe {
+            deleted: Rc::default(),
+            id: "probe",
+            path,
+            exposure: ToolExposure::Platform,
+            effect: Effect::Reads,
+        }
+    }
+
+    #[test]
+    fn extension_registrations_cannot_claim_a_reserved_or_unowned_path() {
+        for id in SYSTEM_NAMESPACES {
+            assert!(validate_extension_id(id).is_err(), "{id}");
+        }
+        for path in [
+            "thread.read",
+            "other.read",
+            "probe",
+            "probe.get.receipt",
+            "probe.__proto__",
+        ] {
+            let mut registrar = Registrar::default();
+            assert!(
+                registrar.extension(Box::new(probe(path))).is_err(),
+                "{path}"
+            );
+            assert!(registrar.tools().next().is_none());
+        }
+        let mut registrar = Registrar::default();
+        registrar.extension(Box::new(probe("probe.read"))).unwrap();
+        assert!(registrar.extension(Box::new(probe("probe.read"))).is_err());
+        assert_eq!(registrar.tools().count(), 1);
+        assert!(
+            registrar
+                .extension(Box::new(Probe {
+                    id: "other",
+                    ..probe("other.read")
+                }))
+                .is_err()
+        );
+        assert_eq!(registrar.tools().count(), 1);
+        registrar.system_tool(Rc::new(probe("view.list"))).unwrap();
+        assert!(registrar.system_tool(Rc::new(probe("view"))).is_err());
+        assert!(
+            registrar
+                .system_tool(Rc::new(probe("view.list.extra")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exposure_and_mode_are_revalidated_at_effect_dispatch() {
+        use crate::{agent::Invocation, llm::ToolCall, routing::DeviceSelector};
+
+        let mut registrar = Registrar::default();
+        registrar
+            .system_tool(Rc::new(Probe {
+                exposure: ToolExposure::NativeDefault,
+                effect: Effect::Calls,
+                ..probe("fs.edit")
+            }))
+            .unwrap();
+        assert_eq!(
+            registrar
+                .tool_declarations(ToolCaller::ExternalHarness, Audience::Root)
+                .count(),
+            0
+        );
+        let mut input = ToolEffectInput {
+            call: ToolCall {
+                id: "edit".into(),
+                name: "fs.edit".into(),
+                arguments: json!({}),
+            },
+            selector: DeviceSelector::Local,
+            caller: ToolCaller::ExternalHarness,
+            invocation: Invocation::Script,
+            writes: Writes::Workspace,
+            mode: Mode::Default,
+            managed_approval: None,
+            audience: Audience::Root,
+            workspace_id: None,
+        };
+        assert!(registrar.tool_for(&input).is_err());
+        input.caller = ToolCaller::OctoiiNative;
+        assert!(registrar.tool_for(&input).is_ok());
+        input.mode = Mode::Plan;
+        assert!(registrar.tool_for(&input).is_err());
+    }
+
     #[tokio::test]
-    async fn extensions_compose_tools_tellers_custom_providers_preparation_and_cleanup() {
+    async fn extensions_compose_tools_context_custom_providers_preparation_and_cleanup() {
         let deleted = Rc::new(Cell::new(0));
         let mut registrar = Registrar::default();
-        Box::new(Probe {
-            deleted: Rc::clone(&deleted),
-        })
-        .build(&mut registrar)
-        .unwrap();
+        registrar
+            .extension(Box::new(Probe {
+                deleted: Rc::clone(&deleted),
+                ..probe("probe.read")
+            }))
+            .unwrap();
         let context = registrar
             .context(&Context {
                 thread_id: "thread",
@@ -318,13 +581,14 @@ mod tests {
         );
         assert!(
             registrar
-                .tool(Rc::new(Probe {
-                    deleted: Rc::clone(&deleted)
+                .extension(Box::new(Probe {
+                    deleted: Rc::clone(&deleted),
+                    ..probe("probe.read")
                 }))
                 .is_err()
         );
         registrar.thread_deleted("thread").await.unwrap();
         assert_eq!(deleted.get(), 1);
-        assert_eq!(registrar.tools.len(), 1);
+        assert_eq!(registrar.tools().count(), 1);
     }
 }
