@@ -30,6 +30,8 @@ Guide external agents to `octoii_execute` for Octoii capabilities outside the Ha
 
 Allowing the outer `octoii_execute` call only starts the sandbox. At each QuickJS-NG host-call yield, `octoii-daemon` intercepts each `tools.*` invocation before the effect can run. It evaluates the exact `Effect` and `ToolAccess` and requires a verified `SignedApproval` whenever the effect policy calls for approval. This applies separately to every member of a batch. An approval binds the specific invocation and its authority.
 
+When multiple parallel calls in one `SettledBatch` require approval, group the pending requests into one `SecuritySurface` card. Each row shows its own exact action summary and supports approval, denial or a permanent grant where policy permits it. A single **Approve all** action grants one-time approval to the pending items shown on the card. The host verifies a separate `SignedApproval` for each approved call against its exact action and authority before dispatch. A permanent grant affects future policy and leaves the current invocation's signature requirement intact.
+
 While awaiting approval or a short asynchronous result, send rate-limited MCP `notifications/progress` heartbeats with the active request's `progressToken` and increasing progress values. Stop on completion or cancellation. The token comes from the client. Progress can extend the idle timeout on clients that support it. Enforce an absolute request deadline independently and hand off longer work through durable settlement. [MCP progress](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/progress) · [MCP timeouts](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#timeouts)
 
 ### Result size
@@ -76,19 +78,23 @@ The kernel owns exactly seven syscall families. Group operations by the durable 
 
 | Family | Kernel authority |
 | --- | --- |
-| `thread` | Send, delegate, handoff, wait, cancel, fork, profiles and durable output. Use the shared [Handoff contract](HARNESS.md#handoff) for cross-thread delegation and driver continuation. |
-| `memory` | Long-term `Memory` Scope, transactional thread and project scratchpads, and `search_all` across authorized threads, memory and artifacts using local Trigram/GCS indexes. |
-| `view` | Durable views, inline HTML, `send_to_user`, interactive questions and plan presentation. |
+| `thread` | Send, delegate, handoff, wait, cancel, fork and durable output. `thread.search` searches full text across authorized thread histories. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. Use the shared [Handoff contract](HARNESS.md#handoff) for cross-thread delegation and driver continuation. |
+| `memory` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
+| `view` | Durable canvas and non-blocking presentation for Diff, File, inline HTML, Plan and `send_to_user`. |
 | `artifact` | Immutable content in FastCDC-chunked blobs addressed by `BlobCap`. Record artifact identity and metadata separately from the content. |
 | `schedule` | One-shot alarms, cron, heartbeat, watch and signature-verified, deduplicated webhooks. |
 | `secret` | `request` and `list_refs` at the host-owned `SecuritySurface` and zero-plaintext agent boundary. |
-| `workspace` | Registered workspace discovery, ownership, worktrees and asynchronous checkpoints backed by hidden Git refs. |
+| `workspace` | Registered workspace discovery, ownership, worktrees and asynchronous checkpoints backed by hidden Git refs. `workspace.hosts` discovers paired hosts visible to the caller. |
+
+Authorize `thread.search` under `thread:read` for each searched thread. `memory:read` authorizes memory and permitted scratchpads, including thread-scoped scratchpads. It confers no transcript access. `thread:read` confers no memory access. Filter both queries and returned records by their respective grants.
 
 - `thread.send` accepts `artifact_ids` as native attachments for images, PDFs and reports. Check source visibility and destination authority, then commit the references with the message so attachments sync across devices and load on demand.
 - `view.send_to_user` presents a draft or preview immediately during the current turn. Associate the presentation with that turn. The final response can refer to the delivered item without repeating it.
 - `workspace.list` and `workspace.read` use one registration model for local, Remote-SSH and `octoii-tunnel` paired hosts. `workspace.register` commits a registration on the owning host after authorization and local path validation. A synced descriptor carries discovery metadata and requires a separate grant for execution.
 
 First-party and community integrations are first-class user-space extensions. `pr`, `ci`, `issue`, `ssh`, `preview`, `device`, `notify`, `picker`, `share`, `capture`, `audio`, `location`, `usage` and third-party MCP or service tools all attach through the same `Extension`, `Registrar` and `extension.toml` contract. First-party packages use the same manifest, effect declarations and authorization checks. Register only the packages supported and enabled on that host. Cloud and iOS builds omit dependencies for extensions they do not select. Native OS extensions call Octara modules through explicit grants. The preview extension uses `octara-webview` and the bounded `preview.snapshot` contract. A managed MCP service is configured once and exposed through caller-specific policy.
+
+The flat extension namespace is `tools.<ext_id>.<op>` for every first-party and community package, including tools from managed MCP services. `Registrar` reserves `thread`, `memory`, `view`, `artifact`, `schedule`, `secret`, `workspace`, `mcp`, `fs`, `shell` and `web` as system names. Reject extension IDs that use a reserved name and reject registrations that collide with an existing tool path. Reserving a name adds no kernel syscall family.
 
 ### Agentless SSH tools
 
@@ -108,11 +114,13 @@ Use the host's `ssh-agent` or resolve a typed `SecretRef` from `Secrets` at the 
 
 ### Extension capabilities and trust levels
 
-Every `extension.toml` declares a closed `capabilities` set, such as `memory:read`, `view:write`, `storage:own`, `secrets:own` or `network:<domain>`. The granted object capabilities are the intersection of this declaration, explicit user approval and current caller and host policy. An updated manifest needs approval for any additional capability. `storage:own` and `secrets:own` resolve only within the extension's private namespace. The owning extension identity comes from the host. Cross-extension state and secret access is denied.
+Every `extension.toml` declares a closed `capabilities` set, such as `memory:read`, `view:write`, `storage:own`, `secrets:own` or `network:<domain>`. The granted object capabilities are the intersection of this declaration, explicit user approval and current caller and host policy. `storage:own` and `secrets:own` resolve only within the extension's private namespace. The owning extension identity comes from the host. Cross-extension state and secret access is denied.
+
+Record the content-addressed SHA-256 hash of each installed community package, covering its manifest and payload. Verify the hash against the locked installation record before activation. If an update requests any new capability, keep the update pending and show the capability delta in `SecuritySurface`. Activate the new package and grants only after explicit user approval. A version change cannot silently expand the grants.
 
 | Level | Execution and grant boundary |
 | --- | --- |
 | **L0** · QuickJS-NG sandbox | Construct the `octoii-script` `Host` with only the approved `tools.*` subset. Other tools are absent from the JS namespace, discovery and signatures. The VM has no ambient authority. Resource limits and per-call effect policy still apply. |
 | **L1** · External MCP or host process | Show the executable or service, network destinations and accessible paths in `SecuritySurface` at install and authorization. Refuse grants the host cannot enforce. A boundary change needs approval. Mutations and other protected operations require an `Effect` check and a verified `SignedApproval`. |
 
-Extensions present declarative data through the `view` syscall, including its question operations and the `ui.render_html` payload handled by `view.render_html`. Apply host content restrictions to HTML and expose only the declared data bindings. Extensions cannot inject code into Octara, load Rust `dylib` UI plugins or draw into, restyle or impersonate `SecuritySurface`.
+Extensions present declarative data through the `view` syscall, including the `ui.render_html` payload handled by `view.render_html`. Blocking questions use `thread.ask` when authorized. Apply host content restrictions to HTML and expose only the declared data bindings. Extensions cannot inject code into Octara, load Rust `dylib` UI plugins or draw into, restyle or impersonate `SecuritySurface`.
