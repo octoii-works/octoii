@@ -6,7 +6,7 @@ This document fixes the v4 tool contract from registration to execution. [Archit
 
 `Registrar` is the single source of tool names, input and output schemas, declared `Effect` and access. `ToolExposure::Platform` makes shared syscall operations and eligible extensions discoverable by native and external agents. `ToolExposure::NativeDefault` exposes the `fs`, `shell` and `web` coding primitives by default only to `OctoiiNative`. Exposure controls discovery. Authorization still applies per operation.
 
-The Rust `ToolAccess` algebra intersects the registered requirement with the caller, thread and workspace authority, `RuntimeMode`, host capabilities and active grants. `Explorer` is read-only in every mode. Remote forwarding adds an authorization requirement for the destination and the exact operation. Revalidate at the effect host. An extension descriptor can narrow its own authority, and enabling an integration cannot widen a caller's privileges.
+The Rust `ToolAccess` algebra intersects the registered requirement with caller, thread and workspace authority, `RuntimeMode`, host capabilities and active grants. `TurnInterceptor` applies mode, budget and offline policy inside that ceiling. Remote forwarding adds authorization for the destination and exact operation. Revalidate at the effect host. See [Six policy SPI](ARCHITECTURE.md#six-policy-spi).
 
 Thread-targeted mutations enforce `target.mode <= caller.mode` in the policy's authority order. Recheck the ceiling against authoritative modes under the write lock before committing the mutation or dispatch intent. A request that exceeds it is denied. Every cross-host operation forwarded over `octoii/exec/v1` with an originating mode other than `FullAccess` carries an immutable `origin_fence` authenticated with the request. It binds the original caller thread, scope, authority ceiling and authorized operation. The destination verifies the fence, preserves it on further forwarding and applies its own stricter limits. Missing, stale or mismatched required fences fail closed.
 
@@ -28,7 +28,7 @@ Guide external agents to `octoii_execute` for Octoii capabilities outside the Ha
 
 ### Per-call approval and progress
 
-Allowing the outer `octoii_execute` call only starts the sandbox. At each QuickJS-NG host-call yield, `octoii-daemon` intercepts each `tools.*` invocation before the effect can run. It evaluates the exact `Effect` and `ToolAccess` and requires a verified `SignedApproval` whenever the effect policy calls for approval. This applies separately to every member of a batch. An approval binds the specific invocation and its authority.
+Allowing the outer `octoii_execute` call only starts the sandbox. At each QuickJS-NG host-call yield, run `BeforeAct` policies and validate the exact `Effect` and `ToolAccess` before dispatch. Require a verified `SignedApproval` when the policy requires approval. Each batch member gets the same checks. The signature binds its request, signer, scope, epoch and canonical action digest. A persistent grant governs future policy while each protected dispatch retains its signature check.
 
 When multiple parallel calls in one `SettledBatch` require approval, group the pending requests into one `SecuritySurface` card. Each row shows its own exact action summary and supports approval, denial or a permanent grant where policy permits it. A single **Approve all** action grants one-time approval to the pending items shown on the card. The host verifies a separate `SignedApproval` for each approved call against its exact action and authority before dispatch. A permanent grant affects future policy and leaves the current invocation's signature requirement intact.
 
@@ -78,7 +78,7 @@ The kernel owns exactly seven syscall families. This table defines the agent-fac
 
 | Family | Verbs | Kernel authority |
 | --- | --- | --- |
-| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller until the user answers or the request ends and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and rate-limit health. |
+| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and `QuotaLedger` rate-limit health. |
 | `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
 | `view` | `list`, `read`, `open`, `update`, `close`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, inline HTML and Plan. |
 | `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |

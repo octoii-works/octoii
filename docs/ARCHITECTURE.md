@@ -1,10 +1,10 @@
 # Octoii v4 architecture
 
-Octoii is a local-first, end-to-end encrypted personal AI OS and progressive multi-Harness workbench. An unbound thread opens as a simple personal conversation. Binding a Workspace or an external coding Harness reveals account and model selection, Worktree and Branch controls, resizable Diff, file tree, terminal and preview panes, and trusted prompts through `SecuritySurface` as supported by the binding. Devices share durable conversation state and can resume work under a verified lease. The native UI reads committed state locally and uses separate command and live-event channels.
+Octoii is a local-first, end-to-end encrypted personal AI OS and progressive multi-Harness workbench. An unbound thread opens as a conversation. A Workspace or Harness binding reveals the relevant account, model, branch, worktree and resizable workspace views. Devices share durable conversation state and resume work under a verified lease.
 
-This document specifies the **v4 target**. The implementation baseline is `1f2bbbe` after M1 and M2. That baseline uses Siphon `v0.0.1` at `c46bd85` and Octara `0.0.12`. It already has native durable turns, signed approvals, a separate Secrets scope, checkpoint rewind, NodeHost scheduling, incremental projections, and an opt-in read-only control plane. The dependency manifests and lockfile describe the current build. [Harness architecture](HARNESS.md) owns adapter, account and delivery contracts. [Tools and extensions](TOOLS.md) owns the registry, execution surfaces and extension contracts.
+This document specifies the **v4 target**. M1/M2 ended at `1f2bbbe` with Siphon `v0.0.1` at `c46bd85` and Octara `0.0.12`. The manifests and lockfile describe the current build. [Harness architecture](HARNESS.md) owns adapters, accounts and delivery. [Tools and extensions](TOOLS.md) owns the registry, execution surfaces and extensions.
 
-Each milestone replaces the schemas, protocols and implementations it supersedes. The v4 cutover uses fresh profiles and a single contract for each storage format and wire lane. Compatibility readers, fallback protocols and dual writes are outside the design.
+Cut over with fresh profiles and one contract per schema, storage format and wire lane. Each milestone removes the paths it replaces.
 
 ## 1. Dependency coordinates
 
@@ -20,23 +20,38 @@ Each milestone replaces the schemas, protocols and implementations it supersedes
 
 Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.4"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
 
-## 2. Layer boundaries and native topology
+## 2. Mechanism and policy
 
-Five orthogonal primitives define the system.
+### Durable ReAct microkernel
 
-| Primitive | Authority |
+`AgentMachine` runs the Siphon-backed `Input/Wake → Reason → Act → Observe → Commit e/<seq>` state machine. The stable mechanism owns scope and lease fencing, wake and effect identities, replay, atomic state and event commits, and projection. The host assembles policy through six orthogonal SPI. Replacing a policy or driver preserves the durable loop and its safety invariants.
+
+- **Transient Live Bus.** UDS and authorized remote stream frames use `(run_id, item_id, delta_seq)` for identity and order. Coalesce in a 30–60 ms window. Use a bounded queue that drops old pending frames under backpressure and retains the newest accumulated per-item state. Streaming never blocks P0 control or lease traffic.
+- **Durable takeover.** A committed `e/<seq>` item atomically replaces its transient projection by `item_id` within the run, in the same render slot. Clients discard late live frames for committed items. **Unsettled-Turn Hold** keeps provisional items in place across disconnect and reconnect while the verified cursor catches up. Matching commits or an authoritative terminal outcome resolve the hold in the same render update, avoiding flicker and duplicate bubbles.
+- **Non-bypassable safety.** `ToolAccess` only narrows effective authority. Keep credentials behind `Redacted<T>` and `SensitiveCx::with`, trusted prompts in host-owned `SecuritySurface`, and exact-action `SignedApproval` verification at the effect host. Drivers, interceptors, observers and extensions inherit these limits.
+
+### Six policy SPI
+
+| SPI | Responsibility |
 | --- | --- |
-| Siphon | Durable state, event cursors, leases, synchronization and event-driven wakes. |
-| Octara | Native presentation, input, accessibility and platform services. |
-| `octoii-script` v2 + `Registrar` | One deterministic execution engine and one typed registry for CodeMode, durable workflows and script extensions. |
-| `OctoiiNative` + optional `harnesses` | Native and external agent drivers share the durable thread model. The `harnesses` feature controls which hosts link external adapters. |
-| Privacy and trust boundary | Device and scope authority, `SignedApproval`, isolated `Secrets` and host-owned `SecuritySurface`. |
+| `ContextContributor` | Evolves `Teller`. Before `Reason`, gather context in priority and budget order from `AGENTS.md`, project rules, Memory recall, `SKILL.md` and authorized `Handoff` anchors. Default to dynamic session injection and leave local `~/.claude` and `~/.gemini` directories untouched. Export requires explicit opt-in. Pair with compaction to preserve active input and tool-call/result groups. |
+| `TurnInterceptor` | Run the configured chain at `BeforeIngress`, `BeforeStep`, `BeforeAct`, `AfterAct` and `OnSettle`. Outcomes are `Allow`, `Ask(SecuritySurface)`, `Pause(Advisory)` and `Deny`. The runtime applies them under the same authority constraints. Post-effect decisions govern subsequent work. |
+| `StepDriver` | Supply reason/act steps through `OctoiiNative`, external adapters behind `harnesses`, or future agent models. `octoii-ai` supplies the typed inputs, capability and usage vocabulary. See [Harness drivers](HARNESS.md#repository-and-drivers). |
+| `Extension` | Register `thread`, `memory`, `view`, `artifact`, `schedule`, `secret` and `workspace` syscalls and optional tools through `Registrar`. `octoii-script` v2 backs CodeMode, workflows and L0 QuickJS extensions. Compose private `octoii-ext-host` features, open `octoii-extensions` packages and L1 MCP integrations under the same [tool contract](TOOLS.md). |
+| `RuntimeObserver` | Consume read-only events without blocking execution. Send metrics or durable advisory intents through bounded sinks. `QuotaLedger` passively reads adapter stream events, response headers and rate-limit errors, including `reset_at`. It feeds `thread.profiles()` and emits `RateLimitRecovered` on observed recovery. Keep active OAuth quota polling out of this path to avoid self-inflicted `429` responses. Other observers derive migration and idle-worktree advisories and emit `MetricsSink` counters and cost telemetry. |
+| `ExecutionHost` / `ProcessSupervisor` | Select workspace, Git, PTY and subprocess placement and lifetime. The local default, `GracefulDrain`, announces upgrades, stops admission of new work and drains accepted work. Siphon reconciles ambiguous crash outcomes through durable `Unknown` receipts. Compose `octoii/exec/v1` peers, Remote-SSH or optional standalone `octoii-pty`. Containers and cloud sandboxes can implement the same boundary. |
 
-- `octoii-core` owns product schemas and agent rules. Shell AST policy lives in `octoii-shell`. The model vocabulary and provider protocols come from `octoii-ai`.
-- `octoii-runtime` owns the embeddable `?Send` execution node, scope authority, workspace policies, tool preparation and the shared `execute_op` dispatcher. It runs on the host's local executor. Native execution uses Siphon directly.
-- `octoii-daemon` owns long-lived host services, the local UDS listener, the sole desktop PackStore writer, native peer endpoints, workspace and PTY serving, webhooks and optional external capability projections. Closing the desktop window leaves daemon work running.
-- `octoii-client` owns `RuntimeHandle`, `RuntimeOp`, `RuntimeReply`, `RuntimeEvent`, direct `TokioPackReader` projection and the local client transport. Desktop and CLI obtain committed state from the pack. IPC carries commands, live events and refresh notifications. Mobile uses the same contract with an embedded backend.
-- The native command path stays direct. The optional external HTTP/SSE/MCP boundary attaches to the same authenticated scopes and event cursors. It may use `siphon-octoii-bridge` for external adapter work. It starts only when configured, with separate authorization.
+The host selects interceptors by configuration.
+
+- **Permissions.** `Default` applies standard grants, `Auto` sends proposed automatic approvals through a second review, `FullAccess` acts within verified host authority, and `Explorer` stays read-only. Every mode remains subject to the kernel's safety checks.
+- **BudgetInterceptor.** Enforce `max_turns`, `max_tokens_or_cost`, `max_wall_time` and `max_delegation_depth` across restarts. Reaching a limit persists `BudgetLimitReached`, pauses further work and raises `Needs You` for an explicit decision.
+- **OfflineInboxInterceptor.** Bind offline approvals to `(request_id, epoch, action_digest)`. Mark expired or stale approvals `Expired` on revalidation. If the verified remote `head_cursor` has advanced beyond a queued message's `base_cursor`, persist an `Advisory` and hold delivery for the user to confirm or edit. Recheck the decision against the current head before dispatch.
+
+### Native topology
+
+- `octoii-core` owns product schemas and the state machine. `octoii-shell` owns shell AST analysis. `octoii-runtime` assembles the SPI on its `?Send` local executor and calls Siphon directly through the shared `execute_op` dispatcher.
+- `octoii-daemon` owns the desktop writer, UDS, peer endpoints, workspace and PTY services, and webhooks. Work continues when the UI closes. Opt-in HTTP/SSE/MCP projections may use `siphon-octoii-bridge` against the same authenticated scopes and cursors.
+- `octoii-client` owns `RuntimeHandle`, `RuntimeOp`, `RuntimeReply`, `RuntimeEvent`, local transport and direct `TokioPackReader` projections. Mobile embeds the same runtime contract.
 
 The shared UI has a four-crate DAG. Arrows point to a dependency.
 
@@ -46,9 +61,9 @@ octoii-ui ──────────► octoii-ui-core ──► octoii-clie
     └─► octoii-ui-settings ────┘
 ```
 
-`octoii-ui` assembles the conversation, sidebar, composer and window. `octoii-ui-views` owns the workspace panel, durable cards and rendering for each view kind. `octoii-ui-settings` owns preferences, integrations and automations. `octoii-ui-core` owns the state bridge, design semantics and platform interfaces. AppKit, UIKit and OS module registration stay at the host entry point.
+The four UI packages separate composition, workspace views, settings and shared UI state. AppKit, UIKit and OS modules stay at host entry points.
 
-The external adapter layer ships in the independent open-source `octoii-works/octoii-harness` repository. The optional `harnesses` Cargo feature is the only integration into Octoii execution hosts. Desktop and development hosts opt in. iOS, `preset-cloud-node` and `preset-edge-hub` default to off, with the adapter dependencies and subprocess code absent from their binaries. `octoii-core` keeps lightweight pure-data contracts such as `DriverKind`, `DriverBinding` and `HarnessInstanceDescriptor` independent of the feature. Authorized iOS and keyed cloud clients can still inspect, approve and request work from a feature-enabled host such as a Mac Studio over `octoii/exec/v1`. A blind edge Hub retains ciphertext-only authority. See [Harness architecture](HARNESS.md).
+Open-source `octoii-works/octoii-harness` adapters enter through the `harnesses` feature. Desktop and development hosts opt in. iOS, `preset-cloud-node` and `preset-edge-hub` default off and omit the adapter and subprocess code. `DriverKind`, `DriverBinding` and `HarnessInstanceDescriptor` remain pure data in `octoii-core`. Authorized iOS and keyed cloud clients can inspect, approve and request remote execution from a feature-enabled host over `octoii/exec/v1`. Blind Hubs retain ciphertext-only authority. See [Harness architecture](HARNESS.md).
 
 ## 3. Scopes, durable work and checkpoints
 
@@ -59,15 +74,15 @@ The external adapter layer ships in the independent open-source `octoii-works/oc
 | `Thread` | `ThreadMeta`, fenced `state`, native `e/<seq>` stream, durable views and artifact manifests, indexes, scratch memory, and per-script checkpoints. `ThreadMeta` records the selected `DriverBinding`. The thread owns its monotonic `ProviderHandleChain`, lease and roster context. |
 | `Memory` | User memory and reusable skills under their own scope policies, with local indexes for search. |
 
-M2.5 introduces the final `ThreadMeta`, `Catalog` and `Registrar` schemas together. `Catalog` carries the synced descriptor of each `HarnessInstance`. The owning host keeps the private profile. `Registrar` carries `ToolExposure` and typed `ToolAccess` on every registration. Cross-thread dispatch and `CreateWithHandoff` use one `Handoff` with free Markdown `narrative` and optional source cursors, zero-copy references and `output_schema`. The [handoff contract](HARNESS.md#handoff) defines how recipients resolve anchors on demand. Later milestones activate these capabilities against the same schemas.
+M2.5 fixes `ThreadMeta`, `Catalog` and `Registrar` together. Sync `HarnessInstance` descriptors and keep private profiles on their host. Cross-thread dispatch and `CreateWithHandoff` share the [handoff contract](HARNESS.md#handoff), with Markdown `narrative`, optional cursors, zero-copy references and `output_schema`.
 
-`AgentMachine` is the product `DurableHandler`. It uses `TurnCx` for on-demand reads, stages rows and directives, and receives the actual one-based sequence from `emit`. Siphon commits the state transition, event appends and derived work atomically under the current lease. `ReadScopeCx` reads verified views of committed or retained state without acquiring a writer lock.
+As `DurableHandler`, `AgentMachine` stages rows and directives in `TurnCx` and gets each one-based sequence from `emit`. Siphon commits state, events and derived work under the current lease. `ReadScopeCx` reads verified views without a writer lock.
 
-Use orthogonal capabilities in product interfaces. `DurableReader` reads verified state, `RetainedScopeReader` accesses retained roots, `DetachedScope` handles detached operations and `ArchivableScope` provides the fenced storage operations needed for archival. Select the smallest trait at each call site. The concrete five-parameter `Scope<C, R, A, K, W>` belongs at backend construction or an adapter with a genuine backend need.
+Use the narrowest Siphon trait at each call site. `DurableReader` reads verified state, `RetainedScopeReader` opens retained roots, `DetachedScope` handles detached operations and `ArchivableScope` fences archival. Keep concrete `Scope<C, R, A, K, W>` at backend construction and adapters that require it.
 
-A device holding a foreign lease's verified head can post a native detached signal. The lease holder drains it through Siphon using idempotent signal identity and acknowledgement. An expired lease forces renewed authority. Interrupted effects are persisted as interrupted and reconciled with the executor before any retry.
+A device with a foreign lease's verified head can post a detached signal. The lease holder drains and acknowledges it by idempotent identity. Renew expired authority and reconcile interrupted effects before retry.
 
-Every turn pins its starting checkpoint. Retention uses `CheckpointRetention::keep_latest` on canonical commit epoch and sequence. Product rewind publishes a forward fenced commit that restores content and model context and appends an audit event. Event history remains immutable. It preserves current configuration, grants, alarms and pending inputs, and rejects conflicting active work. GC keeps retained roots and their application-owned blob capabilities reachable.
+Each turn pins its starting checkpoint. `CheckpointRetention::keep_latest` uses canonical commit epoch and sequence. Rewind restores content and context in a forward fenced commit with an audit event. It preserves history, current configuration, grants, alarms and pending inputs, and rejects conflicting active work. GC retains pinned roots and their blob capabilities.
 
 ### Workspace identity and migration
 
@@ -85,17 +100,9 @@ Use `thread.fork` for parallel exploration and `thread.merge_back` to bring its 
 
 ### Durable advisories
 
-The Siphon commit that records a successful migration also records a durable `Advisory` in the authoritative Catalog or Thread Scope. `MigratedSourceRetained` records the retained source directory or worktree. `NeedsHandoff`, `RateLimitRecovered` and `StaleWorktree` use the same model for their own state changes. One advisory identity and status feed both the Octara projection and agent tool results. Authorized `workspace.list` and `thread.list` reads return the same records as `advisories`.
+Commit `MigratedSourceRetained` with the successful migration in the owning Catalog or Thread Scope. Observer-derived `NeedsHandoff`, `RateLimitRecovered` and `StaleWorktree` use the same durable `Advisory` contract. The runtime persists advisory intents by stable identity. Octara and authorized `workspace.list` and `thread.list` reads project the same records.
 
-Octara presents lightweight actionable bars or cards. A retained-source advisory offers **View old directory**, **Keep** and **Safe cleanup**. Migration leaves the source on disk. Cleanup is a separate, explicitly confirmed host action. The owning host revalidates the recorded checkout, checks for uncommitted changes and unpushed commits, and refuses deletion if those checks fail or another active binding still needs the source. The action updates the durable advisory, so both UI and Agent see the same outcome. [Advisory responses](TOOLS.md#advisory-responses) defines the agent flow.
-
-### Product execution and tool authority
-
-- `octoii-ai` supplies model capabilities, context limits, usage and typed text, file and image inputs. The product chooses when to compact. Model context and reviewer context read the active window. Compaction preserves tool-call/result groups and the initiating input of active work.
-- The microkernel owns the `thread`, `memory`, `view`, `artifact`, `schedule`, `secret` and `workspace` syscall families. `NativeDefault` holds the native coding primitives. First-party and community integrations live in user space and share the same `Extension`, `Registrar` and `extension.toml` contract. [Kernel syscalls and extensions](TOOLS.md#kernel-syscalls-and-extensions) defines the family boundaries and discovery rules.
-- An approval decision is tied to the exact pending request, signer, scope and active epoch. Remote managed execution additionally verifies an approval for the exact canonical command digest and effect identity at the execution host. Persistent grants can change policy for later actions. They cannot serve as an epoch-bound execution signature.
-- `Extension` also supplies context tellers, providers and workspace hooks through narrow host services. `octoii-ext-std` holds the portable built-in tool layer. `octoii-shell` owns shell AST analysis.
-- `octoii-script` v2 uses one VM and one checkpoint/replay contract for single-turn CodeMode, multi-day workflows and cross-platform script extensions. It keeps a resident VM on the hot path and restores suspended or transferred work from `ScriptCheckpoint` under the current lease. Siphon schedules durable wakes. [Script execution](TOOLS.md#script-execution) defines memory and step metering, rolling continuation, deterministic imports, progress and cancellation.
+Octara projects actionable bars or cards with **View old directory**, **Keep** and **Safe cleanup** for a retained source. Cleanup requires explicit confirmation. The host revalidates checkout identity, dirty changes, unpushed commits and active bindings before deletion, then updates the durable advisory. See [Advisory responses](TOOLS.md#advisory-responses).
 
 ### Extension repositories
 
@@ -104,7 +111,7 @@ Octara presents lightweight actionable bars or cards. A retained-source advisory
 | A · Native host integrations | Keep native tools and host adapters in private `crates/octoii-ext-host`. Gate them individually with `ext-preview`, `ext-os-desktop`, `ext-os-mobile`, `ext-ssh`, `ext-device` and `harnesses`. Each target selects only the features it supports. Cloud nodes and iOS have no desktop dependencies. `harnesses` attaches the independent driver adapters under the host policy described above. |
 | B · Protocol and API integrations | Publish `octoii-works/octoii-extensions` under MIT OR Apache-2.0 and accept community pull requests there. The repository depends on neither Siphon nor Octara. Packages use the public `extension.toml` contract, QuickJS-NG or MCP, opaque `SecretRef` and a closed `capabilities` set. `forge`, `issues` and standard `workflows` live here. |
 
-Bundle high-use Class B packages as signed built-in extensions. Verify the package signature and locked content hash before activation. Hot updates use the same package and capability checks as community installs. All extensions register through the same [tool contract](TOOLS.md#user-space-integrations).
+The portable built-in tools live in `octoii-ext-std`. Bundle high-use Class B packages as signed extensions and verify their signatures and locked hashes. Hot updates follow the community [package and capability checks](TOOLS.md#extension-capabilities-and-trust-levels).
 
 ## 4. Pack storage, history and sync
 
@@ -150,17 +157,17 @@ The SSH tunnel carries the same authorized workspace operations and `octoii/exec
 
 ## 5. Native scheduling and telemetry
 
-Multiplex local scope work through Siphon's native NodeHost and NodeScheduler. Keep lease and wake coordinates in the compact scope metadata and store live engines in the sparse side table. A committed ref or verified notification makes a cold scope warm. Activate when work is runnable and authority is available. On quiescence, release idle resources, retain the next authoritative wake, and return to cold. Shutdown drains active work and closes transport resources.
+Siphon's NodeHost and NodeScheduler store lease and wake coordinates in compact metadata and live engines in a sparse side table. A verified notification warms the scope. Runnable work with authority activates it. Quiescence releases idle resources and retains the next authoritative wake. The process supervisor owns drain and shutdown.
 
-Use the three BEAM-style MLFQ service classes. P0 handles interaction, lease and control. P1 handles effect progress and due alarms. P2 handles background sync, cold archive and GC. Bound work per dispatch and use scheduler slack for eligible background timers. Lease fences and required deadlines use their authoritative times. Maintenance uses bounded batches so the host can service interactive work between batches.
+Use three BEAM-style MLFQ classes. P0 serves interaction, leases and control. P1 serves effect progress and due alarms. P2 serves background sync, archive and GC. Bound dispatch work and apply slack only to eligible background timers. Use authoritative times for leases and required deadlines.
 
-Emit typed counters and timing edges through Siphon's `MetricsSink`. Use the no-op sink by default so disabled telemetry needs no event allocation or dispatch. Cover scope transitions, class-specific queue progress, credit and backpressure, archive publication and GC outcomes. Keep credentials, signed material, tool payloads and decrypted text out of metrics.
+Observers use a no-op `MetricsSink` by default. Enabled sinks record scope transitions, queue progress, credit, backpressure, archive and GC outcomes. Exclude credentials, signed material, tool payloads and decrypted text.
 
 ## 6. Native presentation and design system
 
-The transcript mounts one active viewport per window. Render durable and streaming Markdown as block-keyed rows with Siphon cursors, Octara virtual lists, `DocumentCache` and `ExtentCache`. Scroll and text selection resolve against stable row and block identity. Drafts and editor caret recall are UI-local. Follow-ups remain durable in the inbox. Use the native live lane for transient execution progress and durable events for committed history.
+Mount one transcript viewport per window. Render block-keyed Markdown with Octara virtual lists, `DocumentCache` and `ExtentCache`. Preserve scroll and selection through stable row and block identity. Drafts and carets stay UI-local. Follow-ups stay in the durable inbox.
 
-Desktop and mobile share three attention states. **Running** covers active work and unsettled background continuations. **Needs You** takes precedence when a request blocks on an approval, credential or answer. All such decisions resolve through the host-owned `SecuritySurface`. **Settled** means the turn and its tracked follow-up work have settled, with the outcome still available in the thread. The UI derives these states from runtime progress, durable requests and settlement events.
+Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 
 - **L0 typed styles**. Delete `tw!()` and redundant wrappers in `octoii-ui-core/src/design/`. Prefer short typed `Styled` methods and static `CompiledStyle` references for reusable styles. On the 64-bit target a static reference occupies eight bytes. Layout, visual and text styles use their independent `LayoutStyleId`, `VisualStyleId` and `TextStyleId` pools.
 - **Themes**. Build ChatGPT Light and Dark defaults through `ThemePack`, scoped `ThemePatch` and `ThemeTokenOverlay`. Keep `codex-theme-v1` import and export at the settings boundary. Resolve colors with `OklchColor` and validate perceptual contrast with APCA. Use `MotionToken` and spring settings for motion, `Radius::Concentric` for nested chrome, and expose `Density::{Compact, Default, Comfortable}` in Appearance.

@@ -4,7 +4,7 @@ This document defines the v4 boundary for adapting external coding agents. [Arch
 
 ## Repository and drivers
 
-Publish `octoii-works/octoii-harness` on crates.io under MIT OR Apache-2.0. Its Rust crates adapt local executables over stdio and are independent of the closed-source `octoii`, `siphon` and `octara` repositories. They require no Node SDK or runtime dependency of their own. The private Octoii host owns durable delivery, credentials, approval authority and tool exposure. It links the adapters only through the optional `harnesses` feature.
+Publish `octoii-works/octoii-harness` on crates.io under MIT OR Apache-2.0. Its Rust crates adapt local executables over stdio and are independent of the closed-source `octoii`, `siphon` and `octara` repositories. They require no Node SDK or runtime dependency of their own. The optional `harnesses` feature lets the private host compose adapters as a `StepDriver`. The host owns durable delivery, credentials, approval authority and tool exposure. See [Mechanism and policy](ARCHITECTURE.md#2-mechanism-and-policy).
 
 | Crate | Contract |
 | --- | --- |
@@ -20,7 +20,7 @@ The three driver families are ACP, Codex and Claude. The plugin crate uses the A
 
 ### Native interaction projection
 
-The adapter declares which native questions, approvals, step lists and lightweight same-model exploration subagents it can intercept and project. Normalize those interactions into `CanonicalTurnEvent` with provider request identity and render them in Octara once. Questions and approvals go through `SecuritySurface`. Octoii records the authorized resolution and returns it to the originating native request. Approval delivery follows the [existing lease fence](#delivery-approvals-and-lifecycle).
+The adapter declares which native questions, approvals, step lists and lightweight same-model exploration subagents it can intercept. Normalize them into `CanonicalTurnEvent` with provider request identity and project through the shared [Live Bus and durable takeover](ARCHITECTURE.md#durable-react-microkernel). Questions and approvals go through `SecuritySurface`. Octoii records the authorized resolution and returns it to the originating native request under the [lease fence](#delivery-approvals-and-lifecycle).
 
 Keep the native tool as the sole route for a projected interaction. Expose complementary Octoii capabilities through the [external Harness routing contract](TOOLS.md#external-harness-routing).
 
@@ -73,7 +73,7 @@ Reserve `thread.fork` for parallel exploration. It creates a distinct Thread at 
 
 - **Write ahead.** Commit the intended turn, lease, binding and dispatch identity before handing it to a provider process. Persist the outcome when confirmed. If the host loses certainty after the handoff, record `Unknown`. Reconcile with the provider when possible. Any explicit reissue has its own logical turn identity. Automatic resend of `Unknown` is forbidden.
 - **Fence approvals.** A Siphon fenced CAS resolves the exact pending request and records the `resolvedBy` device. Only the winning resolution can be delivered to the child under the active lease. Reconcile uncertain delivery before any further action using the same `Unknown` rule.
-- **Serialize each agent.** Route start, turn, steer, approval, interrupt, wake and stop through one per-agent lifecycle channel. On idle, use `can_stop_runtime()` to check whether process teardown is safe and `has_pending_wakeup()` to retain the next completion or alarm. A durable wake can reactivate an idle agent. Closing a desktop window only detaches the view.
+- **Serialize each agent.** Route start, turn, steer, approval, interrupt, wake and stop through one per-agent lifecycle channel. The `ProcessSupervisor` owns drain and teardown. Use `can_stop_runtime()` and `has_pending_wakeup()` to retain the next durable wake. Closing the desktop window detaches the view.
 - **Keep directory and workspace identity separate.** `(host, cwd)` describes process placement. `workspace_id` identifies durable registration and policy. A path or a synced descriptor cannot grant host access. Remote launch uses the leased `octoii/exec/v1` boundary defined in [Architecture](ARCHITECTURE.md#three-peer-lanes).
 - **Isolate background work.** Use hidden Git refs for asynchronous worktree checkpoints. The job records the captured revision and exposes pending, completed or failed state independently of the Siphon turn checkpoint. Limit Git concurrency across `High > Normal > Background` so maintenance leaves capacity for interactive changes. An optional standalone `octoii-pty` worker owns terminal I/O and lifetime across UI detach and reattach.
 
