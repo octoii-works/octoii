@@ -19,6 +19,7 @@ Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop 
 - **Privacy.** Secrets have a dedicated encrypted scope. The v4 host design adds secure device key custody, local biometric confirmation, and typed UI redaction.
 - **Native presentation.** Four shared UI crates compose Octara views. The v4 design uses Liquid Glass for chrome, solid reading surfaces, Fluent Kit controls and borrowed sources for large workspace views.
 - **External Harnesses.** The v4 design lets desktop and development hosts opt into the independent open-source `octoii-works/octoii-harness` adapters with `harnesses`. iOS, cloud nodes and edge Hubs default to off. Native and external agents share CodeMode through the execution surfaces in the tool contract.
+- **Tool microkernel.** Seven syscall families supply shared capabilities. First-party and community integrations use the same extension contract. `octoii-script` v2 runs CodeMode, durable workflows and script extensions on one metered VM and replay path.
 
 **Implementation status.** M1 and M2 are complete at baseline `1f2bbbe`. The current lockfile still uses Siphon `c46bd85` and Octara `0.0.12`. M2.5 aligns Siphon and cuts over the schemas. M3 introduces the Octara workbench and trusted prompts. M4 and M5 add the external Harnesses, tools and remote integrations.
 

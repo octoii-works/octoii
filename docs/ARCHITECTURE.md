@@ -16,11 +16,21 @@ Each milestone replaces the schemas, protocols and implementations it supersedes
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |
 | Model integration | `octoii-ai 0.0.2` on crates.io | Model catalog, multimodal vocabulary, credentials, usage and provider drivers |
-| Deterministic JavaScript | QuickJS-NG `v0.18.0` | Embedded only by `octoii-script` for bounded, replayable `execute` calls |
+| Deterministic JavaScript | QuickJS-NG `v0.18.0` | JIT-free VM embedded only by `octoii-script` for bounded, replayable execution, including on iOS |
 
 Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.4"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
 
 ## 2. Layer boundaries and native topology
+
+Five orthogonal primitives define the system.
+
+| Primitive | Authority |
+| --- | --- |
+| Siphon | Durable state, event cursors, leases, synchronization and event-driven wakes. |
+| Octara | Native presentation, input, accessibility and platform services. |
+| `octoii-script` v2 + `Registrar` | One deterministic execution engine and one typed registry for CodeMode, durable workflows and script extensions. |
+| `OctoiiNative` + optional `harnesses` | Native and external agent drivers share the durable thread model. The `harnesses` feature controls which hosts link external adapters. |
+| Privacy and trust boundary | Device and scope authority, `SignedApproval`, isolated `Secrets` and host-owned `SecuritySurface`. |
 
 - `octoii-core` owns product schemas and agent rules. Shell AST policy lives in `octoii-shell`. The model vocabulary and provider protocols come from `octoii-ai`.
 - `octoii-runtime` owns the embeddable `?Send` execution node, scope authority, workspace policies, tool preparation and the shared `execute_op` dispatcher. It runs on the host's local executor. Native execution uses Siphon directly.
@@ -49,7 +59,7 @@ The external adapter layer ships in the independent open-source `octoii-works/oc
 | `Thread` | `ThreadMeta`, fenced `state`, native `e/<seq>` stream, durable views and artifact manifests, indexes, scratch memory, and per-script checkpoints. `ThreadMeta` records the selected `DriverBinding`. The thread owns its monotonic `ProviderHandleChain`, lease and roster context. |
 | `Memory` | User memory and reusable skills under their own scope policies, with local indexes for search. |
 
-M2.5 introduces the final `ThreadMeta`, `Catalog` and `Registrar` schemas together. `Catalog` carries the synced descriptor of each `HarnessInstance`. The owning host keeps the private profile. `Registrar` carries `ToolExposure` and typed `ToolAccess` on every registration. Later milestones activate the new capabilities against those schemas.
+M2.5 introduces the final `ThreadMeta`, `Catalog` and `Registrar` schemas together. `Catalog` carries the synced descriptor of each `HarnessInstance`. The owning host keeps the private profile. `Registrar` carries `ToolExposure` and typed `ToolAccess` on every registration. Cross-thread dispatch and `CreateWithHandoff` use one `Handoff` with free Markdown `narrative` and optional source cursors, zero-copy references and `output_schema`. The [handoff contract](HARNESS.md#handoff) defines how recipients resolve anchors on demand. Later milestones activate these capabilities against the same schemas.
 
 `AgentMachine` is the product `DurableHandler`. It uses `TurnCx` for on-demand reads, stages rows and directives, and receives the actual one-based sequence from `emit`. Siphon commits the state transition, event appends and derived work atomically under the current lease. `ReadScopeCx` reads verified views of committed or retained state without acquiring a writer lock.
 
@@ -62,10 +72,10 @@ Every turn pins its starting checkpoint. Retention uses `CheckpointRetention::ke
 ### Product execution and tool authority
 
 - `octoii-ai` supplies model capabilities, context limits, usage and typed text, file and image inputs. The product chooses when to compact. Model context and reviewer context read the active window. Compaction preserves tool-call/result groups and the initiating input of active work.
-- `Registrar` is the sole registration surface. Execution checks the effective scope, sandbox, grants and declared effect. Explorer audiences stay read-only. [Tools and extensions](TOOLS.md) defines authorization, exposures and invocation.
+- The microkernel owns the `thread`, `memory`, `view`, `artifact`, `schedule`, `secret` and `workspace` syscall families. `NativeDefault` holds the native coding primitives. First-party and community integrations live in user space and share the same `Extension`, `Registrar` and `extension.toml` contract. [Kernel syscalls and extensions](TOOLS.md#kernel-syscalls-and-extensions) defines the family boundaries and discovery rules.
 - An approval decision is tied to the exact pending request, signer, scope and active epoch. Remote managed execution additionally verifies an approval for the exact canonical command digest and effect identity at the execution host. Persistent grants can change policy for later actions. They cannot serve as an epoch-bound execution signature.
-- `Extension` and `Registrar` provide tools, context tellers, providers, workspace preparation and cleanup. Concrete host capabilities are injected through narrow services. `octoii-ext-std` holds portable tools, and `octoii-ext-host` provides desktop or host-only integrations.
-- `octoii-script` owns deterministic QuickJS-NG execution with bounded resources, a frozen tool catalog and recorded settlements. Each concurrent script holds its own checkpoint and blob capabilities. Replay advances through the original settlement batches and does not reissue completed host work. `octoii-shell` owns shell AST analysis.
+- `Extension` also supplies context tellers, providers and workspace hooks through narrow host services. `octoii-ext-std` holds portable extensions. `octoii-ext-host` holds host-only integrations. `octoii-shell` owns shell AST analysis.
+- `octoii-script` v2 uses one VM and one checkpoint/replay contract for single-turn CodeMode, multi-day workflows and cross-platform script extensions. It keeps a resident VM on the hot path and restores suspended or transferred work from `ScriptCheckpoint` under the current lease. Siphon schedules durable wakes. [Script execution](TOOLS.md#script-execution) defines memory and step metering, rolling continuation, deterministic imports, progress and cancellation.
 
 ## 4. Pack storage, history and sync
 
@@ -121,6 +131,8 @@ Emit typed counters and timing edges through Siphon's `MetricsSink`. Use the no-
 
 The transcript mounts one active viewport per window. Render durable and streaming Markdown as block-keyed rows with Siphon cursors, Octara virtual lists, `DocumentCache` and `ExtentCache`. Scroll and text selection resolve against stable row and block identity. Drafts and editor caret recall are UI-local. Follow-ups remain durable in the inbox. Use the native live lane for transient execution progress and durable events for committed history.
 
+Desktop and mobile share three attention states. **Running** covers active work and unsettled background continuations. **Needs You** takes precedence when a request blocks on an approval, credential or answer. All such decisions resolve through the host-owned `SecuritySurface`. **Settled** means the turn and its tracked follow-up work have settled, with the outcome still available in the thread. The UI derives these states from runtime progress, durable requests and settlement events.
+
 - **L0 typed styles**. Delete `tw!()` and redundant wrappers in `octoii-ui-core/src/design/`. Prefer short typed `Styled` methods and static `CompiledStyle` references for reusable styles. On the 64-bit target a static reference occupies eight bytes. Layout, visual and text styles use their independent `LayoutStyleId`, `VisualStyleId` and `TextStyleId` pools.
 - **Themes**. Build ChatGPT Light and Dark defaults through `ThemePack`, scoped `ThemePatch` and `ThemeTokenOverlay`. Keep `codex-theme-v1` import and export at the settings boundary. Resolve colors with `OklchColor` and validate perceptual contrast with APCA. Use `MotionToken` and spring settings for motion, `Radius::Concentric` for nested chrome, and expose `Density::{Compact, Default, Comfortable}` in Appearance.
 - **Materials**. Use Liquid Glass `GlassChrome` for persistent chrome such as the sidebar. Use `GlassRegular` for the command palette, popovers and Inspector. Transcript reading areas, code and diff content use an opaque `Surface` or `Solid`. Resolve opaque colors when the host or reduced-transparency setting requires it. Respect reduced motion independently of transparency.
@@ -164,8 +176,8 @@ Apple deployment baselines are macOS 15.4 and iOS 18.4. Apple UI targets use the
 | M2 complete at `1f2bbbe` | Native lifecycle and expiry scheduling, client DeltaRing projection, online local GC and opt-in signed HTTP/1.1, SSE and MCP reads. |
 | M2.5 planned | Align Siphon Phase C (M7 and M8) at `96d4a65`. Deliver the aligned pack format, `snapshot_advance`, cold archive, blind Hub GC, three peer lanes, orthogonal traits, MLFQ and `MetricsSink`. Cut over directly to the final thread, catalog and registry schemas. Run locked workspace tests including the control plane, strict Clippy, fmt, diff and client/runtime iOS checks. |
 | M3 planned | Move to Octara `0.1.4` at `ad21f03f`. Deliver typed styles, Liquid Glass, Fluent controls, progressive workbench chrome, `SecuritySurface`, privacy, native modules, debug replay and `octara bundle`. Run workspace tests, strict Clippy, fmt and diff, iOS checks for all four UI crates plus client and runtime, 11-screen review and Apple M4 `FrameTelemetry` acceptance. |
-| M4 planned | Publish `octoii-works/octoii-harness` and integrate it behind `harnesses`. Deliver isolated multi-account instances, CodeMode-over-MCP, `octoii exec` and P0 platform tools. Verify feature-off dependency exclusion, continuation and delivery recovery, and equivalent tool authorization across entry points. |
-| M5 planned | Deliver the [P1/P2 tools](TOOLS.md#platform-inventory), asynchronous hidden Git ref checkpoints, three-priority Git limits, standalone `octoii-pty` and community extension loading. Add remote Harness launch over `octoii/exec/v1`, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, recovery, cross-device execution and both SSH paths through a `ProxyJump` fixture. |
+| M4 planned | Publish `octoii-works/octoii-harness` and integrate it behind `harnesses`. Deliver isolated multi-account instances, `Handoff`, CodeMode-over-MCP, `octoii exec` and the core syscall operations. Verify feature-off dependency exclusion, continuation and delivery recovery, and equivalent tool authorization across entry points. |
+| M5 planned | Deliver [user-space extensions](TOOLS.md#kernel-syscalls-and-extensions), durable script workflows, community extension loading, asynchronous hidden Git ref checkpoints, three-priority Git limits and standalone `octoii-pty`. Add remote Harness launch over `octoii/exec/v1`, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, replay and recovery, cross-device execution and both SSH paths through a `ProxyJump` fixture. |
 
 M2.5 tests cover pack recovery and rollover, coalesced ref notifications, cold/hot cursor continuity, stale GC refusal, peer admission and credit under bulk load, and leased tool recovery. M3 tests exercise light and dark themes, density and accessibility preferences, UI and host module mocks, release dependency exclusion, and the fixture replay.
 

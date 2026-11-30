@@ -40,8 +40,20 @@ Each `HarnessInstance` owns a clean, exclusive host-local `profile_dir`. Bind CL
 | `Reuse` | The bound instance and provider handle still serve the requested configuration. |
 | `SwitchInSession` | The same provider session advertises and accepts the requested change. |
 | `RestartAndResume` | The original account, driver, host and canonical handle can be verified, and the driver supports real resume. |
-| `CreateWithHandoff` | A different account, driver or host starts a new provider session with an explicit, authorized handoff from the durable Siphon `e/` stream. Carry bounded context and lineage. Credentials and grants retain their existing scope. |
+| `CreateWithHandoff` | A different account, driver or host starts a new provider session using the same `Handoff` contract as cross-thread delegation. Credentials and grants retain their existing scope. |
 | `Reject` | The required capability, account, authority or verified continuation is unavailable. |
+
+### Handoff
+
+`Handoff` requires `narrative`, unrestricted Markdown for intent, decisions, caveats and next steps. The sender can provide only the narrative. Optional typed anchors let the recipient inspect supporting material on demand.
+
+| Optional field or anchor | Meaning |
+| --- | --- |
+| `source_thread` and cursor | Anchor to a committed position in the source thread's Siphon `e/` stream. |
+| `ViewRef`, `ArtifactId`, `ScratchpadKey`, `GitRef` | Reference existing views, immutable artifacts, shared notes or Git checkpoints with their source identity. |
+| `output_schema` | Describe the expected machine-readable output of the recipient. The narrative remains free Markdown. |
+
+Persist the handoff with the dispatch intent. Anchors carry identity and lineage without copying source rows or blob content into the handoff. The recipient resolves only needed ranges or artifacts, subject to source authorization. Cross-host reads use the same references and fetch authorized content on demand. The handoff itself conveys no credentials, grants or provider session authority.
 
 ## Delivery, approvals and lifecycle
 
