@@ -202,7 +202,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "strum",
- "uuid",
 ]
 
 [[package]]
@@ -5694,9 +5693,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-acp"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b20e165c1577c918cb19034a7d560cb6503f72f6da7ff98c967c874835bce55"
+checksum = "aad7584ba7dcfbb200c1ace3c56b4ac78aeb56b8a84ba24aefbd3e0b6f2da3e8"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -5710,9 +5709,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-claude"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f6c20e8ca17aadc5c8b958a0ae06c8d7ecc8a624e735432de7ecdfdffe4a019"
+checksum = "698c3ac3823a2e5b08f0fe1f0b24c38bd0048b7fadf833b13c1f6901e099b591"
 dependencies = [
  "async-trait",
  "octoii-harness-core",
@@ -5723,9 +5722,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-codex"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "378e032c20c22e2418b5166d5a74fd17a5da020a17ecbb0bbcec3eadc076ea1d"
+checksum = "99926b95485484c1025ae1928893b1df2e67896a37dd1915e65727bb6315ca95"
 dependencies = [
  "async-trait",
  "octoii-harness-core",
@@ -5735,9 +5734,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-core"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dee75f64bbd11fe3d6533e50b52ab7577ca121aaeaafc66e7a3813dbbd42dea5"
+checksum = "579adf07f2e96194d8d55d9f3cef4c19422174289524b7c99b076591159f9288"
 dependencies = [
  "async-trait",
  "serde",
@@ -5748,9 +5747,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-harness-plugin"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4a5b9758e48aa186f1c720e58da41a0328639a19bca4de60698dbb50c8b79b3"
+checksum = "da1f6b602d04b06bfe11e0332b16dfd9ae2ba874bd531a1f499defb65d0ccd80"
 dependencies = [
  "octoii-harness-acp",
  "octoii-harness-core",

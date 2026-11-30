@@ -44,8 +44,6 @@ pub struct HarnessTurn {
 pub enum HarnessEvent {
     Text(String),
     Reasoning(String),
-    ReplaceText(String),
-    ReplaceReasoning(String),
     Activity(HarnessActivity),
     Interaction(HarnessInteraction),
     Completed,
@@ -794,17 +792,6 @@ async fn read_events(
                 live,
                 LiveEvent::ReasoningDelta,
             ),
-            HarnessEvent::ReplaceText(text) => {
-                project_replacement(&mut projected.text, text, live, LiveEvent::TokenReplacement);
-            }
-            HarnessEvent::ReplaceReasoning(text) => {
-                project_replacement(
-                    &mut projected.reasoning,
-                    text,
-                    live,
-                    LiveEvent::ReasoningReplacement,
-                );
-            }
             HarnessEvent::Activity(activity) => {
                 if let HarnessActivity::ToolUpdate {
                     request_id, status, ..
@@ -868,16 +855,6 @@ fn project_delta(
     if !delta.is_empty() {
         live.publish(event(delta));
     }
-}
-
-fn project_replacement(
-    buffer: &mut ProjectedText,
-    text: String,
-    live: &LiveEventBus,
-    event: fn(String) -> LiveEvent,
-) {
-    *buffer = ProjectedText::default();
-    live.publish(event(buffer.append(text)));
 }
 
 impl ProjectedText {

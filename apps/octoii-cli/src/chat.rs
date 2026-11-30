@@ -249,21 +249,6 @@ impl StreamingOutput {
                 write!(diagnostics, "{delta}")?;
                 diagnostics.flush()?;
             }
-            LiveEvent::TokenReplacement(text) => {
-                self.close_reasoning(diagnostics)?;
-                writeln!(answer, "\nUpdated answer")?;
-                write!(answer, "{text}")?;
-                answer.flush()?;
-                self.current = text;
-            }
-            LiveEvent::ReasoningReplacement(text) => {
-                self.close_reasoning(diagnostics)?;
-                if !text.is_empty() {
-                    write!(diagnostics, "Reasoning · {text}")?;
-                    self.reasoning = ReasoningLine::Open;
-                    diagnostics.flush()?;
-                }
-            }
             LiveEvent::TurnStateChanged { phase } if phase == "llm_finished" => {
                 let completed = self.finish_line(answer, diagnostics)?;
                 self.completed.push_back(completed);

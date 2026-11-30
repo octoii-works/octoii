@@ -4,19 +4,21 @@ This document defines the v4 boundary for adapting external coding agents. [Arch
 
 ## Repository and drivers
 
-The Rust crates from `octoii-works/octoii-harness` are published on crates.io at `0.0.1` under MIT OR Apache-2.0. They adapt local executables over stdio and stay independent of the closed-source `octoii`, `siphon` and `octara` repositories and Node SDKs. The optional `harnesses` feature lets the daemon compose adapters as a `StepDriver`. The host owns durable delivery, credentials, approval authority and tool exposure. See [Mechanism and policy](ARCHITECTURE.md#2-mechanism-and-policy).
+The Rust crates from `octoii-works/octoii-harness` are published on crates.io at `0.0.2` under MIT OR Apache-2.0. They adapt local executables over stdio and stay independent of the closed-source `octoii`, `siphon` and `octara` repositories and Node SDKs. The optional `harnesses` feature lets the daemon compose adapters as a `StepDriver`. The host owns durable delivery, credentials, approval authority and tool exposure. See [Mechanism and policy](ARCHITECTURE.md#2-mechanism-and-policy).
 
 | Crate | Contract |
 | --- | --- |
 | `octoii-harness-core` | Defines `HarnessAdapter`, `HarnessCapabilities`, `ContinuationIdentity`, the continuation planner, `CanonicalTurnEvent` and `EnvSanitizer`. |
-| `octoii-harness-acp` | One Rust client using only ACP v2 over stdio (`agent-client-protocol` 5.6.1). Declarative `AcpDialect` descriptors carry launch and account isolation differences. Probe the configured `agy acp`, `opencode acp`, `copilot`, `cursor`, `gemini`, `goose`, `hermes`, `kimi` and `kiro` executables. Admission requires protocol 2. |
+| `octoii-harness-acp` | One Rust client using only stable ACP v1 over stdio (`agent-client-protocol` 5.6.1). Declarative `AcpDialect` descriptors carry launch and account isolation differences. Probe the configured `agy acp`, `opencode acp`, `copilot`, `cursor`, `gemini`, `goose`, `hermes`, `kimi` and `kiro` executables. Admission requires protocol 1. |
 | `octoii-harness-codex` | Speaks `codex app-server --stdio` directly. Multiplexes provider threads within one process per `CODEX_HOME`, serialized at launch by a lock on the canonical profile directory. |
 | `octoii-harness-claude` | Speaks `claude --input-format stream-json --output-format stream-json` with Rust framing and event normalization. |
-| `octoii-harness-plugin` | Loads `~/.octoii/plugins/<id>/harness.toml`. The manifest declares executable and argv, `protocol_versions = [2]`, environment requirements and capability bounds. The process always speaks ACP v2 over stdio, whether it is an existing CLI or a community bridge in any language. |
+| `octoii-harness-plugin` | Loads `~/.octoii/plugins/<id>/harness.toml`. The manifest declares executable and argv, `protocol_versions = [1]`, environment requirements and capability bounds. The process always speaks ACP v1 over stdio, whether it is an existing CLI or a community bridge in any language. |
 
-The three driver families are ACP v2, Codex and Claude. Plugin manifests use that same v2 route. ACP connections initialize once at version 2, use v2 session create/resume/fork and config options, and separate prompt acceptance from streamed completion. Normalize v2 permission and elicitation requests at the host boundary. Reject ACP v0 and v1 during negotiation without retrying an older protocol. Keep framing, translation and process lifecycle separate within each adapter.
+The three driver families are ACP v1, Codex and Claude. Initialize ACP once at version 1 and reject any other returned version. Use stable v1 create and load, session configuration and permission requests where the agent advertises them. Stream v1 session updates while awaiting the prompt response, which reports the stop reason. This adapter projects standard permission requests and plans. Structured elicitation and provider-specific fork are outside the current adapter contract. Migrate the whole ACP adapter family when the next protocol becomes stable and is deployed by the major CLI providers. [ACP specification](https://github.com/agentclientprotocol/agent-client-protocol/)
 
-The local AGY 1.5.18 probe selected protocol 1 after a version 2 request. That executable was rejected during initialization. Admission depends on the negotiated protocol and advertised capabilities for the installed executable.
+### Antigravity frontend contract
+
+Launch the official `agy acp` executable directly, using its documented profile environment and unmodified ACP messages. Use the user-authorized local CLI account for interactive work. The host never extracts or reproduces OAuth tokens, impersonates an agent user-agent or endpoint, overrides the provider system prompt, or runs unattended loops against personal OAuth. Unattended automation requires an explicit API key or a native provider. Use the [UI design](UI_DESIGN.md) for account and attention surfaces.
 
 A provider registered without Resume support reuses its open session. When the session has retired, the next explicit user turn starts a fresh provider session with a recorded Handoff. An interaction withdrawn by the provider is recorded as `Unknown` when the user responds to it. The host cannot query its final disposition through the current adapter contract.
 

@@ -43,4 +43,4 @@ Each thread request requires an `Authorization: Siphon <hex>` header containing 
 - [Harness architecture](docs/HARNESS.md) defines driver families, account isolation, continuation and durable delivery.
 - [Tools and extensions](docs/TOOLS.md) defines `Registrar`, CodeMode, credential references and community packages.
 - [Repository instructions](AGENTS.md) defines dependency ownership and implementation constraints.
-- [Original implementation specification](docs/IMPLEMENTATION_SPEC.md) records the earlier architecture. Use the v4 architecture for current design decisions.
+- [UI design](docs/UI_DESIGN.md) specifies the workbench, interaction states and terminal parity.

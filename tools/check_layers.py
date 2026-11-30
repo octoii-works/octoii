@@ -125,8 +125,8 @@ def check_engine_pins(errors):
             )
     for adapter in sorted(HARNESS_CRATES):
         matches = [package for package in packages if package["name"] == adapter]
-        if len(matches) != 1 or matches[0].get("version") != "0.0.1" or matches[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
-            errors.append(f"Cargo.lock must resolve {adapter} 0.0.1 from crates.io")
+        if len(matches) != 1 or matches[0].get("version") != "0.0.2" or matches[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+            errors.append(f"Cargo.lock must resolve {adapter} 0.0.2 from crates.io")
 
 
 def check_workspace(errors):

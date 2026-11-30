@@ -479,8 +479,6 @@ impl Connection {
         let event = match kind {
             TurnEventKind::TextDelta { text } => HarnessEvent::Text(text),
             TurnEventKind::ThoughtDelta { text } => HarnessEvent::Reasoning(text),
-            TurnEventKind::TextReplacement { text } => HarnessEvent::ReplaceText(text),
-            TurnEventKind::ThoughtReplacement { text } => HarnessEvent::ReplaceReasoning(text),
             TurnEventKind::ToolCall {
                 request_id,
                 name,
@@ -619,6 +617,108 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+
+    #[tokio::test]
+    async fn acp_provider_streams_through_the_stable_protocol() {
+        let workspace = tempfile::tempdir().unwrap();
+        let executable = workspace.path().join("agy-fixture");
+        let profile_dir = workspace.path().join("profile");
+        fs::create_dir(&profile_dir).unwrap();
+        let python = std::process::Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        assert!(python.status.success());
+        // Resolve the interpreter before the fixture gets an isolated HOME.
+        let python = String::from_utf8(python.stdout).unwrap();
+        let python = python.trim().replace('\'', "'\\''");
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nexec '{python}' -u \"$0.py\" \"$@\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            executable.with_extension("py"),
+            r#"import json
+import sys
+
+def send(**message):
+    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    params = request["params"]
+    method = request["method"]
+    if method == "initialize":
+        assert params["protocolVersion"] == 1
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                  "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.18"}}
+    elif method == "session/new":
+        result = {"sessionId": "session-1", "configOptions": [
+            {"id": "permission", "name": "Mode", "category": "mode", "type": "select",
+             "currentValue": "default", "options": [{"value": "default", "name": "Default"}]}]}
+    elif method == "session/prompt":
+        assert params["sessionId"] == "session-1"
+        send(method="session/update", params={"sessionId": "session-1", "update":
+            {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ready"}}})
+        result = {"stopReason": "end_turn"}
+    else:
+        raise AssertionError(method)
+    send(id=request["id"], result=result)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = ProviderHost {
+            config: AccountConfig {
+                executable: Some(executable),
+                acp_provider: Some("agy".into()),
+                plugin: None,
+                credential_files: Vec::new(),
+                secret_refs: BTreeMap::new(),
+                default_mode: Some("default".into()),
+                plan_mode: None,
+            },
+            descriptor: HarnessInstanceDescriptor {
+                identity: octoii_core::driver::HarnessInstanceRef {
+                    driver: HarnessDriverKind::Acp,
+                    host: siphon_store::DeviceId([0; 32]),
+                    instance_id: "fixture".into(),
+                },
+                name: "Antigravity fixture".into(),
+                notes: String::new(),
+                capabilities: [HarnessCapability::Resume].into(),
+            },
+            root: workspace.path().to_owned(),
+            profile_dir,
+            environment: BTreeMap::new(),
+            permission_mode: "default".into(),
+            model: None,
+            mcp: None,
+        };
+        let connection = host.connect(workspace.path()).await.unwrap();
+        let turn = HarnessTurn {
+            provider_handle: connection.open(workspace.path(), None).await.unwrap(),
+            logical_turn_id: "fixture-turn".into(),
+        };
+        connection
+            .start(&turn, "fixture prompt".into())
+            .await
+            .unwrap();
+        let next = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), connection.event())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+        let chunk = next().await;
+        assert_eq!(chunk.turn, turn);
+        assert!(matches!(chunk.event, HarnessEvent::Text(text) if text == "ready"));
+        let end = next().await;
+        assert_eq!(end.turn, turn);
+        assert!(matches!(end.event, HarnessEvent::Completed));
+    }
 
     #[test]
     fn unavailable_interactions_cannot_be_offered_again() {

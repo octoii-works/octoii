@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 10;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 11;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -317,8 +317,6 @@ struct WireEnvelope {
 enum WireLiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
-    TokenReplacement(String),
-    ReasoningReplacement(String),
     ToolProgress { call_id: String, message: String },
     TerminalChunk { terminal: String, data: Vec<u8> },
     ViewTouched { id: String, revision: u64 },
@@ -511,8 +509,6 @@ mod tests {
         for event in [
             LiveEvent::TokenDelta("hello".into()),
             LiveEvent::ReasoningDelta("thinking".into()),
-            LiveEvent::TokenReplacement("corrected".into()),
-            LiveEvent::ReasoningReplacement(String::new()),
             LiveEvent::ToolProgress {
                 call_id: "call".into(),
                 message: "working".into(),

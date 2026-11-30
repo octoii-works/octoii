@@ -360,13 +360,6 @@ impl ThreadLiveHub {
                         .edit(w, TextStreamOp::Append(delta))?;
                 }
             }
-            LiveEvent::TokenReplacement(text) => {
-                self.text_ingress.edit(w, TextStreamOp::Replace(text))?;
-            }
-            LiveEvent::ReasoningReplacement(text) => {
-                self.reasoning_ingress
-                    .edit(w, TextStreamOp::Replace(text))?;
-            }
             LiveEvent::ToolProgress { call_id, message } => {
                 if let Some(changed) = w.with_row(self.tools, &call_id, |row| {
                     row.map(|previous| previous != &message)

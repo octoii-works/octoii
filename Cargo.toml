@@ -41,11 +41,11 @@ siphon-octoii-bridge = { git = "ssh://git@github.com/devxiyang/siphon.git", tag 
 octoii-ai = "0.0.2"
 
 # Public provider adapters for opt-in daemon hosts
-octoii-harness-core = "0.0.1"
-octoii-harness-acp = "0.0.1"
-octoii-harness-codex = "0.0.1"
-octoii-harness-claude = "0.0.1"
-octoii-harness-plugin = "0.0.1"
+octoii-harness-core = "0.0.2"
+octoii-harness-acp = "0.0.2"
+octoii-harness-codex = "0.0.2"
+octoii-harness-claude = "0.0.2"
+octoii-harness-plugin = "0.0.2"
 
 # Key-addressed peer transport
 octoii-tunnel = { version = "0.0.2", default-features = false, features = ["e2ee"] }
