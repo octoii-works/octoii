@@ -18,10 +18,12 @@ postcard.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+siphon = { workspace = true, features = ["db"] }
 siphon-db = { workspace = true, features = ["trigram-index", "gcs-index"] }
 siphon-durable.workspace = true
 siphon-store = { workspace = true, features = ["lz4"] }
 siphon-tokio.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -36,7 +38,3 @@ workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
-tempfile = "3"
-
-[dev-dependencies]
-tempfile = "3"

@@ -12,6 +12,7 @@ use ed25519_dalek::VerifyingKey;
 use octoii_runtime::hub::{
     AUDIENCE_REQUEST, HubReply, HubRequest, HubRequestOperation, new_audience,
 };
+use siphon::TargetProfile;
 use siphon_durable::Clock;
 use siphon_hub::{
     BlindGcOutcome, HubResponse, PreparedReachability, PublicRelayCx, ReachabilityDigest,
@@ -103,7 +104,10 @@ impl NativeHub {
         let audience = new_audience();
         let mut hubs = BTreeMap::new();
         for scope in scopes {
-            let store = PackStore::open(root.join("scopes").join(hex::encode(scope.0)))?;
+            let store = PackStore::open_with_config(
+                root.join("scopes").join(hex::encode(scope.0)),
+                TargetProfile::CloudNode.pack_config(),
+            )?;
             let checkpoint = RosterCheckpoint::new(&checkpoints, scope);
             let (verifier, anchor_revision) = checkpoint
                 .open(&store, authority, bootstrap.remove(&scope))

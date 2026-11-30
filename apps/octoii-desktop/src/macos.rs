@@ -8,11 +8,13 @@ use std::{
 
 use clap::Parser;
 use octara::{
-    App, AppDefinition, HostReply,
-    model::{capture::FrameReceipt, input::InteractionEvent},
+    App, AppDefinition, FrameReceipt, HostReply,
+    model::input::InteractionEvent,
+    module::OctaraModule,
     runtime::{Input, RestartState, WindowId},
 };
 use octara_host_native::{ShellError, ShellHook};
+use octara_secure_store::{MacOsKeychain, module_with_macos_keychain};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
 mod browser;
@@ -132,7 +134,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         .with_module(octara_network::module())
         .with_module(octara_notifications::module())
         .with_module(octara_picker::module())
-        .with_module(octara_secure_store::module())
+        .with_module(desktop_secure_store())
         .with_module(octara_webview::module());
     Ok(ConnectedDesktop {
         application,
@@ -140,6 +142,12 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         runtime,
         executor,
     })
+}
+
+fn desktop_secure_store() -> impl OctaraModule {
+    // The ad-hoc bundle has no Data Protection access group. Use the same Keychain
+    // for reads and writes, governed by its own ACL and unlock policy.
+    module_with_macos_keychain(MacOsKeychain::Login)
 }
 
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -369,9 +377,81 @@ mod tests {
 
     use octara::{
         WindowDefinition,
+        module::{HostSurfaceKind, ModuleCall, ModuleError},
         prelude::{WindowOptions, el, point},
     };
     use octara_inspect::driver::HeadlessDriver;
+    use octara_secure_store::{AccessPolicy, SecureDelete, SecureGet, SecureSet};
+
+    #[test]
+    #[ignore = "requires an unlocked macOS login keychain"]
+    fn native_keychain_round_trip() {
+        const SERVICE: &str = "com.octoii.desktop.secure-store-smoke";
+        let mut driver = HeadlessDriver::default();
+        driver
+            .app_mut()
+            .runtime_mut()
+            .set_module_host_kind(HostSurfaceKind::MacOs);
+        driver
+            .launch(AppDefinition::new().with_module(desktop_secure_store()))
+            .unwrap();
+
+        let fixture = tempfile::tempdir().unwrap();
+        let account = format!(
+            "{}-{}",
+            std::process::id(),
+            fixture.path().file_name().unwrap().to_str().unwrap()
+        );
+        let secret = b"synthetic Octoii Keychain smoke value".to_vec();
+        let get = || SecureGet {
+            service: SERVICE.into(),
+            account: account.as_str().into(),
+        };
+        assert_eq!(keychain_call(&mut driver, get()).unwrap(), None);
+        let store = keychain_call(
+            &mut driver,
+            SecureSet {
+                service: SERVICE.into(),
+                account: account.as_str().into(),
+                secret: secret.clone().into(),
+                access: AccessPolicy::WhenUnlocked,
+            },
+        );
+        let load = keychain_call(&mut driver, get());
+        let system_item = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SERVICE, "-a", &account])
+            .output();
+        let remove = keychain_call(
+            &mut driver,
+            SecureDelete {
+                service: SERVICE.into(),
+                account: account.as_str().into(),
+            },
+        );
+        let absent = keychain_call(&mut driver, get());
+
+        store.unwrap();
+        assert_eq!(load.unwrap(), Some(secret.into()));
+        assert!(system_item.unwrap().status.success());
+        assert!(remove.unwrap());
+        assert_eq!(absent.unwrap(), None);
+    }
+
+    fn keychain_call<C: ModuleCall>(
+        driver: &mut HeadlessDriver,
+        request: C,
+    ) -> Result<C::Output, ModuleError> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        driver
+            .app_mut()
+            .update(|write| {
+                write.call_module(request, move |_, result| sender.send(result).unwrap());
+            })
+            .unwrap();
+        receiver
+            .try_recv()
+            .expect("the inline module worker completed its Keychain operation")
+    }
 
     #[test]
     fn window_memory_saves_the_latest_geometry_after_the_debounce() {

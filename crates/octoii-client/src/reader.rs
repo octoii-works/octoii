@@ -1,13 +1,13 @@
 //! Concurrent, authenticated read-only access to a daemon-owned local pack.
 #[cfg(unix)]
-use crate::profile::{AUTHORITY_FILE, MEMBERSHIP_FILE};
+use crate::profile::MEMBERSHIP_FILE;
 use crate::reactive::{
     ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS, catalog_key,
     thread_key_is_projected,
 };
 use crate::{
     Error, Result,
-    profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier},
+    profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier, native_target_profile},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
@@ -32,9 +32,8 @@ use siphon_db::{
 use siphon_durable::{DurableReader, EVENT_ARCHIVE_PREFIX, ReadScopeCx};
 use siphon_store::{
     DeviceId, DeviceRoster, E2eeError, PersonalMembership, RefHash, RefStore, RefWatch,
-    RefWatchUpdate, ScopeId, SignedRefHead, WatchFilter,
+    RefWatchUpdate, ScopeId, StoreError, WatchFilter,
 };
-use siphon_store::{StoreError, WatermarkTracker};
 use siphon_tokio::TokioPackReader;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,6 +59,37 @@ pub type LocalReader =
 const HISTORY_TURNS: usize = 48;
 const HISTORY_EVENT_BUDGET: u64 = 256;
 const HISTORY_READ_BATCH: u64 = 64;
+
+// Readers can be replaced on roster rotation and evicted for cold threads.
+// Retain only the last applied canonical revision across those lifetimes.
+#[derive(Clone, Copy)]
+pub(crate) struct CanonicalWatermark {
+    position: (u64, u64),
+    key_epoch: u32,
+    hash: RefHash,
+}
+
+impl CanonicalWatermark {
+    fn from_snapshot(snapshot: &ScopeSnapshot) -> Option<Self> {
+        let head = snapshot.head()?;
+        Some(Self {
+            position: (head.epoch, head.seq),
+            key_epoch: head.key_epoch,
+            hash: snapshot.ref_hash().expect("verified head has a hash"),
+        })
+    }
+
+    fn check_next(self, next: Option<Self>) -> Result<()> {
+        if next.is_none_or(|next| {
+            next.position < self.position
+                || next.key_epoch < self.key_epoch
+                || (next.position == self.position && next.hash != self.hash)
+        }) {
+            return Err(StoreError::RollbackAttack.into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ProjectedScope {
@@ -137,7 +167,6 @@ struct CachedMembership {
 #[derive(PartialEq, Eq)]
 struct MembershipFiles {
     membership: FileStamp,
-    authority: Option<FileStamp>,
 }
 
 #[cfg(unix)]
@@ -145,11 +174,7 @@ impl MembershipFiles {
     fn read(directory: &Path) -> Result<Self> {
         let membership =
             FileStamp::read(&directory.join(MEMBERSHIP_FILE))?.ok_or(Error::Uninitialized)?;
-        let authority = FileStamp::read(&directory.join(AUTHORITY_FILE))?;
-        Ok(Self {
-            membership,
-            authority,
-        })
+        Ok(Self { membership })
     }
 }
 
@@ -187,7 +212,7 @@ impl CachedMembership {
         loop {
             // The writer replaces the file atomically. Only cache a read bracketed
             // by the same file identities so it cannot be keyed to another version.
-            let membership = ProfileMembership::load(directory);
+            let membership = ProfileMembership::load_reader(directory);
             let current = MembershipFiles::read(directory)?;
             if files == current {
                 return Ok(Self {
@@ -207,7 +232,7 @@ impl ReadMembership {
         #[cfg(unix)]
         let authority = cached.membership.authority_id();
         #[cfg(not(unix))]
-        let authority = ProfileMembership::load(directory)?.authority_id();
+        let authority = ProfileMembership::load_reader(directory)?.authority_id();
         Ok(Self {
             directory: directory.to_owned(),
             authority,
@@ -228,7 +253,7 @@ impl ReadMembership {
             &cached.membership
         };
         #[cfg(not(unix))]
-        let membership = &ProfileMembership::load(&self.directory)?;
+        let membership = &ProfileMembership::load_reader(&self.directory)?;
         if membership.authority_id() != self.authority {
             return Err(Error::InvalidEnrollment(
                 "membership belongs to another authority",
@@ -253,7 +278,7 @@ pub struct ReadProfile {
 }
 impl ReadProfile {
     pub async fn open(path: &Path) -> Result<Self> {
-        Self::open_with_cache(path, Arc::new(NodeCache::new(16 * 1024 * 1024))).await
+        Self::open_with_cache(path, Arc::new(native_target_profile().node_cache())).await
     }
 
     pub(crate) async fn open_with_cache(path: &Path, cache: Arc<NodeCache>) -> Result<Self> {
@@ -480,7 +505,7 @@ impl ReadProfile {
         source: &Source,
         projected: &mut ProjectedScope,
         notices: &mpsc::Sender<ScopeNotice>,
-        watermarks: &mut WatermarkTracker,
+        watermarks: &mut BTreeMap<ScopeId, CanonicalWatermark>,
         store: &ReactiveStore,
     ) -> Result<()> {
         projected.invalidate();
@@ -520,7 +545,7 @@ impl ReadProfile {
         source: &Source,
         projected: &mut ProjectedScope,
         update: ScopeUpdate,
-        watermarks: &mut WatermarkTracker,
+        watermarks: &mut BTreeMap<ScopeId, CanonicalWatermark>,
         store: &ReactiveStore,
     ) -> Result<()> {
         let scope = self.scope(id)?;
@@ -528,17 +553,17 @@ impl ReadProfile {
             ScopeUpdate::Changes(snapshot, changes) => (snapshot, Some(changes)),
             ScopeUpdate::Reset(snapshot) => (snapshot, None),
         };
-        check_head_advance(
-            projected.snapshot.as_deref().and_then(ScopeSnapshot::head),
-            next.head(),
-        )?;
-        let position = next.head().map(head_position);
-        if watermarks.watermark(id) > position {
-            return Err(StoreError::RollbackAttack.into());
-        }
         if let Some(head) = next.head() {
-            watermarks.check(head).map_err(StoreError::from)?;
+            head.validate_canonical().map_err(StoreError::from)?;
+            if head.scope_id != id {
+                return Err(StoreError::Unauthorized.into());
+            }
         }
+        let revision = CanonicalWatermark::from_snapshot(&next);
+        if let Some(previous) = watermarks.get(&id) {
+            previous.check_next(revision)?;
+        }
+        let position = revision.map(|revision| revision.position);
         // Archiving removes hot rows and publishes their immutable archive
         // index together. Reconcile logical history across both tiers.
         let changes = changes.filter(|changes| {
@@ -610,8 +635,8 @@ impl ReadProfile {
             };
             store.reset_durable(source, rows, proposals, history)?;
         }
-        if let Some(head) = next.head() {
-            watermarks.observe(head).map_err(StoreError::from)?;
+        if let Some(revision) = revision {
+            watermarks.insert(id, revision);
         }
         projected.snapshot = Some(next);
         projected.integrated_inbox_proposal = integrated;
@@ -839,7 +864,6 @@ async fn watch_scope(
                         ScopeUpdate::Reset(snapshot)
                     }
                 };
-                check_head_advance(snapshot.head(), update.snapshot().head())?;
                 snapshot = Arc::clone(update.snapshot());
                 if notices.send(notice(Ok(update))).await.is_err() {
                     return Ok(());
@@ -862,35 +886,16 @@ async fn canonical_snapshot(
     scope: &LocalReader,
     previous: Option<&ScopeSnapshot>,
 ) -> Result<ScopeSnapshot> {
-    let head = scope.refs().get_ref(scope.id()).await?;
-    check_head_advance(previous.and_then(ScopeSnapshot::head), head.as_ref())?;
-    match (previous, head) {
-        (Some(previous), Some(head)) => Ok(scope.snapshot_advance(previous, head).await?),
-        (_, head) => Ok(scope.snapshot_at(head).await?),
+    let Some(previous) = previous else {
+        return Ok(scope.snapshot().await?);
+    };
+    if let Some(head) = scope.verified_current_head().await? {
+        return Ok(scope.snapshot_advance(previous, head).await?);
     }
-}
-
-fn head_position(head: &SignedRefHead) -> (u64, u64) {
-    (head.epoch, head.seq)
-}
-
-fn check_head_advance(
-    previous: Option<&SignedRefHead>,
-    next: Option<&SignedRefHead>,
-) -> Result<()> {
-    if let Some(next) = next {
-        next.validate_canonical().map_err(StoreError::from)?;
-    }
-    if let Some(previous) = previous
-        && next.is_none_or(|next| {
-            next.key_epoch < previous.key_epoch
-                || head_position(next) < head_position(previous)
-                || (head_position(next) == head_position(previous) && next != previous)
-        })
-    {
+    if previous.head().is_some() {
         return Err(StoreError::RollbackAttack.into());
     }
-    Ok(())
+    Ok(scope.snapshot_at(None).await?)
 }
 
 async fn watch_snapshot(
@@ -903,7 +908,6 @@ async fn watch_snapshot(
     while let Some(Some(update)) = refs.recv().now_or_never() {
         match update {
             RefWatchUpdate::Head(head) if Some(head.hash().map_err(StoreError::from)?) == hash => {
-                check_head_advance(previous.head(), Some(&head))?;
                 return match scope
                     .snapshot_advance(previous, Arc::unwrap_or_clone(head))
                     .await
@@ -1060,19 +1064,17 @@ mod tests {
         Scope<TokioPackStore, TokioPackStore, ScopeVerifier, PersonalMembership, InlineWorkPool>;
 
     fn write_membership(path: &Path) {
-        use crate::profile::{AUTHORITY_FILE, IDENTITY_FILE, MEMBERSHIP_FILE};
+        use crate::profile::{IDENTITY_FILE, MEMBERSHIP_FILE};
+        use siphon_store::{KeyEnvelope, MasterRootKey};
+        use x25519_dalek::PublicKey;
 
         let identity = Identity {
             signer: SigningKey::from_bytes(&[5; 32]),
             agreement: [6; 32].into(),
         };
         let device = identity.id();
-        let write_secret = |file, second: [u8; 32]| {
-            let bytes = [identity.signer.to_bytes(), second].concat();
-            std::fs::write(path.join(file), bytes).unwrap();
-        };
-        write_secret(IDENTITY_FILE, identity.agreement.to_bytes());
-        write_secret(AUTHORITY_FILE, [7; 32]);
+        let bytes = [identity.signer.to_bytes(), identity.agreement.to_bytes()].concat();
+        std::fs::write(path.join(IDENTITY_FILE), bytes).unwrap();
         let scopes = personal_scopes(device)
             .into_iter()
             .chain([THREAD_SCOPE])
@@ -1091,9 +1093,19 @@ mod tests {
                     },
                 );
                 roster.sign(&identity.signer).unwrap();
+                let key = MasterRootKey([7; 32]).derive_scope_key(id, 0);
+                let envelope = KeyEnvelope::seal(
+                    id,
+                    0,
+                    &key,
+                    &PublicKey::from(&identity.agreement),
+                    &identity.signer,
+                    &mut rand::rngs::OsRng,
+                )
+                .unwrap();
                 let mut grant = ScopeGrant {
                     rosters: Vec::new(),
-                    envelopes: Vec::new(),
+                    envelopes: vec![hex::encode(envelope.encode())],
                 };
                 grant.append(&roster).unwrap();
                 grant
@@ -1162,7 +1174,7 @@ mod tests {
                 let store = ReactiveStore::default();
                 let source = Source::Thread("thread".into());
                 let mut projected = ProjectedScope::default();
-                let mut watermarks = WatermarkTracker::default();
+                let mut watermarks = BTreeMap::new();
                 let (notices, mut receiver) = mpsc::channel(8);
                 profile.refresh().await.unwrap();
                 profile
@@ -1330,13 +1342,15 @@ mod tests {
                     .snapshot_at(Some(fork))
                     .await
                     .unwrap();
+                // A cold binding starts without a retained snapshot.
+                let mut rebound = ProjectedScope::default();
                 for invalid in [base, Arc::new(fork)] {
                     assert!(matches!(
                         profile
                             .project_scope(
                                 THREAD_SCOPE,
                                 &source,
-                                &mut projected,
+                                &mut rebound,
                                 ScopeUpdate::Reset(invalid),
                                 &mut watermarks,
                                 &store

@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 8;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 9;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]

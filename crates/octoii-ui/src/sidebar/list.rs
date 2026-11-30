@@ -398,9 +398,8 @@ mod tests {
             .draw
             .as_ref()
             .unwrap()
-            .items()
-            .into_iter()
-            .find_map(|item| match item {
+            .placed_items()
+            .find_map(|placed| match placed.resolve().as_ref() {
                 PaintItem::Quad(quad) if quad.source == port => Some(quad.rect),
                 _ => None,
             })

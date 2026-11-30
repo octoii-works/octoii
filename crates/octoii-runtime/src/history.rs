@@ -357,8 +357,23 @@ mod tests {
                 let outcome = node.submit(&thread.id, InboxItem::Cancel).await.unwrap();
                 assert!(matches!(outcome, TurnOutcome::Complete(events) if events.len() == 1 && events[0].0 == 1025));
 
-                tokio::time::timeout(Duration::from_secs(5), changes.recv()).await.unwrap().unwrap().unwrap();
-                let snapshot = reader.snapshot().await.unwrap();
+                let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        changes.recv().await.unwrap().unwrap();
+                        let snapshot = reader.snapshot().await.unwrap();
+                        // A lease epoch change can reset any watch before the archive is ready.
+                        if !reader
+                            .range(&snapshot, KeyRange::prefix(EVENT_ARCHIVE_PREFIX))
+                            .await
+                            .unwrap()
+                            .is_empty()
+                        {
+                            break snapshot;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
                 assert_eq!(snapshot.head().unwrap().epoch, seed.epoch + 1);
                 assert_eq!(ReadScopeCx::at(reader, &snapshot).read_latest_events(1025).await.unwrap()[0].0, 257);
                 node.close_sessions().await;

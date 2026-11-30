@@ -202,7 +202,10 @@ impl VerifiedRefSink for ExecutionHub {
     async fn persist_verified_ref(&self, head: &SignedRefHead) -> siphon_store::Result<()> {
         let scope = self.local.id();
         let reader = self.local.reader();
-        let previous = reader.refs().get_ref(scope).await?;
+        let previous = reader
+            .verified_current_head()
+            .await
+            .map_err(as_store_error)?;
         if previous.as_ref().map(SignedRefHead::hash).transpose()? == Some(head.hash()?) {
             return Ok(());
         }

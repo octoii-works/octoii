@@ -42,7 +42,9 @@ use crate::{Error, Result, remote::TunnelState};
 use crate::membership::{Membership, create_identity};
 use octoii_client::{
     NewThread,
-    profile::{DeviceGrant, DeviceRequest, Identity, ScopeAuthority, ScopeVerifier},
+    profile::{
+        DeviceGrant, DeviceRequest, Identity, ScopeAuthority, ScopeVerifier, native_target_profile,
+    },
 };
 
 pub type LocalScope =
@@ -83,10 +85,10 @@ impl LocalProfile {
 
     fn from_store(path: &Path, store: Arc<PackStore>, identity: Identity) -> Result<Self> {
         let directory = path.canonicalize()?;
-        let membership = Membership::load(&directory)?;
+        let membership = Membership::load(&directory, identity.id())?;
         let catalog_id = catalog_scope_id(membership.data.authority_id());
         let scope = membership.authority_for(catalog_id, catalog_id, &identity)?;
-        let cache = Arc::new(NodeCache::new(16 * 1024 * 1024));
+        let cache = Arc::new(native_target_profile().node_cache());
         let catalog = open_scope(&store, &identity, scope, Arc::clone(&cache))?;
         Ok(Self {
             directory,
@@ -819,11 +821,11 @@ async fn create_store(path: &Path) -> Result<Arc<PackStore>> {
 }
 
 async fn open_pack(path: PathBuf) -> Result<Arc<PackStore>> {
-    Ok(
-        tokio::task::spawn_blocking(move || PackStore::open(path).map(Arc::new))
-            .await
-            .map_err(std::io::Error::other)??,
-    )
+    Ok(tokio::task::spawn_blocking(move || {
+        PackStore::open_with_config(path, native_target_profile().pack_config()).map(Arc::new)
+    })
+    .await
+    .map_err(std::io::Error::other)??)
 }
 
 fn open_scope(
@@ -940,6 +942,10 @@ mod tests {
         profile_reader.refresh().await.unwrap();
         let materialized = reader
             .snapshot_advance(&journal, rollup.head)
+            .await
+            .unwrap();
+        reader
+            .verify_scope_invariants(materialized.head().unwrap())
             .await
             .unwrap();
         assert_ne!(materialized.root(), journal.root());

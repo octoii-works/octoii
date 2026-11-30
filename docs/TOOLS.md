@@ -80,7 +80,7 @@ The kernel owns exactly seven syscall families. This table defines the agent-fac
 | --- | --- | --- |
 | `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and `QuotaLedger` rate-limit health. |
 | `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
-| `view` | `list`, `read`, `open`, `update`, `close`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, inline HTML and Plan. |
+| `view` | `list`, `read`, `open`, `update`, `close`, `render_scene`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, Scene, inline HTML and Plan. |
 | `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |
 | `schedule` | `list`, `read`, `create`, `update`, `delete` | `once`, `cron`, `heartbeat`, `watch` and `webhook` triggers. Verify webhook signatures and deduplicate deliveries. |
 | `secret` | `request`, `list_refs` | Host-owned `SecuritySurface` and the zero-plaintext agent boundary. |
@@ -174,4 +174,8 @@ Record the content-addressed SHA-256 hash of each installed community package, c
 | **L0** · QuickJS-NG sandbox | Construct the `octoii-script` `Host` with only the approved `tools.*` subset. Other tools are absent from the JS namespace, discovery and signatures. The VM has no ambient authority. Resource limits and per-call effect policy still apply. |
 | **L1** · External MCP or host process | Show the executable or service, network destinations and accessible paths in `SecuritySurface` at install and authorization. Refuse grants the host cannot enforce. A boundary change needs approval. Mutations and other protected operations require an `Effect` check and a verified `SignedApproval`. |
 
-Extensions present declarative data through the `view` syscall, including the `ui.render_html` payload handled by `view.render_html`. Blocking questions use `thread.ask` when authorized. Apply host content restrictions to HTML and expose only the declared data bindings. Extensions cannot inject code into Octara, load Rust `dylib` UI plugins or draw into, restyle or impersonate `SecuritySurface`.
+Verify signed built-in packages with `octara-release` before activation. A verified release signature establishes provenance. The locked hash and capability approval still govern installation and updates.
+
+### Declarative scene views
+
+Agents and L0/L1 extensions should prefer `view.render_scene` with an `octara::declarative::ScenePacket` (`octara.scene/2`). Validate packet bounds, declared bindings and `view:write` before the host lowers it to `FrameScene` for native Metal presentation. Reserve `octara-webview` for browsing, `preview` and heavy JavaScript charts. Apply host content restrictions to `view.render_html`. Authorized blocking questions use `thread.ask`. Keep executable UI code, native plug-ins and all drawing or styling of `SecuritySurface` under host ownership.

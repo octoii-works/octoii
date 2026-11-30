@@ -10,15 +10,15 @@ Cut over with fresh profiles and one contract per schema, storage format and wir
 
 | Layer | v4 coordinate | Ownership |
 | --- | --- | --- |
-| Storage and execution | `siphon v0.0.1` at `aac9a4ed1f832c1f710a39bcb7d888d183fe2de1` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, authenticated scope snapshots, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
-| UI and platform | `octara* 0.1.4` at `ad21f03f07530d44655571422f5ca78924847b1f` from `ssh://git@github.com/devxiyang/octara.git` | Reactive and retained UI, layout, text, native drawing, Inspect and platform modules |
+| Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
+| UI and platform | `octara* 0.1.7` at `071fe7f548fdb1c0b01252435587050ffff7d3aa` from `ssh://git@github.com/devxiyang/octara.git` | Reactive UI, layout, text, unified `FrameScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |
 | Model integration | `octoii-ai 0.0.2` on crates.io | Model catalog, multimodal vocabulary, credentials, usage and provider drivers |
 | Deterministic JavaScript | QuickJS-NG `v0.18.0` | JIT-free VM embedded only by `octoii-script` for bounded, replayable execution, including on iOS |
 
-Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.4"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
+Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.7"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
 
 ## 2. Mechanism and policy
 
@@ -120,7 +120,7 @@ Octara projects actionable bars or cards with **View old directory**, **Keep** a
 | A · Native host integrations | Keep native tools and host adapters in private `crates/octoii-ext-host`. Gate them individually with `ext-preview`, `ext-os-desktop`, `ext-os-mobile`, `ext-ssh`, `ext-device` and `harnesses`. Each target selects only the features it supports. Cloud nodes and iOS have no desktop dependencies. `harnesses` attaches the independent driver adapters under the host policy described above. |
 | B · Protocol and API integrations | Publish `octoii-works/octoii-extensions` under MIT OR Apache-2.0 and accept community pull requests there. The repository depends on neither Siphon nor Octara. Packages use the public `extension.toml` contract, QuickJS-NG or MCP, opaque `SecretRef` and a closed `capabilities` set. `forge`, `issues` and standard `workflows` live here. |
 
-The portable built-in tools live in `octoii-ext-std`. Bundle high-use Class B packages as signed extensions and verify their signatures and locked hashes. Hot updates follow the community [package and capability checks](TOOLS.md#extension-capabilities-and-trust-levels).
+The portable built-in tools live in `octoii-ext-std`. Verify signed built-in Class B packages with `octara-release` and apply the same locked hashes and [package and capability checks](TOOLS.md#extension-capabilities-and-trust-levels) to hot updates.
 
 ## 4. Pack storage, history and sync
 
@@ -128,9 +128,9 @@ The portable built-in tools live in `octoii-ext-std`. Bundle high-use Class B pa
 
 The v4 storage baseline is Siphon's 4 KiB-aligned unified PackStore journal and `SIPHMNF3` manifest, with aligned `NodeCache` reads. Journal rollovers and notification coalescing are normal. Open a fresh development profile for format cutovers. Back up an existing profile before any explicitly authorized reset.
 
-Profile scopes use Siphon's `DeltaPolicy::Journal` with a rollup threshold of 16 commits and a maximum of 16 edits per journal commit. Larger write sets materialize directly. Siphon stores values above its 4 KiB inline threshold as encrypted TOAST blobs in both journal and materialized snapshots. Octoii propagates staging errors before publication. Siphon's `DbLimits::DEFAULT` admits keys up to 8 KiB, values up to 64 MiB and 128 retained roots per scope with names up to 128 bytes. `DurableLimits::DEFAULT` caps turns and inboxes at 16,384 items and 64 MiB each, with at most 64 running effects.
+The host selects Siphon's `TargetProfile::{Desktop, Mobile, CloudNode, WasmEdge}` cost model. It supplies `NodeCache`, the TOAST inline limit, `DeltaPolicy::Journal`, `PackStoreConfig`, `TransferWindow` and `SchedulerTimingConfig`. Octoii propagates staging errors before publication. Siphon's `DbLimits::DEFAULT` admits keys up to 8 KiB, values up to 64 MiB and 128 retained roots per scope with names up to 128 bytes. `DurableLimits::DEFAULT` caps turns and inboxes at 16,384 items and 64 MiB each, with at most 64 running effects.
 
-A ref notification wakes the read side. Refresh the pack and advance from the last verified snapshot to the observed canonical head with `ScopeReader::snapshot_advance`. Siphon loads a journal suffix when the snapshots share the correct base. A typed `RefWatchUpdate::Resync` requests authoritative scope reads. A pack rollover resets the `ScopeWatch` stream with the verified snapshot. Apply available keyed deltas in verified order or rebase the projection on reset. Compare ref coordinates and reject rollback or divergent same-position heads.
+A ref notification wakes the read side. Pass the accepted canonical watermark through Hub and Pack reads. Advance with `ScopeReader::snapshot_advance` when the next head extends the verified base. After a jump or `RefWatchUpdate::Resync`, refresh from the authoritative head and reconcile the DeltaRing projection through its verified reset. Reject rollback and divergent same-position heads.
 
 Siphon's key-only DeltaRing and RadixTree prefix watches select changed keys. The client reads values from the corresponding verified snapshot and publishes structurally shared projections. After lag, rebuild the affected projection with its bounded history window and device-local focus intact. Keep the selected, running and approval-pending scopes warm. The current idle budgets are ten on desktop and three on iOS.
 
@@ -158,6 +158,8 @@ Advertise three ALPNs on one `octoii-tunnel` endpoint. Admission uses `E2eeAutho
 
 SY v2 keeps authenticated bidirectional sessions open for incremental scope sync. P0 carries inline deltas and lease or ref coordination. P2 carries credit-bounded graph data. Scope IDs and grants stay in the session protocol so a scope failure can be isolated without losing the peer session.
 
+`siphon-net` provides small-packet FEC for eligible P0 datagrams. Current Octoii P0 uses reliable SY v2 streams. Keep that control and credit-bounded P2 traffic in their respective lanes.
+
 The exec host binds a request to the device-local workspace registration, signed scope and active epoch. A synced path advertisement has no local execution authority. RE v3 signs the pipeline or PTY mode and initial size with its `ManagedLaunch`. Bounded stdout and stderr rings support offset-based reads and credit-bounded subscriptions. Managed effect identity and the execution journal support attachment and reconciliation. Visible execution results are written back to the originating thread's `e/` stream under its valid lease.
 
 M2.5 deletes `octoii/hub/v1` and the old workspace RPC from the M2 baseline. These three ALPNs are the complete v4 peer surface. The optional signed loopback read-only HTTP/1.1 control plane remains a separate application service. HTTP/3 remains contingent on an upstream server API and its own acceptance.
@@ -182,6 +184,10 @@ Observers use a no-op `MetricsSink` by default. Enabled sinks record scope trans
 
 Mount one transcript viewport per window. Render block-keyed Markdown with Octara virtual lists, `DocumentCache` and `ExtentCache`. Preserve scroll and selection through stable row and block identity. Drafts and carets stay UI-local. Follow-ups stay in the durable inbox.
 
+Octara `0.1.7` renders through a single `FrameScene` to Metal. Use `octara-markdown::MarkdownComposer` with replaceable block slots for the workbench editor. Pair `octara-kernel` Myers/Bitap for in-view search with authorized Trigram/GCS predicate pushdown in `siphon-db` for persisted corpus search.
+
+Prefer `octara::declarative::ScenePacket` (`octara.scene/2`) for Agent and L0/L1 extension views. The host lowers `view.render_scene` to the native presentation path designed for 120 Hz. Use `octara-webview` for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
+
 Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 
 - **L0 typed styles**. Delete `tw!()` and redundant wrappers in `octoii-ui-core/src/design/`. Prefer short typed `Styled` methods and static `CompiledStyle` references for reusable styles. On the 64-bit target a static reference occupies eight bytes. Layout, visual and text styles use their independent `LayoutStyleId`, `VisualStyleId` and `TextStyleId` pools.
@@ -203,7 +209,9 @@ Desktop host integration uses `octara-notifications` for permission, presentatio
 
 Set native entry points, module settings, privacy usage descriptions and resource declarations in `octara.toml`. Delete the hand-written `.app` assembly scripts and build with `octara bundle`. Register platform backends only in the matching host. Use module mocks in deterministic UI tests. Make `octara-devtools` debug-only and check release builds for its absence. Record at least one redacted `.octara-repro` fixture and verify bit-identical headless replay.
 
-Two native host dependencies remain open at the pinned Octara `0.1.4`. The Apple secure-store adapter requests the Data Protection Keychain, where the ad hoc host's device-only `SecureSet` probe returned `PermissionDenied`. The bundle-generated runner has no entry point for Octoii's `ShellHook`; the direct runner supplies ongoing window-state writes, draft caret restoration, and reply-selection synchronization. Keep those results distinct from the resident approval presence verifier and the passing bundle smoke test.
+Select the Login Keychain explicitly for the ad-hoc macOS bundle. The resident binary keeps the authority signing key and Siphon `MasterRootKey` there, with a reference in the profile. Desktop readers use signed per-scope envelopes addressed to the separate device identity and never load the authority root. A missing or denied root fails closed. Bundle Octoii's own `[[bin]]` or `shell_hook` so the packaged host drives window-state writes, draft caret restoration and reply-selection synchronization. Verify real `SecureSet` and `SecureGet` plus packaged relaunch in an isolated profile.
+
+Use `octara-release` for desktop updates. Verify Ed25519-signed releases and monotonic sequence numbers, acquire a launch lease for the candidate and call `Session::confirm` after its first presented frame. An unconfirmed launch rolls back to the last confirmed release.
 
 ## 8. Deployment matrix
 
@@ -215,7 +223,7 @@ Two native host dependencies remain open at the pinned Octara `0.1.4`. The Apple
 | Linux or cloud node | `siphon/preset-cloud-node` with explicit tenant, storage and execution authority. | Headless peer, workspace and sandbox host. Desktop UI is an independent client. |
 | Remote-SSH host | User-owned daemon bootstrapped or attached over an existing OpenSSH route. Enable `harnesses` on the remote build when needed. | The same workspace and exec contract over SSH stdio or Unix socket forwarding. |
 | Agentless SSH target | Existing SSH service on an explicitly registered host. The originating tool host owns authorization and the durable record. | Optional `ssh.*` operations over OpenSSH. No remote Octoii install is required. |
-| Blind relay or edge Hub | `siphon/preset-edge-hub` with an isolated ciphertext backend. Admin-signed reachability and verified refs govern maintenance. | Opaque transport and Hub operations only. No device master key or workspace execution authority. |
+| Blind relay or edge Hub | Native Hub uses `TargetProfile::CloudNode`. Siphon's Wasm relay uses `preset-edge-hub` and `TargetProfile::WasmEdge` with isolated ciphertext storage. Admin-signed reachability and verified refs govern maintenance. | Opaque transport and Hub operations only. No device master key or workspace execution authority. |
 | Web/MCP consumers | Authorized capability projection of the same scope and cursor model. Treat remote implementation as separately gated. | Web may use an appropriate Octara host preset. MCP and SSE use the optional daemon capability surface. |
 | Deterministic simulation | `siphon/preset-dst`, mock providers, virtual time, explicit faults and replay. | Headless Octara fixtures and typed test modules verify projection and interaction. |
 
@@ -228,18 +236,20 @@ Apple deployment baselines are macOS 15.4 and iOS 18.4. Apple UI targets use the
 | M1 complete at `0ee03c8` | Durable turns, typed signed approvals, native inbox read, independent Secrets scope, fenced checkpoint restore and retirement of `octoii-edge`. |
 | M2 complete at `1f2bbbe` | Native lifecycle and expiry scheduling, client DeltaRing projection, online local GC and opt-in signed HTTP/1.1, SSE and MCP reads. |
 | M2.5 complete at `a4e20f94` | Aligned Siphon Phase C (M7 and M8) at `96d4a65`. Added the aligned pack format, `snapshot_advance`, cold archive, blind Hub GC, three peer lanes, orthogonal traits, MLFQ, `MetricsSink` and the v4 thread, catalog and registry schemas. |
-| M3 and Siphon M9 | Preserve the Octara `0.1.4 @ ad21f03f` UI and package work. Add resident approval presence verification and align Journal admission, RE v3 managed execution and SY v2 synchronization with Siphon `aac9a4e`. Gate on workspace tests including the control plane, exact replay, strict Clippy, fmt and diff, six-library iOS checks, dependency graph checks and native evidence. Track the pinned Octara host boundaries above separately. |
-| M4 planned | Publish `octoii-works/octoii-harness` and integrate it behind `harnesses`. Deliver isolated multi-account instances, `Handoff`, CodeMode-over-MCP, `octoii exec` and the core syscall operations. Verify feature-off dependency exclusion, continuation and delivery recovery, equivalent tool authorization across entry points, and [workbench acceptance](#m4-workbench-acceptance). |
+| M3 and Siphon M9 complete at `506d2c6` | Octara `0.1.4 @ ad21f03f` UI and package work, resident approval presence verification, Journal admission, RE v3 and SY v2 on Siphon `aac9a4e`. |
+| M3.5 | Align Siphon M10 and Octara `0.1.7`. Gate on `python3 tools/check_layers.py`, workspace tests with and without the control plane, exact replay, both strict Clippy configurations, fmt and diff, six-library iOS checks, real Keychain reads and writes, ARM64 bundle smoke and matched Apple M4 frame telemetry. |
+| M4A planned | Publish `octoii-works/octoii-harness` behind `harnesses`. Deliver isolated accounts, `Handoff`, `octoii-script` v2, CodeMode-over-MCP, `octoii exec` and core syscalls. Verify feature-off isolation, delivery recovery and equivalent authorization across entry points. |
+| M4B planned | Simplify the workbench and shared UI around Octara `0.1.7` and verify [workbench acceptance](#m4b-workbench-acceptance). |
 | M5 planned | Deliver host feature gates, the [companion extension repository](#extension-repositories), signed built-in packages, hot updates, durable script workflows, community extension loading, asynchronous hidden Git ref checkpoints, three-priority Git limits and standalone `octoii-pty`. Add remote Harness launch over `octoii/exec/v1`, Workspace and Thread migration with durable advisories, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, target dependencies, replay, interrupted migration recovery, dirty-worktree decisions, guarded cleanup and both SSH paths through a `ProxyJump` fixture. |
 
 M2.5 tests cover pack recovery and rollover, coalesced ref notifications, cold/hot cursor continuity, stale GC refusal, peer admission and credit under bulk load, and leased tool recovery. M3 tests exercise light and dark themes, density and accessibility preferences, UI and host module mocks, release dependency exclusion, and the fixture replay.
 
-M3 also records an Apple M4 Release `FrameTelemetry` comparison against `4dd23be`. Use the same Retina 2560 × 1600 drawable, display and input rates, visibility and fixture for both builds. The baseline GPU p95 for steady heavy-thread scrolling is **16.90 ms**. Include the full scroll traversal, packet merging, placeholder occupancy, cold and warm thread switching, right panel opening and closing, and the 121-update resize case. Separate software-driven resize from OS live resize. Report sample counts, frame cadence, GPU and presentation stages and ARM64 binary size. Treat performance as an acceptance measurement.
+Compare M3.5 Apple M4 Release `FrameTelemetry` to `4dd23be` and M3 `0.1.4`. Match the Retina 2560 × 1600 drawable, display and input rates, visibility and fixture. Report sample counts, whole-frame GPU p95, scroll presentation gaps, cold sidebar and right panel open/close p95, positive presentation timestamps during 121 software resize updates and ARM64 binary size. Record OS live resize separately when measured.
 
-### M4 workbench acceptance
+### M4B workbench acceptance
 
 1. **Static hot-path views.** Lift sidebar rows, bubbles, workbench toolbars, diff rows, approval cards and badges into `#[ui]` `.rodata` templates and attach static styles through the 8-byte `&'static CompiledStyle` pointer on ARM64. In the matched native Release fixture, target p95 dispatch-to-presentation below **20 ms** for right-panel opening and closing and below **25 ms** for a cold thread switch.
 2. **Borrowed views and native split panes.** Use `ExternalTextSource` and `ExternalExtentSource` for diff, terminal and file previews. Use `octara-headless::Resizable` and `split_pane` for pane layout and delete manual splitter and slice-copy paths.
 3. **Shared design and theme.** Remove redundant wrappers from `octoii-ui-core/src/design/` and reduce `theme.rs` to `ThemePack` and `ThemeTokenOverlay`. Complete the use of `Radius::Concentric` for nested surfaces and `HapticToken` for tactile feedback.
 4. **Fast-scroll occupancy.** Use stable block-height indexes and Octara P1/P2 pre-mount priorities. Compare placeholder and empty-slot observations on the matched fast-scroll workload and verify a material reduction.
-5. **Desktop shell and workbench.** Deliver the progressive workbench and three attention states with a smaller UI and desktop shell. Adopt the upstream `ShellHook` bundle entry point when available and align persistence around `App::export_persisted` and `RestartState`.
+5. **Desktop shell and workbench.** Deliver the progressive workbench and three attention states with a smaller UI and desktop shell. Use the packaged `ShellHook` and align persistence around `App::export_persisted` and `RestartState`.

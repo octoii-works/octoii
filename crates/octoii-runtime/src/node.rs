@@ -111,12 +111,13 @@ pub struct Node {
 }
 impl Node {
     pub fn new(profile: LocalProfile, config: NodeConfig, host: Rc<dyn ExecutionHost>) -> Self {
+        let sessions = sessions::Sessions::new(profile.clock().now_ms());
         Self {
             profile: Rc::new(profile),
             config,
             streams: RefCell::default(),
             turns: RefCell::default(),
-            sessions: sessions::Sessions::default(),
+            sessions,
             pending_proposals: RefCell::default(),
             hub: None,
             host,

@@ -1,6 +1,7 @@
 [application]
 id = "com.octoii.desktop"
 name = "Octoii"
+bin = "octoii-desktop"
 
 [macos]
 signing_identity = "-"

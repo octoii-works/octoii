@@ -5,16 +5,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
-    num::{NonZeroU32, NonZeroUsize},
     path::Path,
     sync::Arc,
 };
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id, secrets::secrets_scope_id};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use siphon_db::{DeltaPolicy, NodeCache, ScopeConfig, ScopeReader};
+use siphon::TargetProfile;
+use siphon_db::{NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{
     AuthError, AuthVerifier, ChunkCrypto, ChunkId, CipherSuite, Codec, DeviceId, DeviceRoster,
     EncryptedChunkAccess, FramingProfile, KeyEnvelope, LocallySignedHead, MasterRootKey, Padding,
@@ -25,15 +24,25 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{Error, Result};
 
+mod keys;
+pub use keys::{ProfileRootStore, install_profile_root_store, persist_profile_key};
+
 pub const IDENTITY_FILE: &str = "identity";
 pub const AUTHORITY_FILE: &str = "authority";
 pub const MEMBERSHIP_FILE: &str = "membership.json";
 const REQUEST_DOMAIN: &[u8] = b"octoii/v2/device-request\0";
 const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
-const PROFILE_DELTAS: DeltaPolicy = DeltaPolicy::Journal {
-    rollup_threshold: NonZeroU32::new(16).unwrap(),
-    max_edits: NonZeroUsize::new(16).unwrap(),
-};
+
+/// Cost defaults shared by the native profile writer and its readers.
+pub const fn native_target_profile() -> TargetProfile {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        TargetProfile::Mobile
+    } else if cfg!(target_os = "linux") {
+        TargetProfile::CloudNode
+    } else {
+        TargetProfile::Desktop
+    }
+}
 
 pub struct Identity {
     pub signer: SigningKey,
@@ -87,11 +96,7 @@ impl Owner {
 }
 
 fn read_secret<const N: usize>(directory: &Path, name: &str) -> Result<[[u8; 32]; N]> {
-    let bytes = match fs::read(directory.join(name)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(Error::Uninitialized),
-        Err(error) => return Err(error.into()),
-    };
+    let bytes = keys::read_profile_key(directory, name)?;
     bytes
         .as_chunks::<32>()
         .0
@@ -235,11 +240,9 @@ pub fn personal_scopes(authority: DeviceId) -> [ScopeId; 3] {
 
 impl ProfileMembership {
     pub fn load(directory: &Path) -> Result<Self> {
-        let grant = read_grant(directory)?;
-        let authority = authority_key(grant.authority)?;
-        let scopes = grant.into_scopes()?;
-        let owner = match Owner::read(directory) {
-            Ok(owner) if owner.signer.verifying_key() == authority => Some(owner),
+        let mut membership = Self::load_reader(directory)?;
+        membership.owner = match Owner::read(directory) {
+            Ok(owner) if owner.signer.verifying_key() == membership.authority => Some(owner),
             Ok(_) => {
                 return Err(Error::InvalidEnrollment(
                     "local authority does not match the account",
@@ -248,10 +251,15 @@ impl ProfileMembership {
             Err(Error::Uninitialized) => None,
             Err(error) => return Err(error),
         };
+        Ok(membership)
+    }
+
+    pub(crate) fn load_reader(directory: &Path) -> Result<Self> {
+        let grant = read_grant(directory)?;
         Ok(Self {
-            authority,
-            owner,
-            scopes: RefCell::new(scopes),
+            authority: authority_key(grant.authority)?,
+            owner: None,
+            scopes: RefCell::new(grant.into_scopes()?),
         })
     }
 
@@ -315,31 +323,16 @@ impl ProfileMembership {
             epochs.insert(roster.key_epoch);
         }
         let mut membership = PersonalMembership::from_verifier(native.clone());
-        if let Some(owner) = &self.owner {
-            for epoch in &epochs {
-                let key = owner.root.derive_scope_key(latest.scope_id, *epoch);
-                let envelope = KeyEnvelope::seal(
-                    latest.scope_id,
-                    *epoch,
-                    &key,
-                    &PublicKey::from(&identity.agreement),
-                    &owner.signer,
-                    &mut OsRng,
-                )?;
-                membership.install_envelope(&envelope, &identity.agreement)?;
+        for value in &grant.envelopes {
+            let encoded = hex::decode(value)
+                .map_err(|_| Error::InvalidEnrollment("invalid binary key envelope"))?;
+            let envelope = KeyEnvelope::decode(&encoded)?;
+            if envelope.scope_id != latest.scope_id || !epochs.contains(&envelope.key_epoch) {
+                return Err(Error::InvalidEnrollment(
+                    "key envelope does not belong to the scope history",
+                ));
             }
-        } else {
-            for value in &grant.envelopes {
-                let encoded = hex::decode(value)
-                    .map_err(|_| Error::InvalidEnrollment("invalid binary key envelope"))?;
-                let envelope = KeyEnvelope::decode(&encoded)?;
-                if envelope.scope_id != latest.scope_id || !epochs.contains(&envelope.key_epoch) {
-                    return Err(Error::InvalidEnrollment(
-                        "key envelope does not belong to the scope history",
-                    ));
-                }
-                membership.install_envelope(&envelope, &identity.agreement)?;
-            }
+            membership.install_envelope(&envelope, &identity.agreement)?;
         }
         for epoch in epochs {
             membership.resolve_scope_key(latest.scope_id, epoch)?;
@@ -400,10 +393,10 @@ impl ScopeAuthority {
         refs: R,
         cache: Arc<NodeCache>,
     ) -> Result<ScopeReader<C, R, ScopeVerifier, PersonalMembership>> {
-        let mut config = ScopeConfig::new(self.roster.scope_id);
+        let mut config =
+            native_target_profile().scope_config(ScopeConfig::new(self.roster.scope_id));
         config.auth_ref = Some(self.roster.id()?);
         config.key_epoch = self.roster.key_epoch;
-        config.deltas = PROFILE_DELTAS;
         let (codec, padding) = self.framing;
         let access = EncryptedChunkAccess::new(chunks, self.membership, SUITE, codec, padding);
         Ok(ScopeReader::new(access, refs, self.verifier, config, cache))

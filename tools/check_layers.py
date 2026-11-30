@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Check the Octoii workspace's Zone A–C and native build boundaries."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+UI_EDGES = {
+    "octoii-ui": {"octoii-ui-core", "octoii-ui-settings", "octoii-ui-views"},
+    "octoii-ui-core": set(),
+    "octoii-ui-settings": {"octoii-ui-core"},
+    "octoii-ui-views": {"octoii-ui-core"},
+}
+UI_STATE = {"octoii-client", "octoii-core"}
+IOS_LIBRARIES = ("octoii-client", "octoii-runtime", *UI_EDGES)
+CORE_PACKAGES = {"octoii-core", "octoii-shell", "octoii-ai", "octoii-e2ee"}
+HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-desktop", "octoii-ext-host"}
+MACOS = "aarch64-apple-darwin"
+IOS = "aarch64-apple-ios"
+LINUX = "aarch64-unknown-linux-gnu"
+GPU_FALLBACKS = {"wgpu", "naga", "winit"}
+HARNESS_PACKAGES = {"octoii-harness", "agent-client-protocol"}
+HARNESS_SYMBOL = re.compile(r"octoii_harness|agent_client_protocol")
+
+# OS interfaces used directly belong at host boundaries. Their platform support
+# inside portable dependencies, such as libc behind getrandom, is allowed.
+OS_INTERFACES = {
+    "appkit", "block2", "cocoa", "core-foundation", "dispatch", "dispatch2", "gtk",
+    "gtk4", "libc", "metal", "nix", "objc", "objc2", "portable-pty", "rustix",
+    "security-framework", "uikit", "wayland-client", "winapi", "windows", "x11", "xcb",
+}
+UI_FRAMEWORKS = {
+    "appkit", "cocoa", "egui", "gtk", "gtk4", "iced", "objc2-app-kit", "objc2-ui-kit",
+    "octara", "slint", "uikit", *GPU_FALLBACKS,
+}
+
+# Recognize calls and function references to ambient clocks and local timezone
+# discovery. Explicit timestamps, bundled zones and injected Clock are valid.
+AMBIENT_TIME = re.compile(
+    r"\b(?:Date|Instant|Local|SystemTime|Timestamp|Utc|Zoned)\s*::\s*(?:now|today)\b"
+    r"|\bOffsetDateTime\s*::\s*now_(?:utc|local)\b"
+    r"|\b(?:Instant|SystemTime)\s*::\s*elapsed\b|\.\s*elapsed\s*\("
+    r"|\b(?:TimeZone\s*::\s*(?:get|system|try_system)|tz\s*::\s*db)\b"
+    r"|\bTimeZoneDatabase\s*::\s*from_env\b"
+    r"|\b(?:clock_gettime|gettimeofday|GetSystemTime(?:AsFileTime)?)\s*\("
+)
+
+# Remove comments and Rust string/character literals before checking source.
+RUST_NON_CODE = re.compile(
+    r"/\*|//[^\n]*|\b(?:br|cr|r)(?P<hashes>\#*)\".*?\"(?P=hashes)"
+    r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
+    re.DOTALL,
+)
+
+
+def run(*command):
+    result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"{' '.join(command)} failed\n{detail}")
+    return result.stdout
+
+
+def in_family(name, families):
+    return any(name == family or name.startswith(f"{family}-") for family in families)
+
+
+def tree(target, packages=(), *, edges="normal,build", features=()):
+    selection = [arg for name in packages for arg in ("--package", name)] or ["--workspace"]
+    output = run(
+        "cargo", "tree", "--locked", "--quiet", "--target", target, "--edges", edges,
+        "--prefix", "none", "--format", "{p}", *selection, *features,
+    )
+    return {line.split()[0] for line in output.splitlines() if line.strip()}
+
+
+def reject(errors, context, packages):
+    if packages:
+        errors.append(f"{context} contains forbidden packages: {', '.join(sorted(packages))}")
+
+
+def check_engine_pins(errors):
+    architecture = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    lockfile = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+    # Cargo writes each name/source as a single-line quoted field. Inspect all
+    # lock entries, including optional packages omitted from the default graphs.
+    entries = re.findall(r"^\[\[package\]\]\n(.*?)(?=^\[|\Z)", lockfile, re.MULTILINE | re.DOTALL)
+    packages = [
+        dict(re.findall(r'^(name|source) = "([^"\n]+)"$', entry, re.MULTILINE))
+        for entry in entries
+    ]
+    for engine in ("siphon", "octara"):
+        url = f"ssh://git@github.com/devxiyang/{engine}.git"
+        coordinate = re.search(
+            rf"`{engine}\*? (v?\d+\.\d+\.\d+)` at `([0-9a-f]{{40}})` from `{re.escape(url)}`",
+            architecture,
+        )
+        if coordinate is None:
+            errors.append(f"docs/ARCHITECTURE.md is missing the canonical {engine} Git coordinate")
+            continue
+        tag, revision = coordinate.groups()
+        expected = f"git+{url}?tag={tag}#{revision}"
+        entries = [
+            entry for entry in packages
+            if in_family(entry["name"], {engine})
+            or f"/devxiyang/{engine}.git" in entry.get("source", "")
+        ]
+        if not any(entry["name"] == engine for entry in entries):
+            errors.append(f"Cargo.lock is missing the {engine} package")
+        mismatches = [
+            f"{entry['name']} ({entry.get('source', 'local path')})"
+            for entry in entries if entry.get("source") != expected
+        ]
+        if mismatches:
+            errors.append(
+                f"Cargo.lock must resolve all {engine} packages from {expected}\n"
+                f"  Found {', '.join(sorted(mismatches))}"
+            )
+
+
+def check_workspace(errors):
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
+    workspace = {package["name"]: package for package in metadata["packages"]}
+    actual_ui = {name for name in workspace if in_family(name, {"octoii-ui"})}
+    if actual_ui != UI_EDGES.keys():
+        errors.append(f"Expected the four UI packages, found {', '.join(sorted(actual_ui))}")
+    for name, dependencies in UI_EDGES.items():
+        if name not in workspace:
+            continue
+        if name == "octoii-ui-core":
+            dependencies = dependencies | UI_STATE
+        allowed = dependencies | UI_STATE
+        direct = workspace[name]["dependencies"]
+        required = {
+            dep["name"] for dep in direct
+            if dep["kind"] is None and dep["target"] is None and not dep["optional"]
+            and dep["name"] in workspace
+            and dep.get("path") == str(Path(workspace[dep["name"]]["manifest_path"]).parent)
+        }
+        if missing := dependencies - required:
+            errors.append(f"{name} is missing direct dependencies: {', '.join(sorted(missing))}")
+        forbidden = {
+            dep["name"] for dep in direct
+            if (in_family(dep["name"], {"octoii-ui"}) and dep["name"] not in allowed)
+            or (dep["name"] in workspace and dep["name"] not in allowed)
+            or in_family(dep["name"], OS_INTERFACES | HOST_PACKAGES | HARNESS_PACKAGES)
+            or dep["name"] == "octara-host-native"
+            or (in_family(dep["name"], {"octara"}) and "platform" in dep["features"])
+        }
+        reject(errors, f"{name} manifest", forbidden)
+
+    for name in ("octoii-core", "octoii-runtime", "octoii-shell"):
+        direct = workspace[name]["dependencies"]
+        reject(errors, f"{name} manifest", {
+            dep["name"] for dep in direct if in_family(dep["name"], OS_INTERFACES)
+        })
+
+
+def rust_code(source):
+    """Blank literals and comments while preserving offsets for diagnostics."""
+    end = 0
+    pieces = []
+    while match := RUST_NON_CODE.search(source, end):
+        pieces.append(source[end:match.start()])
+        end = match.end()
+        if match.group() == "/*":
+            depth = 1
+            for delimiter in re.finditer(r"/\*|\*/", source[end:]):
+                depth += 1 if delimiter.group() == "/*" else -1
+                if depth == 0:
+                    end += delimiter.end()
+                    break
+            else:
+                end = len(source)
+        pieces.append(re.sub(r"[^\n]", " ", source[match.start():end]))
+    pieces.append(source[end:])
+    return "".join(pieces)
+
+
+def check_core_clock(errors):
+    for path in sorted((ROOT / "crates/octoii-core/src").rglob("*.rs")):
+        source = path.read_text(encoding="utf-8")
+        for call in AMBIENT_TIME.finditer(rust_code(source)):
+            line = source.count("\n", 0, call.start()) + 1
+            errors.append(
+                f"{path.relative_to(ROOT)}:{line} uses ambient time ({call.group().strip()}). "
+                "Pass an explicit timestamp or clock from the host boundary."
+            )
+
+
+def check_graphs(errors):
+    forbidden_layers = UI_FRAMEWORKS | UI_EDGES.keys() | HOST_PACKAGES | HARNESS_PACKAGES
+    for name in ("octoii-core", "octoii-runtime"):
+        graph = tree("all", (name,), features=("--all-features",))
+        reject(errors, f"{name} production graph", {
+            package for package in graph
+            if in_family(package, forbidden_layers)
+            or (name == "octoii-core" and package.startswith("octoii-") and package not in CORE_PACKAGES)
+        })
+
+    for target, packages in ((MACOS, ()), (IOS, IOS_LIBRARIES)):
+        default = tree(target, packages, edges="normal,build,dev")
+        reject(errors, f"{target} default graph", {
+            package for package in default if in_family(package, GPU_FALLBACKS)
+        })
+        # Cargo profiles do not change dependency resolution. Normal and build
+        # edges are the production graph, with test-only dev edges excluded.
+        release = tree(target, packages)
+        reject(errors, f"{target} Release graph", release & {"octara-devtools"})
+        if target == IOS:
+            reject(errors, f"{target} default graph", {
+                package for package in default if in_family(package, HARNESS_PACKAGES)
+            })
+
+    linux_default = tree(LINUX, ("octoii-daemon",))
+    reject(errors, f"{LINUX} default graph", {
+        package for package in linux_default if in_family(package, HARNESS_PACKAGES)
+    })
+    for target, packages in ((IOS, IOS_LIBRARIES), (LINUX, ("octoii-daemon",))):
+        graph = tree(target, packages, features=("--no-default-features",))
+        reject(errors, f"{target} feature-off graph", {
+            package for package in graph if in_family(package, HARNESS_PACKAGES)
+        })
+
+
+def check_feature_off_symbols(errors, artifacts):
+    for artifact in artifacts:
+        symbols = run("nm", "-a", str(artifact.resolve()))
+        if not any(re.search(r"\s[A-Za-z?]\s+\S", line) for line in symbols.splitlines()):
+            errors.append(f"{artifact} has no symbol table to verify")
+        elif HARNESS_SYMBOL.search(symbols):
+            errors.append(f"{artifact} contains external Harness symbols")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--feature-off-artifact", action="append", type=Path, default=[],
+        help="also inspect symbols in an unstripped feature-off binary or library (repeatable)",
+    )
+    args = parser.parse_args()
+    errors = []
+    try:
+        check_engine_pins(errors)
+        check_workspace(errors)
+        check_core_clock(errors)
+        check_graphs(errors)
+        check_feature_off_symbols(errors, args.feature_off_artifact)
+    except (KeyError, OSError, RuntimeError, ValueError) as error:
+        errors.append(str(error))
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 1
+    print("Layer, native target, clock, and engine pin checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

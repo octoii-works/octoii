@@ -6,8 +6,8 @@ Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop 
 
 | Dependency | Target version |
 | --- | --- |
-| Siphon from private Git `devxiyang/siphon` | Tag `v0.0.1` at `aac9a4ed1f832c1f710a39bcb7d888d183fe2de1` |
-| Octara from private Git `devxiyang/octara` | Tag `0.1.4` at `ad21f03f` |
+| Siphon from private Git `devxiyang/siphon` | Tag `v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` |
+| Octara from private Git `devxiyang/octara` | Tag `0.1.7` at `071fe7f548fdb1c0b01252435587050ffff7d3aa` |
 | `octoii-e2ee` and `octoii-durable` from crates.io | `0.0.1` |
 | `octoii-tunnel` from crates.io | `0.0.2` |
 | `octoii-ai` from crates.io | `0.0.2` |
@@ -21,7 +21,7 @@ Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop 
 - **External Harnesses.** The v4 design lets desktop and development hosts opt into the independent open-source `octoii-works/octoii-harness` adapters with `harnesses`. iOS, cloud nodes and edge Hubs default to off. Native and external agents share CodeMode through the execution surfaces in the tool contract.
 - **Tool microkernel.** Seven syscall families supply shared capabilities. First-party and community integrations use the same extension contract. `octoii-script` v2 runs CodeMode, durable workflows and script extensions on one metered VM and replay path.
 
-**Implementation status.** M2.5 established the v4 scope schemas and peer lanes. M3 adds Octara `0.1.4` native presentation and trusted prompts, with Siphon M9 Journal storage, RE v3 execution and SY v2 peer sync. The pinned Octara host limitations and the M4 workbench targets are recorded in the [architecture](docs/ARCHITECTURE.md). M4 and M5 cover external Harnesses, tools and remote integrations.
+**Implementation status.** M3.5 aligns the native application with Siphon M10 and Octara `0.1.7`. M4A covers external Harnesses and CodeMode. M4B covers the workbench redesign. See the [architecture](docs/ARCHITECTURE.md#9-delivery-and-verification) for milestone gates.
 
 Rust edition 2024 and MSRV 1.100. The Apple deployment baselines are macOS 15.4 and iOS 18.4.
 

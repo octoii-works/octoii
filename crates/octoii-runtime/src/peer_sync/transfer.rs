@@ -1,6 +1,6 @@
 //! Drive the Siphon sync engine against the profile's verified scope reader.
 
-use octoii_client::profile::{ScopeAuthority, ScopeVerifier};
+use octoii_client::profile::{ScopeAuthority, ScopeVerifier, native_target_profile};
 use octoii_core::{
     catalog::catalog_policies,
     memory::{memory_policies, memory_scope_id},
@@ -15,10 +15,9 @@ use siphon_store::{
     HlcTimestamp, KeyError, Padding, Permission, PersonalMembership, RefStore, ScopeId, ScopeKey,
     ScopeKeyResolver, SignedRefHead, StoreError, WatermarkTracker,
 };
-use siphon_sync::{ApplyOutcome, SyncOptions, SyncPreference, SyncSession};
+use siphon_sync::{ApplyOutcome, MAX_TRANSFER_WINDOW, SyncOptions, SyncPreference, SyncSession};
 use std::collections::HashSet;
 
-use super::wire::BULK_CREDIT;
 use crate::{LocalProfile, LocalScope, Result, storage_gc::blob_references, sync::wrong_epoch};
 use siphon_tokio::TokioClock;
 
@@ -122,12 +121,13 @@ impl PeerScope {
                 relay_salt: salt,
             },
         )?;
+        session.set_transfer_window(native_target_profile().transfer_window());
         session.set_receive_credit(self.receive_credit());
         Ok(session)
     }
 
     pub(super) fn receive_credit(&self) -> usize {
-        BULK_CREDIT.saturating_sub(self.scope.reader().chunks().pending_write_bytes())
+        MAX_TRANSFER_WINDOW.saturating_sub(self.scope.reader().chunks().pending_write_bytes())
     }
 
     pub(super) async fn apply(&self, head: SignedRefHead, mode: MergeMode) -> Result<ApplyOutcome> {

@@ -4,6 +4,8 @@ mod daemon;
 mod devices;
 mod init;
 mod mcp;
+#[cfg(target_os = "macos")]
+mod profile_keychain;
 mod secrets;
 mod sync;
 mod threads;
@@ -69,7 +71,13 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
         .init();
-    if let Err(error) = run(Cli::parse()).await {
+    let result = async {
+        #[cfg(target_os = "macos")]
+        profile_keychain::install()?;
+        run(Cli::parse()).await
+    }
+    .await;
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }

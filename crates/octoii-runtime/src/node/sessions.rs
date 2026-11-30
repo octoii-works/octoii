@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::{PeerTunnelConfig, TurnOutcome};
+use octoii_client::{PeerTunnelConfig, TurnOutcome, profile::native_target_profile};
 use octoii_core::{
     agent::{AgentError, ApprovalIntent, InboxItem, propose_inbox, submit_inbox},
     catalog::{McpConfig, ThreadSummary},
@@ -16,8 +16,8 @@ use octoii_core::{
 };
 use siphon_durable::Clock;
 use siphon_node::{
-    AlarmRecord, LeaseState, NodeHost, NodeScheduler, Notification, ScopeSlot, ScopeState,
-    TickBudget,
+    AlarmRecord, LeaseState, NearTimerKind, NearTimerPrecision, NodeHost, NodeScheduler,
+    Notification, SchedulerTimingConfig, ScopeSlot, ScopeState, TickBudget,
 };
 use siphon_store::{AuthVerifier, ChunkId, Lease, Permission, RefStore, ScopeId, WatchFilter};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot, watch};
@@ -107,15 +107,33 @@ struct Session {
     wake_pending: Rc<Cell<bool>>,
 }
 
-#[derive(Default)]
 struct Host {
     scopes: NodeHost<Session>,
+    scheduler: NodeScheduler,
     // NodeHost addresses engines by slot. Only live actors receive control messages.
     active: BTreeSet<ScopeSlot>,
     scheduled: BTreeSet<ScopeId>,
 }
 
 impl Host {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            scopes: NodeHost::new(),
+            scheduler: NodeScheduler::with_config(
+                now_ms,
+                native_target_profile().scheduler_config(),
+            ),
+            active: BTreeSet::new(),
+            scheduled: BTreeSet::new(),
+        }
+    }
+
+    fn register(&mut self, scope: ScopeId, now_ms: u64) -> Result<ScopeSlot> {
+        Ok(self
+            .scheduler
+            .register_scope(&mut self.scopes, scope, now_ms)?)
+    }
+
     fn stop(&mut self, slot: ScopeSlot, now_ms: u64) -> Result<watch::Receiver<()>> {
         let core = self
             .scopes
@@ -160,18 +178,23 @@ impl Host {
             .core(slot)
             .is_some_and(|core| core.state() == ScopeState::Cold)
         {
-            self.scopes.remove(slot)?;
+            self.scheduler.unregister_scope(&mut self.scopes, slot)?;
         }
         Ok(())
     }
 }
 
-#[derive(Default)]
 pub(super) struct Sessions {
     host: RefCell<Host>,
 }
 
 impl Sessions {
+    pub(super) fn new(now_ms: u64) -> Self {
+        Self {
+            host: RefCell::new(Host::new(now_ms)),
+        }
+    }
+
     async fn connect(
         &self,
         node: &Rc<Node>,
@@ -186,7 +209,7 @@ impl Sessions {
             let authority = node.profile.roster_stamp(scope)?;
             let closed = {
                 let mut host = self.host.borrow_mut();
-                let slot = host.scopes.register(scope, now())?;
+                let slot = host.register(scope, now())?;
                 let core = host.scopes.core(slot).expect("registered scope");
                 if let Some(session) = host.scopes.engine(slot) {
                     if core.state() == ScopeState::Active
@@ -638,7 +661,7 @@ impl Node {
             .filter_map(|scope| host.scopes.slot(*scope))
             .collect();
         for scope in &added {
-            host.scopes.register(*scope, now)?;
+            host.register(*scope, now)?;
         }
         host.scheduled = current;
         for slot in &removed {
@@ -655,66 +678,97 @@ impl Node {
             .flatten()
     }
 
-    pub fn index_scheduled_alarm(
-        &self,
-        scheduler: &mut NodeScheduler,
-        record: AlarmRecord,
-    ) -> Result<()> {
-        let mut host = self.sessions.host.borrow_mut();
-        let Some(slot) = host.scopes.slot(record.scope) else {
+    pub fn index_scheduled_alarm(&self, record: AlarmRecord) -> Result<()> {
+        let Host {
+            scheduler, scopes, ..
+        } = &mut *self.sessions.host.borrow_mut();
+        let Some(slot) = scopes.slot(record.scope) else {
             return Ok(());
         };
-        scheduler.refresh_alarm(&mut host.scopes, slot)?;
         if record.next_at_ms.is_some()
-            || host
-                .scopes
+            || scopes
                 .core(slot)
                 .and_then(|core| core.next_alarm_ms())
                 .is_some()
         {
-            scheduler.set_alarm(&mut host.scopes, record)?;
+            scheduler.set_alarm(scopes, record)?;
         }
         Ok(())
     }
 
-    pub fn notify_scheduled_scope(
-        &self,
-        scheduler: &mut NodeScheduler,
-        scope: ScopeId,
-        notification: Notification,
-    ) {
+    pub fn notify_scheduled_scope(&self, scope: ScopeId, notification: Notification) -> Result<()> {
         if let Some(slot) = self.scheduled_slot(scope) {
-            scheduler.notify(slot, notification);
+            let Host {
+                scheduler, scopes, ..
+            } = &mut *self.sessions.host.borrow_mut();
+            scheduler.notify(scopes, slot, notification)?;
         }
+        Ok(())
     }
 
-    pub fn take_scheduled_work(
+    pub fn schedule_near(
         &self,
-        scheduler: &mut NodeScheduler,
-        now_ms: u64,
-    ) -> Result<Vec<ScopeId>> {
+        slot: ScopeSlot,
+        kind: NearTimerKind,
+        at_ms: u64,
+        precision: NearTimerPrecision,
+    ) -> Result<siphon::kernel::timing_wheel::TimerId> {
+        let Host {
+            scheduler, scopes, ..
+        } = &mut *self.sessions.host.borrow_mut();
+        Ok(scheduler.schedule_near(scopes, slot, kind, at_ms, precision)?)
+    }
+
+    pub fn cancel_near(&self, timer: siphon::kernel::timing_wheel::TimerId) {
+        self.sessions.host.borrow_mut().scheduler.cancel_near(timer);
+    }
+
+    pub fn next_scheduled_alarm(&self) -> Option<u64> {
+        self.sessions.host.borrow_mut().scheduler.next_alarm_ms()
+    }
+
+    pub fn has_scheduled_work(&self) -> bool {
+        self.sessions.host.borrow().scheduler.is_ready()
+    }
+
+    pub fn scheduler_timing(&self) -> SchedulerTimingConfig {
+        self.sessions.host.borrow().scheduler.timing_config()
+    }
+
+    pub fn take_scheduled_work(&self, now_ms: u64) -> Result<Vec<ScopeId>> {
         let mut host = self.sessions.host.borrow_mut();
         const DISPATCHES: usize = 32;
         let budget = TickBudget {
             dispatches: DISPATCHES,
             ..TickBudget::default()
         };
-        let mut tick = scheduler.begin_tick(&mut host.scopes, now_ms, budget)?;
-        let mut batch = tick.dispatch::<_, DISPATCHES>(&mut host.scopes)?;
         let mut scheduled = Vec::with_capacity(DISPATCHES);
-        for dispatch in batch.jobs_mut() {
-            let slot = dispatch.work().slot;
-            let scope = host
-                .scopes
-                .core(slot)
-                .expect("scheduler returned live slot")
-                .scope_id();
-            if host.scheduled.contains(&scope) {
-                scheduled.push(scope);
-            } else {
-                host.remove_unscheduled(slot, now_ms)?;
+        let mut retire = Vec::new();
+        {
+            let Host {
+                scheduler,
+                scopes,
+                scheduled: enrolled,
+                ..
+            } = &mut *host;
+            let mut tick = scheduler.begin_tick(scopes, now_ms, budget)?;
+            let mut batch = tick.dispatch::<_, DISPATCHES>(scopes)?;
+            for dispatch in batch.jobs_mut() {
+                let slot = dispatch.work().slot;
+                let scope = scopes
+                    .core(slot)
+                    .expect("scheduler returned live slot")
+                    .scope_id();
+                if enrolled.contains(&scope) {
+                    scheduled.push(scope);
+                } else {
+                    retire.push(slot);
+                }
+                dispatch.complete();
             }
-            dispatch.complete();
+        }
+        for slot in retire {
+            host.remove_unscheduled(slot, now_ms)?;
         }
         Ok(scheduled)
     }
@@ -980,5 +1034,35 @@ async fn execute(
                 Completed::Command(done, result)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_a_scope_clears_its_timers_and_mailbox() {
+        let mut host = Host::new(0);
+        let scope = ScopeId([1; 16]);
+        let slot = host.register(scope, 0).unwrap();
+        host.scheduler
+            .notify(&host.scopes, slot, Notification::Interactive)
+            .unwrap();
+        host.scheduler
+            .schedule_near(
+                &host.scopes,
+                slot,
+                NearTimerKind::Retry,
+                10,
+                NearTimerPrecision::Exact,
+            )
+            .unwrap();
+
+        host.remove_unscheduled(slot, 0).unwrap();
+        host.register(ScopeId([2; 16]), 1).unwrap();
+        assert!(host.scopes.slot(scope).is_none());
+        assert!(!host.scheduler.is_ready());
+        siphon_node::verify_node_invariants(&host.scopes, &host.scheduler).unwrap();
     }
 }

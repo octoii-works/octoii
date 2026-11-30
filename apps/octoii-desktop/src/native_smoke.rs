@@ -2,7 +2,6 @@
 mod tests {
     use std::{
         env, fs,
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         process::{Child, Command, ExitStatus},
         thread,
@@ -15,46 +14,42 @@ mod tests {
         model::geometry::{Point, Size},
         runtime::RestartState,
     };
-    use octoii_client::RuntimeHandle;
+    use octoii_client::{RuntimeHandle, profile::AUTHORITY_FILE};
     use octoii_ui::theme::ThemeSettings;
 
     const MAIN: &str = "octoii.main";
 
-    // Build the octoii CLI first, then set OCTOII_DESKTOP_TEST_CLI to that binary.
-    // The test needs an Aqua login session for the native window and its first frame.
+    // Run in an Aqua session with OCTOII_DESKTOP_TEST_BUNDLE or OCTOII_DESKTOP_TEST_CLI.
     #[test]
     fn native_chrome_and_restart_keep_the_daemon_available() {
-        let Some(cli) = env::var_os("OCTOII_DESKTOP_TEST_CLI") else {
+        let Some(launch) = Launch::from_env() else {
             return;
         };
-        let cli = PathBuf::from(cli).canonicalize().unwrap();
-        let fixture = Fixture(
-            tempfile::Builder::new()
+        let fixture = Fixture {
+            directory: tempfile::Builder::new()
                 .prefix("octoii-ui-")
                 .tempdir_in("/tmp")
                 .unwrap(),
-        );
-        let profile = fixture.profile();
-        let capture = fixture.0.path().join("first-frame.png");
-        let mut desktop = fixture.launch(&cli, &capture);
+            launch,
+        };
+        fixture.create_keychain();
+        let capture = fixture.directory.path().join("first-frame.png");
+        let mut desktop = fixture.launch(&capture);
         let vibrant = desktop.frame(&capture);
+        let daemon = fixture.daemon_pid();
+        fixture.assert_keychain_authority();
         desktop.quit();
         let mut state = fixture.window_state();
         let first = state.window_geometry[MAIN];
         assert!(first.position.is_some());
         assert_eq!(state.normal_window_geometry[MAIN], first);
         assert_sidebar_chrome(&vibrant, first.scale);
-        let sidebar_alpha = vibrant.get_pixel(4, 40)[3];
-        assert!(
-            (200..240).contains(&sidebar_alpha),
-            "sidebar alpha was {sidebar_alpha}"
-        );
         assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
         let mut appearance = serde_json::to_value(ThemeSettings::default()).unwrap();
         appearance["light"]["opaqueWindows"] = true.into();
         appearance["dark"]["opaqueWindows"] = true.into();
         fs::write(
-            profile.join("appearance.json"),
+            fixture.profile().join("appearance.json"),
             serde_json::to_vec(&appearance).unwrap(),
         )
         .unwrap();
@@ -77,8 +72,8 @@ mod tests {
         )
         .unwrap();
 
-        let capture = fixture.0.path().join("restored-frame.png");
-        let mut desktop = fixture.launch(&cli, &capture);
+        let capture = fixture.directory.path().join("restored-frame.png");
+        let mut desktop = fixture.launch(&capture);
         let opaque = desktop.frame(&capture);
         // The first frame can arrive before the window-state debounce fires.
         desktop.quit();
@@ -102,16 +97,13 @@ mod tests {
         );
         assert_sidebar_chrome(&opaque, restored.scale);
         assert_eq!(opaque.get_pixel(4, 40)[3], 255);
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        tokio.block_on(async {
-            let runtime = RuntimeHandle::connect_daemon(&profile).await.unwrap();
-            let status = runtime.daemon_status().await.unwrap();
-            assert_eq!(status.pid, read_pid(&fixture.pid_file()).unwrap());
-            runtime.shutdown().await.unwrap();
-        });
+        // Native composition follows the offscreen scene capture. Compare rendered sidebar colors.
+        assert_ne!(
+            vibrant.get_pixel(4, 40),
+            opaque.get_pixel(4, 40),
+            "glass and opaque sidebar colors should differ"
+        );
+        assert_eq!(fixture.daemon_pid(), daemon);
     }
 
     fn assert_sidebar_chrome(frame: &image::RgbaImage, scale: f32) {
@@ -188,23 +180,114 @@ mod tests {
         }
     }
 
-    struct Fixture(tempfile::TempDir);
+    enum Launch {
+        Bundle(PathBuf),
+        Direct(PathBuf),
+    }
+
+    impl Launch {
+        fn from_env() -> Option<Self> {
+            if let Some(bundle) = env::var_os("OCTOII_DESKTOP_TEST_BUNDLE") {
+                return Some(Self::Bundle(PathBuf::from(bundle).canonicalize().unwrap()));
+            }
+            env::var_os("OCTOII_DESKTOP_TEST_CLI")
+                .map(|cli| Self::Direct(PathBuf::from(cli).canonicalize().unwrap()))
+        }
+
+        fn cli(&self) -> PathBuf {
+            match self {
+                Self::Bundle(bundle) => bundle.join("Contents/Resources/assets/octoii"),
+                Self::Direct(cli) => cli.clone(),
+            }
+        }
+    }
+
+    struct Fixture {
+        directory: tempfile::TempDir,
+        launch: Launch,
+    }
 
     impl Fixture {
-        fn launch(&self, cli: &Path, capture: &Path) -> WindowProcess {
+        fn create_keychain(&self) {
+            let home = self.directory.path();
+            fs::create_dir_all(home.join("Library/Keychains")).unwrap();
+            fs::create_dir_all(home.join("Library/Preferences")).unwrap();
+            let random = Command::new("/usr/bin/uuidgen").output().unwrap();
+            assert!(random.status.success());
+            let password = std::str::from_utf8(&random.stdout).unwrap().trim();
+            for operation in ["create-keychain", "unlock-keychain"] {
+                assert!(
+                    self.security()
+                        .args([operation, "-p", password])
+                        .arg(self.keychain())
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "unable to {operation} for the test profile"
+                );
+            }
+        }
+
+        fn security(&self) -> Command {
+            let mut command = Command::new("/usr/bin/security");
+            // Keychain creation registers the new file in the caller's preferences.
+            command
+                .env("HOME", self.directory.path())
+                .env("CFFIXED_USER_HOME", self.directory.path());
+            command
+        }
+
+        fn keychain(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join("Library/Keychains/authority.keychain")
+        }
+
+        fn assert_keychain_authority(&self) {
+            let authority = fs::read_to_string(self.profile().join(AUTHORITY_FILE)).unwrap();
+            let account = authority
+                .strip_prefix("octoii-login-keychain-v1:")
+                .expect("the profile authority should be stored in the scratch Keychain");
+            let item = self
+                .security()
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    "com.octoii.profile-authority",
+                    "-a",
+                    account,
+                ])
+                .arg(self.keychain())
+                .output()
+                .unwrap();
+            assert!(
+                item.status.success(),
+                "the scratch Keychain has no authority entry"
+            );
+        }
+
+        fn launch(&self, capture: &Path) -> WindowProcess {
+            let mut command = match &self.launch {
+                Launch::Bundle(bundle) => {
+                    Command::new(bundle.join("Contents/MacOS/octoii-desktop"))
+                }
+                Launch::Direct(cli) => {
+                    let mut direct = Command::new(env!("CARGO_BIN_EXE_octoii-desktop"));
+                    direct.arg("--daemon").arg(cli);
+                    direct
+                }
+            };
             WindowProcess(
-                Command::new(env!("CARGO_BIN_EXE_octoii-desktop"))
+                command
                     .env_clear()
-                    .env("HOME", self.0.path())
+                    .env("HOME", self.directory.path())
+                    .env("CFFIXED_USER_HOME", self.directory.path())
                     .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                    .env("OCTOII_TEST_CLI", cli)
-                    .env("OCTOII_TEST_PID", self.pid_file())
+                    .env("OCTOII_PROFILE_KEYCHAIN", self.keychain())
                     .env("OCTARA_CAPTURE", capture)
                     .env("OCTARA_CAPTURE_AFTER_MS", "0")
                     .arg("--data-dir")
                     .arg(self.profile())
-                    .arg("--daemon")
-                    .arg(self.wrapper())
                     .spawn()
                     .unwrap(),
             )
@@ -219,60 +302,69 @@ mod tests {
         }
 
         fn profile(&self) -> PathBuf {
-            self.0
+            self.directory
                 .path()
                 .canonicalize()
                 .unwrap()
                 .join("profile with spaces")
         }
 
-        fn pid_file(&self) -> PathBuf {
-            self.0.path().join("daemon.pid")
+        fn daemon_pid(&self) -> u32 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let client = RuntimeHandle::connect_daemon(self.profile()).await.unwrap();
+                let pid = client.daemon_status().await.unwrap().pid;
+                client.shutdown().await.unwrap();
+                assert_eq!(self.daemon_processes(), [pid]);
+                pid
+            })
         }
 
-        fn wrapper(&self) -> PathBuf {
-            let path = self.0.path().join("octoii CLI");
-            fs::write(
-                &path,
-                "#!/bin/sh\nif [ \"$3\" = daemon ]; then\n    printf '%s\\n' \"$$\" > \"$OCTOII_TEST_PID\"\nfi\nexec \"$OCTOII_TEST_CLI\" \"$@\"\n",
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            path
+        fn daemon_processes(&self) -> Vec<u32> {
+            let expected = format!(
+                "{} --data-dir {} daemon",
+                self.launch.cli().display(),
+                self.profile().display(),
+            );
+            let Ok(processes) = Command::new("/bin/ps")
+                .args(["-axww", "-o", "pid=,command="])
+                .output()
+            else {
+                return Vec::new();
+            };
+            String::from_utf8_lossy(&processes.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (pid, command) = line.trim_start().split_once(' ')?;
+                    if command.trim_start() != expected {
+                        return None;
+                    }
+                    pid.parse().ok()
+                })
+                .collect()
         }
-    }
-
-    fn read_pid(file: &Path) -> Option<u32> {
-        fs::read_to_string(file)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-            .filter(|&pid| pid > 1)
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let Some(pid) = read_pid(&self.pid_file()) else {
-                return;
-            };
-            let pid = pid.to_string();
-            let Ok(process) = Command::new("/bin/ps")
-                .args(["-ww", "-p", &pid, "-o", "command="])
-                .output()
-            else {
-                return;
-            };
-            let command = String::from_utf8_lossy(&process.stdout);
-            let profile = self.profile();
-            if command.contains(profile.to_str().unwrap()) {
-                let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
-                let socket = profile.join(octoii_client::ipc::SOCKET_NAME);
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while socket.exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(20));
-                }
+            for pid in self.daemon_processes() {
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
             }
+            let socket = self.profile().join(octoii_client::ipc::SOCKET_NAME);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while socket.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self
+                .security()
+                .arg("delete-keychain")
+                .arg(self.keychain())
+                .output();
         }
     }
 }

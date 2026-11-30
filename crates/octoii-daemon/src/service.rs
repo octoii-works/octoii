@@ -14,7 +14,9 @@ use octoii_runtime::{
 };
 use siphon::durable::Clock;
 use siphon::kernel::timing_wheel::TimerId;
-use siphon_node::{NEAR_TIMER_HORIZON_MS, NearTimerKind, NodeScheduler, Notification, ScopeSlot};
+use siphon_node::{
+    NEAR_TIMER_HORIZON_MS, NearTimerKind, NearTimerPrecision, Notification, ScopeSlot,
+};
 use siphon_store::{RefWatchUpdate, ScopeId};
 use siphon_tokio::TokioClock;
 use std::{
@@ -45,7 +47,6 @@ enum ScheduleRefresh {
 }
 
 struct Schedule {
-    scheduler: NodeScheduler,
     work: HashMap<ScopeSlot, Work>,
     now_ms: u64,
     // NodeScheduler exposes the next durable alarm. The Tokio clock also needs
@@ -69,7 +70,6 @@ struct Timeout {
 impl Schedule {
     fn new(now_ms: u64) -> Self {
         Self {
-            scheduler: NodeScheduler::new(now_ms),
             work: HashMap::new(),
             now_ms,
             next_timeout_ms: None,
@@ -93,36 +93,41 @@ impl Schedule {
                         NearTimerKind::Lease => Notification::Interactive,
                         _ => Notification::Effect,
                     };
-                    node.notify_scheduled_scope(&mut self.scheduler, timeout.scope, priority);
+                    node.notify_scheduled_scope(timeout.scope, priority)?;
                 }
             }
         }
-        node.take_scheduled_work(&mut self.scheduler, now_ms)
+        node.take_scheduled_work(now_ms)
     }
 
-    fn next_wake(&mut self) -> Option<u64> {
+    fn next_wake(&self, node: &Node) -> Option<u64> {
         self.next_timeout_ms
             .into_iter()
-            .chain(self.scheduler.next_alarm_ms())
+            .chain(node.next_scheduled_alarm())
             .min()
     }
 
     fn wait(
         &mut self,
+        node: &Node,
         slot: ScopeSlot,
         scope: ScopeId,
         at_ms: u64,
         kind: NearTimerKind,
         failures: u32,
     ) -> Result<()> {
-        const RETRY_SLACK_MS: u64 = 100;
-        let slack = match kind {
-            NearTimerKind::Retry => RETRY_SLACK_MS,
-            _ => 1,
+        let precision = match kind {
+            NearTimerKind::Retry => NearTimerPrecision::Coalesced,
+            _ => NearTimerPrecision::Exact,
         };
-        let aligned = at_ms.saturating_add((slack - at_ms % slack) % slack);
-        let timer = if aligned.saturating_sub(self.now_ms) <= NEAR_TIMER_HORIZON_MS {
-            Some(self.scheduler.schedule_near(slot, kind, at_ms, slack)?)
+        let timing = node.scheduler_timing();
+        let coalesced = match precision {
+            NearTimerPrecision::Exact => at_ms,
+            NearTimerPrecision::Coalesced => round_up(at_ms, timing.slack_ms),
+        };
+        let aligned = round_up(coalesced, timing.tick_ms.get());
+        let timer = if at_ms > self.now_ms && aligned - self.now_ms <= NEAR_TIMER_HORIZON_MS {
+            Some(node.schedule_near(slot, kind, at_ms, precision)?)
         } else {
             None
         };
@@ -141,7 +146,7 @@ impl Schedule {
         Ok(())
     }
 
-    fn inspect(&mut self, slot: ScopeSlot, now_ms: u64) -> Option<u32> {
+    fn inspect(&mut self, node: &Node, slot: ScopeSlot, now_ms: u64) -> Option<u32> {
         match self.work.get(&slot) {
             Some(Work::Running { .. }) => return None,
             Some(Work::Waiting(timeout))
@@ -151,14 +156,14 @@ impl Schedule {
             }
             _ => {}
         }
-        Some(self.cancel_timeout(slot))
+        Some(self.cancel_timeout(node, slot))
     }
 
-    fn cancel_timeout(&mut self, slot: ScopeSlot) -> u32 {
+    fn cancel_timeout(&mut self, node: &Node, slot: ScopeSlot) -> u32 {
         if let Some(Work::Waiting(timeout)) = self.work.get(&slot) {
             let failures = timeout.failures;
             if let Some(timer) = timeout.timer {
-                self.scheduler.cancel_near(timer);
+                node.cancel_near(timer);
             }
             self.work.remove(&slot);
             failures
@@ -167,9 +172,17 @@ impl Schedule {
         }
     }
 
-    fn retry(&mut self, slot: ScopeSlot, scope: ScopeId, failures: u32, now_ms: u64) -> Result<()> {
+    fn retry(
+        &mut self,
+        node: &Node,
+        slot: ScopeSlot,
+        scope: ScopeId,
+        failures: u32,
+        now_ms: u64,
+    ) -> Result<()> {
         let delay = 1_000_u64 << failures.min(6);
         self.wait(
+            node,
             slot,
             scope,
             now_ms.saturating_add(delay),
@@ -177,6 +190,13 @@ impl Schedule {
             failures.saturating_add(1),
         )
     }
+}
+
+fn round_up(at_ms: u64, boundary_ms: u64) -> u64 {
+    if boundary_ms == 0 {
+        return at_ms;
+    }
+    at_ms.div_ceil(boundary_ms).saturating_mul(boundary_ms)
 }
 
 impl Daemon {
@@ -325,15 +345,12 @@ impl Daemon {
             .refresh_schedule(&mut schedule, ScheduleRefresh::CatalogChanged)
             .await?
         {
-            self.node.notify_scheduled_scope(
-                &mut schedule.scheduler,
-                scope,
-                Notification::Maintenance,
-            );
+            self.node
+                .notify_scheduled_scope(scope, Notification::Maintenance)?;
         }
         'run: loop {
             let ready = schedule.take_due(&self.node, clock.now_ms())?;
-            let dispatch_more = !ready.is_empty() && schedule.scheduler.is_ready();
+            let dispatch_more = self.node.has_scheduled_work();
             for scope in ready {
                 tokio::select! {
                     biased;
@@ -347,7 +364,7 @@ impl Daemon {
                     ) => result?,
                 }
             }
-            let next_wake = schedule.next_wake();
+            let next_wake = schedule.next_wake(&self.node);
             tokio::select! {
                 _ = stopping.changed() => break,
                 update = refs.recv() => {
@@ -371,14 +388,14 @@ impl Daemon {
                         inspect.extend(self.refresh_schedule(&mut schedule, refresh).await?);
                     }
                     for scope in inspect {
-                        self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Interactive);
+                        self.node.notify_scheduled_scope(scope, Notification::Interactive)?;
                     }
                 },
                 () = tokio::task::yield_now(), if dispatch_more => {},
                 () = sleep_until(clock, next_wake) => {},
                 Some(scopes) = synced.recv() => {
                     for scope in scopes {
-                        self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Maintenance);
+                        self.node.notify_scheduled_scope(scope, Notification::Maintenance)?;
                     }
                 },
                 _ = poll.tick(), if pollers.is_empty() => {
@@ -402,9 +419,9 @@ impl Daemon {
                         continue;
                     }
                     match result {
-                        Ok(()) => self.node.notify_scheduled_scope(&mut schedule.scheduler, scope, Notification::Effect),
+                        Ok(()) => self.node.notify_scheduled_scope(scope, Notification::Effect)?,
                         Err(Error::UnknownThread(_) | Error::RuntimeStopped) => {}
-                        Err(_) => schedule.retry(slot, scope, failures, clock.now_ms())?,
+                        Err(_) => schedule.retry(&self.node, slot, scope, failures, clock.now_ms())?,
                     }
                 }
             }
@@ -435,7 +452,7 @@ impl Daemon {
         };
         let changes = self.node.refresh_scheduled_scopes(current)?;
         for slot in changes.removed {
-            schedule.cancel_timeout(slot);
+            schedule.cancel_timeout(&self.node, slot);
         }
         Ok(resync.unwrap_or_else(|| changes.added.into_iter().collect()))
     }
@@ -451,15 +468,14 @@ impl Daemon {
         let Some(slot) = self.node.scheduled_slot(scope) else {
             return Ok(());
         };
-        let Some(failures) = schedule.inspect(slot, clock.now_ms()) else {
+        let Some(failures) = schedule.inspect(&self.node, slot, clock.now_ms()) else {
             return Ok(());
         };
         let thread = hex::encode(scope.0);
         match self.node.inspect_scheduled_thread(scope).await {
             Ok(inspection) => {
                 if let Some(record) = inspection.alarm {
-                    self.node
-                        .index_scheduled_alarm(&mut schedule.scheduler, record)?;
+                    self.node.index_scheduled_alarm(record)?;
                 }
                 match inspection.work {
                     ThreadWork::Ready => {
@@ -473,7 +489,7 @@ impl Daemon {
                     ThreadWork::WakeAt(at) => {
                         self.node.settle_scheduled_scope(slot)?;
                         if inspection.alarm.and_then(|record| record.next_at_ms) != Some(at) {
-                            schedule.wait(slot, scope, at, NearTimerKind::Lease, 0)?;
+                            schedule.wait(&self.node, slot, scope, at, NearTimerKind::Lease, 0)?;
                         }
                     }
                     ThreadWork::Idle => self.node.settle_scheduled_scope(slot)?,
@@ -482,7 +498,7 @@ impl Daemon {
             Err(error) => {
                 tracing::warn!(%thread, %error, "thread inspection failed");
                 self.node.settle_scheduled_scope(slot)?;
-                schedule.retry(slot, scope, failures, clock.now_ms())?;
+                schedule.retry(&self.node, slot, scope, failures, clock.now_ms())?;
             }
         }
         #[cfg(test)]
@@ -690,33 +706,33 @@ mod tests {
         };
         let stale = record(1, Some(now + 250));
         let current = record(2, Some(now + 500));
-        node.index_scheduled_alarm(&mut schedule.scheduler, stale)
-            .unwrap();
-        node.index_scheduled_alarm(&mut schedule.scheduler, current)
-            .unwrap();
+        node.index_scheduled_alarm(stale).unwrap();
+        node.index_scheduled_alarm(current).unwrap();
         assert!(matches!(
-            node.index_scheduled_alarm(&mut schedule.scheduler, stale),
+            node.index_scheduled_alarm(stale),
             Err(Error::ScopeScheduler(SchedulerError::StaleAlarm))
         ));
-        schedule.retry(retry_slot, retry, 0, now).unwrap();
-        assert_eq!(schedule.next_wake(), current.next_at_ms);
+        schedule.retry(&node, retry_slot, retry, 0, now).unwrap();
+        assert_eq!(schedule.next_wake(&node), current.next_at_ms);
 
         tokio::time::advance(Duration::from_millis(250)).await;
         assert!(schedule.take_due(&node, clock.now_ms()).unwrap().is_empty());
         tokio::time::advance(Duration::from_millis(250)).await;
         assert_eq!(schedule.take_due(&node, clock.now_ms()).unwrap(), [alarm]);
-        node.index_scheduled_alarm(&mut schedule.scheduler, record(3, None))
-            .unwrap();
+        node.index_scheduled_alarm(record(3, None)).unwrap();
 
-        let retry_at = schedule.next_wake().unwrap();
-        assert_eq!(retry_at % 100, 0);
-        assert!((now + 1_000..now + 1_100).contains(&retry_at));
+        let retry_at = schedule.next_wake(&node).unwrap();
+        let timing = node.scheduler_timing();
+        assert_eq!(retry_at % timing.tick_ms, 0);
+        assert!(
+            (now + 1_000..now + 1_000 + timing.slack_ms + timing.tick_ms.get()).contains(&retry_at)
+        );
         tokio::time::advance(Duration::from_millis(retry_at - clock.now_ms() - 1)).await;
         assert!(schedule.take_due(&node, clock.now_ms()).unwrap().is_empty());
-        assert_eq!(schedule.inspect(retry_slot, clock.now_ms()), None);
+        assert_eq!(schedule.inspect(&node, retry_slot, clock.now_ms()), None);
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(schedule.take_due(&node, clock.now_ms()).unwrap(), [retry]);
-        assert_eq!(schedule.inspect(retry_slot, clock.now_ms()), Some(1));
+        assert_eq!(schedule.inspect(&node, retry_slot, clock.now_ms()), Some(1));
     }
 
     #[tokio::test]
@@ -736,13 +752,13 @@ mod tests {
             (effect, Notification::Effect),
             (interactive, Notification::Interactive),
         ] {
-            node.notify_scheduled_scope(&mut schedule.scheduler, scope, class);
+            node.notify_scheduled_scope(scope, class).unwrap();
         }
         assert_eq!(
             schedule.take_due(&node, now).unwrap(),
             [interactive, effect, maintenance]
         );
-        assert!(!schedule.scheduler.is_ready());
+        assert!(!node.has_scheduled_work());
     }
 
     #[tokio::test]

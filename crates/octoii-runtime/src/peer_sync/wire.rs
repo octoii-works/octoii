@@ -32,11 +32,8 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const MAX_ROUTES: usize = 3;
 const MAX_PENDING: usize = 12;
 const MAX_ACTIVE_SCOPES: usize = 256;
-const MAX_HEADER_BYTES: usize = 1024 * 1024;
 pub(super) const CONTROL_LIMIT: usize = 512 * 1024;
-pub(super) const BULK_CREDIT: usize = 20 * 1024 * 1024;
-// Leave room for the Siphon frame header and per-chunk addresses.
-pub(super) const BULK_LIMIT: usize = BULK_CREDIT + MAX_HEADER_BYTES;
+pub(super) const BULK_LIMIT: usize = siphon_sync::MAX_SYNC_FRAME_LEN;
 
 type Halves = (SendStream, RecvStream);
 type BulkRegistry = Arc<Mutex<HashMap<(DeviceId, ScopeGrant), oneshot::Sender<Halves>>>>;

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use octoii_client::profile::native_target_profile;
 use rand::{RngCore, rngs::OsRng};
 use siphon_db::{BlobCap, BlobStore};
 use siphon_hub::{HubOperation, HubResponse, MAX_CHUNK_BATCH};
@@ -170,7 +171,7 @@ async fn receive_verified_graph(
             relay_salt,
         },
     )?;
-    session.set_receive_credit(siphon_sync::MAX_TRANSFER_WINDOW);
+    session.set_transfer_window(native_target_profile().transfer_window());
     let transfer = TransferId {
         scope,
         head: head.hash()?,

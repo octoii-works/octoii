@@ -14,7 +14,7 @@ use octoii_core::{
     agent::{AgentPhase, InboxItem},
     catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
 };
-use siphon_store::{DeviceId, ScopeId, WatermarkTracker};
+use siphon_store::{DeviceId, ScopeId};
 use tokio::{
     sync::{Mutex, MutexGuard, mpsc, oneshot},
     task::JoinSet,
@@ -25,7 +25,7 @@ use crate::{
     TurnOutcome,
     ipc::{DaemonStatus, TurnReceipt},
     reactive::{CatalogProjection, Projection, ReactiveStore, Source},
-    reader::{ProjectedScope, ScopeNotice},
+    reader::{CanonicalWatermark, ProjectedScope, ScopeNotice},
 };
 
 type Work = Box<dyn FnOnce(Rc<Connection>) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
@@ -51,7 +51,7 @@ struct ReadState {
     secrets: ProjectedScope,
     threads: BTreeMap<ScopeId, BoundThread>,
     // Keep authenticated ref coordinates after releasing cold snapshots.
-    watermarks: WatermarkTracker,
+    watermarks: BTreeMap<ScopeId, CanonicalWatermark>,
     activity: u64,
 }
 
@@ -164,7 +164,7 @@ impl ReadState {
             catalog: ProjectedScope::default(),
             secrets: ProjectedScope::default(),
             threads: BTreeMap::new(),
-            watermarks: WatermarkTracker::default(),
+            watermarks: BTreeMap::new(),
             activity: 0,
         };
         state.profile.refresh().await?;

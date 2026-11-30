@@ -6,9 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii's native macOS desktop app."
 
-[package.metadata.octara]
-entry = "octoii_desktop::startup"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 blake3.workspace = true
 block2 = "0.6"

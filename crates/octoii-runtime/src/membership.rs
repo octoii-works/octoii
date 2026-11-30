@@ -1,14 +1,13 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use octoii_client::profile::{
     AUTHORITY_FILE, DeviceGrant, DeviceRequest, IDENTITY_FILE, Identity, MEMBERSHIP_FILE, Owner,
-    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, personal_scopes,
-    public_grant_scopes,
+    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, persist_profile_key,
+    personal_scopes, public_grant_scopes,
 };
 use rand::{RngCore, rngs::OsRng};
 use siphon_store::{
@@ -22,10 +21,10 @@ use crate::{Error, Result};
 pub(crate) fn create_identity(directory: &Path) -> Result<Identity> {
     let signer = SigningKey::generate(&mut OsRng);
     let agreement = StaticSecret::random_from_rng(OsRng);
-    create_secret(
+    persist_profile_key(
         directory,
         IDENTITY_FILE,
-        [*signer.as_bytes(), agreement.to_bytes()],
+        [*signer.as_bytes(), agreement.to_bytes()].as_flattened(),
     )?;
     Ok(Identity::load(directory)?)
 }
@@ -34,28 +33,17 @@ fn create_owner(directory: &Path) -> Result<Owner> {
     let signer = SigningKey::generate(&mut OsRng);
     let mut root = [0; 32];
     OsRng.fill_bytes(&mut root);
-    create_secret(directory, AUTHORITY_FILE, [*signer.as_bytes(), root])?;
+    persist_profile_key(
+        directory,
+        AUTHORITY_FILE,
+        [*signer.as_bytes(), root].as_flattened(),
+    )?;
     Ok(Owner::read(directory)?)
-}
-
-fn create_secret<const N: usize>(
-    directory: &Path,
-    name: &str,
-    material: [[u8; 32]; N],
-) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(material.as_flattened())?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(directory.join(name)) {
-        Ok(_) => fs::File::open(directory)?.sync_all()?,
-        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.error.into()),
-    }
-    Ok(())
 }
 
 pub(crate) struct Membership {
     directory: PathBuf,
+    device: DeviceId,
     pub(crate) data: ProfileMembership,
 }
 
@@ -68,6 +56,7 @@ impl Membership {
         let authority = owner.signer.verifying_key();
         let membership = Self {
             directory: directory.to_owned(),
+            device: identity.id(),
             data: ProfileMembership {
                 authority,
                 owner: Some(owner),
@@ -97,9 +86,10 @@ impl Membership {
         Ok(())
     }
 
-    pub(crate) fn load(directory: &Path) -> Result<Self> {
+    pub(crate) fn load(directory: &Path, device: DeviceId) -> Result<Self> {
         Ok(Self {
             directory: directory.to_owned(),
+            device,
             data: ProfileMembership::load(directory)?,
         })
     }
@@ -123,6 +113,7 @@ impl Membership {
         }
         let membership = Self {
             directory: directory.to_owned(),
+            device: identity.id(),
             data: ProfileMembership {
                 authority,
                 owner: None,
@@ -134,7 +125,7 @@ impl Membership {
             membership.data.scope_authority(grant, identity)?;
         }
         if directory.join(MEMBERSHIP_FILE).try_exists()? {
-            let previous = Self::load(directory)?;
+            let previous = Self::load(directory, identity.id())?;
             if previous.data.authority != membership.data.authority {
                 return Err(Error::InvalidEnrollment(
                     "the local profile already belongs to another authority",
@@ -206,7 +197,7 @@ impl Membership {
         roster.sign(&owner.signer)?;
         let mut grant = ScopeGrant {
             rosters: Vec::new(),
-            envelopes: Vec::new(),
+            envelopes: vec![local_envelope(owner, &roster, self.device)?],
         };
         grant.append(&roster)?;
         Ok(grant)
@@ -311,6 +302,11 @@ impl Membership {
             next.prev_roster_id = Some(previous.id()?);
             next.sign(&owner.signer)?;
             let mut verifier = PersonalVerifier::new(self.data.authority);
+            if next.key_epoch != previous.key_epoch {
+                grant
+                    .envelopes
+                    .push(local_envelope(owner, &next, self.device)?);
+            }
             for roster in rosters {
                 verifier.install_roster(roster)?;
             }
@@ -339,22 +335,10 @@ impl Membership {
                 }
                 continue;
             };
-            let public = PublicKey::from(recipient.agreement_key);
             let epochs: BTreeSet<_> = rosters.iter().map(|roster| roster.key_epoch).collect();
             let envelopes = epochs
                 .into_iter()
-                .map(|epoch| {
-                    let key = owner.root.derive_scope_key(latest.scope_id, epoch);
-                    let envelope = KeyEnvelope::seal(
-                        latest.scope_id,
-                        epoch,
-                        &key,
-                        &public,
-                        &owner.signer,
-                        &mut OsRng,
-                    )?;
-                    Ok(hex::encode(envelope.encode()))
-                })
+                .map(|epoch| seal_envelope(owner, latest.scope_id, epoch, recipient.agreement_key))
                 .collect::<Result<Vec<_>>>()?;
             bundle.push(ScopeGrant {
                 rosters: grant.rosters.clone(),
@@ -380,6 +364,37 @@ impl Membership {
         fs::File::open(&self.directory)?.sync_all()?;
         Ok(())
     }
+}
+
+fn local_envelope(owner: &Owner, roster: &DeviceRoster, device: DeviceId) -> Result<String> {
+    let recipient = roster
+        .devices
+        .get(&device)
+        .ok_or(Error::DeviceNotAuthorized)?;
+    seal_envelope(
+        owner,
+        roster.scope_id,
+        roster.key_epoch,
+        recipient.agreement_key,
+    )
+}
+
+fn seal_envelope(
+    owner: &Owner,
+    scope: ScopeId,
+    epoch: u32,
+    agreement_key: [u8; 32],
+) -> Result<String> {
+    let key = owner.root.derive_scope_key(scope, epoch);
+    let envelope = KeyEnvelope::seal(
+        scope,
+        epoch,
+        &key,
+        &PublicKey::from(agreement_key),
+        &owner.signer,
+        &mut OsRng,
+    )?;
+    Ok(hex::encode(envelope.encode()))
 }
 
 fn validate_roster_extension(trusted: &[String], grant: &ScopeGrant) -> Result<()> {
