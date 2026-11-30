@@ -1,4 +1,4 @@
-//! Minimal surface primitives: hairlines, floating cards, popovers, and page shells.
+//! Workbench separators, popovers and shared page chrome.
 
 use octara::prelude::*;
 use octara_icons as icons;
@@ -6,36 +6,29 @@ use octara_kit::{ButtonVariant, Separator, button, separator, theme::parts::popu
 
 use crate::{
     App, Section,
-    design::tokens::{
-        HEADER_HEIGHT, RADIUS_COMPOSER, RADIUS_LG, RADIUS_SM, SPACE_2, SPACE_3, SPACE_6,
-        SUB_TOOLBAR_HEIGHT,
-    },
-    theme::WELL,
+    design::tokens::{HEADER_HEIGHT, RADIUS_SM, SPACE_2, SPACE_3, SPACE_6, SUB_TOOLBAR_HEIGHT},
+    design::workbench::{Border, HAIRLINE},
 };
 
 pub fn hairline_divider() -> Separator {
-    separator().bg(ColorToken::Border.alpha(0.65))
+    separator().bg(HAIRLINE)
 }
 
 pub fn vertical_divider() -> El {
-    el().w(1.0)
-        .shrink(0.0)
-        .a11y_hidden()
-        .bg(ColorToken::Border.alpha(0.65))
+    el().w(1.0).shrink(0.0).a11y_hidden().bg(HAIRLINE)
 }
 
-/// Elevated floating card shell (used by `DetailsFloat` and transient overlays).
-pub fn floating_card(width: f32) -> El {
-    col()
-        .align_self(AlignItems::Start)
-        .shrink(0.0)
-        .w(width)
-        .min_w(0.0)
-        .rounded(RADIUS_LG)
-        .shadow(ShadowToken::Lg)
-        .border(1.0)
-        .border_color(ColorToken::Border.alpha(0.75))
-        .glass_regular()
+#[ui]
+pub fn inspector_surface(width: f32) -> El {
+    Border::Hairline.apply(
+        col()
+            .align_self(AlignItems::Start)
+            .shrink(0.0)
+            .w(width)
+            .min_w(0.0)
+            .rounded_concentric()
+            .material(MaterialToken::Elevated),
+    )
 }
 
 pub fn popover_frame() -> El {
@@ -48,9 +41,9 @@ pub fn popover_frame() -> El {
 pub fn popover_style() -> StylePatch {
     StylePatch::default()
         .contain_content()
-        .glass_regular()
+        .material(MaterialToken::Elevated)
         .rounded_concentric()
-        .border_color(ColorToken::Border.alpha(0.8))
+        .border_color(HAIRLINE)
 }
 
 pub fn picker_trigger(leading: Option<El>, caption: impl IntoText, variant: ButtonVariant) -> El {
@@ -161,30 +154,4 @@ pub fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
                 ),
         )
         .child(hairline_divider())
-}
-
-/// Shared frame for the message composer and approval dock.
-pub fn floating_dock_card() -> El {
-    let light_shadow = BoxShadow::new(0.0, 2.0, Color::new([0.0, 0.0, 0.0, 0.05]))
-        .blur_radius(12.0)
-        .spread_radius(-2.0);
-    let dark_shadow = BoxShadow::new(0.0, 4.0, Color::new([0.0, 0.0, 0.0, 0.22]))
-        .blur_radius(18.0)
-        .spread_radius(-4.0);
-    col()
-        .min_w(0.0)
-        .rounded(RADIUS_COMPOSER)
-        .border(1.0)
-        .bg(ColorToken::Surface)
-        .border_color(ColorToken::Border.alpha(0.72))
-        .shadow([light_shadow])
-        .when(When::Dark, |style| {
-            style
-                .bg(WELL)
-                .border_color(ColorToken::Border.alpha(0.55))
-                .shadow([dark_shadow])
-        })
-        .when(State::FOCUS_WITHIN, |style| {
-            style.border_color(ColorToken::BorderStrong)
-        })
 }

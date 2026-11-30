@@ -22,7 +22,7 @@ use crate::{
     design::{
         controls::{diff_badge, thread_link},
         keyed_by,
-        surface::{floating_card, hairline_divider},
+        surface::{hairline_divider, inspector_surface},
         tokens::{DETAILS_FLOAT_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
     panel,
@@ -34,7 +34,7 @@ pub(crate) fn float(
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    floating_card(DETAILS_FLOAT_WIDTH)
+    inspector_surface(DETAILS_FLOAT_WIDTH)
         .test_id("thread-details-float")
         .max_h(rel(0.92))
         .mt(SPACE_4)

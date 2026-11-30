@@ -10,7 +10,7 @@ pub mod security;
 pub mod state;
 pub mod theme;
 
-pub use state::{App, DraftFile, LaunchAgentAction, MessagePreview, Section};
+pub use state::{App, DraftFile, LaunchAgentAction, MessagePreview, Section, SettingsDestination};
 
 use octara::prelude::{BuildCx, WriteCx};
 use std::path::Path;

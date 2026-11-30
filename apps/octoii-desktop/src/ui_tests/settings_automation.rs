@@ -1,4 +1,8 @@
 use super::*;
+use octara::{
+    HostCommand,
+    prelude::{Answer, Ask, WindowViewport},
+};
 use octoii_core::agent::{
     AutomationRunOutcome, AutomationRunStatus, AutomationState, WatchRecord, WatchTrigger,
 };
@@ -212,6 +216,110 @@ async fn desktop_settings_previews_edits_and_deletes_a_saved_skill() {
         runtime.shutdown().await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn settings_search_reveals_and_focuses_the_exact_setting() {
+    let (models, _) = fixture_models(mock([]));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.tap("composer");
+        let opener = ui.snapshot().focus;
+        ui.command("octoii.settings");
+
+        ui.replace_text("settings-search", "diff markers");
+        assert!(ui.has("appearance-diff-markers-color"));
+        assert!(ui.has("find-setting-diff-markers"));
+        ui.key(Key::Enter, Modifiers::empty());
+        assert_eq!(
+            ui.snapshot().focus,
+            Some(ui.node("setting-diff-markers").target)
+        );
+
+        ui.replace_text("settings-search", "missing setting");
+        assert!(shows_text(&ui.snapshot(), "No settings found"));
+        ui.press("settings-search-clear");
+        assert!(ui.has("settings-models"));
+
+        ui.replace_text("settings-search", "System Default");
+        ui.press("find-setting-accounts");
+        assert!(ui.has("settings-account-system-default"));
+        assert_eq!(
+            ui.snapshot().focus,
+            Some(ui.node("setting-accounts").target)
+        );
+
+        ui.press("settings-close");
+        assert_eq!(ui.snapshot().focus, opener);
+        ui.command("octoii.settings.accounts");
+        assert!(ui.has("settings-account-system-default"));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settings_share_the_editor_and_leave_guard_across_widths() {
+    let (models, _) = fixture_models(mock([]));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.command("octoii.settings");
+        ui.press("settings-integrations");
+        ui.press("new-skill");
+        ui.replace_text("skill-instructions", "Unsaved instructions");
+        let field = ui.node("skill-instructions").target;
+
+        let viewport = ui.snapshot().viewport;
+        ui.dispatch(Input::Host(HostReply::ViewportChanged(WindowViewport {
+            size: SCREEN_COMPACT,
+            ..viewport
+        })));
+        assert_eq!(ui.node("skill-instructions").target, field);
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Unsaved instructions")
+        );
+
+        ui.press("settings-close");
+        answer_discard_prompt(&mut ui, 0);
+        assert_eq!(ui.snapshot().focus, Some(field));
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Unsaved instructions")
+        );
+
+        ui.key(Key::Escape, Modifiers::empty());
+        answer_discard_prompt(&mut ui, 1);
+        assert!(!ui.has("settings"));
+        assert!(runtime.skills().await.unwrap().is_empty());
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+fn answer_discard_prompt(ui: &mut Ui, option: usize) {
+    let id = ui
+        .driver
+        .take_host_commands()
+        .iter()
+        .find_map(|command| match command {
+            HostCommand::Ask {
+                id,
+                ask: Ask::Prompt { message, .. },
+                ..
+            } if message == "Discard unsaved changes?" => Some(*id),
+            _ => None,
+        })
+        .expect("settings should use the shared discard prompt");
+    ui.dispatch(Input::Host(HostReply::AskAnswer {
+        id,
+        answer: Answer::Prompt(Some(option)),
+    }));
 }
 
 async fn only_watch(reader: &ReadProfile, id: &str) -> WatchRecord {

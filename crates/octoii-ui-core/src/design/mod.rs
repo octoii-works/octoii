@@ -6,6 +6,7 @@ pub mod disclosure;
 pub mod popups;
 pub mod surface;
 pub mod tokens;
+pub mod workbench;
 
 use octara::prelude::*;
 

@@ -206,6 +206,9 @@ impl Ui {
         let visible = |name| tree.test_ids(name).iter().any(|&node| tree.is_shown(node));
         let draft_covered = visible("ask-dock") || visible("new-thread-page");
         let workspace_covered = visible("right-panel") && !visible("conversation");
+        let sidebar_covered = !visible("sidebar-shell");
+        let panel_covered = !visible("right-panel");
+        let inspector_covered = !visible("thread-details-float");
         for finding in findings {
             let id = finding.node.node().unwrap();
             let source = tree
@@ -230,7 +233,7 @@ impl Ui {
                 blocked_by_modal += 1;
                 continue;
             }
-            // Octara reports authored tab stops in the covered conversation or dock.
+            // The workbench retains inactive regions to preserve their local state.
             if finding.code == codes::DEAD_FOCUS_TARGET.id
                 && !tree.is_shown(id)
                 && !tree.is_focusable(id)
@@ -240,12 +243,21 @@ impl Ui {
                     .any(|name| {
                         (draft_covered && name == "thread-dock")
                             || (workspace_covered && name == "conversation")
+                            || (sidebar_covered && name == "sidebar-shell")
+                            || (panel_covered && name == "right-panel")
+                            || (inspector_covered && name == "thread-details-float")
                     })
             {
                 covered += 1;
                 continue;
             }
-            failures.push((source, finding));
+            let ancestry = std::iter::successors(Some(id), |&node| tree.physical_parent(node))
+                .filter_map(|node| tree.provenance(node)?.test_id.as_deref())
+                .collect::<Vec<_>>();
+            let label = tree
+                .semantics(id)
+                .and_then(|semantics| semantics.label.as_deref());
+            failures.push((source, label, ancestry, finding));
         }
         println!(
             "Octara audit {scene}: {} clipped, {blocked_by_modal} outside modal, {covered} covered",

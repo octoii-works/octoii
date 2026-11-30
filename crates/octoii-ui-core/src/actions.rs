@@ -1,15 +1,11 @@
 mod draft;
 
-use std::{future::Future, time::Duration};
+use std::future::Future;
 
 use octara::prelude::*;
 use octara_desktop_shell::{GetLaunchAtLogin, SetLaunchAtLogin};
 use octoii_client::TurnOutcome;
-use octoii_core::{
-    agent::{AgentPhase, ThreadEvent},
-    llm::ReasoningEffort,
-    permissions::Mode,
-};
+use octoii_core::{agent::AgentPhase, llm::ReasoningEffort, permissions::Mode};
 
 use crate::theme::AppearanceMode;
 use crate::{App, LaunchAgentAction, Section};
@@ -63,7 +59,6 @@ impl App {
             w.set(self.layout.settings_open, true);
             return;
         }
-        w.set_if_changed(self.layout.settings_open, false);
         w.set_if_changed(self.layout.section, section);
         if section != Section::Thread {
             w.set(self.layout.panel_open, false);
@@ -176,38 +171,31 @@ impl App {
     }
 
     pub fn stop(&self, w: &mut WriteCx<'_>, thread: &str) {
-        let runtime = self.runtime(w);
         let thread = thread.to_owned();
         if w.get_row(self.composer.stopping, &thread).is_some() {
             return;
         }
-        w.push_row(self.composer.stopping, thread.clone(), ());
+        let runtime = self.runtime(w);
         let mut updates = runtime.reactive().subscribe();
-        let after = updates
+        let turn = updates
             .borrow()
             .threads
             .get(&thread)
-            .and_then(|thread| thread.events.last_key_value().map(|(seq, _)| *seq));
+            .and_then(|state| state.active_turn_id());
+        w.push_row(self.composer.stopping, thread.clone(), ());
         let app = *self;
         w.spawn_in(self.scope, "Stop thread", move |task| async move {
             let result = runtime.cancel(&thread).await;
-            if matches!(result, Ok(TurnOutcome::Queued)) {
-                tokio::select! {
-                    _ = task.sleep(Duration::from_secs(8)) => {}
-                    _ = async {
-                        loop {
-                            let settled = updates.borrow_and_update().threads.get(&thread)
-                                .is_none_or(|thread| {
-                                    !matches!(thread.phase, AgentPhase::RunningLlm | AgentPhase::RunningTools)
-                                        || thread.events.iter().rev()
-                                            .take_while(|(seq, _)| after.is_none_or(|after| **seq > after))
-                                            .any(|(_, event)| matches!(event.as_ref(), ThreadEvent::TurnCancelled))
-                                });
-                            if settled || updates.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    } => {}
+            if let (Ok(TurnOutcome::Queued), Some(turn)) = (&result, turn) {
+                loop {
+                    let running = updates
+                        .borrow_and_update()
+                        .threads
+                        .get(&thread)
+                        .is_some_and(|state| state.active_turn_id() == Some(turn));
+                    if !running || updates.changed().await.is_err() {
+                        break;
+                    }
                 }
             }
             task.write(|w| {

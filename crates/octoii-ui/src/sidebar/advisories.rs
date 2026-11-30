@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{cmp::Reverse, collections::BTreeMap, path::Path};
 
 use octara::prelude::*;
 use octara_kit::button;
@@ -11,7 +11,7 @@ use crate::{App, Section, WorkspaceDestination, design::keyed_by};
 
 #[ui]
 pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
-    let entries = b.derive_list(move |r| {
+    let entries = b.memo(move |r| {
         let current = r.get(app.layout.current);
         let project = current.as_ref().and_then(|id| app.data.workspace(r, id));
         let mut visible: BTreeMap<String, (Advisory, Option<String>)> =
@@ -42,18 +42,31 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                     .map(|(id, item)| (id.clone(), (item.clone(), Some(thread.clone())))),
             );
         }
-        visible
+        let mut visible = visible
             .into_iter()
             .filter(|(_, (item, _))| item.status == AdvisoryStatus::Open)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        visible.sort_by_key(|(_, (item, _))| Reverse(item.created_hlc));
+        visible
     });
-    col().shrink_0().child(each(entries, move |_, id, notice| {
-        let server_id = id.clone();
-        el().child(keyed_by(
-            "advisory",
-            move |r| r.try_with(notice, |(item, thread)| (item.kind.clone(), thread.clone())),
+    let cursor = b.signal(0usize);
+    let slot = b.memo(move |r| {
+        let index = r.get(cursor);
+        r.with(entries, |items| {
+            let index = index % items.len().max(1);
+            items
+                .get(index)
+                .map(|(id, (advisory, thread))| (id.clone(), advisory.kind.clone(), thread.clone()))
+        })
+    });
+    col()
+        .test_id("sidebar-advisory-slot")
+        .shrink(0.0)
+        .child(keyed_by(
+            "sidebar-advisory",
+            move |r| r.get(slot),
             move |_, item| {
-                let Some((kind, thread)) = item else {
+                let Some((server_id, kind, thread)) = item else {
                     return el();
                 };
                 let (message, local_path) = match kind {
@@ -128,15 +141,47 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                         |_, ()| {},
                     );
                 });
-                row()
+                col()
                     .test_id(format!("advisory-{server_id}"))
-                    .items_center()
-                    .px_3()
-                    .py_1()
-                    .gap_2()
+                    .role(Role::Status)
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(2.0)
                     .bg(ColorToken::AccentSubtle)
-                    .child((text(message).grow(1.0).text_sm(), action, keep))
+                    .rounded(6.0)
+                    .child((
+                        text(message)
+                            .text_size(12.0)
+                            .max_lines(2)
+                            .text_overflow(TextOverflow::Ellipsis),
+                        row().align(AlignItems::Center).gap(2.0).child((
+                            action,
+                            keep,
+                            show(
+                                move |r| r.with(entries, |items| items.len() > 1),
+                                move |_| {
+                                    button(move |r: &mut ReadCx<'_>| {
+                                        let index = r.get(cursor);
+                                        r.with(entries, |items| {
+                                            format!(
+                                                "{}/{}",
+                                                index % items.len().max(1) + 1,
+                                                items.len()
+                                            )
+                                        })
+                                    })
+                                    .sm()
+                                    .ghost()
+                                    .build()
+                                    .test_id("sidebar-advisory-next")
+                                    .label("Next advisory")
+                                    .on_press(move |w| {
+                                        w.update(cursor, |index| *index = index.wrapping_add(1))
+                                    })
+                                },
+                            ),
+                        )),
+                    ))
             },
         ))
-    }))
 }

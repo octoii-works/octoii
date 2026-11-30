@@ -1,44 +1,220 @@
 //! Owns the only workbench entry points for protected UI.
 
-use octara::{Redacted, SensitiveCx, model::overlay::LayerPolicy, prelude::*};
+use octara::{Redacted, SensitiveCx, model::overlay::LayerPolicy, module::ModuleError, prelude::*};
+use octara_biometrics::{
+    Authenticate, Authentication, BiometricCapability, GetBiometricCapability,
+};
 use octara_icons as icons;
-use octara_kit::{button, text_field};
+use octara_kit::{button, icon_button, text_field};
+use octoii_core::agent::{ApprovalKind, ApprovalRequest};
 use octoii_ui_core::security::SecurityRequest;
 
-use super::{RequestKey, dock::ask_dock};
+use super::{ApprovalPresentation, RequestKey, dock::ask_dock};
 use crate::{
     App,
-    design::{keyed_by, tokens::SPACE_4},
+    design::{
+        keyed_by,
+        tokens::SPACE_4,
+        workbench::{ActionGlyph, Border, StatusGlyph},
+    },
     theme::{ThemePreset, ThemeVariant},
 };
 
-pub(crate) fn review_request(app: App, thread: &str, request: &str) -> El {
+const FOCUS_SUMMARY: &str = "octoii.approval.focus-summary";
+const FOCUS_QUESTION: &str = "octoii.approval.focus-question";
+const FOCUS_COMMAND: &str = "octoii.approval.focus-command";
+
+#[derive(Clone, Copy)]
+pub(super) struct ApprovalFold(Signal<Option<RequestKey>>);
+
+impl ApprovalFold {
+    pub(super) fn is_open(self, r: &mut ReadCx<'_>, key: &RequestKey) -> bool {
+        r.with(self.0, |folded| folded.as_ref() != Some(key))
+    }
+
+    pub(super) fn fold(self, w: &mut WriteCx<'_>, key: &RequestKey) {
+        w.set(self.0, Some(key.clone()));
+        w.request_command_after_commit(FOCUS_SUMMARY);
+    }
+}
+
+pub(crate) fn provide_fold(b: &mut BuildCx<'_>) {
+    let fold = ApprovalFold(b.signal(None));
+    b.provide(fold);
+}
+
+pub(crate) fn question_open(b: &mut BuildCx<'_>, app: App) -> ReadSignal<bool> {
+    let fold = b.context::<ApprovalFold>().expect("approval fold");
+    b.memo(move |r| {
+        let Some(thread) = r.get(app.layout.current) else {
+            return false;
+        };
+        let Some(projected) = app.data.thread(r, &thread) else {
+            return false;
+        };
+        let Some(request) = projected.pending_approval.as_ref() else {
+            return false;
+        };
+        matches!(request.kind, ApprovalKind::Question { .. })
+            && fold.is_open(
+                r,
+                &RequestKey {
+                    thread,
+                    request: request.id.clone(),
+                },
+            )
+    })
+}
+
+pub(crate) fn review_request(b: &mut BuildCx<'_>, app: App, thread: &str, request: &str) -> El {
     let key = RequestKey {
         thread: thread.to_owned(),
         request: request.to_owned(),
     };
+    let Some(request) = b.read(|r| key.with_current(r, app, Clone::clone)) else {
+        return el();
+    };
+    let presentation = ApprovalPresentation::for_request(&request);
+    let fold = b.context::<ApprovalFold>().expect("approval fold");
+    let open_key = key.clone();
+    col().min_w(0.0).child(keyed(
+        move |r| presentation != ApprovalPresentation::Card && fold.is_open(r, &open_key),
+        move |b, open| {
+            if *open {
+                inline_surface(b, app, &key, request.clone(), presentation, fold)
+            } else {
+                summary(app, key.clone(), presentation, fold)
+            }
+        },
+    ))
+}
+
+#[ui]
+fn summary(
+    app: App,
+    key: RequestKey,
+    presentation: ApprovalPresentation,
+    fold: ApprovalFold,
+) -> El {
+    let label = if presentation == ApprovalPresentation::Question {
+        "Question waiting for your response"
+    } else {
+        "Approval waiting for your response"
+    };
     row()
         .test_id("approval-awaiting-review")
         .align(AlignItems::Center)
-        .justify(JustifyContent::SpaceBetween)
-        .p(SPACE_4)
-        .child(text("Waiting for your response").role(Role::Status))
-        .child(
+        .gap(8.0)
+        .min_h(28.0)
+        .child((
+            icon(StatusGlyph::NeedsYou.icon().into())
+                .size(14.0)
+                .text_color(ColorToken::Warning)
+                .a11y_hidden(),
+            text(label)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+                .text_size(12.0)
+                .role(Role::Status),
             button("Review request")
-                .primary()
+                .sm()
+                .ghost()
+                .shrink(0.0)
                 .test_id("approval-open-security")
                 .on_press(move |w| {
-                    if w.read(|r| key.is_current(r, app) && r.with(app.security, Option::is_none)) {
-                        w.set(
-                            app.security,
-                            Some(SecurityRequest::Approval {
-                                thread: key.thread.clone(),
-                                request: key.request.clone(),
-                            }),
-                        );
+                    if !w.read(|r| key.is_current(r, app) && r.with(app.security, Option::is_none))
+                    {
+                        return;
+                    }
+                    if presentation == ApprovalPresentation::Card {
+                        open_card(w, app, &key);
+                    } else {
+                        w.set(fold.0, None);
+                        w.request_command_after_commit(match presentation {
+                            ApprovalPresentation::Question => FOCUS_QUESTION,
+                            _ => FOCUS_COMMAND,
+                        });
                     }
                 }),
+        ))
+}
+
+fn open_card(w: &mut WriteCx<'_>, app: App, key: &RequestKey) {
+    w.set(
+        app.security,
+        Some(SecurityRequest::Approval {
+            thread: key.thread.clone(),
+            request: key.request.clone(),
+        }),
+    );
+}
+
+fn inline_surface(
+    b: &mut BuildCx<'_>,
+    app: App,
+    key: &RequestKey,
+    request: ApprovalRequest,
+    presentation: ApprovalPresentation,
+    fold: ApprovalFold,
+) -> El {
+    let theme = secure_theme(b);
+    let fold_key = key.clone();
+    let keyboard_fold_key = key.clone();
+    let details_key = key.clone();
+    let keyboard_details_key = key.clone();
+    col()
+        .test_id("security-inline-surface")
+        .theme_scope(theme)
+        .child(
+            row()
+                .min_w(0.0)
+                .align(AlignItems::Start)
+                .child(ask_dock(b, app, &key.thread, request, Some((fold, presentation))).grow(1.0))
+                .children((presentation == ApprovalPresentation::Command).then(|| {
+                    icon_button(ActionGlyph::More.icon())
+                        .label("Review approval details")
+                        .build()
+                        .test_id("approval-inline-details")
+                        .on_key(move |w, key| escape_fold(w, key, fold, &keyboard_details_key))
+                        .on_press(move |w| {
+                            w.set(fold.0, Some(details_key.clone()));
+                            open_card(w, app, &details_key);
+                        })
+                }))
+                .child(
+                    icon_button(ActionGlyph::Collapse.icon())
+                        .label("Fold approval")
+                        .build()
+                        .test_id("approval-fold")
+                        .on_key(move |w, key| escape_fold(w, key, fold, &keyboard_fold_key))
+                        .on_press(move |w| fold.fold(w, &fold_key)),
+                ),
         )
+}
+
+pub(super) fn escape_fold(
+    w: &mut WriteCx<'_>,
+    event: &KeyEvent,
+    fold: ApprovalFold,
+    key: &RequestKey,
+) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    fold.fold(w, key);
+    true
+}
+
+fn secure_theme(b: &mut BuildCx<'_>) -> Theme {
+    let preferences = b.system_preferences();
+    let variant = if b.sample(preferences).color_scheme == ColorScheme::Dark {
+        ThemeVariant::Dark
+    } else {
+        ThemeVariant::Light
+    };
+    ThemePreset::Default.spec(variant).theme()
 }
 
 pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El) -> View {
@@ -56,11 +232,15 @@ pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El
                 .is_some_and(|key| w.read(|r| key.is_presented(r, app)))
             {
                 w.set(app.security, None);
+                w.request_command_after_commit("octoii.focus");
             }
         },
     );
     col()
         .size(rel(1.0))
+        .on_command(FOCUS_SUMMARY, |w| w.focus("approval-open-security"))
+        .on_command(FOCUS_QUESTION, |w| w.focus("ask-answer"))
+        .on_command(FOCUS_COMMAND, |w| w.focus("ask-deny"))
         .on_command("octoii.close", |w| {
             if let Some(window) = w.window_id() {
                 w.close_window(window);
@@ -86,11 +266,10 @@ pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El
 }
 
 fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) -> El {
-    let preferences = b.system_preferences();
-    let variant = if b.sample(preferences).color_scheme == ColorScheme::Dark {
-        ThemeVariant::Dark
-    } else {
-        ThemeVariant::Light
+    let theme = secure_theme(b);
+    let return_to = match request {
+        SecurityRequest::Approval { .. } => Some(FOCUS_SUMMARY),
+        SecurityRequest::SaveCredential => None,
     };
     let content = match request {
         SecurityRequest::Approval { thread, request } => {
@@ -106,7 +285,7 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
             col().child(keyed(
                 move |r| r.get(active),
                 move |b, _| match b.read(|r| key.with_current(r, app, Clone::clone)) {
-                    Some(request) => ask_dock(b, app, &key.thread, request),
+                    Some(request) => ask_dock(b, app, &key.thread, request, None),
                     None => text("This request is no longer pending.").role(Role::Status),
                 },
             ))
@@ -122,10 +301,10 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
                 dismiss_on_outside_press: false,
                 ..LayerPolicy::modal()
             },
-            move |w| w.set(app.security, None),
+            move |w| close_surface(w, app, return_to),
         )
-        .on_command("navigation.back", move |w| w.set(app.security, None))
-        .theme_scope(ThemePreset::Default.spec(variant).theme())
+        .on_command("navigation.back", move |w| close_surface(w, app, return_to))
+        .theme_scope(theme)
         .size(rel(1.0))
         .bg(ColorToken::Background)
         .align(AlignItems::Center)
@@ -151,12 +330,12 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
                                 .grow(1.0),
                         )
                         .child(
-                            button("Close")
+                            button(if return_to.is_some() { "Fold" } else { "Close" })
                                 .ghost()
                                 .test_id("security-close")
                                 .autofocus()
                                 .on_press(move |w| {
-                                    w.set(app.security, None);
+                                    close_surface(w, app, return_to);
                                 }),
                         ),
                 )
@@ -164,11 +343,24 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
         )
 }
 
+fn close_surface(w: &mut WriteCx<'_>, app: App, return_to: Option<&'static str>) {
+    w.set(app.security, None);
+    if let Some(command) = return_to {
+        w.request_command_after_commit(command);
+    }
+}
+
 fn credential(b: &mut BuildCx<'_>, app: App) -> El {
-    let name = b.signal(String::new());
-    let secret = b.signal(Redacted::<String>::default());
-    let submitting = b.signal(false);
-    let failed = b.signal(false);
+    let form = CredentialForm {
+        name: b.signal(String::new()),
+        secret: b.signal(Redacted::default()),
+        status: b.signal(CredentialStatus::Ready),
+    };
+    let CredentialForm {
+        name,
+        secret,
+        status,
+    } = form;
     let value = b.binding(
         move |r| {
             r.with(secret, |value| {
@@ -179,28 +371,37 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
         },
         move |w, value| w.set(secret, Redacted::new(value)),
     );
-    col()
+    Border::Hairline
+        .apply(col())
         .gap(SPACE_4)
+        .bg(ColorToken::Surface)
+        .rounded(6.0)
+        .p(SPACE_4)
         .child(text("Save credential").text_size(15.0).text_weight(600))
         .child(
             text_field(name.into())
                 .test_id("credential-name")
-                .label("Vault key"),
+                .label("Vault key")
+                .disabled(move |r: &mut ReadCx<'_>| r.get(status).submitting()),
         )
         .child(
             text_field(value)
                 .test_id("credential-value")
                 .label("Secret value")
                 .secure(true)
-                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting)),
+                .disabled(move |r: &mut ReadCx<'_>| r.get(status).submitting()),
         )
         .child(show(
-            move |r| r.get(failed),
-            |_| {
-                text("Could not save the credential. Enter it again to retry.")
-                    .role(Role::Status)
-                    .live(Live::Polite)
-                    .text_color(ColorToken::Danger)
+            move |r| matches!(r.get(status), CredentialStatus::Failed(_)),
+            move |_| {
+                text(move |r: &mut ReadCx<'_>| match r.get(status) {
+                    CredentialStatus::Failed(message) => message,
+                    _ => "",
+                })
+                .test_id("credential-feedback")
+                .role(Role::Status)
+                .live(Live::Polite)
+                .text_color(ColorToken::Danger)
             },
         ))
         .child(
@@ -209,7 +410,7 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
                 .test_id("credential-save")
                 .align_self(AlignItems::Start)
                 .disabled(move |r: &mut ReadCx<'_>| {
-                    r.get(submitting)
+                    r.get(status).submitting()
                         || r.with(name, |name| name.trim().is_empty())
                         || r.with(secret, |secret| {
                             SensitiveCx::with("validate the credential input", |cx| {
@@ -217,43 +418,114 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
                             })
                         })
                 })
-                .on_press(move |w| {
-                    if w.get(submitting)
-                        || w.get(app.security) != Some(SecurityRequest::SaveCredential)
-                    {
-                        return;
-                    }
-                    let name = w.with(name, |name| name.trim().to_owned());
-                    if name.is_empty() {
-                        return;
-                    }
-                    let secret_value = w.update(secret, std::mem::take);
-                    if SensitiveCx::with("validate the credential input", |cx| {
-                        cx.expose(&secret_value).is_empty()
-                    }) {
-                        return;
-                    }
-                    w.set(submitting, true);
-                    w.set(failed, false);
-                    let runtime = app.runtime(w);
-                    w.spawn_in(app.scope, "Save credential", move |task| async move {
-                        let save = SensitiveCx::with(
-                            "send the credential to the authorized runtime vault",
-                            |cx| runtime.set_secret(&name, cx.into_inner(secret_value)),
-                        );
-                        let saved = save.await.is_ok();
-                        task.write(move |w| {
-                            if w.try_get(submitting).is_none() {
+                .on_press(move |w| form.authenticate(w, app)),
+        )
+}
+
+#[derive(Clone, Copy)]
+struct CredentialForm {
+    name: Signal<String>,
+    secret: Signal<Redacted<String>>,
+    status: Signal<CredentialStatus>,
+}
+
+#[derive(Clone, Copy)]
+enum CredentialStatus {
+    Ready,
+    Authenticating,
+    Saving,
+    Failed(&'static str),
+}
+
+impl CredentialStatus {
+    fn submitting(self) -> bool {
+        matches!(self, Self::Authenticating | Self::Saving)
+    }
+}
+
+impl CredentialForm {
+    fn active(self, w: &mut WriteCx<'_>, app: App) -> bool {
+        w.try_get(self.status).is_some()
+            && w.get(app.security) == Some(SecurityRequest::SaveCredential)
+    }
+
+    fn authenticate(self, w: &mut WriteCx<'_>, app: App) {
+        if !self.active(w, app)
+            || w.get(self.status).submitting()
+            || w.with(self.name, |name| name.trim().is_empty())
+            || w.with(self.secret, |secret| {
+                SensitiveCx::with("validate the credential input", |cx| {
+                    cx.expose(secret).is_empty()
+                })
+            })
+        {
+            return;
+        }
+        w.set(self.status, CredentialStatus::Authenticating);
+        w.call_module(GetBiometricCapability, move |w, result| {
+            if !self.active(w, app) {
+                return;
+            }
+            let message = match result {
+                Ok(BiometricCapability::Available(_)) => {
+                    w.call_module(
+                        Authenticate::Native {
+                            reason: "Save this Octoii credential".into(),
+                        },
+                        move |w, result| {
+                            if !self.active(w, app) {
                                 return;
                             }
-                            if saved {
-                                w.set(app.security, None);
-                            } else {
-                                w.set(submitting, false);
-                                w.set(failed, true);
+                            match result {
+                                Ok(Authentication::NativeVerified) => self.save(w, app),
+                                Err(ModuleError::Cancelled) => {
+                                    w.set(self.status, CredentialStatus::Ready)
+                                }
+                                _ => w.set(
+                                    self.status,
+                                    CredentialStatus::Failed("Device authentication failed."),
+                                ),
                             }
-                        });
-                    });
-                }),
-        )
+                        },
+                    );
+                    return;
+                }
+                Ok(BiometricCapability::NotEnrolled(_)) => {
+                    "Enroll in device biometrics to save a credential."
+                }
+                Ok(BiometricCapability::LockedOut(_)) => "Device biometrics are locked.",
+                _ => "Device biometrics are unavailable on this host.",
+            };
+            w.set(self.status, CredentialStatus::Failed(message));
+        });
+    }
+
+    fn save(self, w: &mut WriteCx<'_>, app: App) {
+        let name = w.with(self.name, |name| name.trim().to_owned());
+        let secret = w.update(self.secret, std::mem::take);
+        let runtime = app.runtime(w);
+        w.set(self.status, CredentialStatus::Saving);
+        w.spawn_in(app.scope, "Save credential", move |task| async move {
+            let save = SensitiveCx::with(
+                "send the credential to the authorized runtime vault",
+                |cx| runtime.set_secret(&name, cx.into_inner(secret)),
+            );
+            let saved = save.await.is_ok();
+            task.write(move |w| {
+                if !self.active(w, app) {
+                    return;
+                }
+                if saved {
+                    w.set(app.security, None);
+                } else {
+                    w.set(
+                        self.status,
+                        CredentialStatus::Failed(
+                            "Could not save the credential. Enter it again to retry.",
+                        ),
+                    );
+                }
+            });
+        });
+    }
 }

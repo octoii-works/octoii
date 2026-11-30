@@ -1,30 +1,41 @@
 //! Window layout and application shell.
 
 mod actions;
-mod advisories;
 
 use std::sync::Arc;
 
 use octara::prelude::*;
 use octara_kit::{
     button,
-    headless::{DialogState, SwipeDirection, Swipeable},
-    splitter,
+    headless::{Resizable, SwipeDirection, Swipeable},
 };
 use octoii_client::RuntimeHandle;
 
-use crate::design::tokens::SIDEBAR_WIDTH;
+use crate::design::{
+    tokens::{APP_RAIL_WIDTH, SIDEBAR_WIDTH},
+    workbench::HAIRLINE,
+};
 use crate::selection::Selection;
-use crate::{PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings};
+use crate::{
+    PlatformBridge,
+    bridge::thread_title_text,
+    panel,
+    theme::{SIDEBAR, ThemeSettings},
+};
 
-use octoii_ui_core::live::ThreadLiveHub;
+use octoii_ui_core::{live::ThreadLiveHub, state::WorkbenchPaneWidth};
 use octoii_ui_views::panel::PanelState;
 
 use crate::{App, Section};
 
 const FILL: Length = rel(1.0);
 const PANEL_MIN_WIDTH: f32 = 300.0;
-const CONVERSATION_MIN_WIDTH: f32 = 284.0;
+const CONVERSATION_MIN_WIDTH: f32 = 420.0;
+const PANEL_DEFAULT_WIDTH: f32 = 520.0;
+const SIDEBAR_MIN_WIDTH: f32 = 220.0;
+const SIDEBAR_MAX_WIDTH: f32 = 460.0;
+const SIDEBAR_HANDLE_WIDTH: f32 = 9.0;
+const PANEL_HANDLE_WIDTH: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PanelPlacement {
@@ -38,7 +49,6 @@ pub(crate) fn root(
     runtime: RuntimeHandle,
     platform: Arc<dyn PlatformBridge>,
     theme: ThemeSettings,
-    splitter_width: f32,
 ) -> View {
     let (documents, highlights) = if cfg!(target_os = "ios") {
         (144, 384)
@@ -86,7 +96,7 @@ pub(crate) fn root(
             }
         });
     let ordinary = actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
-        .child(workspace(b, app, selection, splitter_width))
+        .child(workspace(b, app, selection))
         .child(show(
             move |r| r.get(app.status.error).is_some(),
             move |_| {
@@ -108,52 +118,95 @@ pub(crate) fn root(
                     )
             },
         ))
-        .child(compact_sidebar(b, app))
         .child(sidebar_edge(b, app))
         .child(crate::settings::settings_modal(b, app))
         .child(crate::palette::palette(b, app));
     crate::approval::mount_security_surface(b, app, ordinary)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarPlacement {
+    Hidden,
+    Docked,
+    Drawer,
+}
+
+fn sidebar_placement(
+    open: bool,
+    breakpoint: Breakpoint,
+    width: f32,
+    sidebar: f32,
+    panel: f32,
+) -> SidebarPlacement {
+    if !open {
+        SidebarPlacement::Hidden
+    } else if breakpoint == Breakpoint::Compact
+        || width - sidebar - APP_RAIL_WIDTH - SIDEBAR_HANDLE_WIDTH - panel < CONVERSATION_MIN_WIDTH
+    {
+        SidebarPlacement::Drawer
+    } else {
+        SidebarPlacement::Docked
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WorkspaceGeometry {
+    sidebar: SidebarPlacement,
+    panel_width: f32,
+    panel_limit: f32,
+    center_width: f32,
+}
+
+impl WorkspaceGeometry {
+    fn resolve(
+        panel: PanelPlacement,
+        sidebar_open: bool,
+        breakpoint: Breakpoint,
+        width: f32,
+        sidebar_width: f32,
+        saved_panel_width: f32,
+    ) -> Self {
+        let available = (width - CONVERSATION_MIN_WIDTH - PANEL_HANDLE_WIDTH).max(PANEL_MIN_WIDTH);
+        let desired = match panel {
+            PanelPlacement::Split => {
+                saved_panel_width.clamp(PANEL_MIN_WIDTH, available) + PANEL_HANDLE_WIDTH
+            }
+            PanelPlacement::Closed | PanelPlacement::Full => 0.0,
+        };
+        let sidebar = sidebar_placement(sidebar_open, breakpoint, width, sidebar_width, desired);
+        let docked = if sidebar == SidebarPlacement::Docked {
+            sidebar_width + APP_RAIL_WIDTH + SIDEBAR_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let panel_limit =
+            (width - docked - CONVERSATION_MIN_WIDTH - PANEL_HANDLE_WIDTH).max(PANEL_MIN_WIDTH);
+        let panel_width = match panel {
+            PanelPlacement::Closed => 0.0,
+            PanelPlacement::Split => saved_panel_width.clamp(PANEL_MIN_WIDTH, panel_limit),
+            PanelPlacement::Full => (width - docked).max(0.0),
+        };
+        let split_panel = if panel == PanelPlacement::Split {
+            panel_width + PANEL_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        Self {
+            sidebar,
+            panel_width,
+            panel_limit,
+            center_width: (width - docked - split_panel).max(0.0),
+        }
+    }
+}
+
 #[ui]
-fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width: f32) -> El {
-    let saved_panel_width = b.persisted("octoii.panel-width", || 520.0_f32);
+fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
+    let saved_panel_width = b.persisted("octoii.panel-width", || PANEL_DEFAULT_WIDTH);
     let sidebar_width = b.persisted("octoii.sidebar-width", || SIDEBAR_WIDTH);
-    let sidebar_size = b.binding(
-        move |r| r.get(sidebar_width),
-        move |w, width: f32| {
-            w.set_if_changed(sidebar_width, width.clamp(228.0, 380.0));
-        },
-    );
     let viewport = b.viewport();
     let viewport_width = b.memo(move |r| r.get(viewport).size.width);
-    let inline_sidebar =
-        b.memo(move |r| r.get(app.layout.sidebar_open) && !r.get(app.layout.compact));
-    let resize_sidebar = b.memo(move |r| r.get(inline_sidebar) && app.has_workbench(r));
-    let sidebar_extent = b.memo(move |r| {
-        if !r.get(inline_sidebar) {
-            0.0
-        } else if r.get(resize_sidebar) {
-            r.get(sidebar_size) + splitter_width
-        } else {
-            r.get(sidebar_size)
-        }
-    });
-    let panel_limit = b.memo(move |r| {
-        (r.get(viewport_width) - r.get(sidebar_extent) - CONVERSATION_MIN_WIDTH - splitter_width)
-            .max(PANEL_MIN_WIDTH)
-    });
-    let split_width = b.memo(move |r| {
-        r.get(saved_panel_width)
-            .clamp(PANEL_MIN_WIDTH, r.get(panel_limit))
-    });
-    let splitter_value = b.binding(
-        move |r| -r.get(split_width),
-        move |w, value: f32| {
-            let max = w.get(panel_limit);
-            w.set_if_changed(saved_panel_width, (-value).clamp(PANEL_MIN_WIDTH, max));
-        },
-    );
+    let breakpoint = b.breakpoint();
     let placement = b.memo(move |r| {
         if !r.get(app.layout.panel_open) {
             PanelPlacement::Closed
@@ -163,6 +216,26 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
             PanelPlacement::Split
         }
     });
+    let geometry = b.memo(move |r| {
+        WorkspaceGeometry::resolve(
+            r.get(placement),
+            r.get(app.layout.sidebar_open),
+            r.get(breakpoint),
+            r.get(viewport_width),
+            r.get(sidebar_width),
+            r.get(saved_panel_width),
+        )
+    });
+    let sidebar_placement = b.memo(move |r| r.get(geometry).sidebar);
+    let panel_width = b.memo(move |r| r.get(geometry).panel_width);
+    b.provide(WorkbenchPaneWidth(panel_width));
+    let right_resize = b.binding(
+        move |r| -r.get(geometry).panel_width,
+        move |w, extent| {
+            let max = w.get(geometry).panel_limit;
+            w.set_if_changed(saved_panel_width, (-extent).clamp(PANEL_MIN_WIDTH, max));
+        },
+    );
     b.watch(
         move |r| r.get(placement) == PanelPlacement::Full,
         move |w, full, _| {
@@ -171,82 +244,152 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection, splitter_width
             }
         },
     );
-    // Resolve responsiveness in the same transaction that assigns the pane widths.
-    let center_width = b.memo(move |r| {
-        let right = if r.get(placement) == PanelPlacement::Split {
-            splitter_width + r.get(split_width)
-        } else {
-            0.0
-        };
-        (r.get(viewport_width) - r.get(sidebar_extent) - right).max(0.0)
-    });
-    row()
+    let center_width = b.memo(move |r| r.get(geometry).center_width);
+    let side_group = LayerGroupId::new();
+    let side_state = crate::sidebar::SidebarState::new(b);
+    b.provide(side_state);
+    let sidebar = crate::sidebar::sidebar(b, app)
+        .min_w(0.0)
         .grow(1.0)
-        .basis(0.0)
-        .min_h(0.0)
-        .child(show(
-            move |r| r.get(inline_sidebar),
-            move |b| {
-                crate::sidebar::sidebar(b, app)
-                    .style_with(move |r, style| style.w(r.get(sidebar_size)))
-                    .shrink(0.0)
-                    .h(FILL)
+        .basis(0.0);
+    let rail = crate::sidebar::app_rail(b, app);
+    row().grow(1.0).basis(0.0).min_h(0.0).min_w(0.0).child((
+        show(
+            move |r| r.get(sidebar_placement) == SidebarPlacement::Drawer,
+            move |_| {
+                el().test_id("sidebar-drawer")
+                    .role(Role::Dialog)
+                    .label("Threads")
+                    .absolute()
+                    .inset(0.0)
+                    .z(1)
+                    .bg(ColorToken::Text.alpha(0.16))
+                    .layer_group(side_group)
+                    .layer(LayerPolicy::modal(), move |w| {
+                        w.set(app.layout.sidebar_open, false)
+                    })
+                    .on_press(move |w| w.set(app.layout.sidebar_open, false))
             },
-        ))
-        .child(show(
-            move |r| r.get(resize_sidebar),
-            move |b| {
-                splitter(sidebar_size)
-                    .test_id("sidebar-splitter")
-                    .build(b)
-                    .w(splitter_width)
+        ),
+        row()
+            .test_id("sidebar-shell")
+            .contain_strict()
+            .material(MaterialToken::Solid)
+            .bg(SIDEBAR)
+            .layer_group(side_group)
+            .min_h(0.0)
+            .h(FILL)
+            .shrink(0.0)
+            .style_with(move |r, style| {
+                let width = r.get(sidebar_width) + APP_RAIL_WIDTH;
+                match r.get(sidebar_placement) {
+                    SidebarPlacement::Hidden => style.display(Display::None),
+                    SidebarPlacement::Docked => style.w(width),
+                    SidebarPlacement::Drawer => style
+                        .position(Position::Absolute)
+                        .left(0.0)
+                        .top(0.0)
+                        .bottom(0.0)
+                        .z(2)
+                        .w(width.min(r.get(viewport_width)).max(0.0)),
+                }
+            })
+            .child((rail, sidebar)),
+        show(
+            move |r| {
+                !r.get(app.layout.compact) && r.get(sidebar_placement) != SidebarPlacement::Hidden
             },
-        ))
-        .child(
-            col()
-                .shrink(0.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .contain_strict()
-                .material(MaterialToken::Surface)
-                // A full panel covers the workspace without resetting its conversation state.
+            move |b| {
+                resize_handle(
+                    Resizable::new(b, sidebar_width)
+                        .bounds(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+                        .reset_on_double_press(SIDEBAR_WIDTH),
+                    "sidebar-splitter",
+                    "Resize sidebar",
+                    SIDEBAR_HANDLE_WIDTH,
+                )
+                .layer_group(side_group)
                 .style_with(move |r, style| {
-                    if r.get(placement) == PanelPlacement::Full {
-                        style.display(Display::None)
+                    if r.get(sidebar_placement) == SidebarPlacement::Drawer {
+                        style
+                            .position(Position::Absolute)
+                            .top(0.0)
+                            .bottom(0.0)
+                            .left(r.get(sidebar_width) + APP_RAIL_WIDTH)
+                            .z(3)
                     } else {
-                        style.w(r.get(center_width))
+                        style
                     }
                 })
-                .child(advisories::notices(b, app))
-                .child(keyed(
-                    move |r| format!("{:?}", r.get(app.layout.section)),
-                    move |b, section| match section.as_str() {
-                        "Automations" => crate::automations::automations(b, app),
-                        _ => crate::thread::conversation(b, app, center_width),
-                    },
-                )),
-        )
-        .child(show(
+            },
+        ),
+        col()
+            .shrink(0.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .contain_strict()
+            .material(MaterialToken::Surface)
+            .style_with(move |r, style| {
+                if r.get(placement) == PanelPlacement::Full {
+                    style.display(Display::None)
+                } else {
+                    style.w(r.get(center_width))
+                }
+            })
+            .child(keyed(
+                move |r| format!("{:?}", r.get(app.layout.section)),
+                move |b, section| match section.as_str() {
+                    "Automations" => crate::automations::automations(b, app),
+                    _ => crate::thread::conversation(b, app, center_width),
+                },
+            )),
+        show(
             move |r| r.get(placement) == PanelPlacement::Split,
             move |b| {
-                splitter(splitter_value)
-                    .test_id("panel-splitter")
-                    .build(b)
-                    .w(splitter_width)
-                    .bg(ColorToken::Surface)
+                resize_handle(
+                    Resizable::new(b, right_resize).reset_on_double_press(-PANEL_DEFAULT_WIDTH),
+                    "panel-splitter",
+                    "Resize right panel",
+                    PANEL_HANDLE_WIDTH,
+                )
             },
-        ))
-        .child(show(
-            move |r| r.get(placement) != PanelPlacement::Closed,
-            move |b| {
-                panel::panel(b, app)
-                    .contain_strict()
-                    .style_with(move |r, style| match r.get(placement) {
-                        PanelPlacement::Split => style.w(r.get(split_width)).shrink(0.0),
-                        _ => style.grow(1.0).basis(0.0),
-                    })
-            },
-        ))
+        ),
+        panel::panel(b, app)
+            .contain_strict()
+            .shrink(0.0)
+            .style_with(move |r, style| {
+                if r.get(placement) == PanelPlacement::Closed {
+                    style.display(Display::None)
+                } else {
+                    style.w(r.get(panel_width))
+                }
+            }),
+    ))
+}
+
+#[ui]
+fn resize_handle(resize: Resizable, id: &'static str, label: &'static str, width: f32) -> El {
+    resize.handle(
+        row()
+            .test_id(id)
+            .label(label)
+            .group("pane-resizer")
+            .w(width)
+            .h(FILL)
+            .shrink(0.0)
+            .justify(JustifyContent::Center)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .focus_visible(|style| style.bg(ColorToken::Focus.alpha(0.12)))
+            .child(
+                el().w(1.0)
+                    .h(FILL)
+                    .a11y_hidden()
+                    .bg(HAIRLINE)
+                    .when(When::GroupHover("pane-resizer"), |style| {
+                        style.bg(ColorToken::Focus)
+                    }),
+            ),
+    )
 }
 
 fn sidebar_edge(b: &mut BuildCx<'_>, app: App) -> View {
@@ -280,41 +423,29 @@ fn sidebar_edge(b: &mut BuildCx<'_>, app: App) -> View {
     )
 }
 
-fn compact_sidebar(b: &mut BuildCx<'_>, app: App) -> View {
-    let open = b.binding(
-        move |r| r.get(app.layout.compact) && r.get(app.layout.sidebar_open),
-        move |w, open| w.set(app.layout.sidebar_open, open),
-    );
-    let drawer = DialogState::controlled(open);
-    drawer
-        .root(el().position(Position::Absolute).size(0.0), move |b| {
-            let viewport = b.viewport();
-            let sidebar = crate::sidebar::sidebar(b, app);
-            row()
-                .position(Position::Absolute)
-                .inset(0.0)
-                .size(FILL)
-                .child(
-                    drawer.backdrop(
-                        el().position(Position::Absolute)
-                            .inset(0.0)
-                            .size(FILL)
-                            .bg(Color::BLACK.multiply_alpha(0.24)),
-                    ),
-                )
-                .child(
-                    drawer.panel(
-                        col()
-                            .test_id("sidebar-drawer")
-                            .label("Threads")
-                            .h(FILL)
-                            .shrink(0.0)
-                            .style_with(move |r, style| {
-                                style.w((r.get(viewport).size.width - 40.0).clamp(200.0, 310.0))
-                            })
-                            .child(sidebar),
-                    ),
-                )
-        })
-        .into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_docks_only_if_the_conversation_keeps_its_reading_width() {
+        let fits =
+            SIDEBAR_WIDTH + APP_RAIL_WIDTH + SIDEBAR_HANDLE_WIDTH + 520.0 + CONVERSATION_MIN_WIDTH;
+        assert!(matches!(
+            sidebar_placement(true, Breakpoint::Medium, fits, SIDEBAR_WIDTH, 520.0),
+            SidebarPlacement::Docked
+        ));
+        assert!(matches!(
+            sidebar_placement(true, Breakpoint::Medium, fits - 1.0, SIDEBAR_WIDTH, 520.0),
+            SidebarPlacement::Drawer
+        ));
+        assert!(matches!(
+            sidebar_placement(true, Breakpoint::Compact, fits, SIDEBAR_WIDTH, 0.0),
+            SidebarPlacement::Drawer
+        ));
+        assert!(matches!(
+            sidebar_placement(false, Breakpoint::Medium, fits, SIDEBAR_WIDTH, 0.0),
+            SidebarPlacement::Hidden
+        ));
+    }
 }

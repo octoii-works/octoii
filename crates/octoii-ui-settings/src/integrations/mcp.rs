@@ -14,7 +14,10 @@ use octoii_ui_core::{
     },
 };
 
-use crate::action_button;
+use crate::{
+    action_button,
+    settings::{Draft, LeaveGuard},
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Transport {
@@ -37,6 +40,30 @@ struct Editor {
     args: Signal<String>,
     env: Signal<BTreeMap<String, String>>,
     bearer: Signal<String>,
+    original: Signal<McpDraft>,
+    saving: Signal<bool>,
+    error: Signal<Option<&'static str>>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct McpDraft {
+    name: String,
+    transport: Transport,
+    address: String,
+    args: String,
+    bearer: String,
+}
+
+impl McpDraft {
+    fn empty() -> Self {
+        Self {
+            name: String::new(),
+            transport: Transport::Stdio,
+            address: String::new(),
+            args: String::new(),
+            bearer: String::new(),
+        }
+    }
 }
 
 impl Editor {
@@ -49,11 +76,16 @@ impl Editor {
             args: b.signal(String::new()),
             env: b.signal(BTreeMap::new()),
             bearer: b.signal(String::new()),
+            original: b.signal(McpDraft::empty()),
+            saving: b.signal(false),
+            error: b.signal(None),
         }
     }
 
     fn open_new(self, w: &mut WriteCx<'_>) {
         w.set(self.target, Some(Target::New));
+        w.set(self.original, McpDraft::empty());
+        w.set(self.error, None);
         w.set(self.name, String::new());
         w.set(self.transport, Transport::Stdio);
         w.set(self.address, String::new());
@@ -82,6 +114,18 @@ impl Editor {
                 w.set(self.address, endpoint);
                 w.set(self.bearer, bearer_secret.unwrap_or_default());
             }
+        }
+        let original = w.read(|r| self.draft(r));
+        w.set(self.original, original);
+    }
+
+    fn draft(self, r: &mut ReadCx<'_>) -> McpDraft {
+        McpDraft {
+            name: r.get(self.name),
+            transport: r.get(self.transport),
+            address: r.get(self.address),
+            args: r.get(self.args),
+            bearer: r.get(self.bearer),
         }
     }
 
@@ -133,8 +177,11 @@ impl Health {
     }
 }
 
-pub(super) fn mcp(b: &mut BuildCx<'_>, app: App) -> El {
+pub(crate) fn mcp(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     let editor = Editor::new(b);
+    guard.track(b, Draft::Mcp, move |r| {
+        r.get(editor.target).is_some() && r.get(editor.original) != editor.draft(r)
+    });
     let list = b.derive_list(move |r| {
         r.with(app.data.catalog, |catalog| {
             catalog
@@ -152,7 +199,11 @@ pub(super) fn mcp(b: &mut BuildCx<'_>, app: App) -> El {
                 .align(AlignItems::Center)
                 .gap(SPACE_2)
                 .child(section_heading("MCP servers").grow(1.0))
-                .child(action_button("Add server", move |w| editor.open_new(w))),
+                .child(
+                    action_button("Add server", move |w| editor.open_new(w))
+                        .test_id("mcp-add-server")
+                        .disabled(move |r: &mut ReadCx<'_>| r.get(editor.target).is_some()),
+                ),
         )
         .child(show(
             move |r| r.len(list) == 0,
@@ -245,11 +296,14 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
                                     move |r: &mut ReadCx<'_>| r.get(health) == Health::Checking,
                                 ),
                             )
-                            .child(action_button("Edit", {
-                                let name = edit_name.clone();
-                                let config = edit_config.clone();
-                                move |w| editor.open_existing(w, name.clone(), config.clone())
-                            }))
+                            .child(
+                                action_button("Edit", {
+                                    let name = edit_name.clone();
+                                    let config = edit_config.clone();
+                                    move |w| editor.open_existing(w, name.clone(), config.clone())
+                                })
+                                .disabled(move |r: &mut ReadCx<'_>| r.get(editor.target).is_some()),
+                            )
                             .child(action_button("Remove", {
                                 let name = remove_name.clone();
                                 move |w| {
@@ -305,65 +359,117 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
         .child(hairline_divider())
         .child(show(
             move |r| r.get(editor.target) == Some(Target::New),
-            move |_| field(editor.name, "Server name", "Server name"),
+            move |_| field(editor.name, editor.saving, "Server name", "Server name"),
         ))
-        .child(transport)
+        .child(transport.disabled_when(editor.saving))
         .child(keyed_by(
             "mcp-transport-details",
             move |r| r.get(editor.transport),
             move |_, transport| match transport {
                 Transport::Stdio => col()
                     .gap(SPACE_2)
-                    .child(field(editor.address, "Program", "/path/to/program"))
+                    .child(field(
+                        editor.address,
+                        editor.saving,
+                        "Program",
+                        "/path/to/program",
+                    ))
                     .child(
                         surface_control(text_area(editor.args.into()).build())
+                            .disabled_when(editor.saving)
                             .rows(2, 4)
                             .label("Program arguments")
                             .placeholder(r#"["--stdio"]"#),
                     ),
                 Transport::Http => col()
                     .gap(SPACE_2)
-                    .child(field(editor.address, "Endpoint", "https://example.org/mcp"))
-                    .child(field(editor.bearer, "Bearer vault key", "Optional")),
+                    .child(field(
+                        editor.address,
+                        editor.saving,
+                        "Endpoint",
+                        "https://example.org/mcp",
+                    ))
+                    .child(field(
+                        editor.bearer,
+                        editor.saving,
+                        "Bearer vault key",
+                        "Optional",
+                    )),
+            },
+        ))
+        .child(show(
+            move |r| r.get(editor.error).is_some(),
+            move |_| {
+                text(bind(move |r| r.get(editor.error).unwrap_or_default()))
+                    .role(Role::Status)
+                    .live(Live::Polite)
+                    .text_color(ColorToken::Danger)
             },
         ))
         .child(
             row()
                 .gap(SPACE_2)
-                .child(action_button("Save server", move |w| {
-                    let Some(target) = w.get(editor.target) else {
-                        return;
-                    };
-                    let name = match &target {
-                        Target::New => w.get(editor.name).trim().to_owned(),
-                        Target::Existing(name) => name.clone(),
-                    };
-                    let config = match editor.config(w) {
-                        Ok(config) => config,
-                        Err(message) => {
-                            app.report(w, message);
-                            return;
-                        }
-                    };
-                    let runtime = app.runtime(w);
-                    app.run(
-                        w,
-                        "Save MCP server",
-                        async move { runtime.set_mcp(&name, &config).await },
-                        move |w, ()| {
-                            if w.try_get(editor.target).flatten() == Some(target) {
-                                w.set(editor.target, None);
-                            }
-                        },
-                    );
-                }))
-                .child(action_button("Cancel", move |w| w.set(editor.target, None))),
+                .child(
+                    action_button("Save server", move |w| save_server(w, app, editor))
+                        .test_id("mcp-save-server")
+                        .disabled_when(editor.saving),
+                )
+                .child(
+                    action_button("Cancel", move |w| w.set(editor.target, None))
+                        .disabled_when(editor.saving),
+                ),
         )
 }
 
-fn field(signal: Signal<String>, label: &'static str, placeholder: &'static str) -> El {
+fn save_server(w: &mut WriteCx<'_>, app: App, editor: Editor) {
+    if w.get(editor.saving) {
+        return;
+    }
+    let Some(target) = w.get(editor.target) else {
+        return;
+    };
+    let name = match target {
+        Target::New => w.get(editor.name).trim().to_owned(),
+        Target::Existing(name) => name,
+    };
+    if name.is_empty() {
+        w.set(editor.error, Some("Enter a server name"));
+        return;
+    }
+    let config = match editor.config(w) {
+        Ok(config) => config,
+        Err(message) => {
+            w.set(editor.error, Some(message));
+            return;
+        }
+    };
+    let runtime = app.runtime(w);
+    w.set(editor.saving, true);
+    w.set(editor.error, None);
+    w.spawn_in(app.scope, "Save MCP server", move |task| async move {
+        let result = runtime.set_mcp(&name, &config).await;
+        task.write(move |w| {
+            if w.try_get(editor.saving).is_none() {
+                return;
+            }
+            w.set(editor.saving, false);
+            match result {
+                Ok(()) => w.set(editor.target, None),
+                Err(error) => app.report(w, error),
+            }
+        });
+    });
+}
+
+fn field(
+    signal: Signal<String>,
+    saving: Signal<bool>,
+    label: &'static str,
+    placeholder: &'static str,
+) -> El {
     col().child(
         surface_control(text_field(signal.into()).build())
+            .disabled_when(saving)
             .label(label)
             .placeholder(placeholder),
     )

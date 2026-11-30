@@ -67,7 +67,7 @@ async fn composer_commits_marked_text_without_submitting_the_draft() {
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
-        ui.command("octoii.focus");
+        ui.replace_text("composer", "Draft ");
         ui.edit(TextEdit::Mark {
             text: "ni".into(),
             selection: Some(0..2),
@@ -78,12 +78,24 @@ async fn composer_commits_marked_text_without_submitting_the_draft() {
             Key::Enter,
             Modifiers::empty(),
         ))));
+        for modifiers in [Modifiers::META, Modifiers::CTRL] {
+            let editor = ui.snapshot().editor.unwrap();
+            assert!(editor.marked.is_some());
+            ui.dispatch(Input::Editor(EditorEvent::KeyIntercept {
+                session: editor.session,
+                expected_rev: editor.document_rev,
+                key: KeyEvent::new(Key::Enter, modifiers),
+            }));
+        }
         assert!(ui.has("new-thread-page"));
         ui.edit(TextEdit::Insert {
             text: "你".into(),
             replacement: None,
         });
-        assert_eq!(ui.snapshot().editor.unwrap().value.as_deref(), Some("你"));
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Draft 你")
+        );
         assert!(runtime.reactive().snapshot().catalog.threads.is_empty());
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -316,6 +328,14 @@ async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
         assert!(has_text(&ui.snapshot(), "Remember the follow-up"));
         ui.press("queue-edit");
         ui.replace_text(&editor, "Keep the edited follow-up");
+        ui.press("composer-queued-trigger");
+        assert!(ui.has("composer-queued"));
+        assert!(!ui.has(&editor));
+        ui.press("composer-queued-trigger");
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some("Keep the edited follow-up")
+        );
         ui.press("queue-edit-save");
         ui.wait_for("the queued message updates in place", |tree| {
             has_text(tree, "Keep the edited follow-up")

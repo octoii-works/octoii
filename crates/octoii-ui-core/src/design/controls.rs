@@ -12,7 +12,8 @@ use crate::{
     App,
     design::{
         surface::hairline_divider,
-        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{NAV_ROW_HEIGHT, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        workbench::telemetry,
     },
     theme::{DIFF_ADDED, DIFF_REMOVED},
 };
@@ -32,7 +33,7 @@ pub fn nav_row(content: El) -> El {
         .build()
         .child(content)
         .justify(JustifyContent::Start)
-        .rounded(8.0)
+        .rounded(RADIUS_SM)
         .px(SPACE_2 + 2.0)
         .min_h(NAV_ROW_HEIGHT)
         .text_size(13.0)
@@ -147,9 +148,10 @@ pub fn diff_badge(added: u64, removed: u64) -> El {
         .gap(SPACE_1)
         .text_size(FontSizeToken::Xs)
         .children(
-            (added > 0 || removed == 0).then(|| text(format!("+{added}")).text_color(DIFF_ADDED)),
+            (added > 0 || removed == 0)
+                .then(|| telemetry(format!("+{added}")).text_color(DIFF_ADDED)),
         )
-        .children((removed > 0).then(|| text(format!("−{removed}")).text_color(DIFF_REMOVED)))
+        .children((removed > 0).then(|| telemetry(format!("−{removed}")).text_color(DIFF_REMOVED)))
 }
 
 /// Quiet tinted status pill (e.g., "Waiting for you").

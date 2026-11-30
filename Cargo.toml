@@ -67,6 +67,7 @@ octara-desktop-shell = { git = "ssh://git@github.com/devxiyang/octara.git", tag 
 octara-network = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.7", default-features = false }
 octara-secure-store = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.7", default-features = false }
 octara-biometrics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.7", default-features = false }
+octara-haptics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.7", default-features = false }
 octara-devtools = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.7", default-features = false }
 
 # Workspace crates

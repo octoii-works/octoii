@@ -86,6 +86,33 @@ async fn credential_entry_keeps_secret_text_out_of_inspect_captures_and_repros()
         );
         ui.editor_command(EditorCommand::SelectAll);
         ui.text(SECRET);
+        let mut attempts = 0;
+        ui.driver
+            .app_mut()
+            .runtime_mut()
+            .stub_module_call::<octara_biometrics::GetBiometricCapability>(move |_| {
+                attempts += 1;
+                Ok(if attempts == 1 {
+                    octara_biometrics::BiometricCapability::Unavailable
+                } else {
+                    octara_biometrics::BiometricCapability::Available(
+                        octara_biometrics::BiometricKind::Fingerprint,
+                    )
+                })
+            });
+        ui.driver
+            .app_mut()
+            .runtime_mut()
+            .stub_module_call::<octara_biometrics::Authenticate>(|request| {
+                assert!(matches!(
+                    request,
+                    octara_biometrics::Authenticate::Native { .. }
+                ));
+                Ok(octara_biometrics::Authentication::NativeVerified)
+            });
+        ui.press("credential-save");
+        ui.wait_for_node("credential-feedback").await;
+        assert!(ui.has("security-surface"));
         ui.press("credential-save");
         ui.wait_for("the vault key is visible after saving", |tree| {
             node(tree, "security-surface").is_none() && has_text(tree, NAME)

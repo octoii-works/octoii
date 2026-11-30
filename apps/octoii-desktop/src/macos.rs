@@ -8,7 +8,7 @@ use std::{
 
 use clap::Parser;
 use octara::{
-    App, AppDefinition, FrameReceipt, HostReply,
+    App, AppDefinition, FrameReceipt, HostReply, WindowGeometry,
     model::input::InteractionEvent,
     module::OctaraModule,
     runtime::{Input, RestartState, WindowId},
@@ -49,9 +49,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         runtime,
         executor,
     } = connect(Options::parse())?;
-    let memory = env::var_os("OCTARA_RESTART_STATE")
-        .is_none()
-        .then(|| WindowMemory::open(directory));
+    let memory = WindowMemory::for_launch(directory);
     let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
         application,
@@ -59,6 +57,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             memory,
             carets: octoii_ui::DraftCarets::default(),
             selection: None,
+            save_after_input: false,
         },
     );
     let shutdown = executor.block_on(runtime.shutdown());
@@ -74,9 +73,7 @@ pub fn startup() -> AppDefinition {
             directory,
             ..
         }) => {
-            let memory = env::var_os("OCTARA_RESTART_STATE")
-                .is_none()
-                .then(|| WindowMemory::open(directory));
+            let memory = WindowMemory::for_launch(directory);
             restore_window_state(application, memory.as_ref())
         }
         Err(error) => {
@@ -131,6 +128,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
     let application = octoii_ui::app(runtime.clone(), platform)
         .with_module(octara_biometrics::module())
         .with_module(octara_desktop_shell::module())
+        .with_module(octara_haptics::module())
         .with_module(octara_network::module())
         .with_module(octara_notifications::module())
         .with_module(octara_picker::module())
@@ -155,15 +153,27 @@ const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 struct WindowMemory {
     directory: PathBuf,
     last_state: Option<RestartState>,
+    geometry: Option<WindowGeometry>,
+    sampled_frame: Option<u64>,
+    sample_after: Duration,
     pending: Option<(RestartState, Duration)>,
     wake_at: Option<Duration>,
 }
 
 impl WindowMemory {
+    fn for_launch(directory: PathBuf) -> Option<Self> {
+        env::var_os("OCTARA_RESTART_STATE")
+            .is_none()
+            .then(|| Self::open(directory))
+    }
+
     fn open(directory: PathBuf) -> Self {
         let mut memory = Self {
             directory,
             last_state: None,
+            geometry: None,
+            sampled_frame: None,
+            sample_after: Duration::ZERO,
             pending: None,
             wake_at: None,
         };
@@ -205,14 +215,30 @@ impl WindowMemory {
         self.last_state = Some(state);
     }
 
-    fn observe(&mut self, app: &mut App) -> Result<(), ShellError> {
+    fn observe(
+        &mut self,
+        app: &mut App,
+        input_committed: bool,
+        frame: Option<u64>,
+    ) -> Result<(), ShellError> {
         let now = app.runtime().now();
-        let has_position = app
+        let geometry = app
             .runtime()
             .windows()
             .next()
-            .is_some_and(|(_, window)| window.window_geometry().position.is_some());
-        if has_position {
+            .map(|(_, window)| window.window_geometry())
+            .filter(|geometry| geometry.position.is_some());
+        let geometry_changed = geometry.is_some() && self.geometry != geometry;
+        let mut frame_changed = frame.is_some() && self.sampled_frame != frame;
+        if geometry.is_some()
+            && (geometry_changed || input_committed || (frame_changed && now >= self.sample_after))
+        {
+            // Commit capture is eager for input and geometry. Asynchronous frames
+            // share a sample so scrolling never serializes all persisted bindings per tick.
+            self.geometry = geometry;
+            self.sampled_frame = frame;
+            self.sample_after = now + WINDOW_SAVE_DEBOUNCE;
+            frame_changed = false;
             let state = app.export_persisted();
             let current = self
                 .pending
@@ -223,13 +249,25 @@ impl WindowMemory {
                 self.pending = Some((state, now + WINDOW_SAVE_DEBOUNCE));
             }
         }
-        let Some((_, deadline)) = self.pending.as_ref() else {
-            return Ok(());
-        };
-        let deadline = *deadline;
-        if deadline <= now {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= now)
+        {
             self.flush_pending();
-        } else if self.wake_at.is_none_or(|wake| wake <= now) {
+        }
+        let deadline = self
+            .pending
+            .as_ref()
+            .map(|(_, deadline)| *deadline)
+            .into_iter()
+            .chain((geometry.is_some() && frame_changed).then_some(self.sample_after))
+            .min();
+        if let Some(deadline) = deadline
+            && self
+                .wake_at
+                .is_none_or(|wake| wake <= now || deadline < wake)
+        {
             // Use the Octara clock so geometry writes can wait while input hooks stay responsive.
             app.runtime_mut()
                 .build(|build| {
@@ -254,6 +292,7 @@ struct WindowHooks {
     memory: Option<WindowMemory>,
     carets: octoii_ui::DraftCarets,
     selection: Option<WindowId>,
+    save_after_input: bool,
 }
 
 impl ShellHook for WindowHooks {
@@ -265,27 +304,35 @@ impl ShellHook for WindowHooks {
                 | Input::Host(HostReply::DocumentSelection { .. })
         ) {
             self.selection = Some(window);
+            self.save_after_input = true;
+        }
+        if matches!(input, Input::Host(HostReply::CloseRequested))
+            && let Some(memory) = &mut self.memory
+        {
+            memory.pending = Some((app.export_persisted(), app.runtime().now()));
         }
     }
 
     fn tick(
         &mut self,
         app: &mut App,
-        _presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+        presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
     ) -> Result<Option<Duration>, ShellError> {
         if let Some(window) = self.selection.take() {
             octoii_ui::sync_reply_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
-        let windows: Vec<_> = app.runtime().windows().map(|(&id, _)| id).collect();
-        for window in windows {
+        let window = app.runtime().windows().next().map(|(&id, _)| id);
+        if let Some(window) = window {
             self.carets
                 .sync(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
         if let Some(memory) = &mut self.memory {
-            memory.observe(app)?;
+            let frame = window.and_then(presented).map(|frame| frame.stamp.frame);
+            memory.observe(app, self.save_after_input, frame)?;
         }
+        self.save_after_input = false;
         Ok(None)
     }
 }
@@ -484,7 +531,7 @@ mod tests {
                 })),
             )
             .unwrap();
-        memory.observe(driver.app_mut()).unwrap();
+        memory.observe(driver.app_mut(), false, None).unwrap();
         assert_eq!(
             driver.app().runtime().next_deadline(),
             Some(start + WINDOW_SAVE_DEBOUNCE)
@@ -502,9 +549,9 @@ mod tests {
                 })),
             )
             .unwrap();
-        memory.observe(driver.app_mut()).unwrap();
+        memory.observe(driver.app_mut(), false, None).unwrap();
         driver.advance_to(start + WINDOW_SAVE_DEBOUNCE).unwrap();
-        memory.observe(driver.app_mut()).unwrap();
+        memory.observe(driver.app_mut(), false, None).unwrap();
         assert!(!memory.path().exists());
         assert_eq!(
             driver.app().runtime().next_deadline(),
@@ -512,7 +559,7 @@ mod tests {
         );
 
         driver.advance_to(second + WINDOW_SAVE_DEBOUNCE).unwrap();
-        memory.observe(driver.app_mut()).unwrap();
+        memory.observe(driver.app_mut(), false, None).unwrap();
         let state: RestartState =
             serde_json::from_slice(&fs::read(memory.path()).unwrap()).unwrap();
         assert_eq!(state.window_geometry[KEY].position, Some(position));

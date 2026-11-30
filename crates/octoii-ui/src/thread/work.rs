@@ -1,5 +1,4 @@
-//! Tool call timeline grouping (incremental O(Δ) cache with Arc-shared rows),
-//! flush-left disclosure rows, semantic tool icons, and syntax-highlighted payload cards.
+//! Incremental tool runs with lazy payloads and inline scene views.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,10 +7,14 @@ use std::{
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_markdown::CachedBlock;
-use octoii_core::{agent::ThreadEvent, llm::ToolCall, stream::AssistantItemId};
+use octoii_core::{
+    agent::ThreadEvent,
+    llm::ToolCall,
+    stream::AssistantItemId,
+    view::{ViewPayload, ViewTarget},
+};
 
-use super::cards::inline_view_card;
+use super::{cards::inline_view_card, viewport::MarkdownBlock};
 use crate::{
     App,
     bridge::{EventChanges, SharedEvents},
@@ -20,6 +23,7 @@ use crate::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
         tokens::{SPACE_1, SPACE_2},
+        workbench::{StatusGlyph, telemetry},
     },
 };
 
@@ -53,8 +57,9 @@ pub(super) enum TimelineRow {
     },
     Provisional(ProvisionalReply),
     Markdown {
-        block: CachedBlock,
         sequence: Option<u64>,
+        block: MarkdownBlock,
+        last: bool,
     },
     Thought {
         text: Arc<str>,
@@ -67,7 +72,7 @@ pub(super) enum TimelineRow {
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct ProvisionalReply {
-    pub(super) blocks: Vec<CachedBlock>,
+    pub(super) blocks: Vec<MarkdownBlock>,
     pub(super) reasoning: Arc<str>,
 }
 
@@ -121,9 +126,14 @@ pub(super) struct History {
     stretch: Option<usize>,
     positions: BTreeMap<String, (usize, usize, Option<usize>)>,
     rows: Vec<Row>,
+    prompts: Arc<Vec<u64>>,
 }
 
 impl History {
+    pub(super) fn prompts(&self) -> Arc<Vec<u64>> {
+        self.prompts.clone()
+    }
+
     pub(super) fn sync(
         &mut self,
         w: &mut WriteCx<'_>,
@@ -262,8 +272,13 @@ impl History {
                 }
                 None
             }
-            ThreadEvent::UserMessage { .. }
-            | ThreadEvent::HarnessActivity(_)
+            ThreadEvent::UserMessage { .. } => {
+                self.stretch = None;
+                self.add_row(seq, TimelineRow::Event(row()));
+                Arc::make_mut(&mut self.prompts).push(seq);
+                None
+            }
+            ThreadEvent::HarnessActivity(_)
             | ThreadEvent::TurnCancelled
             | ThreadEvent::TurnFailed { .. }
             | ThreadEvent::InterruptNotice { .. }
@@ -337,16 +352,17 @@ pub(super) fn work(
     seq: u64,
     source: RowSignal<TimelineRow>,
 ) -> El {
-    let open = b.signal(false);
+    let open = super::viewport::anchored_disclosure(b);
     let thread = thread.to_owned();
+    let scenes = run_scenes(b, app, &thread, source);
     let indicator = move |r: &mut ReadCx<'_>| {
         r.try_with(source, |row| match row {
             TimelineRow::Work(calls) => {
                 let failed = calls.0.iter().any(call_failed);
                 let glyph = match calls.0.as_slice() {
                     [single] => tool_glyph(&single.call().name),
-                    _ if failed => icons::CIRCLE_X,
-                    _ => icons::LAYERS,
+                    _ if failed => StatusGlyph::Failed.icon(),
+                    _ => icons::TERMINAL,
                 };
                 (
                     glyph,
@@ -357,51 +373,112 @@ pub(super) fn work(
                     },
                 )
             }
-            _ => (icons::LAYERS, ColorToken::TextMuted),
+            _ => (icons::TERMINAL, ColorToken::TextMuted),
         })
-        .unwrap_or((icons::LAYERS, ColorToken::TextMuted))
+        .unwrap_or((icons::TERMINAL, ColorToken::TextMuted))
     };
-    disclosure_row(
-        b,
-        &format!("work-{seq}"),
-        open.into(),
-        dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
-            r.try_with(source, |row| match row {
-                TimelineRow::Work(calls) => stretch_title(&calls.0),
-                _ => String::new(),
+    col()
+        .min_w(0.0)
+        .child(disclosure_row(
+            b,
+            &format!("work-{seq}"),
+            open,
+            dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
+                r.try_with(source, |row| match row {
+                    TimelineRow::Work(calls) => stretch_title(&calls.0),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+            }),
+            move |b| {
+                let calls = call_rows(b, move |r| {
+                    r.try_with(source, |row| match row {
+                        TimelineRow::Work(calls) => Some(calls.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                });
+                let thread = thread.clone();
+                disclosure_branch(keyed(
+                    move |r| r.len(calls) == 1,
+                    move |b, single| {
+                        if *single {
+                            let call = b.row_signal(calls, seq);
+                            call_detail(b, app, &thread, seq, call)
+                        } else {
+                            let thread = thread.clone();
+                            col()
+                                .w(rel(1.0))
+                                .min_w(0.0)
+                                .gap(SPACE_1)
+                                .child(each(calls, move |b, &seq, call| {
+                                    call_line(b, app, &thread, seq, call)
+                                }))
+                        }
+                    },
+                ))
+                .contain_content()
+            },
+        ))
+        .child(scenes)
+}
+
+fn run_scenes(b: &mut BuildCx<'_>, app: App, thread: &str, source: RowSignal<TimelineRow>) -> El {
+    let thread = Arc::<str>::from(thread);
+    let read_thread = thread.clone();
+    let scenes = b.list();
+    b.watch(
+        move |r| {
+            let Some(projected) = app.data.thread(r, &read_thread) else {
+                return Vec::new();
+            };
+            r.try_with(source, |row| {
+                let TimelineRow::Work(calls) = row else {
+                    return Vec::new();
+                };
+                let mut scenes = Vec::new();
+                collect_scene_ids(&calls.0, &mut scenes, |id| {
+                    projected
+                        .views
+                        .get(id)
+                        .is_some_and(|view| is_scene(&view.content))
+                });
+                scenes
             })
             .unwrap_or_default()
-        }),
-        move |b| {
-            let calls = call_rows(b, move |r| {
-                r.try_with(source, |row| match row {
-                    TimelineRow::Work(calls) => Some(calls.clone()),
-                    _ => None,
-                })
-                .flatten()
-            });
-            let thread = thread.clone();
-            disclosure_branch(keyed(
-                move |r| r.len(calls) == 1,
-                move |b, single| {
-                    if *single {
-                        let call = b.row_signal(calls, seq);
-                        call_detail(b, app, &thread, seq, call)
-                    } else {
-                        let thread = thread.clone();
-                        col()
-                            .w(rel(1.0))
-                            .min_w(0.0)
-                            .gap(SPACE_1)
-                            .child(each(calls, move |b, &seq, call| {
-                                call_line(b, app, &thread, seq, call)
-                            }))
-                    }
-                },
-            ))
-            .contain_content()
         },
-    )
+        move |w, ids, _| w.reconcile_list(scenes, ids.iter().cloned().map(|id| (id, ())).collect()),
+    );
+    col().min_w(0.0).child(each(scenes, move |b, id, _| {
+        inline_view_card(b, app, &thread, id)
+    }))
+}
+
+fn is_scene(content: &ViewPayload) -> bool {
+    matches!(content, ViewPayload::Target(ViewTarget::Scene { .. }))
+}
+
+fn collect_scene_ids(
+    calls: &[Call],
+    scenes: &mut Vec<String>,
+    is_scene: impl Fn(&str) -> bool + Copy,
+) {
+    for call in calls {
+        let view = call
+            .result
+            .as_ref()
+            .and_then(|result| match result.0.as_ref() {
+                ThreadEvent::ToolResult { view_id, .. } => view_id.as_deref(),
+                ThreadEvent::ScriptToolResult { output, .. } => output.get("view_id")?.as_str(),
+                _ => None,
+            });
+        if let Some(id) = view.filter(|id| is_scene(id))
+            && !scenes.iter().any(|existing| existing == id)
+        {
+            scenes.push(id.to_owned());
+        }
+        collect_scene_ids(&call.children.0, scenes, is_scene);
+    }
 }
 
 fn call_rows(
@@ -497,7 +574,15 @@ fn call_title(call: &Call) -> String {
             .find_map(|key| tool.arguments.get(key).and_then(|value| value.as_str()));
         subject.map_or_else(
             || tool.name.clone(),
-            |subject| format!("{} · {subject}", tool.name),
+            |subject| {
+                let end = subject
+                    .char_indices()
+                    .find(|&(index, ch)| index >= 160 || matches!(ch, '\n' | '\r'));
+                match end {
+                    Some((index, _)) => format!("{} · {}…", tool.name, &subject[..index]),
+                    None => format!("{} · {subject}", tool.name),
+                }
+            },
         )
     };
     if matches!(
@@ -547,12 +632,12 @@ fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSig
         })
         .unwrap_or((icons::WRENCH, ColorToken::TextMuted))
     };
-    let open = b.signal(false);
+    let open = super::viewport::anchored_disclosure(b);
     let thread = thread.to_owned();
     disclosure_row(
         b,
         &format!("call-{seq}"),
-        open.into(),
+        open,
         dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
             r.try_with(call, call_title).unwrap_or_default()
         }),
@@ -571,7 +656,7 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
         let source = result_text(tool.arguments.get("code").unwrap_or(&tool.arguments));
         let (label, language) = script_language(&tool);
         (label, language, source)
-    } else if tool.name == "shell"
+    } else if matches!(tool.name.as_str(), "shell" | "shell.process")
         && let Some(command) = tool.arguments.get("command").and_then(|v| v.as_str())
     {
         ("Command", "sh", command.to_owned())
@@ -654,7 +739,7 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
                             .min_w(0.0)
                             .gap(SPACE_2)
                             .child(card)
-                            .child(inline_view_card(b, app, &result_thread, view)),
+                            .child(non_scene_view(app, &result_thread, view)),
                         None => card,
                     }
                 }
@@ -685,6 +770,24 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
                 _ => el(),
             },
         ))
+}
+
+fn non_scene_view(app: App, thread: &str, view: &str) -> El {
+    let thread = thread.to_owned();
+    let view = view.to_owned();
+    let scene_thread = thread.clone();
+    let scene_view = view.clone();
+    col().min_w(0.0).child(show(
+        move |r| {
+            !app.data.thread(r, &scene_thread).is_some_and(|thread| {
+                thread
+                    .views
+                    .get(&scene_view)
+                    .is_some_and(|view| is_scene(&view.content))
+            })
+        },
+        move |b| inline_view_card(b, app, &thread, &view),
+    ))
 }
 
 fn output_language(value: &serde_json::Value, text: &str) -> &'static str {
@@ -731,8 +834,9 @@ fn work_icon(glyph: icons::LucideIcon, tone: ColorToken) -> El {
         .a11y_hidden()
 }
 
+#[ui]
 fn work_header(leading: impl IntoView, caption: impl IntoText) -> impl IntoView {
-    let caption = text(caption)
+    let caption = telemetry(caption)
         .min_h(20.0)
         .min_w(0.0)
         .align(AlignItems::Center)

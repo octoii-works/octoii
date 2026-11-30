@@ -95,6 +95,48 @@ impl App {
         self.send(w, thread, active_view, SendKind::Queue);
     }
 
+    pub fn rewind_conversation(
+        &self,
+        w: &mut WriteCx<'_>,
+        thread: &str,
+        turn_id: u64,
+        prompt: String,
+    ) {
+        if w.get(self.layout.current).as_deref() != Some(thread) {
+            return;
+        }
+        let runtime = self.runtime(w);
+        let thread = thread.to_owned();
+        let id = thread.clone();
+        let app = *self;
+        self.run(
+            w,
+            "Rewind conversation",
+            async move { runtime.revert_thread_checkpoint(&id, turn_id).await },
+            move |w, ()| app.recover_rewound_prompt(w, thread, prompt),
+        );
+    }
+
+    fn recover_rewound_prompt(&self, w: &mut WriteCx<'_>, thread: String, prompt: String) {
+        if prompt.is_empty()
+            || w.with(self.composer.references, |refs| {
+                refs.get(&thread).is_some_and(|refs| !refs.is_empty())
+            })
+            || w.with(self.composer.attachments, |files| {
+                files.get(&thread).is_some_and(|files| !files.is_empty())
+            })
+        {
+            return;
+        }
+        if w.get(self.layout.current).as_deref() == Some(&thread) {
+            w.mutate(self.composer.text, |draft| recover_prompt(draft, prompt));
+        } else {
+            w.mutate(self.composer.saved, |drafts| {
+                recover_prompt(drafts.entry(thread).or_default(), prompt)
+            });
+        }
+    }
+
     fn send(
         &self,
         w: &mut WriteCx<'_>,
@@ -102,7 +144,9 @@ impl App {
         active_view: Option<ActiveViewContext>,
         kind: SendKind,
     ) {
-        if w.read(|r| self.composer.preparing(r, thread)) {
+        if w.get(self.layout.current).as_deref() != Some(thread)
+            || w.read(|r| self.composer.preparing(r, thread))
+        {
             return;
         }
         let thread = thread.to_owned();
@@ -544,6 +588,14 @@ fn restore_text(text: &mut String, draft: &str) {
     text.push_str(draft);
 }
 
+fn recover_prompt(draft: &mut String, prompt: String) -> bool {
+    if !draft.is_empty() {
+        return false;
+    }
+    *draft = prompt;
+    true
+}
+
 fn text_parts(draft: &str) -> Vec<MessagePart> {
     if draft.trim().is_empty() {
         Vec::new()
@@ -671,5 +723,15 @@ mod tests {
         let mut text = "another thought".to_owned();
         restore_text(&mut text, "original message");
         assert_eq!(text, "another thought\n\noriginal message");
+    }
+
+    #[test]
+    fn rewinding_only_recovers_a_prompt_into_an_empty_draft() {
+        let mut draft = "current notes".to_owned();
+        assert!(!recover_prompt(&mut draft, "prior prompt".to_owned()));
+        assert_eq!(draft, "current notes");
+        draft.clear();
+        assert!(recover_prompt(&mut draft, "prior prompt".to_owned()));
+        assert_eq!(draft, "prior prompt");
     }
 }

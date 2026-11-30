@@ -139,7 +139,7 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
     dialog(DialogState::controlled(app.layout.commands_open.into()))
         .test_id("command-palette")
         .title("Command palette")
-        .style_panel(|style| style.glass_regular().rounded_concentric())
+        .style_panel(|style| style.material(MaterialToken::Elevated).rounded_concentric())
         .content(move |b| {
             let locale = KitLocale::get(b);
             let query = b.signal(String::new());

@@ -16,20 +16,25 @@ use octoii_ui_core::{
     App,
     design::{
         controls::{
-            nav_row, segmented_control, setting_list, setting_row, slider_control, surface_control,
+            nav_row, segmented_control, setting_row, slider_control, surface_control,
             switch_control,
         },
         popups::{choice_details, picker_popup},
-        surface::{hairline_divider, picker_trigger},
+        surface::picker_trigger,
     },
     theme::{
-        AppearanceMode, CodexThemeSpec, DiffMarkers, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion,
-        SIDEBAR, ThemePreset, ThemeSettings, ThemeVariant, WELL, export_codex_theme, hex_rgb,
-        parse_codex_theme,
+        AppearanceMode, CodexThemeSpec, DiffMarkers as ThemeDiffMarkers, MAX_FONT_SIZE,
+        MIN_FONT_SIZE, ReduceMotion as ThemeReduceMotion, SIDEBAR, ThemePreset, ThemeSettings,
+        ThemeVariant, WELL, export_codex_theme, hex_rgb, parse_codex_theme,
     },
 };
 
-pub(super) fn active<T>(r: &mut ReadCx<'_>, app: App, get: impl FnOnce(&CodexThemeSpec) -> T) -> T {
+use super::{
+    Draft, LeaveGuard,
+    registry::{Control, Setting},
+};
+
+fn active<T>(r: &mut ReadCx<'_>, app: App, get: impl FnOnce(&CodexThemeSpec) -> T) -> T {
     let spec = app.appearance.active_spec(r);
     r.with(spec, get)
 }
@@ -46,298 +51,257 @@ pub fn apply_preset(w: &mut WriteCx<'_>, app: App, preset: ThemePreset) {
     w.set(app.appearance.theme, settings);
 }
 
-pub(super) fn appearance(b: &mut BuildCx<'_>, app: App) -> El {
-    let mode_picker = col().gap(sp(2.0)).pb(sp(2.0)).child(
-        row().min_w(0.0).gap(sp(3.0)).child(View::fragment(
-            [
-                ("System", "appearance-system", AppearanceMode::System),
-                ("Light", "appearance-light", AppearanceMode::Light),
-                ("Dark", "appearance-dark", AppearanceMode::Dark),
-            ]
-            .map(|(label, id, mode)| appearance_card(app, label, id, mode).into_view()),
-        )),
-    );
-
-    let core_rows = setting_list([
-        theme_transfer(b, app),
-        setting_row(
-            "Accent",
-            "Set the color for highlights and selected controls",
-            theme_color(
-                b,
-                app,
-                "Accent",
-                ColorToken::Accent,
-                |s| s.palette.accent.clone(),
-                |s, value| {
-                    s.palette.accent = value;
-                    s.palette.accent_source = Some("custom".into());
-                },
-            ),
-        ),
-        setting_row(
-            "Background",
-            "Set the color behind app content",
-            theme_color(
-                b,
-                app,
-                "Surface",
-                ColorToken::Surface,
-                |s| s.palette.surface.clone(),
-                |s, value| s.palette.surface = value,
-            ),
-        ),
-        setting_row(
-            "Foreground",
-            "Choose the main text color",
-            theme_color(
-                b,
-                app,
-                "Ink",
-                ColorToken::Text,
-                |s| s.palette.ink.clone(),
-                |s, value| s.palette.ink = value,
-            ),
-        ),
-        setting_row(
-            "Font",
-            "Set the font for menus and controls",
-            theme_font(
-                b,
-                app,
-                "UI font",
-                |s| s.fonts.ui.clone(),
-                |s, value| s.fonts.ui = value,
-            ),
-        ),
-    ]);
-
-    col()
-        .gap(sp(4.0))
-        .child(mode_picker)
-        .child(hairline_divider())
-        .child(core_rows)
-        .child(advanced_section(b, app))
-}
-
-fn advanced_section(b: &mut BuildCx<'_>, app: App) -> El {
-    let open = b.signal(false);
-    col()
-        .pt(sp(2.0))
-        .gap(sp(2.0))
-        .child(
-            row()
-                .align(AlignItems::Center)
-                .justify(JustifyContent::SpaceBetween)
-                .child(
-                    nav_row(
-                        row()
-                            .align(AlignItems::Center)
-                            .gap(sp(1.0))
-                            .child(
-                                text("Advanced")
-                                    .text_size(FontSizeToken::Sm)
-                                    .text_color(ColorToken::TextMuted),
-                            )
-                            .child(keyed(
-                                move |r| r.get(open),
-                                move |_, open| {
-                                    let glyph = if *open {
-                                        icons::CHEVRON_DOWN
-                                    } else {
-                                        icons::CHEVRON_RIGHT
-                                    };
-                                    icon(glyph.into())
-                                        .size(12.0)
-                                        .text_color(ColorToken::TextMuted)
-                                        .a11y_hidden()
-                                },
-                            )),
-                    )
-                    .px(0.0)
-                    .label("Advanced")
-                    .test_id("appearance-advanced")
-                    .controls(Some("appearance-advanced-rows".to_owned()))
-                    .expanded(open)
-                    .on_press(move |w| w.update(open, |open| *open = !*open)),
-                )
-                .child(
-                    nav_row(
-                        text("Reset to default")
-                            .text_size(FontSizeToken::Sm)
-                            .text_color(ColorToken::TextMuted),
-                    )
-                    .px(sp(2.0))
-                    .label("Reset to default")
-                    .test_id("appearance-reset")
-                    .on_press(move |w| {
-                        w.set_if_changed(app.appearance.theme, ThemeSettings::default());
-                    }),
-                ),
-        )
-        .child(show(
-            move |r| r.get(open),
-            move |b| advanced_rows(b, app).id("appearance-advanced-rows"),
-        ))
-}
-
-fn advanced_rows(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn control(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard, setting: &Setting) -> El {
+    use Control::*;
     let preferences = app.appearance.theme;
-    let density = field_binding(b, preferences.density());
-    let motion = field_binding(b, preferences.reduce_motion());
-    let separate = field_binding(b, preferences.separate_modes());
-    let full_width = field_binding(b, preferences.full_width_pages());
-    let diff_markers = field_binding(b, preferences.diff_markers());
-    let opaque = b.binding(
-        move |r| {
-            let spec = app.appearance.active_spec(r);
-            r.get(spec.palette().opaque_windows())
-        },
-        move |w, opaque| edit_theme(w, app, |spec| spec.palette.opaque_windows = opaque),
-    );
-    let contrast = b.binding(
-        move |r| f64::from(active(r, app, |spec| spec.palette.contrast)),
-        move |w, value: f64| {
-            edit_theme(w, app, |spec| {
-                spec.palette.contrast = value.round().clamp(0.0, 100.0) as u8
-            })
-        },
-    );
-
-    setting_list([
-        setting_row(
-            "Density",
-            "Adjust the spacing and height of controls",
+    let widget = match setting.control {
+        AppearanceMode => return col().child(mode_picker(app)),
+        Theme => return theme_transfer(b, app, guard, setting),
+        ResetAppearance => {
+            return nav_row(text(setting.name).text_size(FontSizeToken::Sm))
+                .label(setting.name)
+                .test_id("appearance-reset")
+                .align_self(AlignItems::Start)
+                .on_press(move |w| {
+                    w.set_if_changed(preferences, ThemeSettings::default());
+                });
+        }
+        Accent => theme_color(
+            b,
+            app,
+            setting.name,
+            ColorToken::Accent,
+            |s| s.palette.accent.clone(),
+            |s, value| {
+                s.palette.accent = value;
+                s.palette.accent_source = Some("custom".into());
+            },
+        )
+        .into_view(),
+        Background => theme_color(
+            b,
+            app,
+            setting.name,
+            ColorToken::Surface,
+            |s| s.palette.surface.clone(),
+            |s, value| s.palette.surface = value,
+        )
+        .into_view(),
+        Foreground => theme_color(
+            b,
+            app,
+            setting.name,
+            ColorToken::Text,
+            |s| s.palette.ink.clone(),
+            |s, value| s.palette.ink = value,
+        )
+        .into_view(),
+        Font => theme_font(
+            b,
+            app,
+            "UI font",
+            |s| s.fonts.ui.clone(),
+            |s, value| s.fonts.ui = value,
+        ),
+        Density => {
+            let density = field_binding(b, preferences.density());
             segmented_control(
                 b,
-                "Density",
+                setting.name,
                 density,
                 [
-                    (Density::Compact, "Compact", "appearance-density-compact"),
-                    (Density::Default, "Default", "appearance-density-default"),
                     (
-                        Density::Comfortable,
+                        octara::prelude::Density::Compact,
+                        "Compact",
+                        "appearance-density-compact",
+                    ),
+                    (
+                        octara::prelude::Density::Default,
+                        "Default",
+                        "appearance-density-default",
+                    ),
+                    (
+                        octara::prelude::Density::Comfortable,
                         "Comfortable",
                         "appearance-density-comfortable",
                     ),
                 ],
-            ),
-        ),
-        setting_row(
-            "UI font size",
-            "Adjust the base size for menus and controls",
-            font_size(
-                b,
-                "UI font size",
-                "appearance-ui-font-size",
-                preferences.ui_font_size(),
-            ),
-        ),
-        setting_row(
-            "Content font size",
-            "Adjust the base size for messages and pages",
-            font_size(
-                b,
-                "Content font size",
-                "appearance-content-font-size",
-                preferences.content_font_size(),
-            ),
-        ),
-        setting_row(
-            "Code font size",
-            "Adjust the base size for code across chats and diffs",
-            font_size(
-                b,
-                "Code font size",
-                "appearance-code-font-size",
-                preferences.code_font_size(),
-            ),
-        ),
-        setting_row(
-            "Reduce motion",
-            "Reduce animations or match your system",
+            )
+            .into_view()
+        }
+        UiFontSize => font_size(
+            b,
+            setting.name,
+            "appearance-ui-font-size",
+            preferences.ui_font_size(),
+        )
+        .into_view(),
+        ContentFontSize => font_size(
+            b,
+            setting.name,
+            "appearance-content-font-size",
+            preferences.content_font_size(),
+        )
+        .into_view(),
+        CodeFontSize => font_size(
+            b,
+            setting.name,
+            "appearance-code-font-size",
+            preferences.code_font_size(),
+        )
+        .into_view(),
+        ReduceMotion => {
+            let motion = field_binding(b, preferences.reduce_motion());
             segmented_control(
                 b,
-                "Reduce motion",
+                setting.name,
                 motion,
                 [
                     (
-                        ReduceMotion::System,
+                        ThemeReduceMotion::System,
                         "System",
                         "appearance-reduce-motion-system",
                     ),
-                    (ReduceMotion::On, "On", "appearance-reduce-motion-on"),
-                    (ReduceMotion::Off, "Off", "appearance-reduce-motion-off"),
+                    (ThemeReduceMotion::On, "On", "appearance-reduce-motion-on"),
+                    (
+                        ThemeReduceMotion::Off,
+                        "Off",
+                        "appearance-reduce-motion-off",
+                    ),
                 ],
-            ),
+            )
+            .into_view()
+        }
+        SeparateModes => switch_control(
+            app,
+            setting.name,
+            "appearance-separate-modes",
+            field_binding(b, preferences.separate_modes()),
+        )
+        .into_view(),
+        CodeFont => theme_font(
+            b,
+            app,
+            setting.name,
+            |s| s.fonts.code.clone(),
+            |s, value| s.fonts.code = value,
         ),
-        setting_row(
-            "Separate light and dark modes",
-            "Choose a theme, colors, and font for each",
-            switch_control(
-                app,
-                "Separate light and dark modes",
-                "appearance-separate-modes",
-                separate,
-            ),
-        ),
-        setting_row(
-            "Code font",
-            "Set the font for code",
-            theme_font(
-                b,
-                app,
-                "Code font",
-                |s| s.fonts.code.clone(),
-                |s, value| s.fonts.code = value,
-            ),
-        ),
-        setting_row(
-            "Opaque windows",
-            "Use solid window surfaces instead of sidebar translucency",
-            switch_control(app, "Opaque windows", "settings-opaque-windows", opaque),
-        ),
-        setting_row(
-            "Contrast",
-            "Adjust how strongly text and controls stand out from the background",
-            row()
-                .align(AlignItems::Center)
-                .gap(sp(3.0))
-                .child(slider_control(b, "theme-contrast", "Contrast", contrast))
-                .child(
-                    text(bind(move |r| {
-                        active(r, app, |spec| spec.palette.contrast).to_string()
-                    }))
-                    .min_w(sp(6.0))
-                    .text_align(TextAlign::End)
-                    .text_size(FontSizeToken::Sm)
-                    .text_color(ColorToken::TextMuted)
-                    .a11y_hidden(),
-                ),
-        ),
-        setting_row(
-            "Full width pages",
-            "Use the full page width for conversation content",
-            switch_control(app, "Full width pages", "appearance-full-width", full_width),
-        ),
-        setting_row(
-            "Diff markers",
-            "Show changes using colors or +/− markers",
+        OpaqueWindows => {
+            let opaque = b.binding(
+                move |r| {
+                    let spec = app.appearance.active_spec(r);
+                    r.get(spec.palette().opaque_windows())
+                },
+                move |w, opaque| edit_theme(w, app, |spec| spec.palette.opaque_windows = opaque),
+            );
+            switch_control(app, setting.name, "settings-opaque-windows", opaque).into_view()
+        }
+        Contrast => contrast(b, app, setting.name).into_view(),
+        FullWidthPages => switch_control(
+            app,
+            setting.name,
+            "appearance-full-width",
+            field_binding(b, preferences.full_width_pages()),
+        )
+        .into_view(),
+        DiffMarkers => {
+            let diff_markers = field_binding(b, preferences.diff_markers());
             segmented_control(
                 b,
-                "Diff markers",
+                setting.name,
                 diff_markers,
                 [
-                    (DiffMarkers::Color, "Color", "appearance-diff-markers-color"),
                     (
-                        DiffMarkers::PlusMinus,
+                        ThemeDiffMarkers::Color,
+                        "Color",
+                        "appearance-diff-markers-color",
+                    ),
+                    (
+                        ThemeDiffMarkers::PlusMinus,
                         "+/−",
                         "appearance-diff-markers-plus-minus",
                     ),
                 ],
-            ),
-        ),
-    ])
+            )
+            .into_view()
+        }
+        _ => unreachable!("appearance controls are registered in the Appearance section"),
+    };
+    setting_row(setting.name, setting.help, widget)
+}
+
+#[ui]
+fn mode_picker(app: App) -> impl IntoView {
+    row().min_w(0.0).gap(sp(3.0)).py(sp(2.0)).child((
+        appearance_card(app, "System", "appearance-system", AppearanceMode::System),
+        appearance_card(app, "Light", "appearance-light", AppearanceMode::Light),
+        appearance_card(app, "Dark", "appearance-dark", AppearanceMode::Dark),
+    ))
+}
+
+#[ui]
+pub(super) fn advanced_section(
+    open: Signal<bool>,
+    expanded: Memo<bool>,
+    rows: impl FnMut(&mut BuildCx<'_>) -> El + 'static,
+) -> El {
+    col()
+        .gap(sp(2.0))
+        .child(
+            nav_row(
+                row().align(AlignItems::Center).gap(sp(1.0)).child((
+                    text("Advanced")
+                        .text_size(FontSizeToken::Sm)
+                        .text_color(ColorToken::TextMuted),
+                    keyed(
+                        move |r| r.get(expanded),
+                        move |_, expanded| {
+                            let glyph = if *expanded {
+                                icons::CHEVRON_DOWN
+                            } else {
+                                icons::CHEVRON_RIGHT
+                            };
+                            icon(glyph.into())
+                                .size(12.0)
+                                .text_color(ColorToken::TextMuted)
+                                .a11y_hidden()
+                        },
+                    ),
+                )),
+            )
+            .align_self(AlignItems::Start)
+            .label("Advanced")
+            .test_id("appearance-advanced")
+            .controls(Some("appearance-advanced-rows".to_owned()))
+            .expanded(expanded)
+            .on_press(move |w| w.update(open, |open| *open = !*open)),
+        )
+        .child(show(move |r| r.get(expanded), rows))
+}
+
+fn contrast(b: &mut BuildCx<'_>, app: App, label: &'static str) -> El {
+    let value = b.binding(
+        move |r| f64::from(active(r, app, |spec| spec.palette.contrast)),
+        move |w, value: f64| {
+            edit_theme(w, app, |spec| {
+                spec.palette.contrast = value.round().clamp(0.0, 100.0) as u8;
+            })
+        },
+    );
+    row()
+        .align(AlignItems::Center)
+        .gap(sp(3.0))
+        .child(slider_control(b, "theme-contrast", label, value))
+        .child(
+            text(bind(move |r| {
+                active(r, app, |spec| spec.palette.contrast).to_string()
+            }))
+            .min_w(sp(6.0))
+            .text_align(TextAlign::End)
+            .text_size(FontSizeToken::Sm)
+            .text_color(ColorToken::TextMuted)
+            .a11y_hidden(),
+        )
 }
 
 fn field_binding<T: Copy + 'static>(b: &mut BuildCx<'_>, field: Field<T>) -> Binding<T> {
@@ -669,10 +633,13 @@ fn theme_draft(
     draft
 }
 
-fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
+fn theme_transfer(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard, setting: &Setting) -> El {
     let import_open = b.signal(false);
     let import = b.signal(String::new());
     let status = b.signal(None::<Result<&'static str, String>>);
+    guard.track(b, Draft::ThemeImport, move |r| {
+        r.with(import, |text| !text.trim().is_empty())
+    });
     let actions = row()
         .align(AlignItems::Center)
         .gap(sp(1.0))
@@ -717,11 +684,7 @@ fn theme_transfer(b: &mut BuildCx<'_>, app: App) -> El {
         .child(preset_picker(b, app));
 
     col()
-        .child(setting_row(
-            "Theme",
-            "Start with a preset, then adjust its colors and fonts",
-            actions,
-        ))
+        .child(setting_row(setting.name, setting.help, actions))
         .child(show(
             move |r| r.get(import_open),
             move |_| {

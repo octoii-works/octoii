@@ -17,6 +17,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 octara.workspace = true
 octara-biometrics = { workspace = true, features = ["platform"] }
 octara-desktop-shell = { workspace = true, features = ["platform"] }
+octara-haptics = { workspace = true, features = ["platform"] }
 octara-host-native.workspace = true
 octara-network = { workspace = true, features = ["platform"] }
 octara-notifications = { workspace = true, features = ["platform"] }

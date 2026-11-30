@@ -1,6 +1,6 @@
 use octara::{
     ClipboardItem, HostCommand,
-    prelude::{Density, VibrancyMaterial, WindowMaterial},
+    prelude::{ColorToken, Density, VibrancyMaterial, WindowMaterial},
 };
 
 use super::*;
@@ -33,14 +33,34 @@ async fn system_preferences_retheme_the_window_and_its_modal_in_place() {
         assert!(popup.geometry.unwrap().rect.h <= 310.0);
         let picker = popup.target.node().unwrap();
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
-        assert_eq!(tree.theme_at(picker).scheme, ColorScheme::Dark);
+        let theme = tree.theme_at(picker);
+        assert_eq!(theme.scheme, ColorScheme::Dark);
+        let dark = tree.visual(picker);
+        assert_eq!(
+            dark.background,
+            Some(theme.get(ColorToken::SurfaceElevated))
+        );
+        assert!(
+            dark.material
+                .unwrap()
+                .resolve(theme, false, false)
+                .backdrop
+                .is_none()
+        );
         ui.set_system_scheme(ColorScheme::Light);
         assert_eq!(
             ui.node("composer-model-popover").target.node(),
             Some(picker)
         );
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
-        assert_eq!(tree.theme_at(picker).scheme, ColorScheme::Light);
+        let theme = tree.theme_at(picker);
+        assert_eq!(theme.scheme, ColorScheme::Light);
+        let light = tree.visual(picker);
+        assert_eq!(
+            light.background,
+            Some(theme.get(ColorToken::SurfaceElevated))
+        );
+        assert_ne!(light.background, dark.background);
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -49,7 +69,7 @@ async fn system_preferences_retheme_the_window_and_its_modal_in_place() {
 }
 
 #[tokio::test]
-async fn opaque_window_setting_applies_in_place_and_persists() {
+async fn window_translucency_opt_in_applies_in_place_and_persists() {
     let (models, _) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
@@ -63,7 +83,7 @@ async fn opaque_window_setting_applies_in_place_and_persists() {
                 .unwrap()
                 .presentation()
                 .material,
-            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
+            WindowMaterial::Opaque
         );
         ui.press("sidebar-settings");
         ui.press("appearance-advanced");
@@ -76,14 +96,19 @@ async fn opaque_window_setting_applies_in_place_and_persists() {
                 .unwrap()
                 .presentation()
                 .material,
-            WindowMaterial::Opaque
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
         assert!(ui.driver.take_host_commands().iter().any(|command| matches!(command,
-            HostCommand::UpdateWindowPresentation { window, material: WindowMaterial::Opaque, .. }
+            HostCommand::UpdateWindowPresentation { window, material: WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar), .. }
                 if *window == ui.window
         )));
-        ui.wait_for("the opaque window preference is saved", |_| {
-            platform.saved_theme.lock().unwrap().is_some()
+        ui.wait_for("the translucent window preference is saved", |_| {
+            platform
+                .saved_theme
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|theme| !theme.light.palette.opaque_windows)
         })
         .await;
         ui.close();
@@ -97,7 +122,7 @@ async fn opaque_window_setting_applies_in_place_and_persists() {
                 .unwrap()
                 .presentation()
                 .material,
-            WindowMaterial::Opaque
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -175,8 +200,6 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         );
 
         ui.press("thread-changes");
-        ui.wait_for_node("panel-diff-file-notes.txt").await;
-        ui.press("panel-diff-file-notes.txt");
         let line = "panel-diff-line-unified-2";
         ui.wait_for_node(line).await;
         let row = ui.node(line).target.node().unwrap();

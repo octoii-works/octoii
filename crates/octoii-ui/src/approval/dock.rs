@@ -14,12 +14,17 @@ use octoii_core::agent::{
 };
 
 use super::{
-    RequestKey, answer_text, arguments_json, can_grant, nonblank_argument, shortcut_decision,
+    ApprovalPresentation, RequestKey, answer_text, arguments_json, can_grant, nonblank_argument,
+    shortcut_decision,
+    surface::{ApprovalFold, escape_fold},
     tool_action,
 };
 use crate::{
     App,
-    design::tokens::{CONTROL_SM, SPACE_2, SPACE_4},
+    design::{
+        tokens::{CONTROL_SM, SPACE_2, SPACE_4},
+        workbench::Border,
+    },
     theme::WELL,
 };
 
@@ -28,6 +33,7 @@ pub(crate) fn ask_dock(
     app: App,
     thread: &str,
     request: ApprovalRequest,
+    inline: Option<(ApprovalFold, ApprovalPresentation)>,
 ) -> El {
     let request = Rc::new(request);
     let approval = Approval {
@@ -37,6 +43,7 @@ pub(crate) fn ask_dock(
             request: request.id.clone(),
         },
         request: Rc::clone(&request),
+        fold: inline.map(|(fold, _)| fold),
         text: b.signal(String::new()),
         submitting: b.signal(false),
         message: b.signal(match &request.kind {
@@ -44,6 +51,12 @@ pub(crate) fn ask_dock(
             _ => None,
         }),
     };
+    if let (Some((_, ApprovalPresentation::Command)), ApprovalKind::ToolCalls(calls)) =
+        (inline, &request.kind)
+        && let [call] = calls.as_slice()
+    {
+        return command(b, approval, call);
+    }
     match &request.kind {
         ApprovalKind::Question { prompt, .. } => question(approval, prompt),
         ApprovalKind::Harness(interaction) => {
@@ -68,6 +81,7 @@ struct Approval {
     app: App,
     key: RequestKey,
     request: Rc<ApprovalRequest>,
+    fold: Option<ApprovalFold>,
     text: Signal<String>,
     submitting: Signal<bool>,
     message: Signal<Option<String>>,
@@ -81,9 +95,22 @@ enum Answer {
 }
 
 impl Approval {
+    fn escape(&self, w: &mut WriteCx<'_>, key: &KeyEvent) -> bool {
+        self.fold
+            .is_some_and(|fold| escape_fold(w, key, fold, &self.key))
+    }
+
     fn is_active(&self, w: &mut WriteCx<'_>) -> bool {
         w.try_get(self.submitting).is_some()
-            && w.read(|r| self.key.is_presented(r, self.app) && self.key.is_current(r, self.app))
+            && w.read(|r| {
+                self.key.is_current(r, self.app)
+                    && match self.fold {
+                        Some(fold) => {
+                            r.with(self.app.security, Option::is_none) && fold.is_open(r, &self.key)
+                        }
+                        None => self.key.is_presented(r, self.app),
+                    }
+            })
     }
 
     fn feedback(&self) -> View {
@@ -215,6 +242,7 @@ impl Approval {
         content: Answer,
     ) -> El {
         let approval = self.clone();
+        let keyboard = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
         button(label)
@@ -235,12 +263,83 @@ impl Approval {
                 approval.submit(w, decision, content);
             })
             .build()
+            .on_key(move |w, event| keyboard.escape(w, event))
     }
+}
+
+#[ui]
+fn command(b: &mut BuildCx<'_>, approval: Approval, call: &ToolEffectInput) -> El {
+    let subject = ["command", "path", "pattern", "query", "id"]
+        .into_iter()
+        .find_map(|key| nonblank_argument(call, key));
+    let title = subject.map_or_else(
+        || call.call.name.clone(),
+        |subject| format!("{}  {subject}", call.call.name),
+    );
+    let cwd = working_directory(b, approval.app, call);
+    let calls = std::slice::from_ref(call);
+    let actions = row()
+        .test_id("ask-actions")
+        .gap(4.0)
+        .child(
+            approval
+                .action(
+                    "Deny",
+                    "ask-deny",
+                    ButtonVariant::Secondary,
+                    ApprovalDecision::Deny,
+                    Answer::Omit,
+                )
+                .on_key(shortcuts(&approval, calls)),
+        )
+        .child(
+            approval
+                .action(
+                    "Allow",
+                    "ask-allow",
+                    ButtonVariant::Primary,
+                    ApprovalDecision::Approve,
+                    Answer::Omit,
+                )
+                .tooltip("Allow with device authentication")
+                .on_key(shortcuts(&approval, calls)),
+        );
+    col()
+        .test_id("ask-dock")
+        .role(Role::Group)
+        .label("Tool approval")
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            row()
+                .align(AlignItems::Center)
+                .gap(SPACE_2)
+                .min_w(0.0)
+                .child((
+                    icon(icons::TERMINAL.into())
+                        .size(14.0)
+                        .shrink(0.0)
+                        .text_color(ColorToken::Warning)
+                        .a11y_hidden(),
+                    text(&title)
+                        .test_id("ask-effect-0-command")
+                        .tooltip(cwd.map_or_else(|| title.clone(), |cwd| format!("{title}\n{cwd}")))
+                        .text_family(FontFamilyToken::Mono)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_size(12.0)
+                        .text_overflow(TextOverflow::Ellipsis),
+                    actions,
+                )),
+        )
+        .child(approval.feedback())
 }
 
 fn question(approval: Approval, prompt: &str) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
+    let keyboard = approval.clone();
     card("Agent question", icons::MESSAGE_SQUARE)
         .child(
             text(prompt)
@@ -261,6 +360,9 @@ fn question(approval: Approval, prompt: &str) -> El {
                 .label("Answer")
                 .placeholder("Your answer")
                 .rows(1, 4)
+                .configure_editor(move |editor| {
+                    editor.on_key(move |w, event| keyboard.escape(w, event))
+                })
                 .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
                 .submit_on_enter()
                 .on_submit(move |w| {
@@ -601,17 +703,22 @@ fn shortcuts(
 ) -> impl Fn(&mut WriteCx<'_>, &KeyEvent) -> bool + 'static {
     let approval = approval.clone();
     let allows_thread_grant = can_grant(calls, ApprovalDecision::ForThread);
-    move |w, event| match shortcut_decision(event) {
-        Some(ApprovalDecision::Approve) => {
-            approval.submit(w, ApprovalDecision::Approve, Answer::Omit)
+    move |w, event| {
+        if approval.escape(w, event) {
+            return true;
         }
-        Some(ApprovalDecision::Deny) => {
-            approval.submit(w, ApprovalDecision::Deny, Answer::Optional)
+        match shortcut_decision(event) {
+            Some(ApprovalDecision::Approve) => {
+                approval.submit(w, ApprovalDecision::Approve, Answer::Omit)
+            }
+            Some(ApprovalDecision::Deny) => {
+                approval.submit(w, ApprovalDecision::Deny, Answer::Optional)
+            }
+            Some(ApprovalDecision::ForThread) if allows_thread_grant => {
+                approval.submit(w, ApprovalDecision::ForThread, Answer::Omit)
+            }
+            _ => false,
         }
-        Some(ApprovalDecision::ForThread) if allows_thread_grant => {
-            approval.submit(w, ApprovalDecision::ForThread, Answer::Omit)
-        }
-        _ => false,
     }
 }
 
@@ -629,7 +736,6 @@ fn effect(
     let cwd = working_directory(b, approval.app, input);
     let expanded = b.signal(false);
     let details_id = format!("ask-effect-{index}-details");
-    let arguments = arguments_json(input);
     let mut preview = col()
         .test_id(format!("ask-effect-{index}"))
         .min_w(0.0)
@@ -700,6 +806,7 @@ fn effect(
         );
     }
     let tool = input.call.name.clone();
+    let request = approval.request.clone();
     preview
         .child(
             button("Details")
@@ -726,6 +833,10 @@ fn effect(
         .child(show(
             move |r| r.get(expanded),
             move |_| {
+                let ApprovalKind::ToolCalls(calls) = &request.kind else {
+                    return el();
+                };
+                let arguments = arguments_json(&calls[index]);
                 col()
                     .id(details_id.clone())
                     .test_id(details_id.clone())
@@ -735,7 +846,7 @@ fn effect(
                             .text_color(ColorToken::TextMuted),
                     )
                     .child(
-                        text(arguments.clone())
+                        text(arguments)
                             .text_family(FontFamilyToken::Mono)
                             .text_size(12.0)
                             .text_wrap(TextWrap::Words),
@@ -784,18 +895,37 @@ fn prompt(input: &ToolEffectInput) -> String {
     }
 }
 
+static CARD: CompiledStyle = CompiledStyle::new(
+    [
+        CompiledStyle::fingerprint("octoii approval layout"),
+        CompiledStyle::fingerprint("octoii approval hairline"),
+        0,
+    ],
+    &[
+        StyleProp::PaddingTop(sp(SPACE_4)),
+        StyleProp::PaddingRight(sp(SPACE_4)),
+        StyleProp::PaddingBottom(sp(SPACE_4)),
+        StyleProp::PaddingLeft(sp(SPACE_4)),
+    ],
+    &[StyleProp::StaticColor(
+        ColorTarget::Background,
+        &ColorValue::Token(ColorToken::Surface),
+    )],
+    &[],
+    &[],
+);
+
+#[ui]
 fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
-    col()
-        .bg(ColorToken::Surface)
-        .border(1.0)
-        .border_color(ColorToken::Border)
-        .rounded(12.0)
+    Border::Hairline
+        .apply(col())
+        .compiled_style(&CARD)
+        .rounded(6.0)
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())
         .gap(SPACE_2)
-        .p(SPACE_4)
         .child(
             row()
                 .align(AlignItems::Center)

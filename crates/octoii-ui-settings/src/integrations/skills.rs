@@ -11,7 +11,10 @@ use octoii_ui_core::{
     },
 };
 
-use crate::action_button;
+use crate::{
+    action_button,
+    settings::{Draft, LeaveGuard},
+};
 
 #[derive(Clone, Eq, PartialEq)]
 enum Target {
@@ -25,6 +28,7 @@ struct Editor {
     title: Signal<String>,
     instructions: Signal<String>,
     saving: Signal<bool>,
+    original: Signal<(String, String)>,
 }
 
 impl Editor {
@@ -33,12 +37,13 @@ impl Editor {
             return;
         }
         w.set(self.target, Some(target));
+        w.set(self.original, (title.clone(), instructions.clone()));
         w.set(self.title, title);
         w.set(self.instructions, instructions);
     }
 }
 
-pub(super) fn skills(b: &mut BuildCx<'_>, app: App) -> El {
+pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     let entries = b.signal(None::<Vec<MemoryEntry>>);
     let error = b.signal(None::<String>);
     let editor = Editor {
@@ -46,7 +51,12 @@ pub(super) fn skills(b: &mut BuildCx<'_>, app: App) -> El {
         title: b.signal(String::new()),
         instructions: b.signal(String::new()),
         saving: b.signal(false),
+        original: b.signal((String::new(), String::new())),
     };
+    guard.track(b, Draft::Skill, move |r| {
+        r.get(editor.target).is_some()
+            && r.get(editor.original) != (r.get(editor.title), r.get(editor.instructions))
+    });
     b.spawn("Load skills", move |task| async move {
         let Some(runtime) = task.write(|w| app.runtime(w)) else {
             return;
@@ -79,7 +89,8 @@ pub(super) fn skills(b: &mut BuildCx<'_>, app: App) -> El {
                     action_button("New skill", move |w| {
                         editor.open(w, Target::New, String::new(), String::new());
                     })
-                    .test_id("new-skill"),
+                    .test_id("new-skill")
+                    .disabled(move |r: &mut ReadCx<'_>| r.get(editor.target).is_some()),
                 ),
         )
         .child(show(
@@ -143,7 +154,12 @@ pub(super) fn skills(b: &mut BuildCx<'_>, app: App) -> El {
                                                 }
                                             }
                                         })
-                                        .test_id(edit_action.clone()),
+                                        .test_id(edit_action.clone())
+                                        .disabled(
+                                            move |r: &mut ReadCx<'_>| {
+                                                r.get(editor.target).is_some()
+                                            },
+                                        ),
                                     )
                                     .child(
                                         action_button("Delete", move |w| {
@@ -209,12 +225,14 @@ fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>
         .child(hairline_divider())
         .child(
             surface_control(text_field(editor.title.into()).build())
+                .disabled_when(editor.saving)
                 .label("Skill name")
                 .placeholder("Skill name")
                 .test_id("skill-name"),
         )
         .child(
             surface_control(text_area(editor.instructions.into()).build())
+                .disabled_when(editor.saving)
                 .rows(3, 7)
                 .label("Skill instructions")
                 .placeholder("Reusable instructions")

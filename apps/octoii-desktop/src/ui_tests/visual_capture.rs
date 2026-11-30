@@ -4,6 +4,12 @@ use octoii_ui::theme::ThemeVariant;
 use super::*;
 
 impl Ui {
+    pub(super) fn capture_workbench_fixture(&mut self, filename: &str) {
+        if let Some(directory) = std::env::var_os("OCTOII_CAPTURE_DIR") {
+            self.capture_png(&PathBuf::from(directory).join(filename));
+        }
+    }
+
     fn launch_with_theme(runtime: RuntimeHandle, size: Size, variant: ThemeVariant) -> Self {
         let mut ui = Self::launch(runtime, size);
         let scheme = match variant {
@@ -90,7 +96,7 @@ fn returned_view_id(value: &Value) -> Option<String> {
 
 #[tokio::test]
 #[ignore = "capture fixtures with RUST_MIN_STACK=16777216 and OCTOII_CAPTURE_DIR set"]
-async fn capture_v2_screens() {
+async fn capture_workbench_screens() {
     let out_dir = PathBuf::from(
         std::env::var("OCTOII_CAPTURE_DIR").expect("set OCTOII_CAPTURE_DIR to save PNGs"),
     );
@@ -100,7 +106,7 @@ async fn capture_v2_screens() {
         "- **Direct local reads:** Catalog, thread events, views, and artifacts stream directly through lock-free `TokioPackReader` into the O(1) `ReactiveStore`.\n",
         "- **Detached lifecycle:** Closing the desktop window frees 100% of GPU/AppKit resources while active turns and `octoii-tunnel` peers stay alive.\n\n",
         "```rust\nlet handle = RuntimeHandle::connect_or_spawn_daemon(&data_dir, &daemon_bin).await?;\n```\n\n",
-        "All **144 workspace tests** pass with zero warnings."
+        "The daemon keeps active turns alive after the desktop window closes."
     );
     let before = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    Ok(UnixStream::connect(path).await?)\n}\n";
     let after = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    let socket = UnixStream::connect(path).await?;\n    verify_peer_uid(&socket)?;\n    Ok(socket)\n}\n";
@@ -135,6 +141,9 @@ async fn capture_v2_screens() {
                 }),
             ),
         ]),
+        capture_response(vec![assistant_item(
+            "The simplest version is a checklist with tomorrow's first action at the top.",
+        )]),
     ]))));
 
     with_daemon(models, move |profile| async move {
@@ -142,6 +151,35 @@ async fn capture_v2_screens() {
         let named_workspace = workspace.with_file_name("octoii");
         fs::rename(workspace, &named_workspace).unwrap();
         let runtime = connect(&profile).await;
+        let samples = profile.parent().unwrap().join("samples");
+        fs::create_dir(&samples).unwrap();
+        let samples = runtime.register_workspace(samples).await.unwrap();
+        for (driver, label) in [
+            (octoii_core::driver::HarnessDriverKind::Codex, "Codex"),
+            (octoii_core::driver::HarnessDriverKind::Acp, "Antigravity"),
+        ] {
+            let fixture = runtime
+                .create_harness_thread(octoii_client::ipc::NewHarnessThread {
+                    title: format!("Review test cases with {label}"),
+                    model: model.clone(),
+                    workspace: samples.id.clone(),
+                    mode: Mode::Default,
+                    descriptor: octoii_core::catalog::HarnessInstanceDescriptor {
+                        identity: octoii_core::driver::HarnessInstanceRef {
+                            driver,
+                            host: runtime.device_id(),
+                            instance_id: "visual-fixture".into(),
+                        },
+                        name: label.into(),
+                        notes: String::new(),
+                        capabilities: Default::default(),
+                    },
+                })
+                .await
+                .unwrap();
+            runtime.open_thread(&fixture.id).await.unwrap();
+        }
+        let personal = create_thread(&runtime, &model, "A quiet checklist", None).await;
         runtime
             .set_model_defaults(model.clone(), Some(ReasoningEffort::High))
             .await
@@ -173,6 +211,7 @@ async fn capture_v2_screens() {
         ui.wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
         ui.wait_for_model(&model).await;
+        ui.capture_png(&out_dir.join("m4b-sidebar-workspaces.png"));
         ui.send("Implement auto-spawn for the resident daemon.")
             .await;
         ui.wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
@@ -214,7 +253,7 @@ async fn capture_v2_screens() {
         })
         .await;
         assert!(!ui.has("right-panel"));
-        ui.capture_png(&out_dir.join("02-v2-thread-details-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-thread-details-dark.png"));
         ui.press(&format!("thread-view-panel-{view}"));
         ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
         ui.press("panel-hide");
@@ -224,43 +263,59 @@ async fn capture_v2_screens() {
         ui.press("panel-hide");
         ui.press(&view_header);
 
-        if let Some(work_trigger) = ui
+        let work_trigger = ui
             .snapshot()
             .nodes
             .iter()
             .filter_map(|node| node.test_id.as_deref())
             .find(|id| id.starts_with("work-") && id.ends_with("-trigger"))
             .map(str::to_owned)
+            .expect("the turn displays the collapsed ToolRun");
+        ui.capture_png(&out_dir.join("m4b-toolrun-collapsed.png"));
+        ui.press(&work_trigger);
+        if let Some(call_trigger) = ui
+            .snapshot()
+            .nodes
+            .iter()
+            .filter_map(|node| node.test_id.as_deref())
+            .find(|id| id.starts_with("call-") && id.ends_with("-trigger"))
+            .map(str::to_owned)
         {
-            ui.press(&work_trigger);
-            if let Some(call_trigger) = ui
-                .snapshot()
-                .nodes
-                .iter()
-                .filter_map(|node| node.test_id.as_deref())
-                .find(|id| id.starts_with("call-") && id.ends_with("-trigger"))
-                .map(str::to_owned)
-            {
-                ui.press(&call_trigger);
-            }
-            ui.capture_png(&out_dir.join("08-v2-thread-tools-expanded-dark.png"));
-            ui.press(&work_trigger);
+            ui.press(&call_trigger);
         }
+        ui.capture_png(&out_dir.join("m4b-toolrun-expanded.png"));
+        ui.press(&work_trigger);
 
+        if ui.has("thread-back-to-bottom") {
+            ui.press("thread-back-to-bottom");
+        }
+        ui.wait_for_node("turn-change-summary").await;
         ui.press("turn-change-summary");
         ui.wait_for_node("turn-change-content").await;
         assert!(!ui.has("right-panel"));
-        ui.capture_png(&out_dir.join("10-v2-turn-changes-inline-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-turn-changes-inline-dark.png"));
         ui.press("turn-change-open-panel");
+        ui.wait_for("Diff file navigation loads", |tree| {
+            node(tree, "panel-diff-jump").is_some()
+                || node(tree, "panel-diff-file-ipc.rs").is_some()
+        })
+        .await;
+        if ui.has("panel-diff-jump") {
+            ui.press("panel-diff-jump");
+        }
         ui.wait_for_node("panel-diff-file-ipc.rs").await;
         ui.press("panel-diff-file-ipc.rs");
+        ui.wait_for("Jump to File finishes closing", |tree| {
+            node(tree, "panel-diff-jump-drawer").is_none()
+        })
+        .await;
         ui.wait_for_node("panel-diff-line-unified-2").await;
         ui.press("panel-new-tab");
         ui.press("panel-open-files");
         ui.wait_for_node("panel-files").await;
         ui.press("panel-tab-changes");
         ui.wait_for_node("panel-diff-line-unified-2").await;
-        ui.capture_png(&out_dir.join("07-v2-right-panel-changes-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-right-panel-changes-dark.png"));
         ui.press("panel-hide");
 
         ui.press(&sidebar_id(&ask_thread));
@@ -268,10 +323,10 @@ async fn capture_v2_screens() {
         ui.wait_for_model(&model).await;
         ui.send("Run workspace verification in the fixture").await;
         ui.wait_for_node("approval-open-security").await;
-        assert!(has_text(&ui.snapshot(), "Waiting for you"));
+        assert!(has_text(&ui.snapshot(), "Needs You"));
         ui.press("approval-open-security");
         assert!(ui.has("ask-dock"));
-        ui.capture_png(&out_dir.join("03-v2-ask-dock-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-ask-dock-dark.png"));
         ui.press("security-close");
 
         ui.press(&sidebar_id(&main_thread));
@@ -279,17 +334,37 @@ async fn capture_v2_screens() {
             .await;
         ui.press("composer-model");
         ui.wait_for_node("composer-model-popover").await;
-        ui.capture_png(&out_dir.join("09-v2-model-picker-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-model-picker-dark.png"));
         ui.press("composer-model");
         ui.press("sidebar-settings");
         ui.wait_for_node("appearance-dark").await;
-        ui.capture_png(&out_dir.join("04-v2-settings-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-settings-dark.png"));
+        ui.replace_text("settings-search", "font");
+        ui.capture_png(&out_dir.join("m4b-settings-search.png"));
+        ui.press("settings-close");
+
+        ui.press(&sidebar_id(&personal));
+        ui.wait_for_title("A quiet checklist").await;
+        ui.send("How should I end a busy day?").await;
+        ui.wait_for("the personal conversation", |tree| {
+            has_text(
+                tree,
+                "The simplest version is a checklist with tomorrow's first action at the top.",
+            )
+        })
+        .await;
+        assert!(!ui.has("thread-details-float"));
+        let row = ui.node("thread-row-1").geometry.unwrap();
+        let inner = ui.width("composer-card");
+        assert!((row.rect.w - row.padding.left - row.padding.right - inner).abs() <= 1.0);
+        assert!((row.padding.left - (ui.width("thread-transcript") - inner) * 0.5).abs() <= 1.0);
+        ui.capture_png(&out_dir.join("m4b-personal-conversation.png"));
         ui.close();
 
         let mut new_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
         new_ui.wait_for_node("new-thread-page").await;
         new_ui.wait_for_model(&model).await;
-        new_ui.capture_png(&out_dir.join("01-v2-new-thread-dark.png"));
+        new_ui.capture_png(&out_dir.join("m4b-new-thread-dark.png"));
         new_ui.replace_text("composer", "Compare @Resident");
         new_ui
             .wait_for("recent thread completion", |tree| {
@@ -321,7 +396,7 @@ async fn capture_v2_screens() {
                     })
             })
             .await;
-        new_ui.capture_png(&out_dir.join("11-v2-composer-completion-dark.png"));
+        new_ui.capture_png(&out_dir.join("m4b-composer-completion-dark.png"));
         new_ui.close();
 
         let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Light);
@@ -339,7 +414,7 @@ async fn capture_v2_screens() {
                 has_text(tree, "Worktree") && has_text(tree, "Detached HEAD")
             })
             .await;
-        light_ui.capture_png(&out_dir.join("06-v2-thread-light.png"));
+        light_ui.capture_png(&out_dir.join("m4b-thread-light.png"));
         light_ui.close();
 
         let mut mobile_ui =
@@ -359,7 +434,7 @@ async fn capture_v2_screens() {
             })
             .await;
         assert!(!mobile_ui.has("thread-details-float"));
-        mobile_ui.capture_png(&out_dir.join("05-v2-mobile-dark.png"));
+        mobile_ui.capture_png(&out_dir.join("m4b-mobile-dark.png"));
         mobile_ui.close();
 
         runtime.shutdown().await.unwrap();

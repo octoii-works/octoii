@@ -500,15 +500,30 @@ pub fn parse_diff(patch: &str) -> Vec<DiffFile> {
     let mut left = 0;
     let mut right = 0;
     let mut hunk = false;
+    let mut binary_path = None;
     for line in patch.lines() {
-        if line.starts_with("diff --git ") {
+        if let Some(header) = line.strip_prefix("diff --git ") {
             hunk = false;
+            // Git includes the same path twice when rename detection is disabled.
+            binary_path = header.strip_prefix("a/").and_then(|header| {
+                header.match_indices(" b/").find_map(|(split, marker)| {
+                    let left = &header[..split];
+                    (left == &header[split + marker.len()..]).then_some(left)
+                })
+            });
             files.push(DiffFile::default());
             continue;
         }
         let Some(file) = files.last_mut() else {
             continue;
         };
+        if !hunk
+            && (line == "GIT binary patch" || line.starts_with("Binary files "))
+            && let Some(path) = binary_path
+        {
+            file.path = path.to_owned();
+            continue;
+        }
         if !hunk
             && let Some(path) = line
                 .strip_prefix("--- a/")
@@ -633,6 +648,18 @@ async fn remote_git(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_changes_keep_their_unquoted_paths_without_inventing_text() {
+        let files = parse_diff(concat!(
+            "diff --git a/sample b/file.bin b/sample b/file.bin\n",
+            "new file mode 100644\n",
+            "Binary files /dev/null and b/sample b/file.bin differ\n",
+        ));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "sample b/file.bin");
+        assert!(files[0].lines.is_empty());
+    }
 
     #[tokio::test]
     async fn last_turn_is_frozen_and_does_not_stage_untracked_files() {

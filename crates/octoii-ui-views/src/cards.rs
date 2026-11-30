@@ -68,7 +68,7 @@ impl CardHeader {
                 view.content,
                 ViewPayload::Surface(
                     SurfaceContent::Checklist { .. } | SurfaceContent::Metrics { .. }
-                )
+                ) | ViewPayload::Target(ViewTarget::Scene { .. })
             ),
         }
     }

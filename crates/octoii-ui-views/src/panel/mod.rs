@@ -3,6 +3,7 @@ mod state;
 use std::{collections::BTreeMap, sync::Arc};
 
 use octara::prelude::*;
+use octara::runtime::task::WorkPriority;
 use octara_headless::{
     Sortable, TabsState,
     nav::tabs::{Activation, Orientation},
@@ -13,7 +14,7 @@ use octara_kit::{
 };
 use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
-use octoii_ui_core::{App, design::tokens::PANEL_TOOLBAR_HEIGHT, state::ChromePadding};
+use octoii_ui_core::{App, design::tokens::HEADER_HEIGHT, state::ChromePadding};
 use serde::{Deserialize, Serialize};
 
 use crate::{provide_prose, views};
@@ -22,6 +23,7 @@ pub(crate) use state::open_target;
 pub use state::{
     BUILTIN_TABS, PanelState, TabKey, active_context, open_changes, open_peek, open_tab, open_view,
 };
+pub(crate) use state::{DiffLayout, DiffNote};
 use state::{Tab, TerminalPresentation, close_tab, focus, selected};
 
 // Octara's persisted value tag includes this record's module path.
@@ -69,6 +71,7 @@ pub fn durable_views(
 
 pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
     let panel = PanelState::from_context(b);
+    let drawer_thread = drawer_thread(b, app);
     let toolbar_edges = b.memo(move |r| {
         let mut chrome = r.get(app.layout.chrome_padding);
         if !r.get(app.layout.compact)
@@ -80,21 +83,18 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
     });
     col()
         .test_id("right-panel")
-        .label("Right panel")
+        .label("Workbench drawer")
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
-        .style_with(move |r, style| match r.get(app.appearance.material) {
-            WindowMaterial::Opaque => style.material(MaterialToken::Surface),
-            WindowMaterial::Vibrancy(_) => style.glass_regular(),
-        })
+        .material(MaterialToken::Surface)
         .on_command("navigation.back", move |w| {
-            if w.get(app.layout.compact) {
-                w.set(app.layout.panel_open, false);
+            if w.get(app.layout.compact) && w.get(app.layout.panel_open) {
+                close_panel(w, app);
             }
         })
         .child(keyed(
-            move |r| r.get(app.layout.current).unwrap_or_default(),
+            move |r| r.get(drawer_thread).unwrap_or_default(),
             move |b, thread| {
                 if thread.is_empty() {
                     row()
@@ -105,11 +105,48 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
                         })
                         .child(views::status("Select a thread to open its views."))
                 } else {
-                    provide_prose(b, app, thread);
                     thread_panel(b, app, panel, thread.clone(), toolbar_edges)
                 }
             },
         ))
+}
+
+fn drawer_thread(b: &mut BuildCx<'_>, app: App) -> ReadSignal<Option<String>> {
+    let prepared = b.sample(app.layout.current);
+    let prepared = b.signal(prepared);
+    b.watch(
+        move |r| (r.get(app.layout.current), r.get(app.layout.panel_open)),
+        move |w, (thread, open), _| {
+            if *open {
+                w.set_if_changed(prepared, thread.clone());
+            } else if w.get(prepared) != *thread {
+                let thread = thread.clone();
+                w.spawn_at(
+                    WorkPriority::P2,
+                    "Prepare workbench drawer",
+                    move |task| async move {
+                        task.write(move |w| {
+                            if w.get(app.layout.current) == thread {
+                                w.set_if_changed(prepared, thread);
+                            }
+                        });
+                    },
+                );
+            }
+        },
+    );
+    b.memo(move |r| {
+        if r.get(app.layout.panel_open) {
+            r.get(app.layout.current)
+        } else {
+            r.get(prepared)
+        }
+    })
+}
+
+fn close_panel(w: &mut WriteCx<'_>, app: App) {
+    w.set(app.layout.panel_open, false);
+    w.request_command_after_commit("workbench.focus-conversation");
 }
 
 fn sortable_tabs(
@@ -178,6 +215,14 @@ fn thread_panel(
     );
     let control = TabsState::new(b, selection, Activation::Automatic, Orientation::Horizontal);
     let open = b.signal(false);
+    b.watch(
+        move |r| r.get(app.layout.panel_open),
+        move |w, visible, _| {
+            if !*visible {
+                w.set_if_changed(open, false);
+            }
+        },
+    );
     let popup = PopoverState::new(b, open);
     let compact = app.layout.compact;
     let strip_thread = thread.clone();
@@ -188,6 +233,11 @@ fn thread_panel(
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
+        .on_command("workbench.focus-active-pane", move |w| {
+            if let Some(key) = w.get(active) {
+                w.focus(&format!("panel-body-{key}"));
+            }
+        })
         .child(
             row()
                 .test_id("panel-toolbar")
@@ -199,7 +249,7 @@ fn thread_panel(
                     style
                         .pl(8.0 + chrome.left)
                         .pr(8.0 + chrome.right)
-                        .min_h(PANEL_TOOLBAR_HEIGHT.max(chrome.bottom))
+                        .min_h(HEADER_HEIGHT.max(chrome.bottom))
                 })
                 .shrink(0.0)
                 .child(show(
@@ -208,7 +258,7 @@ fn thread_panel(
                         icon_button(icons::ARROW_LEFT)
                             .label("Back")
                             .test_id("panel-back")
-                            .on_press(move |w| w.set(app.layout.panel_open, false))
+                            .on_press(move |w| close_panel(w, app))
                     },
                 ))
                 .child(
@@ -265,7 +315,7 @@ fn thread_panel(
                             .label("Hide panel")
                             .test_id("panel-hide")
                             .tooltip("Hide panel (⌘\\)")
-                            .on_press(move |w| w.set(app.layout.panel_open, false))
+                            .on_press(move |w| close_panel(w, app))
                     },
                 )),
         )
@@ -287,10 +337,23 @@ fn thread_panel(
                             .min_h(0)
                             .min_w(0)
                             .contain_content()
-                            .test_id(format!("panel-body-{key}"))
                             .child(show(
-                                move |r| control.is_selected(r, &visible),
-                                move |b| views::render(b, app, &thread, &content),
+                                move |r| {
+                                    r.get(app.layout.panel_open) && control.is_selected(r, &visible)
+                                },
+                                move |b| {
+                                    provide_prose(b, app, &thread);
+                                    col()
+                                        .test_id(format!("panel-body-{content}"))
+                                        .role(Role::Group)
+                                        .label("Active workbench view")
+                                        .focusable()
+                                        .tab_index(-1)
+                                        .size(rel(1.0))
+                                        .min_w(0)
+                                        .min_h(0)
+                                        .child(views::render(b, app, &thread, &content))
+                                },
                             )),
                         key.clone(),
                     )

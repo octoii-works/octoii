@@ -35,6 +35,28 @@ pub enum Attention {
 }
 
 impl Attention {
+    pub fn derive(status: Option<ThreadStatus>, projected: Option<&ThreadProjection>) -> Self {
+        if status == Some(ThreadStatus::WaitingApproval)
+            || projected.is_some_and(|thread| {
+                thread.pending_approval.is_some() || thread.phase == AgentPhase::WaitingApproval
+            })
+        {
+            Self::NeedsYou
+        } else if status == Some(ThreadStatus::Running)
+            || projected.is_some_and(|thread| {
+                matches!(
+                    thread.phase,
+                    AgentPhase::RunningLlm | AgentPhase::RunningTools
+                ) || !thread.queued_messages.is_empty()
+                    || !thread.pending_inbox_messages.is_empty()
+            })
+        {
+            Self::Running
+        } else {
+            Self::Settled
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Running => "Running",
@@ -316,25 +338,7 @@ impl Bridge {
         let status = r.with_row(self.summaries, &id.to_owned(), |row| {
             row.map(|summary| summary.status)
         });
-        if status == Some(ThreadStatus::WaitingApproval)
-            || projected.as_ref().is_some_and(|thread| {
-                thread.pending_approval.is_some() || thread.phase == AgentPhase::WaitingApproval
-            })
-        {
-            Attention::NeedsYou
-        } else if status == Some(ThreadStatus::Running)
-            || projected.as_ref().is_some_and(|thread| {
-                matches!(
-                    thread.phase,
-                    AgentPhase::RunningLlm | AgentPhase::RunningTools
-                ) || !thread.queued_messages.is_empty()
-                    || !thread.pending_inbox_messages.is_empty()
-            })
-        {
-            Attention::Running
-        } else {
-            Attention::Settled
-        }
+        Attention::derive(status, projected.as_deref())
     }
 
     pub fn workspace(&self, r: &mut ReadCx<'_>, id: &str) -> Option<WorkspaceSpec> {

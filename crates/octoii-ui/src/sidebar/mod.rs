@@ -1,12 +1,17 @@
+mod advisories;
 mod footer;
 mod list;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
+};
 
 use octara::model::paint::IconShape;
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, icon_button, popover, search_field};
+use octara_kit::{PopupOptions, button, icon_button, popover, search_field};
 use octoii_client::reactive::CatalogProjection;
 use octoii_core::catalog::ThreadSummary;
 
@@ -15,32 +20,55 @@ use crate::{
     bridge::thread_title_text,
     design::{
         controls::{nav_row, quiet_text},
-        tokens::{HEADER_HEIGHT, SPACE_2},
+        tokens::{APP_RAIL_WIDTH, SPACE_2},
+        workbench::{ActionGlyph, StatusGlyph, TINT},
     },
-    theme::SIDEBAR,
 };
 
+pub(crate) use footer::app_rail;
+
 static CHROME: CompiledStyle = CompiledStyle::new(
-    [
-        CompiledStyle::fingerprint("octoii sidebar geometry"),
-        CompiledStyle::fingerprint("octoii sidebar material"),
-        0,
-    ],
+    [CompiledStyle::fingerprint("octoii sidebar geometry"), 0, 0],
     &[
         StyleProp::PaddingLeft(sp(2.0)),
         StyleProp::PaddingRight(sp(2.0)),
     ],
-    &[StyleProp::Material(MaterialToken::GlassChrome)],
+    &[],
     &[],
     &[],
 );
 
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarState {
+    query: Signal<String>,
+    filter: Signal<ProjectFilter>,
+    expanded: Signal<HashMap<list::projection::RowKey, bool>>,
+    extent: ExtentCache<list::projection::RowKey>,
+}
+
+impl SidebarState {
+    pub(crate) fn new(b: &mut BuildCx<'_>) -> Self {
+        Self {
+            query: b.signal(String::new()),
+            filter: b.signal(ProjectFilter::All),
+            expanded: b.signal(HashMap::new()),
+            extent: ExtentCache::new(b),
+        }
+    }
+
+    fn reset(self, w: &mut WriteCx<'_>) {
+        w.set_if_changed(self.query, String::new());
+        w.set_if_changed(self.filter, ProjectFilter::All);
+    }
+}
+
 #[ui]
 pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
-    let query = b.signal(String::new());
-    let filter = b.signal(ProjectFilter::All);
+    let state = b
+        .context::<SidebarState>()
+        .expect("sidebar state provided by the shell");
     let projects = project_names(b, app.data.catalog);
-    let threads = list::threads(b, app, query, filter, projects);
+    let threads = list::threads(b, app, state, projects);
     let pending = b.memo(move |r| app.waiting_approval_count(r));
 
     col()
@@ -51,21 +79,15 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
         .h(rel(1.0))
         .min_h(0.0)
         .min_w(0.0)
-        .style_with(move |r, style| {
-            if matches!(r.get(app.appearance.material), WindowMaterial::Opaque) {
-                style.material(MaterialToken::Solid).bg(SIDEBAR)
-            } else {
-                style.glass_chrome()
-            }
-        })
         .text_color(ColorToken::Text)
         .child((
             brand(app),
             waiting_chip(app, pending),
-            toolbar(b, app, query, filter, projects),
-            active_filter(filter, projects),
+            toolbar(b, app, state.query, state.filter, projects),
+            active_filter(state, projects),
             threads,
-            footer::footer(b, app),
+            advisories::notices(b, app),
+            footer::footer(app),
         ))
 }
 
@@ -90,11 +112,9 @@ impl ProjectFilter {
     fn label(&self, r: &mut ReadCx<'_>, projects: ReadSignal<ProjectNames>) -> String {
         match self {
             Self::All => "All projects".into(),
-            Self::Workspace(id) => r.with(projects, |projects| {
-                projects
-                    .get(id)
-                    .map_or_else(|| id.clone(), |project| project.label.clone())
-            }),
+            Self::Workspace(id) => {
+                r.with(projects, |projects| projects.get(id).unwrap_or(id).clone())
+            }
             Self::Unassigned => "No project".into(),
         }
     }
@@ -108,13 +128,7 @@ impl ProjectFilter {
     }
 }
 
-#[derive(PartialEq)]
-struct ProjectName {
-    id: String,
-    label: String,
-}
-
-type ProjectNames = BTreeMap<String, ProjectName>;
+type ProjectNames = BTreeMap<String, String>;
 
 fn project_names(
     b: &mut BuildCx<'_>,
@@ -125,20 +139,13 @@ fn project_names(
             catalog
                 .workspaces
                 .iter()
-                .map(|(key, workspace)| {
-                    (
-                        key.clone(),
-                        ProjectName {
-                            id: workspace.id.clone(),
-                            label: workspace.name.clone(),
-                        },
-                    )
-                })
+                .map(|(id, workspace)| (id.clone(), workspace.name.clone()))
                 .collect()
         })
     })
 }
 
+#[ui]
 fn toolbar(
     b: &mut BuildCx<'_>,
     app: App,
@@ -197,13 +204,8 @@ fn project_filter(
     let options = b.derive_list(move |r| {
         let mut options = r.with(projects, |projects| {
             projects
-                .values()
-                .map(|project| {
-                    (
-                        ProjectFilter::Workspace(project.id.clone()),
-                        project.label.clone(),
-                    )
-                })
+                .iter()
+                .map(|(id, label)| (ProjectFilter::Workspace(id.clone()), label.clone()))
                 .collect::<Vec<_>>()
         });
         options.sort_by(|(_, left), (_, right)| left.cmp(right));
@@ -253,9 +255,13 @@ fn project_filter(
         .build(b)
 }
 
-fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectNames>) -> View {
+fn active_filter(state: SidebarState, projects: ReadSignal<ProjectNames>) -> View {
+    let filter = state.filter;
     show(
-        move |r| r.get(filter) != ProjectFilter::All,
+        move |r| {
+            r.with(filter, |filter| *filter != ProjectFilter::All)
+                || r.with(state.query, |query| !query.is_empty())
+        },
         move |_| {
             row()
                 .test_id("sidebar-filter-active")
@@ -266,22 +272,32 @@ fn active_filter(filter: Signal<ProjectFilter>, projects: ReadSignal<ProjectName
                 .bg(ColorToken::SurfaceSelected)
                 .child(metadata_icon(icons::FOLDER_OPEN))
                 .child(
-                    quiet_text(move |r: &mut ReadCx<'_>| r.get(filter).label(r, projects))
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .text_overflow(TextOverflow::Ellipsis),
+                    quiet_text(move |r: &mut ReadCx<'_>| {
+                        let filter = r.get(filter);
+                        if filter == ProjectFilter::All {
+                            let query = r.get(state.query);
+                            return format!("Search: {query}");
+                        }
+                        filter.label(r, projects)
+                    })
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(
-                    icon_button(icons::X)
-                        .label("Clear project filter")
+                    button("Reset")
+                        .sm()
+                        .ghost()
                         .build()
                         .test_id("sidebar-filter-clear")
-                        .on_press(move |w| w.set(filter, ProjectFilter::All)),
+                        .label("Reset sidebar filters and search")
+                        .on_press(move |w| state.reset(w)),
                 )
         },
     )
 }
 
+#[ui]
 fn brand(app: App) -> El {
     row()
         .test_id("sidebar-header")
@@ -289,9 +305,14 @@ fn brand(app: App) -> El {
         .shrink(0.0)
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
-            style
-                .h(HEADER_HEIGHT.max(chrome.bottom))
-                .pl(SPACE_2 + chrome.left)
+            let leading = if r.get(app.layout.compact) {
+                0.0
+            } else if chrome.left > 0.0 {
+                chrome.left.max(80.0) - APP_RAIL_WIDTH
+            } else {
+                0.0
+            };
+            style.h(36.0_f32.max(chrome.bottom)).pl(SPACE_2 + leading)
         })
         .align(AlignItems::Center)
         .gap(SPACE_2)
@@ -304,7 +325,7 @@ fn brand(app: App) -> El {
                 .grow(1.0),
         )
         .child(
-            icon_button(icons::PANEL_LEFT)
+            icon_button(ActionGlyph::Sidebar.icon())
                 .label("Hide sidebar")
                 .build()
                 .test_id("sidebar-collapse")
@@ -346,7 +367,11 @@ fn waiting_chip(app: App, pending: ReadSignal<usize>) -> View {
                 row()
                     .align(AlignItems::Center)
                     .gap(SPACE_2)
-                    .child(dot(ColorToken::Warning))
+                    .child(
+                        icon(StatusGlyph::NeedsYou.icon().into())
+                            .size(12.0)
+                            .a11y_hidden(),
+                    )
                     .child(text(move |r: &mut ReadCx<'_>| {
                         format!("{} waiting", r.get(pending))
                     }))
@@ -393,6 +418,7 @@ fn project_badge(project: ReadSignal<String>) -> El {
     )
 }
 
+#[ui]
 fn project_badge_box(content: El) -> El {
     row()
         .size(16.0)
@@ -400,8 +426,8 @@ fn project_badge_box(content: El) -> El {
         .rounded(4.0)
         .align(AlignItems::Center)
         .justify(JustifyContent::Center)
-        .bg(ColorToken::Success.alpha(0.14))
-        .text_color(ColorToken::Success)
+        .bg(TINT)
+        .text_color(ColorToken::TextMuted)
         .a11y_hidden()
         .child(content)
 }

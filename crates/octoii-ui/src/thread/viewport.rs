@@ -2,11 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use octara::{
     model::identity::LogicalGroupKey,
+    model::scroll::ScrollAnchorPolicy,
     prelude::*,
     runtime::{ScopedState, graph::delta::Changes},
 };
@@ -17,7 +18,7 @@ use octoii_core::{agent::ThreadEvent, stream::AssistantItemId};
 use octoii_ui_core::live::ThreadLiveHub;
 
 use super::{
-    TRANSCRIPT, bottom_pill, details, inbox, message, transcript_width, turn_changes,
+    TRANSCRIPT, bottom_pill, details, inbox, message, turn_changes,
     work::{Entry, EntryKey, History, ProvisionalReply, TimelineRow},
 };
 use crate::{
@@ -31,9 +32,34 @@ use crate::{
 
 const PREFETCH_BLOCKS: usize = 12;
 const HISTORY_LEAD: f32 = 480.0;
+const FOLLOW_THRESHOLD: f32 = 4.0;
 type Entries = StateList<EntryKey, TimelineRow>;
 
 pub(super) type BlockKey = (EntryKey, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewportAnchor {
+    FollowScroll,
+    HoldRow,
+    Prompt(u64),
+}
+
+#[derive(Clone, Copy)]
+struct AnchorMode(Signal<ViewportAnchor>);
+
+pub(super) fn anchored_disclosure(b: &mut BuildCx<'_>) -> Binding<bool> {
+    let open = b.signal(false);
+    let anchor = b.context::<AnchorMode>();
+    b.binding(
+        move |r| r.get(open),
+        move |w, expanded| {
+            if let Some(AnchorMode(anchor)) = anchor {
+                w.set_if_changed(anchor, ViewportAnchor::HoldRow);
+            }
+            w.set_if_changed(open, expanded);
+        },
+    )
+}
 
 /// Extents are keyed by thread as well as block. Alternating cache handles let the outgoing
 /// list save its last anchor at cleanup without overwriting the incoming list's restore point.
@@ -126,16 +152,26 @@ pub(super) fn build(
         .expect("reply selection");
     let scroll = b.signal(ScrollState::default());
     let viewport = b.signal(None::<LayoutBox>);
+    let viewport_end = b.signal(None::<LayoutBox>);
     let tail = b.signal(None::<LayoutBox>);
     let trim_enabled = b.signal(false);
-    let following = b.memo(move |r| match (r.get(viewport), r.get(tail)) {
-        (Some(port), Some(end)) => end.rect.bottom() - r.get(scroll).offset.y <= port.rect.h + 1.0,
+    let anchor = b.signal(ViewportAnchor::FollowScroll);
+    b.provide(AnchorMode(anchor));
+    let following = b.memo(move |r| match (r.get(viewport_end), r.get(tail)) {
+        (Some(port), Some(end)) => end.rect.y <= port.rect.y + FOLLOW_THRESHOLD,
         _ => false,
     });
-    let away = b.memo(move |r| match (r.get(viewport), r.get(tail)) {
-        (Some(port), Some(end)) => end.rect.bottom() - r.get(scroll).offset.y > port.rect.h + 32.0,
-        (Some(_), None) => r.get(scroll).offset.y > 0.0 || r.get(projection).0.is_some(),
-        _ => false,
+    b.watch(
+        move |r| (r.get(scroll).offset.y, r.get(following)),
+        move |w, &(offset, at_end), previous| {
+            if at_end && previous.is_some_and(|(old, _)| *old < offset) {
+                w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
+            }
+        },
+    );
+    let away = b.memo(move |r| {
+        r.get(viewport).is_some()
+            && (r.get(anchor) != ViewportAnchor::FollowScroll || !r.get(following))
     });
     selection.clear_on_scroll(b, id, scroll);
     paginate(b, app, &thread, projection, scroll);
@@ -145,6 +181,7 @@ pub(super) fn build(
     let theme = b.sample(app.appearance.prose_theme).theme;
     let documents = DocumentPrefetch::for_build(b, theme, crate::prose::parse_options());
     let announcement = b.signal(String::new());
+    let prompts = b.signal(Arc::new(Vec::new()));
     let footer = EntryKey::new(&thread, Entry::Footer);
     let entries = b.list_from([(footer, TimelineRow::Footer)]);
     sync_transcript(
@@ -154,20 +191,33 @@ pub(super) fn build(
         projection,
         entries,
         &documents,
-        announcement,
+        TranscriptFeedback {
+            announcement,
+            prompts,
+        },
     );
     let rows = entries
         .read_only()
         .flat_map(b, move |row| project(row, &documents));
     let live_thread = thread.clone();
     let streaming = b.memo(move |r| live.owns(r, &live_thread) && r.get(live.has_live));
+    let measure = b.memo(move |r| app.reading_measure(r, READING_MAX_WIDTH));
+    let estimate_measure = b.sample(measure);
+    let gutter = b.memo(move |r| {
+        let Some(viewport) = r.get(viewport) else {
+            return SPACE_6;
+        };
+        ((viewport.rect.w - r.get(measure)) * 0.5).max(SPACE_6)
+    });
     let row_thread = thread.clone();
+    // Virtualization already bounds visible work to individual blocks. Mount
+    // those blocks immediately and let Octara budget only offscreen prefetch.
     let options = VirtualOptions {
         estimated_row_height: 44.0,
         ..VirtualOptions::default()
     }
     .extent_cache(cache)
-    .measure_height(|key, row, _| estimate(key, row))
+    .measure_height(move |_, row, width| estimate(row, width, estimate_measure))
     .row_label(|(source, part)| format!("{:?}/{part}", source.entry))
     .logical_group(|(source, _)| {
         LogicalGroupKey(match source.entry {
@@ -178,12 +228,8 @@ pub(super) fn build(
         })
     })
     .markdown_copy()
-    .on_prefetch(move |b, hint| prefetch(b, app, rows, viewport, &hint.keys))
-    .placeholder(|b, key, row| {
-        let height = b.read(|r| r.try_with(row, |row| estimate(key, row)).unwrap_or(44.0));
-        el().min_h(height).select_none().a11y_hidden()
-    });
-    let transcript = col()
+    .on_prefetch(move |b, hint| prefetch(b, app, rows, viewport, &hint.keys));
+    let transcript = observe_bottom(col(), viewport_end)
         .test_id(TRANSCRIPT)
         .id(TRANSCRIPT)
         .label("Transcript")
@@ -193,11 +239,20 @@ pub(super) fn build(
         .min_w(0.0)
         .material(MaterialToken::Solid)
         .overflow_y(Overflow::Scroll)
-        .scroll_policy(ScrollPolicy {
-            axes: ScrollAxes::Y,
-            ..ScrollPolicy::default()
+        .style_with(move |r, style| {
+            style.scroll_policy(ScrollPolicy {
+                axes: ScrollAxes::Y,
+                anchor: match r.get(anchor) {
+                    ViewportAnchor::FollowScroll => ScrollAnchorPolicy::FollowTail {
+                        threshold_px: FOLLOW_THRESHOLD,
+                    },
+                    ViewportAnchor::HoldRow | ViewportAnchor::Prompt(_) => {
+                        ScrollAnchorPolicy::MaintainFirstVisible
+                    }
+                },
+                ..ScrollPolicy::default()
+            })
         })
-        .follow_tail()
         .contain_content()
         .scroll_dismisses_keyboard(ScrollDismissesKeyboard::Interactively)
         .observe_scroll_state(scroll)
@@ -208,16 +263,27 @@ pub(super) fn build(
             options,
             move |b, key, row| {
                 let body = match key.0.entry {
-                    Entry::Footer => {
-                        render_footer(b, app, &row_thread, projection).observe_geometry(tail)
-                    }
-                    Entry::LiveTools => message::live_tools(live),
+                    Entry::Footer => render_footer(b, app, &row_thread, projection),
+                    Entry::LiveTools => message::live_tools(b, live),
                     _ => message::entry(b, app, &row_thread, key, row),
                 };
-                transcript_width(body, app)
+                let row = body
+                    .w(rel(1.0))
+                    .style_with(move |r, style| style.px(r.get(gutter)));
+                if key.0.entry == Entry::Footer {
+                    observe_bottom(row, tail)
+                } else {
+                    row
+                }
             },
             |_, row| message::copy_text(row),
         ));
+    let ruler = prompt_ruler(thread, projection, prompts, cache, anchor);
+    let jump = move |w: &mut WriteCx<'_>| {
+        w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
+        w.set_if_changed(trim_enabled, true);
+        w.scroll_to_end(TRANSCRIPT);
+    };
     col()
         .position(Position::Relative)
         .grow(1.0)
@@ -225,6 +291,7 @@ pub(super) fn build(
         .min_w(0.0)
         .min_h(0.0)
         .child(crate::selection::copy_menu(b, transcript))
+        .child(ruler)
         .child(
             el().size(0.0)
                 .live(Live::Polite)
@@ -232,8 +299,267 @@ pub(super) fn build(
         )
         .child(show(
             move |r| r.get(away),
-            move |_| bottom_pill(app, streaming, trim_enabled),
+            move |_| bottom_pill(app, streaming, jump),
         ))
+}
+
+fn observe_bottom(element: El, bottom: Signal<Option<LayoutBox>>) -> El {
+    // Virtual slot measurements are local to the slot. A zero-size native
+    // anchor observes the projected position after the scroll transform.
+    element.overlay_part(
+        Placement::RIGHT.align(Align::End).margin(0.0).fit(false),
+        |_| true,
+        move |_| {
+            el().size(0.0)
+                .a11y_hidden()
+                .pointer_events_none()
+                .observe_geometry(bottom)
+        },
+    )
+}
+
+#[ui]
+fn prompt_ruler(
+    thread: Arc<str>,
+    projection: ReadSignal<SharedThread>,
+    prompts: Signal<Arc<Vec<u64>>>,
+    cache: ExtentCache<BlockKey>,
+    anchor: Signal<ViewportAnchor>,
+) -> El {
+    let marker_thread = thread.clone();
+    col()
+        .test_id("prompt-ruler")
+        .role(Role::Navigation)
+        .label("Prompt ruler")
+        .tooltip("Up or Down to jump between prompts")
+        .focusable()
+        .position(Position::Absolute)
+        .top(0.0)
+        .right(2.0)
+        .bottom(0.0)
+        .w(12.0)
+        .on_key(move |w, event| {
+            let step = match event.key {
+                Key::Up => PromptStep::Previous,
+                Key::Down => PromptStep::Next,
+                Key::Home => PromptStep::First,
+                Key::End => PromptStep::Last,
+                _ => return false,
+            };
+            let seq = w.read(|r| {
+                let current = if let ViewportAnchor::Prompt(seq) = r.get(anchor) {
+                    Some(seq)
+                } else {
+                    cache
+                        .position(r)
+                        .and_then(|position| match position.anchor {
+                            Some(AnchorState::Row { key: (key, _), .. }) => match key.entry {
+                                Entry::History(seq) => Some(seq),
+                                Entry::Assistant(id) => Some(id.0),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                };
+                r.with(prompts, |prompts| prompt_target(prompts, current, step))
+            });
+            if let Some(seq) = seq {
+                reveal_prompt(w, anchor, &thread, seq);
+            }
+            true
+        })
+        .child(
+            el().w(2.0)
+                .h(rel(1.0))
+                .align_self(AlignItems::End)
+                .bg(ColorToken::Text.alpha(0.08))
+                .a11y_hidden()
+                .pointer_events_none(),
+        )
+        .child(keyed_by(
+            "prompt-ruler-marks",
+            move |r| {
+                let bounds = r.with(projection, |projected| {
+                    let history = &projected.0.as_ref()?.events;
+                    Some((*history.first_key_value()?.0, *history.last_key_value()?.0))
+                });
+                (r.get(prompts), bounds)
+            },
+            move |_, (prompts, bounds)| {
+                let Some((first, last)) = *bounds else {
+                    return el();
+                };
+                col()
+                    .position(Position::Absolute)
+                    .top(5.0)
+                    .bottom(5.0)
+                    .left(0.0)
+                    .right(0.0)
+                    .children(prompts.iter().enumerate().map(|(index, &seq)| {
+                        let thread = marker_thread.clone();
+                        let position = seq.saturating_sub(first) as f32
+                            / last.saturating_sub(first).max(1) as f32;
+                        row()
+                            .test_id(format!("prompt-ruler-{seq}"))
+                            .label(format!("Jump to prompt {}", index + 1))
+                            .role(Role::Button)
+                            .tab_index(-1)
+                            .selected(move |r: &mut ReadCx<'_>| {
+                                r.get(anchor) == ViewportAnchor::Prompt(seq)
+                            })
+                            .position(Position::Absolute)
+                            .top(rel(position))
+                            .right(0.0)
+                            .w(12.0)
+                            .h(10.0)
+                            .align(AlignItems::Center)
+                            .justify(JustifyContent::End)
+                            .preserve_focus_on_press()
+                            .on_press(move |w| reveal_prompt(w, anchor, &thread, seq))
+                            .child(
+                                el().w(2.0)
+                                    .h(6.0)
+                                    .bg(move |r: &mut ReadCx<'_>| {
+                                        if r.get(anchor) == ViewportAnchor::Prompt(seq) {
+                                            ColorToken::Accent
+                                        } else {
+                                            ColorToken::TextMuted
+                                        }
+                                    })
+                                    .a11y_hidden(),
+                            )
+                    }))
+            },
+        ))
+}
+
+#[derive(Clone, Copy)]
+enum PromptStep {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+fn prompt_target(prompts: &[u64], current: Option<u64>, step: PromptStep) -> Option<u64> {
+    match step {
+        PromptStep::First => prompts.first(),
+        PromptStep::Last => prompts.last(),
+        PromptStep::Previous => match current {
+            Some(seq) => prompts.iter().rev().find(|&&prompt| prompt < seq),
+            None => prompts.last(),
+        },
+        PromptStep::Next => match current {
+            Some(seq) => prompts.iter().find(|&&prompt| prompt > seq),
+            None => prompts.first(),
+        },
+    }
+    .copied()
+}
+
+fn reveal_prompt(w: &mut WriteCx<'_>, anchor: Signal<ViewportAnchor>, thread: &Arc<str>, seq: u64) {
+    w.set_if_changed(anchor, ViewportAnchor::Prompt(seq));
+    w.reveal_row(
+        TRANSCRIPT,
+        (EntryKey::new(thread, Entry::History(seq)), 0_usize),
+    );
+}
+
+#[derive(Clone)]
+pub(super) struct MarkdownBlock {
+    extent: MarkdownExtent,
+    source: MarkdownSource,
+}
+
+#[derive(Clone)]
+enum MarkdownSource {
+    Streaming(Arc<CachedBlock>),
+    Finished(Arc<FinishedBlock>),
+}
+
+struct FinishedBlock {
+    document: Arc<CachedDocument>,
+    index: usize,
+    cached: OnceLock<Box<CachedBlock>>,
+}
+
+#[derive(Clone, Copy)]
+enum MarkdownExtent {
+    Paragraph(usize),
+    Fixed(f32),
+}
+
+impl MarkdownExtent {
+    fn new(kind: &Kind) -> Self {
+        match kind {
+            Kind::Heading(..) => Self::Fixed(34.0),
+            Kind::Paragraph(inline) => Self::Paragraph(inline.text.chars().count()),
+            Kind::Code { text, .. } => {
+                Self::Fixed(text.lines().count().max(1) as f32 * 18.0 + 43.0)
+            }
+            Kind::Table { rows, .. } => Self::Fixed((rows.len() + 1) as f32 * 34.0 + 14.0),
+            Kind::Directive { .. } => Self::Fixed(44.0),
+            _ => Self::Fixed(64.0),
+        }
+    }
+}
+
+impl MarkdownBlock {
+    fn finished(document: &Arc<CachedDocument>, index: usize) -> Self {
+        Self {
+            extent: MarkdownExtent::new(&document.blocks()[index].kind),
+            source: MarkdownSource::Finished(Arc::new(FinishedBlock {
+                document: Arc::clone(document),
+                index,
+                cached: OnceLock::new(),
+            })),
+        }
+    }
+
+    fn streaming(block: CachedBlock) -> Self {
+        Self {
+            extent: MarkdownExtent::new(&block.ast().kind),
+            // A stable streaming block should release the rest of its document revision.
+            source: MarkdownSource::Streaming(Arc::new(block)),
+        }
+    }
+
+    pub(super) fn resolve(&self) -> &CachedBlock {
+        match &self.source {
+            MarkdownSource::Streaming(block) => block,
+            MarkdownSource::Finished(block) => block.cached.get_or_init(|| {
+                // Defer materializing source slices and overlays until a block is needed.
+                Box::new(
+                    block
+                        .document
+                        .block(block.index)
+                        .expect("projected Markdown block"),
+                )
+            }),
+        }
+    }
+
+    fn height(&self, width: f32) -> f32 {
+        match self.extent {
+            MarkdownExtent::Paragraph(characters) => {
+                let columns = (width / 8.0).max(1.0) as usize;
+                20.0 * characters.div_ceil(columns).max(1) as f32 + 8.0
+            }
+            MarkdownExtent::Fixed(height) => height,
+        }
+    }
+}
+
+impl PartialEq for MarkdownBlock {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.source, &other.source) {
+            (MarkdownSource::Streaming(a), MarkdownSource::Streaming(b)) if Arc::ptr_eq(a, b) => {
+                true
+            }
+            (MarkdownSource::Finished(a), MarkdownSource::Finished(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.resolve() == other.resolve(),
+        }
+    }
 }
 
 fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, TimelineRow)> {
@@ -242,7 +568,7 @@ fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, Timelin
             let ThreadEvent::AssistantTurn(reply) = event.0.as_ref() else {
                 unreachable!("assistant row has an assistant event");
             };
-            let document = profile.document(&reply.text);
+            let document = Arc::new(profile.document(&reply.text));
             let reasoning = reply
                 .reasoning
                 .as_deref()
@@ -251,15 +577,12 @@ fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, Timelin
             reply_rows(
                 Some(*sequence),
                 reasoning,
-                document.blocks().len(),
-                |index| document.block(index),
+                (0..document.blocks().len()).map(|index| MarkdownBlock::finished(&document, index)),
             )
         }
         TimelineRow::Provisional(reply) => {
             let reasoning = (!reply.reasoning.is_empty()).then(|| Arc::clone(&reply.reasoning));
-            reply_rows(None, reasoning, reply.blocks.len(), |index| {
-                reply.blocks.get(index).cloned()
-            })
+            reply_rows(None, reasoning, reply.blocks.iter().cloned())
         }
         _ => vec![(0, row.clone())],
     }
@@ -268,9 +591,9 @@ fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, Timelin
 fn reply_rows(
     sequence: Option<u64>,
     reasoning: Option<Arc<str>>,
-    count: usize,
-    block: impl Fn(usize) -> Option<CachedBlock>,
+    blocks: impl ExactSizeIterator<Item = MarkdownBlock>,
 ) -> Vec<(usize, TimelineRow)> {
+    let count = blocks.len();
     let mut rows = Vec::with_capacity(count + usize::from(reasoning.is_some()));
     if let Some(text) = reasoning {
         rows.push((
@@ -282,11 +605,22 @@ fn reply_rows(
             },
         ));
     }
-    rows.extend((0..count).filter_map(|index| {
-        let block = block(index)?;
-        Some((index + 1, TimelineRow::Markdown { block, sequence }))
+    rows.extend(blocks.enumerate().map(|(index, block)| {
+        (
+            index + 1,
+            TimelineRow::Markdown {
+                sequence,
+                block,
+                last: index + 1 == count,
+            },
+        )
     }));
     rows
+}
+
+struct TranscriptFeedback {
+    announcement: Signal<String>,
+    prompts: Signal<Arc<Vec<u64>>>,
 }
 
 fn sync_transcript(
@@ -296,7 +630,10 @@ fn sync_transcript(
     projection: ReadSignal<SharedThread>,
     entries: Entries,
     profile: &DocumentPrefetch,
-    announcement: Signal<String>,
+    TranscriptFeedback {
+        announcement,
+        prompts,
+    }: TranscriptFeedback,
 ) {
     let mut history = History::default();
     let mut held = BTreeSet::new();
@@ -318,7 +655,12 @@ fn sync_transcript(
             (events, committed, activity, tools)
         },
         move |w, (events, committed, activity, tools), previous| {
+            let prior_prompts = history.prompts();
             history.sync(w, entries, &thread, events.as_ref());
+            let next_prompts = history.prompts();
+            if !Arc::ptr_eq(&prior_prompts, &next_prompts) {
+                w.set(prompts, next_prompts);
+            }
             retire_unsettled(w, entries, &thread, &mut held, *committed);
 
             if let Some((id, text, reasoning)) = *activity {
@@ -358,7 +700,7 @@ fn sync_transcript(
                     && start + added.len() > previous_count
                     && let Some(block) = added.len().checked_sub(2).and_then(|index| added.get(index))
                 {
-                    w.set_if_changed(announcement, block.row_text().text);
+                    w.set_if_changed(announcement, block.resolve().row_text().text);
                 }
                 if patch.is_some() || reasoning.is_some() {
                     if held.insert(id) {
@@ -421,7 +763,7 @@ fn retire_unsettled(
 
 fn update_provisional(
     reply: &mut ProvisionalReply,
-    patch: Option<(usize, Vec<CachedBlock>)>,
+    patch: Option<(usize, Vec<MarkdownBlock>)>,
     reasoning: Option<Arc<str>>,
 ) {
     if let Some((start, blocks)) = patch {
@@ -460,7 +802,7 @@ impl StreamingBlocks {
         source: &str,
         appended: bool,
         previous_count: usize,
-    ) -> Option<(usize, Vec<CachedBlock>)> {
+    ) -> Option<(usize, Vec<MarkdownBlock>)> {
         let previous = self
             .rendered
             .as_ref()
@@ -493,7 +835,7 @@ impl StreamingBlocks {
             0
         };
         let blocks = (start..count)
-            .filter_map(|index| document.block(index))
+            .filter_map(|index| document.block(index).map(MarkdownBlock::streaming))
             .collect();
         self.rendered = Some((item, document));
         Some((start, blocks))
@@ -665,19 +1007,18 @@ fn render_footer(
         .child(now)
 }
 
-fn estimate(_: &BlockKey, row: &TimelineRow) -> f32 {
+fn estimate(row: &TimelineRow, viewport_width: f32, measure: f32) -> f32 {
     match row {
-        TimelineRow::Markdown { block, .. } => match &block.ast().kind {
-            Kind::Heading(..) => 34.0,
-            Kind::Paragraph(inline) => {
-                20.0 * (inline.text.chars().count().div_ceil(88).max(1) as f32) + 8.0
-            }
-            Kind::Code { text, .. } => text.lines().count().max(1) as f32 * 18.0 + 43.0,
-            Kind::Table { rows, .. } => (rows.len() + 1) as f32 * 34.0 + 14.0,
-            Kind::Directive { .. } => 44.0,
-            _ => 64.0,
-        },
-        TimelineRow::Event(_) => 62.0,
+        TimelineRow::Markdown { block, last, .. } => {
+            let width = (viewport_width - 2.0 * SPACE_6).min(measure);
+            block.height(width) + if *last { message::ACTION_HEIGHT } else { 0.0 }
+        }
+        TimelineRow::Event(event)
+            if matches!(event.0.as_ref(), ThreadEvent::UserMessage { .. }) =>
+        {
+            62.0 + message::ACTION_HEIGHT
+        }
+        TimelineRow::Event(_) => 42.0,
         TimelineRow::Work(_) | TimelineRow::Thought { .. } | TimelineRow::LiveTools => 42.0,
         TimelineRow::Assistant { .. } | TimelineRow::Provisional(_) => {
             unreachable!("only projected rows are virtualized")
@@ -709,15 +1050,11 @@ fn prefetch(
     let markdown_theme = b.sample(app.appearance.prose_theme).theme;
     let width = b.read(|r| {
         r.get(viewport).map(|port| {
-            let width = if r.get(app.appearance.theme.full_width_pages()) {
-                port.rect.w
-            } else {
-                port.rect.w.min(READING_MAX_WIDTH)
-            };
-            (width - 2.0 * SPACE_6).max(0.0)
+            let limit = app.reading_measure(r, READING_MAX_WIDTH);
+            (port.rect.w - 2.0 * SPACE_6).clamp(0.0, limit)
         })
     });
-    let blocks: Vec<CachedBlock> = b.read(|r| {
+    let blocks: Vec<MarkdownBlock> = b.read(|r| {
         keys.iter()
             .take(PREFETCH_BLOCKS)
             .filter_map(|key| {
@@ -732,7 +1069,7 @@ fn prefetch(
         b.spawn("Prefetch transcript text", move |task| async move {
             task.background(move || {
                 for block in blocks {
-                    let block = block.with_theme(&markdown_theme);
+                    let block = block.resolve().clone().with_theme(&markdown_theme);
                     block.warm_highlights();
                     for text in block.text_descriptions() {
                         shaper.pre_shape(&text.request(base, &theme, width));
@@ -769,6 +1106,44 @@ mod tests {
     }
 
     #[test]
+    fn history_estimates_do_not_materialize_markdown_rows() {
+        let profile = DocumentPrefetch::new(
+            octara_markdown::DocumentCache::default(),
+            MarkdownTheme::default(),
+            crate::prose::parse_options(),
+        );
+        let reply = LlmResponse {
+            text: "見👋β\n\n```text\none\ntwo\n```\n".into(),
+            ..Default::default()
+        };
+        let rows = project(
+            &TimelineRow::Assistant {
+                sequence: 1,
+                event: EventRow(Arc::new(ThreadEvent::AssistantTurn(reply))),
+            },
+            &profile,
+        );
+        let [
+            (_, TimelineRow::Markdown { block: first, .. }),
+            (_, TimelineRow::Markdown { block: second, .. }),
+        ] = rows.as_slice()
+        else {
+            panic!("expected a paragraph and a code block");
+        };
+        assert_eq!(first.height(16.0), 48.0);
+        assert_eq!(first.height(24.0), 28.0);
+        assert_eq!(second.height(16.0), 79.0);
+        for block in [first, second] {
+            let MarkdownSource::Finished(block) = &block.source else {
+                panic!("expected a finished block");
+            };
+            assert!(block.cached.get().is_none());
+        }
+        assert_eq!(first.resolve().source_segment(), "見👋β\n\n");
+        assert!(std::ptr::eq(first.resolve(), first.clone().resolve()));
+    }
+
+    #[test]
     fn a_replayed_prefix_keeps_previously_rendered_markdown_blocks() {
         let profile = DocumentPrefetch::new(
             octara_markdown::DocumentCache::default(),
@@ -785,7 +1160,7 @@ mod tests {
             .unwrap();
         assert_eq!(start, 0);
         assert_eq!(replayed.len(), 2);
-        assert_eq!(replayed[1].source_segment(), "Second, continued");
+        assert_eq!(replayed[1].resolve().source_segment(), "Second, continued");
     }
 
     #[test]
@@ -804,7 +1179,7 @@ mod tests {
                 );
                 let document = profile.document("Answer…\n\nAnother paragraph.");
                 let blocks = (0..document.blocks().len())
-                    .filter_map(|index| document.block(index))
+                    .filter_map(|index| document.block(index).map(MarkdownBlock::streaming))
                     .collect();
                 let reply = ProvisionalReply {
                     blocks,
@@ -973,7 +1348,9 @@ mod tests {
                         options,
                         |b, (entry, part), row| {
                             markdown_block(b, move |r| match r.try_get(row) {
-                                Some(TimelineRow::Markdown { block, .. }) => Some(block),
+                                Some(TimelineRow::Markdown { block, .. }) => {
+                                    Some(block.resolve().clone())
+                                }
                                 _ => None,
                             })
                             .h(25.0)

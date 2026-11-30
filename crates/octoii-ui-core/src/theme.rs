@@ -5,10 +5,12 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use octara::model::theme::TerminalBorder;
 use octara::prelude::{
-    BoxShadow, Breakpoint, Color, ColorScheme, ColorToken, Curve, Density, FontSizeToken, Motion,
-    MotionToken, OklchColor, RadiusToken, ShadowToken, Spring, Store, TextScale, Theme, ThemePack,
-    ThemePatch, ThemeTokenOverlay, VibrancyMaterial, WindowMaterial, oklch, rgb,
+    Breakpoint, Color, ColorScheme, ColorToken, Curve, Density, FontSizeToken, MaterialStyle,
+    MaterialToken, Motion, MotionToken, OklchColor, RadiusToken, ShadowToken, Spring, Store,
+    TextScale, Theme, ThemePack, ThemePatch, ThemeTokenOverlay, VibrancyMaterial, WindowMaterial,
+    oklch, rgb,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -22,19 +24,35 @@ pub const MIN_FONT_SIZE: u16 = 8;
 pub const MAX_FONT_SIZE: u16 = 32;
 const DEFAULT_UI_FONT_SIZE: u16 = 13;
 
-static MOTION_TOKENS: ThemeTokenOverlay = ThemeTokenOverlay::new()
-    .with_motion(
-        MotionToken::Tactile,
-        Motion::all(Curve::Spring(Spring::SNAP)),
-    )
-    .with_motion(
-        MotionToken::Snappy,
-        Motion::all(Curve::Spring(Spring::SETTLE)),
-    )
-    .with_motion(
-        MotionToken::Smooth,
-        Motion::all(Curve::Spring(Spring::REFLOW)),
-    );
+static LIGHT_TOKENS: ThemeTokenOverlay = workbench_tokens(rgb(0xf9f9f9));
+static DARK_TOKENS: ThemeTokenOverlay = workbench_tokens(rgb(0x1d1d1d));
+
+const fn workbench_tokens(fallback: Color) -> ThemeTokenOverlay {
+    // Kit popups and Octara tooltips request glass by default. Explicit fills
+    // still resolve through the active theme palette.
+    let matte = MaterialStyle {
+        fallback,
+        backdrop: None,
+        terminal_border: Some(TerminalBorder::Rounded),
+    };
+    ThemeTokenOverlay::new()
+        .with_material(MaterialToken::GlassThin, matte)
+        .with_material(MaterialToken::GlassRegular, matte)
+        .with_material(MaterialToken::GlassThick, matte)
+        .with_material(MaterialToken::GlassChrome, matte)
+        .with_motion(
+            MotionToken::Tactile,
+            Motion::all(Curve::Spring(Spring::SNAP)),
+        )
+        .with_motion(
+            MotionToken::Snappy,
+            Motion::all(Curve::Spring(Spring::SETTLE)),
+        )
+        .with_motion(
+            MotionToken::Smooth,
+            Motion::all(Curve::Spring(Spring::REFLOW)),
+        )
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -338,10 +356,6 @@ impl ThemePreset {
             (_, Light) => ("#1a7f37", "#cf222e", "#7c3aed", 50),
             (_, Dark) => ("#40c977", "#fa423e", "#ad7bf9", 50),
         };
-        let (accent_source, opaque_windows) = match self {
-            Self::Default => (Some("chatgpt".into()), false),
-            _ => (None, true),
-        };
         CodexThemeSpec {
             variant,
             code_theme_id: code.into(),
@@ -350,9 +364,9 @@ impl ThemePreset {
                 surface: surface.into(),
                 ink: ink.into(),
                 accent: accent.into(),
-                accent_source,
+                accent_source: (self == Self::Default).then(|| "chatgpt".into()),
                 contrast,
-                opaque_windows,
+                opaque_windows: true,
                 semantic_colors: SemanticColors {
                     diff_added: added.into(),
                     diff_removed: removed.into(),
@@ -460,10 +474,14 @@ impl CodexThemeSpec {
         density: Density,
         reduced_motion: bool,
     ) -> Theme {
+        let tokens = match self.variant {
+            ThemeVariant::Light => &LIGHT_TOKENS,
+            ThemeVariant::Dark => &DARK_TOKENS,
+        };
         let mut theme = self
             .palette_theme()
             .with_density(density)
-            .with_token_overlay(&MOTION_TOKENS);
+            .with_token_overlay(tokens);
         if let Some(font) = &self.fonts.ui {
             theme = theme.font_sans(intern_font(font));
         }
@@ -471,26 +489,25 @@ impl CodexThemeSpec {
             theme = theme.font_mono(intern_font(font));
         }
 
-        let shadow_opacity = match self.variant {
-            ThemeVariant::Light => 0.17,
-            ThemeVariant::Dark => 0.42,
-        };
-        let shadow = BoxShadow::new(0.0, 10.0, rgb(0x000000).with_alpha(shadow_opacity))
-            .blur_radius(28.0)
-            .spread_radius(-9.0);
         let size = f32::from(ui_font_size);
         let scale = size / f32::from(DEFAULT_UI_FONT_SIZE);
         let text_step = |size: f32| TextScale::new(size, (size * 1.4).round());
         let theme = theme
             .breakpoint(Breakpoint::Medium, 768.0)
             .radius(RadiusToken::Sm, 4.0)
-            .radius(RadiusToken::Md, 8.0)
-            .radius(RadiusToken::Lg, 12.0)
+            .radius(RadiusToken::Md, 6.0)
+            .radius(RadiusToken::Lg, 6.0)
             .text_scale(FontSizeToken::Xs, text_step(11.0 * scale))
             .text_scale(FontSizeToken::Sm, text_step(size))
             .text_scale(FontSizeToken::Base, text_step(size))
             .line_height(1.4)
-            .shadow(ShadowToken::Lg, [shadow]);
+            .shadow(ShadowToken::Xs2, [])
+            .shadow(ShadowToken::Xs, [])
+            .shadow(ShadowToken::Sm, [])
+            .shadow(ShadowToken::Md, [])
+            .shadow(ShadowToken::Lg, [])
+            .shadow(ShadowToken::Xl, [])
+            .shadow(ShadowToken::Xl2, []);
         if reduced_motion {
             ThemePatch::default().motion_scale(0.0).resolve(&theme).0
         } else {
@@ -527,7 +544,7 @@ impl CodexThemeSpec {
                 Background,
                 surface.with_alpha(if palette.opaque_windows { 1.0 } else { 0.96 }),
             ),
-            (SurfaceElevated, if dark { tint(0.065) } else { surface }),
+            (SurfaceElevated, tint(0.025)),
             (
                 SIDEBAR,
                 mix(surface, rgb(0x000000), if dark { 0.19 } else { 0.029 }),
@@ -678,16 +695,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_preset_matches_the_official_clipboard_bytes() {
+    fn official_clipboard_samples_round_trip() {
         let light = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":45,"fonts":{"code":null,"ui":null},"ink":"#1a1c1f","opaqueWindows":false,"semanticColors":{"diffAdded":"#00a240","diffRemoved":"#ba2623","skill":"#924ff7"},"surface":"#ffffff"},"variant":"light"}"##;
         let dark = r##"codex-theme-v1:{"codeThemeId":"codex","theme":{"accent":"#3a83f7","accentSource":"chatgpt","contrast":60,"fonts":{"code":null,"ui":null},"ink":"#ffffff","opaqueWindows":false,"semanticColors":{"diffAdded":"#40c977","diffRemoved":"#fa423e","skill":"#ad7bf9"},"surface":"#181818"},"variant":"dark"}"##;
 
-        let defaults = ThemeSettings::default();
         for (variant, original) in [(ThemeVariant::Light, light), (ThemeVariant::Dark, dark)] {
             let parsed = parse_codex_theme(original).unwrap();
-            assert_eq!(parsed, ThemePreset::Default.spec(variant));
-            assert_eq!(defaults.active(variant), &parsed);
             assert_eq!(export_codex_theme(&parsed).as_bytes(), original.as_bytes());
+            let mut preset = ThemePreset::Default.spec(variant);
+            preset.palette.opaque_windows = false;
+            assert_eq!(parsed, preset);
+        }
+    }
+
+    #[test]
+    fn workbench_materials_resolve_to_matte_in_both_schemes() {
+        let defaults = ThemeSettings::default();
+        for variant in [ThemeVariant::Light, ThemeVariant::Dark] {
+            let spec = defaults.active(variant);
+            assert!(spec.palette.opaque_windows);
+            let theme = defaults.theme(variant);
+            assert_eq!(theme.get(ColorToken::Background).components[3], 1.0);
+            assert_eq!(
+                MaterialToken::Elevated
+                    .resolve(&theme, false, false)
+                    .fallback,
+                theme.get(ColorToken::SurfaceElevated)
+            );
+            for token in [
+                MaterialToken::GlassThin,
+                MaterialToken::GlassRegular,
+                MaterialToken::GlassThick,
+                MaterialToken::GlassChrome,
+            ] {
+                let material = token.resolve(&theme, false, false);
+                assert_eq!(material.fallback.components[3], 1.0);
+                assert!(material.backdrop.is_none());
+            }
         }
     }
 

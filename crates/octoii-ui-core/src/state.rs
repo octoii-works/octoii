@@ -28,6 +28,16 @@ pub enum Section {
     Automations,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsDestination {
+    Accounts,
+    Workspaces,
+}
+
+/// Logical width of the mounted workbench panel.
+#[derive(Clone, Copy)]
+pub struct WorkbenchPaneWidth(pub ReadSignal<f32>);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PalettePage {
     #[default]
@@ -126,13 +136,13 @@ impl ChromePadding {
             let bottom = rect.bottom();
             if rect.x <= width - rect.right() {
                 Self {
-                    left: inset.max(rect.right()),
+                    left: inset.max(rect.right()).max(80.0),
                     bottom,
                     ..Self::default()
                 }
             } else {
                 Self {
-                    right: inset.max(width - rect.x),
+                    right: inset.max(width - rect.x).max(80.0),
                     bottom,
                     ..Self::default()
                 }
@@ -155,6 +165,7 @@ pub struct LayoutState {
     pub commands_open: Signal<bool>,
     pub palette_page: Signal<PalettePage>,
     pub settings_open: Signal<bool>,
+    pub settings_destination: Signal<Option<SettingsDestination>>,
 }
 
 impl LayoutState {
@@ -192,6 +203,7 @@ impl LayoutState {
             commands_open: b.signal(false),
             palette_page: b.signal(PalettePage::Main),
             settings_open: b.signal(false),
+            settings_destination: b.signal(None),
         }
     }
 }
@@ -535,10 +547,14 @@ impl App {
     }
 
     pub fn reading_width(&self, r: &mut ReadCx<'_>, width: f32) -> Length {
+        px(self.reading_measure(r, width))
+    }
+
+    pub fn reading_measure(&self, r: &mut ReadCx<'_>, width: f32) -> f32 {
         if r.get(self.appearance.theme.full_width_pages()) {
-            rel(1.0)
+            crate::design::tokens::READING_WIDE_WIDTH
         } else {
-            px(width)
+            width
         }
     }
 }

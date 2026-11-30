@@ -84,6 +84,20 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         .on_command("octoii.settings", move |w| {
             app.navigate(w, Section::Settings)
         })
+        .on_command("octoii.settings.accounts", move |w| {
+            w.set(
+                app.layout.settings_destination,
+                Some(octoii_ui_core::SettingsDestination::Accounts),
+            );
+            app.navigate(w, Section::Settings);
+        })
+        .on_command("octoii.settings.workspaces", move |w| {
+            w.set(
+                app.layout.settings_destination,
+                Some(octoii_ui_core::SettingsDestination::Workspaces),
+            );
+            app.navigate(w, Section::Settings);
+        })
         .on_command("octoii.commands", move |w| {
             w.update(app.layout.commands_open, |open| *open = !*open)
         })
@@ -91,7 +105,14 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
             w.update(app.layout.sidebar_open, |open| *open = !*open)
         })
         .on_command("octoii.panel", move |w| {
-            w.update(app.layout.panel_open, |open| *open = !*open)
+            let open = !w.get(app.layout.panel_open);
+            w.set(app.layout.panel_open, open);
+            if !open {
+                w.request_command_after_commit("workbench.focus-conversation");
+            }
+        })
+        .on_command("workbench.focus-conversation", |w| {
+            w.focus("thread-panel-toggle")
         })
         .on_command("octoii.focus", move |w| w.focus("composer"))
         .on_command("octoii.next-approval", move |w| app.next_approval(w))
@@ -108,6 +129,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         .on_command("navigation.back", move |w| {
             if w.get(app.layout.panel_open) {
                 w.set(app.layout.panel_open, false);
+                w.request_command_after_commit("workbench.focus-conversation");
             } else if w.get(app.layout.sidebar_open) && w.get(app.layout.compact) {
                 w.set(app.layout.sidebar_open, false);
             } else {

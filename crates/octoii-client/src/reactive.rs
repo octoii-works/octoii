@@ -89,6 +89,7 @@ pub struct ThreadProjection {
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
+    active_turn_id: Option<u64>,
     completed_turn: Option<u64>,
     message_inputs: Arc<MessageInputProjection>,
 }
@@ -635,6 +636,11 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
 }
 
 impl ThreadProjection {
+    /// Identity of the active turn in the last verified thread state.
+    pub fn active_turn_id(&self) -> Option<u64> {
+        self.active_turn_id
+    }
+
     /// The latest live generation covered by a durable reply or verified terminal state.
     pub fn live_covered_generation(&self) -> Option<u64> {
         // A Reason input can use the terminal event as the newest entry in its own history.
@@ -768,6 +774,7 @@ impl ThreadProjection {
                     }
                     self.active_window_start = state.active_window_start;
                     self.committed_watermark = self.committed_watermark.max(state.live_watermark);
+                    self.active_turn_id = state.active_turn_id;
                     self.completed_turn = state.completed_turn;
                 }
                 ThreadKey::Inbox(key) => {
@@ -1154,6 +1161,7 @@ mod tests {
         state.phase = AgentPhase::RunningLlm;
         state.active_turn_id = Some(3);
         store.durable(&source, &[put(STATE, &state)]).unwrap();
+        assert_eq!(store.snapshot().threads["thread"].active_turn_id(), Some(3));
         assert_eq!(
             store.snapshot().threads["thread"].live_covered_generation(),
             None
@@ -1180,6 +1188,7 @@ mod tests {
             .unwrap();
         let snapshot = store.snapshot();
         let thread = &snapshot.threads["thread"];
+        assert_eq!(thread.active_turn_id(), None);
         assert_eq!(thread.committed_generation, None);
         assert_eq!(thread.live_covered_generation(), Some(5));
         assert!(matches!(

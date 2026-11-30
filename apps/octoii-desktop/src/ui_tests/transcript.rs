@@ -141,9 +141,40 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
             ui.node("thread-row-23").slot_origin.unwrap().0.y - returned.scroll_offset.unwrap().y,
             anchor_in_view,
         );
+        ui.tap("composer");
+        let composer = ui.snapshot().focus;
         ui.press("thread-back-to-bottom");
         ui.wait_for("return to the tail", |tree| {
             node(tree, "thread-back-to-bottom").is_none() && node(tree, "thread-row-166").is_some()
+        })
+        .await;
+        assert_eq!(ui.snapshot().focus, composer);
+        let before = ui.node("thread-transcript").scroll_offset.unwrap().y;
+        ui.wheel_transcript(-32.0);
+        let after = ui.node("thread-transcript").scroll_offset.unwrap().y;
+        assert!(
+            ui.has("thread-back-to-bottom"),
+            "offset {before} -> {after}"
+        );
+        ui.wheel_transcript(29.0);
+        ui.wait_for("reattach within four pixels", |tree| {
+            node(tree, "thread-back-to-bottom").is_none()
+        })
+        .await;
+
+        ui.press("prompt-ruler-119");
+        ui.wait_for("the ruler reveals a prompt", |tree| {
+            transcript_row_offset(tree, "thread-row-119") == Some(0.0)
+        })
+        .await;
+        assert_eq!(ui.snapshot().focus, composer);
+        ui.driver
+            .app_mut()
+            .update_window(ui.window, |w| w.focus("prompt-ruler"))
+            .unwrap();
+        ui.key(Key::Down, Modifiers::empty());
+        ui.wait_for("keyboard navigation reveals the next prompt", |tree| {
+            transcript_row_offset(tree, "thread-row-120") == Some(0.0)
         })
         .await;
         ui.close();
@@ -226,6 +257,9 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         ui.press(&sidebar_id(&thread));
         ui.wait_for_node("thread-row-0").await;
         let history = ui.node("thread-row-0").target;
+        ui.wait_for_node("live-tool-run-trigger").await;
+        assert!(!ui.has("live-call-task"));
+        ui.press("live-tool-run-trigger");
         ui.wait_for_node("live-call-task").await;
         let tool = ui.node("live-call-task").target;
         ui.wait_for("the snapshot's text", |tree| has_text(tree, "Late join"))
@@ -347,6 +381,7 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
             has_text(tree, "terminal 🌙")
         })
         .await;
+        ui.capture_workbench_fixture("m4b-terminal.png");
 
         let watermark = live.watermark();
         store

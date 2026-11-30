@@ -1,4 +1,4 @@
-//! Message timeline rows: user bubbles, assistant turns, notices, and live streaming.
+//! Prompt and reply rows, turn actions, notices and live tool status.
 
 use std::sync::Arc;
 
@@ -6,7 +6,7 @@ use octoii_ui_core::{MessagePreview, live::ThreadLiveHub};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::chip;
+use octara_kit::{chip, icon_button};
 use octara_markdown::{DocumentStore, ParseOptions, markdown, markdown_block};
 use octoii_core::{
     agent::{MessagePart, ThreadEvent},
@@ -22,10 +22,10 @@ use crate::{
     design::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
-        tokens::{RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        workbench::{Border, TINT, telemetry},
     },
     selection::{ReplyItem, ReplySource},
-    theme::WELL,
 };
 
 pub(super) fn entry(
@@ -41,7 +41,44 @@ pub(super) fn entry(
         Entry::LiveTools | Entry::Footer => unreachable!("viewport-owned row"),
     };
     if key.1 > 0 {
-        return reply_block(b, thread, item, key.1, source);
+        let is_last = move |r: &mut ReadCx<'_>| {
+            r.try_with(source, |row| {
+                matches!(row, TimelineRow::Markdown { last: true, .. })
+            })
+            .unwrap_or(false)
+        };
+        let thread_id = thread.clone();
+        let sequence = move |r: &mut ReadCx<'_>| {
+            r.try_with(source, |row| match row {
+                TimelineRow::Markdown { sequence, .. } => *sequence,
+                _ => None,
+            })
+            .flatten()
+        };
+        return reply_block(b, thread, item, key.1, source).child(show(is_last, move |_| {
+            let thread_id = thread_id.clone();
+            action_anchor().child(show(
+                move |r| sequence(r).is_some(),
+                move |_| {
+                    let thread_id = thread_id.clone();
+                    copy_action("Copy response", move |w| {
+                        let response = w.read(|r| {
+                            let seq = sequence(r)?;
+                            let thread = app.data.thread(r, &thread_id)?;
+                            let ThreadEvent::AssistantTurn(reply) =
+                                thread.events.get(&seq)?.as_ref()
+                            else {
+                                return None;
+                            };
+                            Some(reply.text.clone())
+                        });
+                        if let Some(response) = response {
+                            copy(w, response);
+                        }
+                    })
+                },
+            ))
+        }));
     }
     if matches!(item, ReplyItem::Assistant(_))
         || b.read(|r| {
@@ -106,7 +143,7 @@ pub(super) fn reply_block(
     };
     let mut block = markdown_block(b, move |r| {
         r.try_with(source, |row| match row {
-            TimelineRow::Markdown { block, .. } => Some(block.clone()),
+            TimelineRow::Markdown { block, .. } => Some(block.resolve().clone()),
             _ => None,
         })
         .flatten()
@@ -201,19 +238,39 @@ fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>)
 
 fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event: &EventRow) -> El {
     match event.0.as_ref() {
-        ThreadEvent::UserMessage { parts, .. } => user_message()
-            .test_id(format!("user-message-{seq}"))
-            .children(parts.iter().enumerate().map(|(index, part)| match part {
-                MessagePart::Content(content @ InputContent::InputText { .. }) => {
-                    user_content(b, content)
-                }
-                MessagePart::Content(content) => {
-                    user_content(b, content).test_id(format!("message-attachment-{seq}-{index}"))
-                }
-                MessagePart::ViewRef(reference) => {
-                    cards::reference_chip(b, app, thread, seq, index, reference)
-                }
-            })),
+        ThreadEvent::UserMessage { parts, .. } => {
+            let prompt = parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Content(InputContent::InputText { text }) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let copy_text = prompt.clone();
+            user_message()
+                .test_id(format!("user-message-{seq}"))
+                .children(parts.iter().enumerate().map(|(index, part)| {
+                    match part {
+                        MessagePart::Content(content @ InputContent::InputText { .. }) => {
+                            user_content(b, content)
+                        }
+                        MessagePart::Content(content) => user_content(b, content)
+                            .test_id(format!("message-attachment-{seq}-{index}")),
+                        MessagePart::ViewRef(reference) => {
+                            cards::reference_chip(b, app, thread, seq, index, reference)
+                        }
+                    }
+                }))
+                .child(
+                    action_anchor()
+                        .test_id(format!("user-actions-{seq}"))
+                        .children((!copy_text.is_empty()).then(|| {
+                            copy_action("Copy prompt", move |w| copy(w, copy_text.clone()))
+                        }))
+                        .child(crate::composer::rewind_menu(b, app, thread, seq, prompt)),
+                )
+        }
         ThreadEvent::HarnessActivity(activity) => row().child(
             text(activity.summary())
                 .text_wrap(TextWrap::Words)
@@ -276,26 +333,67 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
     }
 }
 
+#[ui]
 fn user_message() -> El {
     col()
-        .align_self(AlignItems::End)
+        .position(Position::Relative)
+        .w(rel(1.0))
         .min_w(0.0)
-        .max_w(rel(0.74))
-        .pt(SPACE_2)
+        .py(SPACE_2)
         .gap(SPACE_1)
+        .child(
+            Border::LeadingRail.apply(
+                el().position(Position::Absolute)
+                    .left(-SPACE_2)
+                    .right(-SPACE_2)
+                    .top(0.0)
+                    .bottom(0.0)
+                    .bg(TINT)
+                    .pointer_events_none()
+                    .a11y_hidden(),
+            ),
+        )
 }
 
 fn user_content(b: &mut BuildCx<'_>, content: &InputContent) -> El {
     match content {
-        InputContent::InputText { text: source } => markdown(b, source)
-            .bg(WELL)
-            .rounded(RADIUS_LG)
-            .px(14.0)
-            .py(SPACE_2),
+        InputContent::InputText { text: source } => markdown(b, source).w(rel(1.0)),
         content => chip(attachment_name(content))
-            .align_self(AlignItems::End)
+            .align_self(AlignItems::Start)
             .build(b),
     }
+}
+
+pub(super) const ACTION_HEIGHT: f32 = 28.0;
+
+#[ui]
+fn action_anchor() -> El {
+    row()
+        .test_id("turn-action-anchor")
+        .min_h(ACTION_HEIGHT)
+        .when(When::Touch, |style| style.min_h(44.0))
+        .min_w(0.0)
+        .align(AlignItems::Center)
+        .gap(SPACE_1)
+        .select_none()
+}
+
+fn copy_action(label: &'static str, action: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
+    icon_button(icons::COPY)
+        .label(label)
+        .tooltip(label)
+        .build()
+        .preserve_focus_on_press()
+        .on_press(action)
+}
+
+fn copy(w: &mut WriteCx<'_>, text: String) {
+    w.request_service(
+        ServiceRequest::WriteClipboard {
+            items: vec![ClipboardItem::Text(text)],
+        },
+        |_, _| {},
+    );
 }
 
 pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
@@ -338,18 +436,18 @@ fn provisional(
                             .clone()
                             .unwrap_or_else(|| format!("View {}", reference.view_id)),
                     )
-                    .align_self(AlignItems::End)
+                    .align_self(AlignItems::Start)
                     .build(b),
                 }
             }))
             .children(
                 files
                     .iter()
-                    .map(|name| chip(name.as_str()).align_self(AlignItems::End)),
+                    .map(|name| chip(name.as_str()).align_self(AlignItems::Start)),
             )
             .child(
                 status
-                    .align_self(AlignItems::End)
+                    .align_self(AlignItems::Start)
                     .role(Role::Status)
                     .live(Live::Polite)
                     .text_size(11.5)
@@ -372,6 +470,7 @@ pub(crate) fn attachment_name(content: &InputContent) -> String {
 
 pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
     if let TimelineRow::Markdown { block, .. } = row {
+        let block = block.resolve();
         let text = block.row_text();
         return VirtualRowText {
             plain: text.text,
@@ -428,34 +527,39 @@ fn markdown_copy(source: &str) -> String {
     document.row_text().text
 }
 
-pub(super) fn live_tools(live: ThreadLiveHub) -> El {
+pub(super) fn live_tools(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
+    let open = super::viewport::anchored_disclosure(b);
     col()
         .test_id("thread-live-tools")
         .w(rel(1.0))
         .pb(SPACE_4)
-        .gap(SPACE_2)
         .min_w(0.0)
-        .child(each(live.tools, move |_, id, status| {
-            row()
-                .test_id(format!("live-call-{id}"))
-                .min_h(24.0)
-                .min_w(0.0)
-                .align(AlignItems::Center)
-                .gap(SPACE_2)
-                .child(
-                    el().size(6.0)
-                        .shrink(0.0)
-                        .rounded(Radius::Full)
-                        .bg(ColorToken::Accent)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(move |r: &mut ReadCx<'_>| r.try_get(status).unwrap_or_default())
+        .child(disclosure_row(
+            b,
+            "live-tool-run",
+            open,
+            work_label(
+                icons::TERMINAL,
+                ColorToken::TextMuted,
+                move |r: &mut ReadCx<'_>| {
+                    let count = r.len(live.tools);
+                    if count == 1 {
+                        "1 tool call running".to_owned()
+                    } else {
+                        format!("{count} tool calls running")
+                    }
+                },
+            ),
+            move |_| {
+                disclosure_branch(each(live.tools, move |_, id, status| {
+                    telemetry(move |r: &mut ReadCx<'_>| r.try_get(status).unwrap_or_default())
+                        .test_id(format!("live-call-{id}"))
                         .min_w(0.0)
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis)
                         .text_size(12.5)
-                        .text_color(ColorToken::TextMuted),
-                )
-        }))
+                        .text_color(ColorToken::TextMuted)
+                }))
+            },
+        ))
 }

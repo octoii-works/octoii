@@ -37,7 +37,62 @@ async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
 }
 
 #[tokio::test]
-async fn sidebar_footer_uses_icon_buttons_and_marks_armed_automations() {
+async fn sidebar_keyboard_previews_one_projected_sequence_and_resets_empty_filters() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let first = create_thread(&runtime, &model, "First completed thread", None).await;
+        let second = create_thread(&runtime, &model, "Second completed thread", None).await;
+        let third = create_thread(&runtime, &model, "Third completed thread", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        let third_id = sidebar_id(&third);
+        let first_id = sidebar_id(&first);
+        let second_id = sidebar_id(&second);
+        let target = ui.node(&third_id).target;
+        let first_width = ui.width(&format!("sidebar-thread-title-{first}"));
+        ui.act(
+            target,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
+        ui.key(Key::Char('2'), Modifiers::empty());
+        ui.wait_for_title("First completed thread").await;
+        let focused = ui.node(&first_id).target;
+        assert_eq!(ui.snapshot().focus, Some(focused));
+        assert_eq!(
+            ui.width(&format!("sidebar-thread-title-{first}")),
+            first_width
+        );
+
+        let mut repeated_up = KeyEvent::new(Key::Up, Modifiers::empty());
+        repeated_up.repeat = true;
+        ui.act(focused, AgentAction::Key { event: repeated_up });
+        let focused = ui.node(&second_id).target;
+        assert_eq!(ui.snapshot().focus, Some(focused));
+        assert_eq!(
+            text_of(&ui.snapshot(), "thread-title"),
+            Some("First completed thread")
+        );
+        ui.advance_frame();
+        ui.wait_for_title("Second completed thread").await;
+
+        ui.replace_text("sidebar-search", "no matching thread");
+        assert!(ui.has("sidebar-empty"));
+        ui.press("sidebar-filter-clear");
+        assert!(!ui.has("sidebar-empty"));
+        assert!(ui.has(&first_id));
+        assert!(ui.has(&second_id));
+        assert!(ui.has(&third_id));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn app_rail_uses_icon_buttons_and_marks_armed_automations() {
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
@@ -45,11 +100,12 @@ async fn sidebar_footer_uses_icon_buttons_and_marks_armed_automations() {
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
         let tree = ui.snapshot();
-        let footer = node(&tree, "sidebar-footer").unwrap().target;
+        let rail = node(&tree, "app-rail").unwrap();
+        assert_eq!(rail.geometry.unwrap().rect.w, 40.0);
         let descendants = tree.nodes.iter().filter(|item| {
             let mut parent = item.parent;
             while let Some(target) = parent {
-                if target == footer {
+                if target == rail.target {
                     return item.shown;
                 }
                 parent = tree
@@ -64,18 +120,22 @@ async fn sidebar_footer_uses_icon_buttons_and_marks_armed_automations() {
         for item in descendants {
             assert!(
                 item.text.is_none(),
-                "footer labels should be accessible names: {item:?}"
+                "rail labels should be accessible names: {item:?}"
             );
             if item.role == Some(Role::Button) {
+                let rect = item.geometry.unwrap().rect;
+                assert_eq!((rect.w, rect.h), (28.0, 28.0));
                 buttons.push(item.label.as_deref());
             }
         }
         assert_eq!(
             buttons,
             [
-                Some("Settings"),
+                Some("Threads"),
                 Some("Automations"),
-                Some("Daemon and peers")
+                Some("Daemon and peers"),
+                Some("Account"),
+                Some("Settings"),
             ],
         );
         assert!(!ui.has("sidebar-automation-active"));

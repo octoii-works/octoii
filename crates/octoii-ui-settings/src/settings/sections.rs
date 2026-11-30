@@ -11,8 +11,8 @@ use octara_kit::{
     text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
-use octoii_client::{DeviceRequest, PeerTunnelConfig};
-use octoii_core::catalog::DeviceProfile;
+use octoii_client::{DeviceId, DeviceRequest, PeerTunnelConfig};
+use octoii_core::catalog::{DeviceProfile, HarnessInstanceDescriptor};
 
 use octoii_ui_core::{
     App, LaunchAgentAction,
@@ -20,35 +20,76 @@ use octoii_ui_core::{
         controls::{compact_setting_row, setting_list, surface_control},
         keyed_by,
         popups::{choice_details, picker_popup},
-        surface::section_heading,
+        surface::{hairline_divider, section_heading},
         tokens::{RADIUS_SM, SPACE_2, SPACE_3},
+        workbench::telemetry,
     },
     security::SecurityRequest,
 };
+
+use super::{Draft, LeaveGuard};
 
 fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
     surface_control(button(label).sm().secondary().build()).on_press(click)
 }
 
-pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn provider_diagnostics(app: App) -> El {
+    col()
+        .gap(SPACE_2)
+        .py(SPACE_2)
+        .child(section_heading("Provider diagnostics"))
+        .child(
+            text(bind(move |r| {
+                if r.with(app.data.daemon, Option::is_some) {
+                    "Connected to the resident runtime"
+                } else {
+                    "Using the local runtime"
+                }
+            }))
+            .text_size(13.0)
+            .text_color(ColorToken::TextMuted),
+        )
+        .child(
+            telemetry(bind(move |r| {
+                format!("{} bundled models", r.with(app.composer.models, Vec::len))
+            }))
+            .text_size(12.0)
+            .text_color(ColorToken::TextMuted),
+        )
+}
+
+pub(super) fn model(b: &mut BuildCx<'_>, app: App) -> El {
     let model = b.binding(
         move |r| r.get(app.composer.model),
         move |w, model| w.set(app.composer.model, model),
     );
+    col().child(
+        surface_control(text_field(model).build())
+            .test_id("settings-model-identifier")
+            .label("Model identifier")
+            .placeholder("provider/model")
+            .text_family(FontFamilyToken::Mono),
+    )
+}
+
+pub(super) fn credentials(b: &mut BuildCx<'_>, app: App) -> El {
     let names = b.derive_list(move |r| {
-        r.get(app.data.catalog)
-            .secret_names
-            .iter()
-            .map(|name| (name.clone(), name.clone()))
-            .collect()
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .secret_names
+                .iter()
+                .map(|name| (name.clone(), name.clone()))
+                .collect()
+        })
     });
     col()
-        .gap(SPACE_3)
-        .child(section_heading("Models & credentials"))
+        .gap(SPACE_2)
+        .py(SPACE_2)
+        .child(section_heading("Credentials"))
         .child(
-            surface_control(text_field(model).build())
-                .label("Model identifier")
-                .placeholder("provider/model"),
+            text("High-sensitivity vault")
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
         )
         .child(each(names, move |_, _, row| {
             text(bind(move |r| r.try_get(row).unwrap_or_default()))
@@ -64,6 +105,123 @@ pub(super) fn models(b: &mut BuildCx<'_>, app: App) -> El {
             .test_id("credential-open-security")
             .align_self(AlignItems::Start),
         )
+}
+
+fn project_accounts<'a, K>(
+    host_scope: DeviceId,
+    descriptors: impl IntoIterator<Item = (K, &'a HarnessInstanceDescriptor)>,
+) -> impl Iterator<Item = (K, &'a HarnessInstanceDescriptor)> {
+    descriptors
+        .into_iter()
+        .filter(move |(_, account)| account.identity.host == host_scope)
+}
+
+pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
+    let selected = b.signal(None::<String>);
+    let host_scope = b.memo(move |r| {
+        let local = app.local_device(r);
+        let selected = r.get(selected);
+        r.with(app.data.catalog, |catalog| {
+            selected
+                .and_then(|id| catalog.devices.get(&id))
+                .filter(|device| catalog.paired_devices.contains(&device.id))
+                .map_or(local, |device| device.id)
+        })
+    });
+    let hosts = b.derive_list(move |r| {
+        let local = app.local_device(r);
+        r.with(app.data.catalog, |catalog| {
+            let mut hosts = vec![(String::new(), Choice::new("This host"))];
+            hosts.extend(
+                catalog
+                    .devices
+                    .iter()
+                    .filter(|(_, device)| {
+                        device.id != local && catalog.paired_devices.contains(&device.id)
+                    })
+                    .map(|(id, device)| (id.clone(), Choice::new(&device.name))),
+            );
+            hosts
+        })
+    });
+    let choice = b.binding(
+        move |r| {
+            let host = r.get(host_scope);
+            let local = app.local_device(r);
+            if host == local {
+                Some(String::new())
+            } else {
+                r.get(selected)
+            }
+        },
+        move |w, host| {
+            w.set_if_changed(selected, host);
+        },
+    );
+    let selection = SelectionModel::single(b, choice);
+    let list = b.derive_list(move |r| {
+        let host_scope = r.get(host_scope);
+        r.with(app.data.catalog, |catalog| {
+            project_accounts(host_scope, &catalog.harness_instances)
+                .map(|(key, account)| (key.clone(), account.clone()))
+                .collect()
+        })
+    });
+    col()
+        .gap(SPACE_3)
+        .child(
+            combobox(ComboboxState::new(b, hosts, selection))
+                .test_id("settings-account-host")
+                .label("Account host")
+                .placeholder("Search hosts…")
+                .popup(picker_popup())
+                .trigger(|label| button("Host").sm().secondary().build().label(label))
+                .render(choice_details(choice))
+                .build(b)
+                .align_self(AlignItems::Start),
+        )
+        .child(show(
+            move |r| r.get(host_scope) == app.local_device(r),
+            |_| {
+                col()
+                    .gap(2.0)
+                    .test_id("settings-account-system-default")
+                    .child(section_heading("System Default"))
+                    .child(
+                        text("CLI login managed on this host")
+                            .text_size(13.0)
+                            .text_color(ColorToken::TextMuted),
+                    )
+            },
+        ))
+        .child(show(
+            move |r| r.len(list) == 0,
+            |_| {
+                text("No registered Harness accounts")
+                    .text_size(13.0)
+                    .text_color(ColorToken::TextMuted)
+            },
+        ))
+        .child(each(list, move |_, _, entry| {
+            col()
+                .gap(2.0)
+                .child(hairline_divider())
+                .child(
+                    text(bind(move |r| {
+                        r.try_with(entry, |account| account.name.clone())
+                            .unwrap_or_default()
+                    }))
+                    .text_weight(500),
+                )
+                .child(
+                    telemetry(bind(move |r| {
+                        r.try_with(entry, |account| account.identity.driver.as_str())
+                            .unwrap_or_default()
+                    }))
+                    .text_size(12.0)
+                    .text_color(ColorToken::TextMuted),
+                )
+        }))
 }
 
 fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
@@ -100,10 +258,17 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         .into_view()
 }
 
-pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     let path = b.signal(String::new());
     let direct = b.signal(String::new());
     let relays = b.signal(String::new());
+    guard.track(b, Draft::WorkspacePath, move |r| {
+        r.with(path, |path| !path.trim().is_empty())
+    });
+    guard.track(b, Draft::RemoteWorkspace, move |r| {
+        r.with(direct, |direct| !direct.trim().is_empty())
+            || r.with(relays, |relays| !relays.trim().is_empty())
+    });
     let list = b.derive_list(move |r| {
         r.get(app.data.catalog)
             .workspaces
@@ -148,7 +313,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                 .align(AlignItems::Center)
                 .child(secondary_action("Register workspace", move |w| {
                     let directory = PathBuf::from(w.get(path).trim());
-                    register_workspace(w, app, directory);
+                    register_workspace(w, app, directory, path);
                 }))
                 .child(workspace_picker(b, app)),
         )
@@ -186,8 +351,9 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                             let Some(workspace) = w.get(app.composer.workspace) else {
                                 return;
                             };
-                            let direct = w.get(direct);
-                            let direct_addrs = match direct
+                            let submitted_direct = w.get(direct);
+                            let submitted_relays = w.get(relays);
+                            let direct_addrs = match submitted_direct
                                 .lines()
                                 .map(str::trim)
                                 .filter(|line| !line.is_empty())
@@ -200,8 +366,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                                     return;
                                 }
                             };
-                            let relays = w
-                                .get(relays)
+                            let relay_addrs = submitted_relays
                                 .lines()
                                 .map(str::trim)
                                 .filter(|line| !line.is_empty())
@@ -209,7 +374,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                                 .collect();
                             let config = PeerTunnelConfig {
                                 direct_addrs,
-                                relays,
+                                relays: relay_addrs,
                             };
                             let runtime = app.runtime(w);
                             app.run(
@@ -218,7 +383,14 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App) -> El {
                                 async move {
                                     runtime.set_remote_workspace(&workspace, config).await
                                 },
-                                |_, ()| {},
+                                move |w, ()| {
+                                    if w.try_get(direct).is_some_and(|value| value == submitted_direct)
+                                        && w.try_get(relays).is_some_and(|value| value == submitted_relays)
+                                    {
+                                        w.set(direct, String::new());
+                                        w.set(relays, String::new());
+                                    }
+                                },
                             );
                         })
                         .align_self(AlignItems::Start),
@@ -249,7 +421,7 @@ fn browse_workspace(app: App, path: Signal<String>) -> El {
             move |w, result| match result {
                 Ok(PickedFolder::Path(directory)) => {
                     w.set(path, directory.path().to_string_lossy().into_owned());
-                    register_workspace(w, app, directory);
+                    register_workspace(w, app, directory, path);
                 }
                 Ok(PickedFolder::Files { .. }) => {
                     app.report(w, "A workspace requires a local directory path");
@@ -261,12 +433,24 @@ fn browse_workspace(app: App, path: Signal<String>) -> El {
     })
 }
 
-fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: impl AsRef<Path> + 'static) {
+fn clear_submitted(w: &mut WriteCx<'_>, field: Signal<String>, submitted: &str) {
+    if w.try_get(field).is_some_and(|value| value == submitted) {
+        w.set(field, String::new());
+    }
+}
+
+fn register_workspace(
+    w: &mut WriteCx<'_>,
+    app: App,
+    directory: impl AsRef<Path> + 'static,
+    path: Signal<String>,
+) {
     if !directory.as_ref().is_absolute() {
         app.report(w, "Enter an absolute workspace path");
         return;
     }
     let runtime = app.runtime(w);
+    let submitted = w.get(path);
     app.run(
         w,
         "Register workspace",
@@ -276,11 +460,11 @@ fn register_workspace(w: &mut WriteCx<'_>, app: App, directory: impl AsRef<Path>
                 .register_workspace(directory.as_ref().to_owned())
                 .await
         },
-        |_, _| {},
+        move |w, _| clear_submitted(w, path, &submitted),
     );
 }
 
-pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     let devices = b.derive_list(move |r| {
         r.with(app.data.catalog, |catalog| {
             catalog
@@ -342,7 +526,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App) -> El {
                     },
                 ))
         }))
-        .child(device_enrollment(b, app))
+        .child(enrollment_form(b, app, Some(guard)))
 }
 
 pub fn revoke_device(w: &mut WriteCx<'_>, app: App, device: DeviceProfile) {
@@ -368,9 +552,18 @@ pub fn revoke_device(w: &mut WriteCx<'_>, app: App, device: DeviceProfile) {
 }
 
 pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
+    enrollment_form(b, app, None)
+}
+
+fn enrollment_form(b: &mut BuildCx<'_>, app: App, guard: Option<LeaveGuard>) -> El {
     let request = b.signal(String::new());
     let grant = b.signal(None::<String>);
     let submitting = b.signal(false);
+    if let Some(guard) = guard {
+        guard.track(b, Draft::Enrollment, move |r| {
+            r.with(request, |request| !request.trim().is_empty())
+        });
+    }
     col()
         .gap(SPACE_2)
         .child(
@@ -389,7 +582,9 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
                         if w.get(submitting) {
                             return;
                         }
-                        let request = match serde_json::from_str::<DeviceRequest>(&w.get(request)) {
+                        let submitted = w.get(request);
+                        let device_request = match serde_json::from_str::<DeviceRequest>(&submitted)
+                        {
                             Ok(request) => request,
                             Err(_) => {
                                 app.report(w, "Enter a valid device enrollment request");
@@ -400,7 +595,7 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
                         w.set(grant, None);
                         let runtime = app.runtime(w);
                         w.spawn_in(app.scope, "Add device", move |task| async move {
-                            let result = runtime.add_device(request).await;
+                            let result = runtime.add_device(device_request).await;
                             task.write(move |w| {
                                 if w.try_get(submitting).is_some() {
                                     w.set(submitting, false);
@@ -408,7 +603,10 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
                                 match result {
                                     Ok(value) if w.try_get(grant).is_some() => {
                                         match serde_json::to_string(&value) {
-                                            Ok(value) => w.set(grant, Some(value)),
+                                            Ok(value) => {
+                                                w.set(grant, Some(value));
+                                                clear_submitted(w, request, &submitted);
+                                            }
                                             Err(error) => app.report(w, error),
                                         }
                                     }
@@ -444,34 +642,33 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
         )
 }
 
+pub(super) fn launch_at_login(app: App) -> El {
+    col().child(keyed_by(
+        "launch-at-login",
+        move |r| r.get(app.status.launch_at_login),
+        move |_, launch_at_login| {
+            launch_at_login.map_or_else(el, |enabled| {
+                secondary_action(
+                    if enabled {
+                        "Disable app launch at login"
+                    } else {
+                        "Launch app at login"
+                    },
+                    move |w| app.set_launch_at_login(w, !enabled),
+                )
+                .test_id("desktop-launch-at-login")
+                .align_self(AlignItems::Start)
+            })
+        },
+    ))
+}
+
 pub(super) fn daemon(app: App) -> El {
     col()
         .gap(SPACE_3)
-        .child(keyed_by(
-            "launch-at-login",
-            move |r| r.get(app.status.launch_at_login),
-            move |_, launch_at_login| {
-                launch_at_login.map_or_else(el, |enabled| {
-                    col()
-                        .gap(SPACE_2)
-                        .child(section_heading("Desktop app"))
-                        .child(
-                            secondary_action(
-                                if enabled {
-                                    "Disable app launch at login"
-                                } else {
-                                    "Launch app at login"
-                                },
-                                move |w| app.set_launch_at_login(w, !enabled),
-                            )
-                            .test_id("desktop-launch-at-login"),
-                        )
-                })
-            },
-        ))
         .child(section_heading("Background service"))
         .child(
-            text(bind(move |r| {
+            telemetry(bind(move |r| {
                 r.get(app.data.daemon).map_or_else(
                     || "Local runtime".to_owned(),
                     |status| format!("Daemon PID {}", status.pid),
@@ -537,7 +734,7 @@ pub(super) fn keybindings() -> El {
         .map(|(label, shortcut)| {
             compact_setting_row(
                 label,
-                text(shortcut)
+                telemetry(shortcut)
                     .px(SPACE_2)
                     .py(2.0)
                     .rounded(RADIUS_SM)
@@ -548,4 +745,42 @@ pub(super) fn keybindings() -> El {
             )
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::driver::{HarnessDriverKind, HarnessInstanceRef};
+
+    #[test]
+    fn account_projection_stays_with_the_selected_host_when_catalog_updates() {
+        let local = DeviceId([1; 32]);
+        let remote = DeviceId([2; 32]);
+        let descriptor = |host, name: &str| HarnessInstanceDescriptor {
+            identity: HarnessInstanceRef {
+                driver: HarnessDriverKind::Codex,
+                host,
+                instance_id: "work".into(),
+            },
+            name: name.into(),
+            notes: String::new(),
+            capabilities: Default::default(),
+        };
+        let before = [
+            descriptor(local, "Local account"),
+            descriptor(remote, "Remote account"),
+        ];
+        let after = [descriptor(local, "New local name"), before[1].clone()];
+        let names = |accounts: &[HarnessInstanceDescriptor]| {
+            project_accounts(remote, accounts.iter().enumerate())
+                .map(|(_, account)| account.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&before), ["Remote account"]);
+        assert_eq!(names(&after), ["Remote account"]);
+        assert_eq!(
+            project_accounts(DeviceId([3; 32]), after.iter().enumerate()).count(),
+            0
+        );
+    }
 }

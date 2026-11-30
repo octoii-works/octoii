@@ -4,15 +4,16 @@ mod artifact;
 mod browser;
 mod diff;
 mod files;
+mod source;
 mod surface;
 mod terminal;
+mod tree;
 
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     future::Future,
     hash::Hash,
-    ops::Range,
     sync::Arc,
 };
 
@@ -328,20 +329,6 @@ fn source_row_text(plain: impl Into<String>) -> VirtualRowText {
         plain: plain.into(),
         markdown: None,
     }
-}
-
-// Octara borrows a source slice here and owns the text of each mounted node.
-fn source_slice(text: &str, range: Range<usize>) -> &str {
-    let mut chunks = external_text_chunks(text, range);
-    let first = chunks
-        .next()
-        .transpose()
-        .expect("source range has valid UTF-8 boundaries");
-    debug_assert!(
-        chunks.next().is_none(),
-        "a contiguous source has at most one chunk"
-    );
-    first.unwrap_or_default()
 }
 
 fn source_line_action(content: El) -> El {

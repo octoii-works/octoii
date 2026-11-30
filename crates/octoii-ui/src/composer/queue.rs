@@ -1,10 +1,10 @@
 //! Ordered follow-ups and their inline editor.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{icon_button, text_field};
+use octara_kit::{disclosure, icon_button, text_field};
 use octoii_core::{
     agent::{MessagePart, QueuedMessage, QueuedMessageId},
     llm::InputContent,
@@ -13,7 +13,11 @@ use octoii_core::{
 use crate::{
     App,
     bridge::SharedThread,
-    design::{controls::surface_control, tokens::RADIUS_MD},
+    design::{
+        controls::surface_control,
+        tokens::{RADIUS_SM, SPACE_1},
+        workbench::{ActionGlyph, Border},
+    },
     theme::WELL,
 };
 
@@ -21,6 +25,14 @@ use crate::{
 struct Queue {
     thread: String,
     entries: Arc<Vec<QueuedMessage>>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueEditor {
+    scope: ScopeId,
+    editing: Signal<Option<String>>,
+    draft: Signal<String>,
+    busy: Signal<BTreeSet<String>>,
 }
 
 impl PartialEq for Queue {
@@ -50,39 +62,56 @@ pub(super) fn strip(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<Shared
                 .collect()
         })
     });
-    let editing = b.signal(None::<String>);
+    let editor = QueueEditor {
+        scope: b.scope(),
+        editing: b.signal(None::<String>),
+        draft: b.signal(String::new()),
+        busy: b.signal(BTreeSet::new()),
+    };
+    let collapsed = b.signal(BTreeSet::<String>::new());
+    let expanded = b.binding(
+        move |r| {
+            r.get(app.layout.current)
+                .is_some_and(|thread| r.with(collapsed, |closed| !closed.contains(&thread)))
+        },
+        move |w, is_open| {
+            if let Some(thread) = w.get(app.layout.current) {
+                w.mutate(collapsed, |closed| {
+                    if is_open {
+                        closed.remove(&thread)
+                    } else {
+                        closed.insert(thread)
+                    }
+                });
+            }
+        },
+    );
     show(
         move |r| r.len(rows) > 0,
-        move |_| {
-            col()
-                .test_id("composer-queued")
-                .px(10.0)
-                .py(6.0)
-                .gap(4.0)
-                .rounded(RADIUS_MD)
-                .border(1.0)
-                .border_color(ColorToken::Border.alpha(0.45))
-                .bg(ColorToken::Background.mix(WELL, 0.72).with_alpha(1.0))
-                .text_color(ColorToken::TextMuted)
-                .text_size(12.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .align(AlignItems::Center)
-                        .child(icon(icons::LIST_PLUS.into()).size(12.0).a11y_hidden())
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| format!("Queued · {}", r.len(rows)))
-                                .text_weight(500),
-                        ),
-                )
-                .child(
+        move |b| {
+            let strip = disclosure(expanded)
+                .id("composer-queued")
+                .header(text(move |r: &mut ReadCx<'_>| {
+                    format!("Queued · {}", r.len(rows))
+                }))
+                .style_trigger(|p| p.h(24.0).min_h(24.0).px(8.0).text_size(12.0))
+                .content(move |_| {
                     col()
                         .max_h(144.0)
+                        .px(8.0)
+                        .pb(SPACE_1)
                         .overflow_y(Overflow::Scroll)
                         .child(each(rows, move |b, id, row| {
-                            queued_row(b, app, id, row, editing)
-                        })),
-                )
+                            queued_row(b, app, id, row, editor)
+                        }))
+                })
+                .build(b);
+            Border::Hairline
+                .apply(strip)
+                .rounded(RADIUS_SM)
+                .bg(WELL)
+                .text_color(ColorToken::TextMuted)
+                .text_size(12.0)
         },
     )
 }
@@ -109,13 +138,14 @@ fn queued_row(
     app: App,
     key: &str,
     entry: RowSignal<(String, QueuedMessage)>,
-    editing: Signal<Option<String>>,
+    editor: QueueEditor,
 ) -> El {
+    let QueueEditor { editing, draft, .. } = editor;
     let key = key.to_owned();
     let row_key = key.clone();
     let is_editing = b.memo(move |r| r.with(editing, |active| active.as_ref() == Some(&row_key)));
-    let draft = b.signal(String::new());
-    let busy = b.signal(false);
+    let row_key = key.clone();
+    let busy = b.memo(move |r| r.with(editor.busy, |pending| pending.contains(&row_key)));
     let id = format!("queued-editor-{key}");
     let begin_key = key.clone();
     let submit =
@@ -131,14 +161,7 @@ fn queued_row(
             {
                 return;
             }
-            apply(
-                w,
-                app,
-                busy,
-                thread,
-                QueueAction::Edit(message.id, text),
-                move |w| w.set(editing, None),
-            );
+            apply(w, app, editor, thread, QueueAction::Edit(message.id, text));
         };
     row()
         .test_id(format!("composer-queued-{key}"))
@@ -213,14 +236,7 @@ fn queued_row(
                             .disabled(busy)
                             .on_press(move |w| {
                                 if let Some((thread, message)) = w.try_get(entry) {
-                                    apply(
-                                        w,
-                                        app,
-                                        busy,
-                                        thread,
-                                        QueueAction::Promote(message.id),
-                                        |_| {},
-                                    );
+                                    apply(w, app, editor, thread, QueueAction::Promote(message.id));
                                 }
                             }),
                     )
@@ -239,7 +255,7 @@ fn queued_row(
                             }),
                     )
                     .child(
-                        icon_button(icons::X)
+                        icon_button(ActionGlyph::Close.icon())
                             .label("Cancel queued message")
                             .build()
                             .test_id("queue-cancel")
@@ -247,14 +263,7 @@ fn queued_row(
                             .disabled(busy)
                             .on_press(move |w| {
                                 if let Some((thread, message)) = w.try_get(entry) {
-                                    apply(
-                                        w,
-                                        app,
-                                        busy,
-                                        thread,
-                                        QueueAction::Cancel(message.id),
-                                        |_| {},
-                                    );
+                                    apply(w, app, editor, thread, QueueAction::Cancel(message.id));
                                 }
                             }),
                     )
@@ -268,31 +277,38 @@ enum QueueAction {
     Cancel(QueuedMessageId),
 }
 
-fn apply(
-    w: &mut WriteCx<'_>,
-    app: App,
-    busy: Signal<bool>,
-    thread: String,
-    action: QueueAction,
-    done: impl FnOnce(&mut WriteCx<'_>) + 'static,
-) {
-    if w.get(busy) {
+fn apply(w: &mut WriteCx<'_>, app: App, editor: QueueEditor, thread: String, action: QueueAction) {
+    let id = match &action {
+        QueueAction::Edit(id, _) | QueueAction::Promote(id) | QueueAction::Cancel(id) => *id,
+    };
+    let key = key(id);
+    if !w.mutate(editor.busy, |pending| pending.insert(key.clone())) {
         return;
     }
-    w.set(busy, true);
     let runtime = app.runtime(w);
-    w.spawn_in(w.scope(), "Update queued message", move |task| async move {
-        let result = match action {
-            QueueAction::Edit(id, text) => runtime.edit_queued_message(&thread, id, text).await,
-            QueueAction::Promote(id) => runtime.promote_queued_message(&thread, id).await,
-            QueueAction::Cancel(id) => runtime.cancel_queued_message(&thread, id).await,
-        };
-        task.write(|w| {
-            w.set(busy, false);
-            match result {
-                Ok(()) => done(w),
-                Err(error) => app.report(w, error),
-            }
-        });
-    });
+    w.spawn_in(
+        editor.scope,
+        "Update queued message",
+        move |task| async move {
+            let edited = matches!(action, QueueAction::Edit(..));
+            let result = match action {
+                QueueAction::Edit(id, text) => runtime.edit_queued_message(&thread, id, text).await,
+                QueueAction::Promote(id) => runtime.promote_queued_message(&thread, id).await,
+                QueueAction::Cancel(id) => runtime.cancel_queued_message(&thread, id).await,
+            };
+            task.write(|w| {
+                w.mutate(editor.busy, |pending| pending.remove(&key));
+                match result {
+                    Ok(())
+                        if edited
+                            && w.with(editor.editing, |active| active.as_ref() == Some(&key)) =>
+                    {
+                        w.set(editor.editing, None);
+                    }
+                    Ok(()) => {}
+                    Err(error) => app.report(w, error),
+                }
+            });
+        },
+    );
 }

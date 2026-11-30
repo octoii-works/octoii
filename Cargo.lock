@@ -5022,6 +5022,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-haptics"
+version = "0.1.7"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+dependencies = [
+ "js-sys",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-ui-kit",
+ "octara",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "octara-headless"
 version = "0.1.7"
 source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
@@ -5547,6 +5561,7 @@ dependencies = [
  "octara-biometrics",
  "octara-desktop-shell",
  "octara-devtools",
+ "octara-haptics",
  "octara-host-native",
  "octara-inspect",
  "octara-network",
@@ -8854,7 +8869,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

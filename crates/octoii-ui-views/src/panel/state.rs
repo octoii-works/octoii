@@ -1,10 +1,14 @@
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 use octara::prelude::*;
 use octoii_client::workspace::DiffScope;
 use octoii_core::agent::ViewVisibility;
 use octoii_core::view::{
-    ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewTarget,
+    ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewRef, ViewTarget,
 };
 use octoii_ui_core::{App, live::TerminalStreamState, prose::PeekTarget};
 use serde::{Deserialize, Serialize};
@@ -15,6 +19,23 @@ use crate::views;
 #[derive(Clone, Copy)]
 pub struct PanelState {
     threads: Signal<BTreeMap<String, ThreadTabs>>,
+    pub(crate) diff_layout: Signal<DiffLayout>,
+    pub(crate) notes: Signal<BTreeMap<String, Vec<DiffNote>>>,
+    pub(crate) sending_notes: Signal<BTreeSet<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum DiffLayout {
+    #[default]
+    Unified,
+    Split,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DiffNote {
+    pub id: u64,
+    pub label: String,
+    pub reference: ViewRef,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -86,6 +107,9 @@ impl PanelState {
     pub fn bind(b: &mut BuildCx<'_>) -> Self {
         let panel = Self {
             threads: b.persisted("octoii.panel-tabs", BTreeMap::new),
+            diff_layout: b.persisted("octoii.diff-layout", DiffLayout::default),
+            notes: b.signal(BTreeMap::new()),
+            sending_notes: b.signal(BTreeSet::new()),
         };
         b.provide(panel);
         panel
@@ -478,6 +502,7 @@ pub fn open_peek(
             open_tab(w, app, panel, thread, TabKey::Files);
         }
     }
+    w.request_command_after_commit("workbench.focus-active-pane");
 }
 
 pub fn open_changes(w: &mut WriteCx<'_>, app: &App, panel: PanelState, path: Option<String>) {

@@ -1,11 +1,14 @@
 mod dock;
 mod surface;
 
-pub(crate) use surface::{mount_security_surface, review_request};
+pub(crate) use surface::{mount_security_surface, provide_fold, question_open, review_request};
 
 use octara::prelude::*;
 use octoii_client::Error;
-use octoii_core::agent::{ApprovalDecision, ApprovalIntent, ApprovalRequest, ToolEffectInput};
+use octoii_core::{
+    agent::{ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalRequest, ToolEffectInput},
+    permissions::{self, Bounds, Effect, Grants, Mode, Verdict, Writes},
+};
 use octoii_ui_core::security::SecurityRequest;
 
 use crate::App;
@@ -14,6 +17,61 @@ use crate::App;
 struct RequestKey {
     thread: String,
     request: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalPresentation {
+    Command,
+    Question,
+    Card,
+}
+
+impl ApprovalPresentation {
+    fn for_request(request: &ApprovalRequest) -> Self {
+        match &request.kind {
+            ApprovalKind::Question { .. } => Self::Question,
+            ApprovalKind::ToolCalls(calls) => match calls.as_slice() {
+                [call]
+                    if call.mode != Mode::Plan
+                        && request.review_reason.is_none()
+                        && routine(call) =>
+                {
+                    Self::Command
+                }
+                _ => Self::Card,
+            },
+            ApprovalKind::Harness(_) => Self::Card,
+        }
+    }
+}
+
+fn routine(call: &ToolEffectInput) -> bool {
+    match tool_action(call) {
+        ("fs.read" | "fs.glob" | "fs.grep", _) | ("shell.process", Some("status")) => true,
+        ("shell.process", Some("run")) => {
+            let Some(command) = nonblank_argument(call, "command") else {
+                return false;
+            };
+            call.call
+                .arguments
+                .get("cwd")
+                .is_none_or(serde_json::Value::is_null)
+                && matches!(
+                    permissions::weigh(
+                        &Effect::Runs {
+                            line: command.to_owned(),
+                            cwd: None
+                        },
+                        Mode::Auto,
+                        call.audience,
+                        &Grants::default(),
+                        &Bounds::default(),
+                    ),
+                    Ok(Verdict::Go(Writes::Workspace))
+                )
+        }
+        _ => false,
+    }
 }
 
 impl RequestKey {

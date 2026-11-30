@@ -3,23 +3,21 @@ use std::fmt;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    button,
     headless::{Choice, MenuState},
     theme::parts::popup_surface,
 };
-use octoii_core::{
-    agent::AgentPhase,
-    catalog::{ThreadStatus, ThreadSummary},
-};
+use octoii_core::catalog::ThreadSummary;
+use octoii_ui_core::bridge::Attention;
 
 use crate::{
     App, Section,
     design::{
         controls::{nav_row, quiet_text},
         tokens::{CONTROL_SM, SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
+        workbench::{ActionGlyph, StatusGlyph, telemetry},
     },
     details::change_counts,
-    sidebar::{ProjectFilter, ProjectNames, dot, metadata_icon, project_badge, thread_title},
+    sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
     theme::{DIFF_ADDED, DIFF_REMOVED},
 };
 
@@ -27,47 +25,57 @@ const ROW_INSET: f32 = SPACE_2 + 2.0;
 const TOUCH_ACTION_SIZE: f32 = 44.0;
 const ROW_GROUP: &str = "sidebar-thread-row";
 
+use super::{Navigation, RowKey, SidebarRow};
+
+static THREAD_LAYOUT: CompiledStyle = CompiledStyle::new(
+    [
+        CompiledStyle::fingerprint("octoii sidebar thread layout"),
+        0,
+        0,
+    ],
+    &[
+        StyleProp::Width(rel(1.0)),
+        StyleProp::Height(px(THREAD_ROW_HEIGHT)),
+        StyleProp::MinWidth(px(0.0)),
+        StyleProp::AlignItems(AlignItems::Stretch),
+        StyleProp::Justify(JustifyContent::Center),
+        StyleProp::Gap(px(SPACE_1)),
+        StyleProp::PaddingLeft(px(ROW_INSET)),
+        StyleProp::PaddingRight(px(ROW_INSET + CONTROL_SM)),
+    ],
+    &[],
+    &[],
+    &[],
+);
+
+#[ui]
 pub(super) fn thread_row(
     b: &mut BuildCx<'_>,
-    app: App,
     id: &str,
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
+    projected: RowSignal<SidebarRow>,
+    navigation: Navigation,
 ) -> El {
+    let app = navigation.app;
     let summary = b.row_signal(app.data.summaries, id.to_owned());
     let press = id.to_owned();
     let selected = id.to_owned();
-    let status_id = id.to_owned();
     let unread_id = id.to_owned();
     let status = b.memo(move |r| {
-        if r.try_with(summary, |thread| thread.archived)
-            .unwrap_or_default()
-        {
-            return ThreadStatus::Idle;
-        }
-        let live = r.with_row(app.data.threads, &status_id, |thread| {
-            thread.map(|thread| {
-                if thread.pending_approval.is_some() {
-                    return ThreadStatus::WaitingApproval;
-                }
-                match thread.phase {
-                    AgentPhase::Idle => ThreadStatus::Idle,
-                    AgentPhase::RunningLlm | AgentPhase::RunningTools => ThreadStatus::Running,
-                    AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,
-                    AgentPhase::Dormant => ThreadStatus::Dormant,
-                }
-            })
-        });
-        live.unwrap_or_else(|| {
-            r.try_with(summary, |thread| thread.status)
-                .unwrap_or(ThreadStatus::Idle)
-        })
+        r.try_with(projected, |row| row.attention)
+            .unwrap_or(Attention::Settled)
     });
-    let trigger = button("")
-        .sm()
-        .ghost()
-        .build()
-        .child(col())
+    let trigger = col()
+        .role(Role::Button)
+        .focusable()
+        .rounded(RadiusToken::Sm)
+        .when(State::FOCUS_VISIBLE, |style| {
+            style.ring(1.0).ring_color(ColorToken::Accent)
+        })
+        .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
+        .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
+        .compiled_style(&THREAD_LAYOUT)
         .test_id(format!("sidebar-thread-{id}"))
         .style_with(move |r, style| {
             let curve = if r.get(app.appearance.reduce_motion) {
@@ -85,12 +93,7 @@ pub(super) fn thread_row(
                 let state = if thread.archived {
                     "Archived"
                 } else {
-                    match phase {
-                        ThreadStatus::Idle => "Idle",
-                        ThreadStatus::Running => "Working",
-                        ThreadStatus::WaitingApproval => "Waiting for approval",
-                        ThreadStatus::Dormant => "Dormant",
-                    }
+                    phase.label()
                 };
                 if unread {
                     format!("{title}, Unread, {state}")
@@ -101,15 +104,10 @@ pub(super) fn thread_row(
             .unwrap_or_else(|| thread_title(None))
         })
         .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
-        .on_press(move |w| app.select(w, &press))
-        .w(rel(1.0))
-        .h(THREAD_ROW_HEIGHT)
-        .min_w(0.0)
-        .align(AlignItems::Stretch)
-        .justify(JustifyContent::Center)
-        .gap(SPACE_1)
-        .pl(ROW_INSET)
-        .pr(ROW_INSET + CONTROL_SM)
+        .on_press(move |w| {
+            navigation.cancel_preview(w);
+            app.select(w, &press);
+        })
         .py(SPACE_2)
         .when(When::Touch, |style| {
             style.pr(ROW_INSET + TOUCH_ACTION_SIZE).py(SPACE_2)
@@ -118,15 +116,17 @@ pub(super) fn thread_row(
         .text_weight(400)
         .text_color(ColorToken::TextMuted)
         .child(thread_content(b, app, id, summary, status, now, projects));
-    thread_actions(b, app, id, summary, trigger)
+    let trigger = navigation.row(b, &RowKey::Thread(id.into()), trigger);
+    thread_actions(b, app, id, summary, status, trigger)
 }
 
+#[ui]
 fn thread_content(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
     summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<ThreadStatus>,
+    status: ReadSignal<Attention>,
     now: Signal<u64>,
     projects: ReadSignal<ProjectNames>,
 ) -> View {
@@ -134,10 +134,9 @@ fn thread_content(
         let workspace = r
             .try_with(summary, |thread| thread.workspace_id.clone())
             .flatten();
-        workspace.map_or_else(
-            || "No project".into(),
-            |id| ProjectFilter::Workspace(id).label(r, projects),
-        )
+        workspace
+            .map(|id| ProjectFilter::Workspace(id).label(r, projects))
+            .unwrap_or_default()
     });
     let count = b.row_signal(app.data.child_counts, id.to_owned());
     let unread_id = id.to_owned();
@@ -159,7 +158,13 @@ fn thread_content(
         .gap(SPACE_2)
         .child(show(
             move |r| r.get(unread),
-            move |_| dot(ColorToken::Accent).test_id("sidebar-thread-unread"),
+            move |_| {
+                icon(StatusGlyph::Unread.icon().into())
+                    .size(10.0)
+                    .text_color(ColorToken::Accent)
+                    .a11y_hidden()
+                    .test_id("sidebar-thread-unread")
+            },
         ))
         .child(show(
             move |r| {
@@ -189,7 +194,10 @@ fn thread_content(
         .min_w(0.0)
         .align(AlignItems::Center)
         .gap(SPACE_1 + 2.0)
-        .child(project_badge(project))
+        .child(show(
+            move |r| r.with(project, |project| !project.is_empty()),
+            move |_| project_badge(project),
+        ))
         .child(show(
             move |r| {
                 r.try_with(summary, |thread| thread.pinned)
@@ -225,7 +233,7 @@ fn child_count(count: RowSignal<usize>) -> View {
                 .shrink(0.0)
                 .child(metadata_icon(icons::BOT))
                 .child(
-                    text(move |r: &mut ReadCx<'_>| {
+                    telemetry(move |r: &mut ReadCx<'_>| {
                         r.try_get(count).unwrap_or_default().to_string()
                     })
                     .text_size(11.0),
@@ -239,11 +247,11 @@ fn thread_changes(
     app: App,
     id: &str,
     summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<ThreadStatus>,
+    status: ReadSignal<Attention>,
 ) -> View {
     let id = id.to_owned();
     let counts = b.memo(move |r| {
-        if !matches!(r.get(status), ThreadStatus::Idle | ThreadStatus::Dormant)
+        if !matches!(r.get(status), Attention::Settled)
             || !r
                 .try_with(summary, |thread| !thread.archived)
                 .unwrap_or_default()
@@ -263,13 +271,13 @@ fn thread_changes(
                 .shrink(0.0)
                 .text_size(11.0)
                 .child(
-                    text(move |r: &mut ReadCx<'_>| {
+                    telemetry(move |r: &mut ReadCx<'_>| {
                         format!("+{}", r.get(counts).unwrap_or_default().1)
                     })
                     .text_color(DIFF_ADDED),
                 )
                 .child(
-                    text(move |r: &mut ReadCx<'_>| {
+                    telemetry(move |r: &mut ReadCx<'_>| {
                         format!("−{}", r.get(counts).unwrap_or_default().2)
                     })
                     .text_color(DIFF_REMOVED),
@@ -278,10 +286,11 @@ fn thread_changes(
     )
 }
 
+#[ui]
 fn thread_status(
     b: &mut BuildCx<'_>,
     summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<ThreadStatus>,
+    status: ReadSignal<Attention>,
     now: Signal<u64>,
 ) -> El {
     let elapsed = b.memo(move |r| {
@@ -292,42 +301,37 @@ fn thread_status(
             return None;
         }
         match (archived, r.get(status)) {
-            (false, ThreadStatus::WaitingApproval) => None,
-            (false, ThreadStatus::Running) => Some(working_time(r.get(now), updated)),
+            (false, Attention::NeedsYou) => None,
+            (false, Attention::Running) => Some(working_time(r.get(now), updated)),
             _ => Some(relative_time(r.get(now), updated)),
         }
     });
     row()
         .align(AlignItems::Center)
+        .gap(3.0)
         .shrink(0.0)
-        .child(show(
-            move |r| r.get(status) == ThreadStatus::WaitingApproval,
-            move |_| {
-                row()
-                    .align(AlignItems::Center)
-                    .gap(4.0)
-                    .text_color(ColorToken::Warning)
-                    .child(
-                        icon(icons::SHIELD_QUESTION_MARK.into())
-                            .size(12.0)
-                            .a11y_hidden(),
-                    )
-                    .child(text("Waiting for you").text_size(11.0))
+        .child(keyed(
+            move |r| r.get(status),
+            |_, attention| {
+                let (glyph, ink) = match attention {
+                    Attention::NeedsYou => (StatusGlyph::NeedsYou, ColorToken::Warning),
+                    Attention::Running => (StatusGlyph::Running, ColorToken::Accent),
+                    Attention::Settled => return el(),
+                };
+                icon(glyph.icon().into())
+                    .size(12.0)
+                    .text_color(ink)
+                    .tooltip(attention.label())
+                    .a11y_hidden()
             },
         ))
         .child(
-            text(move |r: &mut ReadCx<'_>| {
+            telemetry(move |r: &mut ReadCx<'_>| {
                 r.get(elapsed)
                     .map_or_else(String::new, |age| age.to_string())
             })
             .text_size(11.0)
-            .text_color(move |r: &mut ReadCx<'_>| {
-                if r.get(status) == ThreadStatus::Running {
-                    ColorToken::Accent
-                } else {
-                    ColorToken::TextMuted
-                }
-            }),
+            .text_color(ColorToken::TextMuted),
         )
 }
 
@@ -348,11 +352,16 @@ enum Settlement {
 }
 
 impl Settlement {
-    fn read(r: &mut ReadCx<'_>, summary: RowSignal<ThreadSummary>) -> Self {
+    fn read(
+        r: &mut ReadCx<'_>,
+        summary: RowSignal<ThreadSummary>,
+        status: ReadSignal<Attention>,
+    ) -> Self {
+        let settled = r.get(status) == Attention::Settled;
         r.try_with(summary, |thread| {
             if thread.archived {
                 Self::Restore
-            } else if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Dormant) {
+            } else if settled {
                 Self::Archive
             } else {
                 Self::InProgress
@@ -395,12 +404,14 @@ fn thread_actions(
     app: App,
     id: &str,
     summary: RowSignal<ThreadSummary>,
+    status: ReadSignal<Attention>,
     trigger: El,
 ) -> El {
     let actions_id = format!("sidebar-thread-actions-{id}");
     let trigger_id = format!("sidebar-thread-{id}");
     let panel_id = format!("sidebar-thread-menu-{id}");
     let menu_id = id.to_owned();
+    let settlement = b.memo(move |r| Settlement::read(r, summary, status));
     let selected_id = id.to_owned();
     let anchor = b.signal(None);
     let focused = b.signal(false);
@@ -430,7 +441,16 @@ fn thread_actions(
                 _ => None,
             },
             is_open,
-            move |b| thread_action_menu(b, app, &menu_id, summary, anchor, &trigger_id, &panel_id),
+            move |b| {
+                thread_action_menu(
+                    b,
+                    app,
+                    &menu_id,
+                    settlement,
+                    anchor,
+                    (&trigger_id, &panel_id),
+                )
+            },
         );
     row()
         .group(ROW_GROUP)
@@ -497,7 +517,7 @@ fn thread_action_slot(id: String, focused: Signal<bool>, anchor: Signal<Option<M
                         .text_color(ColorToken::Text)
                 })
                 .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
-                .child(icon(icons::ELLIPSIS.into()).a11y_hidden())
+                .child(icon(ActionGlyph::More.icon().into()).a11y_hidden())
                 .on_press(move |w| {
                     w.set_if_changed(anchor, Some(MenuAnchor::Row));
                 }),
@@ -508,14 +528,13 @@ fn thread_action_menu(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
-    summary: RowSignal<ThreadSummary>,
+    settlement: ReadSignal<Settlement>,
     anchor: Signal<Option<MenuAnchor>>,
-    trigger_id: &str,
-    panel_id: &str,
+    ids: (&str, &str),
 ) -> El {
     const ITEM: &str = "settlement";
     const DELETE: &str = "delete";
-    let settlement = b.memo(move |r| Settlement::read(r, summary));
+    let (trigger_id, panel_id) = ids;
     let choices = b.derive_list(move |r| {
         let action = r.get(settlement);
         vec![

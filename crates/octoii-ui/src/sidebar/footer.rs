@@ -12,34 +12,101 @@ use crate::{
     design::{
         controls::quiet_text,
         surface::{hairline_divider, popover_style},
-        tokens::{SPACE_2, SPACE_3},
+        tokens::{APP_RAIL_WIDTH, CONTROL_SM, SPACE_2, SPACE_3},
+        workbench::{ActionGlyph, HAIRLINE},
     },
 };
 
 use super::dot;
 
-pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
+const RAIL_PITCH: f32 = 38.0;
+
+static RAIL: CompiledStyle = CompiledStyle::new(
+    [
+        CompiledStyle::fingerprint("octoii app rail layout"),
+        CompiledStyle::fingerprint("octoii app rail edge"),
+        0,
+    ],
+    &[
+        StyleProp::Width(px(APP_RAIL_WIDTH)),
+        StyleProp::Shrink(0.0),
+        StyleProp::Gap(px(RAIL_PITCH - CONTROL_SM)),
+        StyleProp::AlignItems(AlignItems::Center),
+        StyleProp::PaddingBottom(px(7.0)),
+        StyleProp::BorderRight(px(1.0)),
+    ],
+    &[StyleProp::StaticColor(ColorTarget::Border, &HAIRLINE)],
+    &[],
+    &[],
+);
+
+#[ui]
+pub(crate) fn app_rail(b: &mut BuildCx<'_>, app: App) -> El {
+    let viewport = b.viewport();
+    let compact = move |r: &mut ReadCx<'_>| r.get(app.layout.compact);
+    let room = move |r: &mut ReadCx<'_>| {
+        let titlebar = if compact(r) {
+            0.0
+        } else {
+            r.get(app.layout.chrome_padding).bottom.max(36.0)
+        };
+        r.get(viewport).size.height - titlebar - 14.0
+    };
     col()
-        .test_id("sidebar-footer")
-        .shrink(0.0)
-        .gap(SPACE_2)
-        .pt(7.0)
-        .pb(8.0)
-        .child(undo(app))
-        .child(
-            row()
-                .align(AlignItems::Center)
-                .gap(4.0)
-                .child(
-                    icon_button(icons::SETTINGS)
-                        .label("Settings")
-                        .build()
-                        .test_id("sidebar-settings")
-                        .on_press(move |w| app.navigate(w, Section::Settings)),
-                )
-                .child(automations(app))
-                .child(peers(b, app)),
-        )
+        .compiled_style(&RAIL)
+        .test_id("app-rail")
+        .role(Role::Navigation)
+        .label("App navigation")
+        .h(rel(1.0))
+        .style_with(move |r, style| {
+            let height = if compact(r) {
+                7.0
+            } else {
+                r.get(app.layout.chrome_padding).bottom.max(36.0)
+            };
+            style.pt(height)
+        })
+        .child((
+            icon_button(ActionGlyph::Sidebar.icon())
+                .label("Threads")
+                .build()
+                .size(CONTROL_SM)
+                .test_id("app-rail-threads")
+                .on_press(move |w| {
+                    if w.get(app.layout.section) != Section::Thread {
+                        app.navigate(w, Section::Thread);
+                    }
+                    w.set(app.layout.sidebar_open, true);
+                    if let Some(id) = w.get(app.layout.current) {
+                        w.reveal_row(
+                            "sidebar-threads",
+                            super::list::projection::RowKey::Thread(id),
+                        );
+                    }
+                }),
+            show(
+                move |r| room(r) >= 4.0 * RAIL_PITCH,
+                move |_| automations(app),
+            ),
+            show(move |r| room(r) >= 5.0 * RAIL_PITCH, move |b| peers(b, app)),
+            el().grow(1.0).min_h(0.0).a11y_hidden(),
+            icon_button(ActionGlyph::Account.icon())
+                .label("Account")
+                .build()
+                .size(CONTROL_SM)
+                .test_id("app-rail-account")
+                .on_press(|w| w.request_command("octoii.settings.accounts")),
+            icon_button(ActionGlyph::Settings.icon())
+                .label("Settings")
+                .build()
+                .size(CONTROL_SM)
+                .test_id("sidebar-settings")
+                .on_press(|w| w.request_command("octoii.settings")),
+        ))
+}
+
+pub(super) fn footer(app: App) -> El {
+    col().test_id("sidebar-footer").shrink(0.0).child(undo(app))
 }
 
 fn undo(app: App) -> View {
@@ -87,6 +154,7 @@ fn automations(app: App) -> El {
         .label("Automations")
         .build()
         .test_id("sidebar-automations")
+        .size(CONTROL_SM)
         .position(Position::Relative)
         .a11y_value(move |r: &mut ReadCx<'_>| {
             Arc::<str>::from(if active(r) { "Active automations" } else { "" })
@@ -107,12 +175,17 @@ fn peers(b: &mut BuildCx<'_>, app: App) -> El {
         .test_id("sidebar-peers")
         .popup(
             PopupOptions::default()
-                .placement(Placement::ABOVE.align(Align::Start).fit(true))
+                .placement(Placement::RIGHT.align(Align::Start).fit(true))
                 .width(290.0)
                 .max_height(370.0)
                 .surface_style(popover_style().p(SPACE_3)),
         )
-        .trigger(icon_button(icons::SERVER).label("Daemon and peers").build())
+        .trigger(
+            icon_button(icons::SERVER)
+                .label("Daemon and peers")
+                .build()
+                .size(CONTROL_SM),
+        )
         .content(move |b| peer_panel(b, app))
         .build(b)
 }

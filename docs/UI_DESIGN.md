@@ -4,7 +4,7 @@ This is the UI and interaction specification for M4B and later. [Architecture](A
 
 ## Visual principles
 
-1. Separate levels with 2–4% surface tone changes and 1 px hairlines at 6–10% alpha. Keep chrome free of box shadows. Group related items in the same surface.
+1. Separate flat chrome and matte floating surfaces with 2–4% surface tone changes and 1 px hairlines at 6–10% alpha. Keep chrome free of box shadows. Group related items in the same surface.
 2. Use system sans-serif for human language and monospace with tabular numbers for timestamps, branches, diff counts, tool names, durations, model and Harness names, shortcuts and context percentages.
 3. Use 4–6 px radii and `Radius::Concentric` for nested shapes. Align the left edges of content, controls and headings. Give rows compact, consistent vertical spacing.
 4. Keep roughly 95% of the surface neutral. Reserve color for meaning. Use amber for Needs You, red and green for changes and failures where appropriate, and a small accent for focus or unread. Convey those states with text or glyphs as well.

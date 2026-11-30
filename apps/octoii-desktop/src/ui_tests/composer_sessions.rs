@@ -138,7 +138,7 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
             node(tree, &sidebar).is_some_and(|row| {
                 row.label
                     .as_deref()
-                    .is_some_and(|label| label.contains("Working"))
+                    .is_some_and(|label| label.contains("Running"))
             })
         })
         .await;
@@ -194,7 +194,9 @@ async fn running_composer_switches_actions_and_handles_promote_cancel_and_steer(
         assert_eq!(ui.node("composer-stop").label.as_deref(), Some("Stop"));
 
         ui.replace_text("composer", "Never submit this");
-        assert_eq!(ui.node("composer-send").label.as_deref(), Some("Steer"));
+        let send = ui.node("composer-send").target;
+        assert_eq!(ui.node("composer-send").label.as_deref(), Some("Send"));
+        assert_eq!(ui.node("composer-stop").label.as_deref(), Some("Stop"));
         mods.send_replace(true);
         ui.wait_for(
             "the modifier switches the primary action to Queue",
@@ -204,8 +206,10 @@ async fn running_composer_switches_actions_and_handles_promote_cancel_and_steer(
             },
         )
         .await;
+        assert_eq!(ui.node("composer-send").target, send);
         ui.key(Key::Enter, Modifiers::META);
         ui.wait_for_node("queue-cancel").await;
+        ui.capture_workbench_fixture("m4b-queue.png");
         ui.press("queue-cancel");
         ui.wait_for("the queued follow-up is cancelled", |tree| {
             node(tree, "composer-queued").is_none()
@@ -351,6 +355,66 @@ async fn selecting_reply_text_attaches_a_frozen_quote() {
                     && reference.evidence == ViewEvidence::Text { snippet: excerpt.into() })
             }))
         }));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn conversation_rewind_recovers_a_prompt_only_into_an_empty_draft() {
+    let (models, model) = fixture_models(mock([
+        assistant_reply("First answer."),
+        assistant_reply("Second answer."),
+    ]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Conversation rewind", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_model(&model).await;
+        let prior_prompt = "The prior prompt";
+        for (prompt, answer) in [
+            ("The first prompt", "First answer."),
+            (prior_prompt, "Second answer."),
+        ] {
+            ui.send(prompt).await;
+            ui.wait_for("the turn settles", |tree| {
+                has_text(tree, answer) && node(tree, "composer-stop").is_none()
+            })
+            .await;
+        }
+        let reader = ReadProfile::open(&profile).await.unwrap();
+        let checkpoints = reader.thread_checkpoints(&thread).await.unwrap();
+        let turn = *checkpoints.last().unwrap();
+        let rewind = format!("rewind-turn-{turn}");
+        let current_draft = "Keep the new draft";
+        ui.replace_text("composer", current_draft);
+        ui.press(&rewind);
+        assert!(!ui.node("rewind-files").interactive);
+        assert!(!ui.node("rewind-conversation-and-files").interactive);
+        ui.press("rewind-conversation");
+        ui.wait_for("the checkpoint is restored", |tree| {
+            has_text(tree, &format!("Restored checkpoint before turn {turn}"))
+        })
+        .await;
+        ui.command("octoii.focus");
+        assert_eq!(
+            ui.snapshot().editor.unwrap().value.as_deref(),
+            Some(current_draft)
+        );
+
+        ui.replace_text("composer", "");
+        ui.press(&rewind);
+        ui.press("rewind-conversation");
+        ui.command("octoii.focus");
+        ui.wait_for("the prior prompt is recovered", |tree| {
+            tree.editor
+                .as_ref()
+                .and_then(|editor| editor.value.as_deref())
+                == Some(prior_prompt)
+        })
+        .await;
         ui.close();
         runtime.shutdown().await.unwrap();
     })

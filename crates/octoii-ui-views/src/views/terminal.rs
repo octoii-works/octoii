@@ -11,9 +11,8 @@ use octoii_ui_core::{
     live::{TerminalStreamState, ThreadLiveHub},
 };
 
-use super::{
-    ViewOwner, code, index_view, source_row_text, source_slice, status, toolbar, viewport,
-};
+use super::source::{LineExtents, next_revision, text_chunk};
+use super::{ViewOwner, code, index_view, source_row_text, status, toolbar, viewport};
 use crate::panel::{self, PanelState, TabKey};
 
 pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -66,11 +65,18 @@ fn decode_range(
             output,
         );
     } else {
-        let bytes = [&head[start..], &tail[..end - head.len()]].concat();
-        parser.decode(&bytes, range.start, output);
+        let head = &head[start..];
+        parser.decode(head, range.start, output);
+        parser.decode_next(
+            head,
+            &tail[..end - start - head.len()],
+            range.start + head.len() as u64,
+            output,
+        );
     }
 }
 
+#[cfg(test)]
 fn snapshot_text(source: Option<&TerminalStreamState>, clear_at: u64) -> String {
     let Some(source) = source else {
         return String::new();
@@ -92,10 +98,11 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
         let state = panel.terminal(r, &terminal.thread, &terminal.key);
         (state.offset, state.locked)
     });
-    let rows = terminal_rows(b, move |r| {
+    let output = terminal_rows(b, move |r| {
         let (clear_at, locked) = r.get(state);
         (locked.or_else(|| r.get(source)), clear_at)
     });
+    let rows = output.rows;
     let lock = owner.clone();
     let clear = owner.clone();
     let attach = owner.clone();
@@ -162,18 +169,12 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                         .test_id("panel-terminal-reference")
                         .disabled(bind(move |r| r.len(rows) == 0))
                         .on_press(move |w| {
-                            let (clear_at, locked) = w.get(state);
-                            let snapshot = locked.or_else(|| w.get(source));
-                            let output = snapshot_text(snapshot.as_ref(), clear_at);
-                            let mut start = output.len().saturating_sub(12 * 1024);
-                            while !output.is_char_boundary(start) {
-                                start += 1;
-                            }
+                            let excerpt = w.read(|r| terminal_excerpt(r, output));
                             attach.stage_text(
                                 w,
                                 ViewKind::Terminal,
                                 ViewAnchor::Whole,
-                                source_slice(&output, start..output.len()),
+                                &excerpt,
                                 None,
                             );
                         }),
@@ -185,10 +186,17 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
 
 pub(super) fn terminal_inline(b: &mut BuildCx<'_>, thread: &str, id: &str) -> El {
     let source = terminal_source(b, thread, id);
-    let rows = terminal_rows(b, move |r| (r.get(source), 0));
-    let body = col()
-        .min_w(0)
-        .style_with(move |r, style| style.h((r.len(rows) as f32 * 17.).clamp(42., 260.)));
+    let rows = terminal_rows(b, move |r| (r.get(source), 0)).rows;
+    let body = col().min_w(0).style_with(move |r, style| {
+        let count = r.len(rows);
+        let extents = LineExtents {
+            revision: count as u64,
+            rows: count,
+            height: TERMINAL_ROW_HEIGHT,
+        };
+        let height = extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row));
+        style.h((height as f32).clamp(42., 260.))
+    });
     terminal_output(b, body, rows, "inline-terminal")
 }
 
@@ -212,7 +220,7 @@ fn terminal_source(
 fn terminal_output(
     b: &mut BuildCx<'_>,
     body: El,
-    rows: ReadList<u64, String>,
+    rows: ReadList<u64, TerminalLine>,
     id: &'static str,
 ) -> El {
     let cache = ExtentCache::new(b);
@@ -232,35 +240,160 @@ fn terminal_output(
         .child(virtual_each_with_copy(
             rows,
             VirtualOptions {
-                estimated_row_height: 17.0,
+                estimated_row_height: TERMINAL_ROW_HEIGHT,
                 ..VirtualOptions::default()
             }
-            .extent_cache(cache),
+            .extent_cache(cache)
+            .measure_height(|_, line, width| {
+                let extents = TerminalExtents { line, width };
+                extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row)) as f32
+            }),
             move |_, index, row| {
                 code(bind(move |r| {
-                    r.try_with(row, |line| terminal_line(line).to_owned())
+                    r.try_with(row, |line| line.text().to_owned())
                         .unwrap_or_default()
                 }))
                 .px(12)
-                .min_h(17)
+                .min_h(TERMINAL_ROW_HEIGHT)
                 .test_id(format!("{id}-line-{index}"))
                 .text_wrap(TextWrap::Words)
             },
-            |_, line| source_row_text(terminal_line(line)),
+            |_, line| source_row_text(line.text()),
         ))
 }
 
-fn terminal_line(line: &str) -> &str {
-    source_slice(line, 0..line.len())
+const TERMINAL_ROW_HEIGHT: f32 = 17.0;
+const TERMINAL_CELL_WIDTH: f32 = 7.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TerminalLine {
+    revision: u64,
+    text: String,
+    columns: usize,
+}
+
+impl TerminalLine {
+    fn new(revision: u64, text: String) -> Self {
+        let columns = terminal_columns(&text);
+        Self {
+            revision,
+            text,
+            columns,
+        }
+    }
+
+    fn text(&self) -> &str {
+        text_chunk(self, 0..self.len_bytes())
+    }
+
+    fn extend(&mut self, revision: u64, trim: usize, text: &str) {
+        self.revision = revision;
+        self.columns += terminal_columns(text);
+        if trim > 0 {
+            // The only trimmed value is the replacement for an incomplete UTF-8 sequence.
+            self.columns -= 1;
+        }
+        self.text.truncate(self.text.len() - trim);
+        self.text.push_str(text);
+    }
+}
+
+impl ExternalTextSource for TerminalLine {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn len_bytes(&self) -> usize {
+        self.text.len()
+    }
+
+    fn chunk_at(&self, byte: usize) -> Option<(usize, &str)> {
+        (byte < self.text.len()).then_some((0, self.text.as_str()))
+    }
+}
+
+// Wrapping remains native. The decoded row's character count estimates columns for
+// the sparse viewport before it has a measured glyph layout.
+fn terminal_columns(text: &str) -> usize {
+    text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum()
+}
+
+struct TerminalExtents<'a> {
+    line: &'a TerminalLine,
+    width: f32,
+}
+
+impl ExternalExtentSource for TerminalExtents<'_> {
+    fn revision(&self) -> u64 {
+        self.line.revision().rotate_left(32) ^ u64::from(self.width.to_bits())
+    }
+
+    fn len(&self, axis: ExtentAxis) -> usize {
+        match axis {
+            ExtentAxis::Row => {
+                if self.width <= 24.0 || !self.width.is_finite() {
+                    return 1;
+                }
+                let columns = ((self.width - 24.0) / TERMINAL_CELL_WIDTH).max(1.0) as usize;
+                self.len(ExtentAxis::Column).div_ceil(columns).max(1)
+            }
+            ExtentAxis::Column => self.line.columns,
+        }
+    }
+
+    fn offset(&self, axis: ExtentAxis, boundary: usize) -> f64 {
+        let unit = match axis {
+            ExtentAxis::Row => TERMINAL_ROW_HEIGHT,
+            ExtentAxis::Column => TERMINAL_CELL_WIDTH,
+        };
+        boundary as f64 * f64::from(unit)
+    }
+}
+
+fn terminal_excerpt(r: &mut ReadCx<'_>, output: TerminalRows) -> String {
+    const LIMIT: usize = 12 * 1024;
+    let rows = output.rows;
+    let trailing_newline = r.get(output.trailing_newline);
+    let mut chunks = Vec::new();
+    let mut used = usize::from(trailing_newline);
+    for rank in (0..r.len(rows)).rev() {
+        let Some(key) = r.row(rows, rank) else { break };
+        r.with_row(rows, &key, |line| {
+            let Some(line) = line else { return };
+            let end = line.len_bytes();
+            let start = line
+                .text()
+                .ceil_char_boundary(end.saturating_sub(LIMIT - used));
+            let text = text_chunk(line, start..end);
+            chunks.push(text.to_owned());
+            used += text.len() + 1;
+        });
+        if used >= LIMIT {
+            break;
+        }
+    }
+    chunks.reverse();
+    let mut excerpt = chunks.join("\n");
+    if trailing_newline {
+        excerpt.push('\n');
+    }
+    excerpt
 }
 
 type TerminalInput = (Option<TerminalStreamState>, u64);
 
+#[derive(Clone, Copy)]
+struct TerminalRows {
+    rows: ReadList<u64, TerminalLine>,
+    trailing_newline: Signal<bool>,
+}
+
 fn terminal_rows(
     b: &mut BuildCx<'_>,
     input: impl Fn(&mut ReadCx<'_>) -> TerminalInput + 'static,
-) -> ReadList<u64, String> {
+) -> TerminalRows {
     let rows = b.list_from([]);
+    let trailing_newline = b.signal(false);
     let live = b.alloc_scoped_state(None::<LiveRows>);
     b.watch(input, move |w, input, _| match input {
         (Some(source), clear_at) => {
@@ -269,19 +402,26 @@ fn terminal_rows(
             let state = state
                 .get_or_insert_with(|| LiveRows::new(retained(source, *clear_at).start, *clear_at));
             let edits = state.advance(source, *clear_at);
+            let terminated = state.tail_len == 0 && state.starts.len() > 1;
+            w.set_if_changed(trailing_newline, terminated);
             if reset {
                 w.reconcile_list(rows, Vec::new());
             }
+            let revision = next_revision();
             for edit in edits {
-                edit.apply(w, rows);
+                edit.apply(w, rows, revision);
             }
         }
         (None, _) => {
             *w.scoped_state_mut(live).expect("terminal decoder scope") = None;
+            w.set_if_changed(trailing_newline, false);
             w.reconcile_list(rows, Vec::new());
         }
     });
-    rows.read_only()
+    TerminalRows {
+        rows: rows.read_only(),
+        trailing_newline,
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -322,6 +462,25 @@ struct Decoder {
 }
 
 impl Decoder {
+    // A ring split can bisect at most one code point. Replay only its incomplete
+    // bytes on the stack, preserving ANSI state in the same decoder.
+    fn decode_next(&mut self, head: &[u8], mut tail: &[u8], mut offset: u64, output: &mut Decoded) {
+        let mut bridge = [0; 4];
+        bridge[..self.pending].copy_from_slice(&head[head.len() - self.pending..]);
+        while self.pending > 0 {
+            let Some((&byte, rest)) = tail.split_first() else {
+                return;
+            };
+            let pending = self.pending;
+            bridge[pending] = byte;
+            self.decode(&bridge[..=pending], offset - pending as u64, output);
+            bridge.copy_within(pending + 1 - self.pending..pending + 1, 0);
+            offset += 1;
+            tail = rest;
+        }
+        self.decode(tail, offset, output);
+    }
+
     fn decode(&mut self, mut bytes: &[u8], mut offset: u64, output: &mut Decoded) {
         self.pending = 0;
         while !bytes.is_empty() {
@@ -401,12 +560,13 @@ enum RowEdit {
 }
 
 impl RowEdit {
-    fn apply(self, w: &mut WriteCx<'_>, rows: StateList<u64, String>) {
+    fn apply(self, w: &mut WriteCx<'_>, rows: StateList<u64, TerminalLine>, revision: u64) {
         match self {
-            Self::Insert(index, key, text) => w.insert_row(rows, index, key, text),
+            Self::Insert(index, key, text) => {
+                w.insert_row(rows, index, key, TerminalLine::new(revision, text))
+            }
             Self::Extend(key, trim, text) => w.update_row(rows, &key, |line| {
-                line.truncate(line.len() - trim);
-                line.push_str(&text);
+                line.extend(revision, trim, &text);
             }),
             Self::Remove(key) => {
                 w.remove_row(rows, &key);
@@ -555,10 +715,10 @@ mod tests {
     use octara::runtime::graph::{delta::Changes, list::ListDelta};
     use octara_inspect::driver::HeadlessDriver;
 
-    fn fixture(app: &mut octara::App) -> (Signal<TerminalInput>, ReadList<u64, String>) {
+    fn fixture(app: &mut octara::App) -> (Signal<TerminalInput>, ReadList<u64, TerminalLine>) {
         app.build(|b| {
             let input = b.signal((None, 0));
-            let rows = terminal_rows(b, move |r| r.get(input));
+            let rows = terminal_rows(b, move |r| r.get(input)).rows;
             (input, rows)
         })
         .unwrap()
@@ -567,7 +727,7 @@ mod tests {
     fn update(
         app: &mut octara::App,
         input: Signal<TerminalInput>,
-        rows: ReadList<u64, String>,
+        rows: ReadList<u64, TerminalLine>,
         bytes: &VecDeque<u8>,
         end: u64,
         clear_at: u64,
@@ -582,12 +742,12 @@ mod tests {
         assert_rows(app, rows, &expected);
     }
 
-    fn assert_rows(app: &mut octara::App, rows: ReadList<u64, String>, expected: &str) {
+    fn assert_rows(app: &mut octara::App, rows: ReadList<u64, TerminalLine>, expected: &str) {
         app.update(|w| {
             let keys = w.keys(rows);
             assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
             let actual: Vec<_> = keys.iter().filter_map(|key| w.get_row(rows, key)).collect();
-            assert_eq!(actual, expected.lines().collect::<Vec<_>>());
+            assert!(actual.iter().map(TerminalLine::text).eq(expected.lines()));
         })
         .unwrap();
     }
@@ -631,7 +791,8 @@ mod tests {
                 let clear_at = b.signal(0);
                 let rows = terminal_rows(b, move |r| {
                     (r.get(locked).or_else(|| r.get(live)), r.get(clear_at))
-                });
+                })
+                .rows;
                 (live, locked, clear_at, rows)
             })
             .unwrap();
@@ -747,5 +908,48 @@ mod tests {
             offset: bytes.len() as u64,
         };
         assert_eq!(snapshot_text(Some(&source), 0), "ok\ndone");
+    }
+
+    #[test]
+    fn terminal_reference_borrows_decoded_output_and_preserves_final_newline() {
+        let mut driver = HeadlessDriver::default();
+        let app = driver.app_mut();
+        let (input, output) = app
+            .build(|b| {
+                let input = b.signal((None, 0));
+                (input, terminal_rows(b, move |r| r.get(input)))
+            })
+            .unwrap();
+        let source = "prefix🌙".repeat(2_000) + "\nlast\n";
+        let bytes = source.as_bytes().iter().copied().collect::<VecDeque<_>>();
+        app.update(|w| {
+            w.set(
+                input,
+                (
+                    Some(TerminalStreamState {
+                        offset: bytes.len() as u64,
+                        bytes: Arc::new(bytes),
+                    }),
+                    0,
+                ),
+            )
+        })
+        .unwrap();
+        let excerpt = app
+            .update(|w| w.read(|r| terminal_excerpt(r, output)))
+            .unwrap();
+        assert_eq!(
+            excerpt,
+            &source[source.ceil_char_boundary(source.len() - 12 * 1024)..]
+        );
+        app.update(|w| {
+            w.read(|r| {
+                r.with_row(output.rows, &0, |line| {
+                    let line = line.unwrap();
+                    assert_eq!(line.text().as_ptr(), line.text.as_ptr());
+                });
+            })
+        })
+        .unwrap();
     }
 }

@@ -57,15 +57,22 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         assert!(!ui.has("sidebar-needs-you"));
         assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(false));
         ui.send("Ask a question").await;
-        ui.wait_for_node("approval-open-security").await;
+        ui.wait_for_node("security-inline-surface").await;
         let commands = ui.driver.take_host_commands();
         assert!(commands.iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: Some(badge) } if badge.as_ref() == "1")));
         assert!(commands.iter().any(|command| matches!(command, HostCommand::RequestUserAttention { attention: UserAttention::Informational, .. })));
-        assert!(!ui.has("composer"));
-        ui.press("approval-open-security");
-        assert!(ui.has("security-surface"));
+        assert!(ui.has("composer"));
         assert!(has_text(&ui.snapshot(), "Continue this turn?"));
+        ui.capture_workbench_fixture("m4b-inline-question.png");
         ui.tap("ask-answer");
+        ui.key(Key::Escape, Modifiers::empty());
+        assert!(!ui.has("security-inline-surface"));
+        assert!(ui.has("composer"));
+        assert!(ui.has("thread-waiting"));
+        assert_eq!(ui.snapshot().focus, Some(ui.node("approval-open-security").target));
+        ui.press("approval-open-security");
+        assert!(ui.has("security-inline-surface"));
+        assert_eq!(ui.snapshot().focus, Some(ui.node("ask-answer").target));
         ui.text("Continue.");
         ui.press("ask-allow");
         ui.wait_for_within(
@@ -86,12 +93,13 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
             |tree| node(tree, "approval-open-security").is_some(),
         )
         .await;
-        assert!(!ui.has("composer"));
+        assert!(ui.has("composer"));
         assert!(ui.has("thread-waiting"));
         ui.press("sidebar-needs-you");
         ui.wait_for_title("Resident turn").await;
         ui.press("approval-open-security");
         assert!(ui.has("ask-effect-0"));
+        ui.capture_workbench_fixture("m4b-protected-approval.png");
         assert!(!ui.has("sidebar-needs-you"));
         assert!(!ui.has("ask-effect-0-details"));
         ui.press("ask-effect-0-details-toggle");

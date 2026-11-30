@@ -5,7 +5,7 @@ use octara_icons as icons;
 use octara_kit::{
     ButtonVariant, PopupOptions, combobox,
     headless::{Choice, ComboboxState, SelectionModel},
-    popover,
+    icon_button, popover,
 };
 use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
@@ -21,6 +21,13 @@ use crate::{
     },
     details,
 };
+
+use super::{
+    toolbar::ControlSize,
+    utility::{BELT_HEIGHT, belt_control},
+};
+
+pub(super) const MODEL_MAX_WIDTH: f32 = 196.0;
 
 fn provider_label(id: &str) -> &str {
     match id {
@@ -58,7 +65,17 @@ fn compact_context(tokens: u64) -> String {
     }
 }
 
-pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> View {
+pub(super) fn model_label(b: &mut BuildCx<'_>, model: Signal<String>) -> ReadSignal<String> {
+    b.memo(move |r| r.with(model, |id| split_model_id(id).1.to_owned()))
+}
+
+pub(super) fn model_picker(
+    b: &mut BuildCx<'_>,
+    app: App,
+    model: Signal<String>,
+    label: ReadSignal<String>,
+    size: ControlSize,
+) -> View {
     let choices = b.derive_list(move |r| {
         r.with(app.composer.models, |models| {
             models
@@ -77,26 +94,20 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
         move |r| r.with(model, |model| (!model.is_empty()).then(|| model.clone())),
         move |w, choice| w.set(model, choice.unwrap_or_default()),
     );
-    let label = b.memo(move |r| {
-        let id = r.get(model);
-        split_model_id(&id).1.to_owned()
-    });
     scope("Combobox[composer-model]", move |b| {
         let selection = SelectionModel::single(b, selected);
         let state = ComboboxState::new(b, choices, selection);
-        let trigger = picker_trigger(None, label, ButtonVariant::Ghost)
-            .test_id("composer-model")
-            .label("Model")
-            .tooltip("Model for the next turn")
-            .a11y_value(label)
-            .text_color(ColorToken::TextMuted)
-            .style_with(move |r, p| {
-                p.max_w(if r.get(app.layout.compact) {
-                    148.0
-                } else {
-                    196.0
-                })
-            });
+        let trigger = match size {
+            ControlSize::Label => picker_trigger(None, label, ButtonVariant::Ghost)
+                .text_family(FontFamilyToken::Mono)
+                .max_w(MODEL_MAX_WIDTH),
+            ControlSize::Icon => compact_trigger(icons::CPU),
+        }
+        .test_id("composer-model")
+        .label("Model")
+        .tooltip("Model for the next turn")
+        .a11y_value(label)
+        .text_color(ColorToken::TextMuted);
         state.anchored_overlay(
             trigger,
             Placement::ABOVE.align(Align::Start).fit(true),
@@ -249,30 +260,49 @@ pub(super) fn model_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>)
     })
 }
 
-pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>) -> El {
-    let open = b.signal(false);
-    let effort = b.memo(move |r| {
+pub(super) fn effort_selection(
+    b: &mut BuildCx<'_>,
+    app: App,
+    model: Signal<String>,
+) -> ReadSignal<Option<ReasoningEffort>> {
+    b.memo(move |r| {
         let model = r.get(model);
         r.with(app.data.catalog, |catalog| {
             catalog.preferences.reasoning_for(&model)
         })
-    });
-    let label = b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned());
+    })
+}
+
+pub(super) fn effort_caption(
+    b: &mut BuildCx<'_>,
+    effort: ReadSignal<Option<ReasoningEffort>>,
+) -> ReadSignal<String> {
+    b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned())
+}
+
+pub(super) fn effort_picker(
+    b: &mut BuildCx<'_>,
+    app: App,
+    model: Signal<String>,
+    effort: ReadSignal<Option<ReasoningEffort>>,
+    label: ReadSignal<String>,
+    size: ControlSize,
+) -> El {
+    let open = b.signal(false);
     let hint = "Reasoning effort for the default model";
     let brain = icon(icons::BRAIN.into())
         .size(12.0)
         .shrink(0.0)
         .text_color(ColorToken::TextMuted)
         .a11y_hidden();
+    let trigger = match size {
+        ControlSize::Label => picker_trigger(Some(brain), label, ButtonVariant::Ghost),
+        ControlSize::Icon => compact_trigger(icons::BRAIN),
+    };
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-effort")
         .popup(picker_popup().placement(Placement::ABOVE.fit(true)))
-        .trigger(
-            picker_trigger(Some(brain), label, ButtonVariant::Ghost)
-                .label(hint)
-                .tooltip(hint)
-                .a11y_value(label),
-        )
+        .trigger(trigger.label(hint).tooltip(hint).a11y_value(label))
         .content(move |_| {
             col().children(
                 [
@@ -300,6 +330,15 @@ pub(super) fn effort_picker(b: &mut BuildCx<'_>, app: App, model: Signal<String>
         .build(b)
 }
 
+fn compact_trigger(glyph: icons::LucideIcon) -> El {
+    icon_button(glyph)
+        .build()
+        .size(26.0)
+        .shrink(0.0)
+        .rounded(RADIUS_SM)
+        .text_color(ColorToken::TextMuted)
+}
+
 fn effort_label(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::None => "None",
@@ -319,8 +358,7 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
         .size(11.5)
         .shrink(0.0)
         .a11y_hidden();
-    let trigger = picker_trigger(Some(shield), label, ButtonVariant::Ghost)
-        .h(22.0)
+    let trigger = belt_control(picker_trigger(Some(shield), label, ButtonVariant::Ghost))
         .px(5.0)
         .text_size(11.5)
         .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
@@ -450,6 +488,7 @@ pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
                 .px(2.0)
                 .min_w(0.0)
                 .text_size(11.5)
+                .h(BELT_HEIGHT)
                 .text_color(ColorToken::TextMuted.alpha(0.85))
                 .child(environment_picker(b, app, environment))
                 .child(branch_picker(b, app, thread, branch.as_deref()))
@@ -475,11 +514,11 @@ fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) 
         .test_id("composer-hosts")
         .popup(toolbar_popup())
         .trigger(
-            picker_trigger(
+            belt_control(picker_trigger(
                 Some(icon(icons::MONITOR.into()).size(12.0).a11y_hidden()),
                 environment,
                 ButtonVariant::Ghost,
-            )
+            ))
             .text_size(11.5)
             .label("New thread in workspace"),
         )
@@ -524,12 +563,13 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
         .test_id("composer-branches")
         .popup(toolbar_popup())
         .trigger(
-            picker_trigger(
+            belt_control(picker_trigger(
                 Some(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden()),
                 branch.unwrap_or("Branch").to_owned(),
                 ButtonVariant::Ghost,
-            )
+            ))
             .text_size(11.5)
+            .text_family(FontFamilyToken::Mono)
             .max_w(140.0)
             .label("Switch branch"),
         )

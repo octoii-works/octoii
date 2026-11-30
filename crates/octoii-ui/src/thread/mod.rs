@@ -28,6 +28,7 @@ use crate::{
         disclosure::disclosure_branch,
         keyed_by,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_6},
+        workbench::{ActionGlyph, StatusGlyph},
     },
     details, panel, views,
 };
@@ -43,7 +44,9 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
                 .and_then(|id| app.data.thread(r, &id)),
         )
     });
-    let can_float = b.memo(move |r| r.get(wide) && !r.get(app.layout.panel_open));
+    let desktop_inspector = b.memo(move |r| !r.get(app.layout.compact) && app.has_workbench(r));
+    let can_float =
+        b.memo(move |r| r.get(desktop_inspector) && r.get(wide) && !r.get(app.layout.panel_open));
     let compact_details = b.signal(false);
     b.watch(
         move |r| {
@@ -81,16 +84,19 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
         ))
         .child(show(
             move |r| r.get(selected),
-            move |_| thread_body(app, projection, can_float, memory),
+            move |b| thread_body(b, app, projection, desktop_inspector, can_float, memory),
         ))
 }
 
 fn thread_body(
+    b: &mut BuildCx<'_>,
     app: App,
     projection: ReadSignal<SharedThread>,
+    desktop_inspector: ReadSignal<bool>,
     can_float: ReadSignal<bool>,
     memory: ViewportMemory,
 ) -> El {
+    crate::approval::provide_fold(b);
     row()
         .grow(1.0)
         .basis(0.0)
@@ -106,11 +112,21 @@ fn thread_body(
                     move |r| r.get(app.layout.current).unwrap_or_default(),
                     move |b, id| active_transcript(b, app, id, memory),
                 ))
-                .child(composer::dock(app, projection)),
+                .child(composer::dock(b, app, projection)),
         )
         .child(show(
-            move |r| r.get(can_float) && r.get(app.layout.details_float),
-            move |b| details::float(b, app, projection, app.layout.details_float),
+            move |r| r.get(desktop_inspector),
+            move |b| {
+                details::float(b, app, projection, app.layout.details_float).style_with(
+                    move |r, style| {
+                        if r.get(can_float) && r.get(app.layout.details_float) {
+                            style
+                        } else {
+                            style.display(Display::None)
+                        }
+                    },
+                )
+            },
         ))
 }
 
@@ -311,7 +327,9 @@ fn header_controls(
                         .test_id("thread-details")
                         .placement(Placement::BELOW.fit(true))
                         .trigger(trigger)
-                        .style_panel(|style| style.glass_regular().rounded_concentric())
+                        .style_panel(|style| {
+                            style.material(MaterialToken::Elevated).rounded_concentric()
+                        })
                         .content(move |b| details::content(b, app, projection, compact_details))
                         .build(b)
                 }
@@ -379,14 +397,20 @@ fn thread_attention(app: App) -> El {
             "thread-attention",
             attention,
             move |_, state| match state {
-                Attention::Running => status_pill(ColorToken::Accent, icons::CIRCLE_DOT, "Running"),
+                Attention::Running => {
+                    status_pill(ColorToken::Accent, StatusGlyph::Running.icon(), "Running")
+                }
                 Attention::NeedsYou => status_pill(
                     ColorToken::Warning,
-                    icons::SHIELD_QUESTION_MARK,
-                    "Waiting for you",
+                    StatusGlyph::NeedsYou.icon(),
+                    "Needs You",
                 )
                 .test_id("thread-waiting"),
-                Attention::Settled => status_pill(ColorToken::TextMuted, icons::CHECK, "Settled"),
+                Attention::Settled => status_pill(
+                    ColorToken::TextMuted,
+                    StatusGlyph::Settled.icon(),
+                    "Settled",
+                ),
             },
         ))
 }
@@ -451,7 +475,7 @@ fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
     popover(PopoverState::controlled(open.into()))
         .test_id("thread-open-workspace")
         .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
-        .style_panel(|style| style.glass_regular().rounded_concentric())
+        .style_panel(|style| style.material(MaterialToken::Elevated).rounded_concentric())
         .trigger(
             button("Open")
                 .sm()
@@ -544,7 +568,7 @@ fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMe
         ))
 }
 
-fn bottom_pill(app: App, streaming: Memo<bool>, trim_enabled: Signal<bool>) -> El {
+fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
     row()
         .position(Position::Absolute)
         .bottom(11.0)
@@ -552,20 +576,22 @@ fn bottom_pill(app: App, streaming: Memo<bool>, trim_enabled: Signal<bool>) -> E
         .justify(JustifyContent::Center)
         .pointer_events_none()
         .child(
-            button("Back to bottom")
+            button("Jump to latest")
                 .sm()
                 .secondary()
-                .leading(icon(icons::ARROW_DOWN.into()).size(13.0).a11y_hidden())
+                .leading(
+                    icon(ActionGlyph::Jump.icon().into())
+                        .size(13.0)
+                        .a11y_hidden(),
+                )
                 .trailing(show(move |r| r.get(streaming), move |b| pulse_dot(b, app)))
                 .text_size(11.5)
                 .build()
                 .test_id("thread-back-to-bottom")
                 .pointer_events(true)
+                .preserve_focus_on_press()
                 .rounded(Radius::Full)
-                .on_press(move |w| {
-                    w.set_if_changed(trim_enabled, true);
-                    w.scroll_to_end(TRANSCRIPT);
-                }),
+                .on_press(jump),
         )
 }
 
@@ -704,7 +730,9 @@ fn turn_changes(
 
 fn transcript_width(body: El, app: App) -> El {
     body.w(rel(1.0))
-        .style_with(move |r, style| style.max_w(app.reading_width(r, READING_MAX_WIDTH)))
+        .style_with(move |r, style| {
+            style.max_w(app.reading_measure(r, READING_MAX_WIDTH) + 2.0 * SPACE_6)
+        })
         .align_self(AlignItems::Center)
         .px(SPACE_6)
 }

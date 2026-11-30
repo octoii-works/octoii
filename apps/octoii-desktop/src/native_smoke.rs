@@ -15,7 +15,6 @@ mod tests {
         runtime::RestartState,
     };
     use octoii_client::{RuntimeHandle, profile::AUTHORITY_FILE};
-    use octoii_ui::theme::ThemeSettings;
 
     const MAIN: &str = "octoii.main";
 
@@ -35,7 +34,7 @@ mod tests {
         fixture.create_keychain();
         let capture = fixture.directory.path().join("first-frame.png");
         let mut desktop = fixture.launch(&capture);
-        let vibrant = desktop.frame(&capture);
+        let frame = desktop.frame(&capture);
         let daemon = fixture.daemon_pid();
         fixture.assert_keychain_authority();
         desktop.quit();
@@ -43,16 +42,9 @@ mod tests {
         let first = state.window_geometry[MAIN];
         assert!(first.position.is_some());
         assert_eq!(state.normal_window_geometry[MAIN], first);
-        assert_sidebar_chrome(&vibrant, first.scale);
-        assert_eq!(vibrant.get_pixel(vibrant.width() - 4, 40)[3], 255);
-        let mut appearance = serde_json::to_value(ThemeSettings::default()).unwrap();
-        appearance["light"]["opaqueWindows"] = true.into();
-        appearance["dark"]["opaqueWindows"] = true.into();
-        fs::write(
-            fixture.profile().join("appearance.json"),
-            serde_json::to_vec(&appearance).unwrap(),
-        )
-        .unwrap();
+        assert_sidebar_chrome(&frame, first.scale);
+        assert_eq!(frame.get_pixel(4, 40)[3], 255);
+        assert_eq!(frame.get_pixel(frame.width() - 4, 40)[3], 255);
         let position = Point::new(112.0, 96.0);
         let size = Size::new(936.0, 648.0);
         let requested = octara::WindowGeometry {
@@ -74,7 +66,7 @@ mod tests {
 
         let capture = fixture.directory.path().join("restored-frame.png");
         let mut desktop = fixture.launch(&capture);
-        let opaque = desktop.frame(&capture);
+        let restored_frame = desktop.frame(&capture);
         // The first frame can arrive before the window-state debounce fires.
         desktop.quit();
         let state = fixture.window_state();
@@ -89,19 +81,16 @@ mod tests {
             Some(&serde_json::json!(false))
         );
         assert_eq!(
-            opaque.dimensions(),
+            restored_frame.dimensions(),
             (
                 (size.width * restored.scale).round() as u32,
                 (size.height * restored.scale).round() as u32
             )
         );
-        assert_sidebar_chrome(&opaque, restored.scale);
-        assert_eq!(opaque.get_pixel(4, 40)[3], 255);
-        // Native composition follows the offscreen scene capture. Compare rendered sidebar colors.
-        assert_ne!(
-            vibrant.get_pixel(4, 40),
-            opaque.get_pixel(4, 40),
-            "glass and opaque sidebar colors should differ"
+        assert_eq!(restored_frame.get_pixel(4, 40)[3], 255);
+        assert_eq!(
+            restored_frame.get_pixel(restored_frame.width() - 4, 40)[3],
+            255
         );
         assert_eq!(fixture.daemon_pid(), daemon);
     }

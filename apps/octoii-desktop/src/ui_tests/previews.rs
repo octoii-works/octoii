@@ -122,8 +122,10 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
-        let planner = create_thread(&runtime, &model, "Release planner", None).await;
-        let notes = create_thread(&runtime, &model, "Architecture notes", None).await;
+        let workspace = git_workspace(profile.parent().unwrap());
+        let planner =
+            create_thread(&runtime, &model, "Release planner", Some(workspace.clone())).await;
+        let notes = create_thread(&runtime, &model, "Architecture notes", Some(workspace)).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
         assert!(ui.has("new-thread-page"));
@@ -203,14 +205,14 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(ui.has("panel-tab-files"));
         assert!(ui.has("panel-changes"));
 
-        let sidebar_width = ui.width("sidebar");
+        let sidebar_width = ui.width("sidebar-shell") + ui.width("sidebar-splitter");
         let conversation = ui.node("conversation").target.node().unwrap();
         let splitter = ui.node("panel-splitter").target;
         let split_width = ui.width("right-panel");
-        assert_eq!(ui.width("panel-splitter"), 7.0);
+        assert_eq!(ui.width("panel-splitter"), 8.0);
         assert_eq!(
             ui.width("conversation"),
-            SCREEN_WIDE.width - sidebar_width - 7.0 - split_width
+            SCREEN_WIDE.width - sidebar_width - 8.0 - split_width
         );
         ui.act(
             splitter,
@@ -238,12 +240,15 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(ui.has("panel-changes"));
         ui.press("panel-close-changes");
         assert!(ui.has("panel-empty"));
+        let pane = ui.node("right-panel").target.node().unwrap();
         ui.press("panel-hide");
         assert!(!ui.has("right-panel"));
+        assert_eq!(ui.runtime_window().tree().test_ids("right-panel"), &[pane]);
         ui.dispatch(Input::Host(HostReply::MenuCommand {
             name: "octoii.changes".into(),
             chord: None,
         }));
+        assert_eq!(ui.node("right-panel").target.node(), Some(pane));
         assert!(ui.has("panel-changes"));
         ui.press("panel-hide");
 
@@ -303,7 +308,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
 }
 
 #[tokio::test]
-async fn compact_changes_comment_submits_exact_view_reference() {
+async fn compact_changes_notes_send_exact_view_reference_without_using_the_draft() {
     let (models, model) = fixture_models(mock([assistant_reply("Comment received.")]));
     with_daemon(models, move |profile| async move {
         let workspace = git_workspace(profile.parent().unwrap());
@@ -332,12 +337,18 @@ async fn compact_changes_comment_submits_exact_view_reference() {
         ui.back();
         assert!(!ui.has("right-panel"));
         assert!(ui.has("conversation"));
+        ui.replace_text("composer", "Separate unsent draft");
         ui.press("thread-changes");
+        ui.wait_for_node("panel-diff-jump").await;
+        ui.press("panel-diff-jump");
         ui.wait_for_node("panel-diff-file-notes.txt").await;
         ui.press("panel-diff-file-notes.txt");
+        ui.wait_for("Jump to File finishes closing", |tree| {
+            node(tree, "panel-diff-jump-drawer").is_none()
+        }).await;
         let line = "panel-diff-line-unified-2";
         ui.wait_for_node(line).await;
-        assert_eq!(ui.node(line).label.as_deref(), Some("Comment on new line 1"));
+        assert_eq!(ui.node("panel-diff-annotate-unified-2").label.as_deref(), Some("Comment on new line 1"));
         let theme = octoii_ui::theme::ThemeSettings::default()
             .theme(octoii_ui::theme::ThemeVariant::Light);
         let [r, g, b, _] = theme.get(octara::prelude::ColorToken::Surface).components;
@@ -350,15 +361,20 @@ async fn compact_changes_comment_submits_exact_view_reference() {
         ]);
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
         assert_eq!(tree.visual(tree.test_ids(line)[0]).background, Some(tint));
-        ui.tap(line);
+        ui.press("panel-diff-annotate-unified-2");
         ui.node("panel-diff-comment-input");
         ui.text("Clarify these notes.");
         ui.press("panel-diff-comment-add");
 
+        assert!(ui.has("right-panel"));
+        ui.press("panel-diff-notes");
+        ui.press("panel-diff-notes-send");
+        ui.press("panel-back");
         assert!(!ui.has("right-panel"));
-        assert!(ui.has("composer-view-ref-0"));
-        ui.wait_for_model(&model).await;
-        ui.press("composer-send");
+        assert!(!ui.has("composer-view-ref-0"));
+        let composer = ui.node("composer").target;
+        ui.act(composer, AgentAction::Accessibility { action: A11yAction::Focus });
+        assert_eq!(ui.snapshot().editor.and_then(|editor| editor.value).as_deref(), Some("Separate unsent draft"));
         ui.wait_for("committed reply", |tree| has_text(tree, "Comment received.")).await;
         let history = ReadProfile::open(&profile).await.unwrap().history(&thread).await.unwrap();
         let expected = ViewRef {
