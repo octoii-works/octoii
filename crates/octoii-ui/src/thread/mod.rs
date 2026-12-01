@@ -130,7 +130,7 @@ fn header_leading_slot(
             move |r| !r.get(app.layout.compact) && !r.get(app.layout.sidebar_open),
             move |_| {
                 row().items_center().gap_1().pr(sp(1.0)).child((
-                    IconAction::ghost(icons::PANEL_LEFT, "Show sidebar")
+                    IconAction::ghost(icons::SIDEBAR_SIMPLE, "Show sidebar")
                         .size(26.0)
                         .test_id("show-sidebar")
                         .on_press(move |w| w.set(app.layout.sidebar_open, true)),
@@ -495,7 +495,7 @@ fn header_controls(app: App) -> El {
         .align(AlignItems::Center)
         .gap_1()
         .child(
-            IconAction::ghost(icons::PANEL_RIGHT, "Toggle right pane")
+            IconAction::ghost(icons::SQUARE_SPLIT_HORIZONTAL, "Toggle right pane")
                 .size(26.0)
                 .test_id("thread-panel-toggle")
                 .on_press(move |w| {
@@ -531,13 +531,13 @@ fn thread_attention(app: App) -> El {
                     .bg(ColorToken::Accent.alpha(0.14))
                     .text_color(ColorToken::Accent),
                 Attention::NeedsYou => Pill::chrome("Needs You")
-                    .leading_icon(icons::BELL_DOT)
+                    .leading_icon(icons::BELL_RINGING)
                     .test_id("thread-waiting")
                     .build()
                     .bg(ColorToken::Warning.alpha(0.14))
                     .text_color(ColorToken::Warning),
                 Attention::Failed => Pill::chrome("Failed")
-                    .leading_icon(icons::CIRCLE_X)
+                    .leading_icon(icons::X_CIRCLE)
                     .build()
                     .bg(ColorToken::Danger.alpha(0.14))
                     .text_color(ColorToken::Danger),

@@ -338,7 +338,7 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         move |_| {
             Pill::chrome(caption)
                 .leading_icon(icons::FOLDER)
-                .trailing_icon(icons::CHEVRON_DOWN)
+                .trailing_icon(icons::CARET_DOWN)
                 .build()
                 .label("Project or workspace")
                 .a11y_value(caption)

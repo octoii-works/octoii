@@ -10,8 +10,8 @@ use crate::design::{
     primitives::IconAction,
 };
 
-/// Borderless compact switch (`SurfaceElevated` off / `Accent` on, `MotionToken::Tactile`,
-/// `HapticToken::ImpactLight`) wrapping `octara_kit::switch`.
+/// Borderless Rex-proportioned capsule switch (`34 × 20 px`, `SurfaceSelected` off /
+/// `Accent` on, crisp white circular thumb, `MotionToken::Tactile`, `HapticToken::ImpactLight`).
 pub struct ToggleSwitch {
     value: Binding<bool>,
     label: String,
@@ -37,13 +37,16 @@ impl ToggleSwitch {
         let mut control = switch(self.value)
             .label(self.label)
             .haptic(HapticToken::ImpactLight)
+            .style_track(|s| {
+                s.rounded(Radius::Full)
+                    .border(0.0)
+                    .shadow(Shadows::None)
+                    .bg(ColorToken::SurfaceSelected)
+            })
+            .style_thumb(|s| s.rounded(Radius::Full).shadow_sm())
             .build()
-            .bg(ColorToken::SurfaceElevated)
-            .border(0.0)
             .select_none()
-            .cursor(CursorStyle::Arrow)
-            .motion_tactile()
-            .when(State::CHECKED, |s| s.bg(ColorToken::Accent));
+            .cursor(CursorStyle::Arrow);
         if let Some(id) = self.test_id {
             control = control.test_id(id);
         }
@@ -103,32 +106,48 @@ impl<T: Copy + Eq + 'static, const N: usize> SegmentedPill<T, N> {
             },
         );
         let options = b.list_from(choices.map(|(_, label, id)| (id, Choice::new(label))));
-        row().shrink(0.0).child(
-            segmented(selected, options)
-                .id(self.group_id)
-                .sm()
-                .configure(move |group| {
-                    group
-                        .label(self.label)
-                        .select_none()
-                        .cursor(CursorStyle::Arrow)
-                })
-                .style_track(|style| {
-                    style
-                        .border(0.0)
-                        .bg(ColorToken::SurfaceElevated)
-                        .rounded_md()
-                        .p(2.0)
-                        .gap(2.0)
-                })
-                .style_indicator(|style| {
-                    style
-                        .bg(ColorToken::SurfaceSelected)
-                        .shadow(Shadows::None)
-                        .rounded_sm()
-                        .motion_tactile()
-                }),
-        )
+        row()
+            .shrink(0.0)
+            .rounded(Radius::Full)
+            .border(0.0)
+            .light(|s| s.bg(ColorToken::Background))
+            .dark(|s| s.bg(ColorToken::Surface))
+            .child(
+                segmented(selected, options)
+                    .id(self.group_id)
+                    .sm()
+                    .configure(move |group| {
+                        group
+                            .label(self.label)
+                            .select_none()
+                            .cursor(CursorStyle::Arrow)
+                    })
+                    .style_track(|style| {
+                        style
+                            .border(0.0)
+                            .shadow(Shadows::None)
+                            .bg(Color::TRANSPARENT)
+                            .rounded(Radius::Full)
+                            .p(2.0)
+                            .gap(2.0)
+                    })
+                    .style_option(|style| {
+                        style
+                            .border(0.0)
+                            .h(24.0)
+                            .px(12.0)
+                            .py(0.0)
+                            .rounded(Radius::Full)
+                            .text_xs()
+                    })
+                    .style_indicator(|style| {
+                        style
+                            .border(0.0)
+                            .bg(ColorToken::Surface)
+                            .rounded(Radius::Full)
+                            .motion_tactile()
+                    }),
+            )
     }
 }
 
@@ -345,9 +364,10 @@ impl InlineStepper {
                 .align(AlignItems::Center)
                 .p(2.0)
                 .gap(2.0)
-                .rounded_md()
+                .rounded(Radius::Full)
                 .border(0.0)
-                .bg(ColorToken::SurfaceElevated)
+                .light(|s| s.bg(ColorToken::Background))
+                .dark(|s| s.bg(ColorToken::Surface))
                 .motion_tactile(),
         )
         .child((dec, readout, inc));
@@ -478,22 +498,36 @@ impl FormSection {
 
     #[ui]
     pub fn build(self) -> El {
-        let mut section = col().w(rel(1.0)).min_w(0.0).gap(20.0).pb(24.0);
+        let mut section = col().w(rel(1.0)).min_w(0.0).gap(8.0).pb(20.0);
         if let Some(title) = self.title {
             section = section.child(
                 text(title)
                     .role(Role::Heading)
                     .level(3)
+                    .px(4.0)
                     .text_xs()
                     .text_weight(600)
                     .text_color(ColorToken::TextMuted)
                     .select_none(),
             );
         }
+        let mut group = col()
+            .w(rel(1.0))
+            .min_w(0.0)
+            .px(16.0)
+            .py(6.0)
+            .gap(4.0)
+            .rounded_xl()
+            .bg(ColorToken::SurfaceElevated)
+            .border(0.0)
+            .shadow(Shadows::Token(ShadowToken::Xs));
+        for item in self.rows {
+            group = group.child(el().w(rel(1.0)).min_w(0.0).py(8.0).child(item));
+        }
         if let Some(id) = self.test_id {
             section = section.test_id(id);
         }
-        section.children(self.rows)
+        section.child(group)
     }
 }
 

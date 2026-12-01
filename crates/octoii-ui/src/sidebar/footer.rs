@@ -35,7 +35,7 @@ pub(super) fn footer(
                 .align(AlignItems::Center)
                 .gap(6.0)
                 .child(
-                    IconAction::circle(icons::SETTINGS, "Settings")
+                    IconAction::circle(icons::GEAR_SIX, "Settings")
                         .size(28.0)
                         .test_id("sidebar-settings")
                         .on_press(|w| w.request_command("octoii.settings")),
@@ -52,7 +52,7 @@ pub(super) fn footer(
                         .bg(ColorToken::SurfaceElevated)
                         .border(0.0)
                         .child(
-                            IconAction::ghost(icons::SEARCH, "Filter sidebar")
+                            IconAction::ghost(icons::MAGNIFYING_GLASS, "Filter sidebar")
                                 .size(24.0)
                                 .icon_size(13.0)
                                 .test_id("sidebar-filter-toggle")
@@ -65,7 +65,7 @@ pub(super) fn footer(
                                 }),
                         )
                         .child(
-                            IconAction::ghost(icons::LIST_FILTER, "Activity mode")
+                            IconAction::ghost(icons::FUNNEL_SIMPLE, "Activity mode")
                                 .size(24.0)
                                 .icon_size(13.0)
                                 .test_id("sidebar-active-filter")
@@ -89,7 +89,7 @@ pub(super) fn footer(
                         ),
                 )
                 .child(
-                    IconAction::circle(icons::LAYOUT_GRID, "Command palette & overview")
+                    IconAction::circle(icons::SQUARES_FOUR, "Command palette & overview")
                         .size(28.0)
                         .test_id("sidebar-commands")
                         .on_press(|w| w.request_command("octoii.commands")),

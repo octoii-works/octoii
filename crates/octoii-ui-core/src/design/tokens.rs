@@ -15,13 +15,13 @@ pub const SIDEBAR_INSET: f32 = 16.0;
 pub const PILL_ROW_MARGIN_X: f32 = 8.0;
 /// Inner horizontal padding on `PillRow` (`PILL_ROW_MARGIN_X + PILL_ROW_PADDING_X == SIDEBAR_INSET`).
 pub const PILL_ROW_PADDING_X: f32 = 8.0;
-/// Top row height in the left sidebar aligned with macOS traffic lights.
-pub const SIDEBAR_TOP_HEIGHT: f32 = 38.0;
+/// Top row height in the left sidebar aligned with macOS traffic lights and L0 floating header.
+pub const SIDEBAR_TOP_HEIGHT: f32 = 42.0;
 /// Bottom floating strip height in the left sidebar.
 pub const SIDEBAR_BOTTOM_HEIGHT: f32 = 40.0;
 
-/// Frameless top header height inside `Thread` and standard panes.
-pub const HEADER_HEIGHT: f32 = 40.0;
+/// Frameless top header height on L0 `Background` above L1 panes.
+pub const HEADER_HEIGHT: f32 = 42.0;
 /// Hover-reveal header height inside tool panes (`Changes`, `Files`, `Terminal`, `Browser`, `Artifact`).
 pub const TOOL_HEADER_HEIGHT: f32 = 36.0;
 /// Minimum height for the pure single-row composer.

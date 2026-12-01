@@ -187,7 +187,7 @@ fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
         .justify(JustifyContent::End)
         .gap_1()
         .child(
-            IconAction::ghost(icons::PANEL_LEFT, "Hide sidebar")
+            IconAction::ghost(icons::SIDEBAR_SIMPLE, "Hide sidebar")
                 .size(28.0)
                 .test_id("sidebar-collapse")
                 .on_press(move |w| w.set(app.layout.sidebar_open, false)),

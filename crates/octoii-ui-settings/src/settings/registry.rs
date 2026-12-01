@@ -14,7 +14,7 @@ pub(super) struct SectionSpec {
     pub section: SettingsPage,
     pub label: &'static str,
     pub id: &'static str,
-    pub icon: icons::LucideIcon,
+    pub icon: icons::PhosphorIcon,
     pub settings: &'static [Setting],
 }
 
@@ -186,7 +186,7 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
         section: SettingsPage::Models,
         label: "Models & Harnesses",
         id: "settings-models",
-        icon: icons::SPARKLES,
+        icon: icons::SPARKLE,
         settings: &[Setting::new(
             DefaultModel,
             "setting-default-model",
@@ -257,7 +257,7 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
         section: SettingsPage::Extensions,
         label: "Extensions",
         id: "settings-extensions",
-        icon: icons::PUZZLE,
+        icon: icons::PUZZLE_PIECE,
         settings: &[
             Setting::new(
                 Skills,
@@ -279,7 +279,7 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
         section: SettingsPage::Secrets,
         label: "Secrets",
         id: "settings-secrets",
-        icon: icons::KEY_ROUND,
+        icon: icons::KEY,
         settings: &[Setting::new(
             Credentials,
             "setting-credentials",

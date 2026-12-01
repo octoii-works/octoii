@@ -175,7 +175,7 @@ fn thread_content(
                             RunStatus::Failed => ColorToken::Danger,
                             RunStatus::Quiet => ColorToken::TextMuted,
                         };
-                        CardDeckIcon::new(icons::MESSAGE_SQUARE, count)
+                        CardDeckIcon::new(icons::CHAT_CIRCLE, count)
                             .tint(tint)
                             .build()
                     },
@@ -293,7 +293,7 @@ fn age_slot(
                 .rounded(RadiusToken::Sm)
                 .text_color(ColorToken::TextMuted)
                 .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
-                .child(icon(icons::ELLIPSIS.into()).size(14.0).a11y_hidden())
+                .child(icon(icons::DOTS_THREE.into()).size(14.0).a11y_hidden())
                 .test_id(format!("sidebar-thread-actions-{id}"))
                 .absolute()
                 .right(0.0)
@@ -337,7 +337,7 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                             .gap(3.0)
                             .test_id("sidebar-thread-parent")
                             .child(
-                                icon(icons::CORNER_DOWN_RIGHT.into())
+                                icon(icons::ARROW_ELBOW_DOWN_RIGHT.into())
                                     .size(10.5)
                                     .text_color(ColorToken::TextMuted)
                                     .shrink(0.0)

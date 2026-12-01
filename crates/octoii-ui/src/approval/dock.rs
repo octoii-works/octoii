@@ -328,7 +328,7 @@ fn question(approval: Approval, prompt: &str) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
     let keyboard = approval.clone();
-    card("Agent question", icons::MESSAGE_SQUARE)
+    card("Agent question", icons::CHAT_CIRCLE)
         .child(
             text(prompt)
                 .test_id("ask-prompt")
@@ -389,7 +389,7 @@ fn permission(
         .first()
         .map(|call| effect(b, &approval, 0, call, None));
     let submitting = approval.submitting;
-    card(title, icons::SHIELD_QUESTION_MARK)
+    card(title, icons::SHIELD_WARNING)
         .children(preview)
         .children(
             review
@@ -483,59 +483,56 @@ fn batch_permission(
         rows = rows.child(effect(b, &approval, index, call, Some(prompt(call))).child(actions));
     }
     let apply = approval.clone();
-    card(
-        format!("Review {count} actions"),
-        icons::SHIELD_QUESTION_MARK,
-    )
-    .child(rows)
-    .children(
-        review
-            .filter(|reason| !reason.trim().is_empty())
-            .map(review_feedback),
-    )
-    .child(approval.feedback())
-    .child(
-        row()
-            .test_id("ask-actions")
-            .wrap(FlexWrap::Wrap)
-            .justify(JustifyContent::Start)
-            .gap(6.0)
-            .child(approval.action(
-                "Deny all",
-                ButtonVariant::Secondary,
-                ApprovalDecision::Deny,
-                Answer::Omit,
-            ))
-            .child(
-                button("Apply decisions")
-                    .sm()
-                    .variant(ButtonVariant::Primary)
-                    .test_id("ask-apply-decisions")
-                    .disabled(move |r: &mut ReadCx<'_>| {
-                        r.get(submitting) || r.with(decisions, |choices| choices.len() != count)
-                    })
-                    .on_press(move |w| {
-                        let intent = ApprovalIntent::new(
-                            &apply.request,
-                            ApprovalResolution {
-                                id: apply.request.id.clone(),
-                                outcome: ApprovalOutcome::ToolCalls {
-                                    decisions: w.get(decisions),
-                                    requested_instead: None,
+    card(format!("Review {count} actions"), icons::SHIELD_WARNING)
+        .child(rows)
+        .children(
+            review
+                .filter(|reason| !reason.trim().is_empty())
+                .map(review_feedback),
+        )
+        .child(approval.feedback())
+        .child(
+            row()
+                .test_id("ask-actions")
+                .wrap(FlexWrap::Wrap)
+                .justify(JustifyContent::Start)
+                .gap(6.0)
+                .child(approval.action(
+                    "Deny all",
+                    ButtonVariant::Secondary,
+                    ApprovalDecision::Deny,
+                    Answer::Omit,
+                ))
+                .child(
+                    button("Apply decisions")
+                        .sm()
+                        .variant(ButtonVariant::Primary)
+                        .test_id("ask-apply-decisions")
+                        .disabled(move |r: &mut ReadCx<'_>| {
+                            r.get(submitting) || r.with(decisions, |choices| choices.len() != count)
+                        })
+                        .on_press(move |w| {
+                            let intent = ApprovalIntent::new(
+                                &apply.request,
+                                ApprovalResolution {
+                                    id: apply.request.id.clone(),
+                                    outcome: ApprovalOutcome::ToolCalls {
+                                        decisions: w.get(decisions),
+                                        requested_instead: None,
+                                    },
                                 },
-                            },
-                        );
-                        apply.submit_intent(w, intent);
-                    })
-                    .build(),
-            )
-            .child(approval.action(
-                "Approve all",
-                ButtonVariant::Secondary,
-                ApprovalDecision::Approve,
-                Answer::Omit,
-            )),
-    )
+                            );
+                            apply.submit_intent(w, intent);
+                        })
+                        .build(),
+                )
+                .child(approval.action(
+                    "Approve all",
+                    ButtonVariant::Secondary,
+                    ApprovalDecision::Approve,
+                    Answer::Omit,
+                )),
+        )
 }
 
 fn row_decision(
@@ -591,7 +588,7 @@ fn review_feedback(reason: String) -> El {
 }
 
 fn provider_permission(approval: Approval, description: &str) -> El {
-    card("Provider approval", icons::SHIELD_QUESTION_MARK)
+    card("Provider approval", icons::SHIELD_WARNING)
         .child(
             text(description)
                 .text_wrap(TextWrap::Words)
@@ -870,7 +867,7 @@ static CARD: CompiledStyle = CompiledStyle::new(
 );
 
 #[ui]
-fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
+fn card(title: impl Into<String>, glyph: icons::PhosphorIcon) -> El {
     let title = title.into();
     col()
         .compiled_style(&CARD)

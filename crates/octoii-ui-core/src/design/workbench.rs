@@ -1,7 +1,7 @@
 //! Shared presentation for the native workbench and a terminal backend.
 
 use octara::prelude::*;
-use octara_icons::{self as icons, LucideIcon};
+use octara_icons::{self as icons, PhosphorIcon};
 use octoii_core::catalog::WorkspaceColor;
 
 const BORDER_INK: ColorValue = ColorValue::Token(ColorToken::BorderSubtle);
@@ -93,12 +93,12 @@ pub enum StatusGlyph {
 }
 
 impl StatusGlyph {
-    pub const fn icon(self) -> LucideIcon {
+    pub const fn icon(self) -> PhosphorIcon {
         match self {
-            Self::NeedsYou => icons::BELL_DOT,
+            Self::NeedsYou => icons::BELL_RINGING,
             Self::Running => icons::CIRCLE_DASHED,
-            Self::Settled => icons::CIRCLE_CHECK,
-            Self::Failed => icons::CIRCLE_X,
+            Self::Settled => icons::CHECK_CIRCLE,
+            Self::Failed => icons::X_CIRCLE,
             Self::Unread => icons::DOT,
         }
     }
@@ -133,22 +133,22 @@ pub enum ActionGlyph {
 }
 
 impl ActionGlyph {
-    pub const fn icon(self) -> LucideIcon {
+    pub const fn icon(self) -> PhosphorIcon {
         match self {
-            Self::Sidebar => icons::PANEL_LEFT,
-            Self::Panel => icons::PANEL_RIGHT,
-            Self::Settings => icons::SETTINGS,
-            Self::Account => icons::USER_ROUND,
-            Self::Search => icons::SEARCH,
+            Self::Sidebar => icons::SIDEBAR_SIMPLE,
+            Self::Panel => icons::SQUARE_SPLIT_HORIZONTAL,
+            Self::Settings => icons::GEAR_SIX,
+            Self::Account => icons::USER,
+            Self::Search => icons::MAGNIFYING_GLASS,
             Self::Add => icons::PLUS,
             Self::Close => icons::X,
-            Self::Expand => icons::CHEVRON_RIGHT,
-            Self::Collapse => icons::CHEVRON_DOWN,
+            Self::Expand => icons::CARET_RIGHT,
+            Self::Collapse => icons::CARET_DOWN,
             Self::Jump => icons::ARROW_DOWN,
-            Self::Send => icons::SEND,
-            Self::Stop => icons::SQUARE,
+            Self::Send => icons::PAPER_PLANE_RIGHT,
+            Self::Stop => icons::STOP,
             Self::Archive => icons::ARCHIVE,
-            Self::More => icons::ELLIPSIS,
+            Self::More => icons::DOTS_THREE,
         }
     }
 

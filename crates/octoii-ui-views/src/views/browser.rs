@@ -297,7 +297,7 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                             .ring(1.0)
                             .ring_color(ColorToken::Focus.alpha(0.45))
                     }),
-                icon_button(icons::EXTERNAL_LINK)
+                icon_button(icons::ARROW_SQUARE_OUT)
                     .label("Open in system browser")
                     .test_id("panel-browser-external")
                     .disabled(bind(move |r| r.with(external, |url| !is_web_url(url))))
@@ -451,7 +451,7 @@ fn control(page: Signal<NavigationState>, action: BrowserAction, loading: bool) 
         BrowserAction::Back => (icons::ARROW_LEFT, "Back", "panel-browser-back"),
         BrowserAction::Forward => (icons::ARROW_RIGHT, "Forward", "panel-browser-forward"),
         BrowserAction::Reload if loading => (icons::X, "Stop loading", "panel-browser-stop"),
-        BrowserAction::Reload => (icons::REFRESH_CW, "Reload", "panel-browser-reload"),
+        BrowserAction::Reload => (icons::ARROW_CLOCKWISE, "Reload", "panel-browser-reload"),
     };
     icon_button(glyph)
         .label(label)

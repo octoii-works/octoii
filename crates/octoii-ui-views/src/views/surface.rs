@@ -135,7 +135,7 @@ fn surface_content(
                     ChecklistStatus::Pass => (icons::CHECK, "Passed", ColorToken::Success),
                     ChecklistStatus::Fail => (icons::X, "Failed", ColorToken::Danger),
                     ChecklistStatus::Skipped => {
-                        (icons::CIRCLE_MINUS, "Skipped", ColorToken::TextMuted)
+                        (icons::MINUS_CIRCLE, "Skipped", ColorToken::TextMuted)
                     }
                     ChecklistStatus::Pending => (icons::CLOCK, "Pending", ColorToken::TextMuted),
                 };

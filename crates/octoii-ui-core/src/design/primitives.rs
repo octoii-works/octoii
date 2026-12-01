@@ -1,11 +1,12 @@
 //! Domain 2: Interactive Primitives (`Pill`, `IconAction`, `GhostTrigger`, `PillRow`, `ActionButton`).
 
 use octara::{model::style::Shadows, prelude::*};
-use octara_icons::LucideIcon;
+use octara_icons::{IconWeight, PhosphorIcon};
 use octara_kit::{ButtonVariant, button, icon_button};
 
 use crate::design::{
     PressHandler,
+    gpu::{TactileSheen, tactile_sheen_overlay},
     motion::{haptic, interactive_chrome, interactive_hand},
     tokens::{PILL_ROW_MARGIN_X, PILL_ROW_PADDING_X},
 };
@@ -24,8 +25,8 @@ pub enum PillVariant {
 pub struct Pill<T: IntoText = String> {
     variant: PillVariant,
     label: T,
-    leading: Option<LucideIcon>,
-    trailing: Option<LucideIcon>,
+    leading: Option<PhosphorIcon>,
+    trailing: Option<PhosphorIcon>,
     test_id: Option<String>,
     on_press: Option<PressHandler>,
 }
@@ -50,12 +51,12 @@ impl<T: IntoText> Pill<T> {
         }
     }
 
-    pub fn leading_icon(mut self, glyph: LucideIcon) -> Self {
+    pub fn leading_icon(mut self, glyph: PhosphorIcon) -> Self {
         self.leading = Some(glyph);
         self
     }
 
-    pub fn trailing_icon(mut self, glyph: LucideIcon) -> Self {
+    pub fn trailing_icon(mut self, glyph: PhosphorIcon) -> Self {
         self.trailing = Some(glyph);
         self
     }
@@ -91,8 +92,8 @@ impl<T: IntoText> Pill<T> {
                 .cursor(CursorStyle::Arrow)
                 .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover)),
             PillVariant::InlineLink => pill
-                .px(5.0)
-                .py(1.5)
+                .px(6.0)
+                .py(2.0)
                 .rounded_sm()
                 .bg(ColorToken::SurfaceElevated)
                 .text_color(ColorToken::Text)
@@ -149,14 +150,17 @@ impl<T: IntoText> IntoView for Pill<T> {
 pub enum IconActionStyle {
     /// Transparent square icon button with soft `SurfaceHover`.
     Ghost,
-    /// Circular L2 `SurfaceElevated` button (`⚙`, `⊞`, iOS top-bar circles).
+    /// Circular button on L1 `Surface` (`SurfaceElevated` -> `SurfaceHover`).
     Circle,
+    /// Circular floating button on L0 `Background` (`Surface` -> `SurfaceHover`).
+    FloatingCircle,
 }
 
-/// Borderless icon-only action (`Ghost` or `Circle`), with `.select_none()`,
+/// Borderless icon-only action (`Ghost`, `Circle`, or `FloatingCircle`), with `.select_none()`,
 /// `MotionToken::Color`, and configurable macOS cursor (`Arrow` or `PointingHand`).
 pub struct IconAction {
-    glyph: LucideIcon,
+    glyph: PhosphorIcon,
+    weight: IconWeight,
     label: String,
     style: IconActionStyle,
     size: f32,
@@ -167,9 +171,10 @@ pub struct IconAction {
 }
 
 impl IconAction {
-    pub fn ghost(glyph: LucideIcon, label: impl Into<String>) -> Self {
+    pub fn ghost(glyph: PhosphorIcon, label: impl Into<String>) -> Self {
         Self {
             glyph,
+            weight: IconWeight::Regular,
             label: label.into(),
             style: IconActionStyle::Ghost,
             size: 28.0,
@@ -180,9 +185,10 @@ impl IconAction {
         }
     }
 
-    pub fn circle(glyph: LucideIcon, label: impl Into<String>) -> Self {
+    pub fn circle(glyph: PhosphorIcon, label: impl Into<String>) -> Self {
         Self {
             glyph,
+            weight: IconWeight::Regular,
             label: label.into(),
             style: IconActionStyle::Circle,
             size: 28.0,
@@ -191,6 +197,34 @@ impl IconAction {
             test_id: None,
             on_press: None,
         }
+    }
+
+    pub fn floating_circle(glyph: PhosphorIcon, label: impl Into<String>) -> Self {
+        Self {
+            glyph,
+            weight: IconWeight::Regular,
+            label: label.into(),
+            style: IconActionStyle::FloatingCircle,
+            size: 28.0,
+            icon_size: 14.0,
+            cursor: CursorStyle::Arrow,
+            test_id: None,
+            on_press: None,
+        }
+    }
+
+    pub fn weight(mut self, weight: IconWeight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn filled(mut self, filled: bool) -> Self {
+        self.weight = if filled {
+            IconWeight::Fill
+        } else {
+            IconWeight::Regular
+        };
+        self
     }
 
     pub fn size(mut self, size: f32) -> Self {
@@ -220,7 +254,8 @@ impl IconAction {
 
     #[ui]
     pub fn build(self) -> El {
-        let mut btn = icon_button(self.glyph)
+        let mut btn = icon_button(self.glyph.weight(self.weight))
+            .icon_size(self.icon_size)
             .label(self.label)
             .build()
             .size(self.size)
@@ -243,8 +278,17 @@ impl IconAction {
                 .bg(ColorToken::SurfaceElevated)
                 .text_color(ColorToken::TextMuted)
                 .when(State::HOVER, |s| {
-                    s.bg(ColorToken::SurfaceSelected)
-                        .text_color(ColorToken::Text)
+                    s.bg(ColorToken::SurfaceHover).text_color(ColorToken::Text)
+                }),
+            IconActionStyle::FloatingCircle => btn
+                .rounded(Radius::Full)
+                .border(0.0)
+                .shadow_sm()
+                .light(|s| s.bg(ColorToken::Surface))
+                .dark(|s| s.bg(ColorToken::SurfaceSelected))
+                .text_color(ColorToken::TextMuted)
+                .when(State::HOVER, |s| {
+                    s.bg(ColorToken::SurfaceHover).text_color(ColorToken::Text)
                 }),
         };
 
@@ -405,30 +449,33 @@ impl PillRow {
 
     #[ui]
     pub fn build(self) -> El {
-        let mut item = interactive_chrome(
-            row()
-                .min_w(0.0)
-                .min_h(32.0)
-                .py(6.0)
-                .px(PILL_ROW_PADDING_X)
-                .gap_2()
-                .align(AlignItems::Center)
-                .rounded_lg()
+        let mut item = row()
+            .min_w(0.0)
+            .min_h(34.0)
+            .py(6.0)
+            .px(PILL_ROW_PADDING_X)
+            .gap_2()
+            .align(AlignItems::Center)
+            .rounded(Radius::Full);
+        item = if self.selected {
+            item.position(Position::Relative)
                 .border(0.0)
-                .bg(if self.selected {
-                    ColorToken::SurfaceSelected.into()
-                } else {
-                    ColorValue::Color(Color::TRANSPARENT)
-                })
-                .when(State::HOVER, move |s| {
-                    if self.selected {
-                        s.bg(ColorToken::SurfaceSelected)
-                    } else {
-                        s.bg(ColorToken::SurfaceHover)
-                    }
-                })
-                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed)),
-        );
+                .shadow_sm()
+                .light(|s| s.bg(ColorToken::Surface))
+                .dark(|s| s.bg(ColorToken::SurfaceSelected))
+                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed))
+                .child(tactile_sheen_overlay(
+                    Radius::Full,
+                    TactileSheen::SelectedPill,
+                ))
+        } else {
+            item.border(0.0)
+                .bg(Color::TRANSPARENT)
+                .shadow(Shadows::None)
+                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover))
+                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed))
+        };
+        let mut item = interactive_chrome(item);
 
         if self.inset_plumb {
             item = item.mx(PILL_ROW_MARGIN_X);
@@ -523,8 +570,10 @@ impl ActionButton {
             .variant(variant)
             .haptic(feedback)
             .build()
+            .h(28.0)
+            .px(12.0)
             .border(0.0)
-            .rounded_md()
+            .rounded(Radius::Full)
             .shadow(Shadows::None)
             .select_none()
             .cursor(CursorStyle::Arrow)
@@ -532,16 +581,22 @@ impl ActionButton {
 
         btn = match self.tone {
             ActionTone::Primary => btn
+                .position(Position::Relative)
                 .bg(ColorToken::Accent)
-                .text_color(ColorToken::AccentText),
+                .shadow_sm()
+                .text_color(ColorToken::AccentText)
+                .child(tactile_sheen_overlay(
+                    Radius::Full,
+                    TactileSheen::PrimaryButton,
+                )),
             ActionTone::Subtle => btn
-                .bg(ColorToken::SurfaceElevated)
+                .bg(ColorToken::SurfaceHover)
                 .text_color(ColorToken::Text)
-                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover)),
+                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceSelected)),
             ActionTone::Danger => btn
-                .bg(ColorToken::Danger.alpha(0.14))
+                .bg(ColorToken::Danger.alpha(0.08))
                 .text_color(ColorToken::Danger)
-                .when(State::HOVER, |s| s.bg(ColorToken::Danger.alpha(0.22))),
+                .when(State::HOVER, |s| s.bg(ColorToken::Danger.alpha(0.14))),
         };
 
         if let Some(id) = self.test_id {

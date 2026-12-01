@@ -17,9 +17,10 @@ use theme::ThemeSettings;
 
 pub use composer::EditorSelections;
 pub use octoii_ui_core::{
-    App, PlatformBridge, ThreadNotification, ThreadNotificationKind, WorkspaceDestination, theme,
+    App, PlatformBridge, ThreadNotification, ThreadNotificationKind, WorkspaceDestination, design,
+    theme,
 };
-use octoii_ui_core::{WorkspaceRoute, bridge, design, prose};
+use octoii_ui_core::{WorkspaceRoute, bridge, prose};
 use octoii_ui_settings::{automations, settings};
 use octoii_ui_views::{cards, panel, views};
 pub use selection::{set_window_active, sync_reply_selection};

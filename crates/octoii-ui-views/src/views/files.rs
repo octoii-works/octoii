@@ -214,7 +214,7 @@ fn files_bar(
             },
         ))
         .child(
-            icon_button(icons::SEARCH)
+            icon_button(icons::MAGNIFYING_GLASS)
                 .label("Filter files")
                 .size(22)
                 .test_id("panel-files-filter-toggle")
@@ -264,7 +264,7 @@ impl FileTreeControls {
                         .test_id("panel-files-tree-toggle")
                         .on_press(move |w| w.update(rail, |open| *open = !*open))
                         .build(),
-                    "back" => icon_button(icons::CHEVRON_LEFT)
+                    "back" => icon_button(icons::CARET_LEFT)
                         .label("Back to files")
                         .test_id("panel-files-back")
                         .on_press(move |w| {
@@ -277,7 +277,7 @@ impl FileTreeControls {
                 },
             ))
             .child(
-                icon_button(icons::REFRESH_CW)
+                icon_button(icons::ARROW_CLOCKWISE)
                     .label("Refresh files")
                     .test_id("panel-files-refresh")
                     .on_press(move |w| tree.refresh(w)),
@@ -391,7 +391,7 @@ fn file_with_controls(
                             }),
                     )
                     .child(
-                        icon_button(icons::REFRESH_CW)
+                        icon_button(icons::ARROW_CLOCKWISE)
                             .label("Reload file")
                             .test_id("panel-file-refresh")
                             .on_press(move |w| bytes.refresh(w)),
@@ -442,7 +442,7 @@ fn file_with_controls(
                     }),
             )
             .child(
-                icon_button(icons::REFRESH_CW)
+                icon_button(icons::ARROW_CLOCKWISE)
                     .label("Reload file")
                     .test_id("panel-file-refresh")
                     .on_press(move |w| bytes.refresh(w)),

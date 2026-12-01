@@ -237,7 +237,7 @@ fn compact_root(b: &mut BuildCx<'_>, app: App) -> El {
         .align(AlignItems::Center)
         .justify(JustifyContent::SpaceBetween)
         .child(
-            IconAction::circle(icons::SEARCH, "Filter sessions")
+            IconAction::circle(icons::MAGNIFYING_GLASS, "Filter sessions")
                 .size(32.0)
                 .test_id("show-sidebar")
                 .on_press(move |w| {
@@ -287,7 +287,7 @@ fn compact_root(b: &mut BuildCx<'_>, app: App) -> El {
         .align(AlignItems::Center)
         .justify(JustifyContent::SpaceAround)
         .child(
-            IconAction::ghost(icons::MESSAGE_SQUARE, "Sessions")
+            IconAction::ghost(icons::CHAT_CIRCLE, "Sessions")
                 .size(36.0)
                 .test_id("mobile-nav-sessions")
                 .on_press(move |w| w.set(active_mode, false))
@@ -302,7 +302,7 @@ fn compact_root(b: &mut BuildCx<'_>, app: App) -> El {
                 }),
         )
         .child(
-            IconAction::ghost(icons::LIST_FILTER, "Activity")
+            IconAction::ghost(icons::FUNNEL_SIMPLE, "Activity")
                 .size(36.0)
                 .test_id("mobile-nav-activity")
                 .on_press(move |w| w.set(active_mode, true))
@@ -317,13 +317,13 @@ fn compact_root(b: &mut BuildCx<'_>, app: App) -> El {
                 }),
         )
         .child(
-            IconAction::ghost(icons::SEARCH, "Go to Anything")
+            IconAction::ghost(icons::MAGNIFYING_GLASS, "Go to Anything")
                 .size(36.0)
                 .test_id("mobile-nav-commands")
                 .on_press(|w| w.request_command("octoii.commands")),
         )
         .child(
-            IconAction::ghost(icons::SETTINGS, "Settings")
+            IconAction::ghost(icons::GEAR_SIX, "Settings")
                 .size(36.0)
                 .test_id("sidebar-settings")
                 .on_press(|w| w.request_command("octoii.settings")),
@@ -349,7 +349,7 @@ fn compact_detail(
         .justify(JustifyContent::SpaceBetween)
         .gap_2()
         .child(
-            IconAction::circle(icons::CHEVRON_LEFT, "Back to sessions")
+            IconAction::circle(icons::CARET_LEFT, "Back to sessions")
                 .size(32.0)
                 .test_id("show-sidebar")
                 .on_press(move |w| {
@@ -390,7 +390,7 @@ fn compact_detail(
                 ),
         )
         .child(
-            IconAction::circle(icons::ELLIPSIS, "Commands")
+            IconAction::circle(icons::DOTS_THREE, "Commands")
                 .size(32.0)
                 .test_id("mobile-detail-more")
                 .on_press(|w| w.request_command("octoii.commands")),
@@ -411,13 +411,13 @@ fn compact_detail(
         .align(AlignItems::Center)
         .gap_1()
         .child(
-            IconAction::ghost(icons::MESSAGE_SQUARE, "Thread")
+            IconAction::ghost(icons::CHAT_CIRCLE, "Thread")
                 .size(30.0)
                 .test_id("mobile-pane-thread")
                 .on_press(move |w| w.set(app.layout.panel_open, false)),
         )
         .child(
-            IconAction::ghost(icons::FILE_DIFF, "Changes")
+            IconAction::ghost(icons::GIT_DIFF, "Changes")
                 .size(30.0)
                 .test_id("mobile-pane-changes")
                 .on_press(move |w| {

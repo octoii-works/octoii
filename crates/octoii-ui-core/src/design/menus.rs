@@ -15,8 +15,8 @@ use octara_kit::{
 };
 
 use crate::design::{
-    inputs::FramelessInput, keyed_by, motion::haptic, primitives::PillRow,
-    surfaces::FloatingSurface,
+    gpu::apply_liquid_glass_overlay, inputs::FramelessInput, keyed_by, motion::haptic,
+    primitives::PillRow, surfaces::FloatingSurface,
 };
 
 /// Styles a Kit popover/combobox panel as a borderless L2 `Overlay` surface.
@@ -263,7 +263,7 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
                                 move |r| selection.contains(r, &key_check),
                                 |_| {
                                     icon(icons::CHECK.into())
-                                        .size(13.0)
+                                        .size(14.0)
                                         .text_color(ColorToken::Text)
                                         .a11y_hidden()
                                 },
@@ -453,7 +453,7 @@ impl ActionMenu {
                     pill = pill.trailing(
                         text(shortcut)
                             .text_xs()
-                            .text_family(FontFamilyToken::Mono)
+                            .text_family(FontFamilyToken::Sans)
                             .tabular_nums(true)
                             .text_color(ColorToken::TextMuted)
                             .select_none(),
@@ -519,6 +519,13 @@ impl CommandPaletteFrame {
                     .rounded_xl()
                     .shadow_lg()
                     .motion_snappy()
+            })
+            .style_input(|s| {
+                s.border(0.0)
+                    .bg(ColorToken::Surface)
+                    .rounded_lg()
+                    .px(12.0)
+                    .py(8.0)
             })
             .style_row(|s| s.rounded_lg().border(0.0).motion_color())
             .build()
@@ -632,11 +639,12 @@ pub fn attach_context_menu(
                 let state = MenuState::new(b, open, rows);
                 b.provide_close(move |w| state.set_open(w, false));
                 state.items(
-                    style_overlay_panel(
+                    apply_liquid_glass_overlay(style_overlay_panel(
                         popup_surface(col())
                             .test_id(menu_id.clone())
                             .label(aria_label),
-                    )
+                    ))
+                    .shadow_lg()
                     .min_w(160.0)
                     .gap(2.0)
                     .children(actions.into_iter().map(|action| {

@@ -306,7 +306,7 @@ fn thread_panel(
                 "Switch view",
                 move |_| {
                     Pill::chrome(bind(move |r| r.get(active_label)))
-                        .trailing_icon(icons::CHEVRON_DOWN)
+                        .trailing_icon(icons::CARET_DOWN)
                         .test_id("panel-switcher-trigger")
                         .build()
                 },
@@ -334,12 +334,12 @@ fn thread_panel(
             },
             move |_, state| match *state {
                 "compact" => el(),
-                "filled" => IconAction::ghost(icons::MINIMIZE_2, "Restore pane")
+                "filled" => IconAction::ghost(icons::ARROWS_IN_SIMPLE, "Restore pane")
                     .size(26.0)
                     .test_id("panel-fill")
                     .on_press(move |w| w.set(app.layout.panel_filled, false))
                     .build(),
-                _ => IconAction::ghost(icons::MAXIMIZE_2, "Zoom pane")
+                _ => IconAction::ghost(icons::ARROWS_OUT_SIMPLE, "Zoom pane")
                     .size(26.0)
                     .test_id("panel-fill")
                     .on_press(move |w| w.set(app.layout.panel_filled, true))

@@ -311,7 +311,7 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
                     row()
                         .align(AlignItems::Center)
                         .gap_2()
-                        .child(icon(icons::SHIELD_LOCK.into()).size(20.0).a11y_hidden())
+                        .child(icon(icons::SHIELD_CHECK.into()).size(20.0).a11y_hidden())
                         .child(
                             text("Octoii Security")
                                 .role(Role::Heading)

@@ -219,7 +219,7 @@ fn queued_row(
                 row()
                     .shrink(0.0)
                     .child(
-                        icon_button(icons::CORNER_UP_RIGHT)
+                        icon_button(icons::ARROW_ELBOW_UP_RIGHT)
                             .label("Steer with this message")
                             .build()
                             .test_id("queue-promote")
@@ -232,7 +232,7 @@ fn queued_row(
                             }),
                     )
                     .child(
-                        icon_button(icons::PENCIL)
+                        icon_button(icons::PENCIL_SIMPLE)
                             .label("Edit queued message")
                             .build()
                             .test_id("queue-edit")

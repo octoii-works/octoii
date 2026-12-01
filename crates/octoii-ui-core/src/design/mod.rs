@@ -2,6 +2,7 @@
 
 pub mod code;
 pub mod feedback;
+pub mod gpu;
 pub mod inputs;
 pub mod menus;
 pub mod motion;
@@ -86,10 +87,10 @@ mod tests {
     #[test]
     fn plumb_line_and_card_deck_invariants_hold() {
         assert_eq!(PILL_ROW_MARGIN_X + PILL_ROW_PADDING_X, SIDEBAR_INSET);
-        assert_eq!(CardDeckIcon::new(icons::MESSAGE_SQUARE, 1).peek_count(), 0);
-        assert_eq!(CardDeckIcon::new(icons::MESSAGE_SQUARE, 2).peek_count(), 1);
-        assert_eq!(CardDeckIcon::new(icons::MESSAGE_SQUARE, 3).peek_count(), 2);
-        assert_eq!(CardDeckIcon::new(icons::MESSAGE_SQUARE, 5).peek_count(), 2);
+        assert_eq!(CardDeckIcon::new(icons::CHAT_CIRCLE, 1).peek_count(), 0);
+        assert_eq!(CardDeckIcon::new(icons::CHAT_CIRCLE, 2).peek_count(), 1);
+        assert_eq!(CardDeckIcon::new(icons::CHAT_CIRCLE, 3).peek_count(), 2);
+        assert_eq!(CardDeckIcon::new(icons::CHAT_CIRCLE, 5).peek_count(), 2);
 
         assert_eq!(PaneWidthClass::from_width(720.0), PaneWidthClass::Wide);
         assert_eq!(PaneWidthClass::Wide.user_bubble_max_ratio(), 0.72);
@@ -158,7 +159,7 @@ mod tests {
                     .child(
                         PillRow::new(text("Active thread"))
                             .selected(true)
-                            .leading(CardDeckIcon::new(icons::MESSAGE_SQUARE, 3))
+                            .leading(CardDeckIcon::new(icons::CHAT_CIRCLE, 3))
                             .trailing(mono_meta("now"))
                             .test_id("test-pill-row"),
                     )
@@ -169,7 +170,7 @@ mod tests {
                     ),
             )
             .top(IconAction::ghost(icons::PLUS, "New thread").test_id("test-icon-ghost"))
-            .bottom(IconAction::circle(icons::SETTINGS, "Settings").test_id("test-icon-circle"))
+            .bottom(IconAction::circle(icons::GEAR_SIX, "Settings").test_id("test-icon-circle"))
             .test_id("test-sidebar-shell");
 
             let pane = PaneScaffold::new(
@@ -284,7 +285,7 @@ mod tests {
                         )
                         .child(
                             QuietEmptyState::new("No changes")
-                                .icon(icons::FILE_DIFF)
+                                .icon(icons::GIT_DIFF)
                                 .test_id("test-empty-state"),
                         )
                         .child(

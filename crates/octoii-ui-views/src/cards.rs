@@ -86,7 +86,7 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
     let content = preview_body(views::inline_view(b, app, thread, id))
         .test_id(format!("thread-view-content-{id}"));
 
-    let pop_out = IconAction::ghost(icons::MAXIMIZE_2, "Open in panel")
+    let pop_out = IconAction::ghost(icons::ARROWS_OUT_SIMPLE, "Open in panel")
         .size(24.0)
         .icon_size(12.0)
         .test_id(format!("thread-view-panel-{id}"))
@@ -193,7 +193,7 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                             t.views.get(id).map(|v| view_kind_glyph(v.kind()))
                         })
                         .flatten()
-                        .unwrap_or(icons::PANEL_TOP)
+                        .unwrap_or(icons::SQUARE_SPLIT_VERTICAL)
                     });
                     (title, glyph, views::inline_view(b, app, &thread, id))
                 }

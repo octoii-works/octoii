@@ -1,6 +1,6 @@
 # Octoii UI design
 
-Rex (Superlogical) and Ghostty are the visual and interaction references for Octoii. The workbench brings Rex's zero-line macOS Glass calm, pure single-view split panes, and Lua-scriptable ergonomics together with Ghostty's typographic precision on native Octara `0.1.9`. [Architecture](ARCHITECTURE.md#6-native-presentation-and-design-system) owns rendering and host boundaries. [Tools](TOOLS.md) owns action authority.
+Rex (Superlogical) and Ghostty are the visual and interaction references for Octoii. The workbench brings Rex's zero-line macOS Glass calm, pure single-view split panes, and Lua-scriptable ergonomics together with Ghostty's typographic precision on native Octara `0.1.10`. [Architecture](ARCHITECTURE.md#6-native-presentation-and-design-system) owns rendering and host boundaries. [Tools](TOOLS.md) owns action authority.
 
 ---
 
@@ -11,17 +11,22 @@ Rex (Superlogical) and Ghostty are the visual and interaction references for Oct
 
 | Role | Octara Token | Dark Mode (`Glass` / `Classic`) | Light Mode (`Glass` / `Classic`) | Usage |
 | :--- | :--- | :--- | :--- | :--- |
-| **L0 Window Backdrop** | `ColorToken::Background` | `#0E0E10` @ `72%` / `100%` | `#F2F2F5` @ `74%` / `100%` | Window shell, sidebar canvas, inter-pane `6 px` gaps, Settings nav column |
-| **L1 Floating Pane** | `ColorToken::Surface` | `#17171A` @ `98%` (`84%` glass panes) | `#FFFFFF` @ `98%` (`86%` glass panes) | Every tiled pane (`Thread`, `Changes`, `Files`, `Terminal`, `Browser`, `Artifact`), Settings sheet (`rounded_xl`) |
-| **L2 Soft Elevation** | `ColorToken::SurfaceElevated` | `#202024` (`8%` white lift in `Glass`) | `#F4F4F5` (`72%` white lift in `Glass`) | Composer, user message, code blocks, segmented tracks, popovers, header session pill, bottom floating pills, compact Browser URL pills |
-| **Interactive States** | `SurfaceHover` / `SurfaceSelected` | `5%` white / `#26262B` | `4%` black / `7%` black | Row hover tint / active sidebar pill & active segment |
-| **Typography Ramp** | `Text` / `TextMuted` / `TextSubtle` | `#E6E6EA` / `#8E8E96` / `#5C5C64` | `#18181B` / `#6E6E77` / `#A1A1AA` | Prose & titles / metadata, group headers & statusline / timestamps & placeholders |
-| **Semantic Accents** | `Accent`, `Success`, `Warning`, `Danger` | Built-in + `.alpha(0.12)` | Built-in + `.alpha(0.12)` | Status dots, diff tints, active pane focus |
+| **L0 Window Backdrop** | `ColorToken::Background` | `#242426` @ `80%` / `100%` | `#F0F1F3` @ `78%` / `100%` | Window shell, sidebar canvas, top L0 floating header strip, inter-pane `6 px` gaps, Settings nav column (Rex neutral charcoal Dark L0 > L1 inversion) |
+| **L1 Floating Pane** | `ColorToken::Surface` | `#161618` @ `98%` (`88%` glass panes) | `#FFFFFF` @ `98%` (`88%` glass panes) | Pure content rounded panes (`Thread`, `Changes`, `Files`, `Terminal`, `Browser`, `Artifact`, `rounded_xl = 14 px`), Settings sheet, Inset Grouped cards, Light floating selected pills |
+| **L2 Soft Elevation** | `ColorToken::SurfaceElevated` | `#202022` (solid sRGB — never linear white alpha) | `#F5F5F7` inside L1 (`#FFFFFF` + shadow on L0) | Composer, user bubble, seamless code blocks, inset cards, Liquid Glass overlay tint |
+| **Interactive States** | `SurfaceHover` / `SurfaceSelected` / `SurfacePressed` | `#2B2B2E` / `#333336` / `#3E3E42` | `#E8E9EC` / `#E0E2E6` / `#D6D8DD` | Row hover tint / Dark `rounded_full` active sidebar pill & Switch off track |
+| **Typography Ramp** | `Text` / `TextMuted` / `TextSubtle` | `#F2F2F4` / `#98989D` / `#68686E` | `#161618` / `#6C6C72` / `#96969C` | Prose & titles / metadata, group headers & statusline / timestamps & placeholders |
+| **Semantic Accents & Diffs** | `Accent`, `Success`, `Warning`, `Danger` | Accent `#007AFF` (text `#FFFFFF`), `#30D158` / `#FF9F0A` / `#FF453A` | Accent `#0061F6` (text `#FFFFFF`), `#1F8238` / `#B86B00` / `#D70015` | Rex macOS Tahoe system blue primary CTAs, toggles & selection, Apple HIG semantic squircle badges & muted diff fills |
 
-3. **Native macOS Glass by default (zero blur-shader overhead).** Controlled in **Settings > Interface > Appearance**:
-   - **`Interface style`: `Glass` (default on macOS) / `Classic` (opaque matte).** `Glass` enables OS hardware-composited `WindowMaterial::Vibrancy(UnderWindowBackground)` (handled by macOS WindowServer with zero per-node `glass_chrome` or `glass_regular` shader passes), letting desktop vibrancy breathe softly through the L0 sidebar and `6 px` inter-pane gaps while keeping L1 panes crisp (`98%`). `Classic` switches to `WindowMaterial::Opaque`.
-   - **`Glass panes` (optional, available in `Glass` mode, off by default):** lowers L1 `Surface` to `84–86%` translucency so tiled panes also breathe with WindowServer vibrancy at zero shader cost.
-4. **Strict vertical plumb lines.** Every text column aligns along one unbroken vertical axis. Selected sidebar pills expand *outward* around text (`mx: 8 px`, `px: 8 px` matching `16 px` group headers) so selection never shifts text horizontally by even `1 px`.
+3. **Native macOS Glass, zero-border multi-layer shadows, and restrained Metal materials.** Controlled in **Settings > Interface > Appearance**:
+   - **`Interface style`: `Glass` (default on macOS) / `Classic` (opaque matte).** `Glass` enables OS hardware-composited `WindowMaterial::Vibrancy(UnderWindowBackground)` on the window shell. Only L0 `Background` (and optionally L1 `Surface` when `glass_panes` is on) uses window vibrancy; L2 interior surfaces use calibrated solid sRGB steps and multi-layer `ShadowToken::{Xs, Sm, Md, Lg}` with zero `1 px` borders.
+   - **Floating Overlays & Tactile Primitives (`octoii-ui-core/src/design/gpu.rs`):** Floating overlays (`FloatingSurface::overlay`, `ActionMenu`, `ToastBanner`, context menus) use Octara's native `BackdropFilter` (Dual-Kawase blur, analytic top-left specular bevel, chromatic bezel, micro-grain) paired with translucent theme-aware fills so Metal renders Liquid Glass and CPU/headless renderers degrade cleanly to readable tinted shadow cards. Primary CTAs (`ActionButton::primary`), semantic squircles (`CardDeckIcon::squircle`), and selected floating `PillRow`s apply a transparent linear-light overhead sheen (`ShaderArtifact::Metal` on Apple hosts, `ShaderArtifact::Wgsl` on portable `wgpu`, zero-pixel no-op on CPU/headless).
+   - **`Glass panes` (optional, available in `Glass` mode, off by default):** lowers L1 `Surface` to `88%` translucency so tiled panes also breathe with WindowServer vibrancy.
+4. **Restraint and four optical alignment axes.** Every pixel earns its keep—zero orphan labels (`All`, `New thread`), zero repeated workspace tags under grouped rows, zero kit default borders, zero `@@` hunk headers, and seamless single-tone code blocks. Enforce four strict axes across the app:
+   - **Shared L1 Top Edge:** The `42 px` floating session header bar lives on the L0 backdrop *above* all L1 rounded panes (matching Rex) so every tiled pane starts at the exact same `y` coordinate and scrolled content never clips behind the header pill.
+   - **Sidebar Plumb Lines (`16 px` left & right):** Top controls, workspace group headers, `20 × 20` rounded icons (with status as a `6 px` top-right corner badge on the icon, never a second column), row titles (inside `rounded_full` pills with `mx: 8 px`, `px: 8 px`), and bottom floating controls share one unbroken left and right vertical axis.
+   - **Reading Column Dual Axis (`min(720 px, pane_w - 32 px)`):** Transcript prose, composer, and statusline share exact left and right edges, with `12 px` safe top/bottom scrollport padding.
+   - **Settings Form Axis:** Right-column controls (`SegmentedPill` with generous `px: 12 px`, `ToggleSwitch`, `ChoiceMenu`, `InlineStepper`, `FramelessInput`) share one flush right edge and zero borders.
 5. **Single level of tabs, zero pane tab bars.** Workspace tabs live in one place only—the left sidebar. Every L1 pane renders one pure view with zero generic tab strip (only `Browser` supports Safari-compact inline web pages inside its single `36 px` address bar).
 6. **Progressive chrome, cursor grammar & guaranteed glyphs.** Hide tool pane headers until pointer hover (`Show on hover` by default) or **⌥⇧⌘T**. Keep ~95% of the viewport neutral; settled threads stay quiet. Every badge, shortcut keycap, and workspace marker uses guaranteed renderable glyphs or `octara-icons` symbols so neither headless nor native rendering produces missing-glyph boxes (`▯`).
    - **Native macOS Cursor Grammar (`CursorStyle`):** Apply `.select_none()` across all non-prose UI chrome so labels never flash `IBeam`. Use **`Arrow`** on blank canvas, drag regions, standard icon buttons, sidebar rows, popover items, segmented controls, and disabled controls (communicated via reduced opacity, never `OperationNotAllowed`); **`IBeam`** on selectable prose, code, terminal, and text inputs; **`PointingHand`** on inline links (`file://`, `view://`, `thread://`), borderless ghost-text statusline triggers (`branch`, `+A −D`, `model`, `effort`, `5%`, `default`), clickable transcript entries (`● Update`, `● subagent`, `📄 Page` chip), `Jump to latest`, and `[ Cite  Copy ]`; **`ResizeColumn` / `ResizeRow`** on `HoverGapHandle`; and **`OpenHand` / `ClosedHand`** during pane-rearrange or row-reorder drags.
@@ -34,9 +39,10 @@ Start with Octara Kit primitives composed with typed Octara styles. Each scroll 
 
 Octoii adopts Rex's pure hierarchy: **`Workspace (Session) → Tab (Sidebar Row) → Split Pane Tree`**:
 
-- **Zero-Titlebar Top Geometry:**
-  - **Sidebar docked (default):** macOS traffic lights live in the top-left of the frosted L0 sidebar (`38 px` top row, holding only sidebar collapse and `+` new thread on its right). All L1 floating panes start directly at `y = 6 px`—flush with traffic-light height, with zero wasted full-width titlebar—and share exact top/bottom alignment with `6 px` outer margins and `6 px` inter-pane gaps.
-  - **Sidebar collapsed:** The leftmost L1 pane automatically reserves `leading_inset` for macOS traffic lights and the expand-sidebar button; empty header regions act as `window_drag_region(true)` (drag to move, double-click to zoom).
+- **Rex L0 Floating Header Strip & Pure L1 Content Panes:**
+  - **L0 Floating Header Bar (`42 px`, above all L1 panes):** Matching Rex, the top session chrome floats directly on the frosted L0 `Background` strip—holding the circular sidebar toggle (when collapsed, after macOS traffic lights), the floating session/lineage capsule (`[icon] Title · workspace`, clickable / **⌘⇧L** for family tree), and right-aligned circular split/overflow actions (`◫`, `···`), with empty space acting as `window_drag_region(true)`.
+  - **Sidebar docked (default):** macOS traffic lights live in the top-left of the frosted L0 sidebar (`42 px` top row, flush with the workspace's L0 floating header strip, holding only sidebar collapse and `+` new thread on its right).
+  - **Pure L1 Floating Panes (`rounded_xl = 14 px`):** All L1 panes (`Thread`, `Changes`, `Files`, `Terminal`, `Browser`, `Artifact`) start directly beneath the `42 px` L0 header strip on one unbroken horizontal `y` baseline (`6 px` right/bottom outer margin and `6 px` inter-pane gaps). Because session chrome floats outside L1 on L0, scrolled pane content can never collide with or clip behind the header pill.
   - Dock the sidebar when the workspace retains at least `420 pt`; switch to a compact drawer at narrower widths while preserving scroll position.
 - **Per-Tab Split Layout Memory & Full Pane Peer Equality:** Every sidebar row—whether a `Thread` or a standalone keep-alive workspace tool tab (e.g., `Git Changes`, `Terminal`, or `Browser`)—remembers its own `SplitNode` layout tree (`Horizontal | Vertical | Leaf(Pane)`).
   - **All panes are equal peers.** `Thread` is never hard-wired to the left: you can place `Artifact`, `Changes`, `Files`, or `Browser` wide in the center (`65%`) with `Thread` docked cleanly on the right (`35%`), or stack panes in any combination (`Thread | (Changes / Terminal)`).
@@ -59,11 +65,10 @@ Octoii adopts Rex's pure hierarchy: **`Workspace (Session) → Tab (Sidebar Row)
   - **Sessions mode (default):** Dynamic **Needs You** section at top (hidden when empty; covers approvals, questions, failures, and waiting subagents labeled `↳ parent`), optional **Pinned** section (**⌘⇧P**, drag-reorderable via `El::draggable` + `reorder_keys`), followed by **Workspace groups** (`octoii`, `siphon`, `samples`) with `11.5 px` `TextMuted` headers, hover-only `+` / collapse chevron, and `14 px` vertical breathing gaps (**zero horizontal lines**). Standalone keep-alive tool tabs (`Git Changes`, `Terminal`, `Browser`) live cleanly alongside threads under their workspace.
   - **Activity mode:** Aggregates active tabs by **Priority** (`Blocked → Error → Done → Working`) or by **Session**. Supports **Mark as Unread** (**⌥⌘U**) and **Mute Tab**.
 - **Row Anatomy & Tab Icon Stacking:**
-  - Full-width rounded pill (`rounded_lg`, `mx: 8 px`, `px: 8 px`, `py: 6 px`). Active row uses `SurfaceSelected`; inactive rows are transparent with `SurfaceHover`.
-  - **Vertical Card-Deck Stacked Pane Icons:** When a tab holds multiple split panes, the leading `16 × 16` icon slot renders up to **2 subtle `2–3 px` rounded card edges peeking vertically above** the front icon (Apple Wallet / Rex card-deck style). Because the icon slot keeps a strictly fixed width, single-pane and multi-pane titles share the exact same vertical plumb line with zero horizontal shift.
-  - Primary line: stacked icon(s) + `8 px` gap + single-line `13 px` title + right-aligned tabular mono time (`now`) or amber `wait`.
-  - Optional secondary line (`11.5 px` `TextMuted`, aligned under title) for concise status (`Allow pnpm db:migrate?`, `Done`, `+3 −1`, or Harness/host tag).
-  - Status indicators: `●` Needs You, `◐` Running, `×` Failed, faint `•` unread, silence for settled read threads.
+  - Full-width stadium capsule (`rounded_full`, `mx: 8 px`, `px: 8 px`, `py: 6 px`, zero border). Active row uses `SurfaceSelected`; inactive rows are transparent with `SurfaceHover`. Never render an orphan `All` label above the list, and never repeat the workspace name under rows already grouped by workspace.
+  - **Vertical Card-Deck Stacked Pane Icons (`20 × 20` fixed slot) + Corner Status Badge:** When a tab holds multiple split panes, the leading `20 × 20` rounded icon slot renders up to **2 subtle `2–3 px` rounded card edges peeking vertically above** the front icon. Status indicators (`Needs You` amber, `Running` accent, `Failed` danger, `Unread` subtle) render strictly as a **`6 px` corner badge on the top-right of the icon**—never as a second leading column—so every title aligns on the exact same vertical plumb line with zero horizontal shift.
+  - Primary line: icon slot + `8 px` gap + single-line `13 px` title + right-aligned tabular mono time (`now`) or amber `wait` (flush with the `16 px` right plumb line).
+  - Optional secondary line (`11.5 px` `TextMuted`, aligned under title) shown *only* for actionable status (`Allow pnpm db:migrate?`, `+3 −1`, or Harness badge)—never redundant workspace repetition.
 - **Bottom Floating Strip (`40 px`, Zero Top Line):** Sits directly on L0 `Background` at the bottom of the left sidebar:
   - **Bottom-left:** Circular `⚙` Settings button + quiet host health indicator.
   - **Bottom-right:** A compact Rex-style floating `SurfaceElevated` pill combining `🔍` (inline sidebar filter—clicking or pressing **⌥⌘F** slides open a transient borderless filter input at the top of the sidebar, dismissed with `Esc`; **⌘K** / **⌘P** opens global *Go to Anything*) and `≡` (Activity mode, **⌘.**), beside a circular `⊞` Overview Grid toggle.
@@ -72,9 +77,7 @@ Octoii adopts Rex's pure hierarchy: **`Workspace (Session) → Tab (Sidebar Row)
 
 ## 4. Thread pane, composer, and statusline
 
-- **Frameless Top Header (`40 px`, Zero Bottom Line):** Sits inside the L1 `Surface` pane (`px: 16 px`). Static at scroll top (`scroll_y == 0`), it blends seamlessly into `Surface`; once scrolled (`scroll_y > 0`), a soft top fade mask prevents scrolled text from colliding with the header—never a hard line.
-  - Left: Sidebar expand button (only when this pane is leftmost and the sidebar is collapsed) + draggable translucent `SurfaceElevated` session pill (`[icon] Title · workspace`, or lineage path `Parent / Child`); clicking or pressing **⌘⇧L** opens the family-tree popover.
-  - Right: Split/add-pane trigger and `···` overflow menu.
+- **Pure L1 Content Canvas (`12 px` Top/Bottom Safe Inset):** Because the `42 px` session pill and window actions float on L0 directly above the rounded L1 pane, the `Thread` pane contains pure scrollable transcript content (`pt: 12 px`) above the docked composer and statusline—zero internal header collision and zero `New thread` orphan corner label.
 - **Pane-Width Responsive Reading Column (`min(720 px, pane_width - 32 px)`):**
   - **Right-aligned User Messages:** `max-w: 72%` at wide widths (`85%` when `pane_width < 480 px`, e.g. when `Thread` is docked on the right beside `Artifact`), shrinking to content width, borderless `SurfaceElevated` fill, `rounded_lg` (`8 px`), `10 px 14 px` padding.
   - **Reserved Hover-Only Message Actions (Zero Layout Shift):** Reserve a fixed `22 px` icon slot folded directly into the inter-turn spacing (`opacity: 0`, `pointer_events: false` at rest; `120 ms` GPU fade-in on message hover or keyboard focus, omitted on touch hosts). Assistant replies align two `13 px` `TextMuted` icons flush to the reading left plumb line (`Copy` with `1 s` `✓` confirmation, and `Fork`); user messages align two icons flush to the bubble's right edge (`Copy` and `Rewind / Edit`). Code blocks remain free of inline `Copy` buttons.
@@ -200,14 +203,14 @@ Every visual concept is owned once in `octoii-ui-core/src/design/` and composed 
 
 ### Built-in Octara `MotionToken` and `HapticToken` presets
 
-All motion uses Octara `0.1.9`'s velocity-preserving spring engine and automatically degrades under `ReduceMotion` and terminal hosts:
+All motion uses Octara `0.1.10`'s velocity-preserving spring engine and automatically degrades under `ReduceMotion` and terminal hosts:
 
 - **`MotionToken::Color` (`120 ms` color/opacity, zero relayout):** `PillRow`, `IconAction`, `GhostTrigger`, `HoverActionSlot`, `HoverGapHandle`, `ScrollFadeHeader`, `HoverRevealHeader`, `Pill::InlineLink`.
 - **`MotionToken::Tactile` (`k = 650, bounce = 0`):** `ActionButton`, `ToggleSwitch`, `SegmentedPill`, `InlineStepper` (+ `HapticToken::ImpactLight` / `Selection`).
 - **`MotionToken::Snappy` (`k = 420, bounce = 0.04`):** `ChoiceMenu`, `ActionMenu`, `CommandPalette`, `Tooltip`, `[ Cite  Copy ]`, `ToastBanner` (+ `HapticToken::Selection`).
 - **`MotionToken::Smooth` (`k = 260, bounce = 0`):** `Sidebar` toggle, `TransientFilterBar`, `PaneFrame` split/zoom, `LinearEntry` expand, `ConfirmSheet` / Bottom Sheet, `New Thread` composer glide (+ `HapticToken::Warning` on destructive/approval actions).
 
-### Silky-smooth `Thread` transcript guarantees (Octara `0.1.9`)
+### Silky-smooth `Thread` transcript guarantees (Octara `0.1.10`)
 
 The transcript list preserves our `~2.2 ms` GPU p95 / `0.0%` empty-frame performance through seven Octara-native invariants:
 

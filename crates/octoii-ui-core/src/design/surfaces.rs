@@ -5,6 +5,7 @@ use octara_kit::theme::parts::concentric;
 
 use crate::design::{
     PressHandler,
+    gpu::apply_liquid_glass_overlay,
     motion::chrome_cursor,
     tokens::{HEADER_HEIGHT, PANE_GAP},
 };
@@ -76,6 +77,7 @@ impl PaneFrame {
             .min_h(0.0)
             .bg(ColorToken::Surface)
             .border(0.0)
+            .shadow_sm()
             .overflow_x(Overflow::Hidden)
             .overflow_y(Overflow::Hidden)
             .contain_content()
@@ -84,9 +86,8 @@ impl PaneFrame {
             frame = frame.test_id(id);
         }
         frame = match self.focus {
-            PaneFocus::Normal => frame,
-            PaneFocus::Active => frame.ring(1.0).ring_color(ColorToken::Accent.alpha(0.28)),
-            PaneFocus::Inactive => frame.opacity(0.92),
+            PaneFocus::Normal | PaneFocus::Active => frame,
+            PaneFocus::Inactive => frame.opacity(0.86),
         };
         if let Some(content) = self.content {
             frame = frame.child(content);
@@ -162,12 +163,13 @@ impl FloatingSurface {
             SurfaceRole::Block => concentric(col(), RadiusToken::Lg, self.padding_steps)
                 .bg(ColorToken::SurfaceElevated)
                 .border(0.0)
-                .shadow(Shadows::None),
-            SurfaceRole::Overlay => concentric(col(), RadiusToken::Lg, self.padding_steps)
-                .bg(ColorToken::SurfaceElevated)
-                .border(0.0)
-                .shadow_md()
-                .motion_snappy(),
+                .shadow(Shadows::Token(ShadowToken::Xs)),
+            SurfaceRole::Overlay => {
+                apply_liquid_glass_overlay(concentric(col(), RadiusToken::Lg, self.padding_steps))
+                    .border(0.0)
+                    .shadow_lg()
+                    .motion_snappy()
+            }
             SurfaceRole::Sheet => concentric(col(), RadiusToken::Xl, self.padding_steps)
                 .bg(ColorToken::Surface)
                 .border(0.0)
@@ -248,8 +250,8 @@ impl HoverGapHandle {
     pub fn build(self, b: &mut BuildCx<'_>) -> El {
         let hovered = b.signal(false);
         let (cursor, pill_w, pill_h) = match self.axis {
-            SplitAxis::Vertical => (CursorStyle::ResizeColumn, 3.0, 32.0),
-            SplitAxis::Horizontal => (CursorStyle::ResizeRow, 32.0, 3.0),
+            SplitAxis::Vertical => (CursorStyle::ResizeColumn, 4.0, 32.0),
+            SplitAxis::Horizontal => (CursorStyle::ResizeRow, 32.0, 4.0),
         };
         let pill = el()
             .w(pill_w)
@@ -337,7 +339,7 @@ impl ScrollFadeHeader {
 
     #[ui]
     pub fn build(self) -> El {
-        let scroll_y = self.scroll_y;
+        let _scroll_y = self.scroll_y;
         let mut bar = row()
             .shrink(0.0)
             .w(rel(1.0))
@@ -348,15 +350,9 @@ impl ScrollFadeHeader {
             .align(AlignItems::Center)
             .bg(ColorToken::Surface)
             .border(0.0)
+            .shadow(Shadows::None)
             .select_none()
-            .motion_color()
-            .style_with(move |r, style| {
-                if r.get(scroll_y) > 0.5 {
-                    style.shadow_sm()
-                } else {
-                    style.shadow(Shadows::None)
-                }
-            });
+            .motion_color();
 
         if self.drag_region {
             bar = bar.window_drag_region(true);

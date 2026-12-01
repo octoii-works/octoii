@@ -293,14 +293,14 @@ pub(super) fn project_caption(
         )
 }
 
-fn marker_icon(emoji: &str) -> icons::LucideIcon {
+fn marker_icon(emoji: &str) -> icons::PhosphorIcon {
     match emoji {
-        "🧪" => icons::FLASK_CONICAL,
-        "🦊" | "🐙" => icons::BOT,
-        "🚀" => icons::ROCKET,
-        "📦" | "📁" => icons::FOLDER_CODE,
+        "🧪" => icons::FLASK,
+        "🦊" | "🐙" => icons::ROBOT,
+        "🚀" => icons::ROCKET_LAUNCH,
+        "📦" | "📁" => icons::FOLDER_SIMPLE,
         "⚙️" | "🔧" => icons::WRENCH,
-        "🔒" => icons::LOCK,
+        "🔒" => icons::LOCK_SIMPLE,
         "🌿" => icons::GIT_BRANCH,
         _ => icons::FOLDER,
     }

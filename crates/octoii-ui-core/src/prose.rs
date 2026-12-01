@@ -54,14 +54,14 @@ pub fn reply_excerpt(reference: &ViewRef) -> Option<&str> {
     }
 }
 
-pub fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
+pub fn view_kind_glyph(kind: ViewKind) -> icons::PhosphorIcon {
     match kind {
-        ViewKind::Diff => icons::FILE_DIFF,
+        ViewKind::Diff => icons::GIT_DIFF,
         ViewKind::File => icons::FILE_CODE,
-        ViewKind::Terminal => icons::SQUARE_TERMINAL,
+        ViewKind::Terminal => icons::TERMINAL_WINDOW,
         ViewKind::Browser => icons::GLOBE,
         ViewKind::Artifact => icons::PACKAGE,
-        ViewKind::Surface => icons::PANEL_TOP,
+        ViewKind::Surface => icons::SQUARE_SPLIT_VERTICAL,
     }
 }
 
@@ -258,14 +258,14 @@ pub fn compute_theme(
                 background: Some(ColorToken::SurfaceElevated.into()),
                 text_color: None,
                 border_color: None,
-                radius: 3.0,
+                radius: 4.0,
                 padding_x: 4.0,
-                padding_y: 1.0,
+                padding_y: 2.0,
                 font_size: Some(code_size),
             },
             code_block: CodeBlockStyle {
                 background: code_surface,
-                header_background: code_surface,
+                header_background: Color::TRANSPARENT.into(),
                 border_color: Color::TRANSPARENT.into(),
                 radius: RadiusToken::Md.into(),
                 padding: sp(3.0),
@@ -320,8 +320,8 @@ static PILL_RULES: LazyLock<LinkVariantRules> = LazyLock::new(|| {
         color: Some(ColorToken::Text.into()),
         background: Some(ColorToken::SurfaceElevated.into()),
         radius: Some(4.0),
-        padding_x: Some(5.0),
-        padding_y: Some(1.5),
+        padding_x: Some(6.0),
+        padding_y: Some(2.0),
         ..Span::default()
     };
     LinkVariantRules::new(
@@ -461,7 +461,7 @@ fn link_pill_content(
             r.with_row(app.data.summaries, &id, |row| {
                 row.map(|summary| Arc::<str>::from(summary.title.as_str()))
             })?,
-            icons::MESSAGE_SQUARE,
+            icons::CHAT_CIRCLE,
         ),
         _ if url.starts_with(FILE_SCHEME) => {
             let (path, anchor) = workspace_file(url, None)?;

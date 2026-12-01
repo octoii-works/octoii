@@ -238,7 +238,7 @@ pub(super) fn file_tree<T>(
                         let glyph = match *branch {
                             "expanded" => icons::FOLDER_OPEN,
                             "collapsed" => icons::FOLDER,
-                            _ if counts.is_some() => icons::FILE_DIFF,
+                            _ if counts.is_some() => icons::GIT_DIFF,
                             _ => icons::FILE_CODE,
                         };
                         icon(glyph.into())

@@ -50,8 +50,8 @@ pub fn history_button<R: Clone + 'static>(
     activate: impl Fn(&mut WriteCx<'_>, HistoryDirection) + 'static,
 ) -> El {
     let (glyph, label) = match direction {
-        HistoryDirection::Back => (icons::CHEVRON_LEFT, "Back"),
-        HistoryDirection::Forward => (icons::CHEVRON_RIGHT, "Forward"),
+        HistoryDirection::Back => (icons::CARET_LEFT, "Back"),
+        HistoryDirection::Forward => (icons::CARET_RIGHT, "Forward"),
     };
     icon_button(glyph)
         .label(label)

@@ -5,11 +5,12 @@
 use std::rc::Rc;
 
 use octara::{model::style::Shadows, prelude::*};
-use octara_icons::LucideIcon;
+use octara_icons::PhosphorIcon;
 use octara_kit::{DialogState, alert_dialog, empty_state, kbd, tooltip};
 
 use crate::design::{
     PressHandler,
+    gpu::apply_liquid_glass_pill,
     motion::haptic,
     primitives::{ActionButton, ActionTone, GhostTrigger},
     surfaces::FloatingSurface,
@@ -102,7 +103,7 @@ impl ToastBanner {
         if let Some(id) = self.test_id {
             surface = surface.test_id(id);
         }
-        surface.build().rounded(Radius::Full)
+        apply_liquid_glass_pill(surface.build().rounded(Radius::Full))
     }
 }
 
@@ -304,7 +305,7 @@ impl<T: IntoText> IntoView for InlineBanner<T> {
 /// Minimal empty state wrapping `octara_kit::empty_state` with a `20 px TextSubtle` icon
 /// and `13 px TextMuted` label (zero mascot or promotional card).
 pub struct QuietEmptyState {
-    glyph: Option<LucideIcon>,
+    glyph: Option<PhosphorIcon>,
     label: String,
     description: Option<String>,
     test_id: Option<String>,
@@ -320,7 +321,7 @@ impl QuietEmptyState {
         }
     }
 
-    pub fn icon(mut self, glyph: LucideIcon) -> Self {
+    pub fn icon(mut self, glyph: PhosphorIcon) -> Self {
         self.glyph = Some(glyph);
         self
     }
@@ -337,37 +338,29 @@ impl QuietEmptyState {
 
     #[ui]
     pub fn build(self) -> El {
-        let mut state = empty_state(self.label)
-            .text_sm()
-            .text_color(ColorToken::TextMuted);
+        let test_id = self.test_id;
+        let mut empty = empty_state(self.label)
+            .style_icon(|s| s.text_color(ColorToken::TextSubtle))
+            .style_title(|s| {
+                s.text_sm()
+                    .text_weight(500)
+                    .text_color(ColorToken::TextMuted)
+            })
+            .style_description(|s| s.text_xs().text_color(ColorToken::TextSubtle))
+            .configure(move |el| {
+                let el = el.gap(6.0).select_none();
+                match test_id {
+                    Some(id) => el.test_id(id),
+                    None => el,
+                }
+            });
         if let Some(glyph) = self.glyph {
-            state = state.icon(
-                icon(glyph.into())
-                    .size(20.0)
-                    .text_color(ColorToken::TextSubtle),
-            );
+            empty = empty.icon(icon(glyph.into()).size(20.0));
         }
         if let Some(description) = self.description {
-            state = state.description(description);
+            empty = empty.description(description);
         }
-        let mut el = state.build_element();
-        if let Some(id) = self.test_id {
-            el = el.test_id(id);
-        }
-        el
-    }
-}
-
-trait EmptyStateExt {
-    fn build_element(self) -> El;
-}
-
-impl EmptyStateExt for octara_kit::EmptyState {
-    fn build_element(self) -> El {
-        col()
-            .align(AlignItems::Center)
-            .justify(JustifyContent::Center)
-            .child(self)
+        el().w_full().child(empty)
     }
 }
 
@@ -377,25 +370,21 @@ impl IntoView for QuietEmptyState {
     }
 }
 
-/// Borderless shortcut keycap wrapping `octara_kit::kbd`.
+/// Borderless shortcut keycap wrapping `octara_kit::kbd` (sans + tabular numerals so macOS
+/// symbols `⌘`, `⇧`, `⌥`, `⌃`, `⌫` render cleanly without tofu boxes).
 #[ui]
 pub fn keycap(shortcut: impl IntoText) -> El {
-    kbd(shortcut)
-        .border(0.0)
-        .bg(ColorToken::SurfaceElevated)
-        .shadow(Shadows::None)
-        .rounded_sm()
-        .into_el()
-}
-
-trait KbdExt {
-    fn into_el(self) -> El;
-}
-
-impl KbdExt for octara_kit::Kbd {
-    fn into_el(self) -> El {
-        row().shrink(0.0).child(self)
-    }
+    row().shrink(0.0).child(
+        kbd(shortcut)
+            .px(6.0)
+            .py(2.0)
+            .rounded_sm()
+            .border(0.0)
+            .bg(ColorToken::SurfaceElevated)
+            .text_xs()
+            .text_color(ColorToken::TextMuted)
+            .shadow(Shadows::None),
+    )
 }
 
 /// Delayed (`450 ms` host default) tooltip wrapping `octara_kit::tooltip` with optional shortcut label.

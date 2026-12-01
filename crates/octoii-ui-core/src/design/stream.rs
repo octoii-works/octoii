@@ -1,10 +1,13 @@
 //! Domain 6 (Content & Stream): `CardDeckIcon`, `LinearEntry`, `HoverActionSlot`, `DiffStat`, `MonoMeta`.
 
 use octara::prelude::*;
-use octara_icons::{self as icons, LucideIcon};
+use octara_icons::{self as icons, IconWeight, PhosphorIcon};
 
 use crate::design::{
-    PressHandler, ViewBuilder, motion::interactive_hand, tokens::HOVER_ACTION_HEIGHT,
+    PressHandler, ViewBuilder,
+    gpu::{TactileSheen, tactile_sheen_overlay},
+    motion::interactive_hand,
+    tokens::HOVER_ACTION_HEIGHT,
 };
 
 static MONO_TABULAR: CompiledStyle = CompiledStyle::new(
@@ -78,28 +81,62 @@ impl IntoView for DiffStat {
     }
 }
 
-/// Fixed-width `16 × 16` vertical card-deck icon stack.
+/// Fixed-width `20 × 20` vertical card-deck icon stack with an optional `6 × 6` top-right
+/// status corner badge.
 /// When `pane_count > 1`, renders 1–2 subtle `2–3 px` peeking rounded rims vertically
 /// above the front icon so single-pane and multi-pane titles share the exact same plumb line.
 pub struct CardDeckIcon {
-    front: LucideIcon,
+    front: PhosphorIcon,
+    weight: IconWeight,
     pane_count: usize,
     tint: ColorToken,
+    squircle: Option<ColorToken>,
+    badge: Option<ColorToken>,
     test_id: Option<String>,
 }
 
 impl CardDeckIcon {
-    pub fn new(front: LucideIcon, pane_count: usize) -> Self {
+    pub fn new(front: PhosphorIcon, pane_count: usize) -> Self {
         Self {
             front,
+            weight: IconWeight::Regular,
             pane_count: pane_count.max(1),
             tint: ColorToken::TextMuted,
+            squircle: None,
+            badge: None,
             test_id: None,
         }
     }
 
+    pub fn weight(mut self, weight: IconWeight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn filled(mut self, filled: bool) -> Self {
+        self.weight = if filled {
+            IconWeight::Fill
+        } else {
+            IconWeight::Regular
+        };
+        self
+    }
+
     pub fn tint(mut self, tint: ColorToken) -> Self {
         self.tint = tint;
+        self
+    }
+
+    /// Renders the front glyph inside a Rex-style `20 × 20` rounded squircle badge
+    /// filled with the given semantic token (`Accent`, `Success`, `Warning`, `Danger`,
+    /// or `SurfaceSelected`) and high-contrast glyph ink.
+    pub fn squircle(mut self, tone: ColorToken) -> Self {
+        self.squircle = Some(tone);
+        self
+    }
+
+    pub fn badge(mut self, tone: Option<ColorToken>) -> Self {
+        self.badge = tone;
         self
     }
 
@@ -123,11 +160,12 @@ impl CardDeckIcon {
     pub fn build(self) -> El {
         let peeks = self.peek_count();
         let mut stack = col()
-            .w(16.0)
-            .h(16.0)
+            .position(Position::Relative)
+            .w(20.0)
+            .h(20.0)
             .shrink(0.0)
             .align(AlignItems::Center)
-            .justify(JustifyContent::End)
+            .justify(JustifyContent::Center)
             .select_none()
             .a11y_hidden();
 
@@ -135,27 +173,70 @@ impl CardDeckIcon {
             stack = stack.child(
                 el().w(10.0)
                     .h(2.0)
-                    .mb(1.0)
+                    .mb(2.0)
                     .rounded(Radius::Full)
                     .bg(ColorToken::TextSubtle.alpha(0.45)),
             );
         }
         if peeks >= 1 {
             stack = stack.child(
-                el().w(13.0)
+                el().w(14.0)
                     .h(2.0)
-                    .mb(1.0)
+                    .mb(2.0)
                     .rounded(Radius::Full)
                     .bg(ColorToken::TextSubtle.alpha(0.7)),
             );
         }
 
-        let icon_size = if peeks > 0 { 11.0 } else { 14.0 };
-        stack = stack.child(
-            icon(self.front.into())
-                .size(icon_size)
-                .text_color(self.tint),
-        );
+        if let Some(bg_tone) = self.squircle {
+            let fg_tone = match bg_tone {
+                ColorToken::Accent
+                | ColorToken::Success
+                | ColorToken::Warning
+                | ColorToken::Danger
+                | ColorToken::Info => ColorToken::AccentText,
+                _ => self.tint,
+            };
+            let box_size = if peeks > 0 { 16.0 } else { 20.0 };
+            let glyph_size = if peeks > 0 { 10.0 } else { 12.0 };
+            stack = stack.child(
+                row()
+                    .position(Position::Relative)
+                    .size(box_size)
+                    .rounded_md()
+                    .align(AlignItems::Center)
+                    .justify(JustifyContent::Center)
+                    .bg(bg_tone)
+                    .shadow_sm()
+                    .child(tactile_sheen_overlay(
+                        Radius::Token(RadiusToken::Md),
+                        TactileSheen::Squircle,
+                    ))
+                    .child(
+                        icon(self.front.weight(self.weight))
+                            .size(glyph_size)
+                            .text_color(fg_tone),
+                    ),
+            );
+        } else {
+            let icon_size = if peeks > 0 { 12.0 } else { 16.0 };
+            stack = stack.child(
+                icon(self.front.weight(self.weight))
+                    .size(icon_size)
+                    .text_color(self.tint),
+            );
+        }
+
+        if let Some(tone) = self.badge {
+            stack = stack.child(
+                el().position(Position::Absolute)
+                    .top(0.0)
+                    .right(0.0)
+                    .size(6.0)
+                    .rounded(Radius::Full)
+                    .bg(tone),
+            );
+        }
 
         if let Some(id) = self.test_id {
             stack = stack.test_id(id);
@@ -292,28 +373,28 @@ impl LinearEntry {
                     move |r| r.get(open),
                     move |_, &is_open| {
                         let glyph = if is_open {
-                            icons::CHEVRON_DOWN
+                            icons::CARET_DOWN
                         } else {
-                            icons::CHEVRON_RIGHT
+                            icons::CARET_RIGHT
                         };
-                        icon(glyph.into()).size(11.0).text_color(glyph_color)
+                        icon(glyph.into()).size(12.0).text_color(glyph_color)
                     },
                 )
                 .into_view(),
-                (LinearEntryKind::Details, None) => icon(icons::CHEVRON_RIGHT.into())
-                    .size(11.0)
+                (LinearEntryKind::Details, None) => icon(icons::CARET_RIGHT.into())
+                    .size(12.0)
                     .text_color(glyph_color)
                     .into_view(),
                 (LinearEntryKind::Error, _) => icon(icons::X.into())
-                    .size(11.0)
+                    .size(12.0)
                     .text_color(glyph_color)
                     .into_view(),
-                (LinearEntryKind::Working, _) => icon(icons::SPARKLES.into())
-                    .size(11.0)
+                (LinearEntryKind::Working, _) => icon(icons::SPARKLE.into())
+                    .size(12.0)
                     .text_color(glyph_color)
                     .into_view(),
                 (LinearEntryKind::Tool | LinearEntryKind::Subagent, _) => el()
-                    .size(5.0)
+                    .size(6.0)
                     .rounded(Radius::Full)
                     .bg(glyph_color)
                     .into_view(),
@@ -325,31 +406,38 @@ impl LinearEntry {
             LinearEntryKind::Tool | LinearEntryKind::Subagent => ColorToken::Text,
         };
 
+        let mut title_cluster = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .align(AlignItems::Center)
+            .gap(4.0)
+            .child(
+                text(self.headline)
+                    .compiled_style(&MONO_TABULAR)
+                    .text_xs()
+                    .text_color(headline_color)
+                    .shrink(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
+            );
+        if kind == LinearEntryKind::Subagent {
+            title_cluster = title_cluster.child(
+                icon(icons::ARROW_UP_RIGHT.into())
+                    .size(12.0)
+                    .shrink(0.0)
+                    .text_color(ColorToken::TextMuted)
+                    .a11y_hidden(),
+            );
+        }
+
         let mut header_row = row()
             .w(rel(1.0))
             .min_w(0.0)
             .align(AlignItems::Center)
             .gap(4.0)
             .child(glyph_el)
-            .child(
-                text(self.headline)
-                    .compiled_style(&MONO_TABULAR)
-                    .text_xs()
-                    .text_color(headline_color)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
-            );
-
-        if kind == LinearEntryKind::Subagent {
-            header_row = header_row.child(
-                icon(icons::ARROW_UP_RIGHT.into())
-                    .size(11.0)
-                    .text_color(ColorToken::TextMuted)
-                    .a11y_hidden(),
-            );
-        }
+            .child(title_cluster);
         if let Some(trailing) = self.trailing {
             header_row = header_row.child(trailing);
         }

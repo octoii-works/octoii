@@ -499,7 +499,7 @@ fn reference_suggestions(
                         ThreadStatus::Failed => "Failed",
                     });
                 mention_completion(title, CardRef::Thread(entry.id.clone()).url())
-                    .icon(icons::MESSAGE_SQUARE)
+                    .icon(icons::CHAT_CIRCLE)
                     .description(description.replace(char::is_control, " "))
                     .category("Threads")
             })
@@ -578,15 +578,15 @@ fn command_suggestions(
 ) -> Vec<Completion> {
     let thread_commands = thread.into_iter().flat_map(|_| {
         [
-            ("changes", icons::FILE_DIFF, "Review workspace changes"),
+            ("changes", icons::GIT_DIFF, "Review workspace changes"),
             ("files", icons::FOLDER_OPEN, "Browse workspace files"),
-            ("compact", icons::LAYERS, "Compact the conversation context"),
+            ("compact", icons::STACK, "Compact the conversation context"),
         ]
     });
     let mut suggestions = thread_commands
         .chain([
-            ("new", icons::SQUARE_PEN, "Start a new thread"),
-            ("settings", icons::SETTINGS, "Open settings"),
+            ("new", icons::NOTE_PENCIL, "Start a new thread"),
+            ("settings", icons::GEAR_SIX, "Open settings"),
             ("clear", icons::ERASER, "Clear message text"),
             ("model", icons::CPU, "Switch model"),
             ("mode", icons::SHIELD, "Switch approval mode"),
@@ -609,7 +609,7 @@ fn command_suggestions(
                 .map(|skill| {
                     let title = skill.title.trim().replace(char::is_control, " ");
                     Completion::action(format!("/{title}"), format!("skill/{}", skill.id))
-                        .icon(icons::SPARKLES)
+                        .icon(icons::SPARKLE)
                         .description("Skill")
                         .category("Skills")
                 }),

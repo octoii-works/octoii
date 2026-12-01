@@ -233,7 +233,7 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                 .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
                 .style_panel(|style| style_overlay_panel(style).min_w(160.0))
                 .trigger(
-                    icon_button(icons::ELLIPSIS)
+                    icon_button(icons::DOTS_THREE)
                         .label("Diff actions")
                         .size(22)
                         .build()
@@ -438,9 +438,9 @@ fn inline_files(
                     |_, open| {
                         icon(
                             if *open {
-                                icons::CHEVRON_DOWN
+                                icons::CARET_DOWN
                             } else {
-                                icons::CHEVRON_RIGHT
+                                icons::CARET_RIGHT
                             }
                             .into(),
                         )
@@ -487,7 +487,7 @@ fn diff_file_label(file: &DiffFile) -> El {
         .align(AlignItems::Center)
         .gap(6)
         .child(
-            icon(icons::FILE_DIFF.into())
+            icon(icons::GIT_DIFF.into())
                 .size(13)
                 .text_color(ColorToken::TextMuted)
                 .a11y_hidden(),

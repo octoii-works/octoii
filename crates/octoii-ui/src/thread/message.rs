@@ -416,7 +416,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                             }),
                     )
                     .child(
-                        IconAction::ghost(icons::ROTATE_CCW, "Rewind & edit")
+                        IconAction::ghost(icons::ARROW_COUNTER_CLOCKWISE, "Rewind & edit")
                             .size(22.0)
                             .icon_size(13.0)
                             .test_id(format!("user-hover-rewind-{seq}"))
@@ -456,7 +456,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
             .align(AlignItems::Center)
             .gap_2()
             .text_color(ColorToken::TextMuted)
-            .child(icon(icons::CIRCLE_MINUS.into()).size(13.0).a11y_hidden())
+            .child(icon(icons::MINUS_CIRCLE.into()).size(13.0).a11y_hidden())
             .child(text("Stopped").text_xs()),
         ThreadEvent::CheckpointReverted { turn_id, .. } => {
             text(format!("Restored checkpoint before turn {turn_id}"))
