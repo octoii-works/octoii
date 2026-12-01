@@ -82,7 +82,7 @@ The kernel owns exactly seven syscall families. This table defines the agent-fac
 
 | Family | Verbs | Kernel authority |
 | --- | --- | --- |
-| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller and raises `Needs You` through `SecuritySurface`. `thread.profiles` lists available `HarnessInstance` records, capabilities and `QuotaLedger` rate-limit health. |
+| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller with a typed `Choice` interaction (prompt, optional structured `options`, `multi_select`, `allow_custom`) and raises `Needs You` in the unified Action Dock. `thread.profiles` lists available `HarnessInstance` records, capabilities and `QuotaLedger` rate-limit health. |
 | `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
 | `view` | `list`, `read`, `open`, `update`, `close`, `render_scene`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, Scene, inline HTML and Plan. |
 | `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |
@@ -103,7 +103,7 @@ M4A commits artifact IDs and their source thread with `thread.send`. Native atta
 
 `memory.edit` supports targeted `replace`, `append` and `patch` operations without resending the full record. When `expected_rev` is supplied, compare it with the live revision in the write transaction. On conflict, return the current revision to the authorized caller without changing the record. Without `expected_rev`, apply the operation to the current record in the same transaction. Each successful edit advances the revision.
 
-`artifact.edit` replaces part of a text file in an artifact. `artifact.update` adds, removes or replaces files. Prepare new immutable FastCDC `BlobCap` values for changed content and retain existing capabilities for unchanged files. Publish the new entries and increment `revision` on the logical manifest `a/<artifact_id>` in one atomic commit after the referenced blobs are durable. Views open on that artifact automatically refresh from the committed manifest revision.
+`artifact.edit` replaces part of a text file in an artifact. `artifact.update` adds, removes or replaces files. Prepare new immutable FastCDC `BlobCap` values for changed content and retain existing capabilities for unchanged files. Publish the new entries, increment `revision` on the logical manifest `a/<artifact_id>`, and emit `ThreadEvent::ArtifactUpdated` in one atomic commit after the referenced blobs are durable. Views open on that artifact automatically refresh from the committed manifest revision, and inline `:::artifact{id="..."}` / `octoii-artifact://<id>` references animate live updates via ephemeral `LiveEvent` hints without adding a separate document entity.
 
 ### Workspace lifecycle
 
