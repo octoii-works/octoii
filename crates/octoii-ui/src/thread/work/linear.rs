@@ -2,6 +2,7 @@
 
 use octara::prelude::*;
 use octoii_core::{
+    agent::{StepDiffLineKind, StepFileDiff},
     catalog::ThreadStatus,
     llm::ToolCall,
     view::{ViewPayload, ViewTarget},
@@ -13,9 +14,11 @@ use crate::{
     App, cards,
     design::{
         code::{source_language, source_lines},
+        delegation::SubagentWorker,
         keyed_by,
-        stream::{LinearEntry, mono_meta},
+        stream::{DiffStat, LinearEntry, mono_meta},
         surfaces::FloatingSurface,
+        transcript::{StepDiffKind, StepDiffLine, StepInlineDiff},
     },
     views,
 };
@@ -127,15 +130,24 @@ fn call_entry(
 
     let open = super::super::viewport::anchored_disclosure(b);
     let panel = PanelState::from_context(b);
-    let (headline, summary, is_failed, is_write) = b.read(|r| {
+    let (headline, summary, is_failed, is_write, duration_ms, file_diff) = b.read(|r| {
         r.try_with(call, |c| {
             let headline = call_title(c);
             let is_failed = call_failed(c);
             let summary = call_summary_line(c, is_failed);
             let is_write = is_write_tool(c.call());
-            (headline, summary, is_failed, is_write)
+            let duration_ms = c.duration_ms();
+            let file_diff = c.file_diff().cloned();
+            (
+                headline,
+                summary,
+                is_failed,
+                is_write,
+                duration_ms,
+                file_diff,
+            )
         })
-        .unwrap_or_else(|| ("Tool".into(), None, false, false))
+        .unwrap_or_else(|| ("Tool".into(), None, false, false, None, None))
     });
 
     let detail_thread = thread.to_owned();
@@ -147,7 +159,21 @@ fn call_entry(
     if let Some(summary) = summary {
         entry = entry.summary(summary);
     }
-    if is_write {
+    if file_diff.is_some() || duration_ms.is_some() {
+        let mut trailing = row().align(AlignItems::Center).gap(6.0);
+        if let Some(diff) = &file_diff {
+            trailing = trailing.child(DiffStat::new(diff.added, diff.removed).build());
+        }
+        if let Some(ms) = duration_ms {
+            trailing = trailing.child(mono_meta(format_duration(ms)));
+        }
+        entry = entry.trailing(trailing);
+    }
+    if let Some(diff) = file_diff {
+        entry = entry.expandable(open, move |_| {
+            step_inline_diff_view(app, panel, &diff, seq, index)
+        });
+    } else if is_write {
         entry = entry.on_press(move |w| open_changes(w, &app, panel, None));
     } else {
         entry = entry.expandable(open, move |b| {
@@ -155,6 +181,44 @@ fn call_entry(
         });
     }
     entry.test_id(format!("call-{seq}-{index}-trigger")).build()
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    }
+}
+
+fn step_inline_diff_view(
+    app: App,
+    panel: PanelState,
+    diff: &StepFileDiff,
+    seq: u64,
+    index: usize,
+) -> El {
+    let language = source_language(&diff.path).to_owned();
+    let lines: Vec<StepDiffLine> = diff
+        .lines
+        .iter()
+        .map(|line| StepDiffLine {
+            line_no: Some(line.line_no),
+            kind: match line.kind {
+                StepDiffLineKind::Context => StepDiffKind::Context,
+                StepDiffLineKind::Added => StepDiffKind::Added,
+                StepDiffLineKind::Removed => StepDiffKind::Removed,
+            },
+            text: line.text.clone(),
+            highlight: None,
+        })
+        .collect();
+    let path = diff.path.clone();
+    StepInlineDiff::new(language, lines)
+        .truncated_more(diff.truncated_lines as usize)
+        .on_open_changes(move |w| open_changes(w, &app, panel, Some(path.clone())))
+        .build()
+        .test_id(format!("call-{seq}-{index}-detail"))
 }
 
 fn is_write_tool(tool: &ToolCall) -> bool {
@@ -359,39 +423,83 @@ fn subagent_call_row(app: App, parent: &str, seq: u64, call: RowSignal<Call>) ->
                 title: crate::bridge::thread_title_text(Some(&summary)).to_owned(),
                 status: Some(summary.status),
                 failed: summary.status == ThreadStatus::Failed,
+                excerpt: summary.latest_excerpt.clone(),
+                context_label: summary.context_label.clone(),
             });
             Some((title, child))
         },
-        move |_, matched| {
+        move |b, matched| {
             let Some((title, child)) = matched else {
                 return el();
             };
             match child {
-                Some(info) => subagent_status_row(app, test_id.clone(), info),
-                None => LinearEntry::subagent(format!("subagent · {title}"))
-                    .test_id(test_id.clone())
-                    .build(),
+                Some(info) => subagent_status_row(b, app, test_id.clone(), info),
+                None => SubagentWorker::settled(title, "Subagent", "Queued")
+                    .build()
+                    .test_id(test_id.clone()),
             }
         },
     ))
 }
 
-pub(in crate::thread) fn subagent_status_row(app: App, test_id: String, info: &SubagentRow) -> El {
-    let (status_glyph, status_label, tone) = match info.status {
-        Some(ThreadStatus::Running) => ("◐", "running", ColorToken::Accent),
-        Some(ThreadStatus::WaitingApproval) => ("●", "needs you", ColorToken::Warning),
-        Some(ThreadStatus::Failed) => ("×", "failed", ColorToken::Danger),
-        Some(ThreadStatus::Idle | ThreadStatus::Dormant) | None => {
-            ("✓", "done", ColorToken::TextMuted)
-        }
+pub(in crate::thread) fn subagent_worker(
+    app: App,
+    info: &SubagentRow,
+    surface_color: Color,
+) -> SubagentWorker {
+    let meta = info
+        .context_label
+        .clone()
+        .unwrap_or_else(|| "Subagent".to_owned());
+    let detail = info.excerpt.as_deref().unwrap_or("");
+    let mut card = match info.status {
+        Some(ThreadStatus::Running) => SubagentWorker::running(
+            &info.title,
+            meta,
+            if detail.is_empty() {
+                "Working…"
+            } else {
+                detail
+            },
+            surface_color,
+        ),
+        Some(ThreadStatus::WaitingApproval) => SubagentWorker::needs_you(
+            &info.title,
+            meta,
+            if detail.is_empty() {
+                "Waiting for your decision in the Action Dock"
+            } else {
+                detail
+            },
+        ),
+        Some(ThreadStatus::Failed) => SubagentWorker::settled(
+            &info.title,
+            format!("{meta} · failed"),
+            if detail.is_empty() { "Failed" } else { detail },
+        ),
+        Some(ThreadStatus::Idle | ThreadStatus::Dormant) | None => SubagentWorker::settled(
+            &info.title,
+            meta,
+            if detail.is_empty() { "Done" } else { detail },
+        ),
     };
-    let mut entry = LinearEntry::subagent(format!("subagent · {}", info.title))
-        .trailing(mono_meta(format!("{status_glyph} {status_label}")).text_color(tone))
-        .test_id(test_id);
     if let Some(child_id) = info.id.clone() {
-        entry = entry.on_press(move |w| app.select(w, &child_id));
+        card = card.on_press(move |w| app.select(w, &child_id));
     }
-    entry.build()
+    card
+}
+
+pub(in crate::thread) fn subagent_status_row(
+    b: &mut BuildCx<'_>,
+    app: App,
+    test_id: String,
+    info: &SubagentRow,
+) -> El {
+    let surface_color =
+        b.read(|r| r.with(app.appearance.active_theme, |t| t.get(ColorToken::Surface)));
+    subagent_worker(app, info, surface_color)
+        .build()
+        .test_id(test_id)
 }
 
 pub(in crate::thread) fn stretch_title(calls: &[Call]) -> String {

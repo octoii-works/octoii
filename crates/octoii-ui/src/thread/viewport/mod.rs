@@ -176,7 +176,7 @@ pub(super) fn build(
             move |b, key, row| {
                 let body = match key.0.entry {
                     Entry::Footer => render_footer(b, app, &row_thread, projection),
-                    Entry::LiveTools => message::live_tools(b, live),
+                    Entry::LiveTools => message::live_tools(b, app, live),
                     _ => message::entry(b, app, &row_thread, key, row),
                 };
                 let row = body
@@ -862,21 +862,45 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
                     title: thread_title_text(Some(&summary)).to_owned(),
                     status: Some(summary.status),
                     failed: summary.status == ThreadStatus::Failed,
+                    excerpt: summary.latest_excerpt.clone(),
+                    context_label: summary.context_label.clone(),
                 })
                 .collect::<Vec<_>>()
         },
-        move |_, rows| {
+        move |b, rows| {
             if rows.is_empty() {
                 return el();
             }
-            col()
-                .test_id("thread-subagents")
-                .min_w(0.0)
-                .gap_1()
-                .children(rows.iter().map(|info| {
-                    let key = info.id.as_deref().unwrap_or("unknown");
-                    subagent_status_row(app, format!("subagent-row-{key}"), info)
-                }))
+            if rows.len() >= 2 {
+                let surface_color =
+                    b.read(|r| r.with(app.appearance.active_theme, |t| t.get(ColorToken::Surface)));
+                let running = rows
+                    .iter()
+                    .filter(|info| info.status == Some(ThreadStatus::Running))
+                    .count();
+                let summary = if running > 0 {
+                    format!("{running} running")
+                } else {
+                    "settled".to_owned()
+                };
+                let mut tray = crate::design::delegation::SubagentGroupTray::new(
+                    format!("{} subagents", rows.len()),
+                    summary,
+                );
+                for info in rows {
+                    tray = tray.worker(super::work::subagent_worker(app, info, surface_color));
+                }
+                tray.build().test_id("thread-subagents")
+            } else {
+                col()
+                    .test_id("thread-subagents")
+                    .min_w(0.0)
+                    .gap_1()
+                    .children(rows.iter().map(|info| {
+                        let key = info.id.as_deref().unwrap_or("unknown");
+                        subagent_status_row(b, app, format!("subagent-row-{key}"), info)
+                    }))
+            }
         },
     )
 }

@@ -117,6 +117,29 @@ impl App {
         );
     }
 
+    pub fn fork_thread(&self, w: &mut WriteCx<'_>, source_thread: &str, at_seq: Option<u64>) {
+        let runtime = self.runtime(w);
+        let source = source_thread.to_owned();
+        let app = *self;
+        self.run(
+            w,
+            "Fork thread",
+            async move { runtime.fork_thread(&source, at_seq).await },
+            move |w, forked_id| app.select(w, &forked_id),
+        );
+    }
+
+    pub fn retry_turn(&self, w: &mut WriteCx<'_>, thread: &str, turn_id: u64) {
+        let runtime = self.runtime(w);
+        let id = thread.to_owned();
+        self.run(
+            w,
+            "Retry turn",
+            async move { runtime.retry_turn(&id, turn_id).await },
+            |_, ()| {},
+        );
+    }
+
     fn recover_rewound_prompt(&self, w: &mut WriteCx<'_>, thread: String, prompt: String) {
         if prompt.is_empty()
             || w.with(self.composer.references, |refs| {

@@ -2,7 +2,7 @@
 
 mod linear;
 
-pub(super) use linear::{stretch_title, subagent_status_row, work};
+pub(super) use linear::{stretch_title, subagent_status_row, subagent_worker, work};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -116,6 +116,20 @@ impl Call {
         match self.result.as_ref()?.0.as_ref() {
             ThreadEvent::ToolResult { output, .. }
             | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
+            _ => None,
+        }
+    }
+
+    pub(super) fn duration_ms(&self) -> Option<u64> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { duration_ms, .. } => *duration_ms,
+            _ => None,
+        }
+    }
+
+    pub(super) fn file_diff(&self) -> Option<&octoii_core::agent::StepFileDiff> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { file_diff, .. } => file_diff.as_ref(),
             _ => None,
         }
     }
@@ -374,6 +388,8 @@ pub(super) struct SubagentRow {
     pub(super) title: String,
     pub(super) status: Option<ThreadStatus>,
     pub(super) failed: bool,
+    pub(super) excerpt: Option<String>,
+    pub(super) context_label: Option<String>,
 }
 
 pub(super) fn subagent_arg_title(tool: &ToolCall) -> String {

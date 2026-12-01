@@ -999,32 +999,18 @@ fn prompt(input: &ToolEffectInput) -> String {
     }
 }
 
-static CARD: CompiledStyle = CompiledStyle::new(
-    [
-        CompiledStyle::fingerprint("octoii approval layout"),
-        CompiledStyle::fingerprint("octoii approval surface"),
-        0,
-    ],
-    &[
-        StyleProp::PaddingTop(sp(4.0)),
-        StyleProp::PaddingRight(sp(4.0)),
-        StyleProp::PaddingBottom(sp(4.0)),
-        StyleProp::PaddingLeft(sp(4.0)),
-    ],
-    &[StyleProp::StaticColor(
-        ColorTarget::Background,
-        &ColorValue::Token(ColorToken::Surface),
-    )],
-    &[],
-    &[],
-);
-
 #[ui]
 fn card(title: impl Into<String>, glyph: icons::PhosphorIcon) -> El {
     let title = title.into();
     col()
-        .compiled_style(&CARD)
-        .rounded_lg()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .rounded(14.0)
+        .border(0.0)
+        .bg(ColorToken::SurfaceElevated)
+        .shadow(ShadowToken::Md)
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())

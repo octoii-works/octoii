@@ -61,7 +61,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         let commands = ui.driver.take_host_commands();
         assert!(commands.iter().any(|command| matches!(command, HostCommand::SetAppBadge { badge: Some(badge) } if badge.as_ref() == "1")));
         assert!(commands.iter().any(|command| matches!(command, HostCommand::RequestUserAttention { attention: UserAttention::Informational, .. })));
-        assert!(ui.has("composer"));
+        assert!(!ui.has("composer"));
         assert!(has_text(&ui.snapshot(), "Continue this turn?"));
         ui.capture_workbench_fixture("m4b-inline-question.png");
         ui.tap("ask-answer");

@@ -64,11 +64,34 @@ pub(super) fn entry(
         };
         let thread_id = thread.clone();
         let copy_thread = thread.clone();
+        let retry_thread = thread.clone();
         let fork_thread = thread.clone();
+        let meta_thread = thread.clone();
 
-        let hover_slot = show(is_last, move |_| {
+        let hover_slot = show(is_last, move |b| {
             let copy_thread = copy_thread.clone();
+            let retry_thread = retry_thread.clone();
             let fork_thread = fork_thread.clone();
+            let meta_label = b.read(|r| {
+                let seq = sequence(r)?;
+                let t = app.data.thread(r, &meta_thread)?;
+                let ThreadEvent::AssistantTurn(reply) = t.events.get(&seq)?.as_ref() else {
+                    return None;
+                };
+                let mut parts = Vec::new();
+                if let Some(model) = reply.model_id.as_deref().filter(|m| !m.is_empty()) {
+                    parts.push(model.to_owned());
+                }
+                if let Some(ms) = reply.duration_ms {
+                    let dur = if ms < 1_000 {
+                        format!("{ms}ms")
+                    } else {
+                        format!("{:.1}s", ms as f64 / 1_000.0)
+                    };
+                    parts.push(dur);
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            });
             HoverActionSlot::new(
                 ASSISTANT_GROUP,
                 row()
@@ -95,22 +118,27 @@ pub(super) fn entry(
                             }),
                     )
                     .child(
+                        IconAction::ghost(icons::ARROW_CLOCKWISE, "Retry turn")
+                            .size(22.0)
+                            .icon_size(13.0)
+                            .test_id("assistant-hover-retry")
+                            .on_press(move |w| {
+                                if let Some(seq) = w.read(sequence) {
+                                    app.retry_turn(w, &retry_thread, seq);
+                                }
+                            }),
+                    )
+                    .child(
                         IconAction::ghost(icons::GIT_BRANCH, "Fork thread")
                             .size(22.0)
                             .icon_size(13.0)
                             .test_id("assistant-hover-fork")
                             .on_press(move |w| {
-                                let workspace =
-                                    w.read(|r| app.data.workspace(r, &fork_thread).map(|ws| ws.id));
-                                match workspace {
-                                    Some(id) => app.begin_new_in(w, id),
-                                    None => {
-                                        app.begin_new(w);
-                                        w.set(app.composer.workspace, None);
-                                    }
-                                }
+                                let seq = w.read(sequence);
+                                app.fork_thread(w, &fork_thread, seq);
                             }),
-                    ),
+                    )
+                    .children(meta_label.map(|label| mono_meta(label).pl(4.0))),
             )
             .align(HoverSlotAlign::Start)
             .build()
@@ -331,23 +359,81 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
             let thread_id = thread.to_string();
             let selected_thread = thread_id.clone();
 
-            let bubble = user_message(b, app)
-                .test_id(format!("user-message-{seq}"))
-                .children(parts.iter().enumerate().map(|(index, part)| {
-                    match part {
-                        MessagePart::Content(content @ InputContent::InputText { .. }) => {
-                            user_content(b, content)
+            let line_count = prompt.lines().count();
+            let collapsible = line_count > 6 || prompt.chars().count() > 480;
+            let expanded = b.signal(false);
+            let width_ctx = b.context::<ReadingWidthContext>();
+            let ratio = b.read(|r| {
+                width_ctx
+                    .map(|ctx| r.get(ctx.0))
+                    .unwrap_or(PaneWidthClass::Wide)
+                    .user_bubble_max_ratio()
+            });
+            let bubble = if collapsible {
+                let parts_cloned = parts.clone();
+                let thread_cloned = Arc::clone(thread);
+                el().child(keyed_by(
+                    "collapsible-user-bubble",
+                    move |r| r.get(expanded),
+                    move |b, &is_expanded| {
+                        let content = col()
+                            .w(rel(1.0))
+                            .min_w(0.0)
+                            .gap_1()
+                            .style_with(move |r, style| {
+                                let prose = r.get(app.appearance.prose_theme);
+                                style
+                                    .text_size(prose.user_size)
+                                    .line_height(LineHeight::Relative(prose.user_line_height))
+                            })
+                            .children(parts_cloned.iter().enumerate().map(|(index, part)| {
+                                match part {
+                                    MessagePart::Content(
+                                        content @ InputContent::InputText { .. },
+                                    ) => user_content(b, content),
+                                    MessagePart::Content(content) => user_content(b, content)
+                                        .test_id(format!("message-attachment-{seq}-{index}")),
+                                    MessagePart::ViewRef(reference) => cards::reference_chip(
+                                        b,
+                                        app,
+                                        &thread_cloned,
+                                        seq,
+                                        index,
+                                        reference,
+                                    ),
+                                    MessagePart::Quote { label, .. } => {
+                                        chip(format!("Quote · {label}")).build(b)
+                                    }
+                                }
+                            }));
+                        crate::design::transcript::CollapsibleUserBubble::new(content)
+                            .max_width_ratio(ratio)
+                            .collapsed(!is_expanded)
+                            .hidden_lines_hint(format!("Show all {line_count} lines"))
+                            .on_toggle(move |w| w.set(expanded, true))
+                            .test_id(format!("user-message-{seq}"))
+                            .build()
+                    },
+                ))
+            } else {
+                user_message(b, app)
+                    .test_id(format!("user-message-{seq}"))
+                    .children(parts.iter().enumerate().map(|(index, part)| {
+                        match part {
+                            MessagePart::Content(content @ InputContent::InputText { .. }) => {
+                                user_content(b, content)
+                            }
+                            MessagePart::Content(content) => user_content(b, content)
+                                .test_id(format!("message-attachment-{seq}-{index}")),
+                            MessagePart::ViewRef(reference) => {
+                                cards::reference_chip(b, app, thread, seq, index, reference)
+                            }
+                            MessagePart::Quote { label, .. } => {
+                                chip(format!("Quote · {label}")).build(b)
+                            }
                         }
-                        MessagePart::Content(content) => user_content(b, content)
-                            .test_id(format!("message-attachment-{seq}-{index}")),
-                        MessagePart::ViewRef(reference) => {
-                            cards::reference_chip(b, app, thread, seq, index, reference)
-                        }
-                        MessagePart::Quote { label, .. } => {
-                            chip(format!("Quote · {label}")).build(b)
-                        }
-                    }
-                }));
+                    }))
+            };
             let bubble = attach_context_menu(
                 b,
                 format!("user-message-menu-{seq}"),
@@ -726,35 +812,46 @@ fn markdown_copy(source: &str) -> String {
     document.row_text().text
 }
 
-pub(super) fn live_tools(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
+pub(super) fn live_tools(b: &mut BuildCx<'_>, app: App, live: ThreadLiveHub) -> El {
     let open = super::viewport::anchored_disclosure(b);
     let count = b.read(|r| r.len(live.tools));
+    let surface_color =
+        b.read(|r| r.with(app.appearance.active_theme, |t| t.get(ColorToken::Surface)));
     let headline = if count == 1 {
-        "1 tool call running".to_owned()
+        "Running 1 tool…".to_owned()
     } else {
-        format!("{count} tool calls running")
+        format!("Running {count} tools…")
     };
     col()
         .test_id("thread-live-tools")
         .w(rel(1.0))
         .pb(sp(3.0))
         .min_w(0.0)
+        .gap_1()
         .child(
-            LinearEntry::working(headline)
-                .expandable(open, move |_| {
-                    col().w(rel(1.0)).min_w(0.0).gap(2.0).child(each(
-                        live.tools,
-                        move |_, id, status| {
-                            mono_meta(move |r: &mut ReadCx<'_>| {
-                                r.try_get(status).unwrap_or_default()
-                            })
+            row()
+                .test_id("live-tool-run-trigger")
+                .role(Role::Button)
+                .focusable()
+                .on_press(move |w| w.update(open, |shown| *shown = !*shown))
+                .child(crate::design::transcript::WorkingShimmerLine::new(
+                    headline,
+                    surface_color,
+                )),
+        )
+        .child(show(
+            move |r| r.get(open),
+            move |_| {
+                col().w(rel(1.0)).min_w(0.0).gap(2.0).child(each(
+                    live.tools,
+                    move |_, id, status| {
+                        mono_meta(move |r: &mut ReadCx<'_>| r.try_get(status).unwrap_or_default())
                             .test_id(format!("live-call-{id}"))
                             .min_w(0.0)
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
-                        },
-                    ))
-                })
-                .test_id("live-tool-run-trigger"),
-        )
+                    },
+                ))
+            },
+        ))
 }

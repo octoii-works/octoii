@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopoverState, PopupOptions, button, popover};
+use octara_kit::{PopoverState, PopupOptions, popover};
 use octoii_core::catalog::ThreadStatus;
 
 use crate::{
@@ -26,7 +26,6 @@ use crate::{
         primitives::{GhostTrigger, IconAction, Pill, PillRow},
         scaffolds::{PaneScaffold, ReadingColumn},
         stream::mono_meta,
-        workbench::ActionGlyph,
     },
 };
 
@@ -616,7 +615,7 @@ fn active_transcript(
         )
 }
 
-fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
+fn bottom_pill(_app: App, _streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
     row()
         .w(rel(1.0))
         .shrink(0.0)
@@ -624,59 +623,9 @@ fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) 
         .justify(JustifyContent::Center)
         .pointer_events_none()
         .child(
-            button("Jump to latest")
-                .sm()
-                .secondary()
-                .leading(
-                    icon(ActionGlyph::Jump.icon().into())
-                        .size(13.0)
-                        .a11y_hidden(),
-                )
-                .trailing(show(move |r| r.get(streaming), move |b| pulse_dot(b, app)))
-                .text_xs()
-                .build()
+            crate::design::transcript::jump_to_latest_pill(Some(Box::new(jump)))
                 .test_id("thread-back-to-bottom")
                 .pointer_events(true)
-                .preserve_focus_on_press()
-                .cursor(CursorStyle::PointingHand)
-                .bg(ColorToken::SurfaceElevated)
-                .border(0.0)
-                .rounded(Radius::Full)
-                .motion_snappy()
-                .on_press(jump),
+                .preserve_focus_on_press(),
         )
-}
-
-fn pulse_dot(b: &mut BuildCx<'_>, app: App) -> El {
-    let pulse = b.signal(false);
-    let mut animation = None;
-    b.watch(
-        move |r| r.get(app.appearance.reduce_motion),
-        move |w, reduced, _| {
-            if let Some(task) = animation.take() {
-                w.cancel_task(task);
-            }
-            w.set(pulse, false);
-            if !reduced {
-                animation = Some(w.spawn("New response pulse", move |task| async move {
-                    loop {
-                        task.sleep(std::time::Duration::from_millis(520)).await;
-                        if task
-                            .write(|w| w.update(pulse, |phase| *phase = !*phase))
-                            .is_none()
-                        {
-                            break;
-                        }
-                    }
-                }));
-            }
-        },
-    );
-    el().size(5.0)
-        .rounded(Radius::Full)
-        .a11y_hidden()
-        .motion_color()
-        .bg(move |r: &mut ReadCx<'_>| {
-            ColorToken::Accent.alpha(if r.get(pulse) { 0.44 } else { 0.9 })
-        })
 }

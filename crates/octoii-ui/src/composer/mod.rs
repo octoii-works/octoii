@@ -40,6 +40,7 @@ use self::{
 
 pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
     let active_index = b.signal(0_usize);
+    let asking = question_open(b, app);
     col()
         .w(rel(1.0))
         .min_w(0.0)
@@ -149,7 +150,10 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                         ))
                     },
                 ))
-                .child(composer(b, app, projection)),
+                .child(show(
+                    move |r| !r.get(asking),
+                    move |b| composer(b, app, projection),
+                )),
         )
 }
 
