@@ -8,34 +8,51 @@ use octara::prelude::*;
 pub enum WorkspaceRoute {
     Thread,
     Automations,
-    ThreadDetails,
     Workbench,
 }
 
 impl WorkspaceRoute {
-    const ALL: [Self; 4] = [
-        Self::Thread,
-        Self::Automations,
-        Self::ThreadDetails,
-        Self::Workbench,
-    ];
+    const ALL: [Self; 3] = [Self::Thread, Self::Automations, Self::Workbench];
 
     fn path(self) -> &'static str {
         match self {
             Self::Thread => "/threads",
             Self::Automations => "/automations",
-            Self::ThreadDetails => "/threads/details",
             Self::Workbench => "/threads/workbench",
         }
     }
 
     pub fn has_thread(self) -> bool {
-        matches!(self, Self::Thread | Self::ThreadDetails | Self::Workbench)
+        matches!(self, Self::Thread | Self::Workbench)
     }
 
     pub(crate) fn router(b: &mut BuildCx<'_>) -> Router<Self> {
         with_root(b, Self::Thread, codec(Self::ALL, Self::path))
     }
+}
+
+pub(crate) fn thread_router(
+    b: &mut BuildCx<'_>,
+    initial: Option<String>,
+) -> Router<Option<String>> {
+    let codec = RouteCodec::new(
+        |id: &Option<String>| match id {
+            Some(id) => format!("/thread/{id}"),
+            None => "/thread".to_owned(),
+        },
+        |url| {
+            let location = url.as_str().strip_prefix("octoii://app")?;
+            if location == "/thread" {
+                Some(None)
+            } else {
+                location
+                    .strip_prefix("/thread/")
+                    .filter(|id| !id.is_empty())
+                    .map(|id| Some(id.to_owned()))
+            }
+        },
+    );
+    Router::new(b, initial, codec)
 }
 
 impl fmt::Display for WorkspaceRoute {

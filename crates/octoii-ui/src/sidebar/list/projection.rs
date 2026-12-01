@@ -90,12 +90,13 @@ impl RowKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Metadata {
     pub workspace: Option<String>,
+    pub parent_title: Option<String>,
     pub stats: Vec<String>,
 }
 
 impl Metadata {
     pub fn visible(&self) -> bool {
-        self.workspace.is_some() || !self.stats.is_empty()
+        self.workspace.is_some() || self.parent_title.is_some() || !self.stats.is_empty()
     }
 }
 
@@ -123,6 +124,7 @@ pub(super) struct Projection<'a> {
 pub(super) struct SidebarSummary {
     pub id: String,
     pub workspace_id: Option<String>,
+    pub parent_thread_id: Option<String>,
     title: String,
     status: ThreadStatus,
     archived: bool,
@@ -136,6 +138,7 @@ impl SidebarSummary {
             id: summary.id.clone(),
             title: thread_title_text(Some(summary)).into(),
             workspace_id: summary.workspace_id.clone(),
+            parent_thread_id: summary.parent_thread_id.clone(),
             status: summary.status,
             archived: summary.archived,
             updated: (updated.physical_ms, updated.logical, updated.node_id),
@@ -169,11 +172,20 @@ pub(super) fn project_sidebar<'a>(
     projection: &Projection<'_>,
 ) -> Vec<(RowKey, SidebarRow)> {
     let query = projection.query.trim().to_lowercase();
+    let entries = summaries.into_iter().collect::<Vec<_>>();
+    let titles: BTreeMap<&str, &str> = entries
+        .iter()
+        .map(|(summary, _, _)| (summary.id.as_str(), summary.title.as_str()))
+        .collect();
     let mut needs_you = Vec::new();
     let mut pinned = Vec::new();
     let mut recent = Vec::new();
-    for (summary, observed, stats) in summaries {
+    for (summary, observed, stats) in entries {
         let status = RunStatus::merge(summary.status, observed);
+        let is_subagent = summary.parent_thread_id.is_some();
+        if is_subagent && status != RunStatus::Waiting {
+            continue;
+        }
         if projection.active && status == RunStatus::Quiet {
             continue;
         }
@@ -197,11 +209,17 @@ pub(super) fn project_sidebar<'a>(
         {
             continue;
         }
-        let show_workspace = workspace.is_some()
+        let show_workspace = !is_subagent
+            && workspace.is_some()
             && *projection.filter == ProjectFilter::All
             && !projection.workspaces.is_empty();
+        let parent_title = summary
+            .parent_thread_id
+            .as_deref()
+            .map(|parent| titles.get(parent).copied().unwrap_or("Parent").to_owned());
         let metadata = Metadata {
             workspace: workspace.filter(|_| show_workspace).map(str::to_owned),
+            parent_title,
             stats: stats
                 .iter()
                 .take(if show_workspace { 2 } else { 3 })
@@ -270,6 +288,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             workspace_id: None,
+            parent_thread_id: None,
             status,
             archived: false,
             updated: (updated, 0, 0),

@@ -145,11 +145,9 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                 col()
                     .test_id(format!("advisory-{server_id}"))
                     .role(Role::Status)
-                    .px(6.0)
-                    .py(4.0)
+                    .px(12.0)
+                    .py(6.0)
                     .gap(2.0)
-                    .border_t(1.0)
-                    .border_color(crate::design::workbench::HAIRLINE)
                     .child((
                         text(message)
                             .text_size(12.0)

@@ -1,11 +1,17 @@
 //! Native appearance preferences.
 
 use octara::prelude::*;
-use octara_kit::{button, number_field, text_field};
+use octara_kit::{button, number_field, switch, text_field};
 use octoii_ui_core::{
     App,
-    design::controls::{segmented_control, setting_row},
-    theme::{AppearanceMode, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings},
+    design::{
+        controls::{frameless_input, segmented_control, setting_row},
+        tokens::SPACE_2,
+    },
+    theme::{
+        AppearanceMode, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings,
+        TranscriptDensity,
+    },
 };
 
 use super::registry::{Control, Setting};
@@ -30,6 +36,49 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                 ],
             )
             .into_view()
+        }
+        Control::WindowTransparency => {
+            let value = b.binding(
+                move |r| r.get(preferences.window_transparency()),
+                move |w, enabled| {
+                    w.set_if_changed(preferences.window_transparency(), enabled);
+                },
+            );
+            switch(value)
+                .label(setting.name)
+                .test_id("appearance-window-transparency")
+                .into_view()
+        }
+        Control::TranscriptDensity => {
+            let value = b.binding(
+                move |r| r.get(preferences.density()),
+                move |w, density| {
+                    w.set_if_changed(preferences.density(), density);
+                },
+            );
+            segmented_control(
+                b,
+                "appearance-transcript-density",
+                setting.name,
+                value,
+                [
+                    (TranscriptDensity::Comfortable, "Comfortable", "comfortable"),
+                    (TranscriptDensity::Compact, "Compact", "compact"),
+                ],
+            )
+            .into_view()
+        }
+        Control::CopyOnSelect => {
+            let value = b.binding(
+                move |r| r.get(preferences.copy_on_select()),
+                move |w, enabled| {
+                    w.set_if_changed(preferences.copy_on_select(), enabled);
+                },
+            );
+            switch(value)
+                .label(setting.name)
+                .test_id("appearance-copy-on-select")
+                .into_view()
         }
         Control::Font => font_family(b, setting.name, "appearance-ui-font", preferences.ui_font()),
         Control::CodeFont => font_family(
@@ -75,14 +124,19 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
             .into_view()
         }
         Control::ResetAppearance => {
-            return button(setting.name)
-                .sm()
-                .test_id("appearance-reset")
-                .align_self(AlignItems::Start)
-                .on_press(move |w| {
-                    w.set_if_changed(preferences, ThemeSettings::default());
-                })
-                .build();
+            return col().pb(SPACE_2).child(
+                button(setting.name)
+                    .sm()
+                    .ghost()
+                    .test_id("appearance-reset")
+                    .align_self(AlignItems::Start)
+                    .on_press(move |w| {
+                        w.set_if_changed(preferences, ThemeSettings::default());
+                    })
+                    .build()
+                    .bg(ColorToken::Text.alpha(0.04))
+                    .hover(|style| style.bg(ColorToken::Text.alpha(0.08))),
+            );
         }
         _ => unreachable!("appearance control is registered in General"),
     };
@@ -113,14 +167,17 @@ fn font_size(b: &mut BuildCx<'_>, label: &'static str, id: &'static str, size: F
         let size = w.get(size).to_string();
         w.set_if_changed(draft, size);
     };
-    number_field(value)
-        .range(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE))
-        .test_id(id)
-        .label(label)
-        .w(80.0)
-        .on_submit(restore)
-        .on_blur(restore)
-        .into_view()
+    frameless_input(
+        number_field(value)
+            .range(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE))
+            .test_id(id)
+            .label(label)
+            .w(80.0)
+            .on_submit(restore)
+            .on_blur(restore)
+            .build(b),
+    )
+    .into_view()
 }
 
 fn font_family(
@@ -142,14 +199,16 @@ fn font_family(
         w.set_if_changed(font, family.clone());
         w.set_if_changed(draft, family);
     };
-    text_field(draft.into())
-        .test_id(id)
-        .label(label)
-        .placeholder("System")
-        .submit_on_enter()
-        .w(148.0)
-        .build()
-        .on_submit(save)
-        .on_blur(save)
-        .into_view()
+    frameless_input(
+        text_field(draft.into())
+            .test_id(id)
+            .label(label)
+            .placeholder("System")
+            .submit_on_enter()
+            .w(148.0)
+            .build()
+            .on_submit(save)
+            .on_blur(save),
+    )
+    .into_view()
 }

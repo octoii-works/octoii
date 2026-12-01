@@ -4,7 +4,7 @@ use octara::prelude::*;
 use octoii_client::{DeviceId, reactive::PendingInboxMessage};
 
 use super::message;
-use crate::{App, bridge::SharedThread, details};
+use crate::{App, bridge, bridge::SharedThread};
 
 #[derive(Clone)]
 pub(super) struct HostInbox {
@@ -39,7 +39,7 @@ impl HostInbox {
         if messages.is_empty() {
             return None;
         }
-        let host = details::host_name(r, app, &workspace);
+        let host = bridge::host_name(r, app, &workspace);
         Some(Self {
             host,
             sender,
@@ -53,10 +53,10 @@ impl HostInbox {
             .filter(|item| item.message.sender_device == self.sender)
     }
 
-    pub fn render(&self, b: &mut BuildCx<'_>) -> Vec<El> {
+    pub fn render(&self, b: &mut BuildCx<'_>, app: App) -> Vec<El> {
         let status = format!("Waiting for {}", self.host);
         self.own_messages()
-            .map(|item| message::inbox(b, &item.message.parts, &status))
+            .map(|item| message::inbox(b, app, &item.message.parts, &status))
             .collect()
     }
 }

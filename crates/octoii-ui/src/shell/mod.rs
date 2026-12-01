@@ -57,6 +57,13 @@ pub(crate) fn root(
     let hub = ThreadLiveHub::bind(b, app, runtime);
     b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
+    b.bind_window_material(move |r| {
+        if r.get(app.appearance.theme.window_transparency()) {
+            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+        } else {
+            WindowMaterial::Opaque
+        }
+    });
     b.bind_window_title(move |r| {
         if r.with(app.security, Option::is_some) {
             return "Octoii Security".to_owned();
@@ -200,7 +207,7 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
     let geometry = b.memo(move |r| {
         WorkspaceGeometry::resolve(
             r.get(placement),
-            r.get(app.layout.sidebar_open),
+            r.get(app.layout.sidebar_open) && !r.get(app.layout.main_zoomed),
             r.get(breakpoint),
             r.get(viewport_width),
             r.get(sidebar_width),
@@ -257,7 +264,6 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
         row()
             .test_id("sidebar-shell")
             .contain_strict()
-            .bg(ColorToken::Background)
             .layer_group(side_group)
             .min_h(0.0)
             .h(FILL)
@@ -266,8 +272,9 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
                 let width = r.get(sidebar_width);
                 match r.get(sidebar_placement) {
                     SidebarPlacement::Hidden => style.display(Display::None),
-                    SidebarPlacement::Docked => style.w(width),
+                    SidebarPlacement::Docked => style.bg(Color::TRANSPARENT).w(width),
                     SidebarPlacement::Drawer => style
+                        .bg(ColorToken::Background)
                         .position(Position::Absolute)
                         .left(0.0)
                         .top(0.0)
@@ -324,7 +331,6 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
                 },
                 move |b, route| match route {
                     WorkspaceRoute::Automations => crate::automations::automations(b, app),
-                    WorkspaceRoute::ThreadDetails => crate::details::compact(b, app),
                     WorkspaceRoute::Thread | WorkspaceRoute::Workbench => {
                         crate::thread::conversation(b, app, center_width)
                     }

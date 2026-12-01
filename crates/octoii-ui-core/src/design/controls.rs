@@ -1,14 +1,13 @@
 //! Reusable minimal interactive primitives shared across the entire UI.
 
-use octara::prelude::*;
+use octara::{model::style::Shadows, prelude::*};
 use octara_icons as icons;
 use octara_kit::{Segmented, button, headless::Choice, segmented};
 
 use crate::{
     App,
     design::{
-        surface::hairline_divider,
-        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5},
         workbench::telemetry,
     },
 };
@@ -54,7 +53,7 @@ pub fn thread_link(app: App, id: &str) -> El {
 }
 
 /// Frameless setting row with crisp proximity (title + muted subtitle tight on left,
-/// control right-aligned) designed to stack over hairline dividers.
+/// control right-aligned) separated by clean vertical whitespace.
 pub fn setting_row(label: &'static str, description: &'static str, control: impl IntoView) -> El {
     row()
         .align(AlignItems::Center)
@@ -62,7 +61,7 @@ pub fn setting_row(label: &'static str, description: &'static str, control: impl
         .gap_x(SPACE_4)
         .gap_y(SPACE_2)
         .min_w(0.0)
-        .py(11.0)
+        .py(2.0)
         .child(
             col()
                 .grow(1.0)
@@ -91,21 +90,14 @@ pub fn compact_setting_row(label: impl IntoText, control: impl IntoView) -> El {
         .align(AlignItems::Center)
         .gap(SPACE_3)
         .min_w(0.0)
-        .py(10.0)
+        .py(4.0)
         .child(text(label).text_size(13.5).grow(1.0).min_w(0.0))
         .child(control)
 }
 
-/// Clean frameless vertical list separated solely by subtle 1px hairlines.
+/// Clean frameless vertical list separated solely by generous whitespace (zero horizontal dividers).
 pub fn setting_list(rows: impl IntoIterator<Item = impl IntoView>) -> El {
-    let mut list = col().min_w(0.0);
-    for (index, entry) in rows.into_iter().enumerate() {
-        if index > 0 {
-            list = list.child(hairline_divider());
-        }
-        list = list.child(entry);
-    }
-    list
+    col().min_w(0.0).gap(SPACE_5).children(rows)
 }
 
 /// Canonical `+added −removed` diff counter shared by header, sidebar, details, and panel.
@@ -165,4 +157,33 @@ pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         .id(group_id)
         .sm()
         .configure(move |group| group.label(label))
+        .style_track(|style| {
+            style
+                .border(0.0)
+                .bg(ColorToken::Text.alpha(0.04))
+                .rounded(RadiusToken::Md)
+                .p(2.0)
+                .gap(2.0)
+        })
+        .style_indicator(|style| {
+            style
+                .bg(ColorToken::Text.alpha(0.10))
+                .shadow(Shadows::None)
+                .rounded(RadiusToken::Sm)
+        })
+}
+
+/// Applies a soft frameless 4% fill to single-line editors in Settings and pickers,
+/// brightening subtly on focus with zero hard resting borders.
+pub fn frameless_input<C>(editor: El<C>) -> El<C> {
+    editor
+        .border(0.0)
+        .bg(ColorToken::Text.alpha(0.04))
+        .rounded(RadiusToken::Md)
+        .when(State::FOCUS_WITHIN, |style| {
+            style
+                .bg(ColorToken::Text.alpha(0.06))
+                .ring(1.0)
+                .ring_color(ColorToken::Text.alpha(0.14))
+        })
 }

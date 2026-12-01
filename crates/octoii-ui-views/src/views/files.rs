@@ -4,11 +4,17 @@ use std::{ops::Range, sync::Arc};
 
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::{button, icon_button};
+use octara_kit::{button, icon_button, text_field};
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
-    design::code::{SOURCE_PREVIEW_BYTES, source_language, source_lines},
+    design::{
+        code::{SOURCE_PREVIEW_BYTES, source_language, source_lines},
+        controls::frameless_input,
+        popups::{ContextMenuAction, attach_context_menu},
+        tokens::SUB_TOOLBAR_HEIGHT,
+        workbench::HAIRLINE,
+    },
     theme::ThemeSettings,
 };
 
@@ -42,24 +48,43 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let wide = workbench_wide(b, app);
     let navigation = TreeNavigation::new(b);
     let rail = b.signal(true);
+    let filter = b.signal(String::new());
+    let filtering = b.signal(false);
     let controls = FileTreeControls {
         wide,
         navigation,
         rail,
         tree,
+        filter,
+        filtering,
     };
+    let back_thread = thread.clone();
+    let select_thread = thread.clone();
     let selection = b.binding(
         move |r| panel.file(r, &read_thread),
-        move |w, path| {
-            if let Some(path) = path {
-                panel.set_file(w, &thread, path);
+        move |w, path| match path {
+            Some(path) => {
+                panel.set_file(w, &select_thread, path);
                 w.set(navigation.jump, false);
+            }
+            None => {
+                panel.clear_file(w, &select_thread);
+                if !w.get(wide) {
+                    w.set(navigation.jump, true);
+                }
             }
         },
     );
     let file_tree = move || {
-        loaded(tree, "Loading workspace files…", move |b, paths| {
-            workspace_tree(b, paths, navigation, selection)
+        loaded(tree, "Loading workspace files…", move |_, paths| {
+            let paths = paths.clone();
+            col().grow(1.).min_h(0).min_w(0).child(keyed(
+                move |r| r.get(filter),
+                move |b, query| {
+                    let filtered = filter_paths(&paths, query);
+                    workspace_tree(b, &filtered, navigation, selection)
+                },
+            ))
         })
     };
     let body = row()
@@ -78,14 +103,8 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                     return col()
                         .grow(1.)
                         .min_w(0)
-                        .child(toolbar().child(controls.buttons()))
-                        .child(status("Select a file to preview."))
-                        .child(
-                            button("Jump to File")
-                                .sm()
-                                .ghost()
-                                .on_press(move |w| w.set(navigation.jump, true)),
-                        );
+                        .child(files_bar(controls, None, None, None))
+                        .child(status("Select a file to preview."));
                 }
                 let owner = ViewOwner::new(app, panel, &file_thread, TabKey::Files, file_id(path));
                 file_with_controls(b, owner, path.clone(), ViewAnchor::Whole, Some(controls))
@@ -99,8 +118,146 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         .on_command("workbench.jump-to-file", move |w| {
             w.set(navigation.jump, true)
         })
+        .on_key(move |w, event| {
+            if event.key == Key::Char('/') && event.modifiers.is_empty() {
+                w.set(filtering, true);
+                w.focus("panel-files-filter");
+                return true;
+            }
+            if event.key == Key::Char('[')
+                && (event.modifiers == Modifiers::META || event.modifiers == Modifiers::CTRL)
+            {
+                let had_file = w.read(|r| panel.file(r, &back_thread).is_some());
+                if had_file {
+                    panel.clear_file(w, &back_thread);
+                    if !w.get(wide) {
+                        w.set(navigation.jump, true);
+                    }
+                    return true;
+                }
+            }
+            false
+        })
         .child(body)
         .child(navigation.drawer(b, "panel-files-jump-drawer", move |_| file_tree()))
+}
+
+fn filter_paths(paths: &[String], query: &str) -> Vec<String> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return paths.to_vec();
+    }
+    paths
+        .iter()
+        .filter(|path| path.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
+fn files_bar(
+    controls: FileTreeControls,
+    path: Option<String>,
+    selection: Option<Binding<Option<String>>>,
+    trailing: Option<El>,
+) -> El {
+    let filtering = controls.filtering;
+    let filter = controls.filter;
+    row()
+        .test_id("panel-files-bar")
+        .min_h(SUB_TOOLBAR_HEIGHT)
+        .h(SUB_TOOLBAR_HEIGHT)
+        .min_w(0)
+        .shrink(0.)
+        .align(AlignItems::Center)
+        .gap(4)
+        .px(8)
+        .border_b(1.)
+        .border_color(HAIRLINE)
+        .child(controls.buttons())
+        .child(
+            button("Files")
+                .sm()
+                .ghost()
+                .on_press(move |w| {
+                    if let Some(sel) = selection {
+                        w.set(sel, None);
+                    }
+                })
+                .build()
+                .test_id("panel-files-root")
+                .px(4.0)
+                .min_h(22.0)
+                .h(22.0)
+                .text_family(FontFamilyToken::Mono)
+                .text_size(11.5)
+                .text_color(ColorToken::TextMuted),
+        )
+        .children(path.map(|path| {
+            row()
+                .min_w(0)
+                .grow(1.)
+                .align(AlignItems::Center)
+                .gap(4)
+                .child(
+                    text("/")
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(11.5)
+                        .text_color(ColorToken::TextMuted)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(path)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(11.5)
+                        .text_color(ColorToken::Text)
+                        .min_w(0)
+                        .grow(1.)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+        }))
+        .child(show(
+            move |r| r.get(filtering) || r.with(filter, |q| !q.is_empty()),
+            move |_| {
+                frameless_input(
+                    text_field(filter.into())
+                        .test_id("panel-files-filter")
+                        .label("Filter files")
+                        .placeholder("Filter…")
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(11.5)
+                        .w(120.0)
+                        .h(22.0)
+                        .configure_editor(move |editor| {
+                            editor.on_key(move |w, event| {
+                                if event.key == Key::Escape && event.modifiers.is_empty() {
+                                    w.set(filter, String::new());
+                                    w.set(filtering, false);
+                                    return true;
+                                }
+                                false
+                            })
+                        })
+                        .build(),
+                )
+            },
+        ))
+        .child(
+            icon_button(icons::SEARCH)
+                .label("Filter files")
+                .size(22)
+                .test_id("panel-files-filter-toggle")
+                .on_press(move |w| {
+                    let next = !w.get(filtering);
+                    w.set(filtering, next);
+                    if next {
+                        w.focus("panel-files-filter");
+                    } else {
+                        w.set(filter, String::new());
+                    }
+                }),
+        )
+        .children(trailing)
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +266,8 @@ struct FileTreeControls {
     navigation: TreeNavigation,
     rail: Signal<bool>,
     tree: Resource<Arc<Vec<String>>>,
+    filter: Signal<String>,
+    filtering: Signal<bool>,
 }
 
 impl FileTreeControls {
@@ -118,6 +277,7 @@ impl FileTreeControls {
             navigation,
             rail,
             tree,
+            ..
         } = self;
         row()
             .align(AlignItems::Center)
@@ -203,64 +363,123 @@ fn file_with_controls(
     });
     let reference = owner.clone();
     let reference_path = path.clone();
+    let ctx_thread = owner.thread.clone();
+    let clear_thread = owner.thread.clone();
+    let ctx_panel = owner.panel;
+    let ctx_clear = b.binding(
+        move |r| ctx_panel.file(r, &ctx_thread),
+        move |w, _| ctx_panel.clear_file(w, &clear_thread),
+    );
+    let ctx_ref = owner.clone();
+    let ctx_ref_path = path.clone();
+    let top_bar = match controls {
+        Some(controls) => files_bar(
+            controls,
+            Some(path.clone()),
+            Some(ctx_clear),
+            Some(
+                row()
+                    .align(AlignItems::Center)
+                    .gap(4)
+                    .child(
+                        quiet(bind(move |r| match r.get(range) {
+                            Some((line, end)) if line == end => format!("Line {line}"),
+                            Some((start, end)) => format!("Lines {start}–{end}"),
+                            None => "Select a line".into(),
+                        }))
+                        .text_family(FontFamilyToken::Mono)
+                        .test_id("panel-file-selection"),
+                    )
+                    .child(
+                        icon_button(icons::PAPERCLIP)
+                            .label("Add reference")
+                            .test_id("panel-file-reference")
+                            .disabled(bind(move |r| r.get(range).is_none()))
+                            .on_press(move |w| {
+                                let Some((start, end)) = w.get(range) else {
+                                    return;
+                                };
+                                let snippet = w.with(bytes.read_only(), |state| {
+                                    let text = ready_file(state)?;
+                                    let ranks = (start - 1) as usize..end as usize;
+                                    Some(excerpt(ranks.map(|rank| text.line(rank)), 12 * 1024))
+                                });
+                                if let Some(snippet) = snippet {
+                                    ctx_ref.stage_text(
+                                        w,
+                                        ViewKind::File,
+                                        ViewAnchor::Lines { start, end },
+                                        &format!("{ctx_ref_path}:{start}–{end}\n{snippet}"),
+                                        None,
+                                    );
+                                }
+                            }),
+                    )
+                    .child(
+                        icon_button(icons::REFRESH_CW)
+                            .label("Reload file")
+                            .test_id("panel-file-refresh")
+                            .on_press(move |w| bytes.refresh(w)),
+                    ),
+            ),
+        ),
+        None => toolbar()
+            .child(
+                text(path.clone())
+                    .text_family(FontFamilyToken::Mono)
+                    .text_size(FontSizeToken::Xs)
+                    .min_w(0)
+                    .grow(1.)
+                    .text_overflow(TextOverflow::Ellipsis),
+            )
+            .child(
+                quiet(bind(move |r| match r.get(range) {
+                    Some((line, end)) if line == end => format!("Line {line}"),
+                    Some((start, end)) => format!("Lines {start}–{end}"),
+                    None => "Select a line".into(),
+                }))
+                .text_family(FontFamilyToken::Mono)
+                .test_id("panel-file-selection"),
+            )
+            .child(
+                icon_button(icons::PAPERCLIP)
+                    .label("Add reference")
+                    .test_id("panel-file-reference")
+                    .disabled(bind(move |r| r.get(range).is_none()))
+                    .on_press(move |w| {
+                        let Some((start, end)) = w.get(range) else {
+                            return;
+                        };
+                        let snippet = w.with(bytes.read_only(), |state| {
+                            let text = ready_file(state)?;
+                            let ranks = (start - 1) as usize..end as usize;
+                            Some(excerpt(ranks.map(|rank| text.line(rank)), 12 * 1024))
+                        });
+                        if let Some(snippet) = snippet {
+                            reference.stage_text(
+                                w,
+                                ViewKind::File,
+                                ViewAnchor::Lines { start, end },
+                                &format!("{reference_path}:{start}–{end}\n{snippet}"),
+                                None,
+                            );
+                        }
+                    }),
+            )
+            .child(
+                icon_button(icons::REFRESH_CW)
+                    .label("Reload file")
+                    .test_id("panel-file-refresh")
+                    .on_press(move |w| bytes.refresh(w)),
+            ),
+    };
     col()
         .test_id("panel-file")
         .grow(1.)
         .basis(0)
         .min_h(0)
         .min_w(0)
-        .child(
-            toolbar()
-                .children(controls.map(FileTreeControls::buttons))
-                .child(
-                    text(path.clone())
-                        .text_family(FontFamilyToken::Mono)
-                        .text_size(FontSizeToken::Xs)
-                        .min_w(0)
-                        .grow(1.)
-                        .text_overflow(TextOverflow::Ellipsis),
-                )
-                .child(
-                    quiet(bind(move |r| match r.get(range) {
-                        Some((line, end)) if line == end => format!("Line {line}"),
-                        Some((start, end)) => format!("Lines {start}–{end}"),
-                        None => "Select a line".into(),
-                    }))
-                    .text_family(FontFamilyToken::Mono)
-                    .test_id("panel-file-selection"),
-                )
-                .child(
-                    icon_button(icons::PAPERCLIP)
-                        .label("Add reference")
-                        .test_id("panel-file-reference")
-                        .disabled(bind(move |r| r.get(range).is_none()))
-                        .on_press(move |w| {
-                            let Some((start, end)) = w.get(range) else {
-                                return;
-                            };
-                            let snippet = w.with(bytes.read_only(), |state| {
-                                let text = ready_file(state)?;
-                                let ranks = (start - 1) as usize..end as usize;
-                                Some(excerpt(ranks.map(|rank| text.line(rank)), 12 * 1024))
-                            });
-                            if let Some(snippet) = snippet {
-                                reference.stage_text(
-                                    w,
-                                    ViewKind::File,
-                                    ViewAnchor::Lines { start, end },
-                                    &format!("{reference_path}:{start}–{end}\n{snippet}"),
-                                    None,
-                                );
-                            }
-                        }),
-                )
-                .child(
-                    icon_button(icons::REFRESH_CW)
-                        .label("Reload file")
-                        .test_id("panel-file-refresh")
-                        .on_press(move |w| bytes.refresh(w)),
-                ),
-        )
+        .child(top_bar)
         .child(loaded(
             bytes,
             "Loading file…",
@@ -560,7 +779,10 @@ fn file_lines(
             }
         },
     );
-    col()
+    let quote_owner = owner.clone();
+    let quote_path = path.to_owned();
+    let quote_text = text.clone();
+    let body = col()
         .grow(1.)
         .min_h(0)
         .min_w(0)
@@ -597,7 +819,34 @@ fn file_lines(
                         owner.select(w, ViewAnchor::Lines { start, end });
                     })
             },
-        ))
+        ));
+    attach_context_menu(
+        b,
+        "panel-file-context",
+        "File excerpt actions",
+        body,
+        move |w, _| {
+            let selection = w.get(range);
+            let quote_owner = quote_owner.clone();
+            let quote_path = quote_path.clone();
+            let quote_text = quote_text.clone();
+            vec![
+                ContextMenuAction::new("quote", "Quote in composer", move |w| {
+                    let (start, end) = selection.unwrap_or((1, max.min(20)));
+                    let ranks = (start.saturating_sub(1)) as usize..end.min(max) as usize;
+                    let snippet = excerpt(ranks.map(|rank| quote_text.line(rank)), 12 * 1024);
+                    quote_owner.stage_text(
+                        w,
+                        ViewKind::File,
+                        ViewAnchor::Lines { start, end },
+                        &format!("{quote_path}:{start}–{end}\n{snippet}"),
+                        None,
+                    );
+                })
+                .test_id("panel-file-quote"),
+            ]
+        },
+    )
 }
 
 #[cfg(test)]

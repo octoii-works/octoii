@@ -51,6 +51,23 @@ impl ReduceMotion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl TranscriptDensity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "Comfortable",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Store)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeSettings {
@@ -64,6 +81,9 @@ pub struct ThemeSettings {
     #[serde(deserialize_with = "deserialize_font_size")]
     pub code_font_size: u16,
     pub reduce_motion: ReduceMotion,
+    pub density: TranscriptDensity,
+    pub copy_on_select: bool,
+    pub window_transparency: bool,
 }
 
 impl Default for ThemeSettings {
@@ -76,6 +96,9 @@ impl Default for ThemeSettings {
             content_font_size: 14,
             code_font_size: 12,
             reduce_motion: ReduceMotion::System,
+            density: TranscriptDensity::Comfortable,
+            copy_on_select: true,
+            window_transparency: false,
         }
     }
 }
@@ -88,6 +111,7 @@ impl ThemePack for ThemeSettings {
             &self.ui_font,
             &self.code_font,
             self.reduce_motion.enabled(false),
+            self.window_transparency,
         )
     }
 }
@@ -102,13 +126,21 @@ fn deserialize_font_size<'de, D: Deserializer<'de>>(input: D) -> Result<u16, D::
 
 pub fn native_theme(scheme: ColorScheme) -> Theme {
     match scheme {
-        ColorScheme::Light => Theme::light().with_token_overlay(&LIGHT_MATTE),
-        ColorScheme::Dark => Theme::dark().with_token_overlay(&DARK_MATTE),
+        ColorScheme::Light => apply_matte_palette(
+            Theme::light().with_token_overlay(&LIGHT_MATTE),
+            ColorScheme::Light,
+            false,
+        ),
+        ColorScheme::Dark => apply_matte_palette(
+            Theme::dark().with_token_overlay(&DARK_MATTE),
+            ColorScheme::Dark,
+            false,
+        ),
     }
 }
 
-const LIGHT_MATTE: ThemeTokenOverlay = matte_materials(octara::model::theme::palette::ZINC.s50);
-const DARK_MATTE: ThemeTokenOverlay = matte_materials(octara::model::theme::palette::ZINC.s800);
+const LIGHT_MATTE: ThemeTokenOverlay = matte_materials(rgb(0xFAFAFA));
+const DARK_MATTE: ThemeTokenOverlay = matte_materials(rgb(0x111113));
 
 const fn matte_materials(fallback: Color) -> ThemeTokenOverlay {
     let matte = MaterialStyle {
@@ -123,14 +155,67 @@ const fn matte_materials(fallback: Color) -> ThemeTokenOverlay {
         .with_material(MaterialToken::GlassChrome, matte)
 }
 
+fn apply_matte_palette(theme: Theme, scheme: ColorScheme, transparent: bool) -> Theme {
+    match scheme {
+        ColorScheme::Light => theme
+            .color(
+                ColorToken::Background,
+                if transparent {
+                    rgb(0xFFFFFF).with_alpha(0.84)
+                } else {
+                    rgb(0xFFFFFF)
+                },
+            )
+            .color(ColorToken::Surface, rgb(0xF4F4F5))
+            .color(ColorToken::SurfaceElevated, rgb(0xFAFAFA))
+            .color(ColorToken::SurfaceHover, rgb(0x000000).with_alpha(0.04))
+            .color(ColorToken::SurfacePressed, rgb(0x000000).with_alpha(0.08))
+            .color(ColorToken::SurfaceSelected, rgb(0x000000).with_alpha(0.06))
+            .color(ColorToken::Border, rgb(0x000000).with_alpha(0.07))
+            .color(ColorToken::BorderSubtle, rgb(0x000000).with_alpha(0.05))
+            .color(ColorToken::Text, rgb(0x18181B))
+            .color(ColorToken::TextMuted, rgb(0x71717A)),
+        ColorScheme::Dark => theme
+            .color(
+                ColorToken::Background,
+                if transparent {
+                    rgb(0x09090B).with_alpha(0.80)
+                } else {
+                    rgb(0x09090B)
+                },
+            )
+            .color(ColorToken::Surface, rgb(0x141417))
+            .color(ColorToken::SurfaceElevated, rgb(0x111113))
+            .color(ColorToken::SurfaceHover, rgb(0xFFFFFF).with_alpha(0.05))
+            .color(ColorToken::SurfacePressed, rgb(0xFFFFFF).with_alpha(0.09))
+            .color(ColorToken::SurfaceSelected, rgb(0xFFFFFF).with_alpha(0.07))
+            .color(ColorToken::Border, rgb(0xFFFFFF).with_alpha(0.07))
+            .color(ColorToken::BorderSubtle, rgb(0xFFFFFF).with_alpha(0.05))
+            .color(ColorToken::Text, rgb(0xFAFAFA))
+            .color(ColorToken::TextMuted, rgb(0x8E8E93)),
+    }
+}
+
 pub(crate) fn resolve_theme(
     scheme: ColorScheme,
     ui_size: u16,
     ui_font: &str,
     code_font: &str,
     reduced_motion: bool,
+    window_transparency: bool,
 ) -> Theme {
-    let mut theme = native_theme(scheme);
+    let mut theme = match scheme {
+        ColorScheme::Light => apply_matte_palette(
+            Theme::light().with_token_overlay(&LIGHT_MATTE),
+            ColorScheme::Light,
+            window_transparency,
+        ),
+        ColorScheme::Dark => apply_matte_palette(
+            Theme::dark().with_token_overlay(&DARK_MATTE),
+            ColorScheme::Dark,
+            window_transparency,
+        ),
+    };
     if ui_size != DEFAULT_UI_FONT_SIZE {
         let scale = f32::from(ui_size) / f32::from(DEFAULT_UI_FONT_SIZE);
         for token in [FontSizeToken::Xs, FontSizeToken::Sm, FontSizeToken::Base] {
@@ -169,12 +254,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palettes_are_stock_and_kit_glass_resolves_to_matte() {
-        for stock in [Theme::light(), Theme::dark()] {
-            let theme = native_theme(stock.scheme);
-            for token in ColorToken::BUILTIN {
-                assert_eq!(theme.get(token), stock.get(token));
-            }
+    fn palettes_apply_ghostty_matte_tokens_and_kit_glass_resolves_to_matte() {
+        let light = native_theme(ColorScheme::Light);
+        assert_eq!(light.get(ColorToken::Background), rgb(0xFFFFFF));
+        assert_eq!(light.get(ColorToken::Surface), rgb(0xF4F4F5));
+        assert_eq!(light.get(ColorToken::SurfaceElevated), rgb(0xFAFAFA));
+        assert_eq!(light.get(ColorToken::Text), rgb(0x18181B));
+        assert_eq!(light.get(ColorToken::TextMuted), rgb(0x71717A));
+
+        let dark = native_theme(ColorScheme::Dark);
+        assert_eq!(dark.get(ColorToken::Background), rgb(0x09090B));
+        assert_eq!(dark.get(ColorToken::Surface), rgb(0x141417));
+        assert_eq!(dark.get(ColorToken::SurfaceElevated), rgb(0x111113));
+        assert_eq!(dark.get(ColorToken::Text), rgb(0xFAFAFA));
+        assert_eq!(dark.get(ColorToken::TextMuted), rgb(0x8E8E93));
+
+        for theme in [light, dark] {
             for token in [
                 MaterialToken::GlassThin,
                 MaterialToken::GlassRegular,
@@ -182,7 +277,7 @@ mod tests {
                 MaterialToken::GlassChrome,
             ] {
                 let material = token.resolve(&theme, false, false);
-                assert_eq!(material.fallback, stock.get(ColorToken::SurfaceElevated));
+                assert_eq!(material.fallback, theme.get(ColorToken::SurfaceElevated));
                 assert_eq!(material.fallback.components[3], 1.0);
                 assert!(material.backdrop.is_none());
             }

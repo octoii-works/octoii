@@ -7,8 +7,10 @@ use std::{
 
 use octara::prelude::*;
 use octara_icons as icons;
+use octara_kit::button;
 use octoii_core::{
     agent::ThreadEvent,
+    catalog::{ThreadStatus, ThreadSummary},
     llm::ToolCall,
     stream::AssistantItemId,
     view::{ViewPayload, ViewTarget},
@@ -17,7 +19,7 @@ use octoii_core::{
 use super::{cards::inline_view_card, viewport::MarkdownBlock};
 use crate::{
     App,
-    bridge::{EventChanges, SharedEvents},
+    bridge::{EventChanges, SharedEvents, thread_title_text},
     design::{
         code::{CodeTone, tool_payload_card},
         disclosure::{disclosure_branch, disclosure_row},
@@ -611,6 +613,14 @@ fn script_language(tool: &ToolCall) -> (&'static str, &'static str) {
 }
 
 fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
+    if b.read(|r| {
+        r.try_with(call, |call| {
+            matches!(call.call().name.as_str(), "thread.delegate" | "thread.fork")
+        })
+        .unwrap_or(false)
+    }) {
+        return subagent_call_row(app, thread, seq, call);
+    }
     let indicator = move |r: &mut ReadCx<'_>| {
         r.try_with(call, |call| {
             (
@@ -635,6 +645,173 @@ fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSig
         }),
         move |b| disclosure_branch(call_detail(b, app, &thread, seq, call)),
     )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SubagentRow {
+    pub(super) id: Option<String>,
+    pub(super) title: String,
+    pub(super) status: Option<ThreadStatus>,
+    pub(super) failed: bool,
+}
+
+fn subagent_arg_title(tool: &ToolCall) -> String {
+    ["title", "role", "task"]
+        .iter()
+        .find_map(|key| tool.arguments.get(key).and_then(|v| v.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || "Subagent".to_owned(),
+            |s| {
+                let end = s.char_indices().find(|&(i, c)| i >= 60 || c == '\n');
+                match end {
+                    Some((i, _)) => format!("{}…", &s[..i]),
+                    None => s.to_owned(),
+                }
+            },
+        )
+}
+
+pub(super) fn match_delegated_child(
+    r: &mut ReadCx<'_>,
+    app: App,
+    parent: &str,
+    call: &Call,
+) -> Option<ThreadSummary> {
+    let output = call
+        .result
+        .as_ref()
+        .and_then(|event| match event.0.as_ref() {
+            ThreadEvent::ToolResult { output, .. }
+            | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
+            _ => None,
+        });
+    let thread_id = output
+        .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()))
+        .map(str::to_owned);
+    let scope_hex = output
+        .and_then(|v| v.get("scope_id").and_then(|s| s.as_str()))
+        .map(str::to_owned);
+    let fallback_title = call
+        .call()
+        .arguments
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    r.with(app.data.catalog, |catalog| {
+        if let Some(id) = thread_id.as_deref()
+            && let Some(summary) = catalog.threads.get(id)
+        {
+            return Some(summary.clone());
+        }
+        if let Some(hex_id) = scope_hex.as_deref()
+            && let Some(summary) = catalog.threads.values().find(|s| {
+                let encoded: String = s.scope_id.0.iter().map(|b| format!("{b:02x}")).collect();
+                encoded == hex_id
+            })
+        {
+            return Some(summary.clone());
+        }
+        fallback_title.as_deref().and_then(|title| {
+            catalog
+                .threads
+                .values()
+                .find(|s| s.parent_thread_id.as_deref() == Some(parent) && s.title == title)
+                .cloned()
+        })
+    })
+}
+
+fn subagent_call_row(app: App, parent: &str, seq: u64, call: RowSignal<Call>) -> El {
+    let parent = parent.to_owned();
+    row().w(rel(1.0)).min_w(0.0).child(keyed_by(
+        "subagent-call-row",
+        move |r| {
+            let call_val = r.try_with(call, Clone::clone)?;
+            let matched = match_delegated_child(r, app, &parent, &call_val);
+            let title = matched
+                .as_ref()
+                .map(|s| thread_title_text(Some(s)).to_owned())
+                .unwrap_or_else(|| subagent_arg_title(call_val.call()));
+            Some(SubagentRow {
+                id: matched.as_ref().map(|s| s.id.clone()),
+                title,
+                status: matched.map(|s| s.status),
+                failed: call_failed(&call_val),
+            })
+        },
+        move |_, row| match row {
+            Some(row) => subagent_status_row(app, format!("subagent-call-{seq}"), row),
+            None => el(),
+        },
+    ))
+}
+
+pub(super) fn subagent_status_row(app: App, test_id: String, info: &SubagentRow) -> El {
+    let (status_label, status_tone) = if info.failed || info.status == Some(ThreadStatus::Failed) {
+        ("× failed", ColorToken::Danger)
+    } else {
+        match info.status {
+            Some(ThreadStatus::WaitingApproval) => ("! waiting", ColorToken::Warning),
+            Some(ThreadStatus::Idle | ThreadStatus::Dormant) => {
+                ("✓ settled", ColorToken::TextMuted)
+            }
+            Some(ThreadStatus::Running) | None => ("◐ running", ColorToken::TextMuted),
+            Some(ThreadStatus::Failed) => ("× failed", ColorToken::Danger),
+        }
+    };
+    let target = info.id.clone();
+    let label = format!("▸ subagent · {}", info.title);
+    let inner = row()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .min_h(26.0)
+        .px(SPACE_2)
+        .rounded(6.0)
+        .gap(SPACE_2)
+        .align(AlignItems::Center)
+        .child(
+            telemetry(label)
+                .min_w(0.0)
+                .grow(1.0)
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
+        )
+        .child(
+            telemetry(status_label)
+                .shrink(0.0)
+                .text_size(11.5)
+                .text_color(status_tone),
+        )
+        .child(show(
+            move |_| target.is_some(),
+            |_| {
+                telemetry("↗")
+                    .text_size(11.5)
+                    .text_color(ColorToken::TextMuted)
+            },
+        ));
+    if let Some(child_id) = info.id.clone() {
+        button("")
+            .sm()
+            .ghost()
+            .on_press(move |w| app.select(w, &child_id))
+            .build()
+            .test_id(test_id)
+            .label(format!("Open subagent {}", info.title))
+            .w(rel(1.0))
+            .min_h(26.0)
+            .p(0.0)
+            .border(0.0)
+            .bg(Color::TRANSPARENT)
+            .hover(|style| style.bg(ColorToken::Text.alpha(0.04)))
+            .child(inner)
+    } else {
+        inner.test_id(test_id)
+    }
 }
 
 fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {

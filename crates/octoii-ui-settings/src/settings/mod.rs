@@ -10,12 +10,11 @@ use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
     DialogState, icon_button, list, list_header, list_item, scroll_area, search_field,
-    theme::parts::elevated_surface,
 };
 use octoii_ui_core::{
     App, SettingsPage, SettingsRoute,
     design::{
-        controls::setting_list,
+        controls::{frameless_input, setting_list},
         navigation::HistoryDirection,
         tokens::{SETTINGS_NAV_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_7},
         workbench::HAIRLINE,
@@ -285,9 +284,11 @@ fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, body
                 .on_press(move |w| state.set_open(w, false)),
             state.title(text("Settings").text_weight(600)),
         ));
-    let panel = elevated_surface(col())
-        .material(MaterialToken::Elevated)
-        .rounded(RadiusToken::Lg)
+    let panel = col()
+        .bg(ColorToken::Background)
+        .border(1.0)
+        .border_color(HAIRLINE)
+        .rounded(8.0)
         .test_id("settings")
         .min_w(0.0)
         .min_h(0.0)
@@ -342,7 +343,7 @@ fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El 
                     .border_color(HAIRLINE)
             }
         })
-        .child(
+        .child(frameless_input(
             search_field(session.query.into())
                 .input_id("settings-search")
                 .label("Search settings")
@@ -356,7 +357,7 @@ fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El 
                     }
                 })
                 .build(b),
-        )
+        ))
         .child(show(
             move |r| !r.get(searching),
             move |b| section_navigation(b, session, compact),

@@ -3,16 +3,15 @@
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use octara::prelude::*;
-use octara_icons as icons;
-use octara_kit::{button, icon_button};
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
+    design::popups::{ContextMenuAction, attach_context_menu},
     live::{TerminalStreamState, ThreadLiveHub},
 };
 
 use super::source::{LineExtents, next_revision, text_chunk};
-use super::{ViewOwner, code, index_view, source_row_text, status, toolbar, viewport};
+use super::{ViewOwner, code, index_view, source_row_text, status, viewport};
 use crate::panel::{self, PanelState, TabKey};
 
 pub(super) fn terminal_index(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
@@ -106,82 +105,75 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
     let lock = owner.clone();
     let clear = owner.clone();
     let attach = owner.clone();
-    col()
-        .test_id("panel-terminal")
-        .min_h(0)
-        .min_w(0)
-        .size(rel(1.0))
-        .child(
-            toolbar()
-                .child(
-                    text(id.to_owned())
-                        .text_family(FontFamilyToken::Mono)
-                        .text_size(FontSizeToken::Xs)
-                        .min_w(0)
-                        .grow(1.)
-                        .text_overflow(TextOverflow::Ellipsis),
-                )
-                .child(
-                    button(bind(move |r| {
-                        if r.with(state, |(_, locked)| locked.is_some()) {
-                            "Unlock"
-                        } else {
-                            "Lock"
-                        }
-                    }))
-                    .sm()
-                    .ghost()
-                    .test_id("panel-terminal-lock")
-                    .on_press(move |w| {
+    let body = terminal_output(b, viewport(), rows, "panel-terminal");
+    let lock_thread = lock.thread;
+    let lock_key = lock.key;
+    let clear_thread = clear.thread;
+    let clear_key = clear.key;
+    let canvas = attach_context_menu(
+        b,
+        format!("terminal-menu-{id}"),
+        "Terminal output actions",
+        body,
+        move |w, _| {
+            let locked = w.with(state, |(_, locked)| locked.is_some());
+            let empty = w.read(|r| r.len(rows) == 0);
+            let lock_thread = lock_thread.clone();
+            let lock_key = lock_key.clone();
+            let clear_thread = clear_thread.clone();
+            let clear_key = clear_key.clone();
+            let attach = attach.clone();
+            vec![
+                ContextMenuAction::new(
+                    "toggle-lock",
+                    if locked {
+                        "Unlock stream"
+                    } else {
+                        "Lock stream"
+                    },
+                    move |w| {
                         let snapshot = if w.with(state, |(_, locked)| locked.is_some()) {
                             None
                         } else {
                             Some(w.get(source).unwrap_or_default())
                         };
-                        panel.update_terminal(w, &lock.thread, &lock.key, |state| {
-                            state.locked = snapshot
+                        panel.update_terminal(w, &lock_thread, &lock_key, |state| {
+                            state.locked = snapshot;
                         });
-                    }),
+                    },
                 )
-                .child(
-                    button("Clear")
-                        .sm()
-                        .ghost()
-                        .test_id("panel-terminal-clear")
-                        .disabled(bind(move |r| r.len(rows) == 0))
-                        .on_press(move |w| {
-                            let end = w.with(source, |source| {
-                                source.as_ref().map_or(0, |source| source.offset)
+                .test_id("panel-terminal-lock"),
+                ContextMenuAction::new("clear", "Clear", move |w| {
+                    let end = w.with(source, |source| {
+                        source.as_ref().map_or(0, |source| source.offset)
+                    });
+                    panel.update_terminal(w, &clear_thread, &clear_key, |state| {
+                        state.offset = end;
+                        if state.locked.is_some() {
+                            state.locked = Some(TerminalStreamState {
+                                offset: end,
+                                ..Default::default()
                             });
-                            panel.update_terminal(w, &clear.thread, &clear.key, |state| {
-                                state.offset = end;
-                                if state.locked.is_some() {
-                                    state.locked = Some(TerminalStreamState {
-                                        offset: end,
-                                        ..Default::default()
-                                    });
-                                }
-                            });
-                        }),
-                )
-                .child(
-                    icon_button(icons::PAPERCLIP)
-                        .label("Add terminal reference")
-                        .test_id("panel-terminal-reference")
-                        .disabled(bind(move |r| r.len(rows) == 0))
-                        .on_press(move |w| {
-                            let excerpt = w.read(|r| terminal_excerpt(r, output));
-                            attach.stage_text(
-                                w,
-                                ViewKind::Terminal,
-                                ViewAnchor::Whole,
-                                &excerpt,
-                                None,
-                            );
-                        }),
-                ),
-        )
-        .child(terminal_output(b, viewport(), rows, "panel-terminal"))
+                        }
+                    });
+                })
+                .test_id("panel-terminal-clear")
+                .disabled(empty),
+                ContextMenuAction::new("quote", "Quote in composer", move |w| {
+                    let excerpt = w.read(|r| terminal_excerpt(r, output));
+                    attach.stage_text(w, ViewKind::Terminal, ViewAnchor::Whole, &excerpt, None);
+                })
+                .test_id("panel-terminal-reference")
+                .disabled(empty),
+            ]
+        },
+    );
+    col()
+        .test_id("panel-terminal")
+        .min_h(0)
+        .min_w(0)
+        .size(rel(1.0))
+        .child(canvas)
 }
 
 pub(super) fn terminal_inline(b: &mut BuildCx<'_>, thread: &str, id: &str) -> El {
@@ -253,6 +245,7 @@ fn terminal_output(
                         .unwrap_or_default()
                 }))
                 .px(12)
+                .text_size(12.5)
                 .min_h(TERMINAL_ROW_HEIGHT)
                 .test_id(format!("{id}-line-{index}"))
                 .text_wrap(TextWrap::Words)
@@ -261,7 +254,7 @@ fn terminal_output(
         ))
 }
 
-const TERMINAL_ROW_HEIGHT: f32 = 17.0;
+const TERMINAL_ROW_HEIGHT: f32 = 19.5;
 const TERMINAL_CELL_WIDTH: f32 = 7.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

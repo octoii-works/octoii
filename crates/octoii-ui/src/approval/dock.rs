@@ -369,7 +369,7 @@ fn question(approval: Approval, prompt: &str) -> El {
         )
         .child(
             row()
-                .justify(JustifyContent::End)
+                .justify(JustifyContent::Start)
                 .gap(6.0)
                 .child(approval.action(
                     "Skip",
@@ -508,7 +508,7 @@ fn batch_permission(
         row()
             .test_id("ask-actions")
             .wrap(FlexWrap::Wrap)
-            .justify(JustifyContent::End)
+            .justify(JustifyContent::Start)
             .gap(6.0)
             .child(approval.action(
                 "Deny all",
@@ -611,7 +611,7 @@ fn provider_permission(approval: Approval, description: &str) -> El {
         .child(approval.feedback())
         .child(
             row()
-                .justify(JustifyContent::End)
+                .justify(JustifyContent::Start)
                 .gap(6.0)
                 .child(approval.action(
                     "Deny",
@@ -635,12 +635,13 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     let in_project = can_grant(calls, ApprovalDecision::Always);
     col()
         .gap(SPACE_2)
+        .align(AlignItems::Start)
         .child(
             button("More approval options")
                 .sm()
                 .ghost()
                 .test_id("ask-more")
-                .align_self(AlignItems::End)
+                .align_self(AlignItems::Start)
                 .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
                 .on_press(move |w| w.update(open, |value| *value = !*value))
                 .build()
@@ -652,7 +653,7 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
             move |_| {
                 row()
                     .wrap(FlexWrap::Wrap)
-                    .justify(JustifyContent::End)
+                    .justify(JustifyContent::Start)
                     .gap(SPACE_2)
                     .child(approval.action(
                         "Allow in this thread",
@@ -796,6 +797,8 @@ fn effect(
         disclosure(expanded)
             .id(format!("ask-effect-{index}-details"))
             .header(text("Details"))
+            .style_trigger(|style| style.justify(JustifyContent::Start).px(0.0))
+            .align_self(AlignItems::Start)
             .content(move |_| {
                 let ApprovalKind::ToolCalls(calls) = &request.kind else {
                     return el();

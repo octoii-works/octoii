@@ -1,7 +1,5 @@
-use octara::HostCommand;
-use octara::prelude::Checked;
-
 use super::*;
+use octara::HostCommand;
 
 impl Ui {
     fn follow_link(&mut self, href: &str) {
@@ -67,7 +65,7 @@ async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() 
                 && node(tree, "panel-file-line-2").is_some()
         })
         .await;
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
         ui.tap_link("notes.txt#L4", Modifiers::META);
         assert!(!ui.has("thread-inline-peek"));
         ui.wait_for("Command-click repositions the already-open file", |tree| {
@@ -75,7 +73,7 @@ async fn markdown_links_peek_inline_promote_files_and_leave_https_to_the_host() 
                 && node(tree, "panel-file-line-4").is_some()
         })
         .await;
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
         let config = "octoii-file://./Cargo.toml#L10-L20";
         let source = "octoii-file://src/lib.rs#L12-L30";
         ui.wait_for_link(config).await;
@@ -136,9 +134,8 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
             ui.runtime_window().presentation().title.as_ref(),
             "Release planner — Octoii"
         );
-        ui.wait_for_node("thread-details-float").await;
         ui.wait_for_node("thread-transcript").await;
-        let shell = ["thread-header", "composer-card", "thread-details-float"];
+        let shell = ["thread-header", "composer-card"];
         let shell_nodes = shell.map(|id| ui.node(id).target.node().unwrap());
         let transcript = ui.node("thread-transcript").target.node().unwrap();
         let notes_title = format!("sidebar-thread-title-{notes}");
@@ -177,15 +174,8 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for_title("Release planner").await;
         assert!(!ui.has("command-palette"));
-
-        ui.wait_for_node("thread-details-float").await;
-        assert!(ui.has("thread-details-float"));
-        assert!(!ui.has("thread-details-popover"));
-        ui.press("thread-details-close");
+        assert!(!ui.has("thread-details"));
         assert!(!ui.has("thread-details-float"));
-        ui.press("thread-details");
-        assert!(ui.has("thread-details-float"));
-        ui.press("thread-details-close");
 
         ui.press("sidebar-peers");
         let connected = format!("Local socket connected · PID {}", std::process::id());
@@ -230,18 +220,34 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(!ui.has("conversation"));
         assert!(!ui.has("panel-splitter"));
         assert_eq!(ui.width("right-panel"), SCREEN_WIDE.width - sidebar_width);
+        ui.press("panel-diff-more");
         let split = "panel-diff-layout-option-Split";
         ui.wait_for_node(split).await;
         assert!(ui.width(split) >= 24.0);
         ui.press(split);
-        assert_eq!(ui.node(split).checked, Some(Checked::Checked));
+        ui.wait_for("Split diff renders old and new columns", |tree| {
+            tree.nodes.iter().any(|n| {
+                n.shown
+                    && n.test_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("panel-diff-line-old-"))
+            })
+        })
+        .await;
         ui.press("panel-fill");
         assert_eq!(ui.node("conversation").target.node(), Some(conversation));
         assert_eq!(ui.width("right-panel"), split_width);
         assert!(!ui.has("panel-diff-layout"));
         ui.press("panel-fill");
-        ui.wait_for_node(split).await;
-        assert_eq!(ui.node(split).checked, Some(Checked::Checked));
+        ui.wait_for("Split diff persists across zoom toggles", |tree| {
+            tree.nodes.iter().any(|n| {
+                n.shown
+                    && n.test_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("panel-diff-line-old-"))
+            })
+        })
+        .await;
         ui.press("panel-fill");
 
         ui.press("panel-tab-files");
@@ -250,10 +256,8 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         ui.press("panel-close-files");
         assert!(!ui.has("panel-tab-files"));
         assert!(ui.has("panel-changes"));
-        ui.press("panel-close-changes");
-        assert!(ui.has("panel-empty"));
         let pane = ui.node("right-panel").target.node().unwrap();
-        ui.press("panel-hide");
+        ui.press("panel-close-changes");
         assert!(!ui.has("right-panel"));
         assert_eq!(ui.runtime_window().tree().test_ids("right-panel"), &[pane]);
         ui.dispatch(Input::Host(HostReply::MenuCommand {
@@ -262,7 +266,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         }));
         assert_eq!(ui.node("right-panel").target.node(), Some(pane));
         assert!(ui.has("panel-changes"));
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
 
         ui.dispatch(Input::Host(HostReply::MenuCommand {
             name: "octoii.settings".into(),
@@ -339,13 +343,9 @@ async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
         ui.press(&sidebar_id(&thread));
         assert!(!ui.has("sidebar-drawer"));
         ui.wait_for_title("Review this change").await;
-        ui.press("thread-details");
-        assert!(ui.has("thread-details-page"));
-        assert!(!ui.has("thread-details-float"));
-        ui.back();
-        assert!(!ui.has("thread-details-page"));
 
-        ui.press("thread-changes");
+        ui.wait_for_node("composer-diff").await;
+        ui.press("composer-diff");
         assert_eq!(ui.width("right-panel"), SCREEN_COMPACT.width);
         assert!(!ui.has("conversation"));
         assert!(!ui.has("panel-fill"));
@@ -353,7 +353,7 @@ async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
         assert!(!ui.has("right-panel"));
         assert!(ui.has("conversation"));
         ui.replace_text("composer", "Separate unsent draft");
-        ui.press("thread-changes");
+        ui.press("composer-diff");
         ui.wait_for_node("panel-diff-jump").await;
         ui.press("panel-diff-jump");
         ui.wait_for_node("panel-diff-file-notes.txt").await;
@@ -362,7 +362,7 @@ async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
             node(tree, "panel-diff-jump-drawer").is_none()
         })
         .await;
-        let line = "panel-diff-line-unified-2";
+        let line = "panel-diff-line-unified-1";
         ui.wait_for_node(line).await;
         assert!(has_text(&ui.snapshot(), "updated notes"));
         assert!(!ui.has("panel-diff-layout"));

@@ -165,11 +165,12 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.press("panel-fill");
         assert_eq!(ui.width("panel-browser-native"), split_width);
 
-        ui.press("panel-hide");
+        ui.command("octoii.panel");
         assert!(!ui.runtime_window().tree().is_live(native));
         ui.press("thread-panel-toggle");
         assert_ne!(ui.node("panel-browser-native").target.node(), Some(native));
-        ui.press("panel-browser-close");
+        ui.press("panel-close-browser");
+        assert!(!ui.has("right-panel"));
         assert!(!ui.has("panel-browser-native"));
 
         ui.close();

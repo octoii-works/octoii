@@ -17,25 +17,28 @@ use octara::{
 use octara_markdown::{
     CachedBlock, CachedDocument, DocumentPrefetch, Kind, StreamingDocumentStore, StreamingFilter,
 };
-use octoii_core::{agent::ThreadEvent, stream::AssistantItemId};
+use octoii_core::{agent::ThreadEvent, catalog::ThreadStatus, stream::AssistantItemId};
 use octoii_ui_core::live::ThreadLiveHub;
 
 use super::{
-    TRANSCRIPT, bottom_pill, details, inbox, message, turn_changes,
-    work::{Entry, EntryKey, History, ProvisionalReply, TimelineRow},
+    TRANSCRIPT, bottom_pill, inbox, message, turn_changes,
+    work::{
+        Entry, EntryKey, History, ProvisionalReply, SubagentRow, TimelineRow, subagent_status_row,
+    },
 };
 use crate::{
     App,
-    bridge::{SharedEvents, SharedThread},
+    bridge::{SharedEvents, SharedThread, thread_title_text},
     design::{
         keyed_by,
-        tokens::{READING_MAX_WIDTH, SPACE_6},
+        tokens::{READING_MAX_WIDTH, SPACE_1, SPACE_6},
     },
 };
 
 const PREFETCH_BLOCKS: usize = 12;
 const HISTORY_LEAD: f32 = 480.0;
 const FOLLOW_THRESHOLD: f32 = 4.0;
+const JUMP_HIDE_THRESHOLD: f32 = 4.0;
 type Entries = StateList<EntryKey, TimelineRow>;
 
 pub(super) type BlockKey = (EntryKey, usize);
@@ -171,10 +174,11 @@ pub(super) fn build(
             }
         },
     );
-    let away = b.memo(move |r| {
-        r.get(viewport).is_some()
-            && (r.get(anchor) != ViewportAnchor::FollowScroll || !r.get(following))
+    let near_bottom = b.memo(move |r| match (r.get(viewport_end), r.get(tail)) {
+        (Some(port), Some(end)) => end.rect.y <= port.rect.y + JUMP_HIDE_THRESHOLD,
+        _ => r.get(anchor) == ViewportAnchor::FollowScroll,
     });
+    let away = b.memo(move |r| r.get(viewport).is_some() && !r.get(near_bottom));
     selection.clear_on_scroll(b, id, scroll);
     paginate(b, app, &thread, projection, scroll);
     trim_on_tail(b, app, thread.clone(), following, scroll, trim_enabled);
@@ -260,6 +264,7 @@ pub(super) fn build(
                 };
                 let row = body
                     .w(rel(1.0))
+                    .contain_content()
                     .style_with(move |r, style| style.px(r.get(gutter)));
                 if key.0.entry == Entry::Footer {
                     observe_bottom(row, tail)
@@ -280,16 +285,24 @@ pub(super) fn build(
         .basis(0.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(crate::selection::copy_menu(b, transcript))
+        .child(crate::selection::copy_menu(b, app, transcript))
         .child(
             el().size(0.0)
                 .live(Live::Polite)
                 .label(move |r: &mut ReadCx<'_>| r.get(announcement)),
         )
-        .child(show(
-            move |r| r.get(away),
-            move |_| bottom_pill(app, streaming, jump),
-        ))
+        .child(
+            col()
+                .position(Position::Absolute)
+                .left(0.0)
+                .right(0.0)
+                .bottom(0.0)
+                .pointer_events_none()
+                .child(show(
+                    move |r| r.get(away),
+                    move |_| bottom_pill(app, streaming, jump),
+                )),
+        )
 }
 
 fn observe_bottom(element: El, bottom: Signal<Option<LayoutBox>>) -> El {
@@ -825,7 +838,7 @@ fn render_footer(
     projection: ReadSignal<SharedThread>,
 ) -> El {
     let summary = turn_changes(b, app, id, projection);
-    let now = details::now(b, app, id);
+    let subagents = live_subagents(app, id, projection);
     let inbox_id = id.clone();
     let inbox = b.memo(move |r| inbox::HostInbox::read(r, app, &inbox_id, projection));
     let pending_id = id.clone();
@@ -864,7 +877,7 @@ fn render_footer(
                 col().min_w(0.0).children(
                     previews
                         .iter()
-                        .map(|preview| message::optimistic(b, preview)),
+                        .map(|preview| message::optimistic(b, app, preview)),
                 )
             },
         ))
@@ -874,23 +887,80 @@ fn render_footer(
             move |b, inbox| {
                 col()
                     .min_w(0.0)
-                    .children(inbox.iter().flat_map(|inbox| inbox.render(b)))
+                    .children(inbox.iter().flat_map(|inbox| inbox.render(b, app)))
             },
         ))
         .child(summary)
-        .child(now)
+        .child(subagents)
+}
+
+fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>) -> View {
+    let parent_id = id.clone();
+    keyed_by(
+        "live-subagents",
+        move |r| {
+            let has_delegate_calls = r.with(projection, |thread| {
+                thread.0.as_ref().is_some_and(|t| {
+                    t.events.values().any(|ev| match ev.as_ref() {
+                        ThreadEvent::ToolCall(call) | ThreadEvent::ScriptToolCall { call, .. } => {
+                            matches!(call.name.as_str(), "thread.delegate" | "thread.fork")
+                        }
+                        _ => false,
+                    })
+                })
+            });
+            let mut rows = r.with(app.data.catalog, |catalog| {
+                catalog
+                    .threads
+                    .values()
+                    .filter(|s| {
+                        !s.archived
+                            && s.parent_thread_id.as_deref() == Some(parent_id.as_ref())
+                            && (!has_delegate_calls
+                                || matches!(
+                                    s.status,
+                                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                                ))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            rows.sort_by(|left, right| left.title.cmp(&right.title));
+            rows.into_iter()
+                .map(|summary| SubagentRow {
+                    id: Some(summary.id.clone()),
+                    title: thread_title_text(Some(&summary)).to_owned(),
+                    status: Some(summary.status),
+                    failed: summary.status == ThreadStatus::Failed,
+                })
+                .collect::<Vec<_>>()
+        },
+        move |_, rows| {
+            if rows.is_empty() {
+                return el();
+            }
+            col()
+                .test_id("thread-subagents")
+                .min_w(0.0)
+                .gap(SPACE_1)
+                .children(rows.iter().map(|info| {
+                    let key = info.id.as_deref().unwrap_or("unknown");
+                    subagent_status_row(app, format!("subagent-row-{key}"), info)
+                }))
+        },
+    )
 }
 
 fn estimate(row: &TimelineRow, viewport_width: f32) -> f32 {
     match row {
-        TimelineRow::Markdown { block, last, .. } => {
+        TimelineRow::Markdown { block, .. } => {
             let width = (viewport_width - 2.0 * SPACE_6).min(READING_MAX_WIDTH);
-            block.height(width) + if *last { message::ACTION_HEIGHT } else { 0.0 }
+            block.height(width)
         }
         TimelineRow::Event(event)
             if matches!(event.0.as_ref(), ThreadEvent::UserMessage { .. }) =>
         {
-            62.0 + message::ACTION_HEIGHT
+            62.0
         }
         TimelineRow::Event(_) => 42.0,
         TimelineRow::Work(_) | TimelineRow::Thought { .. } | TimelineRow::LiveTools => 42.0,
@@ -1305,7 +1375,14 @@ mod tests {
                         },
                         |_, row| message::copy_text(row),
                     ));
-                crate::selection::copy_menu(b, transcript)
+                crate::selection::copy_menu_with(b, transcript, |w, text| {
+                    w.request_service(
+                        ServiceRequest::WriteClipboard {
+                            items: vec![ClipboardItem::Text(text)],
+                        },
+                        |_, _| {},
+                    );
+                })
             })
             .unwrap();
 

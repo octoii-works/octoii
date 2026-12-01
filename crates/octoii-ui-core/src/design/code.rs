@@ -4,17 +4,18 @@ use std::{
     borrow::Cow,
     ops::Range,
     sync::{Arc, LazyLock},
-    time::Duration,
 };
 
 use octara::{prelude::*, view::Rich};
-use octara_icons as icons;
-use octara_kit::button;
 use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
 
 use crate::{
     App,
-    design::tokens::{RADIUS_SM, SPACE_1, SPACE_2},
+    design::{
+        popups::{ContextMenuAction, attach_context_menu},
+        tokens::{RADIUS_SM, SPACE_1, SPACE_2},
+    },
+    prose::{copy_to_clipboard, selection_context_actions},
 };
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
@@ -112,7 +113,7 @@ pub fn tool_payload_card(
     let label = label.into();
     let source = Arc::new(source);
     let copy_source = source.clone();
-    let header = code_header(b, label, tone, move |_| (*copy_source).clone()).h(24.0);
+    let header = code_header(label, tone).h(24.0);
     let body = col()
         .w(rel(1.0))
         .min_w(0.0)
@@ -129,21 +130,39 @@ pub fn tool_payload_card(
         .py(SPACE_2)
         .selectable(true)
         .text_family(FontFamilyToken::Mono)
-        .line_height(LineHeight::Relative(1.5))
         .style_with(move |r, style| {
-            let size = r.get(app.appearance.theme.code_font_size());
-            style.text_size(f32::from(size))
+            let prose = r.get(app.appearance.prose_theme);
+            style
+                .text_size(prose.code_size)
+                .line_height(LineHeight::Relative(prose.code_line_height))
         })
         .text_wrap(TextWrap::Words);
     let body = payload_body(b, body, source, language);
-
-    col()
-        .test_id(test_id)
+    let card = col()
+        .test_id(test_id.clone())
         .w(rel(1.0))
         .min_w(0.0)
         .gap(SPACE_1)
         .child(header)
-        .child(body)
+        .child(body);
+
+    attach_context_menu(
+        b,
+        format!("{test_id}-context-menu"),
+        "Payload actions",
+        card,
+        move |_, items| {
+            let mut actions = selection_context_actions(app, items);
+            let source = Arc::clone(&copy_source);
+            actions.push(
+                ContextMenuAction::new("copy-code", "Copy code", move |w| {
+                    copy_to_clipboard(w, app, (*source).clone());
+                })
+                .test_id(format!("{test_id}-copy-code")),
+            );
+            actions
+        },
+    )
 }
 
 fn payload_body(b: &mut BuildCx<'_>, body: El, source: Arc<String>, language: &str) -> El {
@@ -185,18 +204,10 @@ fn line_ranges(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-fn code_header(
-    b: &mut BuildCx<'_>,
-    label: impl IntoText,
-    tone: CodeTone,
-    read_text: impl Fn(&mut WriteCx<'_>) -> String + 'static,
-) -> El {
-    let copied = b.signal(false);
-    let scope = b.scope();
+fn code_header(label: impl IntoText, tone: CodeTone) -> El {
     row()
         .select_none()
         .align(AlignItems::Center)
-        .justify(JustifyContent::SpaceBetween)
         .gap(SPACE_2)
         .child(
             text(label)
@@ -205,51 +216,6 @@ fn code_header(
                 .text_color(match tone {
                     CodeTone::Neutral => ColorToken::TextMuted.alpha(0.85),
                     CodeTone::Error => ColorToken::Danger.into(),
-                }),
-        )
-        .child(
-            button("")
-                .sm()
-                .ghost()
-                .build()
-                .child(el().child(keyed(
-                    move |r| r.get(copied),
-                    move |_, is_copied| {
-                        let (glyph, color) = if *is_copied {
-                            (icons::CHECK, ColorToken::Success)
-                        } else {
-                            (icons::COPY, ColorToken::TextMuted)
-                        };
-                        icon(glyph.into())
-                            .size(13.0)
-                            .text_color(color)
-                            .a11y_hidden()
-                    },
-                )))
-                .label("Copy code")
-                .tooltip("Copy code")
-                .size(24.0)
-                .p(0.0)
-                .justify(JustifyContent::Center)
-                .align(AlignItems::Center)
-                .rounded(6.0)
-                .on_press(move |w| {
-                    let text = read_text(w);
-                    w.request_service(
-                        ServiceRequest::WriteClipboard {
-                            items: vec![ClipboardItem::Text(text)],
-                        },
-                        |_, _| {},
-                    );
-                    w.set(copied, true);
-                    w.spawn_in(scope, "Reset copy indicator", move |task| async move {
-                        task.sleep(Duration::from_millis(1400)).await;
-                        task.write(|w| {
-                            if w.is_scope_alive(scope) {
-                                w.set(copied, false);
-                            }
-                        });
-                    });
                 }),
         )
 }

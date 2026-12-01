@@ -13,12 +13,7 @@ use octoii_core::catalog::ThreadSummary;
 
 use crate::{
     App,
-    design::{
-        controls::nav_row,
-        keyed_by,
-        tokens::{SPACE_2, THREAD_ROW_HEIGHT},
-        workbench::telemetry,
-    },
+    design::{controls::nav_row, keyed_by, tokens::THREAD_ROW_HEIGHT, workbench::telemetry},
     sidebar::{
         SidebarState,
         filters::{Project, Projects, project_caption},
@@ -149,7 +144,7 @@ fn thread_content(
                 .h(THREAD_ROW_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .px(SPACE_2)
+                .px(6.0)
                 .gap(4.0)
                 .align(AlignItems::Center)
                 .child(attention_mark(status, unread))
@@ -291,11 +286,39 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                 .h(SECONDARY_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .pl(28.0)
-                .pr(8.0)
+                .pl(26.0)
+                .pr(6.0)
                 .gap(6.0)
                 .align(AlignItems::Start)
                 .text_color(ColorToken::TextMuted)
+                .child(show(
+                    move |r| r.with(metadata, |meta| meta.parent_title.is_some()),
+                    move |_| {
+                        row()
+                            .min_w(0.0)
+                            .align(AlignItems::Center)
+                            .gap(3.0)
+                            .test_id("sidebar-thread-parent")
+                            .child(
+                                icon(icons::CORNER_DOWN_RIGHT.into())
+                                    .size(10.5)
+                                    .text_color(ColorToken::TextMuted)
+                                    .shrink(0.0)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                telemetry(move |r: &mut ReadCx<'_>| {
+                                    r.with(metadata, |meta| {
+                                        meta.parent_title.clone().unwrap_or_default()
+                                    })
+                                })
+                                .text_size(11.0)
+                                .min_w(0.0)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis),
+                            )
+                    },
+                ))
                 .child(show(
                     move |r| r.with(metadata, |meta| meta.workspace.is_some()),
                     move |_| {

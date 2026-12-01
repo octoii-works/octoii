@@ -206,7 +206,27 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-attach")
         .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
-        .trigger(icon_button(icons::PAPERCLIP).label("Attach files").build())
+        .style_panel(|style| {
+            style
+                .bg(ColorToken::SurfaceElevated)
+                .border(1.0)
+                .border_color(crate::design::workbench::HAIRLINE)
+                .rounded(8.0)
+                .p(4.0)
+        })
+        .trigger(
+            icon_button(icons::PLUS)
+                .label("Attach files")
+                .build()
+                .size(28.0)
+                .rounded(6.0)
+                .text_color(ColorToken::TextMuted)
+                .hover(|style| {
+                    style
+                        .bg(ColorToken::Text.alpha(0.06))
+                        .text_color(ColorToken::Text)
+                }),
+        )
         .content(move |_| {
             file_dropzone("Choose or drop files")
                 .test_id("composer-dropzone")

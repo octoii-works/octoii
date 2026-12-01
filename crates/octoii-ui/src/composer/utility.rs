@@ -1,99 +1,179 @@
 use std::time::Duration;
 
 use octara::prelude::*;
-use octara_kit::button;
-use octoii_core::agent::ThreadEvent;
+use octara_kit::{PopupOptions, button, popover};
+use octoii_core::agent::AgentPhase;
 use octoii_ui_views::panel::{PanelState, open_changes};
 
 use crate::{
     App,
-    bridge::{SharedEvents, SharedThread},
+    bridge::{SharedThread, SpendingCache, token_count},
     design::{
-        tokens::{RADIUS_SM, SPACE_1},
-        workbench::{Border, telemetry},
+        surface::ghost_trigger,
+        tokens::SPACE_1,
+        workbench::{HAIRLINE, telemetry},
     },
 };
 
-use super::controls::{environment, mode_picker};
+use super::controls::{branch_status, mode_picker};
 
 pub(super) const BELT_HEIGHT: f32 = 22.0;
-const RING_SIZE: f32 = 16.0;
 const RING_DELAY: Duration = Duration::from_millis(150);
 
 pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
+    let panel = PanelState::from_context(b);
+    let diff = b.memo(move |r| {
+        let thread = r.get(app.layout.current)?;
+        r.with(app.workspace_info, |workspaces| {
+            let files = &workspaces.get(&thread)?.files;
+            (!files.is_empty()).then(|| {
+                files.iter().fold((0_u64, 0_u64), |(added, removed), file| {
+                    (
+                        added.saturating_add(file.added),
+                        removed.saturating_add(file.removed),
+                    )
+                })
+            })
+        })
+    });
+    let has_branch = move |r: &mut ReadCx<'_>| {
+        r.get(app.layout.current)
+            .and_then(|id| app.data.workspace(r, &id))
+            .is_some()
+    };
+    let has_diff = move |r: &mut ReadCx<'_>| r.get(diff).is_some();
+
+    let context_signals = context_stats(b, app, projection);
+    let context = context_signals.ratio;
+    let context_summary = context_signals.summary;
+    let show_context = move |r: &mut ReadCx<'_>| {
+        !r.get(app.layout.compact)
+            && r.get(context)
+                .is_some_and(|(used, limit)| used > 0 && limit > 0)
+    };
+
     row()
         .test_id("composer-utility-belt")
         .align(AlignItems::Center)
         .min_w(0.0)
         .h(BELT_HEIGHT)
-        .px(SPACE_1)
-        .gap(SPACE_1)
-        .child(environment(b, app).shrink(1.0))
+        .px(0.0)
+        .gap(5.0)
+        .child(branch_status(b, app).shrink(1.0))
+        .child(show(
+            move |r| has_branch(r) && has_diff(r),
+            |_| separator_dot(),
+        ))
+        .child(diff_capsule(diff, app, panel))
+        .child(show(
+            move |r| r.get(app.status.copied_notice),
+            move |_| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(5.0)
+                    .child(show(
+                        move |r| has_branch(r) || has_diff(r),
+                        |_| separator_dot(),
+                    ))
+                    .child(
+                        telemetry("Copied")
+                            .test_id("utility-copied")
+                            .text_size(11.0)
+                            .text_color(ColorToken::TextMuted),
+                    )
+            },
+        ))
         .child(spacer().grow(1.0).min_w(0.0))
-        .child(context_ring(b, app, projection))
-        .child(diff_capsule(b, app))
-        .child(mode_picker(b, app.composer.mode))
+        .child(show(show_context, move |b| {
+            context_popover(b, app, projection, context, context_summary)
+        }))
+        .child(show(show_context, |_| separator_dot()))
+        .child(show(
+            move |r| !r.get(app.layout.compact) || !has_diff(r),
+            move |b| mode_picker(b, app.composer.mode),
+        ))
 }
 
 pub(super) fn belt_control(trigger: El) -> El {
     trigger
         .h(BELT_HEIGHT)
+        .min_h(0.0)
         .when(When::Touch, |p| p.min_h(BELT_HEIGHT))
 }
 
-fn context_ring(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> View {
-    let timeline = b.memo(move |r| {
-        r.with(projection, |projection| {
-            let thread = projection.0.as_deref()?;
-            Some((SharedEvents::from(thread), thread.active_window_start))
-        })
-    });
-    let used = b.memo(move |r| {
-        r.with(timeline, |source| {
-            let (events, start) = source.as_ref()?;
-            let mut through = u64::MAX;
-            events
-                .events
-                .range(*start..)
-                .rev()
-                .find_map(|(&seq, event)| {
-                    if seq > through {
-                        return None;
-                    }
-                    match event.as_ref() {
-                        ThreadEvent::AssistantTurn(reply) => {
-                            Some(reply.context_tokens.unwrap_or(reply.usage.input_tokens))
-                        }
-                        ThreadEvent::CheckpointReverted {
-                            through: restored, ..
-                        } => {
-                            through = *restored;
-                            None
-                        }
-                        _ => None,
-                    }
-                })
-        })
-    });
-    let limit = b.memo(move |r| {
+fn separator_dot() -> El {
+    telemetry("·")
+        .text_size(11.0)
+        .text_color(ColorToken::TextMuted)
+        .select_none()
+        .a11y_hidden()
+}
+
+#[derive(Clone, PartialEq)]
+struct ContextStats {
+    used: u64,
+    limit: u64,
+    input: u64,
+    output: u64,
+    cached: u64,
+    cost_nanodollars: Option<u64>,
+}
+
+struct ContextSignals {
+    ratio: ReadSignal<Option<(u64, u64)>>,
+    summary: ReadSignal<Option<ContextStats>>,
+}
+
+fn context_stats(
+    b: &mut BuildCx<'_>,
+    app: App,
+    projection: ReadSignal<SharedThread>,
+) -> ContextSignals {
+    let mut cache = SpendingCache::default();
+    let mut cached_thread = None;
+    let summary = b.memo(move |r| {
+        let thread = r.get(app.layout.current);
+        if cached_thread != thread {
+            cached_thread = thread;
+            cache = SpendingCache::default();
+        }
+        let spending = r.with(projection, |projection| {
+            let Some(thread) = &projection.0 else {
+                cache = SpendingCache::default();
+                return None;
+            };
+            cache.update(thread)
+        })?;
         let model = r.get(app.composer.model);
-        r.with(app.composer.models, |models| {
+        let limit = r.with(app.composer.models, |models| {
             models
                 .iter()
                 .find(|entry| entry.id == model)?
                 .context_length
                 .filter(|&tokens| tokens > 0)
+        })?;
+        let used = spending.context.unwrap_or(0);
+        Some(ContextStats {
+            used,
+            limit,
+            input: spending.usage.input_tokens,
+            output: spending.usage.output_tokens,
+            cached: spending.usage.cached_tokens,
+            cost_nanodollars: spending.usage.cost_nanodollars,
         })
     });
-    let context = b.memo(move |r| r.get(used).zip(r.get(limit)));
-    context_indicator(b, app.layout.current, context)
+    let pair = b.memo(move |r| r.get(summary).map(|stats| (stats.used, stats.limit)));
+    ContextSignals {
+        ratio: pair,
+        summary,
+    }
 }
 
-fn context_indicator(
+fn delayed_visibility(
     b: &mut BuildCx<'_>,
     thread: Signal<Option<String>>,
     context: ReadSignal<Option<(u64, u64)>>,
-) -> View {
+) -> Signal<bool> {
     let visible = b.signal(false);
     let generation = b.signal(0_u64);
     b.watch(
@@ -114,46 +194,153 @@ fn context_indicator(
             }
         },
     );
+    visible
+}
+
+fn context_popover(
+    b: &mut BuildCx<'_>,
+    app: App,
+    projection: ReadSignal<SharedThread>,
+    context: ReadSignal<Option<(u64, u64)>>,
+    summary: ReadSignal<Option<ContextStats>>,
+) -> View {
+    let open = b.signal(false);
+    let visible = delayed_visibility(b, app.layout.current, context);
+    b.watch(
+        move |r| r.get(context).and(r.get(app.layout.current)),
+        move |w, _, _| {
+            w.set_if_changed(open, false);
+        },
+    );
     show(
         move |r| r.get(visible) && r.get(context).is_some(),
-        move |_| {
-            canvas(move |r, area| {
-                let Some((used, limit)) = r.get(context) else {
-                    return;
-                };
-                let stroke = Stroke::new(1.5).cap(LineCap::Round);
-                let circle = Path::circle((8.0, 8.0), 6.5);
-                area.stroke(&circle, &stroke, ColorToken::TextMuted.alpha(0.25));
-                let fraction = (used as f32 / limit as f32).min(1.0);
-                if fraction == 1.0 {
-                    area.stroke(&circle, &stroke, ColorToken::Warning);
-                } else if fraction > 0.0 {
-                    let angle = fraction * std::f32::consts::TAU;
-                    let end = (8.0 + 6.5 * angle.sin(), 8.0 - 6.5 * angle.cos());
-                    let arc = Path::new().move_to((8.0, 1.5)).arc_to(
-                        (6.5, 6.5),
-                        0.0,
-                        fraction > 0.5,
-                        true,
-                        end,
-                    );
-                    let tone = if fraction >= 0.85 {
-                        ColorToken::Warning
-                    } else {
-                        ColorToken::TextMuted
-                    };
-                    area.stroke(&arc, &stroke, tone);
+        move |b| {
+            let trigger = belt_control(ghost_trigger(move |r: &mut ReadCx<'_>| {
+                r.get(context).map_or_else(String::new, |(used, limit)| {
+                    let pct = (used as f64 / limit as f64 * 100.0).round() as u64;
+                    format!("{pct}%")
+                })
+            }))
+            .test_id("composer-context-percent")
+            .px(2.0)
+            .text_size(11.0)
+            .text_family(FontFamilyToken::Mono)
+            .text_color(move |r: &mut ReadCx<'_>| {
+                let high = r
+                    .get(context)
+                    .is_some_and(|(used, limit)| limit > 0 && (used as f64 / limit as f64) >= 0.85);
+                if high {
+                    ColorToken::Warning
+                } else {
+                    ColorToken::TextMuted
                 }
             })
-            .test_id("composer-context-ring")
-            .size(RING_SIZE)
-            .shrink(0.0)
-            .role(Role::ProgressIndicator)
             .label("Context window")
             .a11y_value(move |r: &mut ReadCx<'_>| context_label(r.get(context)))
             .tooltip(move |r: &mut ReadCx<'_>| context_label(r.get(context)))
+            .preserve_focus_on_press();
+
+            popover(octara_kit::PopoverState::controlled(open.into()))
+                .test_id("composer-context")
+                .popup(
+                    PopupOptions::default()
+                        .placement(Placement::ABOVE.align(Align::End).fit(true))
+                        .width(236.0),
+                )
+                .style_panel(|style| {
+                    style
+                        .bg(ColorToken::SurfaceElevated)
+                        .border(1.0)
+                        .border_color(HAIRLINE)
+                        .rounded(8.0)
+                        .p(10.0)
+                })
+                .trigger(trigger)
+                .content(move |_| {
+                    let can_compact = move |r: &mut ReadCx<'_>| {
+                        r.with(projection, |p| {
+                            p.0.as_ref().is_some_and(|t| {
+                                matches!(t.phase, AgentPhase::Idle | AgentPhase::Dormant)
+                            })
+                        })
+                    };
+                    col()
+                        .test_id("composer-context-popover")
+                        .gap(6.0)
+                        .child(stat_row("Context", move |r| {
+                            r.get(summary).map_or_else(String::new, |s| {
+                                let pct = (s.used as f64 / s.limit as f64 * 100.0).round() as u64;
+                                format!(
+                                    "{pct}% · {} / {}",
+                                    token_count(s.used),
+                                    token_count(s.limit)
+                                )
+                            })
+                        }))
+                        .child(stat_row("Tokens", move |r| {
+                            r.get(summary).map_or_else(String::new, |s| {
+                                if s.cached > 0 {
+                                    format!(
+                                        "{} in · {} out · {} cached",
+                                        token_count(s.input),
+                                        token_count(s.output),
+                                        token_count(s.cached)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} in · {} out",
+                                        token_count(s.input),
+                                        token_count(s.output)
+                                    )
+                                }
+                            })
+                        }))
+                        .child(stat_row("Cost", move |r| {
+                            r.get(summary).and_then(|s| s.cost_nanodollars).map_or_else(
+                                || "—".to_owned(),
+                                |cost| format!("${:.4}", cost as f64 / 1e9),
+                            )
+                        }))
+                        .child(
+                            button("Compact")
+                                .sm()
+                                .ghost()
+                                .test_id("composer-context-compact")
+                                .disabled(move |r: &mut ReadCx<'_>| !can_compact(r))
+                                .on_press(move |w| {
+                                    w.set(open, false);
+                                    if let Some(thread) = w.get(app.layout.current) {
+                                        app.compact(w, &thread);
+                                    }
+                                })
+                                .build()
+                                .mt(2.0)
+                                .bg(ColorToken::Text.alpha(0.04))
+                                .hover(|style| style.bg(ColorToken::Text.alpha(0.08)))
+                                .align_self(AlignItems::Start),
+                        )
+                })
+                .build(b)
         },
     )
+}
+
+fn stat_row(label: &'static str, value: impl Fn(&mut ReadCx<'_>) -> String + 'static) -> El {
+    row()
+        .align(AlignItems::Center)
+        .gap(SPACE_1)
+        .min_w(0.0)
+        .child(
+            text(label)
+                .text_size(11.5)
+                .text_color(ColorToken::TextMuted)
+                .grow(1.0),
+        )
+        .child(
+            telemetry(value)
+                .text_size(11.5)
+                .text_color(ColorToken::Text),
+        )
 }
 
 fn context_label(context: Option<(u64, u64)>) -> String {
@@ -163,33 +350,19 @@ fn context_label(context: Option<(u64, u64)>) -> String {
     })
 }
 
-fn diff_capsule(b: &mut BuildCx<'_>, app: App) -> View {
-    let panel = PanelState::from_context(b);
-    let diff = b.memo(move |r| {
-        let thread = r.get(app.layout.current)?;
-        r.with(app.workspace_info, |workspaces| {
-            let files = &workspaces.get(&thread)?.files;
-            (!files.is_empty()).then(|| {
-                files.iter().fold((0_u64, 0_u64), |(added, removed), file| {
-                    (
-                        added.saturating_add(file.added),
-                        removed.saturating_add(file.removed),
-                    )
-                })
-            })
-        })
-    });
+fn diff_capsule(diff: ReadSignal<Option<(u64, u64)>>, app: App, panel: PanelState) -> View {
     show(
         move |r| r.get(diff).is_some(),
         move |_| {
             belt_control(
-                Border::Hairline.apply(
-                    button("")
-                        .sm()
-                        .ghost()
-                        .on_press(move |w| open_changes(w, &app, panel, None))
-                        .build(),
-                ),
+                button("")
+                    .sm()
+                    .ghost()
+                    .on_press(move |w| open_changes(w, &app, panel, None))
+                    .build()
+                    .border(0.0)
+                    .bg(Color::TRANSPARENT)
+                    .hover(|style| style.bg(Color::TRANSPARENT)),
             )
             .test_id("composer-diff")
             .label("Open changes")
@@ -198,20 +371,21 @@ fn diff_capsule(b: &mut BuildCx<'_>, app: App) -> View {
                 format!("{added} additions, {removed} deletions")
             })
             .shrink(0.0)
-            .rounded(RADIUS_SM)
-            .px(SPACE_1)
-            .gap(SPACE_1)
+            .px(0.0)
+            .gap(4.0)
             .align(AlignItems::Center)
             .child(
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("+{}", r.get(diff).unwrap_or_default().0)
                 })
+                .text_size(11.0)
                 .text_color(ColorToken::Success),
             )
             .child(
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("−{}", r.get(diff).unwrap_or_default().1)
                 })
+                .text_size(11.0)
                 .text_color(ColorToken::Danger),
             )
         },
@@ -232,9 +406,13 @@ mod tests {
             AppDefinition::new().window(WindowDefinition::new(WindowOptions::default(), |b| {
                 let thread = b.signal(Some("test-thread".to_owned()));
                 let context = b.memo(|_| Some((64, 128)));
+                let visible = delayed_visibility(b, thread, context);
                 col()
                     .child(input().test_id("editor").autofocus())
-                    .child(context_indicator(b, thread, context))
+                    .child(show(
+                        move |r| r.get(visible) && r.get(context).is_some(),
+                        |_| telemetry("50%").test_id("composer-context-percent"),
+                    ))
             }));
         let window = driver.launch(fixture).unwrap()[0];
         let runtime = driver.app().runtime();
@@ -242,15 +420,15 @@ mod tests {
         let tree = runtime.window(window).unwrap().tree();
         let focus = tree.focus();
         assert_eq!(focus, Some(tree.test_ids("editor")[0]));
-        assert!(tree.test_ids("composer-context-ring").is_empty());
+        assert!(tree.test_ids("composer-context-percent").is_empty());
         driver
             .advance_to(start + Duration::from_millis(149))
             .unwrap();
         let tree = driver.app().runtime().window(window).unwrap().tree();
-        assert!(tree.test_ids("composer-context-ring").is_empty());
+        assert!(tree.test_ids("composer-context-percent").is_empty());
         driver.advance_to(start + RING_DELAY).unwrap();
         let tree = driver.app().runtime().window(window).unwrap().tree();
         assert_eq!(tree.focus(), focus);
-        assert_eq!(tree.test_ids("composer-context-ring").len(), 1);
+        assert_eq!(tree.test_ids("composer-context-percent").len(), 1);
     }
 }

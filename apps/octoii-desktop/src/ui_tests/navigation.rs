@@ -43,14 +43,6 @@ async fn workspace_history_restores_native_pages_and_compact_panels() {
             })));
         };
         resize(&mut ui, SCREEN_COMPACT);
-        ui.press("thread-details");
-        assert!(ui.has("thread-details-page"));
-        assert!(!ui.has("conversation"));
-        ui.back();
-        assert!(ui.has("conversation"));
-        ui.press("navigation-forward");
-        assert!(ui.has("thread-details-page"));
-        ui.press("navigation-back");
 
         ui.press("thread-panel-toggle");
         assert!(ui.has("right-panel"));
@@ -73,7 +65,7 @@ async fn workspace_history_restores_native_pages_and_compact_panels() {
         resize(&mut ui, SCREEN_WIDE);
         assert!(ui.has("right-panel"));
         assert!(ui.has("conversation"));
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
         assert!(!ui.has("right-panel"));
 
         ui.close();
@@ -477,6 +469,47 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
             node(tree, "new-thread-workspace").is_some() && has_text(tree, &workspace.name)
         })
         .await;
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn thread_history_shortcuts_waiting_filter_and_palette_info() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let first = create_thread(&runtime, &model, "Parent Alpha", None).await;
+        let second = create_thread(&runtime, &model, "Sibling Beta", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+
+        ui.press(&sidebar_id(&first));
+        ui.wait_for_title("Parent Alpha").await;
+        ui.press(&sidebar_id(&second));
+        ui.wait_for_title("Sibling Beta").await;
+
+        ui.key(Key::Char('['), Modifiers::META);
+        ui.wait_for_title("Parent Alpha").await;
+        ui.key(Key::Char(']'), Modifiers::META);
+        ui.wait_for_title("Sibling Beta").await;
+
+        ui.key(Key::Char('.'), Modifiers::META);
+        assert!(!ui.has(&sidebar_id(&first)));
+        assert!(!ui.has(&sidebar_id(&second)));
+        ui.key(Key::Char('.'), Modifiers::META);
+        ui.wait_for_node(&sidebar_id(&first)).await;
+
+        ui.key(Key::Char('k'), Modifiers::META);
+        ui.wait_for_node("command-palette-search").await;
+        ui.text("Thread info");
+        ui.key(Key::Enter, Modifiers::empty());
+        ui.wait_for("thread debug info page opens", |tree| {
+            has_text(tree, &format!("ID: {second}"))
+        })
+        .await;
+        ui.key(Key::Escape, Modifiers::empty());
 
         ui.close();
         runtime.shutdown().await.unwrap();

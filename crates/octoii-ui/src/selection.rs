@@ -2,20 +2,12 @@
 
 use std::sync::Arc;
 
-use octara::{
-    App as OctaraApp, AppError,
-    model::input::{ContextMenuItem, CopyFormat},
-    prelude::*,
-};
+use octara::{App as OctaraApp, AppError, prelude::*};
 use octara_icons as icons;
-use octara_kit::{
-    button,
-    headless::{Choice, MenuState},
-    theme::parts::popup_surface,
-};
+use octara_kit::button;
 use octoii_core::stream::AssistantItemId;
 
-use crate::{App, design::controls::nav_row, thread::TRANSCRIPT};
+use crate::{App, thread::TRANSCRIPT};
 
 const QUOTE_LIMIT: usize = 8 * 1024;
 
@@ -50,17 +42,23 @@ struct Quote {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Selection(Signal<Option<Quote>>);
+pub(crate) struct Selection {
+    quote: Signal<Option<Quote>>,
+    last_copied: Signal<Option<String>>,
+}
 
 impl Selection {
     pub(crate) fn bind(b: &mut BuildCx<'_>) -> Self {
-        let selection = Self(b.signal(None));
+        let selection = Self {
+            quote: b.signal(None),
+            last_copied: b.signal(None),
+        };
         b.provide(selection);
         selection
     }
 
     pub(crate) fn clear(self, w: &mut WriteCx<'_>) {
-        w.set_if_changed(self.0, None);
+        w.set_if_changed(self.quote, None);
     }
 
     pub(crate) fn clear_on_scroll(
@@ -72,7 +70,7 @@ impl Selection {
         let thread = thread.to_owned();
         b.watch(
             move |r| {
-                r.with(self.0, |quote| {
+                r.with(self.quote, |quote| {
                     quote
                         .as_ref()
                         .is_some_and(|quote| quote.source.thread.as_ref() == thread)
@@ -88,7 +86,7 @@ impl Selection {
     }
 
     pub(crate) fn toolbar(self, app: App) -> View {
-        let quote = self.0;
+        let quote = self.quote;
         show(
             move |r| {
                 r.with(quote, |quote| {
@@ -130,82 +128,27 @@ impl Selection {
     }
 }
 
-pub(crate) fn copy_menu(b: &mut BuildCx<'_>, transcript: El) -> El {
-    const PLAIN: &str = "transcript-copy-plain";
-    const MARKDOWN: &str = "transcript-copy-markdown";
-    let menu = b.signal(None::<(AnchorTarget, Vec<(&str, &str, String)>)>);
-    transcript
-        .on_context_menu(move |w, event| {
-            let choices: Vec<_> = event
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    ContextMenuItem::Copy {
-                        format: CopyFormat::Plain,
-                        text,
-                    } => Some((PLAIN, "Copy", text.clone())),
-                    ContextMenuItem::Copy {
-                        format: CopyFormat::Markdown,
-                        text,
-                    } => Some((MARKDOWN, "Copy as Markdown", text.clone())),
-                    _ => None,
-                })
-                .collect();
-            if choices.is_empty() {
-                return false;
-            }
-            let anchor = event
-                .position
-                .map_or(AnchorTarget::Rect(event.rect), AnchorTarget::Point);
-            w.set(menu, Some((anchor, choices)));
-            true
-        })
-        .overlay_target(
-            Placement::BELOW.fit(true),
-            move |r: &mut ReadCx<'_>| r.with(menu, |menu| menu.as_ref().map(|(anchor, _)| *anchor)),
-            move |r| r.with(menu, Option::is_some),
-            move |b| {
-                let choices = b.sample(menu).map_or_else(Vec::new, |(_, choices)| choices);
-                let rows = b.list_from(
-                    choices
-                        .iter()
-                        .map(|(id, label, _)| (*id, Choice::new(*label))),
-                );
-                let open = b.binding(
-                    move |r| r.with(menu, Option::is_some),
-                    move |w, open| {
-                        if !open {
-                            w.set_if_changed(menu, None);
-                        }
-                    },
-                );
-                let state = MenuState::new(b, open, rows);
-                b.provide_close(move |w| state.set_open(w, false));
-                state.items(
-                    popup_surface(col())
-                        .test_id("transcript-copy-menu")
-                        .label("Copy selection")
-                        .min_w(144.0)
-                        .p(4.0)
-                        .children(choices.into_iter().map(|(id, label, selection)| {
-                            state.item(
-                                nav_row(text(label)).test_id(id).on_press(move |w| {
-                                    w.request_service(
-                                        ServiceRequest::WriteClipboard {
-                                            items: vec![ClipboardItem::Text(selection.clone())],
-                                        },
-                                        |_, _| {},
-                                    );
-                                }),
-                                &id,
-                            )
-                        })),
-                )
-            },
-        )
+pub(crate) fn copy_menu(b: &mut BuildCx<'_>, app: App, transcript: El) -> El {
+    copy_menu_with(b, transcript, move |w, text| {
+        crate::prose::copy_to_clipboard(w, app, text);
+    })
 }
 
-/// Refreshes the quote action after the host has dispatched a document selection.
+pub(crate) fn copy_menu_with(
+    b: &mut BuildCx<'_>,
+    transcript: El,
+    on_copy: impl Fn(&mut WriteCx<'_>, String) + Copy + 'static,
+) -> El {
+    crate::design::popups::attach_context_menu(
+        b,
+        "transcript-copy-menu",
+        "Copy selection",
+        transcript,
+        move |_, items| crate::prose::selection_context_actions_with(items, on_copy),
+    )
+}
+
+/// Refreshes the quote action and copy-on-select after the host has dispatched a document selection.
 pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<(), AppError> {
     let runtime = app.runtime();
     let Some(window) = runtime.window(window_id) else {
@@ -218,6 +161,14 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
     let Some((_, selection)) = window.node_context::<Selection>(runtime.world(), *root) else {
         return Ok(());
     };
+    let state = window
+        .node_context::<App>(runtime.world(), *root)
+        .map(|(_, app)| app);
+    let selected_raw = tree
+        .test_ids(TRANSCRIPT)
+        .first()
+        .and_then(|region| tree.selected_text(*region))
+        .filter(|text| !text.is_empty());
     let quote = (|| {
         let [region] = tree.test_ids(TRANSCRIPT) else {
             return None;
@@ -253,7 +204,27 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
         })
     })();
     app.update_window(window_id, |w| {
-        w.set_if_changed(selection.0, quote);
+        w.set_if_changed(selection.quote, quote);
+        if let Some(state) = state {
+            let copy_on_select = w.get(state.appearance.theme.copy_on_select());
+            if copy_on_select {
+                if let Some(raw) = selected_raw {
+                    let cleaned = crate::prose::strip_internal_directives(&raw);
+                    if !cleaned.is_empty()
+                        && w.with(selection.last_copied, |prev| {
+                            prev.as_deref() != Some(cleaned.as_str())
+                        })
+                    {
+                        w.set(selection.last_copied, Some(cleaned.clone()));
+                        crate::prose::copy_to_clipboard(w, state, cleaned);
+                    }
+                } else {
+                    w.set_if_changed(selection.last_copied, None);
+                }
+            } else {
+                w.set_if_changed(selection.last_copied, None);
+            }
+        }
     })
 }
 

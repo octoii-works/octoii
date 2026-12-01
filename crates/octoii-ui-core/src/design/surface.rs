@@ -44,6 +44,19 @@ pub fn picker_trigger(leading: Option<El>, caption: impl IntoText, variant: Butt
     }
 }
 
+/// Frameless pure-text ghost trigger without caret icon chrome.
+pub fn ghost_trigger(caption: impl IntoText) -> El {
+    button(caption)
+        .sm()
+        .ghost()
+        .style_label(|style| style.max_lines(1).text_overflow(TextOverflow::Ellipsis))
+        .build()
+        .border(0.0)
+        .bg(Color::TRANSPARENT)
+        .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
+        .when(State::PRESSED, |style| style.bg(Color::TRANSPARENT))
+}
+
 pub fn toolbar_bar() -> El {
     row()
         .align(AlignItems::Center)

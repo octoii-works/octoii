@@ -81,6 +81,22 @@ impl App {
         }
     }
 
+    pub fn travel_thread(&self, w: &mut WriteCx<'_>, direction: HistoryDirection) {
+        if !direction.go(self.layout.thread_history, w) {
+            return;
+        }
+        let target = w.read(|r| self.layout.thread_history.current(r));
+        match target {
+            Some(id) if !w.read(|r| self.is_removing(r, &id)) => {
+                self.navigate(w, WorkspaceRoute::Thread);
+                self.apply_thread_selection(w, &id);
+            }
+            _ => {
+                self.apply_new_thread(w);
+            }
+        }
+    }
+
     fn stash_draft(&self, w: &mut WriteCx<'_>) {
         if let Some(thread) = w.get(self.layout.current) {
             let draft = w.get(self.composer.text);
@@ -98,6 +114,13 @@ impl App {
     }
 
     pub fn begin_new(&self, w: &mut WriteCx<'_>) {
+        if w.read(|r| self.layout.thread_history.current(r).is_some()) {
+            self.layout.thread_history.push(w, None);
+        }
+        self.apply_new_thread(w);
+    }
+
+    fn apply_new_thread(&self, w: &mut WriteCx<'_>) {
         self.stash_draft(w);
         self.navigate(w, WorkspaceRoute::Thread);
         let catalog = w.get(self.data.catalog);
@@ -131,6 +154,13 @@ impl App {
         if w.get(self.layout.current).as_deref() == Some(id) {
             return;
         }
+        if w.read(|r| self.layout.thread_history.current(r).as_deref() != Some(id)) {
+            self.layout.thread_history.push(w, Some(id.to_owned()));
+        }
+        self.apply_thread_selection(w, id);
+    }
+
+    fn apply_thread_selection(&self, w: &mut WriteCx<'_>, id: &str) {
         self.stash_draft(w);
         let draft = w.read(|r| {
             r.with(self.composer.saved, |drafts| {

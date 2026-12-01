@@ -221,6 +221,7 @@ pub(super) fn threads(
             Attention::NeedsYou if thread.pending_approval.is_some() => RunStatus::Waiting,
             // The phase may still be waiting after resolving the opened thread's request.
             Attention::NeedsYou | Attention::Running => RunStatus::Running,
+            Attention::Failed => RunStatus::Failed,
             Attention::Settled => {
                 let last_turn = thread.events.values().rev().find(|event| {
                     matches!(
@@ -277,7 +278,7 @@ pub(super) fn threads(
                 .iter()
                 .filter(|(_, diff)| !diff.files.is_empty())
                 .map(|(id, diff)| {
-                    let (_, added, removed) = crate::details::change_counts(diff);
+                    let (_, added, removed) = crate::bridge::change_counts(diff);
                     (id.clone(), format!("+{added} −{removed}"))
                 })
                 .collect::<std::collections::BTreeMap<_, _>>()
@@ -452,7 +453,8 @@ fn section_heading(section: Section) -> El {
         .test_id(RowKey::Section(section).test_id())
         .h(SECTION_HEIGHT)
         .align(AlignItems::Center)
-        .px(8.0)
+        .pl(26.0)
+        .pr(8.0)
         .role(Role::Heading)
         .label(section.label())
         .child(quiet_text(section.label()).text_weight(550))

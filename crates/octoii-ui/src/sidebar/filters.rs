@@ -10,7 +10,8 @@ use crate::{
     design::{
         controls::nav_row,
         keyed_by,
-        workbench::{telemetry, workspace_color},
+        tokens::SPACE_3,
+        workbench::{HAIRLINE, telemetry, workspace_color},
     },
 };
 
@@ -112,7 +113,8 @@ pub(super) fn strip(
                 .h(STRIP_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .px(8.0)
+                .pl(SPACE_3)
+                .pr(SPACE_3)
                 .gap(2.0)
                 .align(AlignItems::Center)
                 .child(show(any_projects, move |b| {
@@ -187,6 +189,14 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .width(196.0)
                 .max_height(260.0),
         )
+        .style_panel(|style| {
+            style
+                .bg(ColorToken::SurfaceElevated)
+                .border(1.0)
+                .border_color(HAIRLINE)
+                .rounded(8.0)
+                .p(4.0)
+        })
         .trigger(
             button("")
                 .sm()
@@ -194,8 +204,12 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .build()
                 .h(STRIP_HEIGHT)
                 .min_h(0.0)
-                .px(4.0)
+                .px(0.0)
                 .min_w(0.0)
+                .border(0.0)
+                .bg(Color::TRANSPARENT)
+                .text_color(ColorToken::TextMuted)
+                .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
                 .label(move |r: &mut ReadCx<'_>| {
                     format!(
                         "Filter threads: {}",
@@ -205,13 +219,7 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .child(project_caption(
                     move |r| selected_project(r, state, projects),
                     false,
-                ))
-                .child(
-                    icon(icons::CHEVRON_DOWN.into())
-                        .size(10.0)
-                        .shrink(0.0)
-                        .a11y_hidden(),
-                ),
+                )),
         )
         .content(move |_| {
             col().min_h(0.0).overflow_y(Overflow::Scroll).child(each(
@@ -296,7 +304,15 @@ pub(super) fn project_caption(
                     .shrink(0.0)
                     .a11y_hidden();
                 if let Some(emoji) = emoji {
-                    badge = badge.child(text(emoji.clone()).text_size(11.0));
+                    let glyph = marker_icon(emoji);
+                    let color = color.map(workspace_color);
+                    badge =
+                        badge.child(icon(glyph.into()).size(11.0).style_with(move |_, style| {
+                            match color {
+                                Some(tint) => style.text_color(tint),
+                                None => style.text_color(ColorToken::TextMuted),
+                            }
+                        }));
                 } else if let Some(color) = color {
                     badge = badge.child(el().size(6.0).rounded(3.0).bg(workspace_color(*color)));
                 }
@@ -309,4 +325,17 @@ pub(super) fn project_caption(
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis),
         )
+}
+
+fn marker_icon(emoji: &str) -> icons::LucideIcon {
+    match emoji {
+        "🧪" => icons::FLASK_CONICAL,
+        "🦊" | "🐙" => icons::BOT,
+        "🚀" => icons::ROCKET,
+        "📦" | "📁" => icons::FOLDER_CODE,
+        "⚙️" | "🔧" => icons::WRENCH,
+        "🔒" => icons::LOCK,
+        "🌿" => icons::GIT_BRANCH,
+        _ => icons::FOLDER,
+    }
 }

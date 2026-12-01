@@ -230,7 +230,7 @@ async fn capture_workbench_screens() {
             .await;
         ui.wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
-        ui.wait_for_node("thread-details-float").await;
+        ui.wait_for_node("composer-diff").await;
         ui.wait_for_node("turn-change-summary").await;
         ui.wait_for("the linked Diff card", |tree| {
             tree.nodes.iter().any(|node| {
@@ -267,14 +267,14 @@ async fn capture_workbench_screens() {
         })
         .await;
         assert!(!ui.has("right-panel"));
-        ui.capture_png(&out_dir.join("m4b-thread-details-dark.png"));
+        ui.capture_png(&out_dir.join("m4b-thread-dark.png"));
         ui.press(&format!("thread-view-panel-{view}"));
         ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
         ui.tap_link(&CardRef::InlineView(view.clone()).url(), Modifiers::META);
         ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
         assert!(!ui.has("thread-inline-peek"));
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
         ui.press(&view_header);
 
         let work_trigger = ui
@@ -323,33 +323,36 @@ async fn capture_workbench_screens() {
             node(tree, "panel-diff-jump-drawer").is_none()
         })
         .await;
-        ui.wait_for_node("panel-diff-line-unified-2").await;
+        ui.wait_for_node("panel-diff-line-unified-1").await;
         ui.press("panel-new-tab");
         ui.press("panel-open-files");
         ui.wait_for_node("panel-files").await;
+        ui.capture_png(&out_dir.join("m4b-right-panel-files-dark.png"));
         ui.press("panel-tab-changes");
         ui.wait_for(
             "Changes lays out the added line after switching tabs",
             |tree| {
-                let Some(row) = node(tree, "panel-diff-line-unified-5") else {
-                    return false;
-                };
-                tree.nodes.iter().any(|source| {
-                    source.parent == Some(row.target)
-                        && source.shown
-                        && source
-                            .text
-                            .as_deref()
-                            .is_some_and(|text| text.contains("let socket ="))
-                        && source
-                            .geometry
-                            .is_some_and(|layout| !layout.rect.is_empty())
+                tree.nodes.iter().any(|row| {
+                    row.test_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("panel-diff-line-unified-"))
+                        && tree.nodes.iter().any(|source| {
+                            source.parent == Some(row.target)
+                                && source.shown
+                                && source
+                                    .text
+                                    .as_deref()
+                                    .is_some_and(|text| text.contains("let socket ="))
+                                && source
+                                    .geometry
+                                    .is_some_and(|layout| !layout.rect.is_empty())
+                        })
                 })
             },
         )
         .await;
         ui.capture_png(&out_dir.join("m4b-right-panel-changes-dark.png"));
-        ui.press("panel-hide");
+        ui.press("thread-panel-toggle");
 
         ui.press(&sidebar_id(&ask_thread));
         ui.wait_for_title("Approve LaunchAgent migration").await;
@@ -386,7 +389,7 @@ async fn capture_workbench_screens() {
             )
         })
         .await;
-        assert!(!ui.has("thread-details-float"));
+        assert!(!ui.has("thread-details"));
         let row = ui.node("thread-row-1").geometry.unwrap();
         let inner = ui.width("composer-card");
         assert!((row.rect.w - row.padding.left - row.padding.right - inner).abs() <= 1.0);
@@ -437,16 +440,11 @@ async fn capture_workbench_screens() {
         light_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
-        light_ui.wait_for_node("thread-details-float").await;
         light_ui
             .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
         light_ui.wait_for_node("turn-change-summary").await;
-        light_ui
-            .wait_for("the light workspace is projected", |tree| {
-                has_text(tree, "Worktree") && has_text(tree, "Detached HEAD")
-            })
-            .await;
+        light_ui.wait_for_node("composer-diff").await;
         light_ui.capture_png(&out_dir.join("m4b-thread-light.png"));
         light_ui.close();
 
@@ -461,12 +459,7 @@ async fn capture_workbench_screens() {
             .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
         mobile_ui.wait_for_node("turn-change-summary").await;
-        mobile_ui
-            .wait_for("the compact workspace is projected", |tree| {
-                has_text(tree, "Worktree")
-            })
-            .await;
-        assert!(!mobile_ui.has("thread-details-float"));
+        mobile_ui.wait_for_node("composer-diff").await;
         mobile_ui.capture_png(&out_dir.join("m4b-mobile-dark.png"));
         mobile_ui.close();
 

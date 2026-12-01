@@ -8,20 +8,19 @@ use crate::{
     App,
     design::{
         keyed_by,
-        tokens::{CONTROL_SM, SPACE_1},
-        workbench::ActionGlyph,
+        tokens::SPACE_1,
+        workbench::{ActionGlyph, HAIRLINE, telemetry},
     },
 };
 
 use super::{
     Draft, EditorControls, SendAction,
-    attachments::attach_button,
     controls::{
         MODEL_MAX_WIDTH, effort_caption, effort_picker, effort_selection, model_label, model_picker,
     },
 };
 
-const ICON_WIDTH: f32 = 26.0;
+const ICON_WIDTH: f32 = 24.0;
 const HYSTERESIS: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,98 +29,41 @@ pub(super) enum ControlSize {
     Icon,
 }
 
-#[derive(Clone, Copy)]
-enum OverflowItems {
-    Pickers,
-    All,
-}
-
-#[derive(Clone, Copy)]
-enum ComposerControlItem {
-    Attach,
-    Model(ControlSize),
-    Effort(ControlSize),
-    Overflow(OverflowItems),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compression {
     Full,
-    EffortIcon,
-    ModelIcon,
-    PickersInOverflow,
-    AllInOverflow,
+    Compact,
+    Overflow,
 }
 
 impl Compression {
-    const LEVELS: [Self; 5] = [
-        Self::Full,
-        Self::EffortIcon,
-        Self::ModelIcon,
-        Self::PickersInOverflow,
-        Self::AllInOverflow,
-    ];
+    const LEVELS: [Self; 3] = [Self::Full, Self::Compact, Self::Overflow];
 
-    fn items(self) -> &'static [ComposerControlItem] {
-        use ComposerControlItem::{Attach, Effort, Model, Overflow};
-        use ControlSize::{Icon, Label};
+    fn minimum(self, model_w: f32, effort_w: f32, running: bool) -> f32 {
+        let actions = if running { 2 } else { 1 } as f32 * 30.0;
         match self {
-            Self::Full => &[Attach, Model(Label), Effort(Label)],
-            Self::EffortIcon => &[Attach, Model(Label), Effort(Icon)],
-            Self::ModelIcon => &[Attach, Model(Icon), Effort(Icon)],
-            Self::PickersInOverflow => &[Attach, Overflow(OverflowItems::Pickers)],
-            Self::AllInOverflow => &[Overflow(OverflowItems::All)],
+            Self::Full => model_w + effort_w + 18.0 + actions,
+            Self::Compact => ICON_WIDTH * 2.0 + 8.0 + actions,
+            Self::Overflow => ICON_WIDTH + actions,
         }
     }
-}
 
-#[derive(Clone, Copy, PartialEq)]
-struct Measurement {
-    available: f32,
-    model: f32,
-    effort: f32,
-    running: bool,
-    touch: bool,
-}
-
-impl Measurement {
-    fn minimum(self, level: Compression) -> f32 {
-        let touch_minimum = if self.touch { 44.0 } else { 0.0 };
-        let items = level.items();
-        let items_width = items
-            .iter()
-            .map(|item| {
-                let width = match item {
-                    ComposerControlItem::Model(ControlSize::Label) => self.model,
-                    ComposerControlItem::Effort(ControlSize::Label) => self.effort,
-                    _ => ICON_WIDTH,
-                };
-                width.max(touch_minimum)
-            })
-            .sum::<f32>();
-        let actions = if self.running { 2 } else { 1 };
-        items_width
-            + actions as f32 * CONTROL_SM.max(touch_minimum)
-            + (items.len() + actions) as f32 * SPACE_1
-    }
-
-    fn level(self, previous: Compression) -> Compression {
-        Compression::LEVELS
+    fn resolve(available: f32, model_w: f32, effort_w: f32, running: bool, prev: Self) -> Self {
+        Self::LEVELS
             .into_iter()
             .enumerate()
             .find_map(|(index, level)| {
-                let expanding = index < previous as usize;
+                let expanding = index < prev as usize;
                 let margin = if expanding { HYSTERESIS } else { 0.0 };
-                (self.available >= self.minimum(level) + margin).then_some(level)
+                (available >= level.minimum(model_w, effort_w, running) + margin).then_some(level)
             })
-            .unwrap_or(Compression::AllInOverflow)
+            .unwrap_or(Self::Overflow)
     }
 }
 
 #[derive(Clone, Copy)]
 struct Pickers {
     app: App,
-    draft: Draft,
     model: Signal<String>,
     model_label: ReadSignal<String>,
     effort: ReadSignal<Option<ReasoningEffort>>,
@@ -129,49 +71,101 @@ struct Pickers {
 }
 
 impl Pickers {
-    fn render(self, b: &mut BuildCx<'_>, item: ComposerControlItem) -> View {
-        match item {
-            ComposerControlItem::Attach => attach_button(b, self.app, self.draft).into_view(),
-            ComposerControlItem::Model(size) => {
-                model_picker(b, self.app, self.model, self.model_label, size)
-            }
-            ComposerControlItem::Effort(size) => effort_picker(
+    fn render_full(self, b: &mut BuildCx<'_>) -> El {
+        row()
+            .align(AlignItems::Center)
+            .gap(2.0)
+            .shrink(0.0)
+            .child(model_picker(
+                b,
+                self.app,
+                self.model,
+                self.model_label,
+                ControlSize::Label,
+            ))
+            .child(
+                telemetry("·")
+                    .text_size(11.5)
+                    .text_color(ColorToken::TextMuted)
+                    .select_none()
+                    .a11y_hidden(),
+            )
+            .child(effort_picker(
                 b,
                 self.app,
                 self.model,
                 self.effort,
                 self.effort_label,
-                size,
+                ControlSize::Label,
+            ))
+    }
+
+    fn render_compact(self, b: &mut BuildCx<'_>) -> El {
+        row()
+            .align(AlignItems::Center)
+            .gap(2.0)
+            .shrink(0.0)
+            .child(model_picker(
+                b,
+                self.app,
+                self.model,
+                self.model_label,
+                ControlSize::Icon,
+            ))
+            .child(effort_picker(
+                b,
+                self.app,
+                self.model,
+                self.effort,
+                self.effort_label,
+                ControlSize::Icon,
+            ))
+    }
+
+    fn render_overflow(self, b: &mut BuildCx<'_>) -> El {
+        let open = b.signal(false);
+        popover(octara_kit::PopoverState::controlled(open.into()))
+            .test_id("composer-controls-overflow")
+            .popup(PopupOptions::default().placement(Placement::ABOVE.align(Align::End).fit(true)))
+            .style_panel(|style| {
+                style
+                    .bg(ColorToken::SurfaceElevated)
+                    .border(1.0)
+                    .border_color(HAIRLINE)
+                    .rounded(8.0)
+                    .p(4.0)
+            })
+            .trigger(
+                icon_button(ActionGlyph::More.icon())
+                    .label("Model and reasoning controls")
+                    .build()
+                    .size(ICON_WIDTH)
+                    .text_color(ColorToken::TextMuted),
             )
-            .into_view(),
-            ComposerControlItem::Overflow(items) => {
-                let open = b.signal(false);
-                popover(octara_kit::PopoverState::controlled(open.into()))
-                    .test_id("composer-controls-overflow")
-                    .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
-                    .trigger(
-                        icon_button(ActionGlyph::More.icon())
-                            .label("More composer controls")
-                            .build()
-                            .size(ICON_WIDTH),
-                    )
-                    .content(move |b| {
-                        let mut controls = col().p(SPACE_1);
-                        if matches!(items, OverflowItems::All) {
-                            controls = controls.child(self.render(b, ComposerControlItem::Attach));
-                        }
-                        controls
-                            .child(self.render(b, ComposerControlItem::Model(ControlSize::Label)))
-                            .child(self.render(b, ComposerControlItem::Effort(ControlSize::Label)))
-                    })
-                    .build(b)
-                    .into_view()
-            }
-        }
+            .content(move |b| {
+                col()
+                    .gap(SPACE_1)
+                    .child(model_picker(
+                        b,
+                        self.app,
+                        self.model,
+                        self.model_label,
+                        ControlSize::Label,
+                    ))
+                    .child(effort_picker(
+                        b,
+                        self.app,
+                        self.model,
+                        self.effort,
+                        self.effort_label,
+                        ControlSize::Label,
+                    ))
+            })
+            .build(b)
     }
 }
 
-pub(super) fn toolbar(
+pub(super) fn inline_controls(
     b: &mut BuildCx<'_>,
     app: App,
     draft: Draft,
@@ -182,41 +176,45 @@ pub(super) fn toolbar(
     let effort = effort_selection(b, app, model);
     let pickers = Pickers {
         app,
-        draft,
         model,
         model_label: model_label(b, model),
         effort,
         effort_label: effort_caption(b, effort),
     };
-    let available = b.signal(None::<LayoutBox>);
     let model_width = b.signal(None::<LayoutBox>);
     let effort_width = b.signal(None::<LayoutBox>);
-    let action_width = b.signal(None::<LayoutBox>);
+    let viewport = b.viewport();
     let level = b.signal(Compression::Full);
     b.watch(
         move |r| {
-            Some(Measurement {
-                available: r.get(available)?.rect.w,
-                model: (r.get(model_width)?.rect.w + 26.0).min(MODEL_MAX_WIDTH),
-                effort: r.get(effort_width)?.rect.w + 42.0,
-                running: r.get(controls.running),
-                touch: r.get(action_width)?.rect.w > CONTROL_SM,
-            })
+            let mw = r.get(model_width)?.rect.w.min(MODEL_MAX_WIDTH);
+            let ew = r.get(effort_width)?.rect.w;
+            let running = r.get(controls.running);
+            let compact = r.get(app.layout.compact);
+            let vw = r.get(viewport).size.width;
+            Some((compact, vw, mw, ew, running))
         },
-        move |w, measurement, _| {
-            if let Some(measurement) = measurement {
-                let previous = w.get(level);
-                w.set_if_changed(level, measurement.level(previous));
-            }
+        move |w, state, _| {
+            let Some((compact, vw, mw, ew, running)) = *state else {
+                return;
+            };
+            let prev = w.get(level);
+            let next = if compact {
+                Compression::Overflow
+            } else {
+                // Allow inline controls when desktop conversation has standard room.
+                let available = (vw * 0.45).max(160.0);
+                Compression::resolve(available, mw, ew, running, prev)
+            };
+            w.set_if_changed(level, next);
         },
     );
 
-    control_row()
+    row()
         .test_id("composer-controls")
-        .w(rel(1.0))
-        .min_w(0.0)
-        .mt(Length::Auto)
-        .observe_geometry(available)
+        .align(AlignItems::Center)
+        .gap(SPACE_1)
+        .shrink(0.0)
         .child(
             row()
                 .position(Position::Absolute)
@@ -226,8 +224,7 @@ pub(super) fn toolbar(
                 .opacity(0.0)
                 .pointer_events_none()
                 .a11y_hidden()
-                .text_size(12.0)
-                .text_weight(450)
+                .text_size(11.5)
                 .child(
                     text(pickers.model_label)
                         .text_family(FontFamilyToken::Mono)
@@ -236,6 +233,7 @@ pub(super) fn toolbar(
                 )
                 .child(
                     text(pickers.effort_label)
+                        .text_family(FontFamilyToken::Mono)
                         .shrink(0.0)
                         .observe_geometry(effort_width),
                 ),
@@ -243,17 +241,12 @@ pub(super) fn toolbar(
         .child(keyed_by(
             "composer-controls-projection",
             move |r| r.get(level),
-            move |b, level| {
-                control_row().shrink(0.0).children(
-                    level
-                        .items()
-                        .iter()
-                        .copied()
-                        .map(|item| pickers.render(b, item)),
-                )
+            move |b, level| match level {
+                Compression::Full => pickers.render_full(b),
+                Compression::Compact => pickers.render_compact(b),
+                Compression::Overflow => pickers.render_overflow(b),
             },
         ))
-        .child(spacer().grow(1.0).min_w(0.0))
         .child(keyed(
             move |r| {
                 if r.get(controls.running) {
@@ -264,13 +257,10 @@ pub(super) fn toolbar(
             },
             move |_, thread| (!thread.is_empty()).then(|| stop_button(app, thread.clone())),
         ))
-        .child(send_button(b, app, draft, controls, panel).observe_geometry(action_width))
+        .child(send_button(b, app, draft, controls, panel))
 }
 
-#[ui]
-fn control_row() -> El {
-    row().align(AlignItems::Center).gap(SPACE_1)
-}
+const ACTION_SIZE: f32 = 26.0;
 
 fn stop_button(app: App, thread: String) -> El {
     let stopping_thread = thread.clone();
@@ -285,8 +275,8 @@ fn stop_button(app: App, thread: String) -> El {
                 "Stop"
             }
         })
-        .tooltip("Stop work (⌘.)")
-        .size(CONTROL_SM)
+        .tooltip("Stop work")
+        .size(ACTION_SIZE)
         .rounded(Radius::Full)
         .bg(ColorToken::Text)
         .text_color(ColorToken::Surface)
@@ -324,7 +314,7 @@ fn send_button(
                 "Send message"
             }
         })
-        .size(CONTROL_SM)
+        .size(ACTION_SIZE)
         .p(0.0)
         .align(AlignItems::Center)
         .justify(JustifyContent::Center)
@@ -339,11 +329,11 @@ fn send_button(
             p.style(StyleProp::ColorMotion(motion))
         })
         .preserve_focus_on_press()
-        .bg(ColorToken::Accent)
-        .text_color(ColorToken::AccentText)
+        .bg(ColorToken::Text)
+        .text_color(ColorToken::Background)
         .disabled_style(|p| {
-            p.bg(ColorToken::Surface.mix(ColorToken::Text, 0.055))
-                .text_color(ColorToken::TextMuted.alpha(0.6))
+            p.bg(Color::TRANSPARENT)
+                .text_color(ColorToken::TextMuted.alpha(0.45))
         })
         .disabled(move |r: &mut ReadCx<'_>| !r.get(controls.can_send))
         .on_press(move |w| {
@@ -364,38 +354,9 @@ fn send_button(
                 let glyph = if *queue {
                     icons::LIST_PLUS
                 } else {
-                    ActionGlyph::Send.icon()
+                    icons::ARROW_UP
                 };
-                icon(glyph.into()).size(15.0).a11y_hidden()
+                icon(glyph.into()).size(14.0).a11y_hidden()
             },
         ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn widths_choose_five_progressive_levels_and_allow_twelve_pixels_to_expand() {
-        let mut measurement = Measurement {
-            available: 0.0,
-            model: 118.0,
-            effort: 73.0,
-            running: true,
-            touch: false,
-        };
-        for [expanded, compact] in Compression::LEVELS
-            .windows(2)
-            .map(|pair| [pair[0], pair[1]])
-        {
-            let edge = measurement.minimum(expanded);
-            assert!(edge > measurement.minimum(compact));
-            measurement.available = edge - 1.0;
-            assert!(measurement.level(expanded) == compact);
-            measurement.available = edge + HYSTERESIS - 1.0;
-            assert!(measurement.level(compact) == compact);
-            measurement.available = edge + HYSTERESIS;
-            assert!(measurement.level(compact) == expanded);
-        }
-    }
 }

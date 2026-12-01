@@ -3,12 +3,15 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use octara::prelude::*;
+use octara::{
+    model::input::{ContextMenuItem, CopyFormat},
+    prelude::*,
+};
 use octara_icons as icons;
 use octara_markdown::{
     CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
     LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,
-    StreamingEffects, TextRecognizer, default_directive,
+    StreamingEffects, TextRecognizer, default_code_block, default_directive,
 };
 use octoii_core::view::{
     CardRef, FILE_SCHEME, THREAD_SCHEME, VIEW_SCHEME, ViewAnchor, ViewEvidence, ViewKind, ViewRef,
@@ -19,9 +22,10 @@ use crate::{
     design::{
         code::provide_fence_highlighter,
         keyed_by,
-        tokens::{RADIUS_MD, SPACE_3},
+        popups::{ContextMenuAction, attach_context_menu},
+        tokens::SPACE_3,
     },
-    theme::ThemeSettings,
+    theme::{ThemeSettings, TranscriptDensity},
 };
 
 #[derive(Clone, PartialEq)]
@@ -64,66 +68,218 @@ pub fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
 
 type ViewRenderer = fn(&mut BuildCx<'_>, App, &str, &str) -> El;
 
+pub fn strip_internal_directives(raw: &str) -> String {
+    if !raw.contains(":::view{") {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut in_directive = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !in_directive && trimmed.starts_with(":::view{") {
+            in_directive = true;
+            continue;
+        }
+        if in_directive {
+            if trimmed == ":::" {
+                in_directive = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn copy_to_clipboard(w: &mut WriteCx<'_>, app: App, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    w.request_service(
+        ServiceRequest::WriteClipboard {
+            items: vec![ClipboardItem::Text(text)],
+        },
+        |_, _| {},
+    );
+    app.notify_copied(w);
+}
+
+pub fn selection_context_actions_with(
+    items: &[ContextMenuItem],
+    on_copy: impl Fn(&mut WriteCx<'_>, String) + Copy + 'static,
+) -> Vec<ContextMenuAction> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ContextMenuItem::Copy {
+                format: CopyFormat::Plain,
+                text,
+            } => {
+                let text = strip_internal_directives(text);
+                Some(
+                    ContextMenuAction::new("copy-plain", "Copy", move |w| {
+                        on_copy(w, text.clone());
+                    })
+                    .test_id("transcript-copy-plain"),
+                )
+            }
+            ContextMenuItem::Copy {
+                format: CopyFormat::Markdown,
+                text,
+            } => {
+                let text = strip_internal_directives(text);
+                Some(
+                    ContextMenuAction::new("copy-markdown", "Copy as Markdown", move |w| {
+                        on_copy(w, text.clone());
+                    })
+                    .test_id("transcript-copy-markdown"),
+                )
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn selection_context_actions(app: App, items: &[ContextMenuItem]) -> Vec<ContextMenuAction> {
+    selection_context_actions_with(items, move |w, text| copy_to_clipboard(w, app, text))
+}
+
 /// Shared Markdown presentation computed once on `App` so mounted message rows
 /// read one `O(1)` memo and update in place without tearing down Markdown blocks.
 #[derive(Clone, Copy, PartialEq)]
 pub struct ProseTheme {
+    pub body_size: f32,
+    pub user_size: f32,
+    pub user_line_height: f32,
     pub code_size: f32,
+    pub code_line_height: f32,
+    pub turn_gap: f32,
     pub theme: MarkdownTheme,
 }
 
-pub fn compute_theme(theme: Store<ThemeSettings>) -> impl Fn(&mut ReadCx<'_>) -> ProseTheme {
+pub fn compute_theme(
+    theme: Store<ThemeSettings>,
+    scheme: Memo<ColorScheme>,
+    content_zoom: Signal<f32>,
+) -> impl Fn(&mut ReadCx<'_>) -> ProseTheme {
     move |r| {
-        let body_size = f32::from(r.get(theme.content_font_size()));
-        let code_size = f32::from(r.get(theme.code_font_size()));
-        let h1 = (body_size + 0.5).min(14.5);
-        let h_minor = (body_size - 0.5).max(12.0);
+        let content_font_size = r.get(theme.content_font_size());
+        let code_font_size = r.get(theme.code_font_size());
+        let density = r.get(theme.density());
+        let zoom = r.get(content_zoom);
+        let scheme = r.get(scheme);
+
+        let (
+            body_size,
+            body_line_height,
+            user_line_height,
+            h1,
+            h2,
+            h3,
+            code_size,
+            code_line_height,
+            block_gap,
+            turn_gap,
+        ) = match density {
+            TranscriptDensity::Comfortable => {
+                let body = (f32::from(content_font_size) + zoom).max(10.0);
+                let base_code = if code_font_size == 12 {
+                    12.5
+                } else {
+                    f32::from(code_font_size)
+                };
+                let code = (base_code + zoom).max(9.0);
+                (
+                    body,
+                    1.65,
+                    1.55,
+                    body + 3.0,
+                    body + 1.5,
+                    body,
+                    code,
+                    1.55,
+                    12.0,
+                    28.0,
+                )
+            }
+            TranscriptDensity::Compact => {
+                let body = (f32::from(content_font_size) - 1.0 + zoom).max(10.0);
+                let code = (f32::from(code_font_size) + zoom).max(9.0);
+                (
+                    body,
+                    1.55,
+                    1.50,
+                    body + 2.5,
+                    body + 1.0,
+                    body,
+                    code,
+                    1.50,
+                    10.0,
+                    22.0,
+                )
+            }
+        };
+
+        let (text_color, strong_color) = match scheme {
+            ColorScheme::Dark => (rgb(0xE4E4E7).into(), Some(rgb(0xFAFAFA).into())),
+            ColorScheme::Light => (rgb(0x18181B).into(), Some(rgb(0x09090B).into())),
+        };
+        let h_minor = (body_size - 0.5).max(11.0);
         let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
             size: size.into(),
             weight,
             line_height: LineHeight::Relative(1.25),
-            color: None,
+            color: Some(ColorToken::Text.into()),
             top_spacing: px(top),
             bottom_spacing: px(0.0),
             border_bottom: None,
         };
+        let code_surface = ColorToken::Text.alpha(0.035);
         let markdown = MarkdownTheme {
-            block_gap: px(10.0),
+            block_gap: px(block_gap),
             tight_list_gap: px(4.0),
             loose_list_gap: px(6.0),
-            text_color: ColorToken::Text.into(),
+            text_color,
+            strong_color,
             text_size: body_size.into(),
-            line_height: Some(LineHeight::Relative(1.55)),
+            line_height: Some(LineHeight::Relative(body_line_height)),
             headings: [
-                heading(h1, 650, 10.0),
-                heading(body_size, 600, 8.0),
-                heading(body_size, 600, 6.0),
+                heading(h1, 650, 12.0),
+                heading(h2, 600, 10.0),
+                heading(h3, 600, 8.0),
                 heading(h_minor, 600, 4.0),
                 heading(h_minor, 550, 4.0),
                 heading(h_minor, 550, 4.0),
             ],
             inline_code: InlineCodeStyle {
-                background: Some(ColorToken::Background.mix(ColorToken::Text, 0.032)),
-                text_color: Some(ColorToken::Text.mix(ColorToken::TextMuted, 0.15)),
+                background: Some(ColorToken::Text.alpha(0.05)),
+                text_color: None,
                 border_color: None,
-                radius: 3.5,
-                padding_x: 3.0,
+                radius: 3.0,
+                padding_x: 4.0,
                 padding_y: 1.0,
                 font_size: Some(code_size),
             },
             code_block: CodeBlockStyle {
-                background: ColorToken::Surface.into(),
-                header_background: ColorToken::Surface.into(),
+                background: code_surface,
+                header_background: code_surface,
                 border_color: Color::TRANSPARENT.into(),
-                radius: RADIUS_MD.into(),
+                radius: 6.0.into(),
                 padding: px(SPACE_3),
                 font_size: code_size.into(),
+                show_header: true,
+                show_copy: false,
                 ..CodeBlockStyle::default()
             },
             ..MarkdownTheme::chat()
         };
         ProseTheme {
+            body_size,
+            user_size: body_size,
+            user_line_height,
             code_size,
+            code_line_height,
+            turn_gap,
             theme: markdown,
         }
     }
@@ -215,6 +371,36 @@ impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for
                 duration_secs: 0.14,
             }
         }
+    }
+
+    fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
+        let app = self.app;
+        let reference = block.clone();
+        let inner = default_code_block(b, block).style_with(move |r, style| {
+            let line_height = r.get(app.appearance.prose_theme).code_line_height;
+            style.line_height(LineHeight::Relative(line_height))
+        });
+        attach_context_menu(
+            b,
+            "code-block-context-menu",
+            "Code block actions",
+            inner,
+            move |w, items| {
+                let mut actions = selection_context_actions(app, items);
+                let code = w.read(|r| {
+                    reference.read(r).and_then(|ast| match &ast.kind {
+                        Kind::Code { text, .. } => Some(text.to_owned()),
+                        _ => None,
+                    })
+                });
+                if let Some(code) = code {
+                    actions.push(ContextMenuAction::new("copy-code", "Copy code", move |w| {
+                        copy_to_clipboard(w, app, code.clone());
+                    }));
+                }
+                actions
+            },
+        )
     }
 
     fn render_directive(&self, _: &mut BuildCx<'_>, block: &RenderBlock) -> El {

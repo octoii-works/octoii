@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use octara::prelude::*;
 use octara_picker::PickedFile;
@@ -32,6 +32,7 @@ pub enum PalettePage {
     Models,
     Modes,
     Workspaces,
+    ThreadInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +142,7 @@ impl ChromePadding {
 #[derive(Clone, Copy)]
 pub struct LayoutState {
     pub current: Signal<Option<String>>,
+    pub thread_history: Navigator<Option<String>>,
     pub workspace: Navigator<WorkspaceRoute>,
     pub section: Memo<WorkspaceRoute>,
     pub compact: Memo<bool>,
@@ -148,10 +150,12 @@ pub struct LayoutState {
     pub sidebar_open: Binding<bool>,
     pub panel_open: Binding<bool>,
     pub panel_filled: Signal<bool>,
-    pub details_float: Signal<bool>,
+    pub main_zoomed: Signal<bool>,
+    pub sidebar_active: Signal<bool>,
     pub peek: Signal<Option<crate::prose::PeekTarget>>,
     pub commands_open: Signal<bool>,
     pub palette_page: Signal<PalettePage>,
+    pub lineage_open: Signal<bool>,
     pub settings: Navigator<SettingsRoute>,
     pub settings_open: Memo<bool>,
 }
@@ -185,7 +189,7 @@ impl LayoutState {
             move |r| match r.get(section) {
                 WorkspaceRoute::Workbench => true,
                 WorkspaceRoute::Thread => !r.get(compact) && r.get(desktop_panel),
-                WorkspaceRoute::Automations | WorkspaceRoute::ThreadDetails => false,
+                WorkspaceRoute::Automations => false,
             },
             move |w, open| {
                 let route = w.get(section);
@@ -194,10 +198,7 @@ impl LayoutState {
                         workspace.pop(w);
                     }
                 } else if w.get(compact) && open {
-                    if matches!(
-                        route,
-                        WorkspaceRoute::Thread | WorkspaceRoute::ThreadDetails
-                    ) {
+                    if route == WorkspaceRoute::Thread {
                         workspace.push(w, WorkspaceRoute::Workbench);
                     }
                 } else {
@@ -219,8 +220,12 @@ impl LayoutState {
             },
         );
         let settings = SettingsRoute::router(b).navigator();
+        let current = b.persisted("octoii.selected-thread", || None);
+        let initial_thread = b.sample(current);
+        let thread_history = crate::routes::thread_router(b, initial_thread).navigator();
         Self {
-            current: b.persisted("octoii.selected-thread", || None),
+            current,
+            thread_history,
             workspace,
             section,
             compact,
@@ -228,10 +233,12 @@ impl LayoutState {
             sidebar_open,
             panel_open,
             panel_filled: b.persisted("octoii.panel-filled", || false),
-            details_float: b.persisted("octoii.details-float", || true),
+            main_zoomed: b.signal(false),
+            sidebar_active: b.signal(false),
             peek: b.signal(None),
             commands_open: b.signal(false),
             palette_page: b.signal(PalettePage::Main),
+            lineage_open: b.signal(false),
             settings,
             settings_open: b.memo(move |r| settings.current(r).is_open()),
         }
@@ -308,6 +315,7 @@ pub struct AppearanceState {
     pub scheme: Memo<ColorScheme>,
     pub active_theme: Memo<Theme>,
     pub reduce_motion: Memo<bool>,
+    pub content_zoom: Signal<f32>,
     pub prose_theme: Memo<crate::prose::ProseTheme>,
 }
 
@@ -323,13 +331,15 @@ impl AppearanceState {
             r.get(theme.reduce_motion())
                 .enabled(r.get(preferences).reduced_motion)
         });
+        let content_zoom = b.persisted("octoii.content-zoom", || 0.0_f32);
         let active_theme = b.memo(Self::compute_active_theme(theme, scheme, reduce_motion));
         Self {
             theme,
             scheme,
             active_theme,
             reduce_motion,
-            prose_theme: b.memo(crate::prose::compute_theme(theme)),
+            content_zoom,
+            prose_theme: b.memo(crate::prose::compute_theme(theme, scheme, content_zoom)),
         }
     }
 
@@ -342,8 +352,9 @@ impl AppearanceState {
             let scheme = r.get(scheme);
             let size = r.get(theme.ui_font_size());
             let reduced = r.get(reduce_motion);
+            let transparent = r.get(theme.window_transparency());
             r.with2(theme.ui_font(), theme.code_font(), |ui, code| {
-                resolve_theme(scheme, size, ui, code, reduced)
+                resolve_theme(scheme, size, ui, code, reduced, transparent)
             })
         }
     }
@@ -356,6 +367,8 @@ pub struct StatusState {
     pub network_online: Signal<Option<bool>>,
     pub last_sync: Signal<Option<String>>,
     pub error: Signal<Option<String>>,
+    pub copied_notice: Signal<bool>,
+    pub(super) copied_seq: Signal<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -374,6 +387,45 @@ pub struct App {
 }
 
 impl App {
+    pub fn notify_copied(&self, w: &mut WriteCx<'_>) {
+        let next = w.get(self.status.copied_seq).wrapping_add(1);
+        w.set(self.status.copied_seq, next);
+        w.set_if_changed(self.status.copied_notice, true);
+        let status = self.status;
+        w.spawn_in(self.scope, "Clear copied notice", move |task| async move {
+            task.sleep(Duration::from_millis(1000)).await;
+            task.write(move |w| {
+                if w.get(status.copied_seq) == next {
+                    w.set_if_changed(status.copied_notice, false);
+                }
+            });
+        });
+    }
+
+    pub fn zoom_in(&self, w: &mut WriteCx<'_>) {
+        w.update(self.appearance.content_zoom, |zoom| {
+            *zoom = (*zoom + 1.0).clamp(-4.0, 8.0);
+        });
+    }
+
+    pub fn zoom_out(&self, w: &mut WriteCx<'_>) {
+        w.update(self.appearance.content_zoom, |zoom| {
+            *zoom = (*zoom - 1.0).clamp(-4.0, 8.0);
+        });
+    }
+
+    pub fn zoom_reset(&self, w: &mut WriteCx<'_>) {
+        w.set_if_changed(self.appearance.content_zoom, 0.0);
+    }
+
+    pub fn toggle_pane_zoom(&self, w: &mut WriteCx<'_>) {
+        if w.get(self.layout.panel_open) {
+            w.update(self.layout.panel_filled, |filled| *filled = !*filled);
+        } else if !w.get(self.layout.compact) {
+            w.update(self.layout.main_zoomed, |zoomed| *zoomed = !*zoomed);
+        }
+    }
+
     pub fn new(
         b: &mut BuildCx<'_>,
         runtime: RuntimeHandle,
@@ -408,6 +460,8 @@ impl App {
                 network_online: b.signal(None),
                 last_sync: b.signal(None),
                 error: b.signal(None),
+                copied_notice: b.signal(false),
+                copied_seq: b.signal(0),
             },
         };
         platform.bind_window(b, app);
@@ -481,6 +535,7 @@ impl App {
         b.spawn("Restore thread selection", move |task| async move {
             task.write(|w| {
                 w.set_if_changed(app.layout.current, selection.clone());
+                app.layout.thread_history.replace(w, selection.clone());
                 if let Some(id) = selection {
                     app.open_selection(w, &id);
                 }
@@ -607,7 +662,14 @@ mod tests {
                         appearance.reduce_motion,
                     ),
                 );
-                let prose = counted_memo(b, crate::prose::compute_theme(appearance.theme));
+                let prose = counted_memo(
+                    b,
+                    crate::prose::compute_theme(
+                        appearance.theme,
+                        appearance.scheme,
+                        appearance.content_zoom,
+                    ),
+                );
                 (appearance.theme, active, prose)
             })
             .unwrap();
@@ -641,6 +703,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(selected, ColorScheme::Dark);
-        assert_eq!(evaluations(), (3, 2));
+        assert_eq!(evaluations(), (3, 3));
     }
 }

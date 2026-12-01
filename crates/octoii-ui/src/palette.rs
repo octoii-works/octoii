@@ -10,7 +10,7 @@ use octoii_ui_core::{SettingsPage, WorkspaceRoute, design::keyed_by, state::Pale
 
 use crate::{
     App,
-    bridge::thread_title_text,
+    bridge::{SpendingCache, host_name, thread_title_text, token_count, workspace_root},
     panel::{BUILTIN_TABS, PanelState, open_tab},
     theme::AppearanceMode,
 };
@@ -33,9 +33,10 @@ type Commands = Vec<(String, Command)>;
 
 fn submenu(command: &str) -> Option<PalettePage> {
     match command {
-        "select-model" => Some(PalettePage::Models),
+        "select-model" | "info/model" => Some(PalettePage::Models),
         "select-mode" => Some(PalettePage::Modes),
         "select-workspace" => Some(PalettePage::Workspaces),
+        "thread-info" => Some(PalettePage::ThreadInfo),
         _ => None,
     }
 }
@@ -46,6 +47,7 @@ fn page_heading(page: PalettePage) -> &'static str {
         PalettePage::Models => "Model",
         PalettePage::Modes => "Permission mode",
         PalettePage::Workspaces => "Workspace",
+        PalettePage::ThreadInfo => "Thread info",
     }
 }
 
@@ -55,6 +57,7 @@ fn search_placeholder(page: PalettePage, locale: KitLocale) -> &'static str {
         PalettePage::Models => "Search models",
         PalettePage::Modes => "Search permission modes",
         PalettePage::Workspaces => "Search workspaces",
+        PalettePage::ThreadInfo => "Filter thread info",
     }
 }
 
@@ -89,7 +92,80 @@ fn page_commands(r: &mut ReadCx<'_>, app: App, page: PalettePage) -> Commands {
                 rows
             })
         }
+        PalettePage::ThreadInfo => thread_info_commands(r, app),
     }
+}
+
+fn thread_info_commands(r: &mut ReadCx<'_>, app: App) -> Commands {
+    let Some(thread_id) = current_thread(r, app) else {
+        return vec![(
+            "info/none".into(),
+            Command::new("No active thread").description("Select or start a thread first"),
+        )];
+    };
+    let mut rows = vec![(
+        format!("copy/{thread_id}"),
+        Command::new(format!("ID: {thread_id}")).description("Copy thread ID"),
+    )];
+    if let Some(workspace) = app.data.workspace(r, &thread_id) {
+        let host = host_name(r, app, &workspace);
+        let path = workspace_root(r, app, &thread_id).or_else(|| {
+            workspace
+                .select_checkout(app.local_device(r))
+                .map(|(_, checkout)| checkout.root_path.clone())
+        });
+        let description = match &path {
+            Some(path) => format!("{host} · {path} (copy path)"),
+            None => host,
+        };
+        let key = path.map_or_else(|| "info/workspace".into(), |p| format!("copy/{p}"));
+        rows.push((
+            key,
+            Command::new(format!("Workspace: {}", workspace.name)).description(description),
+        ));
+    }
+    if let Some(projection) = app.data.thread(r, &thread_id) {
+        if let Some(meta) = projection.meta.as_ref() {
+            rows.push((
+                "info/model".into(),
+                Command::new(format!("Model: {}", meta.model)).description("Switch model"),
+            ));
+        }
+        let mut cache = SpendingCache::default();
+        if let Some(spending) = cache.update(&projection) {
+            let total = spending
+                .usage
+                .input_tokens
+                .saturating_add(spending.usage.output_tokens);
+            let cost = spending
+                .usage
+                .cost_nanodollars
+                .map(|nanos| format!(" · ${:.4}", nanos as f64 / 1_000_000_000.0))
+                .unwrap_or_default();
+            let context = spending
+                .context
+                .map(|ctx| format!(" · context {}", token_count(ctx)))
+                .unwrap_or_default();
+            rows.push((
+                "info/usage".into(),
+                Command::new(format!("Tokens: {}{cost}", token_count(total))).description(format!(
+                    "{} in / {} out{context}",
+                    token_count(spending.usage.input_tokens),
+                    token_count(spending.usage.output_tokens),
+                )),
+            ));
+        }
+        rows.push((
+            "info/events".into(),
+            Command::new(format!("Activity: {} events", projection.events.len()))
+                .description(format!("Phase: {:?}", projection.phase)),
+        ));
+    }
+    rows.push((
+        "copy-link".into(),
+        Command::new("Copy thread link").description(CardRef::Thread(thread_id).url()),
+    ));
+    rows
 }
 
 pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
@@ -186,7 +262,10 @@ fn root_commands(
     recent: &[String],
 ) -> Commands {
     let mut actions = vec![
-        ("new".into(), Command::new("New thread").description("⌘N")),
+        (
+            "new".into(),
+            Command::new("New thread").description("Cmd+N"),
+        ),
         (
             "select-workspace".into(),
             Command::new("New thread in workspace"),
@@ -208,6 +287,10 @@ fn root_commands(
             actions.push(("archive".into(), Command::new("Archive thread")));
         }
         actions.extend([
+            (
+                "thread-info".into(),
+                Command::new("Thread info").description("ID, workspace, tokens, debug"),
+            ),
             ("compact".into(), Command::new("Compact context")),
             ("copy-link".into(), Command::new("Copy thread link")),
         ]);
@@ -328,6 +411,7 @@ fn dispatch_option(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &s
             "thread" => app.select(w, selected),
             "workspace" => app.begin_new_in(w, selected.to_owned()),
             "model" => configure_thread(w, app, Configuration::Model(selected.to_owned())),
+            "copy" => copy_text(w, app, selected.to_owned()),
             "mode" => {
                 if let Some((_, _, mode)) = MODES.into_iter().find(|(id, _, _)| *id == selected) {
                     configure_thread(w, app, Configuration::Mode(mode));
@@ -382,13 +466,17 @@ fn configure_thread(w: &mut WriteCx<'_>, app: App, change: Configuration) {
 }
 
 fn copy_thread_link(w: &mut WriteCx<'_>, app: App, thread: String) {
+    copy_text(w, app, CardRef::Thread(thread).url());
+}
+
+fn copy_text(w: &mut WriteCx<'_>, app: App, text: String) {
     w.request_service(
         ServiceRequest::WriteClipboard {
-            items: vec![ClipboardItem::Text(CardRef::Thread(thread).url())],
+            items: vec![ClipboardItem::Text(text)],
         },
         move |w, result| {
             if result != ServiceOutcome::ClipboardWritten {
-                app.report(w, "Could not copy the thread link");
+                app.report(w, "Could not copy to the clipboard");
             }
         },
     );

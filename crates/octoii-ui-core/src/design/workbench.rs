@@ -4,7 +4,7 @@ use octara::prelude::*;
 use octara_icons::{self as icons, LucideIcon};
 use octoii_core::catalog::WorkspaceColor;
 
-pub const HAIRLINE: ColorValue = ColorToken::Text.alpha(0.08);
+pub const HAIRLINE: ColorValue = ColorToken::Text.alpha(0.06);
 
 pub const fn workspace_color(color: WorkspaceColor) -> Color {
     rgb(match color {
@@ -94,6 +94,16 @@ static TELEMETRY: CompiledStyle = CompiledStyle::new(
 #[ui]
 pub fn telemetry(value: impl IntoText) -> El {
     text(value).compiled_style(&TELEMETRY)
+}
+
+#[ui]
+pub fn diff_counts(added: u64, removed: u64) -> El {
+    row()
+        .gap(4.0)
+        .align(AlignItems::Center)
+        .text_size(11.5)
+        .child(telemetry(format!("+{added}")).text_color(ColorToken::Success))
+        .child(telemetry(format!("−{removed}")).text_color(ColorToken::Danger))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

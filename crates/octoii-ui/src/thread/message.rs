@@ -6,10 +6,10 @@ use octoii_ui_core::{MessagePreview, live::ThreadLiveHub};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{chip, icon_button};
+use octara_kit::chip;
 use octara_markdown::{DocumentStore, ParseOptions, markdown, markdown_block};
 use octoii_core::{
-    agent::{MessagePart, ThreadEvent},
+    agent::{AgentPhase, MessagePart, ThreadEvent},
     llm::InputContent,
 };
 
@@ -22,9 +22,11 @@ use crate::{
     design::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
+        popups::{ContextMenuAction, attach_context_menu},
         tokens::{SPACE_1, SPACE_2, SPACE_3, SPACE_4},
-        workbench::{Border, telemetry},
+        workbench::telemetry,
     },
+    prose::{copy_to_clipboard, selection_context_actions, strip_internal_directives},
     selection::{ReplyItem, ReplySource},
 };
 
@@ -47,7 +49,6 @@ pub(super) fn entry(
             })
             .unwrap_or(false)
         };
-        let thread_id = thread.clone();
         let sequence = move |r: &mut ReadCx<'_>| {
             r.try_with(source, |row| match row {
                 TimelineRow::Markdown { sequence, .. } => *sequence,
@@ -55,30 +56,47 @@ pub(super) fn entry(
             })
             .flatten()
         };
-        return reply_block(b, thread, item, key.1, source).child(show(is_last, move |_| {
-            let thread_id = thread_id.clone();
-            action_anchor().child(show(
-                move |r| sequence(r).is_some(),
-                move |_| {
-                    let thread_id = thread_id.clone();
-                    copy_action("Copy response", move |w| {
-                        let response = w.read(|r| {
-                            let seq = sequence(r)?;
-                            let thread = app.data.thread(r, &thread_id)?;
-                            let ThreadEvent::AssistantTurn(reply) =
-                                thread.events.get(&seq)?.as_ref()
-                            else {
-                                return None;
-                            };
-                            Some(reply.text.clone())
-                        });
-                        if let Some(response) = response {
-                            copy(w, response);
-                        }
-                    })
-                },
-            ))
-        }));
+        let thread_id = thread.clone();
+        let reply = reply_block(b, thread, item, key.1, source).style_with(move |r, style| {
+            let gap = if is_last(r) {
+                r.get(app.appearance.prose_theme).turn_gap
+            } else {
+                SPACE_2
+            };
+            style.pb(gap)
+        });
+        let menu_id = match item {
+            ReplyItem::Event(seq) => format!("assistant-menu-{seq}-{}", key.1),
+            ReplyItem::Assistant(id) => format!("assistant-menu-live-{}-{}", id.0, key.1),
+        };
+        return attach_context_menu(b, menu_id, "Reply actions", reply, move |w, items| {
+            let mut actions = selection_context_actions(app, items);
+            if actions.is_empty()
+                && let Some(text) = w.read(|r| {
+                    let seq = sequence(r)?;
+                    let thread = app.data.thread(r, &thread_id)?;
+                    let ThreadEvent::AssistantTurn(reply) = thread.events.get(&seq)?.as_ref()
+                    else {
+                        return None;
+                    };
+                    Some(strip_internal_directives(&reply.text))
+                })
+                && !text.is_empty()
+            {
+                let plain = text.clone();
+                actions.push(ContextMenuAction::new("copy-plain", "Copy", move |w| {
+                    copy_to_clipboard(w, app, plain.clone());
+                }));
+                actions.push(ContextMenuAction::new(
+                    "copy-markdown",
+                    "Copy as Markdown",
+                    move |w| {
+                        copy_to_clipboard(w, app, text.clone());
+                    },
+                ));
+            }
+            actions
+        });
     }
     if matches!(item, ReplyItem::Assistant(_))
         || b.read(|r| {
@@ -148,8 +166,7 @@ pub(super) fn reply_block(
             _ => None,
         })
         .flatten()
-    })
-    .pb(SPACE_2);
+    });
     if part == 1 {
         block = block.test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
             sequence(r).map_or_else(
@@ -248,8 +265,10 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let copy_text = prompt.clone();
-            user_message()
+            let copy_text = strip_internal_directives(&prompt);
+            let thread_id = thread.to_string();
+            let selected_thread = thread_id.clone();
+            let bubble = user_message(app)
                 .test_id(format!("user-message-{seq}"))
                 .children(parts.iter().enumerate().map(|(index, part)| {
                     match part {
@@ -262,15 +281,69 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                             cards::reference_chip(b, app, thread, seq, index, reference)
                         }
                     }
-                }))
-                .child(
-                    action_anchor()
-                        .test_id(format!("user-actions-{seq}"))
-                        .children((!copy_text.is_empty()).then(|| {
-                            copy_action("Copy prompt", move |w| copy(w, copy_text.clone()))
-                        }))
-                        .child(crate::composer::rewind_menu(b, app, thread, seq, prompt)),
-                )
+                }));
+            let bubble = attach_context_menu(
+                b,
+                format!("user-message-menu-{seq}"),
+                "Message actions",
+                bubble,
+                move |w, items| {
+                    let mut actions = selection_context_actions(app, items);
+                    if actions.is_empty() && !copy_text.is_empty() {
+                        let plain = copy_text.clone();
+                        let markdown = copy_text.clone();
+                        actions.push(ContextMenuAction::new("copy-plain", "Copy", move |w| {
+                            copy_to_clipboard(w, app, plain.clone());
+                        }));
+                        actions.push(ContextMenuAction::new(
+                            "copy-markdown",
+                            "Copy as Markdown",
+                            move |w| {
+                                copy_to_clipboard(w, app, markdown.clone());
+                            },
+                        ));
+                    }
+                    let can_rewind = w.read(|r| {
+                        app.data.thread(r, &selected_thread).is_some_and(|state| {
+                            matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+                                && state.pending_approval.is_none()
+                        })
+                    });
+                    let rewind_thread = thread_id.clone();
+                    let rewind_prompt = prompt.clone();
+                    actions.push(
+                        ContextMenuAction::new("rewind-conversation", "Rewind", move |w| {
+                            app.rewind_conversation(w, &rewind_thread, seq, rewind_prompt.clone());
+                        })
+                        .disabled(!can_rewind),
+                    );
+                    let fork_thread = thread_id.clone();
+                    let fork_prompt = copy_text.clone();
+                    actions.push(ContextMenuAction::new("fork-thread", "Fork", move |w| {
+                        let workspace = w.read(|r| {
+                            app.data
+                                .workspace(r, &fork_thread)
+                                .map(|workspace| workspace.id)
+                        });
+                        match workspace {
+                            Some(id) => app.begin_new_in(w, id),
+                            None => {
+                                app.begin_new(w);
+                                w.set(app.composer.workspace, None);
+                            }
+                        }
+                        if !fork_prompt.is_empty() {
+                            w.set(app.composer.new_thread.text, fork_prompt.clone());
+                        }
+                    }));
+                    actions
+                },
+            );
+            col()
+                .w(rel(1.0))
+                .min_w(0.0)
+                .align(AlignItems::End)
+                .child(bubble)
         }
         ThreadEvent::HarnessActivity(activity) => row().child(
             text(activity.summary())
@@ -334,72 +407,44 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
     }
 }
 
-#[ui]
-fn user_message() -> El {
+fn user_message(app: App) -> El {
     col()
-        .position(Position::Relative)
-        .w(rel(1.0))
         .min_w(0.0)
-        .py(SPACE_2)
+        .max_w(rel(0.72))
         .gap(SPACE_1)
-        .child(
-            Border::LeadingRail.apply(
-                el().position(Position::Absolute)
-                    .left(-SPACE_2)
-                    .w(2.0)
-                    .top(0.0)
-                    .bottom(0.0)
-                    .pointer_events_none()
-                    .a11y_hidden(),
-            ),
-        )
+        .rounded(8.0)
+        .py(10.0)
+        .px(14.0)
+        .border(1.0)
+        .border_color(ColorToken::Text.alpha(0.06))
+        .style_with(move |r, style| {
+            let prose = r.get(app.appearance.prose_theme);
+            let bg: ColorValue = if r.get(app.appearance.theme.window_transparency()) {
+                ColorToken::Text.alpha(0.05)
+            } else {
+                ColorToken::Surface.into()
+            };
+            style
+                .bg(bg)
+                .text_size(prose.user_size)
+                .line_height(LineHeight::Relative(prose.user_line_height))
+        })
 }
 
 fn user_content(b: &mut BuildCx<'_>, content: &InputContent) -> El {
     match content {
-        InputContent::InputText { text: source } => markdown(b, source).w(rel(1.0)),
+        InputContent::InputText { text: source } => markdown(b, source).min_w(0.0),
         content => chip(attachment_name(content))
             .align_self(AlignItems::Start)
             .build(b),
     }
 }
 
-pub(super) const ACTION_HEIGHT: f32 = 28.0;
-
-#[ui]
-fn action_anchor() -> El {
-    row()
-        .test_id("turn-action-anchor")
-        .min_h(ACTION_HEIGHT)
-        .when(When::Touch, |style| style.min_h(44.0))
-        .min_w(0.0)
-        .align(AlignItems::Center)
-        .gap(SPACE_1)
-        .select_none()
-}
-
-fn copy_action(label: &'static str, action: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    icon_button(icons::COPY)
-        .label(label)
-        .tooltip(label)
-        .build()
-        .preserve_focus_on_press()
-        .on_press(action)
-}
-
-fn copy(w: &mut WriteCx<'_>, text: String) {
-    w.request_service(
-        ServiceRequest::WriteClipboard {
-            items: vec![ClipboardItem::Text(text)],
-        },
-        |_, _| {},
-    );
-}
-
-pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
+pub(super) fn optimistic(b: &mut BuildCx<'_>, app: App, preview: &MessagePreview) -> El {
     let id = preview.id;
     provisional(
         b,
+        app,
         &preview.parts,
         &preview.files,
         format!("optimistic-user-message-{id}"),
@@ -407,9 +452,10 @@ pub(super) fn optimistic(b: &mut BuildCx<'_>, preview: &MessagePreview) -> El {
     )
 }
 
-pub(super) fn inbox(b: &mut BuildCx<'_>, parts: &[MessagePart], status: &str) -> El {
+pub(super) fn inbox(b: &mut BuildCx<'_>, app: App, parts: &[MessagePart], status: &str) -> El {
     provisional(
         b,
+        app,
         parts,
         &[],
         "inbox-user-message".to_owned(),
@@ -419,41 +465,47 @@ pub(super) fn inbox(b: &mut BuildCx<'_>, parts: &[MessagePart], status: &str) ->
 
 fn provisional(
     b: &mut BuildCx<'_>,
+    app: App,
     parts: &[MessagePart],
     files: &[String],
     id: String,
     status: El,
 ) -> El {
-    col().min_w(0.0).pb(SPACE_4).child(
-        user_message()
-            .test_id(id)
-            .children(parts.iter().map(|part| {
-                match part {
-                    MessagePart::Content(content) => user_content(b, content),
-                    MessagePart::ViewRef(reference) => chip(
-                        reference
-                            .note
-                            .clone()
-                            .unwrap_or_else(|| format!("View {}", reference.view_id)),
-                    )
-                    .align_self(AlignItems::Start)
-                    .build(b),
-                }
-            }))
-            .children(
-                files
-                    .iter()
-                    .map(|name| chip(name.as_str()).align_self(AlignItems::Start)),
-            )
-            .child(
-                status
-                    .align_self(AlignItems::Start)
-                    .role(Role::Status)
-                    .live(Live::Polite)
-                    .text_size(11.5)
-                    .text_color(ColorToken::TextMuted),
-            ),
-    )
+    col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .align(AlignItems::End)
+        .pb(SPACE_4)
+        .child(
+            user_message(app)
+                .test_id(id)
+                .children(parts.iter().map(|part| {
+                    match part {
+                        MessagePart::Content(content) => user_content(b, content),
+                        MessagePart::ViewRef(reference) => chip(
+                            reference
+                                .note
+                                .clone()
+                                .unwrap_or_else(|| format!("View {}", reference.view_id)),
+                        )
+                        .align_self(AlignItems::Start)
+                        .build(b),
+                    }
+                }))
+                .children(
+                    files
+                        .iter()
+                        .map(|name| chip(name.as_str()).align_self(AlignItems::Start)),
+                )
+                .child(
+                    status
+                        .align_self(AlignItems::Start)
+                        .role(Role::Status)
+                        .live(Live::Polite)
+                        .text_size(11.5)
+                        .text_color(ColorToken::TextMuted),
+                ),
+        )
 }
 
 pub(crate) fn attachment_name(content: &InputContent) -> String {
@@ -473,8 +525,8 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
         let block = block.resolve();
         let text = block.row_text();
         return VirtualRowText {
-            plain: text.text,
-            markdown: Some(block.source_segment().to_owned()),
+            plain: strip_internal_directives(&text.text),
+            markdown: Some(strip_internal_directives(block.source_segment())),
         };
     }
     let mut markdown = None;

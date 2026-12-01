@@ -3,7 +3,7 @@ use octoii_core::agent::AgentPhase;
 use octoii_ui_core::{SettingsPage, design::navigation::HistoryDirection};
 use octoii_ui_views::panel::{PanelState, browser_is_active};
 
-use crate::{App, WorkspaceRoute};
+use crate::App;
 
 pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState, root: El) -> El {
     b.menus(move |r| {
@@ -68,8 +68,22 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                         label: "Stop Work".into(),
                         enabled: running,
                         checked: None,
-                        shortcut: Some("mod+.".into()),
+                        shortcut: None,
                     },
+                    MenuItem::Separator,
+                    menu(
+                        "Toggle Waiting / Active Filter",
+                        "octoii.toggle-active-filter",
+                        "mod+.",
+                    ),
+                    menu("Previous Thread", "octoii.history-back", "mod+["),
+                    menu("Next Thread", "octoii.history-forward", "mod+]"),
+                    menu("Thread Lineage", "octoii.lineage", "mod+shift+l"),
+                    menu("Zoom Pane", "pane.zoom", "mod+shift+enter"),
+                    MenuItem::Separator,
+                    menu("Zoom In", "octoii.zoom-in", "mod+="),
+                    menu("Zoom Out", "octoii.zoom-out", "mod+-"),
+                    menu("Actual Size", "octoii.zoom-reset", "mod+0"),
                 ],
             },
         ]
@@ -82,7 +96,15 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
         ("mod+\\", "octoii.panel"),
         ("mod+l", "octoii.focus"),
         ("mod+shift+a", "octoii.next-approval"),
-        ("mod+.", "octoii.stop"),
+        ("mod+.", "octoii.toggle-active-filter"),
+        ("mod+[", "octoii.history-back"),
+        ("mod+]", "octoii.history-forward"),
+        ("mod+shift+l", "octoii.lineage"),
+        ("mod+shift+enter", "pane.zoom"),
+        ("mod+=", "octoii.zoom-in"),
+        ("mod++", "octoii.zoom-in"),
+        ("mod+-", "octoii.zoom-out"),
+        ("mod+0", "octoii.zoom-reset"),
         ("mod+w", "octoii.close"),
     ] {
         b.on_chord(shortcut.parse().expect("valid app shortcut"), move |w| {
@@ -115,11 +137,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
             }
         })
         .on_command("workbench.focus-conversation", move |w| {
-            if w.get(app.layout.section) == WorkspaceRoute::ThreadDetails {
-                w.focus("workbench-route-focus");
-            } else {
-                w.focus("thread-panel-toggle");
-            }
+            w.focus("thread-panel-toggle");
         })
         .on_command("workbench.focus-route", move |w| {
             let panel_full = w.get(app.layout.panel_open)
@@ -150,6 +168,36 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
             if let Some(thread) = w.get(app.layout.current) {
                 app.stop(w, &thread);
             }
+        })
+        .on_command("octoii.toggle-active-filter", move |w| {
+            w.update(app.layout.sidebar_active, |active| *active = !*active);
+        })
+        .on_command("octoii.history-back", move |w| {
+            if w.read(|r| !browser_is_active(r, app, panel)) {
+                app.travel_thread(w, HistoryDirection::Back);
+            }
+        })
+        .on_command("octoii.history-forward", move |w| {
+            if w.read(|r| !browser_is_active(r, app, panel)) {
+                app.travel_thread(w, HistoryDirection::Forward);
+            }
+        })
+        .on_command("octoii.lineage", move |w| {
+            if w.get(app.layout.current).is_some() {
+                w.update(app.layout.lineage_open, |open| *open = !*open);
+            }
+        })
+        .on_command("pane.zoom", move |w| {
+            app.toggle_pane_zoom(w);
+        })
+        .on_command("octoii.zoom-in", move |w| {
+            app.zoom_in(w);
+        })
+        .on_command("octoii.zoom-out", move |w| {
+            app.zoom_out(w);
+        })
+        .on_command("octoii.zoom-reset", move |w| {
+            app.zoom_reset(w);
         })
         .on_command("navigation.back", move |w| {
             if w.get(app.layout.panel_open) {

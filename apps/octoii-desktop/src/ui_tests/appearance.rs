@@ -84,11 +84,10 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform.clone());
         ui.press(&sidebar_id(&thread));
         ui.wait_for_title("Customize appearance").await;
-        ui.press("thread-details");
         ui.send("Review the changes").await;
         ui.wait_for_code("let change = true;").await;
         assert_eq!(ui.font_size("Review the change."), 14.0);
-        assert_eq!(ui.font_size("let change = true;"), 12.0);
+        assert_eq!(ui.font_size("let change = true;"), 12.5);
 
         ui.press("sidebar-settings");
         ui.press("appearance-mode-option-dark");
@@ -139,8 +138,8 @@ async fn appearance_preferences_apply_to_the_open_thread() {
             octara::prelude::Curve::Instant
         );
 
-        ui.press("thread-changes");
-        let line = "panel-diff-line-unified-2";
+        ui.press("composer-diff");
+        let line = "panel-diff-line-unified-1";
         ui.wait_for_node(line).await;
         let row = ui.node(line).target.node().unwrap();
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();

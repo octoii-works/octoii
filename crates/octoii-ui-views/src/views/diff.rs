@@ -2,22 +2,24 @@
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use octara::{model::style::Shadows, prelude::*, view::Rich};
+use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, DialogState, PopoverState, PopupOptions, Segmented, button, dialog,
-    headless::{Choice, DisclosureState},
-    icon_button, popover, segmented, text_field,
+    DialogState, PopoverState, PopupOptions, button, dialog, headless::DisclosureState,
+    icon_button, popover, text_field,
 };
 use octoii_client::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
 
 use octoii_ui_core::{
     App,
+    bridge::change_counts,
     design::{
         code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
-        popups::picker_option,
-        surface::picker_trigger,
-        workbench::{HAIRLINE, telemetry},
+        controls::frameless_input,
+        popups::{ContextMenuAction, attach_context_menu, picker_option},
+        surface::ghost_trigger,
+        tokens::SUB_TOOLBAR_HEIGHT,
+        workbench::{HAIRLINE, diff_counts, telemetry},
     },
     theme::ThemeSettings,
 };
@@ -26,7 +28,6 @@ use super::source::{LineExtents, MAX_LINE_PREVIEW_BYTES, next_revision, row_heig
 use super::{
     CODE_ROW_HEIGHT, ScrollBookmark, code_rows, committed_generation, loaded, prefix,
     preview_viewport, query, selectable_row, source_code, source_row_text, source_viewport, status,
-    toolbar,
     tree::{
         ChangeCount, TreeNavigation, TreeStyle, file_tree, project_files, tree_rail, workbench_wide,
     },
@@ -55,6 +56,119 @@ impl fmt::Display for DiffLayout {
     }
 }
 
+fn send_diff_comments(
+    w: &mut WriteCx<'_>,
+    app: App,
+    _thread: &str,
+    comments: Signal<Vec<DiffComment>>,
+) {
+    let entries = w.read(|r| r.get(comments));
+    if entries.is_empty() {
+        return;
+    }
+    let formatted = entries
+        .into_iter()
+        .map(|entry| format!("{}:{}: {}", entry.path, entry.line, entry.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    w.update(app.composer.text, |draft| {
+        if !draft.is_empty() && !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push_str(&formatted);
+    });
+    w.set(comments, Vec::new());
+    w.request_command_after_commit("octoii.focus");
+}
+
+fn diff_comment_input(
+    _app: App,
+    comment_target: Signal<Option<(String, u64)>>,
+    comment_draft: Signal<String>,
+    comments: Signal<Vec<DiffComment>>,
+) -> El {
+    let submit = move |w: &mut WriteCx<'_>| {
+        let Some((path, line)) = w.get(comment_target) else {
+            return;
+        };
+        let body = w.get(comment_draft);
+        let text = body.trim().to_owned();
+        if !text.is_empty() {
+            w.update(comments, |list| {
+                list.push(DiffComment { path, line, text });
+            });
+        }
+        w.set(comment_draft, String::new());
+        w.set(comment_target, None);
+    };
+    row()
+        .test_id("panel-diff-comment-box")
+        .min_h(32.0)
+        .w(rel(1.0))
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .align(AlignItems::Center)
+        .border_b(1.0)
+        .border_color(HAIRLINE)
+        .child(
+            telemetry(bind(move |r| {
+                r.with(comment_target, |target| {
+                    target
+                        .as_ref()
+                        .map_or_else(String::new, |(path, line)| format!("{path}:{line}"))
+                })
+            }))
+            .text_size(11.0)
+            .text_color(ColorToken::TextMuted)
+            .shrink(0.0),
+        )
+        .child(
+            frameless_input(
+                text_field(comment_draft.into())
+                    .test_id("panel-diff-comment-input")
+                    .label("Line comment")
+                    .placeholder("Write a comment, Enter to stage…")
+                    .text_size(12.0)
+                    .h(24.0)
+                    .grow(1.0)
+                    .on_submit(submit)
+                    .configure_editor(move |editor| {
+                        editor.on_key(move |w, event| {
+                            if event.key == Key::Escape && event.modifiers.is_empty() {
+                                w.set(comment_draft, String::new());
+                                w.set(comment_target, None);
+                                return true;
+                            }
+                            false
+                        })
+                    })
+                    .build(),
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(
+            button("Cancel")
+                .sm()
+                .ghost()
+                .on_press(move |w| {
+                    w.set(comment_draft, String::new());
+                    w.set(comment_target, None);
+                })
+                .build()
+                .h(22.0)
+                .text_size(11.0),
+        )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffComment {
+    path: String,
+    line: u64,
+    text: String,
+}
+
 pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffSource) -> El {
     let panel = PanelState::from_context(b);
     let thread = Arc::<str>::from(thread);
@@ -71,6 +185,14 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
     let selected_label = b.signal(String::new());
     let scroll = ScrollBookmark::new(b);
     let navigation = TreeNavigation::new(b);
+    let comments = b.signal(Vec::<DiffComment>::new());
+    let comment_target = b.signal(None::<(String, u64)>);
+    let comment_draft = b.signal(String::new());
+    let revert_confirmation = b.signal(false);
+    let commit_editor = b.signal(false);
+    let commit_message = b.signal(String::new());
+    let busy = b.signal(false);
+    let more_open = b.signal(false);
     let workspace = matches!(source, DiffSource::Workspace);
     let revisions = match &source {
         DiffSource::View(target) => Some((target.old.clone(), target.new.clone())),
@@ -87,19 +209,210 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
         DiffSource::Workspace => None,
         DiffSource::View(target) => target.path.clone(),
     };
-    let has_files = b.memo(move |r| {
+    let diff_stats = b.memo(move |r| {
         r.with(queried.read_only(), |state| match state {
-            ResourceState::Ready(diff) => file_indices(diff, available_path.as_deref())
-                .next()
-                .is_some(),
-            _ => false,
+            ResourceState::Ready(diff) => {
+                let (files, added, removed) = change_counts(diff);
+                let visible = file_indices(diff, available_path.as_deref())
+                    .next()
+                    .is_some();
+                visible.then_some((files, added, removed))
+            }
+            _ => None,
         })
     });
+    let has_files = b.memo(move |r| r.get(diff_stats).is_some());
     let scope = if workspace {
         scope_menu(b, panel, &thread)
     } else {
         el()
     };
+    let more_thread = thread.clone();
+    let send_thread = thread.clone();
+    let bar = row()
+        .test_id("panel-diff-bar")
+        .min_h(SUB_TOOLBAR_HEIGHT)
+        .h(SUB_TOOLBAR_HEIGHT)
+        .min_w(0)
+        .shrink(0.)
+        .align(AlignItems::Center)
+        .gap(6)
+        .px(8)
+        .border_b(1.)
+        .border_color(HAIRLINE)
+        .child(scope)
+        .child(show(
+            move |r| r.get(diff_stats).is_some(),
+            move |_| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(6)
+                    .min_w(0)
+                    .child(
+                        telemetry("·")
+                            .text_size(11.5)
+                            .text_color(ColorToken::TextMuted),
+                    )
+                    .child(
+                        button(bind(move |r| {
+                            let (files, _, _) = r.get(diff_stats).unwrap_or_default();
+                            if files == 1 {
+                                "1 file".to_owned()
+                            } else {
+                                format!("{files} files")
+                            }
+                        }))
+                        .sm()
+                        .ghost()
+                        .on_press(move |w| {
+                            if w.get(has_files) {
+                                w.update(navigation.jump, |open| *open = !*open);
+                            }
+                        })
+                        .build()
+                        .test_id("panel-diff-jump")
+                        .px(2.0)
+                        .min_h(20.0)
+                        .h(20.0)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(11.5)
+                        .text_color(ColorToken::TextMuted),
+                    )
+                    .child(octoii_ui_core::design::keyed_by(
+                        "panel-diff-stats",
+                        move |r| r.get(diff_stats),
+                        |_, stats| match *stats {
+                            Some((_, added, removed)) => diff_counts(added, removed),
+                            None => el(),
+                        },
+                    ))
+            },
+        ))
+        .child(
+            text(bind(move |r| {
+                if r.get(has_files) {
+                    r.get(selected_label)
+                } else {
+                    String::new()
+                }
+            }))
+            .test_id("panel-diff-selected-file")
+            .text_family(FontFamilyToken::Mono)
+            .text_size(11.5)
+            .text_color(ColorToken::TextMuted)
+            .grow(1.)
+            .min_w(0)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis),
+        )
+        .child(show(
+            move |r| r.with(comments, |list| !list.is_empty()),
+            move |_| {
+                let send_thread = send_thread.clone();
+                button(bind(move |r| {
+                    let count = r.with(comments, Vec::len);
+                    if count == 1 {
+                        "Send 1 comment ↵".to_owned()
+                    } else {
+                        format!("Send {count} comments ↵")
+                    }
+                }))
+                .sm()
+                .ghost()
+                .on_press(move |w| send_diff_comments(w, app, &send_thread, comments))
+                .build()
+                .test_id("panel-diff-send-comments")
+                .px(6.0)
+                .min_h(20.0)
+                .h(20.0)
+                .text_family(FontFamilyToken::Mono)
+                .text_size(11.5)
+                .text_color(ColorToken::Text)
+            },
+        ))
+        .child(
+            popover(PopoverState::new(b, more_open))
+                .test_id("panel-diff-more")
+                .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
+                .style_panel(|style| {
+                    style
+                        .bg(ColorToken::SurfaceElevated)
+                        .border(1.0)
+                        .border_color(HAIRLINE)
+                        .rounded(8.0)
+                        .p(4.0)
+                        .min_w(160.0)
+                })
+                .trigger(
+                    icon_button(icons::ELLIPSIS)
+                        .label("Diff actions")
+                        .size(22)
+                        .build()
+                        .test_id("panel-diff-more-trigger"),
+                )
+                .content(move |_| {
+                    let commit_thread = more_thread.clone();
+                    let revert_thread = more_thread.clone();
+                    col()
+                        .gap(2)
+                        .children([DiffLayout::Unified, DiffLayout::Split].into_iter().map(
+                            |option| {
+                                picker_option(match option {
+                                    DiffLayout::Unified => "Unified diff",
+                                    DiffLayout::Split => "Split diff",
+                                })
+                                .test_id(format!("panel-diff-layout-option-{option}"))
+                                .selected(move |r: &mut ReadCx<'_>| {
+                                    r.get(panel.diff_layout) == option
+                                })
+                                .on_press(move |w| {
+                                    w.set(panel.diff_layout, option);
+                                    w.set(more_open, false);
+                                })
+                            },
+                        ))
+                        .child(
+                            picker_option("Refresh changes")
+                                .test_id("panel-diff-refresh")
+                                .on_press(move |w| {
+                                    queried.refresh(w);
+                                    w.set(more_open, false);
+                                }),
+                        )
+                        .children(workspace.then(|| {
+                            col()
+                                .gap(2)
+                                .child(
+                                    picker_option("Commit…")
+                                        .test_id("panel-diff-commit")
+                                        .disabled(bind(move |r| {
+                                            r.get(busy)
+                                                || panel.change_scope(r, &commit_thread)
+                                                    != DiffScope::Uncommitted
+                                        }))
+                                        .on_press(move |w| {
+                                            w.set(commit_message, String::new());
+                                            w.set(commit_editor, true);
+                                            w.set(more_open, false);
+                                        }),
+                                )
+                                .child(
+                                    picker_option("Revert file…")
+                                        .test_id("panel-diff-revert")
+                                        .disabled(bind(move |r| {
+                                            r.get(busy)
+                                                || panel.change_scope(r, &revert_thread)
+                                                    != DiffScope::Uncommitted
+                                        }))
+                                        .on_press(move |w| {
+                                            w.set(revert_confirmation, true);
+                                            w.set(more_open, false);
+                                        }),
+                                )
+                        }))
+                })
+                .build(b),
+        );
     col()
         .test_id("panel-changes")
         .size(rel(1.0))
@@ -110,45 +423,11 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                 w.set(navigation.jump, true);
             }
         })
-        .child(
-            toolbar()
-                .child(scope)
-                .child(show(
-                    move |r| !r.get(wide) && r.get(has_files),
-                    move |_| {
-                        button("Jump to File")
-                            .sm()
-                            .ghost()
-                            .test_id("panel-diff-jump")
-                            .on_press(move |w| w.set(navigation.jump, true))
-                    },
-                ))
-                .child(
-                    text(bind(move |r| {
-                        if r.get(has_files) {
-                            r.get(selected_label)
-                        } else {
-                            String::new()
-                        }
-                    }))
-                    .test_id("panel-diff-selected-file")
-                    .text_family(FontFamilyToken::Mono)
-                    .text_size(FontSizeToken::Xs)
-                    .grow(1.)
-                    .min_w(0)
-                    .text_overflow(TextOverflow::Ellipsis),
-                )
-                .child(show(
-                    move |r| r.get(wide),
-                    move |b| layout_selector(b, panel),
-                ))
-                .child(
-                    icon_button(icons::REFRESH_CW)
-                        .label("Refresh changes")
-                        .test_id("panel-diff-refresh")
-                        .on_press(move |w| queried.refresh(w)),
-                ),
-        )
+        .child(bar)
+        .child(show(
+            move |r| r.with(comment_target, Option::is_some),
+            move |_| diff_comment_input(app, comment_target, comment_draft, comments),
+        ))
         .child(loaded(queried, "Loading changes…", move |b, diff| {
             diff_body(
                 b,
@@ -163,6 +442,12 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                     wide,
                     navigation,
                     request: queried,
+                    comment_target,
+                    comment_draft,
+                    revert_confirmation,
+                    commit_editor,
+                    commit_message,
+                    busy,
                 },
                 diff.clone(),
             )
@@ -306,27 +591,6 @@ fn file_indices<'a>(
         .filter(move |(_, file)| path.is_none_or(|path| path == file.path))
 }
 
-fn layout_selector(b: &mut BuildCx<'_>, panel: PanelState) -> Segmented<DiffLayout> {
-    let value = b.binding(
-        move |r| Some(r.get(panel.diff_layout)),
-        move |w, layout| {
-            if let Some(layout) = layout {
-                w.set(panel.diff_layout, layout);
-            }
-        },
-    );
-    let choices = b.list_from(
-        [DiffLayout::Unified, DiffLayout::Split]
-            .map(|layout| (layout, Choice::new(layout.to_string()))),
-    );
-    segmented(value, choices)
-        .id("panel-diff-layout")
-        .sm()
-        .configure(|root| root.label("Diff layout"))
-        .style_track(|style| style.p(0).gap(2).border(0).bg(Color::TRANSPARENT))
-        .style_indicator(|style| style.bg(ColorToken::Text.alpha(0.05)).shadow(Shadows::None))
-}
-
 #[ui]
 fn diff_file_label(file: &DiffFile) -> El {
     row()
@@ -365,9 +629,14 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
     let read_thread = thread.clone();
     let scope = b.memo(move |r| panel.change_scope(r, &read_thread));
     let label = b.memo(move |r| scope_label(r.get(scope)).to_owned());
-    let trigger = picker_trigger(None, label, Variant::Ghost)
+    let trigger = ghost_trigger(label)
         .label("Change scope")
-        .a11y_value(label);
+        .a11y_value(label)
+        .px(4.0)
+        .min_h(20.0)
+        .h(20.0)
+        .text_family(FontFamilyToken::Mono)
+        .text_size(11.5);
     popover(PopoverState::new(b, open))
         .test_id("panel-diff-scope")
         .popup(
@@ -375,9 +644,17 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
                 .placement(Placement::BELOW.fit(true))
                 .min_width(160.0),
         )
+        .style_panel(|style| {
+            style
+                .bg(ColorToken::SurfaceElevated)
+                .border(1.0)
+                .border_color(HAIRLINE)
+                .rounded(8.0)
+                .p(4.0)
+        })
         .trigger(trigger)
         .content(move |_| {
-            col().children(
+            col().gap(2).children(
                 [
                     (DiffScope::LastTurn, "last-turn"),
                     (DiffScope::Uncommitted, "uncommitted"),
@@ -410,6 +687,12 @@ struct DiffControls {
     wide: Memo<bool>,
     navigation: TreeNavigation,
     request: Resource<Arc<WorkspaceDiff>>,
+    comment_target: Signal<Option<(String, u64)>>,
+    comment_draft: Signal<String>,
+    revert_confirmation: Signal<bool>,
+    commit_editor: Signal<bool>,
+    commit_message: Signal<String>,
+    busy: Signal<bool>,
 }
 
 fn diff_body(
@@ -425,7 +708,6 @@ fn diff_body(
         selected_label,
         wide,
         navigation,
-        request,
         ..
     } = controls;
     let panel = PanelState::from_context(b);
@@ -519,10 +801,7 @@ fn diff_body(
         move |r| r.get(picked),
         move |w, index, _| {
             let file = &watch_diff.files[*index];
-            w.set_if_changed(
-                selected_label,
-                format!("{} +{} −{}", file.path, file.added, file.removed),
-            );
+            w.set_if_changed(selected_label, format!("· {}", file.path));
             if selectable {
                 let current = w.read(|r| panel.change_path(r, &watch_thread));
                 if current.as_ref() != Some(&file.path) {
@@ -577,9 +856,8 @@ fn diff_body(
         .child(body)
         .child(navigation.drawer(b, "panel-diff-jump-drawer", tree))
         .children(
-            selectable.then(|| {
-                diff_actions(b, app, panel, actions_thread, actions_diff, picked, request)
-            }),
+            selectable
+                .then(|| diff_dialogs(b, app, actions_thread, actions_diff, picked, controls)),
         )
 }
 
@@ -698,8 +976,15 @@ fn diff_file(
             }),
         );
     }
-    let DiffControls { layout, scroll, .. } = controls;
+    let DiffControls {
+        layout,
+        scroll,
+        comment_target,
+        comment_draft,
+        ..
+    } = controls;
     let document = (scope, file.path.clone());
+    let file_path = file.path.clone();
     let text = Arc::new(DiffText::new(diff, file_index));
     let theme = app.appearance.theme;
     col()
@@ -718,6 +1003,7 @@ fn diff_file(
                 let split = ExtentCache::new(b);
                 let text = text.clone();
                 let document = document.clone();
+                let file_path = file_path.clone();
                 keyed(
                     move |r| r.get(layout),
                     move |b, layout| {
@@ -736,7 +1022,11 @@ fn diff_file(
                             &entries,
                             text.clone(),
                             theme,
-                            DiffPresentation::Panel,
+                            DiffPresentation::Panel(CommentContext {
+                                path: file_path.clone(),
+                                target: comment_target,
+                                draft: comment_draft,
+                            }),
                         )
                     },
                 )
@@ -772,8 +1062,18 @@ fn diff_file_inline(
     ))
 }
 
+#[derive(Clone)]
+struct CommentContext {
+    path: String,
+    target: Signal<Option<(String, u64)>>,
+    draft: Signal<String>,
+}
+
+type CommentHandler = Arc<dyn Fn(&mut WriteCx<'_>)>;
+
+#[derive(Clone)]
 enum DiffPresentation {
-    Panel,
+    Panel(CommentContext),
     Inline,
 }
 
@@ -797,8 +1097,8 @@ fn diff_viewport(
             .enumerate()
             .map(|(rank, (key, row))| (key, (rank, row))),
     );
-    let body = match presentation {
-        DiffPresentation::Panel => viewport().test_id("panel-diff-lines").contain_content(),
+    let body = match &presentation {
+        DiffPresentation::Panel { .. } => viewport().test_id("panel-diff-lines").contain_content(),
         DiffPresentation::Inline => {
             let height = extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row));
             col()
@@ -816,13 +1116,14 @@ fn diff_viewport(
             .measure_height(move |_, (rank, _), _| row_height(&extents, *rank)),
         move |b, _, row| {
             let (rank, row) = b.sample(row);
-            match presentation {
-                DiffPresentation::Panel => diff_row(row, rank, &text, theme),
+            match &presentation {
+                DiffPresentation::Panel(comments) => diff_row(b, row, rank, &text, theme, comments),
                 DiffPresentation::Inline => diff_line(
                     theme,
                     &text.lines()[rank],
                     DiffColumn::Unified,
                     text.label(rank),
+                    None,
                 )
                 .min_w(rel(1.0))
                 .test_id(format!("inline-diff-line-{rank}")),
@@ -840,31 +1141,25 @@ enum DiffRow {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum DiffRowKey {
-    Hunk(Arc<str>, usize),
     Numbered { old: Option<u64>, new: Option<u64> },
 }
 
 fn diff_rows(lines: &[DiffLine], layout: DiffLayout) -> Vec<(DiffRowKey, DiffRow)> {
-    let rows = match layout {
-        DiffLayout::Unified => (0..lines.len()).map(DiffRow::Unified).collect(),
+    let rows: Vec<DiffRow> = match layout {
+        DiffLayout::Unified => (0..lines.len())
+            .filter(|&index| lines[index].kind != DiffLineKind::Header)
+            .map(DiffRow::Unified)
+            .collect(),
         DiffLayout::Split => side_by_side_indexed(lines),
     };
-    let mut hunks = HashMap::new();
     rows.into_iter()
         .map(|row| {
             let key = match row {
                 DiffRow::Unified(index) => {
                     let line = &lines[index];
-                    if line.kind == DiffLineKind::Header {
-                        let occurrence = hunks.entry(line.text.as_str()).or_insert(0);
-                        let key = DiffRowKey::Hunk(Arc::from(line.text.as_str()), *occurrence);
-                        *occurrence += 1;
-                        key
-                    } else {
-                        DiffRowKey::Numbered {
-                            old: line.old,
-                            new: line.new,
-                        }
+                    DiffRowKey::Numbered {
+                        old: line.old,
+                        new: line.new,
                     }
                 }
                 DiffRow::Split(old, new) => DiffRowKey::Numbered {
@@ -893,15 +1188,12 @@ fn project_position(
     };
     let exact = rows.iter().find(|(key, _)| key == &anchor);
     let matched = exact.or_else(|| {
-        let DiffRowKey::Numbered { old, new } = anchor else {
-            return None;
-        };
+        let DiffRowKey::Numbered { old, new } = anchor;
         rows.iter().find(|(key, _)| match key {
             DiffRowKey::Numbered {
                 old: row_old,
                 new: row_new,
             } => (old.is_some() && old == *row_old) || (new.is_some() && new == *row_new),
-            DiffRowKey::Hunk(..) => false,
         })
     });
     position.anchor = matched.map(|(key, _)| AnchorState::Row {
@@ -946,7 +1238,6 @@ fn side_by_side_indexed(lines: &[DiffLine]) -> Vec<DiffRow> {
             }
             DiffLineKind::Header => {
                 flush(&mut rows, &mut removed, &mut added);
-                rows.push(DiffRow::Unified(line_idx));
             }
         }
     }
@@ -961,12 +1252,55 @@ enum DiffColumn {
     New,
 }
 
-fn diff_row(line: DiffRow, index: usize, text: &DiffText, theme: Store<ThemeSettings>) -> El {
+fn diff_row(
+    b: &mut BuildCx<'_>,
+    line: DiffRow,
+    index: usize,
+    text: &DiffText,
+    theme: Store<ThemeSettings>,
+    comments: &CommentContext,
+) -> El {
+    let comment_for = move |entry: usize| -> Option<CommentHandler> {
+        let line_ref = &text.lines()[entry];
+        let line_no = line_ref.new.or(line_ref.old)?;
+        let path = comments.path.clone();
+        let target = comments.target;
+        let draft = comments.draft;
+        Some(Arc::new(move |w: &mut WriteCx<'_>| {
+            w.set(draft, String::new());
+            w.set(target, Some((path.clone(), line_no)));
+            w.focus("panel-diff-comment-input");
+        }))
+    };
     let visual = match line {
-        DiffRow::Unified(entry) => diff_cell(Some(entry), DiffColumn::Unified, index, text, theme),
+        DiffRow::Unified(entry) => diff_cell(
+            b,
+            Some(entry),
+            DiffColumn::Unified,
+            index,
+            text,
+            theme,
+            comment_for(entry),
+        ),
         DiffRow::Split(old, new) => diff_split_row(
-            diff_cell(old, DiffColumn::Old, index, text, theme),
-            diff_cell(new, DiffColumn::New, index, text, theme),
+            diff_cell(
+                b,
+                old,
+                DiffColumn::Old,
+                index,
+                text,
+                theme,
+                old.and_then(comment_for),
+            ),
+            diff_cell(
+                b,
+                new,
+                DiffColumn::New,
+                index,
+                text,
+                theme,
+                new.and_then(comment_for),
+            ),
         ),
     };
     visual.min_w(rel(1.0))
@@ -1000,26 +1334,50 @@ fn diff_gutter() -> El {
 }
 
 fn diff_cell(
+    b: &mut BuildCx<'_>,
     entry: Option<usize>,
     column: DiffColumn,
     index: usize,
     text: &DiffText,
     theme: Store<ThemeSettings>,
+    on_comment: Option<CommentHandler>,
 ) -> El {
     let Some(line_idx) = entry else {
         return el().min_w(0).min_h(CODE_ROW_HEIGHT);
     };
     let line = &text.lines()[line_idx];
-    let body = diff_line(theme, line, column, text.label(line_idx));
-    if line.kind == DiffLineKind::Header {
-        return body.test_id(format!("panel-diff-hunk-{index}"));
-    }
+    let body = diff_line(
+        theme,
+        line,
+        column,
+        text.label(line_idx),
+        on_comment.clone(),
+    );
     let side = match column {
         DiffColumn::Unified => "unified",
         DiffColumn::Old => "old",
         DiffColumn::New => "new",
     };
-    body.test_id(format!("panel-diff-line-{side}-{index}"))
+    let cell = body.test_id(format!("panel-diff-line-{side}-{index}"));
+    if let Some(trigger) = on_comment {
+        attach_context_menu(
+            b,
+            format!("diff-line-menu-{side}-{index}"),
+            "Diff line actions",
+            cell,
+            move |_, _| {
+                let trigger = trigger.clone();
+                vec![
+                    ContextMenuAction::new("comment", "Comment on line", move |w| {
+                        trigger(w);
+                    })
+                    .test_id("panel-diff-comment-action"),
+                ]
+            },
+        )
+    } else {
+        cell
+    }
 }
 
 fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
@@ -1035,14 +1393,8 @@ fn diff_line(
     line: &DiffLine,
     column: DiffColumn,
     painted: Rich,
+    on_comment: Option<CommentHandler>,
 ) -> El {
-    if line.kind == DiffLineKind::Header {
-        return source_code(painted, theme)
-            .min_h(CODE_ROW_HEIGHT)
-            .py(3)
-            .px(10)
-            .text_color(ColorToken::TextMuted);
-    }
     let (sign, color) = line_marker(line.kind);
     let numbers = match column {
         DiffColumn::Unified => [Some(line.old), Some(line.new)],
@@ -1050,14 +1402,30 @@ fn diff_line(
         DiffColumn::New => [Some(line.new), None],
     };
     let numbers = numbers.into_iter().flatten().map(|number| {
-        source_code(number.map(|n| n.to_string()).unwrap_or_default(), theme)
+        let label = source_code(number.map(|n| n.to_string()).unwrap_or_default(), theme)
             .w(28)
             .tabular_nums(true)
             .shrink(0.)
             .text_align(TextAlign::End)
             .text_color(ColorToken::TextMuted)
             .select_none()
-            .a11y_hidden()
+            .a11y_hidden();
+        if let Some((trigger, line_no)) = on_comment.clone().zip(number) {
+            button("")
+                .sm()
+                .ghost()
+                .on_press(move |w| trigger(w))
+                .build()
+                .label(format!("Comment on line {line_no}"))
+                .p(0.0)
+                .border(0.0)
+                .min_h(0.0)
+                .bg(Color::TRANSPARENT)
+                .hover(|style| style.bg(ColorToken::Text.alpha(0.06)))
+                .child(label)
+        } else {
+            label
+        }
     });
     let body = diff_line_frame().child(
         diff_gutter().children(numbers).child(
@@ -1082,54 +1450,28 @@ fn diff_line(
     }
 }
 
-fn diff_actions(
+fn diff_dialogs(
     b: &mut BuildCx<'_>,
     app: App,
-    panel: PanelState,
     thread: Arc<str>,
     diff: Arc<WorkspaceDiff>,
     selected: ReadSignal<usize>,
-    query: Resource<Arc<WorkspaceDiff>>,
+    controls: DiffControls,
 ) -> El {
-    let revert_confirmation = b.signal(false);
-    let commit_editor = b.signal(false);
-    let message = b.signal(String::new());
-    let busy = b.signal(false);
+    let DiffControls {
+        request: query,
+        revert_confirmation,
+        commit_editor,
+        commit_message: message,
+        busy,
+        ..
+    } = controls;
     let action_scope = b.scope();
-    let read_thread = thread.clone();
     let revert_thread = thread.clone();
     let commit_thread = thread;
-    let revert_path = diff.clone();
-    let running = move |r: &mut ReadCx<'_>| {
-        r.get(busy) || panel.change_scope(r, &read_thread) != DiffScope::Uncommitted
-    };
+    let revert_path = diff;
     col()
-        .child(
-            toolbar()
-                .border_b(0.)
-                .border_t(1.)
-                .test_id("panel-diff-actions")
-                .child(spacer())
-                .child(
-                    button("Revert")
-                        .sm()
-                        .ghost()
-                        .test_id("panel-diff-revert")
-                        .disabled(bind(running.clone()))
-                        .on_press(move |w| w.set(revert_confirmation, true)),
-                )
-                .child(
-                    button("Commit")
-                        .sm()
-                        .secondary()
-                        .test_id("panel-diff-commit")
-                        .disabled(bind(running))
-                        .on_press(move |w| {
-                            w.set(message, String::new());
-                            w.set(commit_editor, true);
-                        }),
-                ),
-        )
+        .h(0.0)
         .child(
             dialog(DialogState::new(b, revert_confirmation))
                 .test_id("panel-revert-dialog")
@@ -1275,10 +1617,10 @@ mod tests {
             diff_line(Some(3), Some(2), DiffLineKind::Context, "context"),
         ];
         let rows = side_by_side_indexed(&lines);
-        assert!(matches!(&rows[0], DiffRow::Unified(0)));
-        assert!(matches!(&rows[1], DiffRow::Split(Some(1), Some(3))));
-        assert!(matches!(&rows[2], DiffRow::Split(Some(2), None)));
-        assert!(matches!(&rows[3], DiffRow::Split(Some(4), Some(4))));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[0], DiffRow::Split(Some(1), Some(3))));
+        assert!(matches!(&rows[1], DiffRow::Split(Some(2), None)));
+        assert!(matches!(&rows[2], DiffRow::Split(Some(4), Some(4))));
     }
 
     #[test]
@@ -1292,7 +1634,7 @@ mod tests {
         let split = diff_rows(&lines, DiffLayout::Split);
         let before = ExtentPosition {
             anchor: Some(AnchorState::Row {
-                key: unified[2].0.clone(),
+                key: unified[1].0.clone(),
                 offset: 7.0,
             }),
             offset: Vec2::new(12.0, 53.0),
@@ -1301,7 +1643,7 @@ mod tests {
         assert!(
             after.anchor
                 == Some(AnchorState::Row {
-                    key: split[1].0.clone(),
+                    key: split[0].0.clone(),
                     offset: 7.0
                 })
         );

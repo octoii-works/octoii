@@ -308,6 +308,7 @@ fn thread_panel(
                             panel_tab(b, app, &strip_thread, control, sortable, key, tab)
                         })),
                 )
+                .child(spacer())
                 .child(
                     popover(popup)
                         .test_id("panel-new-tab")
@@ -315,7 +316,6 @@ fn thread_panel(
                         .trigger(icon_button(icons::PLUS).label("New tab").build())
                         .content(move |_| opening_menu(app, panel, &menu_thread, open)),
                 )
-                .child(spacer())
                 .child(keyed(
                     move |r| {
                         if r.get(compact) {
@@ -333,21 +333,11 @@ fn thread_panel(
                             .test_id("panel-fill")
                             .on_press(move |w| w.set(app.layout.panel_filled, false))
                             .build(),
-                        _ => icon_button(icons::MAXIMIZE_2)
-                            .label("Fill panel")
+                        _ => icon_button(icons::ARROW_UP_RIGHT)
+                            .label("Zoom panel")
                             .test_id("panel-fill")
                             .on_press(move |w| w.set(app.layout.panel_filled, true))
                             .build(),
-                    },
-                ))
-                .child(show(
-                    move |r| !r.get(compact),
-                    move |_| {
-                        icon_button(icons::PANEL_RIGHT_CLOSE)
-                            .label("Hide panel")
-                            .test_id("panel-hide")
-                            .tooltip("Hide panel (⌘\\)")
-                            .on_press(move |w| close_panel(w, app))
                     },
                 )),
         )
@@ -454,12 +444,22 @@ fn panel_tab(
         .px(6)
         .py(0)
         .shrink(0.)
-        .min_h(26)
+        .h(HEADER_HEIGHT)
+        .min_h(HEADER_HEIGHT)
         .rounded(0)
+        .bg(Color::TRANSPARENT)
+        .text_color(ColorToken::TextMuted)
+        .border(0)
+        .border_b(1.5)
+        .border_color(Color::TRANSPARENT)
         .group("tab")
         .test_id(format!("panel-tab-{key}"))
+        .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
         .when(State::SELECTED, |style| {
-            style.bg(ColorToken::Text.alpha(0.012))
+            style
+                .bg(Color::TRANSPARENT)
+                .text_color(ColorToken::Text)
+                .border_color(ColorToken::Text)
         })
         .on_key(move |w, key| {
             if key.key == Key::Delete {
@@ -471,18 +471,11 @@ fn panel_tab(
         .child(
             icon_button(icons::X)
                 .label("Close tab")
-                .size(22)
+                .size(20)
                 .opacity(0.0)
                 .build()
                 .tab_index(-1)
                 .group_hover("tab", |style| style.opacity(1.0))
-                .style_with(move |r, style| {
-                    if control.is_selected(r, &close_visible) {
-                        style.opacity(1.0)
-                    } else {
-                        style
-                    }
-                })
                 .when(When::Touch, |style| style.opacity(1.0))
                 .test_id(format!("panel-close-{key}"))
                 .label(bind(move |r| {
@@ -491,6 +484,7 @@ fn panel_tab(
                 }))
                 .on_press(move |w| close_tab(w, app, panel, &owner, &close)),
         );
+    let _ = close_visible;
     sortable.item(b, control.tab(tab_root, key.clone()), key)
 }
 

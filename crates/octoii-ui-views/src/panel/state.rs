@@ -188,6 +188,14 @@ impl PanelState {
         });
     }
 
+    pub(crate) fn clear_file(self, w: &mut WriteCx<'_>, thread: &str) {
+        self.mutate(w, thread, |tabs| {
+            let path_cleared = tabs.file.take().is_some();
+            let anchor_cleared = tabs.anchors.remove(&TabKey::Files).is_some();
+            path_cleared || anchor_cleared
+        });
+    }
+
     pub(crate) fn browser_url(self, r: &mut ReadCx<'_>, thread: &str) -> Option<String> {
         self.read(r, thread, |tabs| {
             tabs.and_then(|tabs| tabs.browser_url.clone())
@@ -540,6 +548,15 @@ pub(crate) fn close_tab(
     });
     if let TabKey::View(id) = key {
         set_visibility(w, app, thread, id, ViewVisibility::Closed);
+    }
+    let empty_after_close = w.read(|r| tabs(app, panel, r, thread).is_empty());
+    if empty_after_close {
+        if w.get(app.layout.current).as_deref() == Some(thread) {
+            w.set(app.layout.panel_open, false);
+            w.set(app.layout.panel_filled, false);
+            w.request_command_after_commit("workbench.focus-conversation");
+        }
+        return;
     }
     if active.as_ref() == Some(key) {
         let neighbor = all

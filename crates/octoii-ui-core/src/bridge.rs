@@ -1,15 +1,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map},
     ops::Bound::{Excluded, Unbounded},
+    path::PathBuf,
     sync::Arc,
 };
 
 use octara::prelude::*;
+use octoii_client::{
+    RuntimeHandle,
+    ipc::DaemonStatus,
+    reactive::{CatalogProjection, Projection, ThreadProjection},
+    workspace::WorkspaceDiff,
+};
 use octoii_core::{
     agent::{AgentPhase, ThreadEvent, WatchRecord},
     catalog::{ThreadStatus, ThreadSummary, WorkspaceSpec},
+    llm::Usage,
     schema::WatchId,
 };
+
+use crate::App;
 
 #[derive(Clone)]
 pub struct SharedWatches(pub Arc<BTreeMap<WatchId, WatchRecord>>);
@@ -19,11 +29,6 @@ impl PartialEq for SharedWatches {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-use octoii_client::{
-    RuntimeHandle,
-    ipc::DaemonStatus,
-    reactive::{CatalogProjection, Projection, ThreadProjection},
-};
 
 pub type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
 
@@ -31,6 +36,7 @@ pub type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
 pub enum Attention {
     Running,
     NeedsYou,
+    Failed,
     Settled,
 }
 
@@ -52,6 +58,15 @@ impl Attention {
             })
         {
             Self::Running
+        } else if status == Some(ThreadStatus::Failed)
+            || projected.is_some_and(|thread| {
+                matches!(
+                    thread.events.values().last().map(|event| event.as_ref()),
+                    Some(octoii_core::agent::ThreadEvent::TurnFailed { .. })
+                )
+            })
+        {
+            Self::Failed
         } else {
             Self::Settled
         }
@@ -61,6 +76,7 @@ impl Attention {
         match self {
             Self::Running => "Running",
             Self::NeedsYou => "Needs You",
+            Self::Failed => "Failed",
             Self::Settled => "Settled",
         }
     }
@@ -399,4 +415,126 @@ fn counted_parent(summary: &ThreadSummary) -> Option<&String> {
     } else {
         summary.parent_thread_id.as_ref()
     }
+}
+
+pub fn change_counts(diff: &WorkspaceDiff) -> (usize, u64, u64) {
+    let (added, removed) = diff
+        .files
+        .iter()
+        .fold((0u64, 0u64), |(added, removed), file| {
+            (
+                added.saturating_add(file.added),
+                removed.saturating_add(file.removed),
+            )
+        });
+    (diff.files.len(), added, removed)
+}
+
+pub fn changed_files(files: usize) -> String {
+    if files == 1 {
+        "1 changed file".to_owned()
+    } else {
+        format!("{files} changed files")
+    }
+}
+
+pub fn host_name(r: &mut ReadCx<'_>, app: App, workspace: &WorkspaceSpec) -> String {
+    let local = app.local_device(r);
+    let Some((host, _)) = workspace.select_checkout(local) else {
+        return "No ready checkout".into();
+    };
+    if host == local {
+        return "This device".into();
+    }
+    r.with(app.data.catalog, |catalog| {
+        catalog
+            .devices
+            .values()
+            .find(|device| device.id == host)
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| "Remote device".into())
+    })
+}
+
+pub fn workspace_root(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<String> {
+    r.with(app.workspace_info, |workspaces| {
+        workspaces.get(thread)?.root.clone()
+    })
+}
+
+pub fn local_workspace_path(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<PathBuf> {
+    let workspace = app.data.workspace(r, thread)?;
+    let checkout = workspace.checkout(app.local_device(r))?;
+    let root = workspace_root(r, app, thread).unwrap_or_else(|| checkout.root_path.clone());
+    Some(PathBuf::from(root))
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Spending {
+    pub context: Option<u64>,
+    pub usage: Usage,
+    pub partial: bool,
+}
+
+#[derive(Default)]
+pub struct SpendingCache {
+    source: Option<SharedEvents>,
+    total: Option<Usage>,
+    latest_context: Option<(u64, u64)>,
+}
+
+impl SpendingCache {
+    pub fn update(&mut self, thread: &ThreadProjection) -> Option<Spending> {
+        let events = SharedEvents::from(thread);
+        if let Some(changes) = events.changes_since(self.source.as_ref()) {
+            let range = match changes {
+                EventChanges::Append(range) => range,
+                EventChanges::Reset(range) => {
+                    self.total = None;
+                    self.latest_context = None;
+                    range
+                }
+            };
+            for (&seq, event) in range {
+                let ThreadEvent::AssistantTurn(reply) = event.as_ref() else {
+                    continue;
+                };
+                let usage = reply.usage;
+                self.latest_context =
+                    Some((seq, reply.context_tokens.unwrap_or(usage.input_tokens)));
+                let total = self.total.get_or_insert(Usage {
+                    cost_nanodollars: Some(0),
+                    ..Usage::default()
+                });
+                total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+                total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+                total.cached_tokens = total.cached_tokens.saturating_add(usage.cached_tokens);
+                total.cost_nanodollars = total
+                    .cost_nanodollars
+                    .zip(usage.cost_nanodollars)
+                    .map(|(left, right)| left.saturating_add(right));
+            }
+            self.source = Some(events);
+        }
+        Some(Spending {
+            context: self
+                .latest_context
+                .and_then(|(seq, context)| (seq >= thread.active_window_start).then_some(context)),
+            usage: self.total?,
+            partial: thread.history_before.is_some(),
+        })
+    }
+}
+
+pub fn token_count(tokens: u64) -> String {
+    let (scale, suffix, precision) = match tokens {
+        0..=999 => return tokens.to_string(),
+        1_000..=999_999 => (1_000.0, 'K', 1),
+        _ => (1_000_000.0, 'M', 2),
+    };
+    let scaled = format!("{:.*}", precision, tokens as f64 / scale);
+    format!(
+        "{}{suffix}",
+        scaled.trim_end_matches('0').trim_end_matches('.')
+    )
 }

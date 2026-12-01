@@ -21,6 +21,9 @@ pub(super) struct SectionSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Control {
     AppearanceMode,
+    WindowTransparency,
+    TranscriptDensity,
+    CopyOnSelect,
     Font,
     UiFontSize,
     ContentFontSize,
@@ -84,6 +87,27 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
                 "Appearance mode",
                 &["light mode", "dark mode", "system theme"],
                 "Follow your system or choose Light or Dark",
+            ),
+            Setting::new(
+                WindowTransparency,
+                "setting-window-transparency",
+                "Window transparency",
+                &["vibrancy", "translucent", "glass"],
+                "Use a unified translucent backing across the window",
+            ),
+            Setting::new(
+                TranscriptDensity,
+                "setting-transcript-density",
+                "Transcript density",
+                &["comfortable", "compact", "spacing", "density"],
+                "Choose Comfortable or Compact reading density",
+            ),
+            Setting::new(
+                CopyOnSelect,
+                "setting-copy-on-select",
+                "Copy on select",
+                &["selection", "clipboard", "auto copy"],
+                "Automatically copy selected transcript text",
             ),
             Setting::new(
                 Font,

@@ -2,7 +2,6 @@
 
 mod approval;
 mod composer;
-mod details;
 mod palette;
 mod selection;
 mod shell;
@@ -35,11 +34,16 @@ pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefi
 }
 
 fn window_options(settings: &ThemeSettings) -> WindowOptions {
+    let material = if settings.window_transparency {
+        WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+    } else {
+        WindowMaterial::Opaque
+    };
     let mut window = WindowOptions {
         presentation: WindowPresentation {
             title: "Octoii".into(),
             theme: settings.theme(settings.appearance.scheme(ColorScheme::Light)),
-            material: WindowMaterial::Opaque,
+            material,
             ..WindowPresentation::default()
         },
         titlebar: TitlebarStyle::HiddenInset {
@@ -76,5 +80,12 @@ mod tests {
         let dark = window_options(&settings);
         assert_eq!(dark.presentation.material, WindowMaterial::Opaque);
         assert_eq!(dark.presentation.theme.scheme, ColorScheme::Dark);
+
+        settings.window_transparency = true;
+        let vibrant = window_options(&settings);
+        assert_eq!(
+            vibrant.presentation.material,
+            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+        );
     }
 }

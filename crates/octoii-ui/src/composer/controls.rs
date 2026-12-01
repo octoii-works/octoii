@@ -3,23 +3,23 @@ use std::sync::Arc;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant, PopupOptions, combobox,
+    ListboxState, PopupOptions, combobox,
     headless::{Choice, ComboboxState, SelectionModel},
-    icon_button, popover,
+    icon_button, popover, select,
 };
 use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
 use crate::{
-    App,
+    App, bridge,
     design::{
         controls::nav_row,
         keyed_by,
-        popups::{choice_details, picker_option},
-        surface::picker_trigger,
+        popups::{choice_checked, choice_details, style_combobox_popover, style_select_popover},
+        surface::ghost_trigger,
         tokens::{RADIUS_SM, SPACE_2},
+        workbench::HAIRLINE,
     },
-    details,
 };
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
     utility::{BELT_HEIGHT, belt_control},
 };
 
-pub(super) const MODEL_MAX_WIDTH: f32 = 196.0;
+pub(super) const MODEL_MAX_WIDTH: f32 = 180.0;
 
 fn provider_label(id: &str) -> &str {
     match id {
@@ -99,29 +99,36 @@ pub(super) fn model_picker(
         move |w, choice| w.set(model, choice.unwrap_or_default()),
     );
     let selection = SelectionModel::single(b, selected);
-    combobox(ComboboxState::new(b, choices, selection))
-        .test_id("composer-model")
-        .label("Model")
-        .placeholder("Search models…")
-        .popup(
-            PopupOptions::default()
-                .width(400.0)
-                .placement(Placement::ABOVE.align(Align::Start).fit(true)),
-        )
-        .style_panel(|panel| panel.max_h(310.0))
-        .virtualized(VirtualOptions::default())
-        .trigger(move |_| {
-            match size {
-                ControlSize::Label => picker_trigger(None, label, ButtonVariant::Ghost)
-                    .text_family(FontFamilyToken::Mono)
-                    .max_w(MODEL_MAX_WIDTH),
-                ControlSize::Icon => compact_trigger(icons::CPU),
-            }
-            .tooltip("Model for the next turn")
-            .a11y_value(label)
-        })
-        .render(choice_details(selected))
-        .into_view()
+    style_combobox_popover(
+        combobox(ComboboxState::new(b, choices, selection))
+            .test_id("composer-model")
+            .label("Model")
+            .placeholder("Search models…")
+            .popup(
+                PopupOptions::default()
+                    .width(400.0)
+                    .placement(Placement::ABOVE.align(Align::End).fit(true)),
+            )
+            .style_panel(|panel| panel.max_h(310.0))
+            .virtualized(VirtualOptions::default())
+            .trigger(move |_| {
+                match size {
+                    ControlSize::Label => ghost_trigger(label)
+                        .h(28.0)
+                        .min_h(0.0)
+                        .px(4.0)
+                        .text_size(11.5)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_color(ColorToken::TextMuted)
+                        .max_w(MODEL_MAX_WIDTH),
+                    ControlSize::Icon => compact_trigger(icons::CPU),
+                }
+                .tooltip("Model for the next turn")
+                .a11y_value(label)
+            })
+            .render(choice_details(selected)),
+    )
+    .into_view()
 }
 
 pub(super) fn effort_selection(
@@ -141,7 +148,7 @@ pub(super) fn effort_caption(
     b: &mut BuildCx<'_>,
     effort: ReadSignal<Option<ReasoningEffort>>,
 ) -> ReadSignal<String> {
-    b.memo(move |r| r.get(effort).map_or("Effort", effort_label).to_owned())
+    b.memo(move |r| r.get(effort).map_or("auto", effort_short_label).to_owned())
 }
 
 pub(super) fn effort_picker(
@@ -152,46 +159,54 @@ pub(super) fn effort_picker(
     label: ReadSignal<String>,
     size: ControlSize,
 ) -> El {
-    let open = b.signal(false);
     let hint = "Reasoning effort for the default model";
-    let brain = icon(icons::BRAIN.into())
-        .size(12.0)
-        .shrink(0.0)
-        .text_color(ColorToken::TextMuted)
-        .a11y_hidden();
-    let trigger = match size {
-        ControlSize::Label => picker_trigger(Some(brain), label, ButtonVariant::Ghost),
-        ControlSize::Icon => compact_trigger(icons::BRAIN),
-    };
-    popover(octara_kit::PopoverState::controlled(open.into()))
+    let choices = b.list_from(
+        [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ]
+        .map(|option| (effort_key(option), Choice::new(effort_label(option)))),
+    );
+    let selected = b.binding(
+        move |r| r.get(effort).map(effort_key),
+        move |w, choice: Option<&'static str>| {
+            if let Some(option) = choice.and_then(effort_from_key) {
+                let model = w.get(model);
+                app.set_effort(w, model, option);
+            }
+        },
+    );
+    style_select_popover(
+        select(ListboxState::new(
+            b,
+            choices,
+            SelectionModel::Single(selected),
+        ))
         .test_id("composer-effort")
-        .placement(Placement::ABOVE.fit(true))
-        .trigger(trigger.label(hint).tooltip(hint).a11y_value(label))
-        .content(move |_| {
-            col().children(
-                [
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                    ReasoningEffort::Max,
-                ]
-                .into_iter()
-                .map(|option| {
-                    picker_option(effort_label(option))
-                        .test_id(format!(
-                            "composer-effort-{}",
-                            effort_label(option).to_lowercase()
-                        ))
-                        .selected(move |r: &mut ReadCx<'_>| r.get(effort) == Some(option))
-                        .on_press(move |w| {
-                            let model = w.get(model);
-                            app.set_effort(w, model, option);
-                            w.set(open, false);
-                        })
-                }),
-            )
+        .label(hint)
+        .popup(
+            PopupOptions::default()
+                .width(148.0)
+                .placement(Placement::ABOVE.align(Align::End).fit(true)),
+        )
+        .trigger(move |_| {
+            let trigger = match size {
+                ControlSize::Label => ghost_trigger(label)
+                    .h(28.0)
+                    .min_h(0.0)
+                    .px(4.0)
+                    .text_size(11.5)
+                    .text_family(FontFamilyToken::Mono)
+                    .text_color(ColorToken::TextMuted),
+                ControlSize::Icon => compact_trigger(icons::BRAIN),
+            };
+            trigger.tooltip(hint).a11y_value(label)
         })
-        .build(b)
+        .render(choice_checked(selected)),
+    )
+    .build(b)
 }
 
 fn compact_trigger(glyph: icons::LucideIcon) -> El {
@@ -201,6 +216,43 @@ fn compact_trigger(glyph: icons::LucideIcon) -> El {
         .shrink(0.0)
         .rounded(RADIUS_SM)
         .text_color(ColorToken::TextMuted)
+}
+
+fn effort_key(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "none",
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
+}
+
+fn effort_from_key(key: &str) -> Option<ReasoningEffort> {
+    match key {
+        "none" => Some(ReasoningEffort::None),
+        "minimal" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" => Some(ReasoningEffort::Xhigh),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+fn effort_short_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "none",
+        ReasoningEffort::Minimal => "min",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "med",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
 }
 
 fn effort_label(effort: ReasoningEffort) -> &'static str {
@@ -216,42 +268,67 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
 }
 
 pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
-    let open = b.signal(false);
-    let label = b.memo(move |r| mode_label(r.get(mode)).to_owned());
-    let shield = icon(icons::SHIELD.into())
-        .size(11.5)
-        .shrink(0.0)
-        .a11y_hidden();
-    let trigger = belt_control(picker_trigger(Some(shield), label, ButtonVariant::Ghost))
-        .px(5.0)
-        .text_size(11.5)
-        .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
-        .label("Permission mode")
-        .tooltip("Permission mode")
-        .a11y_value(label);
-    popover(octara_kit::PopoverState::controlled(open.into()))
+    let label = b.memo(move |r| mode_short_label(r.get(mode)).to_owned());
+    let choices = b.list_from(
+        [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
+            .map(|option| (mode_key(option), Choice::new(mode_label(option)))),
+    );
+    let selected = b.binding(
+        move |r| Some(mode_key(r.get(mode))),
+        move |w, choice: Option<&'static str>| {
+            if let Some(option) = choice.and_then(mode_from_key) {
+                w.set(mode, option);
+            }
+        },
+    );
+    style_select_popover(
+        select(ListboxState::new(
+            b,
+            choices,
+            SelectionModel::Single(selected),
+        ))
         .test_id("composer-mode")
-        .placement(Placement::ABOVE.fit(true))
-        .trigger(trigger)
-        .content(move |_| {
-            col().children(
-                [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
-                    .into_iter()
-                    .map(|option| {
-                        picker_option(mode_label(option))
-                            .test_id(format!(
-                                "composer-mode-{}",
-                                mode_label(option).to_ascii_lowercase()
-                            ))
-                            .selected(move |r: &mut ReadCx<'_>| r.get(mode) == option)
-                            .on_press(move |w| {
-                                w.set(mode, option);
-                                w.set(open, false);
-                            })
-                    }),
-            )
+        .label("Permission mode")
+        .popup(
+            PopupOptions::default()
+                .width(148.0)
+                .placement(Placement::ABOVE.align(Align::End).fit(true)),
+        )
+        .trigger(move |_| {
+            belt_control(ghost_trigger(label))
+                .px(2.0)
+                .text_size(11.0)
+                .text_family(FontFamilyToken::Mono)
+                .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
+                .tooltip("Permission mode")
+                .a11y_value(label)
         })
-        .build(b)
+        .render(choice_checked(selected)),
+    )
+    .build(b)
+}
+
+fn mode_key(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Default => "default",
+        Mode::Auto => "auto",
+        Mode::FullAccess => "full",
+        Mode::Plan => "plan",
+    }
+}
+
+fn mode_from_key(key: &str) -> Option<Mode> {
+    match key {
+        "default" => Some(Mode::Default),
+        "auto" => Some(Mode::Auto),
+        "full" => Some(Mode::FullAccess),
+        "plan" => Some(Mode::Plan),
+        _ => None,
+    }
+}
+
+fn mode_short_label(mode: Mode) -> &'static str {
+    mode_key(mode)
 }
 
 fn mode_tone(mode: Mode) -> ColorToken {
@@ -294,73 +371,60 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
         move |w, choice| w.set(app.composer.workspace, choice.filter(|id| !id.is_empty())),
     );
     let selection = SelectionModel::single(b, selected);
-    combobox(ComboboxState::new(b, choices, selection))
-        .test_id("new-thread-workspace")
-        .label("Project or workspace")
-        .placeholder("Search workspaces…")
-        .popup(PopupOptions::default().width(320.0))
-        .trigger(move |label| {
-            let folder = icon(icons::FOLDER.into())
-                .size(12.5)
-                .shrink(0.0)
-                .text_color(ColorToken::TextMuted)
-                .a11y_hidden();
-            picker_trigger(Some(folder), label, ButtonVariant::Ghost)
-                .max_w(320.0)
-                .px(SPACE_2)
-                .text_size(12.5)
-        })
-        .render(choice_details(selected))
-        .build(b)
-        .into_view()
+    style_combobox_popover(
+        combobox(ComboboxState::new(b, choices, selection))
+            .test_id("new-thread-workspace")
+            .label("Project or workspace")
+            .placeholder("Search workspaces…")
+            .popup(PopupOptions::default().width(320.0))
+            .trigger(move |label| {
+                ghost_trigger(label)
+                    .max_w(320.0)
+                    .px(SPACE_2)
+                    .text_size(12.5)
+                    .text_color(ColorToken::TextMuted)
+            })
+            .render(choice_details(selected)),
+    )
+    .build(b)
+    .into_view()
 }
 
-pub(super) fn environment(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn branch_status(b: &mut BuildCx<'_>, app: App) -> El {
     let info = b.memo(move |r| {
         let thread = r.get(app.layout.current)?;
         let workspace = app.data.workspace(r, &thread)?;
         let this_device = app.local_device(r);
         let (host_device, _) = workspace.select_checkout(this_device)?;
         let local = host_device == this_device;
-        let (branch, worktree) = r.with(app.workspace_info, |workspaces| {
-            workspaces
-                .get(&thread)
-                .map(|diff| (diff.branch.clone(), diff.worktree))
-                .unwrap_or_default()
+        let branch = r.with(app.workspace_info, |workspaces| {
+            workspaces.get(&thread).and_then(|diff| diff.branch.clone())
         });
-        let environment = if !local {
-            "Remote"
-        } else if worktree {
-            "Worktree"
-        } else {
-            "Local"
-        };
-        let host = (!local).then(|| details::host_name(r, app, &workspace));
-        Some((thread, environment, branch, host))
+        let host = (!local).then(|| bridge::host_name(r, app, &workspace));
+        Some((thread, branch, host))
     });
     el().min_w(0.0).child(keyed_by(
         "workspace-environment",
         move |r| r.get(info),
         move |b, info| {
-            let Some((thread, environment, branch, host)) = info else {
+            let Some((thread, branch, host)) = info else {
                 return el();
             };
             row()
                 .test_id("composer-environment")
                 .align(AlignItems::Center)
-                .gap(6.0)
-                .px(2.0)
+                .gap(5.0)
                 .min_w(0.0)
-                .text_size(11.5)
                 .h(BELT_HEIGHT)
-                .text_color(ColorToken::TextMuted.alpha(0.85))
-                .child(environment_picker(b, app, environment))
-                .child(branch_picker(b, app, thread, branch.as_deref()))
                 .children(host.as_ref().map(|host| {
-                    text(host)
+                    text(format!("{host} ·"))
+                        .text_size(11.0)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_color(ColorToken::TextMuted)
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis)
                 }))
+                .child(branch_picker(b, app, thread, branch.as_deref()))
         },
     ))
 }
@@ -372,70 +436,28 @@ fn toolbar_popup() -> PopupOptions {
         .max_height(240.0)
 }
 
-fn environment_picker(b: &mut BuildCx<'_>, app: App, environment: &'static str) -> El {
-    let open = b.signal(false);
-    popover(octara_kit::PopoverState::controlled(open.into()))
-        .test_id("composer-hosts")
-        .popup(toolbar_popup())
-        .trigger(
-            belt_control(picker_trigger(
-                Some(icon(icons::MONITOR.into()).size(12.0).a11y_hidden()),
-                environment,
-                ButtonVariant::Ghost,
-            ))
-            .text_size(11.5)
-            .label("New thread in workspace"),
-        )
-        .content(move |b| {
-            let choices = b.derive_list(move |r| {
-                let local = app.local_device(r);
-                r.with(app.data.catalog, |catalog| {
-                    catalog
-                        .workspaces
-                        .values()
-                        .filter_map(|workspace| {
-                            let (host, _) = workspace.select_checkout(local)?;
-                            let location = if host == local { "Local" } else { "Remote" };
-                            Some((
-                                workspace.id.clone(),
-                                format!("{} · {location}", workspace.name),
-                            ))
-                        })
-                        .collect()
-                })
-            });
-            col()
-                .overflow_y(Overflow::Scroll)
-                .child(each(choices, move |_, id, label| {
-                    let id = id.clone();
-                    nav_row(text(move |r: &mut ReadCx<'_>| {
-                        r.try_get(label).unwrap_or_default()
-                    }))
-                    .on_press(move |w| {
-                        w.set(open, false);
-                        app.begin_new_in(w, id.clone());
-                    })
-                }))
-        })
-        .build(b)
-}
-
 fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&str>) -> El {
     let open = b.signal(false);
     let thread = thread.to_owned();
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-branches")
         .popup(toolbar_popup())
+        .style_panel(|style| {
+            style
+                .bg(ColorToken::SurfaceElevated)
+                .border(1.0)
+                .border_color(HAIRLINE)
+                .rounded(8.0)
+                .p(4.0)
+        })
         .trigger(
-            belt_control(picker_trigger(
-                Some(icon(icons::GIT_BRANCH.into()).size(12.0).a11y_hidden()),
-                branch.unwrap_or("Branch").to_owned(),
-                ButtonVariant::Ghost,
-            ))
-            .text_size(11.5)
-            .text_family(FontFamilyToken::Mono)
-            .max_w(140.0)
-            .label("Switch branch"),
+            belt_control(ghost_trigger(branch.unwrap_or("branch").to_owned()))
+                .px(0.0)
+                .text_size(11.0)
+                .text_family(FontFamilyToken::Mono)
+                .text_color(ColorToken::TextMuted)
+                .max_w(160.0)
+                .label("Switch branch"),
         )
         .content(move |b| {
             let branches = b.signal(None::<Vec<String>>);

@@ -11,7 +11,7 @@ use crate::{
         controls::quiet_text,
         surface::hairline_divider,
         tokens::{CONTROL_SM, SPACE_1, SPACE_2},
-        workbench::{ActionGlyph, HAIRLINE, telemetry},
+        workbench::{ActionGlyph, telemetry},
     },
 };
 
@@ -19,14 +19,13 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .test_id("sidebar-footer")
         .shrink(0.0)
+        .pt(SPACE_1)
         .child(undo(app))
         .child(
             row()
                 .test_id("sidebar-footer-controls")
                 .shrink(0.0)
                 .align(AlignItems::Center)
-                .border_t(1.0)
-                .border_color(HAIRLINE)
                 .gap(SPACE_1)
                 .px(SPACE_2)
                 .h(32.0)
@@ -50,10 +49,13 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
                         .test_id("sidebar-commands")
                         .on_press(|w| w.request_command("octoii.commands"))
                         .child(
-                            telemetry("⌘K")
-                                .text_size(11.0)
+                            row()
+                                .align(AlignItems::Center)
+                                .gap(1.5)
+                                .a11y_hidden()
                                 .text_color(ColorToken::TextMuted)
-                                .a11y_hidden(),
+                                .child(icon(icons::COMMAND.into()).size(11.0))
+                                .child(telemetry("K").text_size(11.0)),
                         ),
                 ),
         )

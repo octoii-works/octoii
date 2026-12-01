@@ -265,6 +265,7 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                     .label("Web address")
                     .placeholder("Enter an address")
                     .text_family(FontFamilyToken::Mono)
+                    .text_size(12.0)
                     .grow(1.)
                     .min_w(0)
                     .submit_on_enter()
@@ -285,6 +286,16 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                             .err()
                             .map(str::to_owned);
                         w.set_if_changed(validation, error);
+                    })
+                    .build()
+                    .border(0.0)
+                    .bg(Color::TRANSPARENT)
+                    .rounded(6.0)
+                    .when(State::FOCUS_WITHIN, |style| {
+                        style
+                            .bg(ColorToken::Text.alpha(0.05))
+                            .ring(1.0)
+                            .ring_color(ColorToken::Focus.alpha(0.45))
                     }),
                 icon_button(icons::EXTERNAL_LINK)
                     .label("Open in system browser")
@@ -295,7 +306,6 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                             app.report(w, error);
                         }
                     }),
-                close_button(&owner),
             )),
         )
         .child(separator().bg(HAIRLINE))

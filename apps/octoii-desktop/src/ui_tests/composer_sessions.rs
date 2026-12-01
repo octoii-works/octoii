@@ -398,12 +398,20 @@ async fn conversation_rewind_recovers_a_prompt_only_into_an_empty_draft() {
         let reader = ReadProfile::open(&profile).await.unwrap();
         let checkpoints = reader.thread_checkpoints(&thread).await.unwrap();
         let turn = *checkpoints.last().unwrap();
-        let rewind = format!("rewind-turn-{turn}");
+        let message_id = format!("user-message-{turn}");
+        let trigger_rewind = |ui: &mut Ui| {
+            let target = ui.node(&message_id).target;
+            ui.act(
+                target,
+                AgentAction::Accessibility {
+                    action: A11yAction::ShowContextMenu,
+                },
+            );
+        };
         let current_draft = "Keep the new draft";
         ui.replace_text("composer", current_draft);
-        ui.press(&rewind);
-        assert!(!ui.node("rewind-files").interactive);
-        assert!(!ui.node("rewind-conversation-and-files").interactive);
+        trigger_rewind(&mut ui);
+        ui.wait_for_node("rewind-conversation").await;
         ui.press("rewind-conversation");
         ui.wait_for("the checkpoint is restored", |tree| {
             has_text(tree, &format!("Restored checkpoint before turn {turn}"))
@@ -416,7 +424,8 @@ async fn conversation_rewind_recovers_a_prompt_only_into_an_empty_draft() {
         );
 
         ui.replace_text("composer", "");
-        ui.press(&rewind);
+        trigger_rewind(&mut ui);
+        ui.wait_for_node("rewind-conversation").await;
         ui.press("rewind-conversation");
         ui.command("octoii.focus");
         ui.wait_for("the prior prompt is recovered", |tree| {

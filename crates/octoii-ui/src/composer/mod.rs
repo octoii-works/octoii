@@ -3,12 +3,10 @@
 mod attachments;
 mod carets;
 mod controls;
-mod rewind;
 mod toolbar;
 mod utility;
 
 pub use carets::EditorSelections;
-pub(crate) use rewind::rewind_menu;
 mod queue;
 
 use std::sync::Arc;
@@ -29,15 +27,16 @@ use crate::{
     design::{
         keyed_by,
         tokens::{
-            NEW_THREAD_MAX_WIDTH, RADIUS_SM, READING_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-            SPACE_6,
+            NEW_THREAD_MAX_WIDTH, RADIUS_SM, READING_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_4, SPACE_6,
         },
-        workbench::Border,
     },
 };
 
 use self::{
-    attachments::{attach_dropped, attach_pasted, completion_editor, draft_chips, new_file_chips},
+    attachments::{
+        attach_button, attach_dropped, attach_pasted, completion_editor, draft_chips,
+        new_file_chips,
+    },
     controls::{mode_picker, project_picker},
 };
 
@@ -164,7 +163,7 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
                         .child(
                             row()
                                 .align(AlignItems::Center)
-                                .px(SPACE_1)
+                                .px(0.0)
                                 .h(utility::BELT_HEIGHT)
                                 .child(show(
                                     move |r| r.get(app.composer.new_thread.sending),
@@ -279,22 +278,31 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
             }
         })
         .child(chips)
-        .child(editor)
-        .child(toolbar::toolbar(b, app, draft, model, controls, panel))
+        .child(
+            row()
+                .w(rel(1.0))
+                .min_w(0.0)
+                .align(AlignItems::End)
+                .gap(SPACE_1)
+                .child(attach_button(b, app, draft))
+                .child(editor)
+                .child(toolbar::inline_controls(
+                    b, app, draft, model, controls, panel,
+                )),
+        )
 }
 
 #[ui]
 fn editor_surface() -> El {
-    Border::Hairline
-        .apply(col())
+    col()
         .test_id("composer-card")
         .rounded(RADIUS_SM)
-        .min_h(76.0)
-        .pl(14.0)
-        .pr(SPACE_3)
-        .pt(11.0)
-        .pb(9.0)
-        .gap(SPACE_2)
+        .bg(ColorToken::Text.alpha(0.035))
+        .focus_within(|style| style.bg(ColorToken::Text.alpha(0.05)))
+        .min_h(36.0)
+        .px(SPACE_2)
+        .py(4.0)
+        .gap(SPACE_1)
 }
 
 #[derive(Clone, Copy)]
@@ -336,16 +344,17 @@ fn editor(
                 _ => "Ask anything",
             })
         })
-        .w(rel(1.0))
+        .grow(1.0)
+        .basis(0.0)
         .min_w(0.0)
-        .px(2.0)
-        .py(2.0)
-        .text_size(14.0)
-        .line_height(LineHeight::Len(px(21.0)))
-        .rows(1, 8)
+        .px(4.0)
+        .py(4.0)
+        .text_size(13.5)
+        .line_height(LineHeight::Len(px(20.0)))
+        .rows(1, 6)
         .style_with(move |r, style| {
             if inline_question.is_some_and(|open| r.get(open)) {
-                style.max_h(3.0 * 21.0 + 4.0)
+                style.max_h(3.0 * 20.0 + 8.0)
             } else {
                 style
             }

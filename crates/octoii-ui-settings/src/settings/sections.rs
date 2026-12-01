@@ -20,10 +20,10 @@ use octoii_core::catalog::{
 use octoii_ui_core::{
     App, LaunchAgentAction,
     design::{
-        controls::{compact_setting_row, setting_list, setting_row},
-        popups::choice_details,
-        surface::{hairline_divider, section_heading},
-        tokens::{SPACE_2, SPACE_3},
+        controls::{compact_setting_row, frameless_input, setting_row},
+        popups::{choice_details, style_combobox_popover, style_select_popover},
+        surface::section_heading,
+        tokens::{SPACE_2, SPACE_3, SPACE_4},
         workbench::{telemetry, workspace_color},
     },
     security::SecurityRequest,
@@ -32,7 +32,13 @@ use octoii_ui_core::{
 use super::{Draft, LeaveGuard, registry::Setting};
 
 fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    button(label).sm().on_press(click).build()
+    button(label)
+        .sm()
+        .ghost()
+        .on_press(click)
+        .build()
+        .bg(ColorToken::Text.alpha(0.04))
+        .hover(|style| style.bg(ColorToken::Text.alpha(0.08)))
 }
 
 pub(super) fn provider_diagnostics(app: App) -> El {
@@ -68,11 +74,14 @@ pub(super) fn model(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
     setting_row(
         setting.name,
         setting.help,
-        text_field(model)
-            .test_id("settings-model-identifier")
-            .label(setting.name)
-            .placeholder("provider/model")
-            .text_family(FontFamilyToken::Mono),
+        frameless_input(
+            text_field(model)
+                .test_id("settings-model-identifier")
+                .label(setting.name)
+                .placeholder("provider/model")
+                .text_family(FontFamilyToken::Mono)
+                .build(),
+        ),
     )
 }
 
@@ -169,12 +178,14 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .gap(SPACE_3)
         .child(
-            combobox(ComboboxState::new(b, hosts, selection))
-                .test_id("settings-account-host")
-                .label("Account host")
-                .placeholder("Search hosts…")
-                .build(b)
-                .align_self(AlignItems::Start),
+            style_combobox_popover(
+                combobox(ComboboxState::new(b, hosts, selection))
+                    .test_id("settings-account-host")
+                    .label("Account host")
+                    .placeholder("Search hosts…"),
+            )
+            .build(b)
+            .align_self(AlignItems::Start),
         )
         .child(show(
             move |r| r.get(host_scope) == app.local_device(r),
@@ -201,7 +212,7 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
         .child(each(list, move |_, _, entry| {
             col()
                 .gap(2.0)
-                .child(hairline_divider())
+                .pt(SPACE_2)
                 .child(
                     text(bind(move |r| {
                         r.try_with(entry, |account| account.name.clone())
@@ -243,14 +254,16 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         choices
     });
     let selection = SelectionModel::single(b, choice);
-    combobox(ComboboxState::new(b, options, selection))
-        .test_id("workspace-picker")
-        .label("Workspace")
-        .placeholder("Search workspaces…")
-        .popup(PopupOptions::default().width(260.0))
-        .render(choice_details(choice))
-        .build(b)
-        .into_view()
+    style_combobox_popover(
+        combobox(ComboboxState::new(b, options, selection))
+            .test_id("workspace-picker")
+            .label("Workspace")
+            .placeholder("Search workspaces…")
+            .popup(PopupOptions::default().width(260.0))
+            .render(choice_details(choice)),
+    )
+    .build(b)
+    .into_view()
 }
 
 pub(super) fn workspace_markers(
@@ -337,11 +350,13 @@ pub(super) fn workspace_markers(
             move |r| r.with(target, Option::is_some),
             move |b| {
                 let selection = SelectionModel::single(b, selected_workspace);
-                let picker = select(ListboxState::new(b, workspaces, selection))
-                    .test_id("workspace-marker-workspace")
-                    .label("Workspace")
-                    .build(b)
-                    .disabled(move |r: &mut ReadCx<'_>| r.get(changed) || r.get(saving));
+                let picker = style_select_popover(
+                    select(ListboxState::new(b, workspaces, selection))
+                        .test_id("workspace-marker-workspace")
+                        .label("Workspace"),
+                )
+                .build(b)
+                .disabled(move |r: &mut ReadCx<'_>| r.get(changed) || r.get(saving));
                 form.root(col())
                     .gap(SPACE_2)
                     .child(picker)
@@ -349,12 +364,12 @@ pub(super) fn workspace_markers(
                         form_field(form)
                             .test_id(EMOJI_ID)
                             .label(EMOJI_LABEL)
-                            .control(
+                            .control(frameless_input(
                                 text_field(emoji)
                                     .placeholder("Optional")
                                     .disabled(saving)
                                     .build(),
-                            ),
+                            )),
                     )
                     .child(marker_color_picker(b, draft).disabled_when(saving))
                     .child(
@@ -440,22 +455,24 @@ fn marker_color_picker(b: &mut BuildCx<'_>, draft: Signal<MarkerDraft>) -> El {
         },
     );
     let selection = SelectionModel::single(b, value);
-    select(ListboxState::new(b, choices, selection))
-        .test_id("workspace-marker-color")
-        .label("Workspace color")
-        .render(|_, label, _| {
-            row()
-                .align(AlignItems::Center)
-                .gap(SPACE_2)
-                .children(marker_color(label).map(|color| {
-                    el().size(12)
-                        .rounded(RadiusToken::Sm)
-                        .bg(workspace_color(color))
-                        .a11y_hidden()
-                }))
-                .child(text(*label))
-        })
-        .build(b)
+    style_select_popover(
+        select(ListboxState::new(b, choices, selection))
+            .test_id("workspace-marker-color")
+            .label("Workspace color")
+            .render(|_, label, _| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(SPACE_2)
+                    .children(marker_color(label).map(|color| {
+                        el().size(12)
+                            .rounded(RadiusToken::Sm)
+                            .bg(workspace_color(color))
+                            .a11y_hidden()
+                    }))
+                    .child(text(*label))
+            }),
+    )
+    .build(b)
 }
 
 fn save_marker(
@@ -546,7 +563,9 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
                             form_field(path_form)
                                 .test_id(PATH_ID)
                                 .label(PATH_LABEL)
-                                .control(text_field(path.into()).placeholder("/path/to/project").build())
+                                .control(frameless_input(
+                                    text_field(path.into()).placeholder("/path/to/project").build(),
+                                ))
                                 .grow(1.0),
                         )
                         .child(browse_workspace(app, path)),
@@ -975,22 +994,33 @@ pub(super) fn daemon(app: App) -> El {
 }
 
 pub(super) fn keybindings() -> El {
-    let bindings = setting_list(
+    let bindings = col().min_w(0.0).gap(6.0).children(
         [
-            ("Command palette", "⌘K"),
-            ("New thread", "⌘N"),
-            ("Settings", "⌘,"),
-            ("Toggle sidebar", "⌘B"),
-            ("Toggle right panel", "⌘\\"),
-            ("Focus composer", "⌘L"),
+            ("Command palette", "Cmd+K"),
+            ("New thread", "Cmd+N"),
+            ("Settings", "Cmd+,"),
+            ("Toggle sidebar", "Cmd+B"),
+            ("Toggle right panel", "Cmd+\\"),
+            ("Focus composer", "Cmd+L"),
+            ("Toggle waiting / active filter", "Cmd+."),
+            ("Zoom pane", "Shift+Cmd+Return"),
+            ("Content zoom", "Cmd+= / Cmd- / Cmd0"),
             ("Send message", "Return"),
-            ("Stop turn", "⌘."),
-            ("Close window", "⌘W"),
+            ("Close window", "Cmd+W"),
             ("Dismiss dialog", "Esc"),
         ]
-        .map(|(label, shortcut)| compact_setting_row(label, kbd(shortcut))),
+        .map(|(label, shortcut)| {
+            compact_setting_row(
+                label,
+                kbd(shortcut)
+                    .border(0.0)
+                    .bg(ColorToken::Text.alpha(0.04))
+                    .rounded(4.0),
+            )
+        }),
     );
     col()
+        .pt(SPACE_4)
         .gap(SPACE_2)
         .child((section_heading("Keyboard shortcuts"), bindings))
 }

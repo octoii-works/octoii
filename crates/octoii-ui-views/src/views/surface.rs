@@ -51,7 +51,7 @@ pub(super) fn surface(b: &mut BuildCx<'_>, owner: ViewOwner, content: &SurfaceCo
         viewport().p(12).gap(8),
         "panel-surface",
         content,
-        |b, content| octara_markdown::markdown(b, content),
+        |b, content| preview_markdown(b, app, content),
         move |id, visual, target| surface_link(app, panel, &link_thread, id, visual, target),
     )
 }

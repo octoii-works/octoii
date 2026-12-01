@@ -1,4 +1,4 @@
-//! Thread conversation page: header, virtualized transcript, floating details card, and dock.
+//! Thread conversation page: header, virtualized transcript, and dock.
 
 use crate::cards;
 use octoii_ui_views::panel::PanelState;
@@ -9,7 +9,7 @@ mod work;
 
 pub(crate) use viewport::ViewportMemory;
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
@@ -17,25 +17,24 @@ use octara_kit::{
     PopoverState, PopupOptions, button, headless::DisclosureState, icon_button, popover,
 };
 use octoii_client::workspace::{DiffScope, WorkspaceDiff};
-use octoii_core::agent::AgentPhase;
+use octoii_core::{agent::AgentPhase, catalog::ThreadStatus};
 
 use crate::{
-    App, WorkspaceDestination, WorkspaceRoute,
-    bridge::{Attention, SharedThread},
+    App,
+    bridge::{Attention, SharedThread, change_counts, changed_files, host_name, thread_title_text},
     composer,
     design::{
         controls::status_pill,
         disclosure::disclosure_branch,
         keyed_by,
         navigation::history_controls,
-        tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_6},
-        workbench::{ActionGlyph, StatusGlyph},
+        tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
+        workbench::{ActionGlyph, HAIRLINE, StatusGlyph, diff_counts, telemetry},
     },
-    details, panel, views,
+    panel, views,
 };
 
 pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>) -> El {
-    let panel = PanelState::from_context(b);
     let memory = b.context::<ViewportMemory>().expect("transcript cache");
     let wide = b.memo(move |r| r.get(width) >= 832.0);
     let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
@@ -45,22 +44,10 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
                 .and_then(|id| app.data.thread(r, &id)),
         )
     });
-    let desktop_inspector = b.memo(move |r| !r.get(app.layout.compact) && app.has_workbench(r));
-    let can_float =
-        b.memo(move |r| r.get(desktop_inspector) && r.get(wide) && !r.get(app.layout.panel_open));
-    let compact_details = b.signal(false);
     b.watch(
-        move |r| {
-            (
-                r.get(app.layout.current),
-                r.get(can_float),
-                r.get(app.layout.panel_open),
-            )
-        },
-        move |w, (thread, room, panel_open), previous| {
-            if *room || *panel_open || previous.is_some_and(|(id, _, _)| id != thread) {
-                w.set_if_changed(compact_details, false);
-            }
+        move |r| r.get(app.layout.current),
+        move |w, _, _| {
+            w.set_if_changed(app.layout.lineage_open, false);
         },
     );
     col()
@@ -70,22 +57,14 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
         .grow(1.0)
         .basis(0.0)
         .h(rel(1.0))
-        .child(header(
-            app,
-            wide,
-            projection,
-            can_float,
-            compact_details,
-            selected,
-            panel,
-        ))
+        .child(header(app, width, wide, projection, selected))
         .child(show(
             move |r| !r.get(selected),
             move |b| composer::new_thread(b, app),
         ))
         .child(show(
             move |r| r.get(selected),
-            move |b| thread_body(b, app, projection, desktop_inspector, can_float, memory),
+            move |b| thread_body(b, app, projection, memory),
         ))
 }
 
@@ -93,45 +72,22 @@ fn thread_body(
     b: &mut BuildCx<'_>,
     app: App,
     projection: ReadSignal<SharedThread>,
-    desktop_inspector: ReadSignal<bool>,
-    can_float: ReadSignal<bool>,
     memory: ViewportMemory,
 ) -> El {
     crate::approval::provide_fold(b);
-    row()
+    col()
         .grow(1.0)
         .basis(0.0)
         .min_h(0.0)
         .min_w(0.0)
-        .child(
-            col()
-                .grow(1.0)
-                .basis(0.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .child(keyed(
-                    move |r| r.get(app.layout.current).unwrap_or_default(),
-                    move |b, id| active_transcript(b, app, id, memory),
-                ))
-                .child(composer::dock(b, app, projection)),
-        )
-        .child(show(
-            move |r| r.get(desktop_inspector),
-            move |b| {
-                details::float(b, app, projection, app.layout.details_float).style_with(
-                    move |r, style| {
-                        if r.get(can_float) && r.get(app.layout.details_float) {
-                            style
-                        } else {
-                            style.display(Display::None)
-                        }
-                    },
-                )
-            },
+        .child(keyed(
+            move |r| r.get(app.layout.current).unwrap_or_default(),
+            move |b, id| active_transcript(b, app, id, memory),
         ))
+        .child(composer::dock(b, app, projection))
 }
 
-fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
+fn header_bar(app: App, width: ReadSignal<f32>) -> El {
     row()
         .test_id("thread-header")
         .window_drag_region(true)
@@ -139,28 +95,31 @@ fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
         .shrink(0.0)
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
-            let padding = if r.get(wide) { SPACE_6 } else { SPACE_3 };
-            let left = if r.get(app.layout.compact) || !r.get(app.layout.sidebar_open) {
-                chrome.left
+            let show_leading = r.get(app.layout.compact)
+                || !r.get(app.layout.sidebar_open)
+                || app.layout.workspace.can_go_back(r)
+                || app.layout.workspace.can_go_forward(r);
+            let col_left = ((r.get(width) - READING_MAX_WIDTH) / 2.0).max(SPACE_6);
+            let left = if show_leading {
+                chrome.left.max(SPACE_6)
             } else {
-                0.0
+                col_left.max(chrome.left + SPACE_6)
             };
             let right = if r.get(app.layout.panel_open) {
-                0.0
+                SPACE_3
             } else {
-                chrome.right
+                SPACE_4 + chrome.right
             };
             style
                 .min_h(HEADER_HEIGHT.max(chrome.bottom))
-                .pl(padding + left)
-                .pr(padding + right)
+                .pl(left)
+                .pr(right)
         })
-        .gap(SPACE_2)
         .align(AlignItems::Center)
         .child(show(
             move |r| r.get(app.layout.compact) || !r.get(app.layout.sidebar_open),
             move |_| {
-                row().items_center().gap_1().child((
+                row().items_center().gap_1().pr(SPACE_2).child((
                     icon_button(icons::PANEL_LEFT)
                         .label("Show sidebar")
                         .test_id("show-sidebar")
@@ -177,12 +136,16 @@ fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
                 history_controls("navigation", app.layout.workspace, move |w, step| {
                     app.travel(w, step);
                 })
+                .pr(SPACE_2)
             },
         ))
 }
 
-fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
-    text(move |r: &mut ReadCx<'_>| {
+fn header_title_text(
+    app: App,
+    projection: ReadSignal<SharedThread>,
+) -> impl Fn(&mut ReadCx<'_>) -> String + 'static {
+    move |r: &mut ReadCx<'_>| {
         let Some(id) = r.get(app.layout.current) else {
             return "New thread".to_owned();
         };
@@ -193,30 +156,119 @@ fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
                 })
             })
             .unwrap_or_else(|| "Thread".to_owned())
-    })
-    .test_id("thread-title")
-    .id("workbench-route-focus")
-    .focusable()
-    .tab_index(-1)
-    .role(Role::Heading)
-    .level(1)
-    .min_w(0.0)
-    .max_lines(1)
-    .text_overflow(TextOverflow::Ellipsis)
-    .text_size(13.5)
-    .text_weight(500)
+    }
+}
+
+fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
+    text(header_title_text(app, projection))
+        .test_id("thread-title")
+        .id("workbench-route-focus")
+        .focusable()
+        .tab_index(-1)
+        .role(Role::Heading)
+        .level(1)
+        .min_w(0.0)
+        .max_lines(1)
+        .text_overflow(TextOverflow::Ellipsis)
+        .text_size(13.5)
+        .text_weight(500)
+}
+
+fn lineage_ancestors(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<(String, String)> {
+    let mut visited = BTreeSet::new();
+    visited.insert(current_id.to_owned());
+    let mut chain = Vec::new();
+    let mut cursor = r.with_row(app.data.summaries, &current_id.to_owned(), |row| {
+        row.and_then(|summary| summary.parent_thread_id.clone())
+    });
+    while let Some(parent_id) = cursor {
+        if !visited.insert(parent_id.clone()) {
+            break;
+        }
+        let next = r.with_row(app.data.summaries, &parent_id, |row| {
+            row.map(|summary| {
+                (
+                    thread_title_text(Some(summary)).to_owned(),
+                    summary.parent_thread_id.clone(),
+                )
+            })
+        });
+        let Some((title, next_parent)) = next else {
+            chain.push((parent_id, "Parent".to_owned()));
+            break;
+        };
+        chain.push((parent_id, title));
+        cursor = next_parent;
+    }
+    chain.reverse();
+    chain
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LineageNode {
+    id: String,
+    title: String,
+    status: ThreadStatus,
+    depth: usize,
+    current: bool,
+}
+
+fn collect_lineage_tree(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<LineageNode> {
+    let ancestors = lineage_ancestors(r, app, current_id);
+    let root_id = ancestors
+        .first()
+        .map_or_else(|| current_id.to_owned(), |(id, _)| id.clone());
+    let mut entries = r.with(app.data.catalog, |catalog| {
+        catalog
+            .threads
+            .values()
+            .filter(|summary| !summary.archived)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    entries.sort_by(|left, right| left.title.cmp(&right.title));
+    let mut nodes = Vec::new();
+    let mut seen = BTreeSet::new();
+    fn visit(
+        entries: &[octoii_core::catalog::ThreadSummary],
+        id: &str,
+        depth: usize,
+        current_id: &str,
+        seen: &mut BTreeSet<String>,
+        out: &mut Vec<LineageNode>,
+    ) {
+        if !seen.insert(id.to_owned()) {
+            return;
+        }
+        let Some(summary) = entries.iter().find(|item| item.id == id) else {
+            return;
+        };
+        out.push(LineageNode {
+            id: summary.id.clone(),
+            title: thread_title_text(Some(summary)).to_owned(),
+            status: summary.status,
+            depth,
+            current: summary.id == current_id,
+        });
+        for child in entries
+            .iter()
+            .filter(|item| item.parent_thread_id.as_deref() == Some(id))
+        {
+            visit(entries, &child.id, depth + 1, current_id, seen, out);
+        }
+    }
+    visit(&entries, &root_id, 0, current_id, &mut seen, &mut nodes);
+    nodes
 }
 
 fn header(
     app: App,
+    width: ReadSignal<f32>,
     wide: ReadSignal<bool>,
     projection: ReadSignal<SharedThread>,
-    can_float: ReadSignal<bool>,
-    compact_details: Signal<bool>,
     selected: ReadSignal<bool>,
-    panel: PanelState,
 ) -> El {
-    header_bar(app, wide)
+    header_bar(app, width)
         .child(
             row()
                 .min_w(0.0)
@@ -232,7 +284,7 @@ fn header(
                         let host = workspace
                             .checkout(app.local_device(r))
                             .is_none()
-                            .then(|| details::host_name(r, app, &workspace));
+                            .then(|| host_name(r, app, &workspace));
                         Some((workspace.name, host))
                     },
                     move |_, workspace| {
@@ -255,7 +307,108 @@ fn header(
                         })
                     },
                 ))
-                .child(header_title(app, projection))
+                .child(keyed_by(
+                    "header-ancestors",
+                    move |r| {
+                        r.get(app.layout.current)
+                            .map(|id| lineage_ancestors(r, app, &id))
+                            .unwrap_or_default()
+                    },
+                    move |_, ancestors| {
+                        if ancestors.is_empty() {
+                            return el();
+                        }
+                        row()
+                            .test_id("thread-lineage-breadcrumbs")
+                            .min_w(0.0)
+                            .gap(SPACE_2)
+                            .align(AlignItems::Center)
+                            .children(ancestors.iter().map(|(ancestor_id, ancestor_title)| {
+                                let target = ancestor_id.clone();
+                                row()
+                                    .min_w(0.0)
+                                    .gap(SPACE_2)
+                                    .align(AlignItems::Center)
+                                    .child(
+                                        button(ancestor_title.clone())
+                                            .sm()
+                                            .ghost()
+                                            .build()
+                                            .test_id(format!("lineage-crumb-{ancestor_id}"))
+                                            .px(0.0)
+                                            .min_h(0.0)
+                                            .h(22.0)
+                                            .border(0.0)
+                                            .bg(Color::TRANSPARENT)
+                                            .hover(|style| {
+                                                style
+                                                    .bg(Color::TRANSPARENT)
+                                                    .text_color(ColorToken::Text)
+                                            })
+                                            .text_color(ColorToken::TextMuted)
+                                            .text_size(13.0)
+                                            .max_w(160.0)
+                                            .on_press(move |w| app.select(w, &target)),
+                                    )
+                                    .child(
+                                        text("/")
+                                            .text_size(13.0)
+                                            .text_color(ColorToken::TextMuted)
+                                            .a11y_hidden(),
+                                    )
+                            }))
+                    },
+                ))
+                .child(keyed_by(
+                    "header-title-or-lineage",
+                    move |r| {
+                        r.get(app.layout.current).is_some_and(|id| {
+                            !lineage_ancestors(r, app, &id).is_empty()
+                                || !lineage_children(r, app, &id).is_empty()
+                        })
+                    },
+                    move |b, &has_lineage| {
+                        let title = header_title(app, projection);
+                        if !has_lineage {
+                            return title;
+                        }
+                        popover(PopoverState::controlled(app.layout.lineage_open.into()))
+                            .test_id("thread-lineage-popover")
+                            .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
+                            .style_panel(|style| {
+                                style
+                                    .bg(ColorToken::SurfaceElevated)
+                                    .border(1.0)
+                                    .border_color(HAIRLINE)
+                                    .rounded(8.0)
+                                    .p(SPACE_2)
+                                    .min_w(260.0)
+                                    .max_w(360.0)
+                            })
+                            .trigger(
+                                button("")
+                                    .sm()
+                                    .ghost()
+                                    .on_press(move |w| {
+                                        w.update(app.layout.lineage_open, |open| *open = !*open)
+                                    })
+                                    .build()
+                                    .label("Thread lineage")
+                                    .test_id("thread-lineage-trigger")
+                                    .px(0.0)
+                                    .min_h(0.0)
+                                    .h(24.0)
+                                    .border(0.0)
+                                    .bg(Color::TRANSPARENT)
+                                    .hover(|style| {
+                                        style.bg(Color::TRANSPARENT).text_color(ColorToken::Text)
+                                    })
+                                    .child(title),
+                            )
+                            .content(move |_| lineage_popover_content(app))
+                            .build(b)
+                    },
+                ))
                 .child(show(
                     move |r| r.get(selected),
                     move |_| thread_attention(app),
@@ -287,77 +440,129 @@ fn header(
         )
         .child(show(
             move |r| r.get(selected),
-            move |_| header_controls(app, projection, can_float, compact_details, panel),
+            move |_| header_controls(app),
         ))
 }
 
-fn header_controls(
+fn lineage_children(
+    r: &mut ReadCx<'_>,
     app: App,
-    projection: ReadSignal<SharedThread>,
-    can_float: ReadSignal<bool>,
-    compact_details: Signal<bool>,
-    panel: PanelState,
-) -> El {
+    parent_id: &str,
+) -> Vec<(String, String, ThreadStatus)> {
+    let mut children = r.with(app.data.catalog, |catalog| {
+        catalog
+            .threads
+            .values()
+            .filter(|summary| {
+                !summary.archived && summary.parent_thread_id.as_deref() == Some(parent_id)
+            })
+            .map(|summary| {
+                (
+                    summary.id.clone(),
+                    thread_title_text(Some(summary)).to_owned(),
+                    summary.status,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    children.sort_by(|left, right| left.1.cmp(&right.1));
+    children
+}
+
+fn lineage_status_glyph(status: ThreadStatus) -> (&'static str, ColorToken) {
+    match status {
+        ThreadStatus::Running => ("◐", ColorToken::TextMuted),
+        ThreadStatus::WaitingApproval => ("!", ColorToken::Warning),
+        ThreadStatus::Failed => ("×", ColorToken::Danger),
+        ThreadStatus::Idle | ThreadStatus::Dormant => ("✓", ColorToken::TextMuted),
+    }
+}
+
+fn lineage_popover_content(app: App) -> View {
+    keyed_by(
+        "lineage-tree",
+        move |r| {
+            r.get(app.layout.current)
+                .map(|id| collect_lineage_tree(r, app, &id))
+                .unwrap_or_default()
+        },
+        move |_, nodes| {
+            col()
+                .test_id("thread-lineage-list")
+                .w(rel(1.0))
+                .gap(2.0)
+                .child(
+                    row()
+                        .px(SPACE_2)
+                        .py(SPACE_1)
+                        .align(AlignItems::Center)
+                        .justify(JustifyContent::SpaceBetween)
+                        .child(
+                            telemetry("Lineage")
+                                .text_size(11.0)
+                                .text_color(ColorToken::TextMuted),
+                        )
+                        .child(
+                            telemetry("⌘⇧L")
+                                .text_size(10.5)
+                                .text_color(ColorToken::TextMuted),
+                        ),
+                )
+                .children(nodes.iter().map(|node| {
+                    let target = node.id.clone();
+                    let (glyph, glyph_tone) = lineage_status_glyph(node.status);
+                    let indent = (node.depth as f32) * 12.0;
+                    let current = node.current;
+                    button("")
+                        .sm()
+                        .ghost()
+                        .on_press(move |w| {
+                            w.set(app.layout.lineage_open, false);
+                            app.select(w, &target);
+                        })
+                        .build()
+                        .label(node.title.clone())
+                        .test_id(format!("lineage-node-{}", node.id))
+                        .w(rel(1.0))
+                        .min_h(26.0)
+                        .h(26.0)
+                        .pl(SPACE_2 + indent)
+                        .pr(SPACE_2)
+                        .rounded(6.0)
+                        .bg(if current {
+                            ColorToken::Text.alpha(0.08)
+                        } else {
+                            ColorValue::Color(Color::TRANSPARENT)
+                        })
+                        .hover(|style| style.bg(ColorToken::Text.alpha(0.05)))
+                        .justify(JustifyContent::Start)
+                        .gap(SPACE_2)
+                        .child(telemetry(glyph).text_size(11.5).text_color(glyph_tone))
+                        .child(
+                            text(&node.title)
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .text_size(12.5)
+                                .text_weight(if current { 500 } else { 400 })
+                                .text_color(if current {
+                                    ColorToken::Text
+                                } else {
+                                    ColorToken::TextMuted
+                                }),
+                        )
+                }))
+        },
+    )
+}
+
+fn header_controls(app: App) -> El {
     row()
         .role(Role::Group)
         .label("View controls")
         .shrink(0.0)
-        .gap(4.0)
         .align(AlignItems::Center)
-        .child(show(
-            move |r| {
-                app.has_workbench(r)
-                    && !r.get(app.layout.compact)
-                    && r.get(app.layout.current)
-                        .is_some_and(|id| details::local_workspace_path(r, app, &id).is_some())
-            },
-            move |b| open_menu(b, app),
-        ))
-        .child(show(
-            move |r| app.has_workbench(r),
-            move |_| changes_button(app, panel),
-        ))
-        .child(keyed_by(
-            "thread-details-control",
-            move |r| (r.get(app.layout.compact), r.get(can_float)),
-            move |b, (compact, room)| {
-                let trigger = icon_button(icons::SQUARE_MENU)
-                    .label("Thread details")
-                    .build();
-                if *compact {
-                    trigger.test_id("thread-details").on_press(move |w| {
-                        app.navigate(w, WorkspaceRoute::ThreadDetails);
-                        w.request_command_after_commit("workbench.focus-route");
-                    })
-                } else if *room {
-                    trigger
-                        .test_id("thread-details")
-                        .expanded_state(move |r: &mut ReadCx<'_>| {
-                            Some(r.get(app.layout.details_float))
-                        })
-                        .style_with(move |r, style| {
-                            if r.get(app.layout.details_float) {
-                                style.bg(ColorToken::SurfaceSelected)
-                            } else {
-                                style.bg(Color::TRANSPARENT)
-                            }
-                        })
-                        .on_press(move |w| {
-                            w.update(app.layout.details_float, |open| *open = !*open)
-                        })
-                } else {
-                    popover(PopoverState::controlled(compact_details.into()))
-                        .test_id("thread-details")
-                        .placement(Placement::BELOW.fit(true))
-                        .trigger(trigger)
-                        .style_panel(|style| {
-                            style.material(MaterialToken::Elevated).rounded_concentric()
-                        })
-                        .content(move |b| details::content(b, app, projection, compact_details))
-                        .build(b)
-                }
-            },
-        ))
         .child(
             icon_button(icons::PANEL_RIGHT)
                 .label("Toggle right panel")
@@ -428,113 +633,12 @@ fn thread_attention(app: App) -> El {
                     "Needs You",
                 )
                 .test_id("thread-waiting"),
-                Attention::Settled => status_pill(
-                    ColorToken::TextMuted,
-                    StatusGlyph::Settled.icon(),
-                    "Settled",
-                ),
+                Attention::Failed => {
+                    status_pill(ColorToken::Danger, StatusGlyph::Failed.icon(), "Failed")
+                }
+                Attention::Settled => el(),
             },
         ))
-}
-
-fn changes_button(app: App, panel: PanelState) -> El {
-    button(move |r: &mut ReadCx<'_>| {
-        if r.get(app.layout.compact) {
-            return String::new();
-        }
-        let id = r.get(app.layout.current);
-        r.with(app.workspace_info, |workspaces| {
-            id.as_ref()
-                .and_then(|id| workspaces.get(id))
-                .filter(|diff| !diff.files.is_empty())
-                .map_or_else(
-                    || "Changes".to_owned(),
-                    |diff| {
-                        let (_, added, removed) = details::change_counts(diff);
-                        format!("+{added} −{removed}")
-                    },
-                )
-        })
-    })
-    .sm()
-    .ghost()
-    .leading(show(
-        move |r| r.get(app.layout.compact),
-        |_| icon(icons::FILE_DIFF.into()).size(14.0).a11y_hidden(),
-    ))
-    .test_id("thread-changes")
-    .label("Changes")
-    .on_press(move |w| toggle_changes(w, app, panel))
-    .build()
-}
-
-fn toggle_changes(w: &mut WriteCx<'_>, app: App, panel: PanelState) {
-    let active = w.read(|r| {
-        let Some(thread) = r.get(app.layout.current) else {
-            return false;
-        };
-        let path = panel.change_path(r, &thread);
-        panel::active_context(r, &app, panel, &thread)
-            .is_some_and(|context| context.view_id == crate::views::diff_id(path.as_deref()))
-    });
-    if active {
-        w.set(app.layout.panel_open, false);
-        w.set(app.layout.panel_filled, false);
-    } else if let Some(thread) = w.get(app.layout.current) {
-        panel.set_change_scope(w, &thread, DiffScope::Uncommitted);
-        panel::open_changes(w, &app, panel, None);
-    }
-}
-
-fn open_menu(b: &mut BuildCx<'_>, app: App) -> El {
-    let open = b.signal(false);
-    b.watch(
-        move |r| r.get(app.layout.current),
-        move |w, _, _| {
-            w.set_if_changed(open, false);
-        },
-    );
-    popover(PopoverState::controlled(open.into()))
-        .test_id("thread-open-workspace")
-        .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
-        .style_panel(|style| style.material(MaterialToken::Elevated).rounded_concentric())
-        .trigger(
-            button("Open")
-                .sm()
-                .ghost()
-                .trailing(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden())
-                .build(),
-        )
-        .content(move |_| {
-            col().children(
-                [
-                    ("Finder", "finder", WorkspaceDestination::Folder),
-                    ("VS Code", "editor", WorkspaceDestination::Editor),
-                    ("Terminal", "terminal", WorkspaceDestination::Terminal),
-                ]
-                .into_iter()
-                .map(|(label, key, destination)| {
-                    button(label)
-                        .sm()
-                        .ghost()
-                        .test_id(format!("thread-open-{key}"))
-                        .on_press(move |w| {
-                            let path = w.read(|r| {
-                                let id = r.get(app.layout.current)?;
-                                details::local_workspace_path(r, app, &id)
-                            });
-                            if let Some(path) = path {
-                                let platform = w.read(|r| app.platform(r));
-                                if let Err(error) = platform.open_workspace(&path, destination) {
-                                    app.report(w, error);
-                                }
-                            }
-                            w.set(open, false);
-                        })
-                }),
-            )
-        })
-        .build(b)
 }
 
 pub(crate) const TRANSCRIPT: &str = "thread-transcript";
@@ -591,9 +695,9 @@ fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMe
 
 fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
     row()
-        .position(Position::Absolute)
-        .bottom(11.0)
         .w(rel(1.0))
+        .shrink(0.0)
+        .pb(SPACE_2)
         .justify(JustifyContent::Center)
         .pointer_events_none()
         .child(
@@ -611,6 +715,9 @@ fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) 
                 .test_id("thread-back-to-bottom")
                 .pointer_events(true)
                 .preserve_focus_on_press()
+                .bg(ColorToken::SurfaceElevated)
+                .border(1.0)
+                .border_color(HAIRLINE)
                 .rounded(Radius::Full)
                 .on_press(jump),
         )
@@ -700,8 +807,8 @@ fn turn_changes(
             let Some(diff) = diff else {
                 return el();
             };
-            let (files, added, removed) = details::change_counts(diff);
-            let title = details::changed_files(files);
+            let (files, added, removed) = change_counts(diff);
+            let title = changed_files(files);
             let expanded = b.signal(false);
             let disclosure = DisclosureState::new(b, expanded);
             let trigger = disclosure.button(
@@ -710,7 +817,7 @@ fn turn_changes(
                     .ghost()
                     .leading(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
                     .trailing((
-                        details::diff_counts(added, removed),
+                        diff_counts(added, removed),
                         cards::disclosure_chevron(disclosure),
                     ))
                     .text_size(12.5)
