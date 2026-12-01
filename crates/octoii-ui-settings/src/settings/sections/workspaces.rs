@@ -1,4 +1,4 @@
-//! Settings for models, accounts, workspaces, secrets, and host services.
+//! Workspaces, markers, and paired devices settings section.
 
 use std::path::{Path, PathBuf};
 
@@ -9,226 +9,17 @@ use octara_kit::{
     FormDefinition, FormField, FormState, ListboxState, PopupOptions, button, combobox, form_field,
     form_submit,
     headless::{Choice, ComboboxState, SelectionModel},
-    kbd, select, switch, text_area, text_field,
+    select, text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
-use octoii_client::{DeviceId, DeviceRequest, PeerTunnelConfig};
-use octoii_core::catalog::{
-    DeviceProfile, HarnessInstanceDescriptor, WorkspaceColor, WorkspaceMarker,
+use octoii_client::{DeviceRequest, PeerTunnelConfig};
+use octoii_core::catalog::{DeviceProfile, WorkspaceColor, WorkspaceMarker};
+use octoii_ui_core::{App, design::workbench::workspace_color};
+
+use super::{
+    super::{Draft, LeaveGuard, registry::Setting},
+    choice_details, frameless_field, secondary_action, section_title, style_combobox, style_select,
 };
-
-use octoii_ui_core::{
-    App, LaunchAgentAction,
-    design::{
-        controls::{compact_setting_row, frameless_input, setting_row},
-        popups::{choice_details, style_combobox_popover, style_select_popover},
-        surface::section_heading,
-        workbench::{telemetry, workspace_color},
-    },
-    security::SecurityRequest,
-};
-
-use super::{Draft, LeaveGuard, registry::Setting};
-
-fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    button(label)
-        .sm()
-        .ghost()
-        .on_press(click)
-        .build()
-        .bg(ColorToken::Surface)
-        .hover(|style| style.bg(ColorToken::SurfaceHover))
-}
-
-pub(super) fn provider_diagnostics(app: App) -> El {
-    col()
-        .gap_2()
-        .py_2()
-        .child(section_heading("Provider diagnostics"))
-        .child(
-            text(bind(move |r| {
-                if r.with(app.data.daemon, Option::is_some) {
-                    "Connected to the resident runtime"
-                } else {
-                    "Using the local runtime"
-                }
-            }))
-            .text_sm()
-            .text_color(ColorToken::TextMuted),
-        )
-        .child(
-            telemetry(bind(move |r| {
-                format!("{} bundled models", r.with(app.composer.models, Vec::len))
-            }))
-            .text_xs()
-            .text_color(ColorToken::TextMuted),
-        )
-}
-
-pub(super) fn model(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
-    let model = b.binding(
-        move |r| r.get(app.composer.model),
-        move |w, model| w.set(app.composer.model, model),
-    );
-    setting_row(
-        setting.name,
-        setting.help,
-        frameless_input(
-            text_field(model)
-                .test_id("settings-model-identifier")
-                .label(setting.name)
-                .placeholder("provider/model")
-                .text_family(FontFamilyToken::Mono)
-                .build(),
-        ),
-    )
-}
-
-pub(super) fn credentials(b: &mut BuildCx<'_>, app: App) -> El {
-    let names = b.derive_list(move |r| {
-        r.with(app.data.catalog, |catalog| {
-            catalog
-                .secret_names
-                .iter()
-                .map(|name| (name.clone(), name.clone()))
-                .collect()
-        })
-    });
-    col()
-        .gap_2()
-        .py_2()
-        .child(section_heading("Credentials"))
-        .child(each(names, move |_, _, row| {
-            text(bind(move |r| r.try_get(row).unwrap_or_default()))
-                .text_sm()
-                .text_color(ColorToken::TextMuted)
-        }))
-        .child(
-            secondary_action("Add credential…", move |w| {
-                if w.with(app.security, Option::is_none) {
-                    w.set(app.security, Some(SecurityRequest::SaveCredential));
-                }
-            })
-            .test_id("credential-open-security")
-            .align_self(AlignItems::Start),
-        )
-}
-
-fn project_accounts<'a, K>(
-    host_scope: DeviceId,
-    descriptors: impl IntoIterator<Item = (K, &'a HarnessInstanceDescriptor)>,
-) -> impl Iterator<Item = (K, &'a HarnessInstanceDescriptor)> {
-    descriptors
-        .into_iter()
-        .filter(move |(_, account)| account.identity.host == host_scope)
-}
-
-pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
-    let selected = b.signal(None::<String>);
-    let host_scope = b.memo(move |r| {
-        let local = app.local_device(r);
-        let selected = r.get(selected);
-        r.with(app.data.catalog, |catalog| {
-            selected
-                .and_then(|id| catalog.devices.get(&id))
-                .filter(|device| catalog.paired_devices.contains(&device.id))
-                .map_or(local, |device| device.id)
-        })
-    });
-    let hosts = b.derive_list(move |r| {
-        let local = app.local_device(r);
-        r.with(app.data.catalog, |catalog| {
-            let mut hosts = vec![(String::new(), Choice::new("This host"))];
-            hosts.extend(
-                catalog
-                    .devices
-                    .iter()
-                    .filter(|(_, device)| {
-                        device.id != local && catalog.paired_devices.contains(&device.id)
-                    })
-                    .map(|(id, device)| (id.clone(), Choice::new(&device.name))),
-            );
-            hosts
-        })
-    });
-    let choice = b.binding(
-        move |r| {
-            let host = r.get(host_scope);
-            let local = app.local_device(r);
-            if host == local {
-                Some(String::new())
-            } else {
-                r.get(selected)
-            }
-        },
-        move |w, host| {
-            w.set_if_changed(selected, host);
-        },
-    );
-    let selection = SelectionModel::single(b, choice);
-    let list = b.derive_list(move |r| {
-        let host_scope = r.get(host_scope);
-        r.with(app.data.catalog, |catalog| {
-            project_accounts(host_scope, &catalog.harness_instances)
-                .map(|(key, account)| (key.clone(), account.clone()))
-                .collect()
-        })
-    });
-    col()
-        .gap_3()
-        .child(
-            style_combobox_popover(
-                combobox(ComboboxState::new(b, hosts, selection))
-                    .test_id("settings-account-host")
-                    .label("Account host")
-                    .placeholder("Search hosts…"),
-            )
-            .build(b)
-            .align_self(AlignItems::Start),
-        )
-        .child(show(
-            move |r| r.get(host_scope) == app.local_device(r),
-            |_| {
-                col()
-                    .gap(2.0)
-                    .test_id("settings-account-system-default")
-                    .child(section_heading("System Default"))
-                    .child(
-                        text("CLI login managed on this host")
-                            .text_sm()
-                            .text_color(ColorToken::TextMuted),
-                    )
-            },
-        ))
-        .child(show(
-            move |r| r.len(list) == 0,
-            |_| {
-                text("No registered Harness accounts")
-                    .text_sm()
-                    .text_color(ColorToken::TextMuted)
-            },
-        ))
-        .child(each(list, move |_, _, entry| {
-            col()
-                .gap(2.0)
-                .pt(sp(2.0))
-                .child(
-                    text(bind(move |r| {
-                        r.try_with(entry, |account| account.name.clone())
-                            .unwrap_or_default()
-                    }))
-                    .text_weight(500),
-                )
-                .child(
-                    telemetry(bind(move |r| {
-                        r.try_with(entry, |account| account.identity.driver.as_str())
-                            .unwrap_or_default()
-                    }))
-                    .text_xs()
-                    .text_color(ColorToken::TextMuted),
-                )
-        }))
-}
 
 fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
     let choice = b.binding(
@@ -253,7 +44,7 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         choices
     });
     let selection = SelectionModel::single(b, choice);
-    style_combobox_popover(
+    style_combobox(
         combobox(ComboboxState::new(b, options, selection))
             .test_id("workspace-picker")
             .label("Workspace")
@@ -265,7 +56,7 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
     .into_view()
 }
 
-pub(super) fn workspace_markers(
+pub(crate) fn workspace_markers(
     b: &mut BuildCx<'_>,
     app: App,
     guard: LeaveGuard,
@@ -340,7 +131,7 @@ pub(super) fn workspace_markers(
     );
     col()
         .gap_2()
-        .child(section_heading(setting.name))
+        .child(section_title(setting.name))
         .child(show(
             move |r| r.with(target, Option::is_none),
             |_| text("Register a workspace to customize its marker").text_muted(),
@@ -349,7 +140,7 @@ pub(super) fn workspace_markers(
             move |r| r.with(target, Option::is_some),
             move |b| {
                 let selection = SelectionModel::single(b, selected_workspace);
-                let picker = style_select_popover(
+                let picker = style_select(
                     select(ListboxState::new(b, workspaces, selection))
                         .test_id("workspace-marker-workspace")
                         .label("Workspace"),
@@ -363,7 +154,7 @@ pub(super) fn workspace_markers(
                         form_field(form)
                             .test_id(EMOJI_ID)
                             .label(EMOJI_LABEL)
-                            .control(frameless_input(
+                            .control(frameless_field(
                                 text_field(emoji)
                                     .placeholder("Optional")
                                     .disabled(saving)
@@ -454,7 +245,7 @@ fn marker_color_picker(b: &mut BuildCx<'_>, draft: Signal<MarkerDraft>) -> El {
         },
     );
     let selection = SelectionModel::single(b, value);
-    style_select_popover(
+    style_select(
         select(ListboxState::new(b, choices, selection))
             .test_id("workspace-marker-color")
             .label("Workspace color")
@@ -502,7 +293,7 @@ fn save_marker(
     });
 }
 
-pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
+pub(crate) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     const PATH_ID: &str = "settings-workspace-path";
     const PATH_LABEL: &str = "Workspace directory";
     let path = b.signal(String::new());
@@ -562,7 +353,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
                             form_field(path_form)
                                 .test_id(PATH_ID)
                                 .label(PATH_LABEL)
-                                .control(frameless_input(
+                                .control(frameless_field(
                                     text_field(path.into()).placeholder("/path/to/project").build(),
                                 ))
                                 .grow(1.0),
@@ -726,7 +517,7 @@ fn register_workspace(
     );
 }
 
-pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
+pub(crate) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     let devices = b.derive_list(move |r| {
         r.with(app.data.catalog, |catalog| {
             catalog
@@ -739,7 +530,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     });
     col()
         .gap_3()
-        .child(section_heading("Paired devices"))
+        .child(section_title("Paired devices"))
         .child(each(devices, move |b, _, entry| {
             let device = b.memo(move |r| r.try_get(entry));
             row()
@@ -922,142 +713,4 @@ fn add_device(
             }
         });
     });
-}
-
-pub(super) fn launch_at_login(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
-    let value = b.binding(
-        move |r| r.get(app.status.launch_at_login).unwrap_or_default(),
-        move |w, value| app.set_launch_at_login(w, value),
-    );
-    setting_row(
-        setting.name,
-        setting.help,
-        switch(value)
-            .label(setting.name)
-            .test_id("desktop-launch-at-login"),
-    )
-}
-
-pub(super) fn daemon(app: App) -> El {
-    col()
-        .gap_3()
-        .child(section_heading("Background service"))
-        .child(
-            telemetry(bind(move |r| {
-                r.get(app.data.daemon).map_or_else(
-                    || "Local runtime".to_owned(),
-                    |status| format!("Daemon PID {}", status.pid),
-                )
-            }))
-            .text_sm(),
-        )
-        .child(show(
-            move |r| r.get(app.status.launch_agent).is_some(),
-            move |_| {
-                text(bind(move |r| {
-                    if r.get(app.status.launch_agent).unwrap_or(false) {
-                        "LaunchAgent registered"
-                    } else {
-                        "LaunchAgent available"
-                    }
-                }))
-                .text_sm()
-                .text_color(ColorToken::TextMuted)
-            },
-        ))
-        .child(
-            row()
-                .wrap(FlexWrap::Wrap)
-                .gap_2()
-                .child(secondary_action("Sync now", move |w| app.sync(w)))
-                .child(show(
-                    move |r| r.get(app.status.launch_agent).is_some(),
-                    move |_| {
-                        keyed(
-                            move |r| r.get(app.status.launch_agent).unwrap_or(false),
-                            move |_, installed| {
-                                if *installed {
-                                    secondary_action("Uninstall LaunchAgent", move |w| {
-                                        app.launch_agent(w, LaunchAgentAction::Uninstall)
-                                    })
-                                } else {
-                                    secondary_action("Start daemon at login", move |w| {
-                                        app.launch_agent(w, LaunchAgentAction::Install)
-                                    })
-                                }
-                            },
-                        )
-                    },
-                )),
-        )
-}
-
-pub(super) fn keybindings() -> El {
-    let bindings = col().min_w(0.0).gap(6.0).children(
-        [
-            ("Command palette", "Cmd+K"),
-            ("New thread", "Cmd+N"),
-            ("Settings", "Cmd+,"),
-            ("Toggle sidebar", "Cmd+B"),
-            ("Toggle right panel", "Cmd+\\"),
-            ("Focus composer", "Cmd+L"),
-            ("Toggle waiting / active filter", "Cmd+."),
-            ("Zoom pane", "Shift+Cmd+Return"),
-            ("Content zoom", "Cmd+= / Cmd- / Cmd0"),
-            ("Send message", "Return"),
-            ("Close window", "Cmd+W"),
-            ("Dismiss dialog", "Esc"),
-        ]
-        .map(|(label, shortcut)| {
-            compact_setting_row(
-                label,
-                kbd(shortcut)
-                    .border(0.0)
-                    .bg(ColorToken::Surface)
-                    .rounded_sm(),
-            )
-        }),
-    );
-    col()
-        .pt(sp(4.0))
-        .gap_2()
-        .child((section_heading("Keyboard shortcuts"), bindings))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use octoii_core::driver::{HarnessDriverKind, HarnessInstanceRef};
-
-    #[test]
-    fn account_projection_stays_with_the_selected_host_when_catalog_updates() {
-        let local = DeviceId([1; 32]);
-        let remote = DeviceId([2; 32]);
-        let descriptor = |host, name: &str| HarnessInstanceDescriptor {
-            identity: HarnessInstanceRef {
-                driver: HarnessDriverKind::Codex,
-                host,
-                instance_id: "work".into(),
-            },
-            name: name.into(),
-            notes: String::new(),
-            capabilities: Default::default(),
-        };
-        let before = [
-            descriptor(local, "Local account"),
-            descriptor(remote, "Remote account"),
-        ];
-        let after = [descriptor(local, "New local name"), before[1].clone()];
-        let names = |accounts: &[HarnessInstanceDescriptor]| {
-            project_accounts(remote, accounts.iter().enumerate())
-                .map(|(_, account)| account.name.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&before), ["Remote account"]);
-        assert_eq!(names(&after), ["Remote account"]);
-        assert_eq!(
-            project_accounts(DeviceId([3; 32]), after.iter().enumerate()).count(),
-            0
-        );
-    }
 }

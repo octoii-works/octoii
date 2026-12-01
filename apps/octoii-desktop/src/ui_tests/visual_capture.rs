@@ -231,7 +231,6 @@ async fn capture_workbench_screens() {
         ui.wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
         ui.wait_for_node("composer-diff").await;
-        ui.wait_for_node("turn-change-summary").await;
         ui.wait_for("the linked Diff card", |tree| {
             tree.nodes.iter().any(|node| {
                 node.shown
@@ -253,8 +252,6 @@ async fn capture_workbench_screens() {
                     .map(str::to_owned)
             })
             .expect("the inline diff view has a stable ID");
-        let view_header = format!("thread-view-{view}");
-        ui.press(&view_header);
         ui.wait_for_node(&format!("thread-view-content-{view}"))
             .await;
         ui.wait_for("inline diff rows", |tree| {
@@ -269,24 +266,14 @@ async fn capture_workbench_screens() {
         assert!(!ui.has("right-panel"));
         ui.capture_png(&out_dir.join("m4b-thread-dark.png"));
         ui.press(&format!("thread-view-panel-{view}"));
-        ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
+        ui.wait_for_node(&format!("panel-body-view-{view}")).await;
         ui.press("thread-panel-toggle");
         ui.tap_link(&CardRef::InlineView(view.clone()).url(), Modifiers::META);
-        ui.wait_for_node(&format!("panel-tab-view-{view}")).await;
+        ui.wait_for_node(&format!("panel-body-view-{view}")).await;
         assert!(!ui.has("thread-inline-peek"));
         ui.press("thread-panel-toggle");
-        ui.press(&view_header);
 
-        let work_trigger = ui
-            .snapshot()
-            .nodes
-            .iter()
-            .filter_map(|node| node.test_id.as_deref())
-            .find(|id| id.starts_with("work-") && id.ends_with("-trigger"))
-            .map(str::to_owned)
-            .expect("the turn displays the collapsed ToolRun");
         ui.capture_png(&out_dir.join("m4b-toolrun-collapsed.png"));
-        ui.press(&work_trigger);
         if let Some(call_trigger) = ui
             .snapshot()
             .nodes
@@ -296,19 +283,14 @@ async fn capture_workbench_screens() {
             .map(str::to_owned)
         {
             ui.press(&call_trigger);
+            ui.capture_png(&out_dir.join("m4b-toolrun-expanded.png"));
+            ui.press(&call_trigger);
         }
-        ui.capture_png(&out_dir.join("m4b-toolrun-expanded.png"));
-        ui.press(&work_trigger);
 
         if ui.has("thread-back-to-bottom") {
             ui.press("thread-back-to-bottom");
         }
-        ui.wait_for_node("turn-change-summary").await;
-        ui.press("turn-change-summary");
-        ui.wait_for_node("turn-change-content").await;
-        assert!(!ui.has("right-panel"));
-        ui.capture_png(&out_dir.join("m4b-turn-changes-inline-dark.png"));
-        ui.press("turn-change-open-panel");
+        ui.press("composer-diff");
         ui.wait_for("Diff file navigation loads", |tree| {
             node(tree, "panel-diff-jump").is_some()
                 || node(tree, "panel-diff-file-ipc.rs").is_some()
@@ -324,12 +306,13 @@ async fn capture_workbench_screens() {
         })
         .await;
         ui.wait_for_node("panel-diff-line-unified-1").await;
-        ui.press("panel-new-tab");
-        ui.press("panel-open-files");
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-files");
         ui.wait_for_node("panel-files").await;
         ui.wait_for_node("panel-file-tree").await;
         ui.capture_png(&out_dir.join("m4b-right-panel-files-dark.png"));
-        ui.press("panel-tab-changes");
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-changes");
         ui.wait_for(
             "Changes lays out the added line after switching tabs",
             |tree| {
@@ -353,8 +336,8 @@ async fn capture_workbench_screens() {
         )
         .await;
         ui.capture_png(&out_dir.join("m4b-right-panel-changes-dark.png"));
-        ui.press("panel-new-tab");
-        ui.press("panel-open-terminals");
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-terminals");
         ui.wait_for_node("panel-terminals").await;
         ui.capture_png(&out_dir.join("m4b-right-panel-terminal-dark.png"));
         ui.press("thread-panel-toggle");
@@ -448,14 +431,13 @@ async fn capture_workbench_screens() {
         light_ui
             .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
-        light_ui.wait_for_node("turn-change-summary").await;
         light_ui.wait_for_node("composer-diff").await;
         light_ui.capture_png(&out_dir.join("m4b-thread-light.png"));
         light_ui.press("composer-diff");
         light_ui.wait_for_node("panel-diff-line-unified-1").await;
         light_ui.capture_png(&out_dir.join("m4b-right-panel-changes-light.png"));
-        light_ui.press("panel-new-tab");
-        light_ui.press("panel-open-files");
+        light_ui.press("panel-view-switcher");
+        light_ui.press("panel-view-switcher-option-files");
         light_ui.wait_for_node("panel-files").await;
         light_ui.wait_for_node("panel-file-tree").await;
         light_ui.capture_png(&out_dir.join("m4b-right-panel-files-light.png"));
@@ -470,7 +452,7 @@ async fn capture_workbench_screens() {
 
         let mut mobile_ui =
             Ui::launch_with_theme(runtime.clone(), SCREEN_COMPACT, ColorScheme::Dark);
-        mobile_ui.press("show-sidebar");
+        mobile_ui.capture_png(&out_dir.join("m4b-mobile-root-dark.png"));
         mobile_ui.press(&sidebar_id(&main_thread));
         mobile_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
@@ -478,7 +460,6 @@ async fn capture_workbench_screens() {
         mobile_ui
             .wait_for_code("let handle = RuntimeHandle::connect_or_spawn_daemon")
             .await;
-        mobile_ui.wait_for_node("turn-change-summary").await;
         mobile_ui.wait_for_node("composer-diff").await;
         mobile_ui.capture_png(&out_dir.join("m4b-mobile-dark.png"));
         mobile_ui.close();

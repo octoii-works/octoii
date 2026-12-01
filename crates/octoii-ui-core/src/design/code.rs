@@ -1,19 +1,12 @@
-//! Source highlighting and display for file previews, Markdown fences, and tool payloads.
+//! Source highlighting for file previews and Markdown code fences.
 
 use std::{
     borrow::Cow,
-    ops::Range,
     sync::{Arc, LazyLock},
 };
 
 use octara::{prelude::*, view::Rich};
 use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
-
-use crate::{
-    App,
-    design::popups::{ContextMenuAction, attach_context_menu},
-    prose::{copy_to_clipboard, selection_context_actions},
-};
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
 static HIGHLIGHTER: LazyLock<BuiltinHighlighter> = LazyLock::new(BuiltinHighlighter::default);
@@ -25,7 +18,6 @@ struct FenceHighlighter;
 impl CodeHighlighter for FenceHighlighter {
     fn highlight(&self, language: &str, source: &str) -> Option<Vec<Rich>> {
         if source.len() > SOURCE_PREVIEW_BYTES {
-            // The Markdown renderer uses its built-in scanner if a highlighter returns None.
             return Some(source.split('\n').map(Rich::from).collect());
         }
         paint_source(source, fence_language(language))
@@ -59,8 +51,6 @@ fn paint_display_lines(source: &str, language: &str) -> Option<Vec<Rich>> {
     if source.len() > SOURCE_PREVIEW_BYTES || language.is_empty() || source.is_empty() {
         return None;
     }
-    // Octara's highlighter splits on LF. File readers and code rows use
-    // str::lines, which excludes the CR in a CRLF and the final empty row.
     let normalized = if source.as_bytes().windows(2).any(|pair| pair == b"\r\n") {
         Cow::Owned(source.replace("\r\n", "\n"))
     } else {
@@ -78,15 +68,6 @@ pub fn source_lines(source: &str, language: &str) -> Vec<Rich> {
         .unwrap_or_else(|| source.lines().map(Rich::from).collect())
 }
 
-/// Tool payloads up to 40 lines shrink-wrap cleanly; larger outputs virtualize.
-const VIRTUAL_LINE_THRESHOLD: usize = 40;
-
-#[derive(Clone, Copy)]
-pub enum CodeTone {
-    Neutral,
-    Error,
-}
-
 fn fence_language(label: &str) -> &str {
     match label.trim() {
         "mts" | "cts" => "ts",
@@ -97,127 +78,9 @@ fn fence_language(label: &str) -> &str {
     }
 }
 
-/// Borderless, lightweight payload section for expanded tool inputs and outputs.
-pub fn tool_payload_card(
-    b: &mut BuildCx<'_>,
-    app: App,
-    label: impl Into<String>,
-    source: String,
-    language: &str,
-    tone: CodeTone,
-    test_id: String,
-) -> El {
-    let label = label.into();
-    let source = Arc::new(source);
-    let copy_source = source.clone();
-    let header = code_header(label, tone).h(24.0);
-    let body = col()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .rounded_md()
-        .bg(match tone {
-            CodeTone::Neutral => ColorToken::SurfaceElevated.into(),
-            CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
-        })
-        .scroll_policy(ScrollPolicy {
-            axes: ScrollAxes::Y,
-            ..ScrollPolicy::default()
-        })
-        .px_2()
-        .py_2()
-        .selectable(true)
-        .text_family(FontFamilyToken::Mono)
-        .style_with(move |r, style| {
-            let prose = r.get(app.appearance.prose_theme);
-            style
-                .text_size(prose.code_size)
-                .line_height(LineHeight::Relative(prose.code_line_height))
-        })
-        .text_wrap(TextWrap::Words);
-    let body = payload_body(b, body, source, language);
-    let card = col()
-        .test_id(test_id.clone())
-        .w(rel(1.0))
-        .min_w(0.0)
-        .gap_1()
-        .child(header)
-        .child(body);
-
-    attach_context_menu(
-        b,
-        format!("{test_id}-context-menu"),
-        "Payload actions",
-        card,
-        move |_, items| {
-            let mut actions = selection_context_actions(app, items);
-            let source = Arc::clone(&copy_source);
-            actions.push(
-                ContextMenuAction::new("copy-code", "Copy code", move |w| {
-                    copy_to_clipboard(w, app, (*source).clone());
-                })
-                .test_id(format!("{test_id}-copy-code")),
-            );
-            actions
-        },
-    )
-}
-
-fn payload_body(b: &mut BuildCx<'_>, body: El, source: Arc<String>, language: &str) -> El {
-    if line_ranges(&source)
-        .take(VIRTUAL_LINE_THRESHOLD + 1)
-        .count()
-        <= VIRTUAL_LINE_THRESHOLD
-    {
-        return body
-            .max_h(240.0)
-            .children(source_lines(&source, language).into_iter().map(text));
-    }
-    let lines = b.list_from(line_ranges(&source).enumerate());
-    let painted = paint_display_lines(&source, language);
-    let render_row =
-        move |b: &mut BuildCx<'_>, &index: &usize, line: RowSignal<Range<usize>>| match &painted {
-            Some(painted) => text(painted[index].clone()),
-            None => b.read(|r| r.with(line, |range| text(&source[range.clone()]))),
-        };
-    body.h(240.0).child(virtual_each(
-        lines,
-        VirtualOptions {
-            estimated_row_height: 18.0,
-            ..VirtualOptions::default()
-        },
-        render_row,
-    ))
-}
-
-fn line_ranges(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    source.split_inclusive('\n').scan(0, |offset, raw| {
-        let start = *offset;
-        *offset += raw.len();
-        let visible = match raw.strip_suffix('\n') {
-            Some(line) => line.strip_suffix('\r').unwrap_or(line),
-            None => raw,
-        };
-        Some(start..start + visible.len())
-    })
-}
-
-fn code_header(label: impl IntoText, tone: CodeTone) -> El {
-    row().select_none().align(AlignItems::Center).gap_2().child(
-        text(label)
-            .text_xs()
-            .text_weight(500)
-            .text_color(match tone {
-                CodeTone::Neutral => ColorToken::TextMuted,
-                CodeTone::Error => ColorToken::Danger,
-            }),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
     use octara_inspect::driver::HeadlessDriver;
 
     #[test]
@@ -319,68 +182,5 @@ mod tests {
         }
         let plain = FENCE_HIGHLIGHTER.highlight("rust", &over).unwrap();
         assert_eq!(plain, over.split('\n').map(Rich::from).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn payload_ranges_match_rust_lines_for_unicode_and_partial_lines() {
-        for source in ["", "\n", "\r\n", "\r", "\r\r\n", "\n初\r\n\t月 🌙\n\n未\r"] {
-            assert!(
-                line_ranges(source)
-                    .map(|range| &source[range])
-                    .eq(source.lines())
-            );
-        }
-    }
-
-    #[test]
-    fn giant_payload_mounts_only_a_window_of_rows() {
-        let mut driver = HeadlessDriver::default();
-        let source = Arc::new("let 項目 = 42; 🌙\r\n".repeat(5_100) + "最後 🌙\r");
-        let started = Instant::now();
-        let window = driver
-            .app_mut()
-            .open_window(WindowOptions::default(), move |b| {
-                payload_body(
-                    b,
-                    col()
-                        .test_id("payload")
-                        .w(520.0)
-                        .scroll_policy(ScrollPolicy {
-                            axes: ScrollAxes::Y,
-                            ..ScrollPolicy::default()
-                        }),
-                    source,
-                    "rust",
-                )
-            })
-            .unwrap();
-        let open_elapsed = started.elapsed();
-        let initial = payload_text(&driver, window);
-        assert_eq!(initial.first().copied(), Some("let 項目 = 42; 🌙"));
-        assert!(initial.len() <= 32, "mounted {} rows", initial.len());
-        assert!(!initial.contains(&"最後 🌙\r"));
-        let initial_count = initial.len();
-
-        let started = Instant::now();
-        driver
-            .app_mut()
-            .update_window(window, |w| w.scroll_to_end("payload"))
-            .unwrap();
-        let scroll_elapsed = started.elapsed();
-        let final_rows = payload_text(&driver, window);
-        assert_eq!(final_rows.last().copied(), Some("最後 🌙\r"));
-        assert!(final_rows.len() <= 32, "mounted {} rows", final_rows.len());
-        eprintln!(
-            "5,101-line tool output: {initial_count} mounted in {open_elapsed:?}, {} mounted after scrolling in {scroll_elapsed:?}",
-            final_rows.len()
-        );
-    }
-
-    fn payload_text(driver: &HeadlessDriver, window: WindowId) -> Vec<&str> {
-        let tree = driver.app().runtime().window(window).unwrap().tree();
-        tree.children(tree.test_ids("payload")[0])
-            .iter()
-            .filter_map(|&node| tree.text(node).map(|line| line.text.as_ref()))
-            .collect()
     }
 }

@@ -343,7 +343,7 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         ] {
             live.publish(LiveEvent::TokenDelta(text.into()));
         }
-        ui.wait_for_node("thread-view-live-surface").await;
+        ui.wait_for_node("thread-view-card-live-surface").await;
         ui.wait_for_link("octoii-view://live-surface").await;
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
         assert!(
@@ -359,7 +359,6 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
                 .is_some_and(|link| { link.href.starts_with("octoii-file://notes.txt") })),
             "streamed file path should expose an internal link"
         );
-        ui.press("thread-view-live-surface");
         assert!(!ui.has("right-panel"));
         ui.wait_for("the inline view content", |tree| {
             has_text(tree, "Streamed evidence")
@@ -367,8 +366,8 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         .await;
 
         ui.press("thread-panel-toggle");
-        ui.press("panel-new-tab");
-        ui.press("panel-open-terminals");
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-terminals");
         ui.press("panel-terminals-fixture");
         live.publish(LiveEvent::TerminalChunk {
             terminal: "fixture".into(),

@@ -1,24 +1,17 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_kit::{
-    ListboxState, PopupOptions, combobox,
-    headless::{Choice, ComboboxState, SelectionModel},
-    popover, select,
-};
+use octara_icons as icons;
+use octara_kit::{PopupOptions, popover};
 use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
 
 use crate::{
     App, bridge,
     design::{
-        controls::nav_row,
         keyed_by,
-        popups::{
-            choice_checked, choice_details, style_combobox_popover, style_popover_panel,
-            style_select_popover,
-        },
-        surface::ghost_trigger,
+        menus::{ChoiceItem, ChoiceMenu, style_overlay_panel},
+        primitives::{GhostTrigger, Pill, PillRow},
     },
 };
 
@@ -72,7 +65,7 @@ pub(super) fn model_picker(
     model: Signal<String>,
     label: ReadSignal<String>,
 ) -> El {
-    let choices = b.derive_list(move |r| {
+    let items = b.memo(move |r| {
         r.with(app.composer.models, |models| {
             models
                 .iter()
@@ -80,45 +73,42 @@ pub(super) fn model_picker(
                     let provider = split_model_id(&entry.id).0.map(provider_label);
                     let context = entry.context_length.map(compact_context);
                     let detail = match (provider, context) {
-                        (Some(provider), Some(context)) => format!("{provider} · {context}"),
-                        (Some(provider), None) => provider.to_owned(),
-                        (None, Some(context)) => context,
-                        (None, None) => String::new(),
+                        (Some(provider), Some(context)) => Some(format!("{provider} · {context}")),
+                        (Some(provider), None) => Some(provider.to_owned()),
+                        (None, Some(context)) => Some(context),
+                        (None, None) => None,
                     };
-                    (entry.id.clone(), Choice::new(&entry.id).description(detail))
+                    let mut item = ChoiceItem::new(entry.id.clone(), entry.id.clone());
+                    if let Some(detail) = detail {
+                        item = item.detail(detail);
+                    }
+                    item
                 })
-                .collect()
+                .collect::<Vec<_>>()
         })
     });
     let selected = b.binding(
         move |r| r.with(model, |model| (!model.is_empty()).then(|| model.clone())),
         move |w, choice| w.set(model, choice.unwrap_or_default()),
     );
-    let selection = SelectionModel::single(b, selected);
-    style_combobox_popover(
-        combobox(ComboboxState::new(b, choices, selection))
-            .test_id("composer-model")
-            .label("Model")
-            .placeholder("Search models…")
-            .popup(
-                PopupOptions::default()
-                    .width(400.0)
-                    .placement(Placement::ABOVE.align(Align::End).fit(true)),
-            )
-            .style_panel(|panel| panel.max_h(310.0))
-            .virtualized(VirtualOptions::default())
-            .trigger(move |_| {
-                belt_control(ghost_trigger(label))
-                    .px_0()
-                    .text_xs()
-                    .text_family(FontFamilyToken::Mono)
-                    .text_color(ColorToken::TextMuted)
-                    .max_w(MODEL_MAX_WIDTH)
-                    .tooltip("Model for the next turn")
-                    .a11y_value(label)
-            })
-            .render(choice_details(selected)),
+    ChoiceMenu::reactive(
+        "composer-model",
+        "Model",
+        move |_| {
+            belt_control(GhostTrigger::new(label).mono().build())
+                .px_0()
+                .max_w(MODEL_MAX_WIDTH)
+                .label("Model")
+                .tooltip("Model for the next turn")
+                .a11y_value(label)
+        },
+        items,
+        selected,
     )
+    .placement(Placement::ABOVE.align(Align::End).fit(true))
+    .placeholder("Search models…")
+    .width(380.0)
+    .max_height(310.0)
     .build(b)
 }
 
@@ -150,15 +140,15 @@ pub(super) fn effort_picker(
     label: ReadSignal<String>,
 ) -> El {
     let hint = "Reasoning effort for the default model";
-    let choices = b.list_from(
-        [
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Max,
-        ]
-        .map(|option| (effort_key(option), Choice::new(effort_label(option)))),
-    );
+    let items = [
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Max,
+    ]
+    .into_iter()
+    .map(|option| ChoiceItem::new(effort_key(option), effort_label(option)))
+    .collect::<Vec<_>>();
     let selected = b.binding(
         move |r| r.get(effort).map(effort_key),
         move |w, choice: Option<&'static str>| {
@@ -168,30 +158,21 @@ pub(super) fn effort_picker(
             }
         },
     );
-    style_select_popover(
-        select(ListboxState::new(
-            b,
-            choices,
-            SelectionModel::Single(selected),
-        ))
-        .test_id("composer-effort")
-        .label(hint)
-        .popup(
-            PopupOptions::default()
-                .width(148.0)
-                .placement(Placement::ABOVE.align(Align::End).fit(true)),
-        )
-        .trigger(move |_| {
-            belt_control(ghost_trigger(label))
+    ChoiceMenu::new(
+        "composer-effort",
+        "Reasoning effort",
+        move |_| {
+            belt_control(GhostTrigger::new(label).mono().build())
                 .px_0()
-                .text_xs()
-                .text_family(FontFamilyToken::Mono)
-                .text_color(ColorToken::TextMuted)
+                .label(hint)
                 .tooltip(hint)
                 .a11y_value(label)
-        })
-        .render(choice_checked(selected)),
+        },
+        items,
+        selected,
     )
+    .placement(Placement::ABOVE.align(Align::End).fit(true))
+    .width(148.0)
     .build(b)
 }
 
@@ -246,10 +227,10 @@ fn effort_label(effort: ReasoningEffort) -> &'static str {
 
 pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
     let label = b.memo(move |r| mode_short_label(r.get(mode)).to_owned());
-    let choices = b.list_from(
-        [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
-            .map(|option| (mode_key(option), Choice::new(mode_label(option)))),
-    );
+    let items = [Mode::Default, Mode::Auto, Mode::FullAccess, Mode::Plan]
+        .into_iter()
+        .map(|option| ChoiceItem::new(mode_key(option), mode_label(option)))
+        .collect::<Vec<_>>();
     let selected = b.binding(
         move |r| Some(mode_key(r.get(mode))),
         move |w, choice: Option<&'static str>| {
@@ -258,30 +239,22 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
             }
         },
     );
-    style_select_popover(
-        select(ListboxState::new(
-            b,
-            choices,
-            SelectionModel::Single(selected),
-        ))
-        .test_id("composer-mode")
-        .label("Permission mode")
-        .popup(
-            PopupOptions::default()
-                .width(148.0)
-                .placement(Placement::ABOVE.align(Align::End).fit(true)),
-        )
-        .trigger(move |_| {
-            belt_control(ghost_trigger(label))
+    ChoiceMenu::new(
+        "composer-mode",
+        "Permission mode",
+        move |_| {
+            belt_control(GhostTrigger::new(label).mono().build())
                 .px_0()
-                .text_xs()
-                .text_family(FontFamilyToken::Mono)
                 .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
+                .label("Permission mode")
                 .tooltip("Permission mode")
                 .a11y_value(label)
-        })
-        .render(choice_checked(selected)),
+        },
+        items,
+        selected,
     )
+    .placement(Placement::ABOVE.align(Align::End).fit(true))
+    .width(148.0)
     .build(b)
 }
 
@@ -327,42 +300,55 @@ fn mode_label(mode: Mode) -> &'static str {
 }
 
 pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
-    let choices = b.derive_list(move |r| {
+    let items = b.memo(move |r| {
         let local = app.local_device(r);
-        let mut choices = vec![(String::new(), Choice::new("No workspace"))];
+        let mut choices = vec![ChoiceItem::new(String::new(), "Personal")];
         r.with(app.data.catalog, |catalog| {
             choices.extend(catalog.workspaces.values().filter_map(|workspace| {
                 let (host, checkout) = workspace.select_checkout(local)?;
                 let place = if host == local { "Local" } else { "Remote" };
-                Some((
-                    workspace.id.clone(),
-                    Choice::new(&workspace.name)
-                        .description(format!("{place} · {}", checkout.root_path)),
-                ))
+                Some(
+                    ChoiceItem::new(workspace.id.clone(), workspace.name.clone())
+                        .detail(format!("{place} · {}", checkout.root_path)),
+                )
             }));
         });
         choices
+    });
+    let caption = b.memo(move |r| {
+        let current = r.get(app.composer.workspace);
+        match current {
+            None => "Personal".to_owned(),
+            Some(id) => r.with(app.data.catalog, |catalog| {
+                catalog
+                    .workspaces
+                    .get(&id)
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| "Personal".to_owned())
+            }),
+        }
     });
     let selected = b.binding(
         move |r| Some(r.get(app.composer.workspace).unwrap_or_default()),
         move |w, choice| w.set(app.composer.workspace, choice.filter(|id| !id.is_empty())),
     );
-    let selection = SelectionModel::single(b, selected);
-    style_combobox_popover(
-        combobox(ComboboxState::new(b, choices, selection))
-            .test_id("new-thread-workspace")
-            .label("Project or workspace")
-            .placeholder("Search workspaces…")
-            .popup(PopupOptions::default().width(320.0))
-            .trigger(move |label| {
-                ghost_trigger(label)
-                    .max_w(320.0)
-                    .px_2()
-                    .text_xs()
-                    .text_color(ColorToken::TextMuted)
-            })
-            .render(choice_details(selected)),
+    ChoiceMenu::reactive(
+        "new-thread-workspace",
+        "Workspace",
+        move |_| {
+            Pill::chrome(caption)
+                .leading_icon(icons::FOLDER)
+                .trailing_icon(icons::CHEVRON_DOWN)
+                .build()
+                .label("Project or workspace")
+                .a11y_value(caption)
+        },
+        items,
+        selected,
     )
+    .placement(Placement::BELOW.align(Align::Start).fit(true))
+    .placeholder("Search workspaces…")
+    .width(320.0)
     .build(b)
     .into_view()
 }
@@ -419,15 +405,16 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-branches")
         .popup(toolbar_popup())
-        .style_panel(style_popover_panel)
+        .style_panel(style_overlay_panel)
         .trigger(
-            belt_control(ghost_trigger(branch.unwrap_or("branch").to_owned()))
-                .px_0()
-                .text_xs()
-                .text_family(FontFamilyToken::Mono)
-                .text_color(ColorToken::TextMuted)
-                .max_w(160.0)
-                .label("Switch branch"),
+            belt_control(
+                GhostTrigger::new(branch.unwrap_or("branch").to_owned())
+                    .mono()
+                    .build(),
+            )
+            .px_0()
+            .max_w(160.0)
+            .label("Switch branch"),
         )
         .content(move |b| {
             let branches = b.signal(None::<Vec<String>>);
@@ -474,7 +461,8 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
                 .child(each(rows, move |_, name, _| {
                     let target = target.clone();
                     let name = name.clone();
-                    nav_row(text(&name))
+                    PillRow::new(text(&name).text_sm())
+                        .inset_plumb(false)
                         .test_id(format!("composer-branch-option-{name}"))
                         .on_press(move |w| {
                             let runtime = app.runtime(w);
@@ -497,6 +485,7 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
                                 },
                             );
                         })
+                        .build()
                 }))
         })
         .build(b)

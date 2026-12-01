@@ -2,16 +2,18 @@ use std::{collections::BTreeMap, fmt};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, button, icon_button, popover};
+use octara_kit::{PopupOptions, button, popover};
 use octoii_core::catalog::WorkspaceColor;
 
 use crate::{
     App,
     design::{
-        controls::nav_row,
         keyed_by,
-        popups::style_popover_panel,
-        workbench::{telemetry, workspace_color},
+        menus::style_overlay_panel,
+        primitives::{IconAction, PillRow},
+        stream::mono_meta,
+        tokens::SIDEBAR_INSET,
+        workbench::workspace_color,
     },
 };
 
@@ -84,7 +86,7 @@ pub(super) fn strip(
     b: &mut BuildCx<'_>,
     state: SidebarState,
     projects: ReadSignal<Projects>,
-    activity: ReadSignal<Activity>,
+    _activity: ReadSignal<Activity>,
 ) -> View {
     b.watch(
         move |r| {
@@ -100,53 +102,18 @@ pub(super) fn strip(
         },
     );
     let any_projects = move |r: &mut ReadCx<'_>| r.with(projects, |projects| !projects.is_empty());
-    let has_activity = move |r: &mut ReadCx<'_>| {
-        let current = r.get(activity);
-        current.waiting > 0 || current.running || r.get(state.active)
-    };
 
-    show(
-        move |r| any_projects(r) || has_activity(r),
-        move |_| {
-            row()
-                .test_id("sidebar-filters")
-                .h(STRIP_HEIGHT)
-                .shrink(0.0)
-                .min_w(0.0)
-                .pl(sp(3.5))
-                .pr(sp(3.5))
-                .gap(2.0)
-                .align(AlignItems::Center)
-                .child(show(any_projects, move |b| {
-                    project_picker(b, state, projects)
-                }))
-                .child(el().grow(1.0).basis(0.0).a11y_hidden())
-                .child(show(has_activity, move |_| {
-                    button(move |r: &mut ReadCx<'_>| {
-                        let waiting = r.get(activity).waiting;
-                        if waiting > 0 {
-                            format!("Waiting {waiting}")
-                        } else {
-                            "Active".into()
-                        }
-                    })
-                    .sm()
-                    .ghost()
-                    .style_label(|style| style.text_xs())
-                    .build()
-                    .test_id("sidebar-active-filter")
-                    .h(STRIP_HEIGHT)
-                    .min_h(0.0)
-                    .px(sp(1.5))
-                    .shrink(0.0)
-                    .selected(state.active)
-                    .when(State::SELECTED, |style| {
-                        style.bg(ColorToken::SurfaceSelected)
-                    })
-                    .on_press(move |w| w.update(state.active, |active| *active = !*active))
-                }))
-        },
-    )
+    show(any_projects, move |b| {
+        row()
+            .test_id("sidebar-filters")
+            .h(STRIP_HEIGHT)
+            .shrink(0.0)
+            .min_w(0.0)
+            .px(SIDEBAR_INSET)
+            .gap(2.0)
+            .align(AlignItems::Center)
+            .child(project_picker(b, state, projects))
+    })
 }
 
 fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal<Projects>) -> El {
@@ -189,7 +156,7 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .width(196.0)
                 .max_height(260.0),
         )
-        .style_panel(style_popover_panel)
+        .style_panel(style_overlay_panel)
         .trigger(
             button("")
                 .sm()
@@ -202,6 +169,9 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .border(0.0)
                 .bg(Color::TRANSPARENT)
                 .text_color(ColorToken::TextMuted)
+                .cursor(CursorStyle::PointingHand)
+                .select_none()
+                .motion_color()
                 .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
                 .label(move |r: &mut ReadCx<'_>| {
                     format!(
@@ -220,17 +190,19 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 move |_, key, entry| {
                     let select = key.clone();
                     let selected = key.clone();
-                    nav_row(project_caption(
+                    PillRow::new(project_caption(
                         move |r| r.try_get(entry).unwrap_or_default(),
                         false,
                     ))
+                    .inset_plumb(false)
                     .test_id(key.test_id())
-                    .selected(move |r: &mut ReadCx<'_>| {
-                        r.with(state.filter, |value| *value == selected)
-                    })
                     .on_press(move |w| {
                         w.set(state.filter, select.clone());
                         w.set(open, false);
+                    })
+                    .build()
+                    .selected(move |r: &mut ReadCx<'_>| {
+                        r.with(state.filter, |value| *value == selected)
                     })
                 },
             ))
@@ -241,12 +213,9 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
         show(
             move |r| r.get(state.filter) != ProjectFilter::All,
             move |_| {
-                icon_button(icons::X)
-                    .label("Clear project filter")
-                    .build()
-                    .size(STRIP_HEIGHT)
-                    .min_h(0.0)
-                    .shrink(0.0)
+                IconAction::ghost(icons::X, "Clear project filter")
+                    .size(20.0)
+                    .icon_size(12.0)
                     .test_id("sidebar-project-clear")
                     .on_press(move |w| w.set(state.filter, ProjectFilter::All))
             },
@@ -279,7 +248,7 @@ pub(super) fn project_caption(
     mono: bool,
 ) -> El {
     let name = move |r: &mut ReadCx<'_>| project(r).name;
-    let name = if mono { telemetry(name) } else { text(name) };
+    let name = if mono { mono_meta(name) } else { text(name) };
     row()
         .min_w(0.0)
         .align(AlignItems::Center)

@@ -6,7 +6,8 @@ mod list;
 use std::collections::{BTreeMap, BTreeSet};
 
 use octara::prelude::*;
-use octara_kit::{icon_button, search_field};
+use octara_icons as icons;
+use octara_kit::search_field;
 use octoii_core::catalog::ThreadSummary;
 use serde::{Deserialize, Serialize};
 
@@ -15,15 +16,13 @@ use self::filters::ProjectFilter;
 use crate::{
     App,
     bridge::thread_title_text,
-    design::{
-        tokens::{CONTROL_SM, HEADER_HEIGHT},
-        workbench::ActionGlyph,
-    },
+    design::{primitives::IconAction, scaffolds::SidebarShell, tokens::SIDEBAR_TOP_HEIGHT},
 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct SidebarState {
-    query: Signal<String>,
+    pub(crate) query: Signal<String>,
+    pub(crate) filter_open: Signal<bool>,
     filter: Signal<ProjectFilter>,
     active: Signal<bool>,
     pins: Binding<Pins>,
@@ -76,6 +75,7 @@ impl SidebarState {
         );
         Self {
             query: b.signal(String::new()),
+            filter_open: b.signal(false),
             filter: b.signal(ProjectFilter::All),
             active: app.layout.sidebar_active,
             pins,
@@ -87,6 +87,16 @@ impl SidebarState {
         let mut pins = w.get(self.pins);
         pins.toggle(thread);
         w.set(self.pins, pins);
+    }
+
+    pub(crate) fn open_filter(self, w: &mut WriteCx<'_>) {
+        w.set_if_changed(self.filter_open, true);
+        w.focus("sidebar-search");
+    }
+
+    pub(crate) fn close_filter(self, w: &mut WriteCx<'_>) {
+        w.set_if_changed(self.query, String::new());
+        w.set_if_changed(self.filter_open, false);
     }
 }
 
@@ -109,28 +119,48 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
             }
         },
     );
+    b.on_chord(
+        "alt+mod+f".parse().expect("valid filter shortcut"),
+        move |w| {
+            if w.with(app.security, Option::is_none) {
+                if !w.get(app.layout.sidebar_open) {
+                    w.set(app.layout.sidebar_open, true);
+                }
+                state.open_filter(w);
+            }
+        },
+    );
     let projects = filters::projects(b, app);
     let (threads, activity) = list::threads(b, app, state, projects);
-    let filters = filters::strip(b, state, projects, activity);
+    let filter_strip = filters::strip(b, state, projects, activity);
     let advisories = advisories::notices(b, app);
-    let footer = footer::footer(b, app);
 
-    col()
+    let list_body = col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .child(filter_strip)
+        .child(threads)
+        .child(advisories);
+
+    let compact = app.layout.compact;
+    SidebarShell::new(list_body)
+        .top(show(
+            move |r| !r.get(compact),
+            move |_| titlebar(app, state.filter),
+        ))
+        .filter(transient_filter_bar(b, state))
+        .bottom(show(
+            move |r| !r.get(compact),
+            move |b| footer::footer(b, app, state, activity),
+        ))
         .test_id("sidebar")
+        .build()
         .role(Role::Navigation)
         .label("Threads")
-        .h(rel(1.0))
-        .min_h(0.0)
-        .min_w(0.0)
+        .w(rel(1.0))
         .text_color(ColorToken::Text)
-        .child((
-            titlebar(app, state.filter),
-            search(b, state.query),
-            filters,
-            threads,
-            advisories,
-            footer,
-        ))
 }
 
 #[ui]
@@ -138,35 +168,33 @@ fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
     row()
         .test_id("sidebar-header")
         .window_drag_region(true)
+        .w(rel(1.0))
         .shrink(0.0)
         .min_w(0.0)
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
             let left = if chrome.left > 0.0 {
-                chrome.left + 8.0
+                chrome.left + 4.0
             } else {
-                14.0
+                4.0
             };
             style
-                .h(HEADER_HEIGHT.max(chrome.bottom))
+                .h(SIDEBAR_TOP_HEIGHT.max(chrome.bottom))
                 .pl(left)
-                .pr((chrome.right + 8.0).max(14.0))
+                .pr(chrome.right)
         })
         .align(AlignItems::Center)
+        .justify(JustifyContent::End)
         .gap_1()
         .child(
-            icon_button(ActionGlyph::Sidebar.icon())
-                .label("Hide sidebar")
-                .build()
-                .size(CONTROL_SM)
+            IconAction::ghost(icons::PANEL_LEFT, "Hide sidebar")
+                .size(28.0)
                 .test_id("sidebar-collapse")
                 .on_press(move |w| w.set(app.layout.sidebar_open, false)),
         )
         .child(
-            icon_button(ActionGlyph::Add.icon())
-                .label("New thread")
-                .build()
-                .size(CONTROL_SM)
+            IconAction::ghost(icons::PLUS, "New thread")
+                .size(28.0)
                 .test_id("sidebar-new-thread")
                 .on_press(move |w| match w.get(filter) {
                     ProjectFilter::Workspace(id) => app.begin_new_in(w, id),
@@ -179,21 +207,36 @@ fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
         )
 }
 
-fn search(b: &mut BuildCx<'_>, query: Signal<String>) -> El {
-    search_field(query.into())
-        .input_id("sidebar-search")
-        .label("Search threads")
-        .build(b)
-        .test_id("sidebar-toolbar")
-        .border(0.0)
-        .bg(ColorToken::SurfaceElevated)
-        .rounded_md()
-        .px_2()
-        .focus_within(|style| style.bg(ColorToken::SurfaceElevated).ring(0.0))
-        .mx(sp(3.5))
-        .my(sp(1.0))
-        .min_w(0.0)
-        .shrink(0.0)
+fn transient_filter_bar(b: &mut BuildCx<'_>, state: SidebarState) -> View {
+    let visible =
+        b.memo(move |r| r.get(state.filter_open) || r.with(state.query, |q| !q.is_empty()));
+    show(
+        move |r| r.get(visible),
+        move |b| {
+            search_field(state.query.into())
+                .input_id("sidebar-search")
+                .label("Search threads")
+                .autofocus()
+                .build(b)
+                .test_id("sidebar-toolbar")
+                .border(0.0)
+                .bg(ColorToken::SurfaceElevated)
+                .rounded_md()
+                .px_2()
+                .focus_within(|style| style.bg(ColorToken::SurfaceSelected).ring(0.0))
+                .mx(sp(1.0))
+                .min_w(0.0)
+                .shrink(0.0)
+                .motion_smooth()
+                .on_key(move |w, event| {
+                    if event.key == Key::Escape && event.modifiers.is_empty() {
+                        state.close_filter(w);
+                        return true;
+                    }
+                    false
+                })
+        },
+    )
 }
 
 fn thread_title(thread: Option<&ThreadSummary>) -> String {

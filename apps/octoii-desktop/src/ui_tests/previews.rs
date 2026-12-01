@@ -189,22 +189,22 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
 
         ui.press("thread-panel-toggle");
         assert!(ui.has("panel-empty"));
-        ui.press("panel-new-tab");
-        ui.press("panel-open-files");
+        ui.press("panel-empty-files");
         assert!(ui.has("panel-files"));
-        ui.press("panel-new-tab");
-        ui.press("panel-open-changes");
-        assert!(ui.has("panel-tab-files"));
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-changes");
         assert!(ui.has("panel-changes"));
 
         let sidebar_width = ui.width("sidebar-shell") + ui.width("sidebar-splitter");
         let conversation = ui.node("conversation").target.node().unwrap();
         let splitter = ui.node("panel-splitter").target;
+        let gap = ui.width("panel-splitter");
+        let outer_x = gap * 2.0;
         let split_width = ui.width("right-panel");
-        assert_eq!(ui.width("panel-splitter"), 8.0);
+        assert_eq!(gap, 6.0);
         assert_eq!(
             ui.width("conversation"),
-            SCREEN_WIDE.width - sidebar_width - 8.0 - split_width
+            SCREEN_WIDE.width - outer_x - sidebar_width - gap - split_width
         );
         ui.act(
             splitter,
@@ -219,7 +219,10 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         ui.press("panel-fill");
         assert!(!ui.has("conversation"));
         assert!(!ui.has("panel-splitter"));
-        assert_eq!(ui.width("right-panel"), SCREEN_WIDE.width - sidebar_width);
+        assert_eq!(
+            ui.width("right-panel"),
+            SCREEN_WIDE.width - outer_x - sidebar_width
+        );
         ui.press("panel-diff-more");
         let split = "panel-diff-layout-option-Split";
         ui.wait_for_node(split).await;
@@ -250,14 +253,12 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         .await;
         ui.press("panel-fill");
 
-        ui.press("panel-tab-files");
+        ui.press("panel-view-switcher");
+        ui.press("panel-view-switcher-option-files");
         assert!(ui.has("panel-files"));
         assert!(!ui.has("panel-changes"));
-        ui.press("panel-close-files");
-        assert!(!ui.has("panel-tab-files"));
-        assert!(ui.has("panel-changes"));
         let pane = ui.node("right-panel").target.node().unwrap();
-        ui.press("panel-close-changes");
+        ui.press("panel-close");
         assert!(!ui.has("right-panel"));
         assert_eq!(ui.runtime_window().tree().test_ids("right-panel"), &[pane]);
         ui.dispatch(Input::Host(HostReply::MenuCommand {
@@ -296,6 +297,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
             node(tree, &notes_id).is_none()
         })
         .await;
+        ui.press("sidebar-filter-toggle");
         ui.replace_text("sidebar-search", "Architecture");
         ui.wait_for_node(&notes_id).await;
         let target = ui.node(&notes_id).target;
@@ -337,11 +339,10 @@ async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
         let thread = create_thread(&runtime, &model, "Review this change", Some(workspace)).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_COMPACT);
 
-        assert!(!ui.has("sidebar"));
-        ui.press("show-sidebar");
-        assert!(ui.has("sidebar-drawer"));
+        assert!(ui.has("mobile-root-scaffold"));
+        assert!(ui.has("sidebar"));
         ui.press(&sidebar_id(&thread));
-        assert!(!ui.has("sidebar-drawer"));
+        assert!(!ui.has("sidebar"));
         ui.wait_for_title("Review this change").await;
 
         ui.wait_for_node("composer-diff").await;

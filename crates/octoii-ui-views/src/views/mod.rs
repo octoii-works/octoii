@@ -83,7 +83,7 @@ fn durable(app: App, panel: PanelState, thread: &str, id: &str) -> El {
         ))
 }
 
-pub(crate) fn inline_view(_b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
+pub fn inline_view(_b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
     let content_thread = Arc::<str>::from(thread);
     col()
         .min_w(0)

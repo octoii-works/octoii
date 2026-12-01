@@ -33,9 +33,3 @@ pub const HOVER_ACTION_HEIGHT: f32 = 22.0;
 
 /// Left navigation column width in Settings.
 pub const SETTINGS_NAV_WIDTH: f32 = 208.0;
-
-// Legacy dimension constants retained temporarily until Step 2 migrates remaining callers.
-pub const SUB_TOOLBAR_HEIGHT: f32 = 28.0;
-pub const CONTROL_SM: f32 = 28.0;
-pub const NAV_ROW_HEIGHT: f32 = 32.0;
-pub const THREAD_ROW_HEIGHT: f32 = 32.0;

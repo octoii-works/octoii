@@ -21,28 +21,28 @@ pub enum PillVariant {
 }
 
 /// Compact borderless pill (`Chrome` or calm `InlineLink`).
-pub struct Pill {
+pub struct Pill<T: IntoText = String> {
     variant: PillVariant,
-    label: String,
+    label: T,
     leading: Option<LucideIcon>,
     trailing: Option<LucideIcon>,
     test_id: Option<String>,
     on_press: Option<PressHandler>,
 }
 
-impl Pill {
-    pub fn chrome(label: impl Into<String>) -> Self {
+impl<T: IntoText> Pill<T> {
+    pub fn chrome(label: T) -> Self {
         Self::new(PillVariant::Chrome, label)
     }
 
-    pub fn inline_link(label: impl Into<String>) -> Self {
+    pub fn inline_link(label: T) -> Self {
         Self::new(PillVariant::InlineLink, label)
     }
 
-    pub fn new(variant: PillVariant, label: impl Into<String>) -> Self {
+    pub fn new(variant: PillVariant, label: T) -> Self {
         Self {
             variant,
-            label: label.into(),
+            label,
             leading: None,
             trailing: None,
             test_id: None,
@@ -138,7 +138,7 @@ impl Pill {
     }
 }
 
-impl IntoView for Pill {
+impl<T: IntoText> IntoView for Pill<T> {
     fn into_view(self) -> View {
         self.build().into_view()
     }
@@ -266,17 +266,17 @@ impl IntoView for IconAction {
 
 /// Borderless pure-text trigger (`TextMuted` -> `Text` on hover, `PointingHand`,
 /// `.select_none()`, `MotionToken::Color`) for statusline items (`branch`, `model`, `effort`).
-pub struct GhostTrigger {
-    label: String,
+pub struct GhostTrigger<T: IntoText = String> {
+    label: T,
     mono: bool,
     test_id: Option<String>,
     on_press: Option<PressHandler>,
 }
 
-impl GhostTrigger {
-    pub fn new(label: impl Into<String>) -> Self {
+impl<T: IntoText> GhostTrigger<T> {
+    pub fn new(label: T) -> Self {
         Self {
-            label: label.into(),
+            label,
             mono: false,
             test_id: None,
             on_press: None,
@@ -333,7 +333,7 @@ impl GhostTrigger {
     }
 }
 
-impl IntoView for GhostTrigger {
+impl<T: IntoText> IntoView for GhostTrigger<T> {
     fn into_view(self) -> View {
         self.build().into_view()
     }
@@ -343,6 +343,7 @@ impl IntoView for GhostTrigger {
 /// `rounded_lg`, `SurfaceSelected` / `SurfaceHover`, `MotionToken::Color`, `HapticToken::Selection`.
 pub struct PillRow {
     selected: bool,
+    disabled: bool,
     inset_plumb: bool,
     leading: Option<View>,
     content: View,
@@ -355,6 +356,7 @@ impl PillRow {
     pub fn new(content: impl IntoView) -> Self {
         Self {
             selected: false,
+            disabled: false,
             inset_plumb: true,
             leading: None,
             content: content.into_view(),
@@ -366,6 +368,11 @@ impl PillRow {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -435,6 +442,9 @@ impl PillRow {
         }
         if let Some(id) = self.test_id {
             item = item.test_id(id);
+        }
+        if self.disabled {
+            item = item.disabled(true).opacity(0.45);
         }
         if let Some(on_press) = self.on_press {
             item = item.role(Role::Button).focusable().on_press(move |w| {

@@ -209,6 +209,9 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                 app.travel(w, HistoryDirection::Back);
             }
         })
+        .on_command("navigation.forward", move |w| {
+            app.travel(w, HistoryDirection::Forward);
+        })
 }
 
 fn menu(label: &str, command: &str, shortcut: &str) -> MenuItem {

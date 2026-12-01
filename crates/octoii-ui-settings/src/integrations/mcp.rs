@@ -1,16 +1,11 @@
 use std::collections::BTreeMap;
 
 use octara::prelude::*;
-use octara_kit::{text_area, text_field};
+use octara_kit::{disclosure, text_area, text_field};
 use octoii_core::catalog::{McpConfig, McpTransport};
 use octoii_ui_core::{
     App,
-    design::{
-        controls::segmented_control,
-        disclosure::disclosure_row,
-        keyed_by,
-        surface::{hairline_divider, section_heading},
-    },
+    design::{inputs::SegmentedPill, keyed_by},
 };
 
 use crate::{
@@ -197,7 +192,14 @@ pub(crate) fn mcp(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
             row()
                 .align(AlignItems::Center)
                 .gap_2()
-                .child(section_heading("MCP servers").grow(1.0))
+                .child(
+                    text("MCP servers")
+                        .role(Role::Heading)
+                        .level(3)
+                        .text_sm()
+                        .text_weight(600)
+                        .grow(1.0),
+                )
                 .child(
                     action_button("Add server", move |w| editor.open_new(w))
                         .test_id("mcp-add-server")
@@ -248,23 +250,24 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
     );
     let refresh_name = name.to_owned();
     let remove_name = name.to_owned();
-    col()
-        .gap_2()
-        .child(hairline_divider())
-        .child(disclosure_row(
-            b,
-            &format!("mcp-{name}"),
-            open.into(),
-            row()
-                .align(AlignItems::Center)
-                .gap_2()
-                .child(text(name.to_owned()).text_weight(550))
-                .child(muted(bind(move |r| {
-                    r.with(health, |health| health.label())
-                }))),
-            move |_| {
+    col().pt(sp(2.0)).gap_2().child(
+        disclosure(open)
+            .id(format!("mcp-{name}"))
+            .w(rel(1.0))
+            .min_w(0.0)
+            .header(
+                row()
+                    .align(AlignItems::Center)
+                    .gap_2()
+                    .child(text(name.to_owned()).text_weight(550))
+                    .child(muted(bind(move |r| {
+                        r.with(health, |health| health.label())
+                    }))),
+            )
+            .content(move |_| {
                 col()
                     .min_w(0.0)
+                    .pl(16.0)
                     .gap_2()
                     .child(muted(details.clone()))
                     .child(keyed_by(
@@ -317,8 +320,8 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
                                 }
                             })),
                     )
-            },
-        ))
+            }),
+    )
 }
 
 fn probe(w: &mut WriteCx<'_>, app: App, name: &str, health: Signal<Health>) {
@@ -344,8 +347,7 @@ fn probe(w: &mut WriteCx<'_>, app: App, name: &str, health: Signal<Health>) {
 }
 
 fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
-    let transport = segmented_control(
-        b,
+    let transport = SegmentedPill::new(
         "mcp-transport",
         "Transport",
         editor.transport.into(),
@@ -353,15 +355,16 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
             (Transport::Stdio, "Stdio", "stdio"),
             (Transport::Http, "HTTP", "http"),
         ],
-    );
+    )
+    .build(b);
     col()
+        .pt(sp(2.0))
         .gap_2()
-        .child(hairline_divider())
         .child(show(
             move |r| r.get(editor.target) == Some(Target::New),
             move |_| field(editor.name, editor.saving, "Server name", "Server name"),
         ))
-        .child(transport.configure(move |group| group.disabled_when(editor.saving)))
+        .child(transport.disabled_when(editor.saving))
         .child(keyed_by(
             "mcp-transport-details",
             move |r| r.get(editor.transport),

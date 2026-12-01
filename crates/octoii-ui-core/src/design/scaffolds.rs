@@ -349,6 +349,7 @@ impl ToolPaneScaffold {
 /// `PaneWidthClass` (`Wide` / `Narrow` / `Compact`) via `ReadingWidthContext`.
 pub struct ReadingColumn {
     content: Box<dyn FnOnce(&mut BuildCx<'_>) -> View>,
+    full_bleed: bool,
     test_id: Option<String>,
 }
 
@@ -358,8 +359,16 @@ impl ReadingColumn {
     ) -> Self {
         Self {
             content: Box::new(move |b| render(b).into_view()),
+            full_bleed: false,
             test_id: None,
         }
+    }
+
+    /// Keep full pane width for virtualized scrollports whose rows center themselves
+    /// while keeping the scrollbar flush with the pane edge.
+    pub fn full_bleed(mut self, enabled: bool) -> Self {
+        self.full_bleed = enabled;
+        self
     }
 
     pub fn test_id(mut self, id: impl Into<String>) -> Self {
@@ -376,18 +385,27 @@ impl ReadingColumn {
             })
         });
         let render = self.content;
+        let full_bleed = self.full_bleed;
         let inner = scoped(move |b| {
             b.provide(ReadingWidthContext(width_class));
-            col().w(rel(1.0)).max_w(720.0).min_w(0.0).child(render(b))
+            let mut column = col().grow(1.0).basis(0.0).w(rel(1.0)).min_w(0.0).min_h(0.0);
+            if !full_bleed {
+                column = column.max_w(720.0);
+            }
+            column.child(render(b))
         });
 
         let mut outer = col()
+            .grow(1.0)
+            .basis(0.0)
             .w(rel(1.0))
             .min_w(0.0)
-            .px_4()
-            .align(AlignItems::Center)
+            .min_h(0.0)
             .observe_geometry(geometry)
             .child(inner);
+        if !full_bleed {
+            outer = outer.px_4().align(AlignItems::Center);
+        }
         if let Some(id) = self.test_id {
             outer = outer.test_id(id);
         }
@@ -399,6 +417,7 @@ impl ReadingColumn {
 /// zero vertical divider).
 pub struct SettingsScaffold {
     scroll_y: ReadSignal<f32>,
+    compact: Option<ReadSignal<bool>>,
     nav: View,
     header_leading: Option<View>,
     header_trailing: Option<View>,
@@ -410,12 +429,18 @@ impl SettingsScaffold {
     pub fn new(scroll_y: ReadSignal<f32>, nav: impl IntoView) -> Self {
         Self {
             scroll_y,
+            compact: None,
             nav: nav.into_view(),
             header_leading: None,
             header_trailing: None,
             sections: Vec::new(),
             test_id: None,
         }
+    }
+
+    pub fn compact(mut self, compact: ReadSignal<bool>) -> Self {
+        self.compact = Some(compact);
+        self
     }
 
     pub fn header_leading(mut self, view: impl IntoView) -> Self {
@@ -454,7 +479,8 @@ impl SettingsScaffold {
             header = header.trailing(trailing);
         }
 
-        let nav_col = col()
+        let compact = self.compact;
+        let mut nav_col = col()
             .role(Role::Navigation)
             .w(SETTINGS_NAV_WIDTH)
             .h(rel(1.0))
@@ -465,9 +491,19 @@ impl SettingsScaffold {
             .bg(ColorToken::Background)
             .border(0.0)
             .child(self.nav);
+        if let Some(compact) = compact {
+            nav_col = nav_col.style_with(move |r, style| {
+                if r.get(compact) {
+                    style.w(rel(1.0)).h(Length::Auto)
+                } else {
+                    style.w(SETTINGS_NAV_WIDTH).h(rel(1.0))
+                }
+            });
+        }
 
         let content_col = col()
             .grow(1.0)
+            .basis(0.0)
             .min_w(0.0)
             .min_h(0.0)
             .bg(ColorToken::Surface)
@@ -489,6 +525,7 @@ impl SettingsScaffold {
             .size(rel(1.0))
             .min_w(0.0)
             .min_h(0.0)
+            .bg(ColorToken::Background)
             .rounded_xl()
             .border(0.0)
             .shadow_lg()
@@ -496,6 +533,15 @@ impl SettingsScaffold {
             .overflow_y(Overflow::Hidden)
             .contain_content()
             .child((nav_col, content_col));
+        if let Some(compact) = compact {
+            sheet = sheet.style_with(move |r, style| {
+                if r.get(compact) {
+                    style.direction(FlexDirection::Column)
+                } else {
+                    style.direction(FlexDirection::Row)
+                }
+            });
+        }
         if let Some(id) = self.test_id {
             sheet = sheet.test_id(id);
         }

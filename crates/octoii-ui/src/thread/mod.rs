@@ -1,7 +1,6 @@
-//! Thread conversation page: header, virtualized transcript, and dock.
+//! Thread conversation page: `PaneScaffold`, `ScrollFadeHeader`, `ReadingColumn`, virtualized transcript, and dock.
 
 use crate::cards;
-use octoii_ui_views::panel::PanelState;
 mod inbox;
 mod message;
 mod viewport;
@@ -13,31 +12,26 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    PopoverState, PopupOptions, button, headless::DisclosureState, icon_button, popover,
-};
-use octoii_client::workspace::{DiffScope, WorkspaceDiff};
-use octoii_core::{agent::AgentPhase, catalog::ThreadStatus};
+use octara_kit::{PopoverState, PopupOptions, button, popover};
+use octoii_core::catalog::ThreadStatus;
 
 use crate::{
     App,
-    bridge::{Attention, SharedThread, change_counts, changed_files, host_name, thread_title_text},
+    bridge::{Attention, SharedThread, host_name, thread_title_text},
     composer,
     design::{
-        controls::status_pill,
-        disclosure::disclosure_branch,
         keyed_by,
+        menus::style_overlay_panel,
         navigation::history_controls,
-        popups::style_popover_panel,
-        tokens::{HEADER_HEIGHT, READING_WIDTH},
-        workbench::{ActionGlyph, StatusGlyph, diff_counts, telemetry},
+        primitives::{GhostTrigger, IconAction, Pill, PillRow},
+        scaffolds::{PaneScaffold, ReadingColumn},
+        stream::mono_meta,
+        workbench::ActionGlyph,
     },
-    panel, views,
 };
 
-pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>) -> El {
+pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, _width: ReadSignal<f32>) -> El {
     let memory = b.context::<ViewportMemory>().expect("transcript cache");
-    let wide = b.memo(move |r| r.get(width) >= 832.0);
     let selected = b.memo(move |r| r.with(app.layout.current, Option::is_some));
     let projection = b.memo(move |r| {
         SharedThread(
@@ -45,28 +39,46 @@ pub(crate) fn conversation(b: &mut BuildCx<'_>, app: App, width: ReadSignal<f32>
                 .and_then(|id| app.data.thread(r, &id)),
         )
     });
+    let header_scroll_y = b.signal(0.0_f32);
     b.watch(
         move |r| r.get(app.layout.current),
         move |w, _, _| {
             w.set_if_changed(app.layout.lineage_open, false);
+            w.set_if_changed(header_scroll_y, 0.0);
         },
     );
-    col()
-        .test_id("conversation")
-        .min_w(0.0)
-        .min_h(0.0)
-        .grow(1.0)
-        .basis(0.0)
-        .h(rel(1.0))
-        .child(header(app, width, wide, projection, selected))
-        .child(show(
-            move |r| !r.get(selected),
-            move |b| composer::new_thread(b, app),
-        ))
-        .child(show(
-            move |r| r.get(selected),
-            move |b| thread_body(b, app, projection, memory),
-        ))
+
+    let header_leading = header_leading_slot(b, app, projection, selected);
+    let header_trailing = show(move |r| r.get(selected), move |_| header_controls(app));
+
+    let body = ReadingColumn::new(move |_b| {
+        col()
+            .grow(1.0)
+            .basis(0.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w(rel(1.0))
+            .h(rel(1.0))
+            .child(show(
+                move |r| !r.get(selected),
+                move |b| composer::new_thread(b, app),
+            ))
+            .child(show(
+                move |r| r.get(selected),
+                move |b| thread_body(b, app, projection, memory, header_scroll_y),
+            ))
+    })
+    .full_bleed(true)
+    .build(b);
+
+    let compact = b.sample(app.layout.compact);
+    let mut scaffold = PaneScaffold::new(header_scroll_y.read_only(), body).test_id("conversation");
+    if !compact {
+        scaffold = scaffold
+            .header_leading(header_leading)
+            .header_trailing(header_trailing);
+    }
+    scaffold.build()
 }
 
 fn thread_body(
@@ -74,6 +86,7 @@ fn thread_body(
     app: App,
     projection: ReadSignal<SharedThread>,
     memory: ViewportMemory,
+    header_scroll_y: Signal<f32>,
 ) -> El {
     crate::approval::provide_fold(b);
     col()
@@ -81,60 +94,48 @@ fn thread_body(
         .basis(0.0)
         .min_h(0.0)
         .min_w(0.0)
+        .w(rel(1.0))
         .child(keyed(
             move |r| r.get(app.layout.current).unwrap_or_default(),
-            move |b, id| active_transcript(b, app, id, memory),
+            move |b, id| active_transcript(b, app, id, memory, header_scroll_y),
         ))
         .child(composer::dock(b, app, projection))
 }
 
-fn header_bar(app: App, width: ReadSignal<f32>) -> El {
+fn header_leading_slot(
+    _b: &mut BuildCx<'_>,
+    app: App,
+    projection: ReadSignal<SharedThread>,
+    selected: ReadSignal<bool>,
+) -> El {
     row()
         .test_id("thread-header")
-        .window_drag_region(true)
         .min_w(0.0)
-        .shrink(0.0)
+        .grow(1.0)
+        .basis(0.0)
+        .gap_2()
+        .align(AlignItems::Center)
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
-            let reading_w = r.with(app.appearance.active_theme, |theme| {
-                theme.container_of(READING_WIDTH)
-            });
             let docked_sidebar = !r.get(app.layout.compact)
                 && r.get(app.layout.sidebar_open)
                 && !r.get(app.layout.main_zoomed);
-            let chrome_left = if docked_sidebar { 0.0 } else { chrome.left };
-            let chrome_right = if r.get(app.layout.panel_open) {
-                0.0
+            if docked_sidebar || r.get(app.layout.compact) {
+                style
             } else {
-                chrome.right
-            };
-            let show_leading = r.get(app.layout.compact)
-                || !r.get(app.layout.sidebar_open)
-                || app.layout.workspace.can_go_back(r)
-                || app.layout.workspace.can_go_forward(r);
-            let col_gutter = ((r.get(width) - reading_w) * 0.5).max(24.0);
-            let left = if show_leading {
-                chrome_left.max(24.0)
-            } else {
-                col_gutter.max(chrome_left + 24.0)
-            };
-            let right = col_gutter.max(chrome_right + 16.0);
-            style
-                .min_h(HEADER_HEIGHT.max(chrome.bottom))
-                .pl(left)
-                .pr(right)
+                style.pl(chrome.left)
+            }
         })
-        .align(AlignItems::Center)
         .child(show(
-            move |r| r.get(app.layout.compact) || !r.get(app.layout.sidebar_open),
+            move |r| !r.get(app.layout.compact) && !r.get(app.layout.sidebar_open),
             move |_| {
-                row().items_center().gap_1().pr(sp(2.0)).child((
-                    icon_button(icons::PANEL_LEFT)
-                        .label("Show sidebar")
+                row().items_center().gap_1().pr(sp(1.0)).child((
+                    IconAction::ghost(icons::PANEL_LEFT, "Show sidebar")
+                        .size(26.0)
                         .test_id("show-sidebar")
                         .on_press(move |w| w.set(app.layout.sidebar_open, true)),
-                    icon_button(icons::PLUS)
-                        .label("New thread")
+                    IconAction::ghost(icons::PLUS, "New thread")
+                        .size(26.0)
                         .on_press(|w| w.request_command("octoii.new")),
                 ))
             },
@@ -145,7 +146,129 @@ fn header_bar(app: App, width: ReadSignal<f32>) -> El {
                 history_controls("navigation", app.layout.workspace, move |w, step| {
                     app.travel(w, step);
                 })
-                .pr(sp(2.0))
+            },
+        ))
+        .child(keyed_by(
+            "header-session-pill",
+            move |r| {
+                let current = r.get(app.layout.current);
+                let has_lineage = current.as_deref().is_some_and(|id| {
+                    !lineage_ancestors(r, app, id).is_empty()
+                        || !lineage_children(r, app, id).is_empty()
+                });
+                let ws_name = current
+                    .as_deref()
+                    .and_then(|id| app.data.workspace(r, id))
+                    .map(|ws| {
+                        let host = ws
+                            .checkout(app.local_device(r))
+                            .is_none()
+                            .then(|| host_name(r, app, &ws));
+                        (ws.name, host)
+                    });
+                (current.is_some(), has_lineage, ws_name)
+            },
+            move |b, &(is_selected, has_lineage, ref ws_info)| {
+                let title_node = header_title(app, projection);
+                let ws_suffix = ws_info.as_ref().map(|(name, host)| {
+                    let mut suffix = row()
+                        .test_id("thread-workspace")
+                        .role(Role::Group)
+                        .label(name.clone())
+                        .align(AlignItems::Center)
+                        .gap_1()
+                        .shrink(0.0)
+                        .child(mono_meta("·").a11y_hidden())
+                        .child(
+                            text(name)
+                                .text_xs()
+                                .text_color(ColorToken::TextMuted)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .max_w(120.0),
+                        );
+                    if let Some(host) = host {
+                        suffix = suffix
+                            .child(icon(icons::MONITOR.into()).size(11.0).a11y_hidden())
+                            .child(
+                                text(host)
+                                    .text_xs()
+                                    .text_color(ColorToken::TextMuted)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .max_w(80.0)
+                                    .test_id("thread-remote-host")
+                                    .tooltip(host.clone()),
+                            );
+                    }
+                    suffix
+                });
+
+                let pill_body = row()
+                    .h(26.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .align(AlignItems::Center)
+                    .rounded(Radius::Full)
+                    .border(0.0)
+                    .bg(if is_selected {
+                        ColorToken::SurfaceElevated.into()
+                    } else {
+                        ColorValue::Color(Color::TRANSPARENT)
+                    })
+                    .select_none()
+                    .motion_color()
+                    .child(title_node)
+                    .children(ws_suffix);
+
+                if !has_lineage {
+                    return pill_body;
+                }
+                popover(PopoverState::controlled(app.layout.lineage_open.into()))
+                    .test_id("thread-lineage-popover")
+                    .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
+                    .style_panel(|style| style_overlay_panel(style).p_2().min_w(260.0).max_w(360.0))
+                    .trigger(
+                        pill_body
+                            .role(Role::Button)
+                            .focusable()
+                            .label("Thread lineage")
+                            .test_id("thread-lineage-trigger")
+                            .cursor(CursorStyle::PointingHand)
+                            .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover))
+                            .on_press(move |w| {
+                                w.update(app.layout.lineage_open, |open| *open = !*open)
+                            }),
+                    )
+                    .content(move |_| lineage_popover_content(app))
+                    .build(b)
+            },
+        ))
+        .child(show(
+            move |r| r.get(selected),
+            move |_| thread_attention(app),
+        ))
+        .child(show(
+            move |r| {
+                r.get(app.activity.resolved_approval).is_some_and(|id| {
+                    r.with(app.layout.current, |current| {
+                        current.as_deref() == Some(&id)
+                    }) && app
+                        .data
+                        .pending_approvals(r)
+                        .iter()
+                        .any(|waiting| waiting != &id)
+                        && r.with(projection, |p| {
+                            p.0.as_ref().is_some_and(|t| t.pending_approval.is_none())
+                        })
+                })
+            },
+            move |_| {
+                GhostTrigger::new("Next waiting")
+                    .test_id("thread-next-approval")
+                    .on_press(move |w| app.next_approval(w))
+                    .build()
+                    .text_color(ColorToken::Warning)
             },
         ))
 }
@@ -179,7 +302,7 @@ fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
         .min_w(0.0)
         .max_lines(1)
         .text_overflow(TextOverflow::Ellipsis)
-        .text_size(13.5)
+        .text_size(13.0)
         .text_weight(500)
 }
 
@@ -270,182 +393,6 @@ fn collect_lineage_tree(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<L
     nodes
 }
 
-fn header(
-    app: App,
-    width: ReadSignal<f32>,
-    wide: ReadSignal<bool>,
-    projection: ReadSignal<SharedThread>,
-    selected: ReadSignal<bool>,
-) -> El {
-    header_bar(app, width)
-        .child(
-            row()
-                .min_w(0.0)
-                .grow(1.0)
-                .basis(0.0)
-                .gap_2()
-                .align(AlignItems::Center)
-                .child(keyed_by(
-                    "header-workspace",
-                    move |r| {
-                        let id = r.get(app.layout.current)?;
-                        let workspace = app.data.workspace(r, &id)?;
-                        let host = workspace
-                            .checkout(app.local_device(r))
-                            .is_none()
-                            .then(|| host_name(r, app, &workspace));
-                        Some((workspace.name, host))
-                    },
-                    move |_, workspace| {
-                        workspace.as_ref().map_or_else(el, |(name, host)| {
-                            let crumb = project_crumb(wide, name);
-                            if let Some(host) = host {
-                                crumb
-                                    .child(icon(icons::MONITOR.into()).size(12.0).a11y_hidden())
-                                    .child(
-                                        text(host)
-                                            .max_lines(1)
-                                            .text_overflow(TextOverflow::Ellipsis)
-                                            .max_w(90.0)
-                                            .test_id("thread-remote-host")
-                                            .tooltip(host.clone()),
-                                    )
-                            } else {
-                                crumb
-                            }
-                        })
-                    },
-                ))
-                .child(keyed_by(
-                    "header-ancestors",
-                    move |r| {
-                        r.get(app.layout.current)
-                            .map(|id| lineage_ancestors(r, app, &id))
-                            .unwrap_or_default()
-                    },
-                    move |_, ancestors| {
-                        if ancestors.is_empty() {
-                            return el();
-                        }
-                        row()
-                            .test_id("thread-lineage-breadcrumbs")
-                            .min_w(0.0)
-                            .gap_2()
-                            .align(AlignItems::Center)
-                            .children(ancestors.iter().map(|(ancestor_id, ancestor_title)| {
-                                let target = ancestor_id.clone();
-                                row()
-                                    .min_w(0.0)
-                                    .gap_2()
-                                    .align(AlignItems::Center)
-                                    .child(
-                                        button(ancestor_title.clone())
-                                            .sm()
-                                            .ghost()
-                                            .build()
-                                            .test_id(format!("lineage-crumb-{ancestor_id}"))
-                                            .px_0()
-                                            .min_h(0.0)
-                                            .h(22.0)
-                                            .border(0.0)
-                                            .bg(Color::TRANSPARENT)
-                                            .hover(|style| {
-                                                style
-                                                    .bg(Color::TRANSPARENT)
-                                                    .text_color(ColorToken::Text)
-                                            })
-                                            .text_color(ColorToken::TextMuted)
-                                            .text_sm()
-                                            .max_w(160.0)
-                                            .on_press(move |w| app.select(w, &target)),
-                                    )
-                                    .child(
-                                        text("/")
-                                            .text_sm()
-                                            .text_color(ColorToken::TextMuted)
-                                            .a11y_hidden(),
-                                    )
-                            }))
-                    },
-                ))
-                .child(keyed_by(
-                    "header-title-or-lineage",
-                    move |r| {
-                        r.get(app.layout.current).is_some_and(|id| {
-                            !lineage_ancestors(r, app, &id).is_empty()
-                                || !lineage_children(r, app, &id).is_empty()
-                        })
-                    },
-                    move |b, &has_lineage| {
-                        let title = header_title(app, projection);
-                        if !has_lineage {
-                            return title;
-                        }
-                        popover(PopoverState::controlled(app.layout.lineage_open.into()))
-                            .test_id("thread-lineage-popover")
-                            .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
-                            .style_panel(|style| {
-                                style_popover_panel(style).p_2().min_w(260.0).max_w(360.0)
-                            })
-                            .trigger(
-                                button("")
-                                    .sm()
-                                    .ghost()
-                                    .on_press(move |w| {
-                                        w.update(app.layout.lineage_open, |open| *open = !*open)
-                                    })
-                                    .build()
-                                    .label("Thread lineage")
-                                    .test_id("thread-lineage-trigger")
-                                    .px(0.0)
-                                    .min_h(0.0)
-                                    .h(24.0)
-                                    .border(0.0)
-                                    .bg(Color::TRANSPARENT)
-                                    .hover(|style| {
-                                        style.bg(Color::TRANSPARENT).text_color(ColorToken::Text)
-                                    })
-                                    .child(title),
-                            )
-                            .content(move |_| lineage_popover_content(app))
-                            .build(b)
-                    },
-                ))
-                .child(show(
-                    move |r| r.get(selected),
-                    move |_| thread_attention(app),
-                ))
-                .child(show(
-                    move |r| {
-                        r.get(app.activity.resolved_approval).is_some_and(|id| {
-                            r.with(app.layout.current, |current| {
-                                current.as_deref() == Some(&id)
-                            }) && app
-                                .data
-                                .pending_approvals(r)
-                                .iter()
-                                .any(|waiting| waiting != &id)
-                                && r.with(projection, |p| {
-                                    p.0.as_ref().is_some_and(|t| t.pending_approval.is_none())
-                                })
-                        })
-                    },
-                    move |_| {
-                        button("Next waiting")
-                            .sm()
-                            .ghost()
-                            .test_id("thread-next-approval")
-                            .text_color(ColorToken::Warning)
-                            .on_press(move |w| app.next_approval(w))
-                    },
-                )),
-        )
-        .child(show(
-            move |r| r.get(selected),
-            move |_| header_controls(app),
-        ))
-}
-
 fn lineage_children(
     r: &mut ReadCx<'_>,
     app: App,
@@ -499,57 +446,42 @@ fn lineage_popover_content(app: App) -> View {
                         .py_1()
                         .align(AlignItems::Center)
                         .justify(JustifyContent::SpaceBetween)
-                        .child(
-                            telemetry("Lineage")
-                                .text_xs()
-                                .text_color(ColorToken::TextMuted),
-                        )
-                        .child(telemetry("⌘⇧L").text_xs().text_color(ColorToken::TextMuted)),
+                        .child(mono_meta("Lineage"))
+                        .child(mono_meta("⌘⇧L")),
                 )
                 .children(nodes.iter().map(|node| {
                     let target = node.id.clone();
                     let (glyph, glyph_tone) = lineage_status_glyph(node.status);
                     let indent = (node.depth as f32) * 12.0;
                     let current = node.current;
-                    button("")
-                        .sm()
-                        .ghost()
-                        .on_press(move |w| {
-                            w.set(app.layout.lineage_open, false);
-                            app.select(w, &target);
-                        })
-                        .build()
-                        .label(node.title.clone())
-                        .test_id(format!("lineage-node-{}", node.id))
-                        .w(rel(1.0))
-                        .min_h(26.0)
-                        .h(26.0)
-                        .pl(8.0 + indent)
-                        .pr(8.0)
-                        .rounded_md()
-                        .bg(if current {
-                            ColorValue::Token(ColorToken::SurfaceSelected)
-                        } else {
-                            ColorValue::Color(Color::TRANSPARENT)
-                        })
-                        .hover(|style| style.bg(ColorToken::SurfaceHover))
-                        .justify(JustifyContent::Start)
-                        .gap_2()
-                        .child(telemetry(glyph).text_xs().text_color(glyph_tone))
-                        .child(
-                            text(&node.title)
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .max_lines(1)
-                                .text_overflow(TextOverflow::Ellipsis)
-                                .text_xs()
-                                .text_weight(if current { 500 } else { 400 })
-                                .text_color(if current {
-                                    ColorToken::Text
-                                } else {
-                                    ColorToken::TextMuted
-                                }),
-                        )
+                    PillRow::new(
+                        row()
+                            .pl(indent)
+                            .gap_2()
+                            .align(AlignItems::Center)
+                            .child(mono_meta(glyph).text_color(glyph_tone))
+                            .child(
+                                text(&node.title)
+                                    .min_w(0.0)
+                                    .grow(1.0)
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .text_xs()
+                                    .text_weight(if current { 500 } else { 400 })
+                                    .text_color(if current {
+                                        ColorToken::Text
+                                    } else {
+                                        ColorToken::TextMuted
+                                    }),
+                            ),
+                    )
+                    .inset_plumb(false)
+                    .selected(current)
+                    .test_id(format!("lineage-node-{}", node.id))
+                    .on_press(move |w| {
+                        w.set(app.layout.lineage_open, false);
+                        app.select(w, &target);
+                    })
                 }))
         },
     )
@@ -561,50 +493,21 @@ fn header_controls(app: App) -> El {
         .label("View controls")
         .shrink(0.0)
         .align(AlignItems::Center)
+        .gap_1()
         .child(
-            icon_button(icons::PANEL_RIGHT)
-                .label("Toggle right panel")
-                .build()
+            IconAction::ghost(icons::PANEL_RIGHT, "Toggle right pane")
+                .size(26.0)
                 .test_id("thread-panel-toggle")
-                .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.layout.panel_open)))
                 .on_press(move |w| {
                     let open = !w.get(app.layout.panel_open);
                     w.set(app.layout.panel_open, open);
                     if !open {
                         w.set(app.layout.panel_filled, false);
                     }
-                }),
+                })
+                .build()
+                .expanded_state(move |r: &mut ReadCx<'_>| Some(r.get(app.layout.panel_open))),
         )
-}
-
-fn project_crumb(wide: ReadSignal<bool>, name: &str) -> El {
-    let name = name.to_owned();
-    row()
-        .test_id("thread-workspace")
-        .role(Role::Group)
-        .label(name.clone())
-        .min_w(0.0)
-        .gap_2()
-        .align(AlignItems::Center)
-        .child(show(
-            move |r| r.get(wide),
-            move |_| {
-                row()
-                    .min_w(0.0)
-                    .gap_2()
-                    .align(AlignItems::Center)
-                    .text_sm()
-                    .text_color(ColorToken::TextMuted)
-                    .child(
-                        text(&name)
-                            .max_w(160.0)
-                            .min_w(0.0)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis),
-                    )
-                    .child(text("/").a11y_hidden())
-            },
-        ))
 }
 
 fn thread_attention(app: App) -> El {
@@ -622,18 +525,22 @@ fn thread_attention(app: App) -> El {
             "thread-attention",
             attention,
             move |_, state| match state {
-                Attention::Running => {
-                    status_pill(ColorToken::Accent, StatusGlyph::Running.icon(), "Running")
-                }
-                Attention::NeedsYou => status_pill(
-                    ColorToken::Warning,
-                    StatusGlyph::NeedsYou.icon(),
-                    "Needs You",
-                )
-                .test_id("thread-waiting"),
-                Attention::Failed => {
-                    status_pill(ColorToken::Danger, StatusGlyph::Failed.icon(), "Failed")
-                }
+                Attention::Running => Pill::chrome("Running")
+                    .leading_icon(icons::CIRCLE_DASHED)
+                    .build()
+                    .bg(ColorToken::Accent.alpha(0.14))
+                    .text_color(ColorToken::Accent),
+                Attention::NeedsYou => Pill::chrome("Needs You")
+                    .leading_icon(icons::BELL_DOT)
+                    .test_id("thread-waiting")
+                    .build()
+                    .bg(ColorToken::Warning.alpha(0.14))
+                    .text_color(ColorToken::Warning),
+                Attention::Failed => Pill::chrome("Failed")
+                    .leading_icon(icons::CIRCLE_X)
+                    .build()
+                    .bg(ColorToken::Danger.alpha(0.14))
+                    .text_color(ColorToken::Danger),
                 Attention::Settled => el(),
             },
         ))
@@ -641,7 +548,13 @@ fn thread_attention(app: App) -> El {
 
 pub(crate) const TRANSCRIPT: &str = "thread-transcript";
 
-fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMemory) -> El {
+fn active_transcript(
+    b: &mut BuildCx<'_>,
+    app: App,
+    id: &str,
+    memory: ViewportMemory,
+    header_scroll_y: Signal<f32>,
+) -> El {
     let thread = b.row_signal(app.data.threads, id.to_owned());
     let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
     let bookmark = b.read(|r| memory.bookmark(r, id, projection));
@@ -684,11 +597,23 @@ fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMe
         .min_h(0.0)
         .child(show(
             move |r| r.get(loaded) && r.get(missing_page).is_none(),
-            move |b| viewport::build(b, app, &transcript_thread, projection, memory),
+            move |b| {
+                viewport::build(
+                    b,
+                    app,
+                    &transcript_thread,
+                    projection,
+                    memory,
+                    header_scroll_y,
+                )
+            },
         ))
-        .child(transcript_width(
-            col().min_h(0.0).child(cards::inline_peek(b, app, id)),
-        ))
+        .child(
+            col()
+                .w(rel(1.0))
+                .min_h(0.0)
+                .child(cards::inline_peek(b, app, id)),
+        )
 }
 
 fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
@@ -713,9 +638,11 @@ fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) 
                 .test_id("thread-back-to-bottom")
                 .pointer_events(true)
                 .preserve_focus_on_press()
+                .cursor(CursorStyle::PointingHand)
                 .bg(ColorToken::SurfaceElevated)
                 .border(0.0)
                 .rounded(Radius::Full)
+                .motion_snappy()
                 .on_press(jump),
         )
 }
@@ -752,112 +679,4 @@ fn pulse_dot(b: &mut BuildCx<'_>, app: App) -> El {
         .bg(move |r: &mut ReadCx<'_>| {
             ColorToken::Accent.alpha(if r.get(pulse) { 0.44 } else { 0.9 })
         })
-}
-
-fn turn_changes(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    projection: ReadSignal<SharedThread>,
-) -> El {
-    let panel = PanelState::from_context(b);
-    let changes = b.signal(None::<Arc<WorkspaceDiff>>);
-    let scope = b.scope();
-    let id = thread.to_owned();
-    let settled = b.memo(move |r| {
-        r.with(projection, |projection| {
-            let thread = projection.0.as_ref()?;
-            thread.meta.as_ref()?.workspace_id.as_ref()?;
-            if !matches!(thread.phase, AgentPhase::Idle | AgentPhase::Dormant) {
-                return None;
-            }
-            thread.events.keys().next_back().copied()
-        })
-    });
-    b.watch(
-        move |r| r.get(settled),
-        move |w, next, _| {
-            w.set_if_changed(changes, None);
-            let Some(seq) = *next else { return };
-            let id = id.clone();
-            let runtime = app.runtime(w);
-            w.spawn_in(scope, "Last turn changes", move |task| async move {
-                let Ok(diff) = runtime.workspace_diff(&id, DiffScope::LastTurn).await else {
-                    return;
-                };
-                if diff.files.is_empty() {
-                    return;
-                }
-                task.write(move |w| {
-                    if w.get(settled) == Some(seq) {
-                        w.set(changes, Some(Arc::new(diff)));
-                    }
-                });
-            });
-        },
-    );
-    let thread = thread.to_owned();
-    col().min_w(0.0).child(keyed_by(
-        "last-turn-changes",
-        move |r| r.get(changes),
-        move |b, diff| {
-            let Some(diff) = diff else {
-                return el();
-            };
-            let (files, added, removed) = change_counts(diff);
-            let title = changed_files(files);
-            let expanded = b.signal(false);
-            let disclosure = DisclosureState::new(b, expanded);
-            let trigger = disclosure.button(
-                button(title.clone())
-                    .sm()
-                    .ghost()
-                    .leading(icon(icons::FILE_DIFF.into()).size(13.0).a11y_hidden())
-                    .trailing((
-                        diff_counts(added, removed),
-                        cards::disclosure_chevron(disclosure),
-                    ))
-                    .text_xs()
-                    .text_color(ColorToken::TextMuted)
-                    .build()
-                    .test_id("turn-change-summary")
-                    .pl(0.0)
-                    .pr(sp(2.0))
-                    .label(format!(
-                        "Review {title} from the last turn, +{added} −{removed}"
-                    ))
-                    .align_self(AlignItems::Start),
-            );
-            let diff = diff.clone();
-            let inline_thread = thread.clone();
-            col()
-                .min_w(0.0)
-                .child(trigger)
-                .child(disclosure.panel(move |b| {
-                    let panel_thread = inline_thread.clone();
-                    let open = cards::panel_action(
-                        "Review in panel",
-                        "turn-change-open-panel",
-                        move |w| {
-                            panel.set_change_scope(w, &panel_thread, DiffScope::LastTurn);
-                            panel::open_tab(w, app, panel, &panel_thread, panel::TabKey::Changes);
-                        },
-                    )
-                    .align_self(AlignItems::Start);
-                    let preview = views::inline_changes(b, app, &inline_thread, diff.clone());
-                    disclosure_branch(col().min_w(0.0).child(open).child(preview))
-                        .w(Length::Auto)
-                        .test_id("turn-change-content")
-                }))
-        },
-    ))
-}
-
-fn transcript_width(body: El) -> El {
-    col()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .px(sp(6.0))
-        .align(AlignItems::Center)
-        .child(body.w(rel(1.0)).max_w(READING_WIDTH))
 }

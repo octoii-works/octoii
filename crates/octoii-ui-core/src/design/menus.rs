@@ -2,17 +2,32 @@
 
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
-use octara::prelude::*;
+use octara::{
+    model::{input::ContextMenuItem, style::Shadows},
+    prelude::*,
+};
 use octara_icons as icons;
 use octara_kit::{
     CommandPaletteState, DialogState, PopoverState, PopupOptions, command_palette, dialog,
-    headless::SelectionModel, popover,
+    headless::{Choice, MenuState, SelectionModel},
+    popover,
+    theme::parts::popup_surface,
 };
 
 use crate::design::{
     inputs::FramelessInput, keyed_by, motion::haptic, primitives::PillRow,
     surfaces::FloatingSurface,
 };
+
+/// Styles a Kit popover/combobox panel as a borderless L2 `Overlay` surface.
+pub fn style_overlay_panel<S: Styled>(style: S) -> S {
+    style
+        .bg(ColorToken::SurfaceElevated)
+        .border(0.0)
+        .shadow_md()
+        .rounded_lg()
+        .p_1()
+}
 
 /// Threshold above which `ChoiceMenu<K>` automatically shows a frameless filter input.
 pub const CHOICE_MENU_SEARCH_THRESHOLD: usize = 6;
@@ -56,10 +71,17 @@ pub struct ChoiceMenu<K: Clone + Eq + Hash + Display + 'static> {
     id: String,
     title: String,
     trigger: Arc<dyn Fn(&mut BuildCx<'_>) -> El>,
-    items: Vec<ChoiceItem<K>>,
+    items: ChoiceItems<K>,
     selected: Binding<Option<K>>,
     placement: Placement,
     placeholder: String,
+    width: Option<f32>,
+    max_height: f32,
+}
+
+enum ChoiceItems<K> {
+    Static(Vec<ChoiceItem<K>>),
+    Reactive(ReadSignal<Vec<ChoiceItem<K>>>),
 }
 
 impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
@@ -74,10 +96,32 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
             id: id.into(),
             title: title.into(),
             trigger: Arc::new(trigger),
-            items,
+            items: ChoiceItems::Static(items),
             selected,
             placement: Placement::BELOW,
             placeholder: "Filter…".into(),
+            width: None,
+            max_height: 320.0,
+        }
+    }
+
+    pub fn reactive(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        trigger: impl Fn(&mut BuildCx<'_>) -> El + 'static,
+        items: ReadSignal<Vec<ChoiceItem<K>>>,
+        selected: Binding<Option<K>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            trigger: Arc::new(trigger),
+            items: ChoiceItems::Reactive(items),
+            selected,
+            placement: Placement::BELOW,
+            placeholder: "Filter…".into(),
+            width: None,
+            max_height: 320.0,
         }
     }
 
@@ -91,9 +135,22 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
         self
     }
 
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = height;
+        self
+    }
+
     /// Returns whether this menu enables the inline search box (`items.len() > 6`).
     pub fn is_searchable(&self) -> bool {
-        self.items.len() > CHOICE_MENU_SEARCH_THRESHOLD
+        match &self.items {
+            ChoiceItems::Static(items) => items.len() > CHOICE_MENU_SEARCH_THRESHOLD,
+            ChoiceItems::Reactive(_) => true,
+        }
     }
 
     #[ui]
@@ -102,56 +159,72 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
         let query = b.signal(String::new());
         let breakpoint = b.breakpoint();
         let compact = b.memo(move |r| r.get(breakpoint) == Breakpoint::Compact);
-        let searchable = self.is_searchable();
-        let items = Arc::new(self.items);
+        let items_signal: ReadSignal<Vec<ChoiceItem<K>>> = match self.items {
+            ChoiceItems::Static(items) => b.signal(items).read_only(),
+            ChoiceItems::Reactive(signal) => signal,
+        };
+        let searchable = b.memo(move |r| {
+            r.with(items_signal, |items| {
+                items.len() > CHOICE_MENU_SEARCH_THRESHOLD
+            })
+        });
         let selected = self.selected;
         let id = self.id;
         let title = self.title;
         let placeholder = self.placeholder;
         let placement = self.placement;
+        let width = self.width;
+        let max_height = self.max_height;
 
         let selection = SelectionModel::single(b, selected);
 
         let list_id = id.clone();
         let list_view = move |_b: &mut BuildCx<'_>, close: Arc<dyn Fn(&mut WriteCx<'_>)>| {
-            let items = items.clone();
             let placeholder = placeholder.clone();
             let id_prefix = list_id.clone();
-            let mut body = col().w(rel(1.0)).min_w(0.0).gap(4.0);
-            if searchable {
-                body = body.child(
+            let filter_id = format!("{id_prefix}-filter");
+            let filter_bar = show(
+                move |r| r.get(searchable),
+                move |_| {
                     FramelessInput::single_line(query.into())
-                        .placeholder(placeholder)
+                        .placeholder(placeholder.clone())
                         .autofocus(true)
-                        .test_id(format!("{id_prefix}-filter"))
-                        .build(),
-                );
-            }
+                        .test_id(filter_id.clone())
+                        .build()
+                        .label(placeholder.clone())
+                },
+            );
 
             let rows = scoped(move |b| {
-                let items = items.clone();
                 let close = close.clone();
                 let id_prefix = id_prefix.clone();
                 let filtered = b.memo(move |r| {
                     let needle = r.with(query, |q| q.trim().to_ascii_lowercase());
-                    items
-                        .iter()
-                        .filter(|item| {
-                            needle.is_empty()
-                                || item.label.to_ascii_lowercase().contains(&needle)
-                                || item
-                                    .detail
-                                    .as_deref()
-                                    .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>()
+                    r.with(items_signal, |items| {
+                        items
+                            .iter()
+                            .filter(|item| {
+                                needle.is_empty()
+                                    || item.label.to_ascii_lowercase().contains(&needle)
+                                    || item
+                                        .detail
+                                        .as_deref()
+                                        .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
                 });
                 keyed_by(
                     "choice-menu-items",
                     move |r| r.get(filtered),
                     move |_, current_items| {
-                        let mut stack = col().w(rel(1.0)).min_w(0.0).gap(2.0);
+                        let mut stack = col()
+                            .w(rel(1.0))
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .overflow_y(Overflow::Scroll)
+                            .max_h(max_height - 44.0);
                         let mut last_group: Option<&str> = None;
                         for item in current_items {
                             if let Some(group) = item.group.as_deref()
@@ -212,7 +285,12 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
                 )
             });
 
-            body.child(rows)
+            col()
+                .w(rel(1.0))
+                .min_w(0.0)
+                .gap(4.0)
+                .child(filter_bar)
+                .child(rows)
         };
 
         let trigger = self.trigger;
@@ -237,19 +315,18 @@ impl<K: Clone + Eq + Hash + Display + 'static> ChoiceMenu<K> {
                         w.set_if_changed(query, String::new());
                     });
                     let desktop_list = desktop_list.clone();
+                    let mut popup = PopupOptions::default()
+                        .placement(placement)
+                        .max_height(max_height);
+                    if let Some(width) = width {
+                        popup = popup.width(width);
+                    }
                     popover(popover_state)
                         .test_id(desktop_id.clone())
                         .trigger(desktop_trigger(b))
-                        .popup(
-                            PopupOptions::default()
-                                .placement(placement)
-                                .max_height(320.0),
-                        )
-                        .content(move |b| {
-                            FloatingSurface::overlay()
-                                .padding_steps(1.0)
-                                .child(desktop_list(b, close.clone()))
-                        })
+                        .popup(popup)
+                        .style_panel(style_overlay_panel)
+                        .content(move |b| desktop_list(b, close.clone()))
                         .build(b)
                 },
             ))
@@ -452,4 +529,136 @@ impl IntoView for CommandPaletteFrame {
     fn into_view(self) -> View {
         self.build().into_view()
     }
+}
+
+/// One action item inside a context menu attached via `attach_context_menu`.
+#[derive(Clone)]
+pub struct ContextMenuAction {
+    pub id: &'static str,
+    pub test_id: String,
+    pub label: &'static str,
+    pub disabled: bool,
+    pub on_select: Arc<dyn Fn(&mut WriteCx<'_>)>,
+}
+
+impl ContextMenuAction {
+    pub fn new(
+        id: &'static str,
+        label: &'static str,
+        on_select: impl Fn(&mut WriteCx<'_>) + 'static,
+    ) -> Self {
+        Self {
+            id,
+            test_id: id.to_owned(),
+            label,
+            disabled: false,
+            on_select: Arc::new(on_select),
+        }
+    }
+
+    pub fn test_id(mut self, test_id: impl Into<String>) -> Self {
+        self.test_id = test_id.into();
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+/// Attaches a right-click / long-press zero-line context menu (`FloatingSurface::Overlay` + `PillRow`).
+pub fn attach_context_menu(
+    b: &mut BuildCx<'_>,
+    menu_id: impl Into<String>,
+    aria_label: &'static str,
+    element: El,
+    build_actions: impl Fn(&mut WriteCx<'_>, &[ContextMenuItem]) -> Vec<ContextMenuAction>
+    + Clone
+    + 'static,
+) -> El {
+    let menu_id = menu_id.into();
+    let menu: Signal<Option<(Option<AnchorTarget>, Vec<ContextMenuAction>)>> = b.signal(None);
+    let on_context = build_actions.clone();
+    let on_press_gesture = build_actions;
+
+    element
+        .on_context_menu(move |w, event| {
+            let items = on_context(w, &event.items);
+            if items.is_empty() {
+                return false;
+            }
+            let anchor = event
+                .position
+                .map_or(AnchorTarget::Rect(event.rect), AnchorTarget::Point);
+            w.set(menu, Some((Some(anchor), items)));
+            true
+        })
+        .on_gesture(move |w, event| {
+            let GestureEvent::LongPress {
+                phase: GesturePhase::Started,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            let items = on_press_gesture(w, &[]);
+            if items.is_empty() {
+                return false;
+            }
+            w.set(menu, Some((None, items)));
+            true
+        })
+        .overlay_target(
+            Placement::BELOW.align(Align::Start).fit(true),
+            move |r: &mut ReadCx<'_>| r.with(menu, |state| state.as_ref().and_then(|(a, _)| *a)),
+            move |r| r.with(menu, Option::is_some),
+            move |b| {
+                let actions = b.sample(menu).map_or_else(Vec::new, |(_, actions)| actions);
+                let rows = b.list_from(actions.iter().map(|action| {
+                    (
+                        action.id,
+                        Choice::new(action.label).disabled(action.disabled),
+                    )
+                }));
+                let open = b.binding(
+                    move |r| r.with(menu, Option::is_some),
+                    move |w, open| {
+                        if !open && w.with(menu, Option::is_some) {
+                            w.set(menu, None);
+                        }
+                    },
+                );
+                let state = MenuState::new(b, open, rows);
+                b.provide_close(move |w| state.set_open(w, false));
+                state.items(
+                    style_overlay_panel(
+                        popup_surface(col())
+                            .test_id(menu_id.clone())
+                            .label(aria_label),
+                    )
+                    .min_w(160.0)
+                    .gap(2.0)
+                    .children(actions.into_iter().map(|action| {
+                        let id = action.id;
+                        let on_select = action.on_select;
+                        state.item(
+                            PillRow::new(text(action.label).text_sm().max_lines(1))
+                                .inset_plumb(false)
+                                .disabled(action.disabled)
+                                .test_id(action.test_id)
+                                .on_press(move |w| {
+                                    if w.with(menu, Option::is_some) {
+                                        w.set(menu, None);
+                                    }
+                                    on_select(w);
+                                })
+                                .build()
+                                .shadow(Shadows::None),
+                            &id,
+                        )
+                    })),
+                )
+            },
+        )
 }

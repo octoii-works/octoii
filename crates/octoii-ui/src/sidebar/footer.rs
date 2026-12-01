@@ -1,6 +1,6 @@
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, button, icon_button, popover};
+use octara_kit::{PopupOptions, button, popover};
 use octoii_client::reactive::{PeerPath, PeerRoute};
 use octoii_core::catalog::DeviceProfile;
 use octoii_ui_settings::settings::{device_enrollment, revoke_device};
@@ -8,55 +8,91 @@ use octoii_ui_settings::settings::{device_enrollment, revoke_device};
 use crate::{
     App,
     design::{
-        controls::quiet_text,
-        surface::hairline_divider,
-        tokens::CONTROL_SM,
-        workbench::{ActionGlyph, telemetry},
+        menus::style_overlay_panel,
+        primitives::{ActionButton, GhostTrigger, IconAction},
+        stream::mono_meta,
     },
 };
 
-pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
+use super::{SidebarState, list::projection::Activity};
+
+pub(super) fn footer(
+    b: &mut BuildCx<'_>,
+    app: App,
+    state: SidebarState,
+    activity: ReadSignal<Activity>,
+) -> El {
     col()
         .test_id("sidebar-footer")
+        .w(rel(1.0))
         .shrink(0.0)
-        .pt(sp(1.0))
         .child(undo(app))
         .child(
             row()
                 .test_id("sidebar-footer-controls")
+                .w(rel(1.0))
                 .shrink(0.0)
                 .align(AlignItems::Center)
-                .gap_1()
-                .px_2()
-                .h(32.0)
+                .gap(6.0)
                 .child(
-                    icon_button(ActionGlyph::Settings.icon())
-                        .label("Settings")
-                        .build()
-                        .size(CONTROL_SM)
+                    IconAction::circle(icons::SETTINGS, "Settings")
+                        .size(28.0)
                         .test_id("sidebar-settings")
                         .on_press(|w| w.request_command("octoii.settings")),
                 )
                 .child(peers(b, app))
                 .child(el().grow(1.0).a11y_hidden())
                 .child(
-                    button("")
-                        .sm()
-                        .ghost()
-                        .build()
-                        .label("Command palette")
-                        .tooltip("Command palette")
-                        .test_id("sidebar-commands")
-                        .on_press(|w| w.request_command("octoii.commands"))
+                    row()
+                        .align(AlignItems::Center)
+                        .h(28.0)
+                        .px(4.0)
+                        .gap(2.0)
+                        .rounded(Radius::Full)
+                        .bg(ColorToken::SurfaceElevated)
+                        .border(0.0)
                         .child(
-                            row()
-                                .align(AlignItems::Center)
-                                .gap(1.5)
-                                .a11y_hidden()
-                                .text_color(ColorToken::TextMuted)
-                                .child(icon(icons::COMMAND.into()).size(11.0))
-                                .child(telemetry("K").text_size(11.0)),
+                            IconAction::ghost(icons::SEARCH, "Filter sidebar")
+                                .size(24.0)
+                                .icon_size(13.0)
+                                .test_id("sidebar-filter-toggle")
+                                .on_press(move |w| {
+                                    if w.get(state.filter_open) {
+                                        state.close_filter(w);
+                                    } else {
+                                        state.open_filter(w);
+                                    }
+                                }),
+                        )
+                        .child(
+                            IconAction::ghost(icons::LIST_FILTER, "Activity mode")
+                                .size(24.0)
+                                .icon_size(13.0)
+                                .test_id("sidebar-active-filter")
+                                .on_press(move |w| {
+                                    w.update(state.active, |active| *active = !*active);
+                                })
+                                .build()
+                                .selected(state.active)
+                                .style_with(move |r, style| {
+                                    let waiting = r.get(activity).waiting;
+                                    if r.get(state.active) {
+                                        style
+                                            .bg(ColorToken::SurfaceSelected)
+                                            .text_color(ColorToken::Text)
+                                    } else if waiting > 0 {
+                                        style.text_color(ColorToken::Warning)
+                                    } else {
+                                        style
+                                    }
+                                }),
                         ),
+                )
+                .child(
+                    IconAction::circle(icons::LAYOUT_GRID, "Command palette & overview")
+                        .size(28.0)
+                        .test_id("sidebar-commands")
+                        .on_press(|w| w.request_command("octoii.commands")),
                 ),
         )
 }
@@ -70,9 +106,10 @@ fn undo(app: App) -> View {
                 .role(Role::Status)
                 .align(AlignItems::Center)
                 .gap_2()
-                .px(sp(3.5))
+                .px(4.0)
+                .pb(4.0)
                 .child(
-                    quiet_text(move |r: &mut ReadCx<'_>| {
+                    mono_meta(move |r: &mut ReadCx<'_>| {
                         r.with(app.activity.undo, |undo| {
                             undo.as_ref().map_or("", |undo| undo.label())
                         })
@@ -80,10 +117,7 @@ fn undo(app: App) -> View {
                     .grow(1.0),
                 )
                 .child(
-                    button("Undo")
-                        .sm()
-                        .ghost()
-                        .build()
+                    GhostTrigger::new("Undo")
                         .test_id("sidebar-undo-action")
                         .on_press(move |w| app.undo(w)),
                 )
@@ -110,6 +144,7 @@ fn peers(b: &mut BuildCx<'_>, app: App) -> El {
                 .width(290.0)
                 .max_height(370.0),
         )
+        .style_panel(|style| style_overlay_panel(style).p_3())
         .trigger(
             button("")
                 .sm()
@@ -117,7 +152,9 @@ fn peers(b: &mut BuildCx<'_>, app: App) -> El {
                 .build()
                 .label("Daemon and peers")
                 .a11y_value(move |r: &mut ReadCx<'_>| r.get(state).0)
-                .size(CONTROL_SM)
+                .size(24.0)
+                .rounded(Radius::Full)
+                .border(0.0)
                 .child(
                     super::dot(ColorToken::TextMuted).bg(move |r: &mut ReadCx<'_>| r.get(state).1),
                 ),
@@ -157,7 +194,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                 .text_weight(600),
         )
         .child(
-            quiet_text(move |r: &mut ReadCx<'_>| {
+            mono_meta(move |r: &mut ReadCx<'_>| {
                 r.with(app.data.daemon, |daemon| {
                     daemon.as_ref().map_or_else(
                         || "Resident daemon status unavailable".into(),
@@ -169,12 +206,12 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
         )
         .child(show(
             move |r| r.get(app.status.network_online) == Some(false),
-            |_| quiet_text("Network offline").test_id("sidebar-network-offline"),
+            |_| mono_meta("Network offline").test_id("sidebar-network-offline"),
         ))
         .child(show(
             move |r| r.with(app.data.daemon, Option::is_some),
             move |_| {
-                quiet_text(move |r: &mut ReadCx<'_>| {
+                mono_meta(move |r: &mut ReadCx<'_>| {
                     r.with(app.data.daemon, |daemon| {
                         daemon
                             .as_ref()
@@ -187,39 +224,32 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
                 .test_id("sidebar-daemon-build")
             },
         ))
-        .child(hairline_divider())
         .child(show(
             move |r| r.len(peers) == 0,
-            |_| quiet_text("No other devices paired"),
+            |_| mono_meta("No other devices paired").pt(4.0),
         ))
         .child(each(peers, move |_, key, entry| peer_row(app, key, entry)))
         .child(show(
             move |r| r.with(app.status.last_sync, Option::is_some),
             move |_| {
-                quiet_text(move |r: &mut ReadCx<'_>| {
-                    r.get(app.status.last_sync).unwrap_or_default()
-                })
+                mono_meta(move |r: &mut ReadCx<'_>| r.get(app.status.last_sync).unwrap_or_default())
             },
         ))
         .child(
             row()
+                .pt(4.0)
                 .gap_2()
                 .child(
-                    button("Sync now")
-                        .sm()
-                        .ghost()
-                        .build()
+                    ActionButton::subtle("Sync now")
                         .test_id("sidebar-sync")
                         .on_press(move |w| app.sync(w)),
                 )
                 .child(
-                    button("Pair a device")
-                        .sm()
-                        .secondary()
-                        .build()
+                    ActionButton::subtle("Pair a device")
                         .test_id("sidebar-pair")
-                        .expanded(pairing)
-                        .on_press(move |w| w.update(pairing, |open| *open = !*open)),
+                        .on_press(move |w| w.update(pairing, |open| *open = !*open))
+                        .build()
+                        .expanded(pairing),
                 ),
         )
         .child(show(
@@ -245,15 +275,14 @@ fn peer_row(app: App, key: &str, entry: RowSignal<(DeviceProfile, Option<PeerPat
                     .text_xs()
                     .text_overflow(TextOverflow::Ellipsis),
                 )
-                .child(quiet_text(move |r: &mut ReadCx<'_>| {
+                .child(mono_meta(move |r: &mut ReadCx<'_>| {
                     r.try_with(entry, |(_, path)| peer_status(*path))
                         .unwrap_or_default()
                 })),
         )
         .child(
-            icon_button(icons::USER_MINUS)
-                .label("Revoke device")
-                .build()
+            IconAction::ghost(icons::USER_MINUS, "Revoke device")
+                .size(24.0)
                 .test_id(format!("sidebar-peer-revoke-{key}"))
                 .on_press(move |w| {
                     if let Some((device, _)) = w.try_get(entry) {

@@ -305,7 +305,8 @@ async fn new_thread_submits_first_message_and_recalls_history_after_queueing() {
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         assert!(ui.has("new-thread-page"));
         assert!(!ui.has("new-thread-title"));
-        assert!(has_text(&ui.snapshot(), "What should we work on?"));
+        assert!(!has_text(&ui.snapshot(), "What should we work on?"));
+        assert!(ui.has("composer"));
         ui.send("Plan the first task").await;
         assert!(ui.has("new-thread-sending"));
         ui.wait_for_title("Plan the first task").await;

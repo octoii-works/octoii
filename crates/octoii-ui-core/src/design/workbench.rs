@@ -83,29 +83,6 @@ impl Border {
     }
 }
 
-static TELEMETRY: CompiledStyle = CompiledStyle::new(
-    [0, 0, CompiledStyle::fingerprint("workbench telemetry")],
-    &[],
-    &[],
-    &[StyleProp::FontMono, StyleProp::TabularNums(true)],
-    &[],
-);
-
-#[ui]
-pub fn telemetry(value: impl IntoText) -> El {
-    text(value).compiled_style(&TELEMETRY)
-}
-
-#[ui]
-pub fn diff_counts(added: u64, removed: u64) -> El {
-    row()
-        .gap_1()
-        .align(AlignItems::Center)
-        .text_xs()
-        .child(telemetry(format!("+{added}")).text_color(ColorToken::Success))
-        .child(telemetry(format!("−{removed}")).text_color(ColorToken::Danger))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatusGlyph {
     NeedsYou,

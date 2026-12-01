@@ -44,12 +44,12 @@ async fn workspace_history_restores_native_pages_and_compact_panels() {
         };
         resize(&mut ui, SCREEN_COMPACT);
 
-        ui.press("thread-panel-toggle");
+        ui.press("mobile-pane-changes");
         assert!(ui.has("right-panel"));
         assert!(!ui.has("conversation"));
         ui.press("panel-back");
         assert!(ui.has("conversation"));
-        ui.press("navigation-forward");
+        ui.command("navigation.forward");
         assert!(ui.has("right-panel"));
         ui.back();
         assert!(!ui.has("right-panel"));
@@ -101,12 +101,20 @@ async fn settings_history_keeps_the_current_form_and_restores_search_focus() {
 
 #[tokio::test]
 async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
-    let (models, _) = fixture_models(mock([]));
-    with_daemon(models, |profile| async move {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "Compact route", None).await;
         let mut compact = Ui::launch(runtime.clone(), SCREEN_COMPACT);
-        assert!(!compact.has("sidebar"));
+        assert!(compact.has("mobile-root-scaffold"));
+        assert!(compact.has("sidebar"));
         assert!(!compact.has("sidebar-drawer"));
+        compact.press(&sidebar_id(&thread));
+        compact.wait_for_title("Compact route").await;
+        assert!(!compact.has("sidebar"));
+        compact.press("show-sidebar");
+        assert!(compact.has("mobile-root-scaffold"));
+        assert!(compact.has("sidebar"));
         compact.close();
 
         let resize = |ui: &mut Ui, size: Size| {
@@ -118,14 +126,17 @@ async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
         };
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         assert!(ui.has("sidebar"));
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("Compact route").await;
         resize(&mut ui, SCREEN_COMPACT);
         assert!(!ui.has("sidebar"));
         assert!(!ui.has("sidebar-drawer"));
         ui.press("show-sidebar");
-        assert!(ui.has("sidebar-drawer"));
+        assert!(ui.has("mobile-root-scaffold"));
+        assert!(ui.has("sidebar"));
         resize(&mut ui, SCREEN_WIDE);
         assert!(ui.has("sidebar"));
-        assert!(!ui.has("sidebar-drawer"));
+        assert!(!ui.has("mobile-root-scaffold"));
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -174,6 +185,7 @@ async fn sidebar_keyboard_previews_one_projected_sequence_and_clears_search() {
         ui.advance_frame();
         ui.wait_for_title("Second completed thread").await;
 
+        ui.press("sidebar-filter-toggle");
         ui.replace_text("sidebar-search", "no matching thread");
         assert!(ui.has("sidebar-empty"));
         ui.press("sidebar-search-clear");
@@ -199,8 +211,13 @@ async fn flat_sidebar_keeps_settings_host_status_and_automations_reachable() {
         assert_eq!(ui.width("sidebar-shell"), 244.0);
         assert!(ui.has("sidebar-collapse"));
         assert!(ui.has("sidebar-new-thread"));
-        assert!(ui.has("sidebar-search"));
+        assert!(!ui.has("sidebar-search"));
+        assert!(ui.has("sidebar-filter-toggle"));
         assert!(!ui.has("sidebar-filters"));
+        ui.press("sidebar-filter-toggle");
+        assert!(ui.has("sidebar-search"));
+        ui.press("sidebar-filter-toggle");
+        assert!(!ui.has("sidebar-search"));
 
         runtime
             .schedule_watch(

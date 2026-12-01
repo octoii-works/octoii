@@ -1,4 +1,8 @@
-//! Incremental tool runs with lazy payloads and inline scene views.
+//! Transcript timeline history projection, tool call grouping, and subagent linkage.
+
+mod linear;
+
+pub(super) use linear::{stretch_title, subagent_status_row, work};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,26 +10,17 @@ use std::{
 };
 
 use octara::prelude::*;
-use octara_icons as icons;
-use octara_kit::button;
 use octoii_core::{
     agent::ThreadEvent,
     catalog::{ThreadStatus, ThreadSummary},
     llm::ToolCall,
     stream::AssistantItemId,
-    view::{ViewPayload, ViewTarget},
 };
 
-use super::{cards::inline_view_card, viewport::MarkdownBlock};
+use super::viewport::MarkdownBlock;
 use crate::{
     App,
-    bridge::{EventChanges, SharedEvents, thread_title_text},
-    design::{
-        code::{CodeTone, tool_payload_card},
-        disclosure::{disclosure_branch, disclosure_row},
-        keyed_by,
-        workbench::{StatusGlyph, telemetry},
-    },
+    bridge::{EventChanges, SharedEvents},
 };
 
 #[derive(Clone)]
@@ -110,11 +105,40 @@ pub(super) struct Call {
 }
 
 impl Call {
-    fn call(&self) -> &ToolCall {
+    pub(super) fn call(&self) -> &ToolCall {
         match self.source.0.as_ref() {
             ThreadEvent::ToolCall(call) | ThreadEvent::ScriptToolCall { call, .. } => call,
             _ => unreachable!("call source must be a tool call"),
         }
+    }
+
+    pub(super) fn result_output(&self) -> Option<&serde_json::Value> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { output, .. }
+            | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
+            _ => None,
+        }
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|event| match event.0.as_ref() {
+                ThreadEvent::ToolResult {
+                    is_error: true,
+                    interrupted: false,
+                    ..
+                } => true,
+                ThreadEvent::ScriptToolResult {
+                    is_error, output, ..
+                } => {
+                    *is_error
+                        && output.get("status").and_then(serde_json::Value::as_str)
+                            != Some("cancelled")
+                }
+                _ => false,
+            })
+            || self.children.0.iter().any(Call::failed)
     }
 }
 
@@ -340,312 +364,6 @@ fn replace_history(
     w.reconcile_list(list, next);
 }
 
-pub(super) fn work(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    seq: u64,
-    source: RowSignal<TimelineRow>,
-) -> El {
-    let open = super::viewport::anchored_disclosure(b);
-    let thread = thread.to_owned();
-    let scenes = run_scenes(b, app, &thread, source);
-    let indicator = move |r: &mut ReadCx<'_>| {
-        r.try_with(source, |row| match row {
-            TimelineRow::Work(calls) => {
-                let failed = calls.0.iter().any(call_failed);
-                let glyph = match calls.0.as_slice() {
-                    [single] => tool_glyph(&single.call().name),
-                    _ if failed => StatusGlyph::Failed.icon(),
-                    _ => icons::TERMINAL,
-                };
-                (
-                    glyph,
-                    if failed {
-                        ColorToken::Danger
-                    } else {
-                        ColorToken::TextMuted
-                    },
-                )
-            }
-            _ => (icons::TERMINAL, ColorToken::TextMuted),
-        })
-        .unwrap_or((icons::TERMINAL, ColorToken::TextMuted))
-    };
-    col()
-        .min_w(0.0)
-        .child(disclosure_row(
-            b,
-            &format!("work-{seq}"),
-            open,
-            dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
-                r.try_with(source, |row| match row {
-                    TimelineRow::Work(calls) => stretch_title(&calls.0),
-                    _ => String::new(),
-                })
-                .unwrap_or_default()
-            }),
-            move |b| {
-                let calls = call_rows(b, move |r| {
-                    r.try_with(source, |row| match row {
-                        TimelineRow::Work(calls) => Some(calls.clone()),
-                        _ => None,
-                    })
-                    .flatten()
-                });
-                let thread = thread.clone();
-                disclosure_branch(keyed(
-                    move |r| r.len(calls) == 1,
-                    move |b, single| {
-                        if *single {
-                            let call = b.row_signal(calls, seq);
-                            call_detail(b, app, &thread, seq, call)
-                        } else {
-                            let thread = thread.clone();
-                            col()
-                                .w(rel(1.0))
-                                .min_w(0.0)
-                                .gap_1()
-                                .child(each(calls, move |b, &seq, call| {
-                                    call_line(b, app, &thread, seq, call)
-                                }))
-                        }
-                    },
-                ))
-                .contain_content()
-            },
-        ))
-        .child(scenes)
-}
-
-fn run_scenes(b: &mut BuildCx<'_>, app: App, thread: &str, source: RowSignal<TimelineRow>) -> El {
-    let thread = Arc::<str>::from(thread);
-    let read_thread = thread.clone();
-    let scenes = b.list();
-    b.watch(
-        move |r| {
-            let mut ids = Vec::new();
-            let _ = r.try_with(source, |row| {
-                if let TimelineRow::Work(calls) = row {
-                    collect_view_ids(&calls.0, &mut ids);
-                }
-            });
-            if !ids.is_empty() {
-                if let Some(thread) = app.data.thread(r, &read_thread) {
-                    ids.retain(|id| {
-                        thread
-                            .views
-                            .get(id)
-                            .is_some_and(|view| is_scene(&view.content))
-                    });
-                } else {
-                    ids.clear();
-                }
-            }
-            ids
-        },
-        move |w, ids, _| w.reconcile_list(scenes, ids.iter().cloned().map(|id| (id, ())).collect()),
-    );
-    col().min_w(0.0).child(each(scenes, move |b, id, _| {
-        inline_view_card(b, app, &thread, id)
-    }))
-}
-
-fn is_scene(content: &ViewPayload) -> bool {
-    matches!(content, ViewPayload::Target(ViewTarget::Scene { .. }))
-}
-
-fn collect_view_ids(calls: &[Call], ids: &mut Vec<String>) {
-    for call in calls {
-        let view = call
-            .result
-            .as_ref()
-            .and_then(|result| match result.0.as_ref() {
-                ThreadEvent::ToolResult { view_id, .. } => view_id.as_deref(),
-                ThreadEvent::ScriptToolResult { output, .. } => output.get("view_id")?.as_str(),
-                _ => None,
-            });
-        if let Some(id) = view
-            && !ids.iter().any(|existing| existing == id)
-        {
-            ids.push(id.to_owned());
-        }
-        collect_view_ids(&call.children.0, ids);
-    }
-}
-
-fn call_rows(
-    b: &mut BuildCx<'_>,
-    read: impl Fn(&mut ReadCx<'_>) -> Option<SharedCalls> + 'static,
-) -> StateList<u64, Call> {
-    let list = b.list();
-    b.watch(read, move |w, next, previous| {
-        let mut old = previous
-            .and_then(Option::as_ref)
-            .into_iter()
-            .flat_map(|calls| calls.0.iter())
-            .peekable();
-        for (index, call) in next.iter().flat_map(|calls| calls.0.iter()).enumerate() {
-            while let Some(removed) = old.next_if(|previous| previous.key < call.key) {
-                w.remove_row(list, &removed.key);
-            }
-            match old.next_if(|previous| previous.key == call.key) {
-                None => w.insert_row(list, index, call.key, call.clone()),
-                Some(previous) if previous != call => {
-                    w.update_row(list, &call.key, |row| row.clone_from(call));
-                }
-                Some(_) => {}
-            }
-        }
-        for removed in old {
-            w.remove_row(list, &removed.key);
-        }
-    });
-    list
-}
-
-pub(super) fn stretch_title(calls: &[Call]) -> String {
-    if let [call] = calls {
-        return call_title(call);
-    }
-    let failed = calls.iter().filter(|call| call_failed(call)).count();
-    let count = calls.len();
-    if failed == 0 {
-        format!("{count} tool calls")
-    } else {
-        format!("{count} tool calls · {failed} failed")
-    }
-}
-
-fn call_failed(call: &Call) -> bool {
-    call.result
-        .as_ref()
-        .is_some_and(|event| match event.0.as_ref() {
-            ThreadEvent::ToolResult {
-                is_error: true,
-                interrupted: false,
-                ..
-            } => true,
-            ThreadEvent::ScriptToolResult {
-                is_error, output, ..
-            } => {
-                *is_error
-                    && output.get("status").and_then(serde_json::Value::as_str) != Some("cancelled")
-            }
-            _ => false,
-        })
-        || call.children.0.iter().any(call_failed)
-}
-
-fn tool_glyph(name: &str) -> icons::LucideIcon {
-    match name {
-        "execute" => icons::CODE,
-        "fs.read" => icons::FILE_TEXT,
-        "fs.write" | "fs.edit" => icons::PENCIL,
-        "shell.process" => icons::TERMINAL,
-        "shell.terminal" => icons::SQUARE_TERMINAL,
-        "web.search" => icons::SEARCH,
-        "web.fetch" | "browser.open" => icons::GLOBE,
-        "view" | "surface" => icons::PANEL_TOP,
-        _ => icons::WRENCH,
-    }
-}
-
-fn call_title(call: &Call) -> String {
-    let tool = call.call();
-    let mut title = if tool.name == "execute" {
-        let (label, _) = script_language(tool);
-        let count = call.children.0.len();
-        match count {
-            0 => label.to_owned(),
-            1 => format!("{label} · 1 call"),
-            _ => format!("{label} · {count} calls"),
-        }
-    } else {
-        let subject = ["path", "command", "query", "title", "url"]
-            .iter()
-            .find_map(|key| tool.arguments.get(key).and_then(|value| value.as_str()));
-        subject.map_or_else(
-            || tool.name.clone(),
-            |subject| {
-                let end = subject
-                    .char_indices()
-                    .find(|&(index, ch)| index >= 160 || matches!(ch, '\n' | '\r'));
-                match end {
-                    Some((index, _)) => format!("{} · {}…", tool.name, &subject[..index]),
-                    None => format!("{} · {subject}", tool.name),
-                }
-            },
-        )
-    };
-    if matches!(
-        call.result.as_ref().map(|event| event.0.as_ref()),
-        Some(ThreadEvent::ToolResult {
-            interrupted: true,
-            ..
-        })
-    ) {
-        title.push_str(" · Stopped");
-    } else if call_failed(call) {
-        title.push_str(" · Failed");
-    }
-    title
-}
-
-fn script_language(tool: &ToolCall) -> (&'static str, &'static str) {
-    let typescript = tool
-        .arguments
-        .get("language")
-        .and_then(serde_json::Value::as_str)
-        == Some("typescript")
-        || tool
-            .arguments
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|code| code.lines().next())
-            .is_some_and(|line| line.trim() == "// @typescript");
-    if typescript {
-        ("TypeScript", "ts")
-    } else {
-        ("JavaScript", "js")
-    }
-}
-
-fn call_line(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
-    if b.read(|r| {
-        r.try_with(call, |call| {
-            matches!(call.call().name.as_str(), "thread.delegate" | "thread.fork")
-        })
-        .unwrap_or(false)
-    }) {
-        return subagent_call_row(app, thread, seq, call);
-    }
-    let indicator = move |r: &mut ReadCx<'_>| {
-        r.try_with(call, |call| {
-            (
-                tool_glyph(&call.call().name),
-                if call_failed(call) {
-                    ColorToken::Danger
-                } else {
-                    ColorToken::TextMuted
-                },
-            )
-        })
-        .unwrap_or((icons::WRENCH, ColorToken::TextMuted))
-    };
-    let open = super::viewport::anchored_disclosure(b);
-    let thread = thread.to_owned();
-    disclosure_row(
-        b,
-        &format!("call-{seq}"),
-        open,
-        dynamic_work_label(indicator, move |r: &mut ReadCx<'_>| {
-            r.try_with(call, call_title).unwrap_or_default()
-        }),
-        move |b| disclosure_branch(call_detail(b, app, &thread, seq, call)),
-    )
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct SubagentRow {
     pub(super) id: Option<String>,
@@ -654,7 +372,7 @@ pub(super) struct SubagentRow {
     pub(super) failed: bool,
 }
 
-fn subagent_arg_title(tool: &ToolCall) -> String {
+pub(super) fn subagent_arg_title(tool: &ToolCall) -> String {
     ["title", "role", "task"]
         .iter()
         .find_map(|key| tool.arguments.get(key).and_then(|v| v.as_str()))
@@ -722,295 +440,6 @@ pub(super) fn match_delegated_child(
     })
 }
 
-fn subagent_call_row(app: App, parent: &str, seq: u64, call: RowSignal<Call>) -> El {
-    let parent = parent.to_owned();
-    row().w(rel(1.0)).min_w(0.0).child(keyed_by(
-        "subagent-call-row",
-        move |r| {
-            let call_val = r.try_with(call, Clone::clone)?;
-            let matched = match_delegated_child(r, app, &parent, &call_val);
-            let title = matched
-                .as_ref()
-                .map(|s| thread_title_text(Some(s)).to_owned())
-                .unwrap_or_else(|| subagent_arg_title(call_val.call()));
-            Some(SubagentRow {
-                id: matched.as_ref().map(|s| s.id.clone()),
-                title,
-                status: matched.map(|s| s.status),
-                failed: call_failed(&call_val),
-            })
-        },
-        move |_, row| match row {
-            Some(row) => subagent_status_row(app, format!("subagent-call-{seq}"), row),
-            None => el(),
-        },
-    ))
-}
-
-pub(super) fn subagent_status_row(app: App, test_id: String, info: &SubagentRow) -> El {
-    let (status_label, status_tone) = if info.failed || info.status == Some(ThreadStatus::Failed) {
-        ("× failed", ColorToken::Danger)
-    } else {
-        match info.status {
-            Some(ThreadStatus::WaitingApproval) => ("! waiting", ColorToken::Warning),
-            Some(ThreadStatus::Idle | ThreadStatus::Dormant) => {
-                ("✓ settled", ColorToken::TextMuted)
-            }
-            Some(ThreadStatus::Running) | None => ("◐ running", ColorToken::TextMuted),
-            Some(ThreadStatus::Failed) => ("× failed", ColorToken::Danger),
-        }
-    };
-    let target = info.id.clone();
-    let label = format!("▸ subagent · {}", info.title);
-    let inner = row()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .min_h(26.0)
-        .px_2()
-        .rounded_md()
-        .gap_2()
-        .align(AlignItems::Center)
-        .child(
-            telemetry(label)
-                .min_w(0.0)
-                .grow(1.0)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .text_xs()
-                .text_color(ColorToken::TextMuted),
-        )
-        .child(
-            telemetry(status_label)
-                .shrink(0.0)
-                .text_xs()
-                .text_color(status_tone),
-        )
-        .child(show(
-            move |_| target.is_some(),
-            |_| telemetry("↗").text_xs().text_color(ColorToken::TextMuted),
-        ));
-    if let Some(child_id) = info.id.clone() {
-        button("")
-            .sm()
-            .ghost()
-            .on_press(move |w| app.select(w, &child_id))
-            .build()
-            .test_id(test_id)
-            .label(format!("Open subagent {}", info.title))
-            .w(rel(1.0))
-            .min_h(26.0)
-            .p(0.0)
-            .border(0.0)
-            .bg(Color::TRANSPARENT)
-            .hover(|style| style.bg(ColorToken::Text.alpha(0.04)))
-            .child(inner)
-    } else {
-        inner.test_id(test_id)
-    }
-}
-
-fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowSignal<Call>) -> El {
-    let Some(tool) = b.read(|r| r.try_with(call, |call| call.call().clone())) else {
-        return el();
-    };
-    let children = call_rows(b, move |r| r.try_with(call, |call| call.children.clone()));
-    let result_thread = thread.to_owned();
-    let child_thread = thread.to_owned();
-    let (input_label, input_lang, input) = if tool.name == "execute" {
-        let source = result_text(tool.arguments.get("code").unwrap_or(&tool.arguments));
-        let (label, language) = script_language(&tool);
-        (label, language, source)
-    } else if matches!(tool.name.as_str(), "shell" | "shell.process")
-        && let Some(command) = tool.arguments.get("command").and_then(|v| v.as_str())
-    {
-        ("Command", "sh", command.to_owned())
-    } else {
-        (
-            "Input",
-            "json",
-            serde_json::to_string_pretty(&tool.arguments)
-                .unwrap_or_else(|_| tool.arguments.to_string()),
-        )
-    };
-    col()
-        .w(rel(1.0))
-        .min_w(0.0)
-        .gap_2()
-        .child(tool_payload_card(
-            b,
-            app,
-            input_label,
-            input,
-            input_lang,
-            CodeTone::Neutral,
-            format!("call-input-{seq}"),
-        ))
-        .child(each(children, move |b, &seq, child| {
-            call_line(b, app, &child_thread, seq, child)
-        }))
-        .child(keyed_by(
-            "script-progress",
-            move |r| r.try_with(call, |call| call.progress.clone()).flatten(),
-            move |b, event| match event.as_ref().map(|event| event.0.as_ref()) {
-                Some(ThreadEvent::ScriptProgress { event, .. }) => {
-                    let body = result_text(&event.data);
-                    let lang = output_language(&event.data, &body);
-                    tool_payload_card(
-                        b,
-                        app,
-                        "Progress",
-                        body,
-                        lang,
-                        CodeTone::Neutral,
-                        format!("call-progress-{seq}"),
-                    )
-                }
-                _ => el(),
-            },
-        ))
-        .child(keyed_by(
-            "tool-result",
-            move |r| r.try_with(call, |call| call.result.clone()).flatten(),
-            move |b, event| match event.as_ref().map(|event| event.0.as_ref()) {
-                Some(ThreadEvent::ToolResult {
-                    output,
-                    view_id,
-                    is_error,
-                    interrupted,
-                    ..
-                }) => {
-                    let (label, tone) = if *interrupted {
-                        ("Output · Stopped", CodeTone::Neutral)
-                    } else if *is_error {
-                        ("Output · Error", CodeTone::Error)
-                    } else {
-                        ("Output", CodeTone::Neutral)
-                    };
-                    let body = result_text(output);
-                    let lang = output_language(output, &body);
-                    let card = tool_payload_card(
-                        b,
-                        app,
-                        label,
-                        body,
-                        lang,
-                        tone,
-                        format!("call-result-{seq}"),
-                    );
-                    match view_id {
-                        Some(view) => col()
-                            .w(rel(1.0))
-                            .min_w(0.0)
-                            .gap_2()
-                            .child(card)
-                            .child(non_scene_view(app, &result_thread, view)),
-                        None => card,
-                    }
-                }
-                Some(ThreadEvent::ScriptToolResult {
-                    output, is_error, ..
-                }) => {
-                    let (label, tone) = if output.get("status").and_then(serde_json::Value::as_str)
-                        == Some("cancelled")
-                    {
-                        ("Output · Stopped", CodeTone::Neutral)
-                    } else if *is_error {
-                        ("Output · Error", CodeTone::Error)
-                    } else {
-                        ("Output", CodeTone::Neutral)
-                    };
-                    let body = result_text(output);
-                    let lang = output_language(output, &body);
-                    tool_payload_card(
-                        b,
-                        app,
-                        label,
-                        body,
-                        lang,
-                        tone,
-                        format!("call-result-{seq}"),
-                    )
-                }
-                _ => el(),
-            },
-        ))
-}
-
-fn non_scene_view(app: App, thread: &str, view: &str) -> El {
-    let thread = thread.to_owned();
-    let view = view.to_owned();
-    let scene_thread = thread.clone();
-    let scene_view = view.clone();
-    col().min_w(0.0).child(show(
-        move |r| {
-            !app.data.thread(r, &scene_thread).is_some_and(|thread| {
-                thread
-                    .views
-                    .get(&scene_view)
-                    .is_some_and(|view| is_scene(&view.content))
-            })
-        },
-        move |b| inline_view_card(b, app, &thread, &view),
-    ))
-}
-
-fn output_language(value: &serde_json::Value, text: &str) -> &'static str {
-    if !value.is_string() || text.trim_start().starts_with(['{', '[']) {
-        "json"
-    } else {
-        ""
-    }
-}
-
-fn result_text(value: &serde_json::Value) -> String {
-    value.as_str().map(str::to_owned).unwrap_or_else(|| {
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-    })
-}
-
-fn dynamic_work_label(
-    indicator: impl Fn(&mut ReadCx<'_>) -> (icons::LucideIcon, ColorToken) + 'static,
-    caption: impl IntoText,
-) -> impl IntoView {
-    work_header(
-        keyed_by("work-icon", indicator, |_, &(glyph, tone)| {
-            work_icon(glyph, tone)
-        }),
-        caption,
-    )
-}
-
-pub(super) fn work_label(
-    glyph: icons::LucideIcon,
-    icon_tone: ColorToken,
-    caption: impl IntoText,
-) -> impl IntoView {
-    work_header(work_icon(glyph, icon_tone), caption)
-}
-
-fn work_icon(glyph: icons::LucideIcon, tone: ColorToken) -> El {
-    icon(glyph.into())
-        .w(14.0)
-        .h(13.0)
-        .me(sp(2.0))
-        .shrink(0.0)
-        .text_color(tone)
-        .a11y_hidden()
-}
-
-#[ui]
-fn work_header(leading: impl IntoView, caption: impl IntoText) -> impl IntoView {
-    let caption = telemetry(caption)
-        .min_h(20.0)
-        .min_w(0.0)
-        .align(AlignItems::Center)
-        .max_lines(1)
-        .text_overflow(TextOverflow::Ellipsis)
-        .text_xs()
-        .text_color(ColorToken::TextMuted);
-    (leading, caption)
-}
-
 #[cfg(test)]
 mod tests {
     use octara::{
@@ -1025,6 +454,7 @@ mod tests {
     use octoii_client::DeviceId;
     use octoii_core::llm::LlmResponse;
 
+    use super::linear::call_failed;
     use super::*;
 
     fn tool(id: &str, name: &str) -> ToolCall {
@@ -1044,49 +474,30 @@ mod tests {
     }
 
     #[test]
-    fn work_disclosure_retains_click_target_and_caption_through_updates() {
+    fn linear_entry_toggles_details_cleanly_without_losing_target() {
         let mut driver = HeadlessDriver::default();
         let app = driver.app_mut();
-        let failed = app.build(|b| b.signal(false)).unwrap();
         let window = app
             .open_window(WindowOptions::default(), move |b| {
                 let open = b.signal(false);
-                disclosure_row(
-                    b,
-                    "work-1",
-                    open.into(),
-                    dynamic_work_label(
-                        move |r| {
-                            let tone = if r.get(failed) {
-                                ColorToken::Danger
-                            } else {
-                                ColorToken::TextMuted
-                            };
-                            (icons::FILE_TEXT, tone)
-                        },
-                        move |r: &mut ReadCx<'_>| {
-                            if r.get(failed) {
-                                "read · notes.txt · Failed"
-                            } else {
-                                "read · notes.txt"
-                            }
-                        },
-                    ),
-                    |_| text("Tool result"),
-                )
+                crate::design::stream::LinearEntry::details("Read(notes.txt)", open.into())
+                    .expandable(open.into(), |_| {
+                        text("Tool result").test_id("work-1-content")
+                    })
+                    .test_id("work-1")
+                    .build()
             })
             .unwrap();
         let tree = app.runtime().window(window).unwrap().tree();
-        let trigger = tree.test_ids("work-1-trigger")[0];
-        let target = tree.guard(trigger);
-        let caption = tree
-            .subtree(trigger)
+        let root = tree.test_ids("work-1")[0];
+        let trigger = tree
+            .subtree(root)
             .find(|&node| {
-                tree.text(node)
-                    .is_some_and(|slot| slot.text.as_ref() == "read · notes.txt")
+                tree.semantics(node)
+                    .is_some_and(|s| s.role == Some(Role::Button))
             })
-            .expect("caption is part of the disclosure button");
-        assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(false));
+            .expect("linear entry header is a button");
+        let target = tree.guard(trigger);
         assert!(tree.test_ids("work-1-content").is_empty());
 
         for expanded in [true, false] {
@@ -1098,21 +509,8 @@ mod tests {
                 }),
             )
             .unwrap();
-            app.update(|w| w.set(failed, expanded)).unwrap();
-
             let tree = app.runtime().window(window).unwrap().tree();
-            assert_eq!(tree.test_ids("work-1-trigger"), &[trigger]);
-            assert_eq!(tree.semantics(trigger).unwrap().expanded, Some(expanded));
             assert_eq!(tree.test_ids("work-1-content").len(), usize::from(expanded));
-            assert!(tree.subtree(trigger).any(|node| node == caption));
-            assert_eq!(
-                tree.text(caption).unwrap().text.as_ref(),
-                if expanded {
-                    "read · notes.txt · Failed"
-                } else {
-                    "read · notes.txt"
-                }
-            );
         }
     }
 

@@ -21,10 +21,8 @@ use octoii_core::agent::{
 use octoii_ui_core::{
     App,
     design::{
-        controls::segmented_control,
-        keyed_by,
-        popups::choice_details,
-        surface::{feature_page, hairline_divider, section_heading},
+        inputs::SegmentedPill, keyed_by, menus::style_overlay_panel, navigation::history_controls,
+        scaffolds::PaneScaffold,
     },
 };
 
@@ -97,50 +95,84 @@ pub fn automations(b: &mut BuildCx<'_>, app: App) -> El {
         })
     });
 
-    feature_page(app, "Automations", "automations").child(
+    let scroll_y = b.signal(0.0_f32);
+    PaneScaffold::new(
+        scroll_y.read_only(),
         col()
             .w(rel(1.0))
-            .max_w(740.0)
-            .align_self(AlignItems::Center)
-            .px_4()
-            .py_4()
-            .gap_3()
-            .child(show(
-                move |r| !r.get(creating),
-                move |_| {
-                    action_button("New automation", move |w| w.set(creating, true))
-                        .test_id("new-automation")
-                        .align_self(AlignItems::Start)
-                },
-            ))
-            .child(show(
-                move |r| r.get(creating),
-                move |b| creation_form(b, app, creating),
-            ))
-            .child(show(
-                move |r| r.get(error).is_some(),
-                move |_| muted(bind(move |r| r.get(error).unwrap_or_default())),
-            ))
-            .child(show(
-                move |r| r.with(inventory, |result| result.is_none()) && r.get(error).is_none(),
-                move |_| muted("Loading automations…"),
-            ))
-            .child(show(
-                move |r| r.with(inventory, |result| result.is_some()) && r.len(rows) == 0,
-                move |_| muted("No automations yet"),
-            ))
-            .child(each(rows, move |b, _, entry| {
-                let record = b.memo(move |r| r.try_get(entry));
-                col().child(keyed_by(
-                    "automation-row",
-                    move |r| r.get(record),
-                    move |_, entry| match entry {
-                        Some(entry) => automation_row(app, entry, now),
-                        None => col(),
-                    },
-                ))
-            })),
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .scroll_y()
+            .child(
+                col()
+                    .w(rel(1.0))
+                    .max_w(740.0)
+                    .align_self(AlignItems::Center)
+                    .px_4()
+                    .py_4()
+                    .gap_3()
+                    .child(show(
+                        move |r| !r.get(creating),
+                        move |_| {
+                            action_button("New automation", move |w| w.set(creating, true))
+                                .test_id("new-automation")
+                                .align_self(AlignItems::Start)
+                        },
+                    ))
+                    .child(show(
+                        move |r| r.get(creating),
+                        move |b| creation_form(b, app, creating),
+                    ))
+                    .child(show(
+                        move |r| r.get(error).is_some(),
+                        move |_| muted(bind(move |r| r.get(error).unwrap_or_default())),
+                    ))
+                    .child(show(
+                        move |r| {
+                            r.with(inventory, |result| result.is_none()) && r.get(error).is_none()
+                        },
+                        move |_| muted("Loading automations…"),
+                    ))
+                    .child(show(
+                        move |r| r.with(inventory, |result| result.is_some()) && r.len(rows) == 0,
+                        move |_| muted("No automations yet"),
+                    ))
+                    .child(each(rows, move |b, _, entry| {
+                        let record = b.memo(move |r| r.try_get(entry));
+                        col().child(keyed_by(
+                            "automation-row",
+                            move |r| r.get(record),
+                            move |_, entry| match entry {
+                                Some(entry) => automation_row(app, entry, now),
+                                None => col(),
+                            },
+                        ))
+                    })),
+            ),
     )
+    .header_leading(
+        row()
+            .align(AlignItems::Center)
+            .gap_3()
+            .child(history_controls(
+                "navigation",
+                app.layout.workspace,
+                move |w, step| app.travel(w, step),
+            ))
+            .child(
+                text("Automations")
+                    .id("workbench-route-focus")
+                    .focusable()
+                    .tab_index(-1)
+                    .role(Role::Heading)
+                    .level(1)
+                    .text_base()
+                    .text_weight(600),
+            ),
+    )
+    .test_id("automations")
+    .build()
 }
 
 fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
@@ -197,8 +229,8 @@ fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
 
     col()
         .gap_2()
+        .pt(sp(2.0))
         .pb(sp(2.0))
-        .child(hairline_divider())
         .child(text(watch.name().to_owned()).text_sm().text_weight(550))
         .child(muted(format!("{context}  ·  {kind}")))
         .child(
@@ -366,9 +398,9 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
         .options(options)
         .placeholder("Search threads…")
         .popup(PopupOptions::default().width(300.0))
-        .render(choice_details(target.into()));
-    let schedule = segmented_control(
-        b,
+        .style_panel(style_overlay_panel)
+        .render(crate::settings::sections::choice_details(target.into()));
+    let schedule = SegmentedPill::new(
         "automation-trigger",
         "Trigger",
         preset.into(),
@@ -378,11 +410,18 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
             (Preset::Daily, "Daily", "daily"),
             (Preset::Webhook, "Webhook", "webhook"),
         ],
-    );
+    )
+    .build(b);
 
     col()
         .gap_3()
-        .child(section_heading("New automation"))
+        .child(
+            text("New automation")
+                .role(Role::Heading)
+                .level(3)
+                .text_sm()
+                .text_weight(600),
+        )
         .child(thread_picker)
         .child(field(name, "automation-name", "Name", "Automation name"))
         .child(

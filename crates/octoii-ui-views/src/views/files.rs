@@ -4,15 +4,14 @@ use std::{ops::Range, sync::Arc};
 
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::{button, icon_button, text_field};
+use octara_kit::icon_button;
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
     design::{
         code::{SOURCE_PREVIEW_BYTES, source_language, source_lines},
-        controls::frameless_input,
-        popups::{ContextMenuAction, attach_context_menu},
-        tokens::SUB_TOOLBAR_HEIGHT,
+        inputs::FramelessInput,
+        menus::{ContextMenuAction, attach_context_menu},
     },
     theme::ThemeSettings,
 };
@@ -172,80 +171,46 @@ fn files_bar(
     let filter = controls.filter;
     row()
         .test_id("panel-files-bar")
-        .min_h(SUB_TOOLBAR_HEIGHT)
-        .h(SUB_TOOLBAR_HEIGHT)
+        .min_h(28.0)
+        .h(28.0)
         .min_w(0)
         .shrink(0.)
         .align(AlignItems::Center)
         .gap_1()
         .px_4()
         .child(controls.buttons(selection))
-        .child(
-            button("Files")
-                .sm()
-                .ghost()
-                .on_press(move |w| {
-                    if let Some(sel) = selection {
-                        w.set(sel, None);
-                    }
-                })
-                .build()
-                .test_id("panel-files-root")
-                .px_1()
-                .min_h(22.0)
-                .h(22.0)
+        .children(path.map(|path| {
+            text(path)
                 .text_family(FontFamilyToken::Mono)
                 .text_xs()
-                .text_color(ColorToken::TextMuted),
-        )
-        .children(path.map(|path| {
-            row()
+                .text_color(ColorToken::Text)
                 .min_w(0)
                 .grow(1.)
-                .align(AlignItems::Center)
-                .gap_1()
-                .child(
-                    text("/")
-                        .text_family(FontFamilyToken::Mono)
-                        .text_xs()
-                        .text_color(ColorToken::TextMuted)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(path)
-                        .text_family(FontFamilyToken::Mono)
-                        .text_xs()
-                        .text_color(ColorToken::Text)
-                        .min_w(0)
-                        .grow(1.)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis),
-                )
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
         }))
         .child(show(
             move |r| r.get(filtering) || r.with(filter, |q| !q.is_empty()),
             move |_| {
-                frameless_input(
-                    text_field(filter.into())
-                        .test_id("panel-files-filter")
-                        .label("Filter files")
-                        .placeholder("Filter…")
-                        .text_family(FontFamilyToken::Mono)
-                        .text_xs()
-                        .w(120.0)
-                        .h(22.0)
-                        .configure_editor(move |editor| {
-                            editor.on_key(move |w, event| {
-                                if event.key == Key::Escape && event.modifiers.is_empty() {
-                                    w.set(filter, String::new());
-                                    w.set(filtering, false);
-                                    return true;
-                                }
-                                false
-                            })
-                        })
-                        .build(),
-                )
+                FramelessInput::single_line(filter.into())
+                    .label("Filter files")
+                    .placeholder("Filter…")
+                    .test_id("panel-files-filter")
+                    .build()
+                    .text_family(FontFamilyToken::Mono)
+                    .text_xs()
+                    .w(120.0)
+                    .h(22.0)
+                    .py_0()
+                    .px_2()
+                    .on_key(move |w, event| {
+                        if event.key == Key::Escape && event.modifiers.is_empty() {
+                            w.set(filter, String::new());
+                            w.set(filtering, false);
+                            return true;
+                        }
+                        false
+                    })
             },
         ))
         .child(

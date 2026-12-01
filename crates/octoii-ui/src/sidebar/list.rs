@@ -13,7 +13,7 @@ use octoii_ui_core::bridge::Attention;
 
 use crate::{
     App,
-    design::{controls::quiet_text, tokens::THREAD_ROW_HEIGHT},
+    design::{stream::mono_meta, tokens::SIDEBAR_INSET},
 };
 
 use self::projection::{
@@ -22,8 +22,9 @@ use self::projection::{
 use super::{SidebarState, filters::Projects};
 
 const VIEWPORT: &str = "sidebar-threads";
+const THREAD_ROW_HEIGHT: f32 = 32.0;
 const SECONDARY_HEIGHT: f32 = 14.0;
-const SECTION_HEIGHT: f32 = 24.0;
+const SECTION_HEIGHT: f32 = 28.0;
 const PREVIEW_DELAY: Duration = Duration::from_millis(90);
 
 static VIEWPORT_STYLE: CompiledStyle = CompiledStyle::new(
@@ -403,7 +404,7 @@ pub(super) fn threads(
     let list = thread_viewport(rows, state.extent, move |_, key, projected| match key {
         RowKey::Thread(id) => row::thread_row(id, now, projected, navigation, projects, sortable),
         RowKey::Section(section) => section_heading(*section),
-        RowKey::Empty => quiet_text(move |r: &mut ReadCx<'_>| {
+        RowKey::Empty => mono_meta(move |r: &mut ReadCx<'_>| {
             if r.with(state.query, |query| !query.trim().is_empty())
                 || r.get(state.filter) != super::ProjectFilter::All
                 || r.get(state.active)
@@ -414,7 +415,7 @@ pub(super) fn threads(
             }
         })
         .test_id("sidebar-empty")
-        .px_2()
+        .px(SIDEBAR_INSET)
         .py(7.0),
     });
     (list, activity)
@@ -438,7 +439,6 @@ fn thread_viewport(
     col()
         .compiled_style(&VIEWPORT_STYLE)
         .test_id(VIEWPORT)
-        .px(sp(1.5))
         .contain_strict()
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Y,
@@ -452,11 +452,18 @@ fn section_heading(section: Section) -> El {
     row()
         .test_id(RowKey::Section(section).test_id())
         .h(SECTION_HEIGHT)
+        .pt(6.0)
         .align(AlignItems::Center)
-        .px_2()
+        .px(SIDEBAR_INSET)
         .role(Role::Heading)
         .label(section.label())
-        .child(quiet_text(section.label()).text_weight(550))
+        .child(
+            text(section.label())
+                .text_xs()
+                .text_weight(550)
+                .text_color(ColorToken::TextMuted)
+                .select_none(),
+        )
 }
 
 fn clock(b: &mut BuildCx<'_>) -> Signal<u64> {

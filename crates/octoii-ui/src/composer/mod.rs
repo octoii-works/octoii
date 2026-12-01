@@ -138,21 +138,10 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         .child(
             col()
                 .w(rel(1.0))
-                .pb(64.0)
+                .pb(88.0)
                 .max_w(READING_WIDTH)
-                .child(
-                    col()
-                        .align(AlignItems::Center)
-                        .gap_2()
-                        .pb(sp(6.0))
-                        .child(
-                            text("What should we work on?")
-                                .text_size(FontSizeToken::Xl2)
-                                .text_weight(500)
-                                .text_align(TextAlign::Center),
-                        )
-                        .child(projects),
-                )
+                .gap(sp(3.0))
+                .child(row().justify(JustifyContent::Start).child(projects))
                 .child(
                     col()
                         .gap(sp(1.5))

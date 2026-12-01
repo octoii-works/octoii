@@ -1,10 +1,13 @@
-//! Native appearance preferences.
+//! Native appearance & interface preferences.
 
 use octara::prelude::*;
-use octara_kit::{button, number_field, switch, text_field};
+use octara_kit::number_field;
 use octoii_ui_core::{
     App,
-    design::controls::{frameless_input, segmented_control, setting_row},
+    design::{
+        inputs::{FormRow, FramelessInput, SegmentedPill, ToggleSwitch},
+        primitives::ActionButton,
+    },
     theme::{
         AppearanceMode, InterfaceStyle, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings,
         TranscriptDensity,
@@ -21,8 +24,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                 move |r| r.get(preferences.appearance()),
                 move |w, mode| app.set_appearance(w, mode),
             );
-            segmented_control(
-                b,
+            SegmentedPill::new(
                 "appearance-mode",
                 setting.name,
                 value,
@@ -32,6 +34,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     (AppearanceMode::Dark, "Dark", "dark"),
                 ],
             )
+            .build(b)
             .into_view()
         }
         Control::InterfaceStyle => {
@@ -41,8 +44,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     w.set_if_changed(preferences.interface_style(), style);
                 },
             );
-            segmented_control(
-                b,
+            SegmentedPill::new(
                 "appearance-interface-style",
                 setting.name,
                 value,
@@ -51,6 +53,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     (InterfaceStyle::Classic, "Classic", "classic"),
                 ],
             )
+            .build(b)
             .into_view()
         }
         Control::GlassPanes => {
@@ -60,8 +63,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     w.set_if_changed(preferences.glass_panes(), enabled);
                 },
             );
-            switch(value)
-                .label(setting.name)
+            ToggleSwitch::new(value, setting.name)
                 .test_id("appearance-glass-panes")
                 .into_view()
         }
@@ -72,8 +74,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     w.set_if_changed(preferences.density(), density);
                 },
             );
-            segmented_control(
-                b,
+            SegmentedPill::new(
                 "appearance-transcript-density",
                 setting.name,
                 value,
@@ -82,6 +83,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     (TranscriptDensity::Compact, "Compact", "compact"),
                 ],
             )
+            .build(b)
             .into_view()
         }
         Control::CopyOnSelect => {
@@ -91,8 +93,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     w.set_if_changed(preferences.copy_on_select(), enabled);
                 },
             );
-            switch(value)
-                .label(setting.name)
+            ToggleSwitch::new(value, setting.name)
                 .test_id("appearance-copy-on-select")
                 .into_view()
         }
@@ -126,8 +127,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                 move |r| r.get(preferences.reduce_motion()),
                 move |w, motion| w.set(preferences.reduce_motion(), motion),
             );
-            segmented_control(
-                b,
+            SegmentedPill::new(
                 "appearance-reduce-motion",
                 setting.name,
                 value,
@@ -137,26 +137,25 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                     (ReduceMotion::Off, "Off", "off"),
                 ],
             )
+            .build(b)
             .into_view()
         }
         Control::ResetAppearance => {
             return col().pb(sp(2.0)).child(
-                button(setting.name)
-                    .sm()
-                    .ghost()
+                ActionButton::subtle(setting.name)
                     .test_id("appearance-reset")
-                    .align_self(AlignItems::Start)
                     .on_press(move |w| {
                         w.set_if_changed(preferences, ThemeSettings::default());
                     })
                     .build()
-                    .bg(ColorToken::Surface)
-                    .hover(|style| style.bg(ColorToken::SurfaceHover)),
+                    .align_self(AlignItems::Start),
             );
         }
         _ => unreachable!("appearance control is registered in General"),
     };
-    setting_row(setting.name, setting.help, widget)
+    FormRow::new(setting.name, widget)
+        .description(setting.help)
+        .build()
 }
 
 fn font_size(b: &mut BuildCx<'_>, label: &'static str, id: &'static str, size: Field<u16>) -> View {
@@ -183,17 +182,19 @@ fn font_size(b: &mut BuildCx<'_>, label: &'static str, id: &'static str, size: F
         let size = w.get(size).to_string();
         w.set_if_changed(draft, size);
     };
-    frameless_input(
-        number_field(value)
-            .range(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE))
-            .test_id(id)
-            .label(label)
-            .w(80.0)
-            .on_submit(restore)
-            .on_blur(restore)
-            .build(b),
-    )
-    .into_view()
+    number_field(value)
+        .range(f64::from(MIN_FONT_SIZE), f64::from(MAX_FONT_SIZE))
+        .test_id(id)
+        .label(label)
+        .w(84.0)
+        .on_submit(restore)
+        .on_blur(restore)
+        .build(b)
+        .border(0.0)
+        .bg(ColorToken::SurfaceElevated)
+        .rounded_md()
+        .when(State::FOCUS_WITHIN, |s| s.bg(ColorToken::SurfaceSelected))
+        .into_view()
 }
 
 fn font_family(
@@ -215,16 +216,13 @@ fn font_family(
         w.set_if_changed(font, family.clone());
         w.set_if_changed(draft, family);
     };
-    frameless_input(
-        text_field(draft.into())
-            .test_id(id)
-            .label(label)
-            .placeholder("System")
-            .submit_on_enter()
-            .w(148.0)
-            .build()
-            .on_submit(save)
-            .on_blur(save),
-    )
-    .into_view()
+    FramelessInput::single_line(draft.into())
+        .test_id(id)
+        .label(label)
+        .placeholder("System")
+        .on_submit(save)
+        .build()
+        .w(148.0)
+        .on_blur(save)
+        .into_view()
 }

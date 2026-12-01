@@ -13,7 +13,7 @@ pub fn provide_prose(b: &mut BuildCx<'_>, app: App, thread: &str) {
         b,
         app,
         thread,
-        cards::inline_view_card,
+        cards::inline_directive,
         move |w, thread, target| {
             panel::open_peek(w, app, panel, thread, target);
         },

@@ -1,13 +1,19 @@
-//! Cite the text selected within a single assistant reply.
+//! Floating selection bar (`[ Cite  Copy ]`), optional copy-on-select, and context menu.
 
 use std::sync::Arc;
 
 use octara::{App as OctaraApp, AppError, prelude::*};
-use octara_icons as icons;
-use octara_kit::button;
 use octoii_core::stream::AssistantItemId;
 
-use crate::{App, thread::TRANSCRIPT};
+use crate::{
+    App,
+    design::{menus::attach_context_menu, primitives::GhostTrigger, surfaces::FloatingSurface},
+    prose::{
+        copy_to_clipboard, reply_reference, selection_context_actions_with,
+        strip_internal_directives,
+    },
+    thread::TRANSCRIPT,
+};
 
 const QUOTE_LIMIT: usize = 8 * 1024;
 
@@ -87,6 +93,7 @@ impl Selection {
 
     pub(crate) fn toolbar(self, app: App) -> View {
         let quote = self.quote;
+        let copy_on_select = app.appearance.theme.copy_on_select();
         show(
             move |r| {
                 r.with(quote, |quote| {
@@ -97,31 +104,65 @@ impl Selection {
                 })
             },
             move |_| {
-                button("Quote reply")
-                    .sm()
-                    .secondary()
-                    .leading(icon(icons::QUOTE.into()).size(12.0).a11y_hidden())
-                    .text_xs()
-                    .build()
+                let cite = GhostTrigger::new("Cite")
                     .test_id("quote-assistant-selection")
+                    .on_press(move |w| {
+                        if let Some(quote) = w.get(quote) {
+                            let seq = w.read(|r| quote.source.sequence(r, app));
+                            let reference = reply_reference(seq, quote.snippet);
+                            app.stage_ref(w, &quote.source.thread, reference);
+                            self.clear(w);
+                            w.request_command_after_commit("octoii.focus");
+                        }
+                    })
+                    .build()
+                    .px_2()
+                    .text_xs()
+                    .text_color(ColorToken::Text)
+                    .preserve_focus_on_press();
+
+                let copy = show(
+                    move |r| !r.get(copy_on_select),
+                    move |_| {
+                        GhostTrigger::new("Copy")
+                            .test_id("copy-assistant-selection")
+                            .on_press(move |w| {
+                                if let Some(quote) = w.get(quote) {
+                                    let cleaned = strip_internal_directives(&quote.snippet);
+                                    copy_to_clipboard(w, app, cleaned);
+                                    self.clear(w);
+                                }
+                            })
+                            .build()
+                            .px_2()
+                            .text_xs()
+                            .text_color(ColorToken::Text)
+                            .preserve_focus_on_press()
+                    },
+                );
+
+                FloatingSurface::overlay()
+                    .padding_steps(0.5)
+                    .test_id("selection-floating-bar")
+                    .child(
+                        row()
+                            .h(28.0)
+                            .px_1()
+                            .gap_1()
+                            .align(AlignItems::Center)
+                            .child(cite)
+                            .child(copy),
+                    )
+                    .build()
+                    .rounded(Radius::Full)
                     .position(Position::Absolute)
+                    .z(10)
+                    .select_none()
                     .style_with(move |r, style| {
                         r.with(quote, |quote| match quote {
                             Some(quote) => style.left(quote.position.x).top(quote.position.y),
                             None => style,
                         })
-                    })
-                    .rounded(Radius::Full)
-                    .select_none()
-                    .preserve_focus_on_press()
-                    .on_press(move |w| {
-                        if let Some(quote) = w.get(quote) {
-                            let seq = w.read(|r| quote.source.sequence(r, app));
-                            let reference = crate::prose::reply_reference(seq, quote.snippet);
-                            app.stage_ref(w, &quote.source.thread, reference);
-                            self.clear(w);
-                            w.request_command_after_commit("octoii.focus");
-                        }
                     })
             },
         )
@@ -130,7 +171,7 @@ impl Selection {
 
 pub(crate) fn copy_menu(b: &mut BuildCx<'_>, app: App, transcript: El) -> El {
     copy_menu_with(b, transcript, move |w, text| {
-        crate::prose::copy_to_clipboard(w, app, text);
+        copy_to_clipboard(w, app, text);
     })
 }
 
@@ -139,12 +180,12 @@ pub(crate) fn copy_menu_with(
     transcript: El,
     on_copy: impl Fn(&mut WriteCx<'_>, String) + Copy + 'static,
 ) -> El {
-    crate::design::popups::attach_context_menu(
+    attach_context_menu(
         b,
         "transcript-copy-menu",
         "Copy selection",
         transcript,
-        move |_, items| crate::prose::selection_context_actions_with(items, on_copy),
+        move |_, items| selection_context_actions_with(items, on_copy),
     )
 }
 
@@ -186,11 +227,11 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
         }
         let rect = window.selection_rect(*region)?;
         let viewport = window.window_geometry().size;
-        let x = (rect.right() - 100.0).clamp(8.0, (viewport.width - 118.0).max(8.0));
-        let y = if rect.y > 36.0 {
-            rect.y - 31.0
+        let x = (rect.x + rect.w * 0.5 - 56.0).clamp(8.0, (viewport.width - 124.0).max(8.0));
+        let y = if rect.y > 38.0 {
+            rect.y - 34.0
         } else {
-            rect.bottom() + 4.0
+            rect.bottom() + 6.0
         };
         let mut snippet = tree.selected_text(*region)?;
         if snippet.trim().is_empty() {
@@ -199,7 +240,7 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
         snippet.truncate(snippet.floor_char_boundary(QUOTE_LIMIT));
         Some(Quote {
             source,
-            position: Point::new(x, y.min((viewport.height - 34.0).max(8.0))),
+            position: Point::new(x, y.min((viewport.height - 36.0).max(8.0))),
             snippet,
         })
     })();
@@ -209,14 +250,14 @@ pub fn sync_reply_selection(app: &mut OctaraApp, window_id: WindowId) -> Result<
             let copy_on_select = w.get(state.appearance.theme.copy_on_select());
             if copy_on_select {
                 if let Some(raw) = selected_raw {
-                    let cleaned = crate::prose::strip_internal_directives(&raw);
+                    let cleaned = strip_internal_directives(&raw);
                     if !cleaned.is_empty()
                         && w.with(selection.last_copied, |prev| {
                             prev.as_deref() != Some(cleaned.as_str())
                         })
                     {
                         w.set(selection.last_copied, Some(cleaned.clone()));
-                        crate::prose::copy_to_clipboard(w, state, cleaned);
+                        copy_to_clipboard(w, state, cleaned);
                     }
                 } else {
                     w.set_if_changed(selection.last_copied, None);

@@ -14,8 +14,11 @@ use octoii_core::catalog::ThreadSummary;
 use crate::{
     App,
     design::{
-        controls::nav_row, keyed_by, popups::style_popover_panel, tokens::THREAD_ROW_HEIGHT,
-        workbench::telemetry,
+        keyed_by,
+        menus::style_overlay_panel,
+        primitives::PillRow,
+        stream::{CardDeckIcon, mono_meta},
+        tokens::{PILL_ROW_MARGIN_X, PILL_ROW_PADDING_X},
     },
     sidebar::{
         SidebarState,
@@ -25,7 +28,8 @@ use crate::{
 };
 
 use super::{
-    Navigation, RowKey, RunStatus, SECONDARY_HEIGHT, Section, SidebarRow, projection::Metadata,
+    Navigation, RowKey, RunStatus, SECONDARY_HEIGHT, Section, SidebarRow, THREAD_ROW_HEIGHT,
+    projection::Metadata,
 };
 
 const ROW_HOVER: &str = "sidebar-thread";
@@ -97,15 +101,26 @@ fn thread_content(
         .unwrap_or_default()
     });
     let anchor = b.signal(None);
+    let thread_proj = b.row_signal(app.data.threads, id.to_owned());
+    let pane_count = b.memo(move |r| {
+        let views = r
+            .try_with(thread_proj, |t| t.views.values().filter(|v| v.open).count())
+            .unwrap_or(0);
+        1 + views
+    });
     let trigger = col()
         .role(Role::Button)
         .focusable()
         .group(ROW_HOVER)
         .test_id(key.test_id())
-        .w(rel(1.0))
+        .mx(PILL_ROW_MARGIN_X)
         .min_w(0.0)
         .shrink(0.0)
-        .rounded_md()
+        .rounded_lg()
+        .border(0.0)
+        .select_none()
+        .cursor(CursorStyle::Arrow)
+        .motion_color()
         .focus_visible(|style| style.ring(1.0).ring_color(ColorToken::Focus))
         .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
         .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
@@ -147,9 +162,24 @@ fn thread_content(
                 .h(THREAD_ROW_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .px_2()
-                .gap(sp(1.5))
+                .px(PILL_ROW_PADDING_X)
+                .gap_2()
                 .align(AlignItems::Center)
+                .child(keyed_by(
+                    "sidebar-card-deck",
+                    move |r| (r.get(pane_count), r.get(status)),
+                    |_, &(count, st)| {
+                        let tint = match st {
+                            RunStatus::Waiting => ColorToken::Warning,
+                            RunStatus::Running => ColorToken::Accent,
+                            RunStatus::Failed => ColorToken::Danger,
+                            RunStatus::Quiet => ColorToken::TextMuted,
+                        };
+                        CardDeckIcon::new(icons::MESSAGE_SQUARE, count)
+                            .tint(tint)
+                            .build()
+                    },
+                ))
                 .child(
                     row()
                         .grow(1.0)
@@ -223,7 +253,7 @@ fn age_slot(
         .align(AlignItems::Center)
         .justify(JustifyContent::End)
         .child(
-            telemetry(move |r: &mut ReadCx<'_>| {
+            mono_meta(move |r: &mut ReadCx<'_>| {
                 let time = r.get(now);
                 let attention = r.get(status);
                 if attention == RunStatus::Waiting {
@@ -293,7 +323,8 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                 .h(SECONDARY_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .px_2()
+                .pl(PILL_ROW_PADDING_X + 24.0)
+                .pr(PILL_ROW_PADDING_X)
                 .gap(sp(1.5))
                 .align(AlignItems::Start)
                 .text_color(ColorToken::TextMuted)
@@ -313,7 +344,7 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                                     .a11y_hidden(),
                             )
                             .child(
-                                telemetry(move |r: &mut ReadCx<'_>| {
+                                mono_meta(move |r: &mut ReadCx<'_>| {
                                     r.with(metadata, |meta| {
                                         meta.parent_title.clone().unwrap_or_default()
                                     })
@@ -345,7 +376,7 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                     },
                 ))
                 .child(each(stats, |_, _, stat| {
-                    telemetry(move |r: &mut ReadCx<'_>| r.try_get(stat).unwrap_or_default())
+                    mono_meta(move |r: &mut ReadCx<'_>| r.try_get(stat).unwrap_or_default())
                         .text_size(11.0)
                         .min_w(0.0)
                         .max_lines(1)
@@ -518,30 +549,41 @@ fn thread_action_menu(
     let delete = id.to_owned();
     let id = id.to_owned();
     menu.items(
-        style_popover_panel(popup_surface(col()).test_id(panel_id.to_owned()))
+        style_overlay_panel(popup_surface(col()).test_id(panel_id.to_owned()))
             .min_w(144.0)
             .child(
                 menu.item(
-                    nav_row(text(pin_label))
+                    PillRow::new(text(pin_label).text_sm())
+                        .inset_plumb(false)
                         .test_id(format!("sidebar-pin-{pin_id}"))
-                        .on_press(move |w| state.toggle_pin(w, &pin_id)),
+                        .on_press(move |w| state.toggle_pin(w, &pin_id))
+                        .build(),
                     &PIN,
                 ),
             )
             .child(
                 menu.item(
-                    nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
-                        .test_id(move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id))
-                        .on_press(move |w| w.get(settlement).apply(w, app, &action_id)),
+                    PillRow::new(
+                        text(move |r: &mut ReadCx<'_>| r.get(settlement).label()).text_sm(),
+                    )
+                    .inset_plumb(false)
+                    .on_press(move |w| w.get(settlement).apply(w, app, &action_id))
+                    .build()
+                    .test_id(move |r: &mut ReadCx<'_>| r.get(settlement).action_id(&id)),
                     &ITEM,
                 ),
             )
             .child(
                 menu.item(
-                    nav_row(text("Delete thread"))
-                        .test_id(format!("sidebar-delete-{delete}"))
-                        .text_color(ColorToken::Danger)
-                        .on_press(move |w| app.remove_later(w, &delete)),
+                    PillRow::new(
+                        text("Delete thread")
+                            .text_sm()
+                            .text_color(ColorToken::Danger),
+                    )
+                    .inset_plumb(false)
+                    .test_id(format!("sidebar-delete-{delete}"))
+                    .on_press(move |w| app.remove_later(w, &delete))
+                    .build(),
                     &DELETE,
                 ),
             ),

@@ -79,7 +79,7 @@ impl PaneFrame {
             .overflow_x(Overflow::Hidden)
             .overflow_y(Overflow::Hidden)
             .contain_content()
-            .motion_smooth();
+            .motion_color();
         if let Some(id) = self.test_id {
             frame = frame.test_id(id);
         }

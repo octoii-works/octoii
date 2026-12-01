@@ -15,7 +15,7 @@ use octoii_core::{
 use crate::{
     App,
     bridge::thread_title_text,
-    design::{keyed_by, popups::style_popover_panel},
+    design::{keyed_by, menus::style_overlay_panel},
     panel::{PanelState, TabKey, open_tab},
     prose::{reply_excerpt, view_kind_glyph},
 };
@@ -204,7 +204,7 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-attach")
         .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
-        .style_panel(style_popover_panel)
+        .style_panel(style_overlay_panel)
         .trigger(
             icon_button(icons::PLUS)
                 .label("Attach files")

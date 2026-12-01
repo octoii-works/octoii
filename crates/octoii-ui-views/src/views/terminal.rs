@@ -6,7 +6,7 @@ use octara::prelude::*;
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
-    design::popups::{ContextMenuAction, attach_context_menu},
+    design::menus::{ContextMenuAction, attach_context_menu},
     live::{TerminalStreamState, ThreadLiveHub},
 };
 

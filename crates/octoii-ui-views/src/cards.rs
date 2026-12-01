@@ -1,20 +1,19 @@
-//! Inline view cards and quick previews in the conversation.
+//! Inline view blocks, page chips, and quick previews in the conversation.
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopoverState, button, headless::DisclosureState, icon_button, popover};
+use octara_kit::{PopoverState, button, popover};
 use octoii_core::view::{
-    DurableView, SurfaceContent, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef,
-    ViewTarget,
+    DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,
 };
 use octoii_ui_core::{
     App,
     design::{
-        disclosure::disclosure_branch,
         keyed_by,
-        surface::{hairline_divider, popover_frame},
+        primitives::{GhostTrigger, IconAction, Pill},
+        surfaces::FloatingSurface,
     },
-    prose::{PeekTarget, view_kind_glyph},
+    prose::{DirectiveRef, PeekTarget, view_kind_glyph},
 };
 
 use crate::{
@@ -23,21 +22,19 @@ use crate::{
 };
 
 #[derive(Clone, PartialEq)]
-struct CardHeader {
+struct CardMeta {
     title: String,
     subtitle: String,
     kind: Option<ViewKind>,
-    default_open: bool,
 }
 
-impl CardHeader {
+impl CardMeta {
     fn new(view: Option<&DurableView>, id: &str) -> Self {
         let Some(view) = view else {
             return Self {
                 title: format!("View {id}"),
                 subtitle: String::new(),
                 kind: None,
-                default_open: false,
             };
         };
         let kind = view.kind();
@@ -57,137 +54,96 @@ impl CardHeader {
                 new.as_deref().unwrap_or("Working tree"),
             ),
             ViewPayload::Target(ViewTarget::File { path, .. }) => path.clone(),
-            _ => format!("{kind_label} · Revision {}", view.revision),
+            _ => format!("{kind_label} · v{}", view.revision),
         };
         Self {
             title: view.title.clone(),
             subtitle,
             kind: Some(kind),
-            default_open: matches!(
-                view.content,
-                ViewPayload::Surface(
-                    SurfaceContent::Checklist { .. } | SurfaceContent::Metrics { .. }
-                ) | ViewPayload::Target(ViewTarget::Scene { .. })
-            ),
         }
+    }
+}
+
+/// Renders `:::view{id=...}` directly inline in a borderless `FloatingSurface::Block`
+/// (with hover-only top-right `⤢` pop-out, zero accordion header, zero vertical rail)
+/// and `:::page{id=...}` as a single quiet `Pill::Chrome` document chip.
+pub fn inline_directive(
+    b: &mut BuildCx<'_>,
+    app: App,
+    thread: &str,
+    directive: &DirectiveRef,
+) -> El {
+    match directive {
+        DirectiveRef::View(id) => inline_view_card(b, app, thread, id),
+        DirectiveRef::Page(id) => inline_page_chip(b, app, thread, id),
     }
 }
 
 pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
     let panel = PanelState::from_context(b);
-    let projection = b.row_signal(app.data.threads, thread.to_owned());
-    let read_id = id.to_owned();
-    let header = b.memo(move |r| {
-        r.try_with(projection, |thread| {
-            CardHeader::new(thread.views.get(&read_id).map(AsRef::as_ref), &read_id)
-        })
-        .unwrap_or_else(|| CardHeader::new(None, &read_id))
-    });
-    let expanded = b.signal(None::<bool>);
-    let open = b.binding(
-        move |r| {
-            r.get(expanded)
-                .unwrap_or_else(|| r.with(header, |header| header.default_open))
-        },
-        move |w, open| w.set(expanded, Some(open)),
-    );
-    let disclosure = DisclosureState::new(b, open);
-
-    let trigger_id = format!("thread-view-{id}");
     let open_id = id.to_owned();
     let open_thread = thread.to_owned();
-    let body_id = id.to_owned();
-    let body_thread = thread.to_owned();
+    let content = preview_body(views::inline_view(b, app, thread, id))
+        .test_id(format!("thread-view-content-{id}"));
 
-    col()
+    let pop_out = IconAction::ghost(icons::MAXIMIZE_2, "Open in panel")
+        .size(24.0)
+        .icon_size(12.0)
+        .test_id(format!("thread-view-panel-{id}"))
+        .on_press(move |w| {
+            panel::open_view(w, &app, panel, &open_thread, &open_id);
+        })
+        .build()
+        .position(Position::Absolute)
+        .top(8.0)
+        .right(8.0)
+        .opacity(0.0)
+        .group_hover("inline-view-card", |s| s.opacity(1.0))
+        .focus_within(|s| s.opacity(1.0))
+        .when(When::Touch, |s| s.opacity(1.0));
+
+    FloatingSurface::block()
+        .padding_steps(4.0)
         .test_id(format!("thread-view-card-{id}"))
+        .child(col().w(rel(1.0)).min_w(0.0).child(content).child(pop_out))
+        .build()
+        .position(Position::Relative)
+        .group("inline-view-card")
         .w(rel(1.0))
-        .min_w(0.0)
-        .child(
-            row()
-                .min_w(0.0)
-                .gap_1()
-                .align(AlignItems::Center)
-                .child(keyed_by(
-                    "view-card-header",
-                    move |r| r.get(header),
-                    move |_, header| {
-                        let glyph = header.kind.map_or(icons::PANEL_TOP, view_kind_glyph);
-                        let title = text(&header.title)
-                            .min_w(0.0)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .text_sm()
-                            .text_weight(500);
-                        let subtitle = (!header.subtitle.is_empty()).then(|| {
-                            text(&header.subtitle)
-                                .shrink(1.0)
-                                .min_w(0.0)
-                                .max_lines(1)
-                                .text_overflow(TextOverflow::Ellipsis)
-                                .text_xs()
-                                .text_color(ColorToken::TextMuted)
-                        });
-                        disclosure.button(
-                            views::selectable_row(
-                                row()
-                                    .w(rel(1.0))
-                                    .min_w(0.0)
-                                    .align(AlignItems::Center)
-                                    .gap_2()
-                                    .child(icon(glyph.into()).size(14.0).shrink(0.0).a11y_hidden())
-                                    .child(title)
-                                    .children(subtitle)
-                                    .child(spacer())
-                                    .child(disclosure_chevron(disclosure)),
-                            )
-                            .test_id(trigger_id.clone())
-                            .label(header.title.clone())
-                            .grow(1.0)
-                            .basis(0.0)
-                            .min_w(0.0)
-                            .min_h(32.0),
-                        )
-                    },
-                ))
-                .child(
-                    icon_button(icons::PANEL_RIGHT)
-                        .label("Open in panel")
-                        .test_id(format!("thread-view-panel-{id}"))
-                        .shrink(0.0)
-                        .on_press(move |w| {
-                            panel::open_view(w, &app, panel, &open_thread, &open_id)
-                        }),
-                ),
-        )
-        .child(disclosure.panel(move |b| {
-            disclosure_branch(preview_body(views::inline_view(
-                b,
-                app,
-                &body_thread,
-                &body_id,
-            )))
-            .w(Length::Auto)
-            .test_id(format!("thread-view-content-{body_id}"))
-        }))
 }
 
-pub fn disclosure_chevron(disclosure: DisclosureState) -> View {
-    keyed(
-        move |r| disclosure.is_open(r),
-        move |_, open| {
-            let glyph = if *open {
-                icons::CHEVRON_DOWN
-            } else {
-                icons::CHEVRON_RIGHT
-            };
-            icon(glyph.into())
-                .size(11.0)
-                .shrink(0.0)
-                .text_color(ColorToken::TextMuted)
-                .a11y_hidden()
-        },
-    )
+pub fn inline_page_chip(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
+    let panel = PanelState::from_context(b);
+    let projection = b.row_signal(app.data.threads, thread.to_owned());
+    let read_id = id.to_owned();
+    let meta = b.memo(move |r| {
+        r.try_with(projection, |thread| {
+            CardMeta::new(thread.views.get(&read_id).map(AsRef::as_ref), &read_id)
+        })
+        .unwrap_or_else(|| CardMeta::new(None, &read_id))
+    });
+    let open_id = id.to_owned();
+    let open_thread = thread.to_owned();
+
+    row()
+        .test_id(format!("thread-page-chip-{id}"))
+        .align(AlignItems::Center)
+        .child(
+            Pill::chrome(bind(move |r| {
+                let meta = r.get(meta);
+                if meta.subtitle.is_empty() {
+                    meta.title
+                } else {
+                    format!("{} · {}", meta.title, meta.subtitle)
+                }
+            }))
+            .leading_icon(icons::FILE_TEXT)
+            .trailing_icon(icons::ARROW_UP_RIGHT)
+            .test_id(format!("thread-page-open-{id}"))
+            .on_press(move |w| {
+                panel::open_view(w, &app, panel, &open_thread, &open_id);
+            }),
+        )
 }
 
 pub fn panel_action(
@@ -195,14 +151,8 @@ pub fn panel_action(
     id: impl Into<String>,
     open: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
-    button(caption)
-        .sm()
-        .ghost()
-        .style_content(|style| style.gap_1())
-        .style_label(|style| style.max_lines(1).text_overflow(TextOverflow::Ellipsis))
-        .trailing(icon(icons::ARROW_UP_RIGHT.into()).size(12.0).shrink(0.0))
-        .test_id(id.into())
-        .label(caption)
+    GhostTrigger::new(caption)
+        .test_id(id)
         .on_press(open)
         .build()
 }
@@ -227,7 +177,7 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
             let Some(target) = target else {
                 return el();
             };
-            let (title, preview) = match target {
+            let (title, glyph, preview) = match target {
                 PeekTarget::View(id) => {
                     let read_id = id.clone();
                     let projection = b.row_signal(app.data.threads, thread.clone());
@@ -238,7 +188,14 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                         .flatten()
                         .unwrap_or_else(|| format!("View {read_id}"))
                     });
-                    (title, views::inline_view(b, app, &thread, id))
+                    let glyph = b.read(|r| {
+                        r.try_with(projection, |t| {
+                            t.views.get(id).map(|v| view_kind_glyph(v.kind()))
+                        })
+                        .flatten()
+                        .unwrap_or(icons::PANEL_TOP)
+                    });
+                    (title, glyph, views::inline_view(b, app, &thread, id))
                 }
                 PeekTarget::File { path, anchor } => {
                     let (start_line, end_line) = match anchor {
@@ -250,7 +207,11 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                         start_line,
                         end_line,
                     };
-                    (text(path), views::inline_target(b, app, &thread, &file))
+                    (
+                        text(path),
+                        icons::FILE_CODE,
+                        views::inline_target(b, app, &thread, &file),
+                    )
                 }
             };
             let open = target.clone();
@@ -262,7 +223,15 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                         .shrink(0.0)
                         .min_w(0.0)
                         .px_2()
-                        .gap_1()
+                        .py_1()
+                        .gap_2()
+                        .child(
+                            icon(glyph.into())
+                                .size(13.0)
+                                .text_color(ColorToken::TextMuted)
+                                .shrink(0.0)
+                                .a11y_hidden(),
+                        )
                         .child(
                             title
                                 .min_w(0.0)
@@ -281,22 +250,23 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                             },
                         ))
                         .child(
-                            icon_button(icons::X)
-                                .label("Close preview (Esc)")
+                            IconAction::ghost(icons::X, "Close preview (Esc)")
+                                .size(24.0)
+                                .icon_size(12.0)
                                 .test_id("thread-inline-peek-close")
-                                .shrink(0.0)
                                 .on_press(move |w| w.set(peek, None)),
                         ),
                 )
-                .child(hairline_divider())
                 .child(preview_body(preview).p_2())
         },
     )
 }
 
 fn peek_frame(peek: Signal<Option<PeekTarget>>) -> El {
-    popover_frame()
+    FloatingSurface::overlay()
+        .padding_steps(1.0)
         .test_id("thread-inline-peek")
+        .build()
         .role(Role::Group)
         .label("Quick preview")
         .min_w(0.0)

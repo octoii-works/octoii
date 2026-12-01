@@ -1,23 +1,16 @@
 //! Zero-line Glass design system: tokens, motion, 5 scaffolds, and 24 orthogonal components.
 
-// New Step 1 domain-organized design system modules
+pub mod code;
 pub mod feedback;
 pub mod inputs;
 pub mod menus;
 pub mod motion;
+pub mod navigation;
 pub mod primitives;
 pub mod scaffolds;
 pub mod stream;
 pub mod surfaces;
 pub mod tokens;
-
-// Existing shared / legacy modules (legacy callers migrate in Step 2)
-pub mod code;
-pub mod controls;
-pub mod disclosure;
-pub mod navigation;
-pub mod popups;
-pub mod surface;
 pub mod workbench;
 
 use octara::prelude::*;

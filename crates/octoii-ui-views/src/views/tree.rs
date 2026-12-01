@@ -4,7 +4,7 @@ use octara::prelude::*;
 use octara_headless::{SelectionModel, TreeViewState, data::tree_view::TreeItem};
 use octara_icons as icons;
 use octara_kit::{DrawerSide, DrawerState, drawer, tree_view};
-use octoii_ui_core::{App, design::workbench::telemetry, state::WorkbenchPaneWidth};
+use octoii_ui_core::{App, design::stream::mono_meta, state::WorkbenchPaneWidth};
 
 use super::ScrollBookmark;
 
@@ -280,11 +280,11 @@ fn change_count(counts: ChangeCount) -> El {
         .shrink(0.)
         .children(
             (counts.added > 0)
-                .then(|| telemetry(format!("+{}", counts.added)).text_color(ColorToken::Success)),
+                .then(|| mono_meta(format!("+{}", counts.added)).text_color(ColorToken::Success)),
         )
         .children(
             (counts.removed > 0)
-                .then(|| telemetry(format!("−{}", counts.removed)).text_color(ColorToken::Danger)),
+                .then(|| mono_meta(format!("−{}", counts.removed)).text_color(ColorToken::Danger)),
         )
 }
 

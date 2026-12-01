@@ -1,7 +1,7 @@
 //! Domain 6 (Content & Stream): `CardDeckIcon`, `LinearEntry`, `HoverActionSlot`, `DiffStat`, `MonoMeta`.
 
 use octara::prelude::*;
-use octara_icons::LucideIcon;
+use octara_icons::{self as icons, LucideIcon};
 
 use crate::design::{
     PressHandler, ViewBuilder, motion::interactive_hand, tokens::HOVER_ACTION_HEIGHT,
@@ -279,25 +279,45 @@ impl LinearEntry {
             }
         };
 
-        let glyph_el = match (kind, expanded) {
-            (LinearEntryKind::Details, Some(open)) => text(bind(move |r| {
-                if r.get(open) {
-                    "▾".to_owned()
-                } else {
-                    "▸".to_owned()
-                }
-            })),
-            (LinearEntryKind::Details, None) => text("▸"),
-            (LinearEntryKind::Error, _) => text("×"),
-            (LinearEntryKind::Working, _) => text("✳"),
-            (LinearEntryKind::Tool | LinearEntryKind::Subagent, _) => text("●"),
-        }
-        .compiled_style(&MONO_TABULAR)
-        .w(12.0)
-        .shrink(0.0)
-        .text_xs()
-        .text_color(glyph_color)
-        .select_none();
+        let glyph_el = row()
+            .w(12.0)
+            .h(12.0)
+            .shrink(0.0)
+            .align(AlignItems::Center)
+            .justify(JustifyContent::Center)
+            .select_none()
+            .a11y_hidden()
+            .child(match (kind, expanded) {
+                (LinearEntryKind::Details, Some(open)) => keyed(
+                    move |r| r.get(open),
+                    move |_, &is_open| {
+                        let glyph = if is_open {
+                            icons::CHEVRON_DOWN
+                        } else {
+                            icons::CHEVRON_RIGHT
+                        };
+                        icon(glyph.into()).size(11.0).text_color(glyph_color)
+                    },
+                )
+                .into_view(),
+                (LinearEntryKind::Details, None) => icon(icons::CHEVRON_RIGHT.into())
+                    .size(11.0)
+                    .text_color(glyph_color)
+                    .into_view(),
+                (LinearEntryKind::Error, _) => icon(icons::X.into())
+                    .size(11.0)
+                    .text_color(glyph_color)
+                    .into_view(),
+                (LinearEntryKind::Working, _) => icon(icons::SPARKLES.into())
+                    .size(11.0)
+                    .text_color(glyph_color)
+                    .into_view(),
+                (LinearEntryKind::Tool | LinearEntryKind::Subagent, _) => el()
+                    .size(5.0)
+                    .rounded(Radius::Full)
+                    .bg(glyph_color)
+                    .into_view(),
+            });
 
         let headline_color = match kind {
             LinearEntryKind::Error => ColorToken::Danger,
@@ -324,22 +344,25 @@ impl LinearEntry {
 
         if kind == LinearEntryKind::Subagent {
             header_row = header_row.child(
-                text("↗")
-                    .compiled_style(&MONO_TABULAR)
-                    .text_xs()
+                icon(icons::ARROW_UP_RIGHT.into())
+                    .size(11.0)
                     .text_color(ColorToken::TextMuted)
-                    .select_none(),
+                    .a11y_hidden(),
             );
         }
         if let Some(trailing) = self.trailing {
             header_row = header_row.child(trailing);
         }
 
+        let mut id = self.test_id;
         if let Some(on_press) = self.on_press {
             header_row = interactive_hand(header_row)
                 .role(Role::Button)
                 .focusable()
                 .on_press(move |w| on_press(w));
+            if let Some(test_id) = id.take() {
+                header_row = header_row.test_id(test_id);
+            }
         } else if let Some(open) = expanded {
             header_row = interactive_hand(header_row)
                 .role(Role::Button)
@@ -348,6 +371,9 @@ impl LinearEntry {
                     let next = !w.get(open);
                     w.set_if_changed(open, next);
                 });
+            if let Some(test_id) = id.take() {
+                header_row = header_row.test_id(test_id);
+            }
         }
 
         let mut container = col()
@@ -355,7 +381,6 @@ impl LinearEntry {
             .min_w(0.0)
             .gap(2.0)
             .contain_content()
-            .motion_smooth()
             .child(header_row);
 
         if let Some(summary) = self.summary {
@@ -405,7 +430,7 @@ impl LinearEntry {
             ));
         }
 
-        if let Some(id) = self.test_id {
+        if let Some(id) = id {
             container = container.test_id(id);
         }
         container

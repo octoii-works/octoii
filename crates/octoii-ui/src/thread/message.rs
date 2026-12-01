@@ -1,4 +1,4 @@
-//! Prompt and reply rows, turn actions, notices and live tool status.
+//! Prompt and reply rows, reserved 22 px hover-only turn actions, notices, and live tool status.
 
 use std::sync::Arc;
 
@@ -15,19 +15,24 @@ use octoii_core::{
 
 use super::{
     cards,
-    work::{self, Entry, EventRow, TimelineRow, work_label},
+    work::{self, Entry, EventRow, TimelineRow},
 };
 use crate::{
     App,
     design::{
-        disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
-        popups::{ContextMenuAction, attach_context_menu},
-        workbench::telemetry,
+        menus::{ContextMenuAction, attach_context_menu},
+        primitives::IconAction,
+        scaffolds::{PaneWidthClass, ReadingWidthContext},
+        stream::{HoverActionSlot, HoverSlotAlign, LinearEntry, mono_meta},
+        tokens::HOVER_ACTION_HEIGHT,
     },
     prose::{copy_to_clipboard, selection_context_actions, strip_internal_directives},
     selection::{ReplyItem, ReplySource},
 };
+
+const ASSISTANT_GROUP: &str = "assistant-turn";
+const USER_GROUP: &str = "user-turn";
 
 pub(super) fn entry(
     b: &mut BuildCx<'_>,
@@ -56,14 +61,75 @@ pub(super) fn entry(
             .flatten()
         };
         let thread_id = thread.clone();
-        let reply = reply_block(b, thread, item, key.1, source).style_with(move |r, style| {
-            let gap = if is_last(r) {
-                r.get(app.appearance.prose_theme).turn_gap
-            } else {
-                r.with(app.appearance.active_theme, |t| t.spacing_step() * 2.0)
-            };
-            style.pb(gap)
+        let copy_thread = thread.clone();
+        let fork_thread = thread.clone();
+
+        let hover_slot = show(is_last, move |_| {
+            let copy_thread = copy_thread.clone();
+            let fork_thread = fork_thread.clone();
+            HoverActionSlot::new(
+                ASSISTANT_GROUP,
+                row()
+                    .align(AlignItems::Center)
+                    .gap(2.0)
+                    .child(
+                        IconAction::ghost(icons::COPY, "Copy reply")
+                            .size(22.0)
+                            .icon_size(13.0)
+                            .test_id("assistant-hover-copy")
+                            .on_press(move |w| {
+                                if let Some(text) = w.read(|r| {
+                                    let seq = sequence(r)?;
+                                    let t = app.data.thread(r, &copy_thread)?;
+                                    let ThreadEvent::AssistantTurn(reply) =
+                                        t.events.get(&seq)?.as_ref()
+                                    else {
+                                        return None;
+                                    };
+                                    Some(strip_internal_directives(&reply.text))
+                                }) {
+                                    copy_to_clipboard(w, app, text);
+                                }
+                            }),
+                    )
+                    .child(
+                        IconAction::ghost(icons::GIT_BRANCH, "Fork thread")
+                            .size(22.0)
+                            .icon_size(13.0)
+                            .test_id("assistant-hover-fork")
+                            .on_press(move |w| {
+                                let workspace =
+                                    w.read(|r| app.data.workspace(r, &fork_thread).map(|ws| ws.id));
+                                match workspace {
+                                    Some(id) => app.begin_new_in(w, id),
+                                    None => {
+                                        app.begin_new(w);
+                                        w.set(app.composer.workspace, None);
+                                    }
+                                }
+                            }),
+                    ),
+            )
+            .align(HoverSlotAlign::Start)
+            .build()
         });
+
+        let reply = col()
+            .w(rel(1.0))
+            .min_w(0.0)
+            .group(ASSISTANT_GROUP)
+            .contain_content()
+            .child(reply_block(b, thread, item, key.1, source))
+            .child(hover_slot)
+            .style_with(move |r, style| {
+                let gap = if is_last(r) {
+                    (r.get(app.appearance.prose_theme).turn_gap - HOVER_ACTION_HEIGHT).max(4.0)
+                } else {
+                    r.with(app.appearance.active_theme, |t| t.spacing_step() * 2.0)
+                };
+                style.pb(gap)
+            });
+
         let menu_id = match item {
             ReplyItem::Event(seq) => format!("assistant-menu-{seq}-{}", key.1),
             ReplyItem::Assistant(id) => format!("assistant-menu-live-{}-{}", id.0, key.1),
@@ -118,7 +184,7 @@ pub(super) fn entry(
                 .test_id(format!("thread-row-{seq}"))
                 .w(rel(1.0))
                 .min_w(0.0)
-                .pb(sp(4.0))
+                .pb(sp(3.0))
                 .child(keyed_by(
                     "timeline-entry",
                     move |r| {
@@ -158,7 +224,6 @@ pub(super) fn reply_block(
         })
         .flatten()
     };
-    // Octara applies paint-time text reveal to the unfinished cached block.
     let mut block = markdown_block(b, move |r| {
         r.try_with(source, |row| match row {
             TimelineRow::Markdown { block, .. } => Some(block.resolve().clone()),
@@ -189,15 +254,32 @@ pub(super) fn reply_block(
 }
 
 fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>) -> El {
-    let open = b.signal(false);
+    let open = super::viewport::anchored_disclosure(b);
     let id = match item {
         ReplyItem::Event(seq) => format!("reasoning-{seq}"),
         ReplyItem::Assistant(id) => format!("reasoning-item-{}", id.0),
     };
+    let headline = b.read(|r| {
+        if r.try_with(source, |row| {
+            matches!(
+                row,
+                TimelineRow::Thought {
+                    sequence: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap_or(false)
+        {
+            "Thought"
+        } else {
+            "Thinking"
+        }
+    });
     col()
         .w(rel(1.0))
         .min_w(0.0)
-        .pb(sp(4.0))
+        .pb(sp(3.0))
         .test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
             r.try_with(source, |row| match row {
                 TimelineRow::Thought {
@@ -213,33 +295,9 @@ fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>)
             })
             .unwrap_or_else(|| "thread-live".into())
         })
-        .child(disclosure_row(
-            b,
-            &id,
-            open.into(),
-            work_label(
-                icons::BRAIN,
-                ColorToken::TextMuted,
-                move |r: &mut ReadCx<'_>| {
-                    if r.try_with(source, |row| {
-                        matches!(
-                            row,
-                            TimelineRow::Thought {
-                                sequence: Some(_),
-                                ..
-                            }
-                        )
-                    })
-                    .unwrap_or(false)
-                    {
-                        "Thought"
-                    } else {
-                        "Thinking"
-                    }
-                },
-            ),
-            move |b| {
-                disclosure_branch(
+        .child(
+            LinearEntry::details(headline, open)
+                .expandable(open, move |b| {
                     markdown(b, move |r: &mut ReadCx<'_>| {
                         r.try_with(source, |row| match row {
                             TimelineRow::Thought { text, .. } => text.to_string(),
@@ -247,10 +305,10 @@ fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>)
                         })
                         .unwrap_or_default()
                     })
-                    .text_color(ColorToken::TextMuted),
-                )
-            },
-        ))
+                    .text_color(ColorToken::TextMuted)
+                })
+                .test_id(id),
+        )
 }
 
 fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event: &EventRow) -> El {
@@ -265,9 +323,13 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let copy_text = strip_internal_directives(&prompt);
+            let hover_copy_text = copy_text.clone();
+            let hover_rewind_thread = thread.to_string();
+            let hover_rewind_prompt = prompt.clone();
             let thread_id = thread.to_string();
             let selected_thread = thread_id.clone();
-            let bubble = user_message(app)
+
+            let bubble = user_message(b, app)
                 .test_id(format!("user-message-{seq}"))
                 .children(parts.iter().enumerate().map(|(index, part)| {
                     match part {
@@ -338,41 +400,58 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                     actions
                 },
             );
+
+            let hover_slot = HoverActionSlot::new(
+                USER_GROUP,
+                row()
+                    .align(AlignItems::Center)
+                    .gap(2.0)
+                    .child(
+                        IconAction::ghost(icons::COPY, "Copy message")
+                            .size(22.0)
+                            .icon_size(13.0)
+                            .test_id(format!("user-hover-copy-{seq}"))
+                            .on_press(move |w| {
+                                copy_to_clipboard(w, app, hover_copy_text.clone());
+                            }),
+                    )
+                    .child(
+                        IconAction::ghost(icons::ROTATE_CCW, "Rewind & edit")
+                            .size(22.0)
+                            .icon_size(13.0)
+                            .test_id(format!("user-hover-rewind-{seq}"))
+                            .on_press(move |w| {
+                                app.rewind_conversation(
+                                    w,
+                                    &hover_rewind_thread,
+                                    seq,
+                                    hover_rewind_prompt.clone(),
+                                );
+                            }),
+                    ),
+            )
+            .align(HoverSlotAlign::End)
+            .build();
+
             col()
                 .w(rel(1.0))
                 .min_w(0.0)
+                .group(USER_GROUP)
                 .align(AlignItems::End)
+                .contain_content()
                 .child(bubble)
+                .child(hover_slot)
         }
         ThreadEvent::HarnessActivity(activity) => row().child(
             text(activity.summary())
                 .text_wrap(TextWrap::Words)
                 .text_color(ColorToken::TextMuted),
         ),
-        ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => row()
-            .w(rel(1.0))
-            .min_w(0.0)
-            .gap_2()
-            .pl(sp(3.0))
-            .py_1()
-            .align(AlignItems::Start)
-            .child(
-                el().w(2.0)
-                    .h(16.0)
-                    .mt(2.0)
-                    .shrink(0.0)
-                    .rounded(1.0)
-                    .bg(ColorToken::Danger)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(summary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .text_sm()
-                    .text_wrap(TextWrap::Words)
-                    .text_color(ColorToken::Danger),
-            ),
+        ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => {
+            LinearEntry::error(summary.clone())
+                .test_id(format!("turn-failed-{seq}"))
+                .build()
+        }
         ThreadEvent::TurnCancelled => row()
             .align(AlignItems::Center)
             .gap_2()
@@ -385,15 +464,12 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                 .text_color(ColorToken::TextMuted)
         }
         ThreadEvent::CompactionRecap { summary, .. } => {
-            let open = b.signal(false);
+            let open = super::viewport::anchored_disclosure(b);
             let summary = summary.clone();
-            disclosure_row(
-                b,
-                &format!("context-recap-{seq}"),
-                open.into(),
-                work_label(icons::LAYERS, ColorToken::TextMuted, "Context compacted"),
-                move |b| disclosure_branch(markdown(b, &summary)),
-            )
+            LinearEntry::details("Context compacted", open)
+                .expandable(open, move |b| markdown(b, &summary))
+                .test_id(format!("context-recap-{seq}"))
+                .build()
         }
         ThreadEvent::ApprovalResolved(resolution) => {
             resolution.answer().map_or_else(el, |answer| {
@@ -404,10 +480,10 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
     }
 }
 
-fn user_message(app: App) -> El {
+fn user_message(b: &BuildCx<'_>, app: App) -> El {
+    let width_ctx = b.context::<ReadingWidthContext>();
     col()
         .min_w(0.0)
-        .max_w(rel(0.72))
         .gap_1()
         .rounded_lg()
         .py(10.0)
@@ -416,7 +492,12 @@ fn user_message(app: App) -> El {
         .bg(ColorToken::SurfaceElevated)
         .style_with(move |r, style| {
             let prose = r.get(app.appearance.prose_theme);
+            let ratio = width_ctx
+                .map(|ctx| r.get(ctx.0))
+                .unwrap_or(PaneWidthClass::Wide)
+                .user_bubble_max_ratio();
             style
+                .max_w(rel(ratio))
                 .text_size(prose.user_size)
                 .line_height(LineHeight::Relative(prose.user_line_height))
         })
@@ -468,7 +549,7 @@ fn provisional(
         .align(AlignItems::End)
         .pb(sp(4.0))
         .child(
-            user_message(app)
+            user_message(b, app)
                 .test_id(id)
                 .children(parts.iter().map(|part| {
                     match part {
@@ -572,37 +653,33 @@ fn markdown_copy(source: &str) -> String {
 
 pub(super) fn live_tools(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
     let open = super::viewport::anchored_disclosure(b);
+    let count = b.read(|r| r.len(live.tools));
+    let headline = if count == 1 {
+        "1 tool call running".to_owned()
+    } else {
+        format!("{count} tool calls running")
+    };
     col()
         .test_id("thread-live-tools")
         .w(rel(1.0))
-        .pb(sp(4.0))
+        .pb(sp(3.0))
         .min_w(0.0)
-        .child(disclosure_row(
-            b,
-            "live-tool-run",
-            open,
-            work_label(
-                icons::TERMINAL,
-                ColorToken::TextMuted,
-                move |r: &mut ReadCx<'_>| {
-                    let count = r.len(live.tools);
-                    if count == 1 {
-                        "1 tool call running".to_owned()
-                    } else {
-                        format!("{count} tool calls running")
-                    }
-                },
-            ),
-            move |_| {
-                disclosure_branch(each(live.tools, move |_, id, status| {
-                    telemetry(move |r: &mut ReadCx<'_>| r.try_get(status).unwrap_or_default())
-                        .test_id(format!("live-call-{id}"))
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .text_xs()
-                        .text_color(ColorToken::TextMuted)
-                }))
-            },
-        ))
+        .child(
+            LinearEntry::working(headline)
+                .expandable(open, move |_| {
+                    col().w(rel(1.0)).min_w(0.0).gap(2.0).child(each(
+                        live.tools,
+                        move |_, id, status| {
+                            mono_meta(move |r: &mut ReadCx<'_>| {
+                                r.try_get(status).unwrap_or_default()
+                            })
+                            .test_id(format!("live-call-{id}"))
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                        },
+                    ))
+                })
+                .test_id("live-tool-run-trigger"),
+        )
 }

@@ -147,6 +147,7 @@ impl PanelState {
             .unwrap_or(DiffScope::Uncommitted)
     }
 
+    #[cfg(test)]
     pub(super) fn set_tab_order(self, w: &mut WriteCx<'_>, thread: &str, order: Vec<TabKey>) {
         self.mutate(w, thread, |tabs| {
             replace_if_changed(&mut tabs.tab_order, order)

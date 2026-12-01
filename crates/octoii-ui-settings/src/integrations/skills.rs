@@ -1,13 +1,7 @@
 use octara::prelude::*;
-use octara_kit::{text_area, text_field};
+use octara_kit::{disclosure, text_area, text_field};
 use octoii_core::memory::MemoryEntry;
-use octoii_ui_core::{
-    App,
-    design::{
-        disclosure::disclosure_row,
-        surface::{hairline_divider, section_heading},
-    },
-};
+use octoii_ui_core::App;
 
 use crate::{
     action_button,
@@ -82,7 +76,14 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
             row()
                 .align(AlignItems::Center)
                 .gap_2()
-                .child(section_heading("Skills").grow(1.0))
+                .child(
+                    text("Skills")
+                        .role(Role::Heading)
+                        .level(3)
+                        .text_sm()
+                        .text_weight(600)
+                        .grow(1.0),
+                )
                 .child(
                     action_button("New skill", move |w| {
                         editor.open(w, Target::New, String::new(), String::new());
@@ -115,21 +116,21 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
             let edit_action = format!("skill-{id}-edit");
             let delete_action = format!("skill-{id}-delete");
             let confirm_action = format!("skill-{id}-confirm-delete");
-            col()
-                .min_w(0.0)
-                .gap_2()
-                .child(hairline_divider())
-                .child(disclosure_row(
-                    b,
-                    &format!("skill-{id}"),
-                    open.into(),
-                    text(bind(move |r| {
-                        r.try_with(entry, |entry| entry.title.clone())
-                            .unwrap_or_default()
-                    }))
-                    .text_weight(550),
-                    move |_| {
+            col().min_w(0.0).pt(sp(2.0)).gap_2().child(
+                disclosure(open)
+                    .id(format!("skill-{id}"))
+                    .w(rel(1.0))
+                    .min_w(0.0)
+                    .header(
+                        text(bind(move |r| {
+                            r.try_with(entry, |entry| entry.title.clone())
+                                .unwrap_or_default()
+                        }))
+                        .text_weight(550),
+                    )
+                    .content(move |_| {
                         col()
+                            .pl(16.0)
                             .gap_2()
                             .child(muted(bind(move |r| {
                                 r.try_with(entry, |entry| entry.body.clone())
@@ -208,8 +209,9 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
                                         }))
                                 }
                             }))
-                    },
-                ))
+                    })
+                    .build(b),
+            )
         }))
         .child(show(
             move |r| r.get(editor.target).is_some(),
@@ -219,8 +221,8 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
 
 fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>>>) -> El {
     col()
+        .pt(sp(2.0))
         .gap_2()
-        .child(hairline_divider())
         .child(
             text_field(editor.title.into())
                 .build()

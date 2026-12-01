@@ -4,20 +4,19 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use octara::prelude::*;
 use octara::runtime::task::WorkPriority;
-use octara_headless::{
-    Sortable, TabsState,
-    nav::tabs::{Activation, Orientation},
-};
+#[cfg(test)]
+use octara_headless::Sortable;
 use octara_icons as icons;
-use octara_kit::{Button, ButtonVariant, PopoverState, Size, button, icon_button, popover};
 use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
-use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
+use octoii_core::view::{DurableView, ViewAnchor, ViewTarget};
 use octoii_ui_core::{
     App,
     design::{
+        keyed_by,
+        menus::{ChoiceItem, ChoiceMenu},
         navigation::{HistoryDirection, history_button},
-        popups::style_popover_panel,
-        tokens::HEADER_HEIGHT,
+        primitives::{ActionButton, IconAction, Pill},
+        scaffolds::ToolPaneScaffold,
     },
     state::ChromePadding,
 };
@@ -25,13 +24,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{provide_prose, views};
 
+#[cfg(test)]
+use state::Tab;
 pub(crate) use state::open_target;
 pub use state::{
     BUILTIN_TABS, PanelState, TabKey, active_context, browser_is_active, open_changes, open_peek,
     open_tab, open_view,
 };
 pub(crate) use state::{DiffLayout, close_tab};
-use state::{Tab, TerminalPresentation, focus, selected};
+use state::{TerminalPresentation, selected};
 
 // Octara's persisted value tag includes this record's module path.
 #[derive(Default, Deserialize, Serialize)]
@@ -93,7 +94,7 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
         .id("workbench-panel-route-focus")
         .focusable()
         .tab_index(-1)
-        .label("Workbench drawer")
+        .label("Workbench pane")
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
@@ -106,15 +107,16 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
             move |r| r.get(drawer_thread).unwrap_or_default(),
             move |b, thread| {
                 if thread.is_empty() {
-                    row()
-                        .window_drag_region(true)
-                        .align(AlignItems::Center)
-                        .style_with(move |r, style| {
-                            let chrome = r.get(toolbar_edges);
-                            style.pl(chrome.left).pr(chrome.right).min_h(chrome.bottom)
-                        })
-                        .child(compact_history(app))
-                        .child(views::status("Select a thread to open its views."))
+                    ToolPaneScaffold::new(
+                        row()
+                            .align(AlignItems::Center)
+                            .gap_2()
+                            .child(compact_history(app))
+                            .child(Pill::chrome("Views")),
+                        views::status("Select a thread to open its views."),
+                    )
+                    .always_show_header(true)
+                    .build(b)
                 } else {
                     thread_panel(b, app, panel, thread.clone(), toolbar_edges)
                 }
@@ -134,7 +136,7 @@ fn drawer_thread(b: &mut BuildCx<'_>, app: App) -> ReadSignal<Option<String>> {
                 let thread = thread.clone();
                 w.spawn_at(
                     WorkPriority::P2,
-                    "Prepare workbench drawer",
+                    "Prepare workbench pane",
                     move |task| async move {
                         task.write(move |w| {
                             if w.get(app.layout.current) == thread {
@@ -157,6 +159,7 @@ fn drawer_thread(b: &mut BuildCx<'_>, app: App) -> ReadSignal<Option<String>> {
 
 fn close_panel(w: &mut WriteCx<'_>, app: App) {
     w.set(app.layout.panel_open, false);
+    w.set(app.layout.panel_filled, false);
     w.request_command_after_commit("workbench.focus-conversation");
 }
 
@@ -186,6 +189,7 @@ fn compact_history(app: App) -> View {
     )
 }
 
+#[cfg(test)]
 fn sortable_tabs(
     b: &mut BuildCx<'_>,
     panel: PanelState,
@@ -233,7 +237,7 @@ fn thread_panel(
         })
     });
     let list_thread = thread.clone();
-    let (choices, sortable) = sortable_tabs(b, panel, thread.clone(), move |r| {
+    let visible_tabs = b.memo(move |r| {
         let durable = r.get(durable);
         let (views, artifacts) = match &durable {
             Some((views, artifacts)) => (Some(views.0.as_ref()), Some(artifacts.0.as_ref())),
@@ -242,321 +246,174 @@ fn thread_panel(
         panel.visible_tabs(r, &list_thread, views, artifacts)
     });
     let read_thread = thread.clone();
-    let write_thread = thread.clone();
     let active = b.memo(move |r| {
-        let keys = r.keys(choices);
+        let tabs = r.get(visible_tabs);
+        let keys = tabs.iter().map(|t| t.key.clone()).collect::<Vec<_>>();
         selected(r, app, panel, &read_thread, keys.iter())
     });
-    let selection = b.binding(
+
+    // Build reactive ChoiceMenu items: built-in views + any open dynamic views/artifacts.
+    let switcher_items = b.memo(move |r| {
+        let mut items = Vec::new();
+        for (key, label, _) in BUILTIN_TABS {
+            items.push(ChoiceItem::new(key, label));
+        }
+        let tabs = r.get(visible_tabs);
+        for tab in tabs {
+            if !BUILTIN_TABS.iter().any(|(k, _, _)| *k == tab.key) {
+                items.push(ChoiceItem::new(tab.key, tab.label).group("Open views"));
+            }
+        }
+        items
+    });
+
+    let active_label = b.memo(move |r| {
+        let current = r.get(active);
+        let tabs = r.get(visible_tabs);
+        if let Some(key) = current {
+            if let Some(tab) = tabs.iter().find(|t| t.key == key) {
+                return tab.label.clone();
+            }
+            if let Some((_, label, _)) = BUILTIN_TABS.iter().find(|(k, _, _)| *k == key) {
+                return (*label).to_owned();
+            }
+        }
+        "Views".to_owned()
+    });
+
+    let switch_thread = thread.clone();
+    let switch_selection = b.binding(
         move |r| r.get(active),
-        move |w, key| focus(w, app, panel, &write_thread, key.as_ref()),
-    );
-    let control = TabsState::new(b, selection, Activation::Automatic, Orientation::Horizontal);
-    let open = b.signal(false);
-    b.watch(
-        move |r| r.get(app.layout.panel_open),
-        move |w, visible, _| {
-            if !*visible {
-                w.set_if_changed(open, false);
+        move |w, chosen: Option<TabKey>| {
+            if let Some(key) = chosen {
+                open_tab(w, app, panel, &switch_thread, key);
             }
         },
     );
-    let popup = PopoverState::new(b, open);
+
+    let switcher = row()
+        .test_id("panel-toolbar")
+        .align(AlignItems::Center)
+        .gap_2()
+        .style_with(move |r, style| {
+            let chrome = r.get(toolbar_edges);
+            style.pl(chrome.left)
+        })
+        .child(compact_history(app))
+        .child(
+            ChoiceMenu::reactive(
+                "panel-view-switcher",
+                "Switch view",
+                move |_| {
+                    Pill::chrome(bind(move |r| r.get(active_label)))
+                        .trailing_icon(icons::CHEVRON_DOWN)
+                        .test_id("panel-switcher-trigger")
+                        .build()
+                },
+                switcher_items,
+                switch_selection,
+            )
+            .placement(Placement::BELOW.align(Align::Start).fit(true))
+            .width(200.0)
+            .build(b),
+        );
+
     let compact = app.layout.compact;
-    let strip_thread = thread.clone();
-    let menu_thread = thread.clone();
+    let actions = row()
+        .align(AlignItems::Center)
+        .gap_1()
+        .child(keyed(
+            move |r| {
+                if r.get(compact) {
+                    "compact"
+                } else if r.get(app.layout.panel_filled) {
+                    "filled"
+                } else {
+                    "normal"
+                }
+            },
+            move |_, state| match *state {
+                "compact" => el(),
+                "filled" => IconAction::ghost(icons::MINIMIZE_2, "Restore pane")
+                    .size(26.0)
+                    .test_id("panel-fill")
+                    .on_press(move |w| w.set(app.layout.panel_filled, false))
+                    .build(),
+                _ => IconAction::ghost(icons::MAXIMIZE_2, "Zoom pane")
+                    .size(26.0)
+                    .test_id("panel-fill")
+                    .on_press(move |w| w.set(app.layout.panel_filled, true))
+                    .build(),
+            },
+        ))
+        .child(
+            IconAction::ghost(icons::X, "Close pane")
+                .size(26.0)
+                .test_id("panel-close")
+                .on_press(move |w| close_panel(w, app)),
+        );
+
     let panel_thread = thread.clone();
     let empty_thread = Arc::<str>::from(thread);
-    col()
-        .size(rel(1.0))
-        .min_w(0)
-        .min_h(0)
+    let body = col().size(rel(1.0)).min_w(0).min_h(0).child(keyed_by(
+        "panel-active-view",
+        move |r| {
+            if !r.get(app.layout.panel_open) {
+                return None;
+            }
+            r.get(active)
+        },
+        move |b, current| match current {
+            None => empty_panel(app, panel, &empty_thread),
+            Some(key) => {
+                provide_prose(b, app, &panel_thread);
+                col()
+                    .test_id(format!("panel-body-{key}"))
+                    .role(Role::Group)
+                    .label("Active workbench view")
+                    .focusable()
+                    .tab_index(-1)
+                    .size(rel(1.0))
+                    .min_w(0)
+                    .min_h(0)
+                    .contain_content()
+                    .child(views::render(b, app, &panel_thread, key))
+            }
+        },
+    ));
+
+    ToolPaneScaffold::new(switcher, body)
+        .actions(actions)
+        .always_show_header(true)
+        .build(b)
         .on_command("workbench.focus-active-pane", move |w| {
             if let Some(key) = w.get(active) {
                 w.focus(&format!("panel-body-{key}"));
             }
         })
-        .child(
-            row()
-                .test_id("panel-toolbar")
-                .window_drag_region(true)
-                .align(AlignItems::Center)
-                .gap(4)
-                .border_b(1.0)
-                .border_color(ColorToken::BorderSubtle)
-                .style_with(move |r, style| {
-                    let chrome = r.get(toolbar_edges);
-                    style
-                        .pl(16.0 + chrome.left)
-                        .pr(16.0 + chrome.right)
-                        .min_h(HEADER_HEIGHT.max(chrome.bottom))
-                })
-                .shrink(0.0)
-                .child(compact_history(app))
-                .child(
-                    control
-                        .list(
-                            row()
-                                .test_id("panel-tabs")
-                                .label("Panel tabs")
-                                .align(AlignItems::Center)
-                                .min_w(0)
-                                .overflow_x(Overflow::Scroll)
-                                .gap_3(),
-                        )
-                        .child(each(choices, move |b, key, tab| {
-                            panel_tab(b, app, &strip_thread, control, sortable, key, tab)
-                        })),
-                )
-                .child(spacer())
-                .child(
-                    popover(popup)
-                        .test_id("panel-new-tab")
-                        .placement(Placement::BELOW.fit(true))
-                        .style_panel(style_popover_panel)
-                        .trigger(icon_button(icons::PLUS).label("New tab").build())
-                        .content(move |_| opening_menu(app, panel, &menu_thread, open)),
-                )
-                .child(keyed(
-                    move |r| {
-                        if r.get(compact) {
-                            "compact"
-                        } else if r.get(app.layout.panel_filled) {
-                            "filled"
-                        } else {
-                            "normal"
-                        }
-                    },
-                    move |_, state| match *state {
-                        "compact" => el(),
-                        "filled" => icon_button(icons::MINIMIZE_2)
-                            .label("Restore panel")
-                            .test_id("panel-fill")
-                            .on_press(move |w| w.set(app.layout.panel_filled, false))
-                            .build(),
-                        _ => icon_button(icons::ARROW_UP_RIGHT)
-                            .label("Zoom panel")
-                            .test_id("panel-fill")
-                            .on_press(move |w| w.set(app.layout.panel_filled, true))
-                            .build(),
-                    },
-                )),
-        )
-        .child(show(
-            move |r| r.len(choices) == 0,
-            move |_| empty_panel(app, panel, &empty_thread),
-        ))
-        .child(
-            control
-                .panels(col().grow(1.0).basis(0).min_h(0).min_w(0))
-                .child(each(choices, move |_, key, _| {
-                    let thread = panel_thread.clone();
-                    let visible = key.clone();
-                    let content = key.clone();
-                    control.panel(
-                        col()
-                            .size(rel(1.0))
-                            .min_h(0)
-                            .min_w(0)
-                            .contain_content()
-                            .child(show(
-                                move |r| {
-                                    r.get(app.layout.panel_open) && control.is_selected(r, &visible)
-                                },
-                                move |b| {
-                                    provide_prose(b, app, &thread);
-                                    col()
-                                        .test_id(format!("panel-body-{content}"))
-                                        .role(Role::Group)
-                                        .label("Active workbench view")
-                                        .focusable()
-                                        .tab_index(-1)
-                                        .size(rel(1.0))
-                                        .min_w(0)
-                                        .min_h(0)
-                                        .child(views::render(b, app, &thread, &content))
-                                },
-                            )),
-                        key.clone(),
-                    )
-                })),
-        )
 }
 
 fn empty_panel(app: App, panel: PanelState, thread: &Arc<str>) -> El {
     col()
         .test_id("panel-empty")
         .align(AlignItems::Center)
-        .gap(4)
+        .gap(8)
         .grow(1.)
         .justify(JustifyContent::Center)
-        .child(views::status("No tabs open"))
+        .child(views::status("No view open"))
         .child(
             row()
                 .wrap(FlexWrap::Wrap)
                 .justify(JustifyContent::Center)
-                .gap(4)
+                .gap(6)
                 .p(8)
-                .children(BUILTIN_TABS.into_iter().map(|(key, label, kind)| {
+                .children(BUILTIN_TABS.into_iter().map(|(key, label, _kind)| {
                     let thread = thread.clone();
-                    tab_action(label, kind, Size::Sm, ButtonVariant::Secondary)
+                    ActionButton::subtle(label)
                         .test_id(format!("panel-empty-{key}"))
                         .on_press(move |w| open_tab(w, app, panel, &thread, key.clone()))
                 })),
         )
-}
-
-fn panel_tab(
-    b: &mut BuildCx<'_>,
-    app: App,
-    thread: &str,
-    control: TabsState<TabKey>,
-    sortable: Sortable<TabKey, Tab>,
-    key: &TabKey,
-    tab: RowSignal<Tab>,
-) -> El {
-    let panel = PanelState::from_context(b);
-    let close_visible = key.clone();
-    let close = key.clone();
-    let close_key = key.clone();
-    let owner = thread.to_owned();
-    let close_owner = owner.clone();
-    let label =
-        move |r: &mut ReadCx<'_>| r.try_with(tab, |tab| tab.label.clone()).unwrap_or_default();
-    let tab_root = button(bind(label))
-        .sm()
-        .ghost()
-        .style_content(|style| style.gap(5).min_w(42).max_w(132))
-        .style_label(|style| {
-            style
-                .min_w(0)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-        })
-        .leading(keyed(
-            move |r| {
-                r.try_with(tab, |tab| kind_name(tab.kind))
-                    .unwrap_or("surface")
-            },
-            move |_, name| icon(kind_icon(name)).size(13).shrink(0.),
-        ))
-        .label(bind(label))
-        .build()
-        .px_0()
-        .py_0()
-        .shrink(0.)
-        .h(HEADER_HEIGHT)
-        .min_h(HEADER_HEIGHT)
-        .rounded(0)
-        .bg(Color::TRANSPARENT)
-        .text_color(ColorToken::TextMuted)
-        .border(0)
-        .border_b(1.5)
-        .border_color(Color::TRANSPARENT)
-        .group("tab")
-        .test_id(format!("panel-tab-{key}"))
-        .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
-        .when(State::SELECTED, |style| {
-            style
-                .bg(Color::TRANSPARENT)
-                .text_color(ColorToken::Text)
-                .border_color(ColorToken::Text)
-        })
-        .on_key(move |w, key| {
-            if key.key == Key::Delete {
-                close_tab(w, app, panel, &close_owner, &close_key);
-                return true;
-            }
-            false
-        })
-        .child(
-            icon_button(icons::X)
-                .label("Close tab")
-                .size(20)
-                .opacity(0.0)
-                .build()
-                .tab_index(-1)
-                .group_hover("tab", |style| style.opacity(1.0))
-                .when(When::Touch, |style| style.opacity(1.0))
-                .test_id(format!("panel-close-{key}"))
-                .label(bind(move |r| {
-                    r.try_with(tab, |tab| format!("Close {}", tab.label))
-                        .unwrap_or_default()
-                }))
-                .on_press(move |w| close_tab(w, app, panel, &owner, &close)),
-        );
-    let _ = close_visible;
-    sortable.item(b, control.tab(tab_root, key.clone()), key)
-}
-
-fn opening_menu(app: App, panel: PanelState, thread: &str, open: Signal<bool>) -> El {
-    let open_thread = Arc::<str>::from(thread);
-    let shortcut_thread = open_thread.clone();
-    col()
-        .label("New tab")
-        .min_w(172)
-        .gap(2)
-        .on_key(move |w, event| {
-            let Key::Char(letter) = event.key else {
-                return false;
-            };
-            if !event.modifiers.is_empty() {
-                return false;
-            }
-            let Some(index) = "cftbsa".find(letter.to_ascii_lowercase()) else {
-                return false;
-            };
-            w.set(open, false);
-            open_tab(
-                w,
-                app,
-                panel,
-                &shortcut_thread,
-                BUILTIN_TABS[index].0.clone(),
-            );
-            true
-        })
-        .children(BUILTIN_TABS.into_iter().map(|(key, label, kind)| {
-            let thread = open_thread.clone();
-            tab_action(label, kind, Size::Md, ButtonVariant::Ghost)
-                .justify(JustifyContent::Start)
-                .test_id(format!("panel-open-{key}"))
-                .on_press(move |w| {
-                    w.set(open, false);
-                    open_tab(w, app, panel, &thread, key.clone());
-                })
-        }))
-}
-
-fn tab_action(label: &str, kind: ViewKind, size: Size, appearance: ButtonVariant) -> Button {
-    button(label)
-        .control_size(size)
-        .variant(appearance)
-        .style_content(|style| style.gap(7))
-        .leading(icon(kind_icon(kind_name(kind))).size(14))
-}
-
-fn kind_name(kind: ViewKind) -> &'static str {
-    match kind {
-        ViewKind::Diff => "diff",
-        ViewKind::File => "file",
-        ViewKind::Terminal => "terminal",
-        ViewKind::Browser => "browser",
-        ViewKind::Surface => "surface",
-        ViewKind::Artifact => "artifact",
-    }
-}
-
-fn kind_icon(name: &str) -> Icon {
-    match name {
-        "diff" => icons::FILE_DIFF,
-        "file" => icons::FILES,
-        "terminal" => icons::TERMINAL,
-        "browser" => icons::GLOBE,
-        "artifact" => icons::PACKAGE,
-        _ => icons::LAYOUT_PANEL_TOP,
-    }
-    .into()
 }
 
 #[cfg(test)]

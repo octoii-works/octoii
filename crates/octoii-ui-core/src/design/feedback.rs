@@ -223,18 +223,18 @@ impl IntoView for ConfirmSheet {
 
 /// Borderless inline banner for routine approval strips, queued follow-ups,
 /// disconnect advisories, and `SecuritySurface` containers.
-pub struct InlineBanner {
+pub struct InlineBanner<T: IntoText = String> {
     tone: FeedbackTone,
-    message: String,
+    message: T,
     actions: Option<View>,
     test_id: Option<String>,
 }
 
-impl InlineBanner {
-    pub fn new(tone: FeedbackTone, message: impl Into<String>) -> Self {
+impl<T: IntoText> InlineBanner<T> {
+    pub fn new(tone: FeedbackTone, message: T) -> Self {
         Self {
             tone,
-            message: message.into(),
+            message,
             actions: None,
             test_id: None,
         }
@@ -295,7 +295,7 @@ impl InlineBanner {
     }
 }
 
-impl IntoView for InlineBanner {
+impl<T: IntoText> IntoView for InlineBanner<T> {
     fn into_view(self) -> View {
         self.build().into_view()
     }

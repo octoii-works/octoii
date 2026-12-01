@@ -2,21 +2,18 @@
 
 mod appearance;
 mod registry;
-mod sections;
+pub(crate) mod sections;
 
 use std::collections::BTreeSet;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    DialogState, icon_button, list, list_header, list_item, scroll_area, search_field,
-};
+use octara_kit::{DialogState, list, list_header, list_item, search_field};
 use octoii_ui_core::{
     App, SettingsPage, SettingsRoute,
     design::{
-        controls::{frameless_input, setting_list},
-        navigation::HistoryDirection,
-        tokens::SETTINGS_NAV_WIDTH,
+        inputs::FormSection, navigation::HistoryDirection, primitives::IconAction,
+        scaffolds::SettingsScaffold, tokens::SETTINGS_NAV_WIDTH,
     },
 };
 
@@ -213,10 +210,48 @@ pub fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                 });
                 false
             });
-            let body = row()
+            let scroll_y = b.signal(0.0_f32);
+            let close_btn = IconAction::ghost(icons::X, "Close settings")
+                .size(28.0)
+                .test_id("settings-close")
+                .on_press(move |w| state.set_open(w, false))
+                .build()
+                .preserve_focus_on_press();
+
+            let nav = navigation(b, session, compact);
+            let content_route = col()
+                .test_id("settings-scroll")
                 .grow(1.0)
-                .min_h(0.0)
                 .min_w(0.0)
+                .min_h(0.0)
+                .child(route_stack(
+                    session.nav,
+                    RouteMount::Unmount,
+                    move |b, route| match *route {
+                        SettingsRoute::Closed => el(),
+                        SettingsRoute::Page(section) => {
+                            page_body(b, app, session, section, compact)
+                        }
+                    },
+                ));
+
+            let sheet = SettingsScaffold::new(scroll_y.read_only(), nav)
+                .header_leading(
+                    state.title(
+                        text(bind(move |r| match session.nav.current(r) {
+                            SettingsRoute::Page(page) => spec(page).label,
+                            SettingsRoute::Closed => "Settings",
+                        }))
+                        .text_base()
+                        .text_weight(600)
+                        .select_none(),
+                    ),
+                )
+                .compact(compact)
+                .header_trailing(close_btn)
+                .section(content_route)
+                .test_id("settings")
+                .build()
                 .on_command("navigation.back", move |w| {
                     session.travel(w, HistoryDirection::Back)
                 })
@@ -236,71 +271,21 @@ pub fn settings_modal(b: &mut BuildCx<'_>, app: App) -> View {
                     if let Some(hit) = w.get(session.revealed) {
                         w.focus(hit.setting.id);
                     }
-                })
-                .style_with(move |r, style| {
-                    if r.get(compact) {
-                        style.direction(FlexDirection::Column)
-                    } else {
-                        style
-                    }
-                })
-                .child((
-                    navigation(b, session, compact),
-                    scroll_area()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .configure(|pane| pane.test_id("settings-scroll"))
-                        .child(route_stack(
-                            session.nav,
-                            RouteMount::Unmount,
-                            move |b, route| match *route {
-                                SettingsRoute::Closed => el(),
-                                SettingsRoute::Page(section) => {
-                                    page_body(b, app, session, section, compact)
-                                }
-                            },
-                        )),
-                ));
-            settings_frame(state, b.viewport(), body)
+                });
+
+            settings_frame(state, b.viewport(), sheet)
         })
         .into_view()
 }
 
 #[ui]
-fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, body: El) -> El {
-    let header = row()
-        .align(AlignItems::Center)
-        .shrink(0.0)
-        .w_full()
-        .min_w(0.0)
-        .p_4()
-        .gap_3()
-        .child((
-            icon_button(icons::X)
-                .label("Close settings")
-                .test_id("settings-close")
-                .preserve_focus_on_press()
-                .on_press(move |w| state.set_open(w, false)),
-            state.title(text("Settings").text_weight(600)),
-        ));
-    let panel = col()
-        .bg(ColorToken::Background)
-        .border(1.0)
-        .border_color(ColorToken::BorderSubtle)
-        .rounded_lg()
-        .test_id("settings")
-        .min_w(0.0)
-        .min_h(0.0)
-        .overflow_x(Overflow::Hidden)
-        .overflow_y(Overflow::Hidden)
-        .contain_strict()
-        .style_with(move |r, style| {
-            let available = r.get(viewport).unobscured_size();
-            let width = (available.width - 32.0).clamp(0.0, 860.0);
-            let height = (available.height - 32.0).clamp(0.0, 640.0);
-            style.w(width).max_w(width).h(height).max_h(height)
-        })
-        .child((header, body));
+fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, sheet: El) -> El {
+    let panel = sheet.contain_strict().style_with(move |r, style| {
+        let available = r.get(viewport).unobscured_size();
+        let width = (available.width - 32.0).clamp(0.0, 860.0);
+        let height = (available.height - 32.0).clamp(0.0, 640.0);
+        style.w(width).max_w(width).h(height).max_h(height)
+    });
     col()
         .position(Position::Absolute)
         .inset(0)
@@ -325,27 +310,19 @@ fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, body
 fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El {
     let searching = b.memo(move |r| r.with(session.query, |query| !query.trim().is_empty()));
     col()
-        .role(Role::Navigation)
         .label("Settings sections")
-        .shrink(0.0)
+        .w(rel(1.0))
         .min_w(0.0)
         .min_h(0.0)
-        .p_3()
         .gap_2()
         .style_with(move |r, style| {
             if r.get(compact) {
-                style
-                    .w(rel(1.0))
-                    .border_b(1.0)
-                    .border_color(ColorToken::BorderSubtle)
+                style.w(rel(1.0))
             } else {
-                style
-                    .w(SETTINGS_NAV_WIDTH)
-                    .border_r(1.0)
-                    .border_color(ColorToken::BorderSubtle)
+                style.w(SETTINGS_NAV_WIDTH - 24.0)
             }
         })
-        .child(frameless_input(
+        .child(
             search_field(session.query.into())
                 .input_id("settings-search")
                 .label("Search settings")
@@ -358,8 +335,14 @@ fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El 
                         session.show_section(w, hit.section, Some(hit));
                     }
                 })
-                .build(b),
-        ))
+                .build(b)
+                .border(0.0)
+                .bg(ColorToken::SurfaceElevated)
+                .rounded_md()
+                .when(State::FOCUS_WITHIN, |style| {
+                    style.bg(ColorToken::SurfaceSelected)
+                }),
+        )
         .child(show(
             move |r| !r.get(searching),
             move |b| section_navigation(b, session, compact),
@@ -391,6 +374,11 @@ fn section_navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>
             })
             .on_press(move |w| session.show_section(w, spec.section, None))
             .build(b)
+            .rounded_lg()
+            .border(0.0)
+            .select_none()
+            .cursor(CursorStyle::Arrow)
+            .motion_color()
             .preserve_focus_on_press()
         })))
         .overflow_y(Overflow::Scroll)
@@ -443,6 +431,8 @@ fn search_results(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) ->
                         })
                         .on_press(move |w| session.show_section(w, spec.section, Some(hit)))
                         .build(b)
+                        .rounded_lg()
+                        .border(0.0)
                         .preserve_focus_on_press()
                 }))
         }))
@@ -461,7 +451,7 @@ fn page_body(
     app: App,
     session: Session,
     section: SettingsPage,
-    compact: Memo<bool>,
+    _compact: Memo<bool>,
 ) -> El {
     let spec = spec(section);
     let render = move |b: &mut BuildCx<'_>, setting: &Setting| {
@@ -471,8 +461,8 @@ fn page_body(
             Control::DefaultModel => sections::model(b, app, setting),
             Control::Credentials => sections::credentials(b, app),
             Control::Accounts => sections::accounts(b, app),
-            Control::Skills => crate::integrations::skills(b, app, session.guard),
-            Control::Mcp => crate::integrations::mcp(b, app, session.guard),
+            Control::Skills => sections::skills(b, app, session.guard),
+            Control::Mcp => sections::mcp(b, app, session.guard),
             Control::Workspaces => sections::workspaces(b, app, session.guard),
             Control::WorkspaceMarkers => {
                 sections::workspace_markers(b, app, session.guard, setting)
@@ -480,7 +470,7 @@ fn page_body(
             Control::Devices => sections::devices(b, app, session.guard),
             Control::LaunchAtLogin => sections::launch_at_login(b, app, setting),
             Control::Daemon => sections::daemon(app),
-            _ => appearance::control(b, app, setting),
+            _ => sections::interface_control(b, app, setting),
         };
         let id = setting.id;
         col()
@@ -504,7 +494,7 @@ fn page_body(
             })
             .child(control)
     };
-    let rows = setting_list(spec.settings.iter().map(|setting| {
+    let rows = FormSection::new().rows(spec.settings.iter().map(|setting| {
         if setting.control == Control::LaunchAtLogin {
             show(
                 move |r| r.get(app.status.launch_at_login).is_some(),
@@ -516,19 +506,9 @@ fn page_body(
     }));
     col()
         .test_id("settings-page")
-        // Settings prompts before the route stack's automatic Back can leave this page.
         .on_command("navigation.back", move |w| {
             session.travel(w, HistoryDirection::Back)
         })
         .min_w(0.0)
-        .gap_4()
-        .style_with(move |r, style| {
-            if r.get(compact) {
-                style.p_4().pb(sp(6.0))
-            } else {
-                style.px(sp(7.0)).pt(sp(5.0)).pb(sp(6.0))
-            }
-        })
-        .child(text(spec.label).role(Role::Heading).level(2).text_lg())
         .child(rows)
 }

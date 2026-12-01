@@ -22,7 +22,7 @@ use crate::{
     design::{
         code::provide_fence_highlighter,
         keyed_by,
-        popups::{ContextMenuAction, attach_context_menu},
+        menus::{ContextMenuAction, attach_context_menu},
     },
     theme::{ThemeSettings, TranscriptDensity},
 };
@@ -65,17 +65,23 @@ pub fn view_kind_glyph(kind: ViewKind) -> icons::LucideIcon {
     }
 }
 
-type ViewRenderer = fn(&mut BuildCx<'_>, App, &str, &str) -> El;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DirectiveRef {
+    View(String),
+    Page(String),
+}
+
+type DirectiveRenderer = fn(&mut BuildCx<'_>, App, &str, &DirectiveRef) -> El;
 
 pub fn strip_internal_directives(raw: &str) -> String {
-    if !raw.contains(":::view{") {
+    if !raw.contains(":::view{") && !raw.contains(":::page{") {
         return raw.to_owned();
     }
     let mut out = String::with_capacity(raw.len());
     let mut in_directive = false;
     for line in raw.split_inclusive('\n') {
         let trimmed = line.trim();
-        if !in_directive && trimmed.starts_with(":::view{") {
+        if !in_directive && (trimmed.starts_with(":::view{") || trimmed.starts_with(":::page{")) {
             in_directive = true;
             continue;
         }
@@ -293,7 +299,7 @@ pub fn provide(
     b: &mut BuildCx<'_>,
     app: App,
     thread: &str,
-    render_view: ViewRenderer,
+    render_view: DirectiveRenderer,
     promote: impl Fn(&mut WriteCx<'_>, &str, &PeekTarget) + Send + Sync + 'static,
 ) {
     let thread: Arc<str> = thread.into();
@@ -311,11 +317,11 @@ pub fn provide(
 
 static PILL_RULES: LazyLock<LinkVariantRules> = LazyLock::new(|| {
     let pill_style = Span {
-        color: Some(ColorToken::Accent.into()),
-        background: Some(ColorToken::Background.mix(ColorToken::Accent, 0.09)),
-        radius: Some(10.0),
+        color: Some(ColorToken::Text.into()),
+        background: Some(ColorToken::SurfaceElevated.into()),
+        radius: Some(4.0),
         padding_x: Some(5.0),
-        padding_y: Some(1.0),
+        padding_y: Some(1.5),
         ..Span::default()
     };
     LinkVariantRules::new(
@@ -332,7 +338,7 @@ struct ProseRenderer<F> {
     app: App,
     thread: Arc<str>,
     link: F,
-    render_view: ViewRenderer,
+    render_view: DirectiveRenderer,
 }
 
 impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for ProseRenderer<F> {
@@ -410,19 +416,33 @@ impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for
             "view-directive",
             move |r| directive_ref(r, &reference),
             move |b, card| match card {
-                Some(CardRef::BlockView(id)) => render_view(b, app, &thread, id),
-                _ => default_directive(&fallback),
+                Some(directive) => render_view(b, app, &thread, directive),
+                None => default_directive(&fallback),
             },
         ))
     }
 }
 
-fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<CardRef> {
+fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<DirectiveRef> {
     let ast = block.read(r)?;
     let Kind::Directive { name, attrs, .. } = &ast.kind else {
         return None;
     };
-    CardRef::from_directive(name, attrs)
+    if name == "page" {
+        let mut ids = attrs
+            .iter()
+            .filter(|(k, _)| *k == "id")
+            .map(|(_, v)| v.as_str());
+        let id = ids.next()?;
+        if ids.next().is_some() || id.is_empty() {
+            return None;
+        }
+        return Some(DirectiveRef::Page(id.to_owned()));
+    }
+    match CardRef::from_directive(name, attrs) {
+        Some(CardRef::BlockView(id)) => Some(DirectiveRef::View(id)),
+        _ => None,
+    }
 }
 
 fn link_pill_content(
@@ -458,7 +478,7 @@ fn link_pill_content(
     Some(LinkPillContent {
         label: Some(label),
         icon: Some(glyph.into()),
-        tint: Some(ColorToken::Accent.into()),
+        tint: Some(ColorToken::TextMuted.into()),
     })
 }
 

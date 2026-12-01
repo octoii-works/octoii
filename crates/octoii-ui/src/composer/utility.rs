@@ -9,8 +9,8 @@ use crate::{
     App,
     bridge::{SharedThread, SpendingCache, token_count},
     design::{
-        popups::style_popover_panel, surface::ghost_trigger, tokens::STATUSLINE_HEIGHT,
-        workbench::telemetry,
+        menus::style_overlay_panel, primitives::GhostTrigger, scaffolds::ReadingWidthContext,
+        stream::mono_meta, tokens::STATUSLINE_HEIGHT,
     },
 };
 
@@ -58,6 +58,11 @@ pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
     let context_summary = context_signals.summary;
     let context_slot = context_popover(b, app, projection, context, context_summary);
 
+    let width_ctx = b.context::<ReadingWidthContext>();
+    let compact_belt = b.memo(move |r| {
+        r.get(app.layout.compact) || width_ctx.is_some_and(|ctx| r.get(ctx.0).compact_statusline())
+    });
+
     row()
         .test_id("composer-utility-belt")
         .align(AlignItems::Center)
@@ -69,16 +74,16 @@ pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
         .text_family(FontFamilyToken::Mono)
         .text_color(ColorToken::TextMuted)
         .child(show(
-            move |r| !r.get(app.layout.compact) || !has_diff(r),
+            move |r| !r.get(compact_belt) || !has_diff(r),
             move |b| branch_status(b, app).shrink(1.0),
         ))
         .child(show(
-            move |r| !r.get(app.layout.compact) && has_branch(r) && has_diff(r),
+            move |r| !r.get(compact_belt) && has_branch(r) && has_diff(r),
             |_| separator_dot(),
         ))
         .child(diff_capsule(diff, app, panel))
         .child(show(
-            move |r| !r.get(app.layout.compact) && r.get(app.status.copied_notice),
+            move |r| !r.get(compact_belt) && r.get(app.status.copied_notice),
             move |_| {
                 row()
                     .align(AlignItems::Center)
@@ -87,12 +92,7 @@ pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                         move |r| has_branch(r) || has_diff(r),
                         |_| separator_dot(),
                     ))
-                    .child(
-                        telemetry("Copied")
-                            .test_id("utility-copied")
-                            .text_xs()
-                            .text_color(ColorToken::TextMuted),
-                    )
+                    .child(mono_meta("Copied").test_id("utility-copied"))
             },
         ))
         .child(spacer().grow(1.0).min_w(0.0))
@@ -112,6 +112,10 @@ pub(super) fn belt_settings(
     mode: Signal<Mode>,
     context: Option<View>,
 ) -> El {
+    let width_ctx = b.context::<ReadingWidthContext>();
+    let compact_belt = b.memo(move |r| {
+        r.get(app.layout.compact) || width_ctx.is_some_and(|ctx| r.get(ctx.0).compact_statusline())
+    });
     let effort = effort_selection(b, app, model);
     let model_caption = model_label(b, model);
     let effort_caption = effort_caption(b, effort);
@@ -121,7 +125,7 @@ pub(super) fn belt_settings(
         .shrink(0.0)
         .child(model_picker(b, app, model, model_caption))
         .child(show(
-            move |r| !r.get(app.layout.compact),
+            move |r| !r.get(compact_belt),
             move |b| {
                 row()
                     .align(AlignItems::Center)
@@ -133,7 +137,7 @@ pub(super) fn belt_settings(
         ))
         .children(context)
         .child(show(
-            move |r| !r.get(app.layout.compact),
+            move |r| !r.get(compact_belt),
             move |b| {
                 row()
                     .align(AlignItems::Center)
@@ -153,11 +157,7 @@ pub(super) fn belt_control(trigger: El) -> El {
 }
 
 fn separator_dot() -> El {
-    telemetry("·")
-        .text_xs()
-        .text_color(ColorToken::TextMuted)
-        .select_none()
-        .a11y_hidden()
+    mono_meta("·").a11y_hidden()
 }
 
 #[derive(Clone, PartialEq)]
@@ -272,15 +272,17 @@ fn context_popover(
                     .is_some()
         },
         move |b| {
-            let trigger = belt_control(ghost_trigger(move |r: &mut ReadCx<'_>| {
-                r.get(context)
-                    .and_then(|(used, limit)| context_percent(used, limit))
-                    .map_or_else(String::new, |pct| format!("{pct}%"))
-            }))
+            let trigger = belt_control(
+                GhostTrigger::new(move |r: &mut ReadCx<'_>| {
+                    r.get(context)
+                        .and_then(|(used, limit)| context_percent(used, limit))
+                        .map_or_else(String::new, |pct| format!("{pct}%"))
+                })
+                .mono()
+                .build(),
+            )
             .test_id("composer-context-percent")
             .px_0()
-            .text_xs()
-            .text_family(FontFamilyToken::Mono)
             .text_color(move |r: &mut ReadCx<'_>| {
                 let high = r
                     .get(context)
@@ -303,7 +305,7 @@ fn context_popover(
                         .placement(Placement::ABOVE.align(Align::End).fit(true))
                         .width(236.0),
                 )
-                .style_panel(|style| style_popover_panel(style).p(10.0))
+                .style_panel(|style| style_overlay_panel(style).p(10.0))
                 .trigger(trigger)
                 .content(move |_| {
                     let can_compact = move |r: &mut ReadCx<'_>| {
@@ -391,7 +393,7 @@ fn stat_row(label: &'static str, value: impl Fn(&mut ReadCx<'_>) -> String + 'st
                 .text_color(ColorToken::TextMuted)
                 .grow(1.0),
         )
-        .child(telemetry(value).text_xs().text_color(ColorToken::Text))
+        .child(mono_meta(value).text_color(ColorToken::Text))
 }
 
 fn context_label(context: Option<(u64, u64)>) -> String {
@@ -413,6 +415,7 @@ fn diff_capsule(diff: ReadSignal<Option<(u64, u64)>>, app: App, panel: PanelStat
                     .build()
                     .border(0.0)
                     .bg(Color::TRANSPARENT)
+                    .cursor(CursorStyle::PointingHand)
                     .hover(|style| style.bg(Color::TRANSPARENT)),
             )
             .test_id("composer-diff")
@@ -426,17 +429,15 @@ fn diff_capsule(diff: ReadSignal<Option<(u64, u64)>>, app: App, panel: PanelStat
             .gap_1()
             .align(AlignItems::Center)
             .child(
-                telemetry(move |r: &mut ReadCx<'_>| {
+                mono_meta(move |r: &mut ReadCx<'_>| {
                     format!("+{}", r.get(diff).unwrap_or_default().0)
                 })
-                .text_xs()
                 .text_color(ColorToken::Success),
             )
             .child(
-                telemetry(move |r: &mut ReadCx<'_>| {
+                mono_meta(move |r: &mut ReadCx<'_>| {
                     format!("−{}", r.get(diff).unwrap_or_default().1)
                 })
-                .text_xs()
                 .text_color(ColorToken::Danger),
             )
         },
@@ -462,7 +463,7 @@ mod tests {
                     .child(input().test_id("editor").autofocus())
                     .child(show(
                         move |r| r.get(visible) && r.get(context).is_some(),
-                        |_| telemetry("50%").test_id("composer-context-percent"),
+                        |_| mono_meta("50%").test_id("composer-context-percent"),
                     ))
             }));
         let window = driver.launch(fixture).unwrap()[0];

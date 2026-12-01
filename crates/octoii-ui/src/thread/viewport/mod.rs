@@ -1,7 +1,7 @@
 //! One active transcript over bounded history and scoped document/extent data.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{Arc, OnceLock},
 };
 
@@ -9,19 +9,26 @@ use octara::{
     model::identity::LogicalGroupKey,
     model::scroll::ScrollAnchorPolicy,
     prelude::*,
-    runtime::{
-        ScopedState,
-        graph::delta::{Changes, Cursor},
-    },
+    runtime::graph::delta::{Changes, Cursor},
 };
 use octara_markdown::{
     CachedBlock, CachedDocument, DocumentPrefetch, Kind, StreamingDocumentStore, StreamingFilter,
 };
-use octoii_core::{agent::ThreadEvent, catalog::ThreadStatus, stream::AssistantItemId};
+mod memory;
+
+pub(crate) use memory::ViewportMemory;
+pub(super) use memory::anchored_disclosure;
+use memory::{AnchorMode, ViewportAnchor};
+
+use octoii_core::{
+    agent::{AgentPhase, ThreadEvent},
+    catalog::ThreadStatus,
+    stream::AssistantItemId,
+};
 use octoii_ui_core::live::ThreadLiveHub;
 
 use super::{
-    TRANSCRIPT, bottom_pill, inbox, message, turn_changes,
+    TRANSCRIPT, bottom_pill, inbox, message,
     work::{
         Entry, EntryKey, History, ProvisionalReply, SubagentRow, TimelineRow, subagent_status_row,
     },
@@ -29,7 +36,7 @@ use super::{
 use crate::{
     App,
     bridge::{SharedEvents, SharedThread, thread_title_text},
-    design::{keyed_by, tokens::READING_WIDTH},
+    design::{keyed_by, stream::LinearEntry, tokens::READING_WIDTH},
 };
 
 const PREFETCH_BLOCKS: usize = 12;
@@ -40,112 +47,13 @@ type Entries = StateList<EntryKey, TimelineRow>;
 
 pub(super) type BlockKey = (EntryKey, usize);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ViewportAnchor {
-    FollowScroll,
-    HoldRow,
-}
-
-#[derive(Clone, Copy)]
-struct AnchorMode(Signal<ViewportAnchor>);
-
-pub(super) fn anchored_disclosure(b: &mut BuildCx<'_>) -> Binding<bool> {
-    let open = b.signal(false);
-    let anchor = b.context::<AnchorMode>();
-    b.binding(
-        move |r| r.get(open),
-        move |w, expanded| {
-            if let Some(AnchorMode(anchor)) = anchor {
-                w.set_if_changed(anchor, ViewportAnchor::HoldRow);
-            }
-            w.set_if_changed(open, expanded);
-        },
-    )
-}
-
-/// Extents are keyed by thread as well as block. Alternating cache handles let the outgoing
-/// list save its last anchor at cleanup without overwriting the incoming list's restore point.
-#[derive(Clone, Copy)]
-pub(crate) struct ViewportMemory {
-    caches: [ExtentCache<BlockKey>; 2],
-    next: ScopedState<usize>,
-    anchors: ScopedState<BTreeMap<Arc<str>, ExtentPosition<BlockKey>>>,
-}
-
-impl ViewportMemory {
-    pub(crate) fn new(b: &mut BuildCx<'_>) -> Self {
-        Self {
-            caches: [ExtentCache::new(b), ExtentCache::new(b)],
-            next: b.alloc_scoped_state(0),
-            anchors: b.alloc_scoped_state(BTreeMap::new()),
-        }
-    }
-
-    pub(super) fn bookmark(
-        self,
-        r: &mut ReadCx<'_>,
-        thread: &str,
-        projection: ReadSignal<SharedThread>,
-    ) -> Option<u64> {
-        let AnchorState::Row {
-            key: (anchor, _), ..
-        } = r.scoped_state(self.anchors)?.get(thread)?.anchor.as_ref()?
-        else {
-            return None;
-        };
-        match anchor.entry {
-            Entry::History(seq) => Some(seq),
-            Entry::Assistant(id) => r
-                .with(projection, |state| state.0.as_ref()?.assistant_sequence(id))
-                .or(Some(id.0)),
-            _ => None,
-        }
-    }
-
-    fn mount(self, b: &mut BuildCx<'_>, thread: Arc<str>) -> ExtentCache<BlockKey> {
-        let cache = b.read(|r| {
-            let next = r.scoped_state_mut(self.next).expect("viewport cache owner");
-            let cache = self.caches[*next];
-            *next = 1 - *next;
-            let saved = r
-                .scoped_state(self.anchors)
-                .expect("viewport bookmarks")
-                .get(&thread)
-                .cloned();
-            cache.save_position(
-                r,
-                saved.unwrap_or(ExtentPosition {
-                    anchor: Some(AnchorState::End),
-                    offset: Vec2::new(0.0, f32::MAX),
-                }),
-            );
-            cache
-        });
-        b.on_cleanup(move |cx| {
-            cx.read(|r| {
-                let Some(position) = cache.position(r) else {
-                    return;
-                };
-                let anchors = r
-                    .scoped_state_mut(self.anchors)
-                    .expect("viewport bookmarks");
-                if matches!(position.anchor, Some(AnchorState::End)) {
-                    anchors.remove(&thread);
-                } else {
-                    anchors.insert(thread, position);
-                }
-            })
-        });
-        cache
-    }
-}
-
 pub(super) fn build(
     b: &mut BuildCx<'_>,
     app: App,
     id: &str,
     projection: ReadSignal<SharedThread>,
     memory: ViewportMemory,
+    header_scroll_y: Signal<f32>,
 ) -> El {
     let thread: Arc<str> = Arc::from(id);
     let live = b.context::<ThreadLiveHub>().expect("thread live hub");
@@ -177,6 +85,12 @@ pub(super) fn build(
     });
     let away = b.memo(move |r| r.get(viewport).is_some() && !r.get(near_bottom));
     selection.clear_on_scroll(b, id, scroll);
+    b.watch(
+        move |r| r.get(scroll).offset.y,
+        move |w, &y, _| {
+            w.set_if_changed(header_scroll_y, y);
+        },
+    );
     paginate(b, app, &thread, projection, scroll);
     trim_on_tail(b, app, thread.clone(), following, scroll, trim_enabled);
 
@@ -840,7 +754,6 @@ fn render_footer(
     id: &Arc<str>,
     projection: ReadSignal<SharedThread>,
 ) -> El {
-    let summary = turn_changes(b, app, id, projection);
     let subagents = live_subagents(app, id, projection);
     let inbox_id = id.clone();
     let inbox = b.memo(move |r| inbox::HostInbox::read(r, app, &inbox_id, projection));
@@ -893,7 +806,21 @@ fn render_footer(
                     .children(inbox.iter().flat_map(|inbox| inbox.render(b, app)))
             },
         ))
-        .child(summary)
+        .child(show(
+            move |r| {
+                r.with(projection, |p| {
+                    p.0.as_ref().is_some_and(|t| {
+                        matches!(t.phase, AgentPhase::RunningLlm | AgentPhase::RunningTools)
+                    })
+                })
+            },
+            |_| {
+                col().pb(sp(3.0)).child(
+                    LinearEntry::working("Working… (esc to interrupt)")
+                        .test_id("thread-working-tail"),
+                )
+            },
+        ))
         .child(subagents)
 }
 
@@ -1046,6 +973,8 @@ fn prefetch(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use octara::{HostCommand, HostReply, Input};
     use octara_inspect::HeadlessDriver;
     use octara_markdown::{MarkdownTheme, markdown_block};

@@ -53,8 +53,7 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.press(&sidebar_id(&thread));
         ui.wait_for_title("Native browsing").await;
         ui.press("thread-panel-toggle");
-        ui.press("panel-new-tab");
-        ui.press("panel-open-browser");
+        ui.press("panel-empty-browser");
         ui.tap("panel-browser-url");
         ui.text("example.invalid/start");
         ui.key(Key::Enter, Modifiers::empty());
@@ -169,7 +168,7 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         assert!(!ui.runtime_window().tree().is_live(native));
         ui.press("thread-panel-toggle");
         assert_ne!(ui.node("panel-browser-native").target.node(), Some(native));
-        ui.press("panel-close-browser");
+        ui.press("panel-close");
         assert!(!ui.has("right-panel"));
         assert!(!ui.has("panel-browser-native"));
 
