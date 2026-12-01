@@ -833,7 +833,7 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
                 thread.0.as_ref().is_some_and(|t| {
                     t.events.values().any(|ev| match ev.as_ref() {
                         ThreadEvent::ToolCall(call) | ThreadEvent::ScriptToolCall { call, .. } => {
-                            matches!(call.name.as_str(), "thread.delegate" | "thread.fork")
+                            call.name == "thread.spawn"
                         }
                         _ => false,
                     })

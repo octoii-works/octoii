@@ -118,10 +118,8 @@ fn call_entry(
     call: RowSignal<Call>,
 ) -> El {
     let is_subagent = b.read(|r| {
-        r.try_with(call, |c| {
-            matches!(c.call().name.as_str(), "thread.delegate" | "thread.fork")
-        })
-        .unwrap_or(false)
+        r.try_with(call, |c| c.call().name == "thread.spawn")
+            .unwrap_or(false)
     });
     if is_subagent {
         return subagent_call_row(app, thread, seq, call);

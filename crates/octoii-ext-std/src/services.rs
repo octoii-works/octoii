@@ -9,7 +9,6 @@ use crate::{
     BaseExtension, MemoryHost, Result, SecretHost, ThreadHost, WorkspaceHost,
     artifact::{ArtifactOperation, ArtifactTool},
     coding::{EditTool, GlobTool, GrepTool, ReadTool, WriteTool},
-    delegate::{DelegateTool, HandoffTool},
     mcp::{McpClient, McpCloseGroup, McpRegistry},
     process::Processes,
     question::QuestionTool,
@@ -181,9 +180,9 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             processes: processes.clone(),
         }))?;
         for operation in [
-            ArtifactOperation::Create,
+            ArtifactOperation::List,
             ArtifactOperation::Read,
-            ArtifactOperation::Edit,
+            ArtifactOperation::Create,
             ArtifactOperation::Update,
         ] {
             registrar.system_tool(Rc::new(ArtifactTool {
@@ -200,8 +199,6 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             ViewOperation::Update,
             ViewOperation::Close,
             ViewOperation::SendToUser,
-            ViewOperation::RenderScene,
-            ViewOperation::RenderHtml,
         ] {
             registrar.system_tool(Rc::new(ViewTool {
                 operation,
@@ -213,13 +210,6 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
         registrar.system_tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
         crate::watch::register(registrar, self.clock.clone(), self.storage.clone())?;
         crate::thread::register(registrar, self.storage.clone(), self.thread_host.clone())?;
-        registrar.system_tool(Rc::new(DelegateTool {
-            parent: self.storage.scope_id(),
-            host: self.thread_host.clone(),
-        }))?;
-        if let Some(host) = &self.thread_host {
-            registrar.system_tool(Rc::new(HandoffTool { host: host.clone() }))?;
-        }
         registrar.system_tool(Rc::new(QuestionTool))?;
         TerminalTool {
             workspace,

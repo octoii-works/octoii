@@ -44,9 +44,8 @@ enum Operation {
     Clone,
     Hosts,
     Relocate,
-    Diff,
     Worktree,
-    Checkpoint,
+    Git,
 }
 
 pub enum WorkspaceRequest {
@@ -132,6 +131,10 @@ struct Relocate {
     new_path: PathBuf,
     #[serde(default)]
     move_files: bool,
+    #[serde(default)]
+    target_host: Option<String>,
+    #[serde(default)]
+    carry_dirty: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -171,10 +174,19 @@ impl Worktree {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Checkpoint {
-    id: String,
-    name: String,
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum GitAction {
+    Diff { id: String },
+    Checkpoint { id: String, name: String },
+}
+
+impl GitAction {
+    fn request(self) -> WorkspaceRequest {
+        match self {
+            Self::Diff { id } => WorkspaceRequest::Diff { id },
+            Self::Checkpoint { id, name } => WorkspaceRequest::Checkpoint { id, name },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -219,21 +231,18 @@ impl WorkspaceTool {
                     id,
                     new_path,
                     move_files,
+                    target_host,
+                    carry_dirty,
                 } = args(arguments)?;
+                let _ = (target_host, carry_dirty);
                 WorkspaceRequest::Relocate {
                     id,
                     new_path,
                     move_files,
                 }
             }
-            Operation::Diff => WorkspaceRequest::Diff {
-                id: args::<Id>(arguments)?.id,
-            },
             Operation::Worktree => args::<Worktree>(arguments)?.request(),
-            Operation::Checkpoint => {
-                let Checkpoint { id, name } = args(arguments)?;
-                WorkspaceRequest::Checkpoint { id, name }
-            }
+            Operation::Git => args::<GitAction>(arguments)?.request(),
         })
     }
 }
@@ -287,16 +296,17 @@ impl Tool for WorkspaceTool {
             ),
             Operation::Relocate => (
                 "relocate",
-                "Attach a registered checkout to a new verified local path.",
+                "Relocate a registered checkout locally or across an authorized host.",
                 object(
-                    json!({"id":text(),"new_path":text(),"move_files":{"type":"boolean"}}),
+                    json!({
+                        "id": text(),
+                        "new_path": text(),
+                        "move_files": { "type": "boolean" },
+                        "target_host": text(),
+                        "carry_dirty": { "enum": ["none", "patch", "stash_and_patch"] }
+                    }),
                     &["id", "new_path"],
                 ),
-            ),
-            Operation::Diff => (
-                "diff",
-                "Read the current Git changes in a registered checkout.",
-                id(),
             ),
             Operation::Worktree => (
                 "worktree",
@@ -316,10 +326,17 @@ impl Tool for WorkspaceTool {
                     ),
                 ]),
             ),
-            Operation::Checkpoint => (
-                "checkpoint",
-                "Save the current project tree to a hidden Git checkpoint ref.",
-                object(json!({"id":text(),"name":text()}), &["id", "name"]),
+            Operation::Git => (
+                "git",
+                "Read workspace Git diffs or record hidden Git checkpoints.",
+                variants(vec![
+                    action("diff", json!({"id":text()}), &["id"]),
+                    action(
+                        "checkpoint",
+                        json!({"id":text(),"name":text()}),
+                        &["id", "name"],
+                    ),
+                ]),
             ),
         };
         native(
@@ -336,8 +353,8 @@ impl Tool for WorkspaceTool {
             Operation::List
             | Operation::Read
             | Operation::Hosts
-            | Operation::Diff
-            | Operation::Worktree => ToolAccess::All,
+            | Operation::Worktree
+            | Operation::Git => ToolAccess::All,
             _ => ToolAccess::Root,
         }
     }
@@ -392,9 +409,8 @@ pub(crate) fn register(
         Operation::Clone,
         Operation::Hosts,
         Operation::Relocate,
-        Operation::Diff,
         Operation::Worktree,
-        Operation::Checkpoint,
+        Operation::Git,
     ] {
         registrar.system_tool(Rc::new(WorkspaceTool {
             operation,

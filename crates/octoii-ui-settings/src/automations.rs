@@ -194,10 +194,22 @@ fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
         } => {
             format!("Daily at {} ({time_zone})", time.strftime("%H:%M"))
         }
-        WatchTrigger::External { filter } if filter["type"] == "github_pr" => {
-            "GitHub pull request".into()
+        WatchTrigger::ThreadSettled { target, .. } => {
+            format!(
+                "Thread {:02x}{:02x}{:02x}{:02x} settled",
+                target.0[0], target.0[1], target.0[2], target.0[3]
+            )
         }
-        WatchTrigger::External { .. } => "Webhook".into(),
+        WatchTrigger::External { filter } => {
+            if filter["type"] == "webhook" {
+                "Webhook".into()
+            } else {
+                filter["type"]
+                    .as_str()
+                    .map(|kind| format!("External ({kind})"))
+                    .unwrap_or_else(|| "External event".into())
+            }
+        }
     };
     let next = watch.trigger.deadline().map(|at| (at, local_time(at)));
     let last = watch

@@ -28,8 +28,6 @@ use crate::{
 pub(crate) enum ViewOperation {
     Open,
     SendToUser,
-    RenderScene,
-    RenderHtml,
     Update,
     Read,
     List,
@@ -45,18 +43,13 @@ pub(crate) struct ViewTool<E> {
 impl<E: Executor> Tool for ViewTool<E> {
     fn declaration(&self) -> ToolDeclaration {
         let (name, description) = match self.operation {
-            ViewOperation::Open => ("view.open", "Open a durable view."),
+            ViewOperation::Open => (
+                "view.open",
+                "Open a durable view (file, diff, artifact, surface, scene packet, or restricted inline HTML).",
+            ),
             ViewOperation::SendToUser => (
                 "view.send_to_user",
                 "Present a draft or preview during the current turn.",
-            ),
-            ViewOperation::RenderScene => (
-                "view.render_scene",
-                "Render a static Octara ScenePacket in a native view.",
-            ),
-            ViewOperation::RenderHtml => (
-                "view.render_html",
-                "Render a restricted inline HTML document in the host's webview.",
             ),
             ViewOperation::Update => ("view.update", "Update an existing durable view."),
             ViewOperation::Read => ("view.read", "Read an existing view."),
@@ -81,12 +74,6 @@ impl<E: Executor> Tool for ViewTool<E> {
         match self.operation {
             ViewOperation::Open | ViewOperation::SendToUser => {
                 args::<Present>(arguments.clone()).map(|_| Effect::Calls)
-            }
-            ViewOperation::RenderScene => {
-                args::<RenderScene>(arguments.clone()).map(|_| Effect::Calls)
-            }
-            ViewOperation::RenderHtml => {
-                args::<RenderHtml>(arguments.clone()).map(|_| Effect::Calls)
             }
             ViewOperation::Update => args::<Update>(arguments.clone()).map(|_| Effect::Calls),
             ViewOperation::Read => args::<Id>(arguments.clone()).map(|_| Effect::Reads),
@@ -117,20 +104,6 @@ struct Present {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RenderScene {
-    title: String,
-    packet: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RenderHtml {
-    title: String,
-    html: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Update {
     id: String,
     title: Option<String>,
@@ -154,29 +127,11 @@ impl<E: Executor> ViewTool<E> {
         arguments: Value,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {
-        let present = match self.operation {
-            ViewOperation::Open | ViewOperation::SendToUser => {
-                Some(args::<Present>(arguments.clone())?)
-            }
-            ViewOperation::RenderScene => {
-                let RenderScene { title, packet } = args(arguments.clone())?;
-                Some(Present {
-                    title,
-                    content: ViewPayload::Target(ViewTarget::Scene {
-                        packet: packet.to_string(),
-                    }),
-                })
-            }
-            ViewOperation::RenderHtml => {
-                let RenderHtml { title, html } = args(arguments.clone())?;
-                Some(Present {
-                    title,
-                    content: ViewPayload::Target(ViewTarget::Html { document: html }),
-                })
-            }
-            _ => None,
-        };
-        if let Some(Present { title, content }) = present {
+        if matches!(
+            self.operation,
+            ViewOperation::Open | ViewOperation::SendToUser
+        ) {
+            let Present { title, content } = args(arguments)?;
             check_view(&title, &content)?;
             let view = present_view(
                 output,
@@ -184,14 +139,11 @@ impl<E: Executor> ViewTool<E> {
                 title,
                 content,
             );
-            return Ok(json!({"view_id":view.id,"kind":view.kind()}));
+            return Ok(json!({"view_id": view.id, "id": view.id, "kind": view.kind()}));
         }
         let storage = self.storage.snapshot().await?;
         match self.operation {
-            ViewOperation::Open
-            | ViewOperation::SendToUser
-            | ViewOperation::RenderScene
-            | ViewOperation::RenderHtml => unreachable!("presented above"),
+            ViewOperation::Open | ViewOperation::SendToUser => unreachable!("presented above"),
             ViewOperation::Update => {
                 let Update { id, title, content } = args(arguments)?;
                 let mut view = find_view(storage.as_ref(), &id).await?;
@@ -251,15 +203,6 @@ fn view_schema(operation: ViewOperation) -> Value {
             json!({"id":text(),"title":text(),"content":content}),
             &["id"],
         ),
-        ViewOperation::RenderScene => {
-            return object(
-                json!({"title":text(),"packet":{"type":"object"}}),
-                &["title", "packet"],
-            );
-        }
-        ViewOperation::RenderHtml => {
-            return object(json!({"title":text(),"html":text()}), &["title", "html"]);
-        }
         ViewOperation::Read | ViewOperation::Close => return object(json!({"id":text()}), &["id"]),
         ViewOperation::List => return object(json!({}), &[]),
     };
@@ -301,6 +244,8 @@ fn view_schema(operation: ViewOperation) -> Value {
             tagged("kind", "diff", json!({ "old": text(), "new": text(), "path": text() }), &[]),
             tagged("kind", "artifact", json!({ "artifact_id": text(), "path": text() }), &["artifact_id"]),
             tagged("kind", "browser", json!({ "page": text() }), &["page"]),
+            tagged("kind", "scene", json!({ "packet": text() }), &["packet"]),
+            tagged("kind", "html", json!({ "document": text() }), &["document"]),
             tagged("kind", "terminal", json!({ "terminal": text() }), &["terminal"]),
         ])
     });

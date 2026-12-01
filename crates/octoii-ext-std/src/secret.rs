@@ -112,6 +112,8 @@ struct Request {
     label: String,
     purpose: String,
     consumer: String,
+    #[serde(default)]
+    mode: octoii_core::agent::SecretRequestMode,
 }
 
 impl Request {
@@ -143,7 +145,7 @@ impl Tool for SecretTool {
     fn declaration(&self) -> ToolDeclaration {
         match self {
             Self::List(_) => native(
-                "secret.list_refs",
+                "secret.list",
                 ToolExposure::Platform,
                 ToolInvocation::Script,
                 "List vault keys and opaque descriptor IDs for approval requests.",
@@ -153,9 +155,14 @@ impl Tool for SecretTool {
                 "secret.request",
                 ToolExposure::Platform,
                 ToolInvocation::Host,
-                "Ask the user to authorize a one-time vault credential for a configured HTTPS MCP tool.",
+                "Ask the user to authorize a vault credential or collect a new secret via Octoii Security.",
                 object(
-                    json!({"label":text(),"purpose":text(),"consumer":text()}),
+                    json!({
+                        "label": text(),
+                        "purpose": text(),
+                        "consumer": text(),
+                        "mode": { "enum": ["authorize_existing", "collect_new"], "default": "authorize_existing" }
+                    }),
                     &["label", "purpose", "consumer"],
                 ),
             ),
@@ -188,6 +195,7 @@ impl Tool for SecretTool {
                             ));
                         }
                         let request = Request::checked(input.call.arguments)?;
+                        let _ = request.mode;
                         let consumer = request.consumer(consumers)?;
                         let grant = host
                             .issue(id, request.label, request.purpose, consumer)

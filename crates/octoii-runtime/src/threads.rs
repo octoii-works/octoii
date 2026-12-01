@@ -268,7 +268,9 @@ impl ThreadHost for ProfileThreads {
                         .strip_prefix(octoii_core::schema::EVENTS)
                         .and_then(|bytes| bytes.try_into().ok())
                         .map(u64::from_be_bytes);
-                    matches.push(json!({"scope_id": thread.id, "seq":seq, "event":decode::<ThreadEvent>(event)?}));
+                    matches.push(
+                        json!({"id": thread.id, "seq":seq, "event":decode::<ThreadEvent>(event)?}),
+                    );
                 }
             }
             if matches.len() >= limit {
@@ -278,7 +280,12 @@ impl ThreadHost for ProfileThreads {
         Ok(json!(matches))
     }
 
-    async fn wait(&self, target: ScopeId) -> Result<ThreadWait> {
+    async fn wait(
+        &self,
+        target: ScopeId,
+        timeout: Duration,
+        after_turn: Option<u64>,
+    ) -> Result<ThreadWait> {
         if target == self.scope {
             return Err(Error::Denied("a thread cannot wait on itself".into()));
         }
@@ -286,28 +293,42 @@ impl ThreadHost for ProfileThreads {
         let scope = self.profile.scope(target).map_err(Error::external)?;
         let reader = scope.reader();
         let mut updates = reader.refs().watch_refs(WatchFilter::Scope(target));
+        let min_turn = after_turn.unwrap_or(0);
+        let check_settled = || async {
+            let snapshot = reader.snapshot().await?;
+            let state = reader
+                .get(&snapshot, STATE)
+                .await?
+                .map(|wire| decode::<AgentState>(wire.as_ref()))
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(completed_turn) = state.completed_turn
+                && completed_turn > min_turn
+                && matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant)
+                && !state.has_pending_wakeup()
+            {
+                return Result::Ok(Some(ThreadWait::Settled { completed_turn }));
+            }
+            Result::Ok(None)
+        };
+        if let Some(settled) = check_settled().await? {
+            return Ok(settled);
+        }
+        if timeout.is_zero() {
+            return Ok(ThreadWait::EndTurn);
+        }
         let status = async {
             loop {
-                let snapshot = reader.snapshot().await?;
-                let state = reader
-                    .get(&snapshot, STATE)
-                    .await?
-                    .map(|wire| decode::<AgentState>(wire.as_ref()))
-                    .transpose()?
-                    .unwrap_or_default();
-                if let Some(completed_turn) = state.completed_turn
-                    && matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant)
-                    && !state.has_pending_wakeup()
-                {
-                    return Ok(ThreadWait::Settled { completed_turn });
-                }
                 updates
                     .recv()
                     .await
                     .ok_or(Error::Missing("thread event subscription"))?;
+                if let Some(settled) = check_settled().await? {
+                    return Ok(settled);
+                }
             }
         };
-        tokio::time::timeout(Duration::from_secs(45), status)
+        tokio::time::timeout(timeout, status)
             .await
             .unwrap_or(Ok(ThreadWait::EndTurn))
     }
@@ -358,7 +379,7 @@ impl ThreadHost for ProfileThreads {
         Ok(decode(value.as_ref())?)
     }
 
-    async fn authorize_dispatch(&self, target: ScopeId, caller_mode: Mode) -> Result<()> {
+    async fn authorize_dispatch(&self, target: ScopeId, caller_mode: Mode) -> Result<Option<u64>> {
         self.caller(caller_mode).await?;
         self.authorized(target).await?;
         let metadata = self
@@ -371,7 +392,16 @@ impl ThreadHost for ProfileThreads {
                 "target thread has broader execution authority".into(),
             ));
         }
-        Ok(())
+        let scope = self.profile.scope(target).map_err(Error::external)?;
+        let reader = scope.reader();
+        let snapshot = reader.snapshot().await?;
+        let state = reader
+            .get(&snapshot, STATE)
+            .await?
+            .map(|wire| decode::<AgentState>(wire.as_ref()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(state.completed_turn)
     }
 
     async fn create_child(
@@ -415,6 +445,11 @@ impl ThreadHost for ProfileThreads {
             ChildKind::Fork { source_seq } => ThreadLineage::Fork {
                 source: parent_id,
                 source_seq,
+            },
+            ChildKind::GroupMember { group_id, role } => ThreadLineage::GroupMember {
+                group_id: group_id.to_owned(),
+                coordinator: parent_id,
+                role: role.to_owned(),
             },
         };
         child.title = title.into();
@@ -677,7 +712,10 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (waited, ()) = tokio::join!(host.wait(child), publish_completion);
+        let (waited, ()) = tokio::join!(
+            host.wait(child, Duration::from_secs(5), None),
+            publish_completion
+        );
         assert!(matches!(
             waited.unwrap(),
             ThreadWait::Settled { completed_turn: 3 }

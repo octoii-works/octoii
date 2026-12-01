@@ -5,14 +5,17 @@ use std::rc::Rc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use octoii_core::agent::ArtifactMutation;
-use octoii_core::view::{ArtifactEntry, ArtifactManifest, ViewPayload, ViewTarget};
+use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
 };
-use octoii_core::{memory::TextEdit, schema::artifact_key};
+use octoii_core::{
+    memory::TextEdit,
+    schema::{ARTIFACT_INDEX, artifact_key},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
@@ -34,9 +37,9 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub(crate) enum ArtifactOperation {
-    Create,
+    List,
     Read,
-    Edit,
+    Create,
     Update,
 }
 
@@ -49,7 +52,16 @@ pub(crate) struct ArtifactTool<E> {
 
 impl<E: Executor> Tool for ArtifactTool<E> {
     fn declaration(&self) -> ToolDeclaration {
+        let edit_op = object(
+            json!({ "path": text(), "operation": text_edit_schema() }),
+            &["path", "operation"],
+        );
         let (name, description, schema) = match self.operation {
+            ArtifactOperation::List => (
+                "artifact.list",
+                "List artifacts published in this thread.",
+                object(json!({}), &[]),
+            ),
             ArtifactOperation::Create => (
                 "artifact.create",
                 "Publish immutable files as a new Siphon artifact.",
@@ -66,19 +78,19 @@ impl<E: Executor> Tool for ArtifactTool<E> {
                     &["id"],
                 ),
             ),
-            ArtifactOperation::Edit => (
-                "artifact.edit",
-                "Edit a UTF-8 artifact file and publish a new immutable revision. Patch ranges use UTF-8 byte offsets.",
-                object(
-                    json!({ "id": text(), "path": text(), "expected_rev":integer(), "operation":text_edit_schema() }),
-                    &["id", "path", "operation"],
-                ),
-            ),
             ArtifactOperation::Update => (
                 "artifact.update",
-                "Add, remove, or replace files in an existing artifact.",
+                "Atomically edit UTF-8 files, add/replace files, or remove files in an existing artifact.",
                 object(
-                    json!({ "id": text(), "title": text(), "expected_rev":integer(), "files": named_strings(), "local_files": named_strings(), "remove": array(text()) }),
+                    json!({
+                        "id": text(),
+                        "title": text(),
+                        "expected_rev": integer(),
+                        "edits": array(edit_op),
+                        "files": named_strings(),
+                        "local_files": named_strings(),
+                        "remove": array(text())
+                    }),
                     &["id"],
                 ),
             ),
@@ -93,15 +105,15 @@ impl<E: Executor> Tool for ArtifactTool<E> {
     }
     fn access(&self) -> ToolAccess {
         match self.operation {
-            ArtifactOperation::Read => ToolAccess::All,
-            _ => ToolAccess::Working,
+            ArtifactOperation::List | ArtifactOperation::Read => ToolAccess::All,
+            ArtifactOperation::Create | ArtifactOperation::Update => ToolAccess::Working,
         }
     }
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
         match self.operation {
+            ArtifactOperation::List => args::<Empty>(arguments.clone()).map(|_| Effect::Reads),
             ArtifactOperation::Create => args::<Create>(arguments.clone()).map(|_| Effect::Calls),
             ArtifactOperation::Read => args::<Read>(arguments.clone()).map(|_| Effect::Reads),
-            ArtifactOperation::Edit => args::<Edit>(arguments.clone()).map(|_| Effect::Calls),
             ArtifactOperation::Update => args::<Update>(arguments.clone()).map(|_| Effect::Calls),
         }
         .map_err(|error| error.to_string())
@@ -126,6 +138,10 @@ const MAX_READ: usize = 256 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Create {
     title: String,
     #[serde(default)]
@@ -145,10 +161,8 @@ struct Read {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Edit {
-    id: String,
+struct FileEdit {
     path: String,
-    expected_rev: Option<u64>,
     operation: TextEdit,
 }
 
@@ -158,6 +172,8 @@ struct Update {
     id: String,
     title: Option<String>,
     expected_rev: Option<u64>,
+    #[serde(default)]
+    edits: Vec<FileEdit>,
     #[serde(default)]
     files: BTreeMap<String, String>,
     #[serde(default)]
@@ -176,6 +192,14 @@ impl<E: Executor> ArtifactTool<E> {
         let storage = self.storage.snapshot().await?;
         let storage = storage.as_ref();
         match self.operation {
+            ArtifactOperation::List => {
+                args::<Empty>(arguments)?;
+                let index: ArtifactIndex =
+                    storage.record(ARTIFACT_INDEX).await?.unwrap_or_default();
+                Ok(serde_json::to_value(
+                    index.artifacts.into_values().collect::<Vec<_>>(),
+                )?)
+            }
             ArtifactOperation::Create => {
                 let Create {
                     title,
@@ -213,6 +237,7 @@ impl<E: Executor> ArtifactTool<E> {
                     id,
                     title,
                     expected_rev,
+                    edits,
                     files,
                     local_files,
                     remove,
@@ -228,56 +253,47 @@ impl<E: Executor> ArtifactTool<E> {
                         return Err(Error::Missing("removed artifact file"));
                     }
                 }
+                for FileEdit { path, operation } in edits {
+                    let file = manifest
+                        .files
+                        .get(&path)
+                        .ok_or(Error::Missing("artifact file"))?;
+                    let size = usize::try_from(file.size)
+                        .ok()
+                        .filter(|size| *size <= MAX_FILE)
+                        .ok_or_else(|| Error::invalid("artifact file exceeds 16 MiB"))?;
+                    let bytes = storage.load_blob(&file.blob, 0, size).await?;
+                    if bytes.len() != size {
+                        return Err(Error::invalid(
+                            "artifact file length does not match its manifest",
+                        ));
+                    }
+                    let mut body = String::from_utf8(bytes.to_vec())
+                        .map_err(|_| Error::invalid("artifact file is not UTF-8"))?;
+                    operation.apply(&mut body).map_err(Error::invalid)?;
+                    let mut remaining = MAX_BUNDLE as u64;
+                    for (name, entry) in &manifest.files {
+                        if name != &path {
+                            remaining = remaining
+                                .checked_sub(entry.size)
+                                .ok_or_else(|| Error::invalid("artifact exceeds 32 MiB"))?;
+                        }
+                    }
+                    charge(&mut remaining, body.len())?;
+                    let (blob, pin) = storage.save_blob(body.as_bytes()).await?;
+                    let mut staged = StagedBlobs::default();
+                    staged.retain(blob.clone(), pin);
+                    self.blobs.retain(staged);
+                    let file = manifest
+                        .files
+                        .get_mut(&path)
+                        .expect("existing file was loaded");
+                    file.size = body.len() as u64;
+                    file.blob = blob;
+                }
                 let manifest = self
                     .prepare_artifact(manifest, files, local_files, storage)
                     .await?;
-                Ok(updated_artifact(output, manifest, base_rev))
-            }
-            ArtifactOperation::Edit => {
-                let Edit {
-                    id,
-                    path,
-                    expected_rev,
-                    operation,
-                } = args(arguments)?;
-                let mut manifest = artifact_manifest(storage, &id).await?;
-                let base_rev = advance_revision(&mut manifest, expected_rev)?;
-                let file = manifest
-                    .files
-                    .get(&path)
-                    .ok_or(Error::Missing("artifact file"))?;
-                let size = usize::try_from(file.size)
-                    .ok()
-                    .filter(|size| *size <= MAX_FILE)
-                    .ok_or_else(|| Error::invalid("artifact file exceeds 16 MiB"))?;
-                let bytes = storage.load_blob(&file.blob, 0, size).await?;
-                if bytes.len() != size {
-                    return Err(Error::invalid(
-                        "artifact file length does not match its manifest",
-                    ));
-                }
-                let mut body = String::from_utf8(bytes.to_vec())
-                    .map_err(|_| Error::invalid("artifact file is not UTF-8"))?;
-                operation.apply(&mut body).map_err(Error::invalid)?;
-                let mut remaining = MAX_BUNDLE as u64;
-                for (name, entry) in &manifest.files {
-                    if name != &path {
-                        remaining = remaining
-                            .checked_sub(entry.size)
-                            .ok_or_else(|| Error::invalid("artifact exceeds 32 MiB"))?;
-                    }
-                }
-                charge(&mut remaining, body.len())?;
-                let (blob, pin) = storage.save_blob(body.as_bytes()).await?;
-                let mut staged = StagedBlobs::default();
-                staged.retain(blob.clone(), pin);
-                self.blobs.retain(staged);
-                let file = manifest
-                    .files
-                    .get_mut(&path)
-                    .expect("existing file was loaded");
-                file.size = body.len() as u64;
-                file.blob = blob;
                 Ok(updated_artifact(output, manifest, base_rev))
             }
             ArtifactOperation::Read => {

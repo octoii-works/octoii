@@ -258,6 +258,13 @@ impl ProfileMemory {
                 (MemoryChange::Edit { .. }, None) => {
                     return Err(crate::Error::InvalidService("unknown memory entry"));
                 }
+                (MemoryChange::Delete { id, .. }, Some(_)) => {
+                    tx.delete(key.clone())?;
+                    MemoryOutcome::Deleted { id: id.clone() }
+                }
+                (MemoryChange::Delete { .. }, None) => {
+                    return Err(crate::Error::InvalidService("unknown memory entry"));
+                }
             };
             if let Some(receipt) = &receipt {
                 tx.put(receipt.key(), encode(&(receipt.digest(), &outcome))?)?;

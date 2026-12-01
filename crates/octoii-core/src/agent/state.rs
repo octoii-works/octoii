@@ -98,10 +98,14 @@ impl AgentState {
             || !self.child_dispatches.is_empty()
             || self.pending_messages().next().is_some()
             || self.active_watches.values().any(|watch| {
-                watch.notify_on_settle && watch.is_armed()
+                watch.notify_on_settle
+                    && watch.is_armed()
                     && (watch.automation.is_none()
-                        || matches!(watch.trigger, super::WatchTrigger::Timer { .. })
-                        || matches!(&watch.trigger, super::WatchTrigger::External { filter } if filter["type"] == "github_pr"))
+                        || matches!(
+                            watch.trigger,
+                            super::WatchTrigger::Timer { .. }
+                                | super::WatchTrigger::ThreadSettled { .. }
+                        ))
             })
     }
 }

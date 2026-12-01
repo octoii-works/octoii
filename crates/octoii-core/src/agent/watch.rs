@@ -4,6 +4,7 @@ use jiff::{Timestamp, civil::Time, tz::TimeZoneDatabase};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::{AlarmId, Directive, DurableScope};
+use siphon_store::ScopeId;
 
 use super::{AgentError, ThreadEvent, transition::Transition};
 use crate::schema::WatchId;
@@ -132,6 +133,12 @@ pub enum WatchTrigger {
         time: Time,
         time_zone: String,
     },
+    ThreadSettled {
+        #[serde(with = "crate::schema::scope_id")]
+        target: ScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_turn: Option<u64>,
+    },
     External {
         filter: Value,
     },
@@ -155,7 +162,7 @@ impl WatchTrigger {
     pub fn deadline(&self) -> Option<u64> {
         match self {
             Self::Timer { at } | Self::Interval { at, .. } | Self::Daily { at, .. } => Some(*at),
-            Self::External { .. } => None,
+            Self::ThreadSettled { .. } | Self::External { .. } => None,
         }
     }
 
@@ -316,6 +323,42 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 .await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn trigger_thread_settled(
+        &mut self,
+        target: ScopeId,
+        completed_turn: u64,
+    ) -> Result<bool, AgentError> {
+        let matching: Vec<WatchRecord> = self
+            .state
+            .active_watches
+            .values()
+            .filter(|watch| {
+                watch.is_armed()
+                    && matches!(
+                        watch.trigger,
+                        WatchTrigger::ThreadSettled {
+                            target: watch_target,
+                            after_turn,
+                        } if watch_target == target && completed_turn > after_turn.unwrap_or(0)
+                    )
+            })
+            .cloned()
+            .collect();
+        let fired = !matching.is_empty();
+        for watch in matching {
+            self.trigger_watch(
+                watch,
+                self.watch_time(),
+                Some(json!({
+                    "thread_id": hex::encode(target.0),
+                    "completed_turn": completed_turn,
+                })),
+            )
+            .await?;
+        }
+        Ok(fired)
     }
 
     async fn trigger_watch(

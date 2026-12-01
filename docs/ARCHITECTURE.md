@@ -97,15 +97,15 @@ Each turn pins its starting checkpoint. `CheckpointRetention::keep_latest` uses 
 
 Threads, Grants, project memory and Artifacts refer to the project only by its opaque `workspace_id`. `Catalog/w/<workspace_id>` owns `host_bindings: Map<DeviceId, HostCheckout>`. Each `HostCheckout` records `root_path`, optional `git_common_id` and `state`. Resolve absolute paths on the owning host at execution time. A path in a binding is location data and conveys no authority.
 
-`workspace.relocate` validates checkout identity and atomically changes the binding for the current device after any requested local file move completes. `workspace.migrate` transfers Git state through a `git bundle` and, when selected, an uncommitted diff patch. Transfer Git state only. The target verifies and stages the checkout before a fenced Catalog commit adds its `HostCheckout`. Source and target can coexist under the same ID. Historical Threads, Grants, memory and Artifact associations retain that ID throughout.
+`workspace.relocate` validates checkout identity and atomically changes the binding for the current device after any requested local file move completes, or stages a Git checkout on an authorized `target_host` using a `git bundle` and optional uncommitted diff patch. Transfer Git state only. The target verifies and stages the checkout before a fenced Catalog commit adds its `HostCheckout`. Source and target can coexist under the same ID. Historical Threads, Grants, memory and Artifact associations retain that ID throughout.
 
 `OctoiiNative` resolves the updated binding transparently. An affected external `DriverBinding` enters `NeedsHandoff { reason: WorkspaceRelocated }` because the provider indexes its session by `cwd`. The host fences dispatch against a stale checkout. The next send follows `CreateWithHandoff`; the old `~/.claude` and `~/.codex` session directories stay intact. See [Workspace lifecycle](TOOLS.md#workspace-lifecycle) and [Harness migration](HARNESS.md#in-place-migration).
 
 ### Thread continuity
 
-Moving the same task to a worktree, workspace, host or profile keeps its original `Thread` Scope and event cursor. Commit the new binding and an audit event, advancing `ProviderHandleChain` in place when the execution binding changes. A native host move uses a Siphon lease handoff. An external host or profile move starts the verified continuation on the destination and retains the predecessor handle for lineage. `thread.move` recomputes project authority from the destination Workspace's `Grants`.
+Moving the same task to a worktree, workspace, host or profile keeps its original `Thread` Scope and event cursor. `thread.rebind` commits the new binding and an audit event, advancing `ProviderHandleChain` in place when the execution binding changes. A native host move uses a Siphon lease handoff. An external host or profile move starts the verified continuation on the destination and retains the predecessor handle for lineage. Rebinding to another workspace recomputes project authority from the destination Workspace's `Grants`.
 
-Use `thread.fork` for parallel exploration and `thread.merge_back` to bring its result into the original Thread. These operations preserve branch lineage and independent event histories. [Thread migration tools](TOOLS.md#thread-migration) defines the operation boundaries and dirty checkout choices.
+Use `thread.spawn({ kind: "fork" })` for parallel exploration and `thread.send({ include_output_from })` to bring its result into the original Thread. These operations preserve branch lineage and independent event histories. [Thread migration tools](TOOLS.md#thread-migration) defines the operation boundaries and dirty checkout choices.
 
 ### Canonical thread contracts and read-side separation
 
@@ -196,7 +196,7 @@ Mount one transcript viewport per window. Render block-keyed Markdown with Octar
 
 Octara `0.1.10` renders through a single `FrameScene` to Metal. Use `octara-markdown::MarkdownComposer` with replaceable block slots for the workbench editor. Pair `octara-kernel` Myers/Bitap for in-view search with authorized Trigram/GCS predicate pushdown in `siphon-db` for persisted corpus search.
 
-Prefer `octara::declarative::ScenePacket` (`octara.scene/2`) for Agent and L0/L1 extension views. The host lowers `view.render_scene` to the native presentation path designed for 120 Hz. Use `octara-webview` for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
+Prefer `octara::declarative::ScenePacket` (`octara.scene/2`) for Agent and L0/L1 extension views. The host lowers `view.open` (`kind: "scene"`) to the native presentation path designed for 120 Hz. Use `octara-webview` for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
 
 Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 

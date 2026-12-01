@@ -1,9 +1,9 @@
-use std::{num::NonZeroU64, rc::Rc};
+use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
 use octoii_core::{
     agent::{
-        ThreadChange, ThreadDispatch, ThreadDispatchAction, ThreadOutput, ToolEffectInput,
-        ToolEffectOutput, ToolWait,
+        ThreadChange, ThreadDispatch, ThreadDispatchAction, ThreadDispatchKind, ThreadOutput,
+        ToolEffectInput, ToolEffectOutput, ToolWait, WatchDirective, WatchRecord, WatchTrigger,
     },
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     driver::DriverBinding,
@@ -18,8 +18,17 @@ use serde_json::{Value, json};
 use siphon_durable::EffectId;
 use siphon_store::ScopeId;
 
-use crate::tool_schema::{array, integer, native, object, text};
-use crate::{Error, HandoffProfile, Result, args, storage::Storage, with_result};
+use crate::{
+    Error, HandoffProfile, Result, args,
+    delegate::{handoff_profile_schema, handoff_schema},
+    effect_resource_id,
+    storage::Storage,
+    tool_schema::{array, integer, native, object, tagged, text, variants},
+    with_result,
+};
+
+const DEFAULT_WAIT_TIMEOUT_SECONDS: u64 = 120;
+const MAX_WAIT_TIMEOUT_SECONDS: u64 = 600;
 
 /// Access to other authorized thread scopes, supplied by the owning node.
 #[async_trait::async_trait(?Send)]
@@ -27,12 +36,18 @@ pub trait ThreadHost {
     async fn list(&self) -> Result<Value>;
     async fn read(&self, target: ScopeId, limit: usize) -> Result<Value>;
     async fn search(&self, target: Option<ScopeId>, query: &str, limit: usize) -> Result<Value>;
-    async fn wait(&self, target: ScopeId) -> Result<ThreadWait>;
+    async fn wait(
+        &self,
+        target: ScopeId,
+        timeout: Duration,
+        after_turn: Option<u64>,
+    ) -> Result<ThreadWait>;
     async fn profiles(&self) -> Result<Value>;
     async fn output_for_merge(&self, source: ScopeId, target: ScopeId) -> Result<Value>;
 
     /// Reject unknown targets and incompatible authority before enqueueing a dispatch.
-    async fn authorize_dispatch(&self, target: ScopeId, caller_mode: Mode) -> Result<()>;
+    /// Returns the target thread's latest completed turn cursor, if any, for race-free `wait`.
+    async fn authorize_dispatch(&self, target: ScopeId, caller_mode: Mode) -> Result<Option<u64>>;
 
     /// Open a child Thread Scope whose metadata links to its parent.
     async fn create_child(
@@ -74,6 +89,10 @@ pub enum ChildKind<'a> {
     Fork {
         source_seq: u64,
     },
+    GroupMember {
+        group_id: &'a str,
+        role: &'a str,
+    },
 }
 
 pub struct ChildDispatch<'a> {
@@ -92,7 +111,7 @@ struct Empty {}
 #[serde(deny_unknown_fields)]
 struct Read {
     #[serde(default, with = "octoii_core::schema::optional_scope_id")]
-    scope_id: Option<ScopeId>,
+    id: Option<ScopeId>,
     limit: Option<usize>,
 }
 
@@ -100,19 +119,56 @@ struct Read {
 #[serde(deny_unknown_fields)]
 struct Search {
     #[serde(default, with = "octoii_core::schema::optional_scope_id")]
-    scope_id: Option<ScopeId>,
+    id: Option<ScopeId>,
     query: String,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Spawn {
+    Subagent {
+        title: String,
+        handoff: Handoff,
+        audience: Option<Audience>,
+        notify_on_settle: Option<bool>,
+        batch_id: Option<String>,
+        role: Option<String>,
+    },
+    Fork {
+        from_seq: Option<NonZeroU64>,
+        notify_on_settle: Option<bool>,
+    },
+    GroupMember {
+        title: String,
+        group_id: String,
+        role: String,
+        handoff: Handoff,
+        audience: Option<Audience>,
+        notify_on_settle: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Send {
     #[serde(with = "octoii_core::schema::scope_id")]
-    scope_id: ScopeId,
-    message: String,
+    id: ScopeId,
+    message: Option<String>,
     #[serde(default)]
     artifact_ids: Vec<String>,
+    notify_on_settle: Option<bool>,
+    #[serde(default, with = "octoii_core::schema::optional_scope_id")]
+    include_output_from: Option<ScopeId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    #[serde(with = "octoii_core::schema::scope_id")]
+    id: ScopeId,
+    timeout_seconds: Option<u64>,
+    after_turn: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -123,26 +179,36 @@ struct Target {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Move {
-    #[serde(with = "octoii_core::schema::scope_id")]
-    id: ScopeId,
-    target_workspace_id: String,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RebindTarget {
+    Profile {
+        profile: HandoffProfile,
+    },
+    Workspace {
+        workspace_id: String,
+    },
+    Worktree {
+        workspace_id: String,
+        #[allow(dead_code)]
+        branch: Option<String>,
+    },
+    Host {
+        #[allow(dead_code)]
+        host: String,
+        #[allow(dead_code)]
+        workspace_id: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fork {
-    from_seq: Option<NonZeroU64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Merge {
-    #[serde(with = "octoii_core::schema::scope_id")]
-    source_id: ScopeId,
-    #[serde(with = "octoii_core::schema::scope_id")]
-    target_id: ScopeId,
+struct Rebind {
+    #[serde(default, with = "octoii_core::schema::optional_scope_id")]
+    id: Option<ScopeId>,
+    target: RebindTarget,
+    handoff: Option<Handoff>,
+    #[allow(dead_code)]
+    carry_dirty: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -155,13 +221,12 @@ struct StructuredOutput {
 enum Operation {
     List,
     Read,
-    Send,
     Search,
-    Move,
-    Fork,
-    MergeBack,
+    Spawn,
+    Send,
     Wait,
     Cancel,
+    Rebind,
     Profiles,
     SubmitOutput,
 }
@@ -174,7 +239,7 @@ struct ThreadTool {
 
 impl Tool for ThreadTool {
     fn declaration(&self) -> ToolDeclaration {
-        let scope_id = json!({"type":"string","pattern":"^[a-fA-F0-9]{32}$"});
+        let thread_id = json!({"type":"string","pattern":"^[a-fA-F0-9]{32}$"});
         let (name, description, schema) = match self.operation {
             Operation::List => (
                 "thread.list",
@@ -184,54 +249,105 @@ impl Tool for ThreadTool {
             Operation::Read => (
                 "thread.read",
                 "Read recent messages from an authorized thread.",
-                object(json!({"scope_id":scope_id,"limit":integer()}), &[]),
+                object(json!({"id":thread_id,"limit":integer()}), &[]),
             ),
             Operation::Search => (
                 "thread.search",
                 "Search the transcripts of authorized threads.",
                 object(
-                    json!({"scope_id":scope_id,"query":text(),"limit":integer()}),
+                    json!({"id":thread_id,"query":text(),"limit":integer()}),
                     &["query"],
                 ),
             ),
+            Operation::Spawn => (
+                "thread.spawn",
+                "Start a subagent, fork, or group member thread.",
+                variants(vec![
+                    tagged(
+                        "kind",
+                        "subagent",
+                        json!({
+                            "title": text(),
+                            "handoff": handoff_schema(),
+                            "audience": { "enum": ["explorer", "working"] },
+                            "notify_on_settle": { "type": "boolean", "default": true },
+                            "batch_id": text(),
+                            "role": text(),
+                        }),
+                        &["title", "handoff"],
+                    ),
+                    tagged(
+                        "kind",
+                        "fork",
+                        json!({
+                            "from_seq": { "type": "integer", "minimum": 1 },
+                            "notify_on_settle": { "type": "boolean", "default": true },
+                        }),
+                        &[],
+                    ),
+                    tagged(
+                        "kind",
+                        "group_member",
+                        json!({
+                            "title": text(),
+                            "group_id": text(),
+                            "role": text(),
+                            "handoff": handoff_schema(),
+                            "audience": { "enum": ["explorer", "working"] },
+                            "notify_on_settle": { "type": "boolean", "default": true },
+                        }),
+                        &["title", "group_id", "role", "handoff"],
+                    ),
+                ]),
+            ),
             Operation::Send => (
                 "thread.send",
-                "Send a durable message with optional artifact attachments.",
+                "Send a durable message, optional artifacts, or merged structured output to an authorized thread.",
                 object(
-                    json!({"scope_id":scope_id,"message":text(),"artifact_ids":array(text())}),
-                    &["scope_id", "message"],
-                ),
-            ),
-            Operation::Move => (
-                "thread.move",
-                "Move the current thread to an authorized local project after its turn settles.",
-                object(
-                    json!({"id":scope_id,"target_workspace_id":text()}),
-                    &["id", "target_workspace_id"],
-                ),
-            ),
-            Operation::Fork => (
-                "thread.fork",
-                "Start a separate Explorer thread at a committed cursor.",
-                object(json!({"from_seq":{"type":"integer","minimum":1}}), &[]),
-            ),
-            Operation::MergeBack => (
-                "thread.merge_back",
-                "Send a fork's latest structured output to its original thread.",
-                object(
-                    json!({"source_id":scope_id,"target_id":scope_id}),
-                    &["source_id", "target_id"],
+                    json!({
+                        "id": thread_id,
+                        "message": text(),
+                        "artifact_ids": array(text()),
+                        "notify_on_settle": { "type": "boolean", "default": false },
+                        "include_output_from": thread_id,
+                    }),
+                    &["id"],
                 ),
             ),
             Operation::Wait => (
                 "thread.wait",
-                "Wait up to 45 seconds for an authorized child thread to settle.",
-                object(json!({"id":scope_id}), &["id"]),
+                "Wait up to 600s (default 120s) for an authorized thread to settle; arms a durable watch on timeout.",
+                object(
+                    json!({
+                        "id": thread_id,
+                        "timeout_seconds": { "type": "integer", "minimum": 0, "maximum": 600, "default": 120 },
+                        "after_turn": integer(),
+                    }),
+                    &["id"],
+                ),
             ),
             Operation::Cancel => (
                 "thread.cancel",
-                "Request cancellation of an authorized child thread.",
-                object(json!({"id":scope_id}), &["id"]),
+                "Request cancellation of an authorized thread.",
+                object(json!({"id":thread_id}), &["id"]),
+            ),
+            Operation::Rebind => (
+                "thread.rebind",
+                "Rebind this thread to another driver profile, workspace, worktree, or host after the current turn settles.",
+                object(
+                    json!({
+                        "id": thread_id,
+                        "target": variants(vec![
+                            tagged("kind", "profile", json!({"profile": handoff_profile_schema()}), &["profile"]),
+                            tagged("kind", "workspace", json!({"workspace_id": text()}), &["workspace_id"]),
+                            tagged("kind", "worktree", json!({"workspace_id": text(), "branch": text()}), &["workspace_id"]),
+                            tagged("kind", "host", json!({"host": text(), "workspace_id": text()}), &["host"]),
+                        ]),
+                        "handoff": handoff_schema(),
+                        "carry_dirty": { "type": "boolean", "default": false },
+                    }),
+                    &["target"],
+                ),
             ),
             Operation::Profiles => (
                 "thread.profiles",
@@ -273,12 +389,17 @@ impl Tool for ThreadTool {
             }
             Operation::Read => args::<Read>(arguments).map(|_| Effect::Reads),
             Operation::Search => args::<Search>(arguments).map(|_| Effect::Reads),
+            Operation::Spawn => args::<Spawn>(arguments).map(|_| Effect::Delegates),
             Operation::Send => args::<Send>(arguments).map(|_| Effect::External),
-            Operation::Move => args::<Move>(arguments).map(|_| Effect::External),
-            Operation::Fork => args::<Fork>(arguments).map(|_| Effect::Delegates),
-            Operation::MergeBack => args::<Merge>(arguments).map(|_| Effect::External),
-            Operation::Wait => args::<Target>(arguments).map(|_| Effect::Reads),
+            Operation::Wait => args::<Wait>(arguments).map(|_| Effect::Reads),
             Operation::Cancel => args::<Target>(arguments).map(|_| Effect::External),
+            Operation::Rebind => {
+                let rebind: Rebind = args(arguments).map_err(|error| error.to_string())?;
+                if let Some(handoff) = &rebind.handoff {
+                    handoff.validate().map_err(str::to_owned)?;
+                }
+                Ok(Effect::External)
+            }
             Operation::SubmitOutput => {
                 args::<StructuredOutput>(arguments).map(|_| Effect::PublishesOutput)
             }
@@ -318,85 +439,30 @@ impl ThreadTool {
                 self.host()?.list().await
             }
             Operation::Read => {
-                let Read { scope_id, limit } = args(arguments)?;
+                let Read { id, limit } = args(arguments)?;
                 let limit = limit.unwrap_or(50).clamp(1, 200);
-                if let Some(target) = scope_id.filter(|target| *target != scope) {
+                if let Some(target) = id.filter(|target| *target != scope) {
                     return self.host()?.read(target, limit).await;
                 }
                 self.storage.snapshot().await?.timeline(limit).await
             }
             Operation::Search => {
-                let Search {
-                    scope_id,
-                    limit,
-                    query,
-                } = args(arguments)?;
+                let Search { id, limit, query } = args(arguments)?;
                 if query.trim().is_empty() || query.len() > 512 {
                     return Err(Error::invalid(
                         "search query must be nonempty and at most 512 bytes",
                     ));
                 }
                 self.host()?
-                    .search(scope_id, &query, limit.unwrap_or(30).clamp(1, 100))
+                    .search(id, &query, limit.unwrap_or(30).clamp(1, 100))
+                    .await
+            }
+            Operation::Spawn => {
+                self.spawn(effect, scope, input.mode, arguments, output)
                     .await
             }
             Operation::Send => self.send(input.mode, arguments, output).await,
-            Operation::Move => {
-                let Move {
-                    id,
-                    target_workspace_id,
-                } = args(arguments)?;
-                self.host()?
-                    .authorize_move(input.mode, id, &target_workspace_id)
-                    .await?;
-                let result =
-                    json!({"workspace_id":target_workspace_id,"status":"queued_after_turn"});
-                output.thread_change = Some(ThreadChange::Workspace {
-                    workspace_id: target_workspace_id,
-                });
-                Ok(result)
-            }
-            Operation::Fork => {
-                let Fork { from_seq } = args(arguments)?;
-                let (target, handoff) = self.host()?.fork(effect, input.mode, from_seq).await?;
-                signal_thread(output, target, String::new());
-                if let Some(dispatch) = output.dispatch.as_mut() {
-                    dispatch.kind = octoii_core::agent::ThreadDispatchKind::Fork;
-                    dispatch.handoff = Some(handoff);
-                    dispatch.notify_on_settle = true;
-                }
-                Ok(json!({"scope_id":hex::encode(target.0),"status":"queued"}))
-            }
-            Operation::MergeBack => {
-                let Merge {
-                    source_id,
-                    target_id,
-                } = args(arguments)?;
-                let host = self.host()?;
-                host.authorize_dispatch(target_id, input.mode).await?;
-                let merged = host.output_for_merge(source_id, target_id).await?;
-                signal_thread(output, target_id, merged.to_string());
-                if let Some(dispatch) = output.dispatch.as_mut() {
-                    dispatch.kind = octoii_core::agent::ThreadDispatchKind::MergeBack;
-                }
-                Ok(
-                    json!({"scope_id":hex::encode(target_id.0),"source_id":hex::encode(source_id.0),"status":"queued"}),
-                )
-            }
-            Operation::Wait => {
-                let Target { id } = args(arguments)?;
-                match self.host()?.wait(id).await? {
-                    ThreadWait::Settled { completed_turn } => Ok(json!({
-                        "turn_done":true,
-                        "settled":true,
-                        "completed_turn":completed_turn,
-                    })),
-                    ThreadWait::EndTurn => {
-                        output.wait = Some(ToolWait::Dormant);
-                        Ok(json!({"next":"end_turn"}))
-                    }
-                }
-            }
+            Operation::Wait => self.wait(effect, arguments, output).await,
             Operation::Cancel => {
                 let Target { id } = args(arguments)?;
                 if id == scope {
@@ -411,11 +477,12 @@ impl ThreadTool {
                     handoff: None,
                     artifacts: Vec::new(),
                     action: ThreadDispatchAction::Cancel,
-                    kind: octoii_core::agent::ThreadDispatchKind::Message,
+                    kind: ThreadDispatchKind::Message,
                     notify_on_settle: false,
                 });
-                Ok(json!({"scope_id":hex::encode(id.0),"status":"queued"}))
+                Ok(json!({"id":hex::encode(id.0),"status":"queued"}))
             }
+            Operation::Rebind => self.rebind(scope, input.mode, arguments, output).await,
             Operation::Profiles => {
                 args::<Empty>(arguments)?;
                 self.host()?.profiles().await
@@ -431,6 +498,113 @@ impl ThreadTool {
         }
     }
 
+    async fn spawn(
+        &self,
+        effect: EffectId,
+        scope: ScopeId,
+        mode: Mode,
+        arguments: Value,
+        output: &mut ToolEffectOutput,
+    ) -> Result<Value> {
+        let host = self.host()?;
+        match args::<Spawn>(arguments)? {
+            Spawn::Subagent {
+                title,
+                handoff,
+                audience,
+                notify_on_settle,
+                batch_id,
+                role,
+            } => {
+                let notify_on_settle = notify_on_settle.unwrap_or(true);
+                handoff.validate().map_err(Error::invalid)?;
+                validate_title(&title)?;
+                let audience = child_audience(audience)?;
+                let target = host
+                    .create_child(
+                        scope,
+                        effect,
+                        mode,
+                        ChildDispatch {
+                            title: &title,
+                            audience,
+                            kind: ChildKind::Subagent {
+                                parent_turn: 0,
+                                batch_id: batch_id.as_deref(),
+                                role: role.as_deref(),
+                            },
+                            handoff: &handoff,
+                            notify_on_settle,
+                        },
+                    )
+                    .await?;
+                signal_thread(output, target, String::new());
+                if let Some(dispatch) = output.dispatch.as_mut() {
+                    dispatch.kind = ThreadDispatchKind::Delegate;
+                    dispatch.handoff = Some(handoff);
+                    dispatch.notify_on_settle = notify_on_settle;
+                }
+                Ok(json!({"id":hex::encode(target.0),"status":"queued"}))
+            }
+            Spawn::Fork {
+                from_seq,
+                notify_on_settle,
+            } => {
+                let notify_on_settle = notify_on_settle.unwrap_or(true);
+                let (target, handoff) = host.fork(effect, mode, from_seq).await?;
+                signal_thread(output, target, String::new());
+                if let Some(dispatch) = output.dispatch.as_mut() {
+                    dispatch.kind = ThreadDispatchKind::Fork;
+                    dispatch.handoff = Some(handoff);
+                    dispatch.notify_on_settle = notify_on_settle;
+                }
+                Ok(json!({"id":hex::encode(target.0),"status":"queued"}))
+            }
+            Spawn::GroupMember {
+                title,
+                group_id,
+                role,
+                handoff,
+                audience,
+                notify_on_settle,
+            } => {
+                let notify_on_settle = notify_on_settle.unwrap_or(true);
+                handoff.validate().map_err(Error::invalid)?;
+                validate_title(&title)?;
+                if group_id.trim().is_empty() || role.trim().is_empty() {
+                    return Err(Error::invalid(
+                        "group_member spawn requires nonempty group_id and role",
+                    ));
+                }
+                let audience = child_audience(audience)?;
+                let target = host
+                    .create_child(
+                        scope,
+                        effect,
+                        mode,
+                        ChildDispatch {
+                            title: &title,
+                            audience,
+                            kind: ChildKind::GroupMember {
+                                group_id: &group_id,
+                                role: &role,
+                            },
+                            handoff: &handoff,
+                            notify_on_settle,
+                        },
+                    )
+                    .await?;
+                signal_thread(output, target, String::new());
+                if let Some(dispatch) = output.dispatch.as_mut() {
+                    dispatch.kind = ThreadDispatchKind::Delegate;
+                    dispatch.handoff = Some(handoff);
+                    dispatch.notify_on_settle = notify_on_settle;
+                }
+                Ok(json!({"id":hex::encode(target.0),"status":"queued"}))
+            }
+        }
+    }
+
     async fn send(
         &self,
         mode: Mode,
@@ -438,33 +612,167 @@ impl ThreadTool {
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {
         let Send {
-            scope_id,
+            id,
             message,
             artifact_ids,
+            notify_on_settle,
+            include_output_from,
         } = args(arguments)?;
-        if message.trim().is_empty() || message.len() > 16 * 1024 || artifact_ids.len() > 32 {
-            return Err(Error::invalid(
-                "thread message requires text up to 16 KiB and at most 32 artifacts",
-            ));
+        let host = self.host()?;
+        let after_turn = host.authorize_dispatch(id, mode).await?;
+        let (text, kind) = if let Some(source_id) = include_output_from {
+            let merged = host.output_for_merge(source_id, id).await?;
+            let text = match message.filter(|text| !text.trim().is_empty()) {
+                Some(prefix) => format!("{prefix}\n\n{merged}"),
+                None => merged.to_string(),
+            };
+            (text, ThreadDispatchKind::MergeBack)
+        } else {
+            let message = message.unwrap_or_default();
+            if message.trim().is_empty() || message.len() > 16 * 1024 {
+                return Err(Error::invalid(
+                    "thread.send requires a nonempty message up to 16 KiB or include_output_from",
+                ));
+            }
+            (message, ThreadDispatchKind::Message)
+        };
+        if artifact_ids.len() > 32 {
+            return Err(Error::invalid("thread.send supports at most 32 artifacts"));
         }
-        self.host()?.authorize_dispatch(scope_id, mode).await?;
-        let snapshot = self.storage.snapshot().await?;
-        for artifact_id in &artifact_ids {
-            let manifest: ArtifactManifest = snapshot
-                .record(&artifact_key(artifact_id))
-                .await?
-                .filter(|manifest: &ArtifactManifest| manifest.id == *artifact_id)
-                .ok_or(Error::Missing("artifact"))?;
-            if manifest.files.is_empty() {
-                return Err(Error::Missing("artifact files"));
+        if !artifact_ids.is_empty() {
+            let snapshot = self.storage.snapshot().await?;
+            for artifact_id in &artifact_ids {
+                let manifest: ArtifactManifest = snapshot
+                    .record(&artifact_key(artifact_id))
+                    .await?
+                    .filter(|manifest: &ArtifactManifest| manifest.id == *artifact_id)
+                    .ok_or(Error::Missing("artifact"))?;
+                if manifest.files.is_empty() {
+                    return Err(Error::Missing("artifact files"));
+                }
             }
         }
-        signal_thread(output, scope_id, message);
+        signal_thread(output, id, text);
         if let Some(dispatch) = output.dispatch.as_mut() {
+            dispatch.kind = kind;
             dispatch.artifacts = artifact_ids;
+            dispatch.notify_on_settle = notify_on_settle.unwrap_or(false);
         }
-        Ok(json!({ "scope_id": hex::encode(scope_id.0), "status": "queued" }))
+        Ok(json!({
+            "id": hex::encode(id.0),
+            "status": "queued",
+            "after_turn": after_turn,
+        }))
     }
+
+    async fn wait(
+        &self,
+        effect: EffectId,
+        arguments: Value,
+        output: &mut ToolEffectOutput,
+    ) -> Result<Value> {
+        let Wait {
+            id,
+            timeout_seconds,
+            after_turn,
+        } = args(arguments)?;
+        let timeout_seconds = timeout_seconds.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECONDS);
+        if timeout_seconds > MAX_WAIT_TIMEOUT_SECONDS {
+            return Err(Error::invalid("timeout_seconds must be between 0 and 600"));
+        }
+        match self
+            .host()?
+            .wait(id, Duration::from_secs(timeout_seconds), after_turn)
+            .await?
+        {
+            ThreadWait::Settled { completed_turn } => Ok(json!({
+                "turn_done": true,
+                "settled": true,
+                "completed_turn": completed_turn,
+            })),
+            ThreadWait::EndTurn => {
+                let watch_id = effect_resource_id("wait", effect);
+                let record = WatchRecord::new(
+                    watch_id.clone(),
+                    WatchTrigger::ThreadSettled {
+                        target: id,
+                        after_turn,
+                    },
+                    format!("Wait for thread {}", hex::encode(id.0)),
+                );
+                output.watches.push(WatchDirective::Register(record));
+                output.wait = Some(ToolWait::Dormant);
+                Ok(json!({
+                    "next": "end_turn",
+                    "watching": true,
+                    "watch_id": watch_id,
+                }))
+            }
+        }
+    }
+
+    async fn rebind(
+        &self,
+        scope: ScopeId,
+        mode: Mode,
+        arguments: Value,
+        output: &mut ToolEffectOutput,
+    ) -> Result<Value> {
+        let Rebind {
+            id,
+            target,
+            handoff,
+            ..
+        } = args(arguments)?;
+        let thread = id.unwrap_or(scope);
+        let host = self.host()?;
+        match target {
+            RebindTarget::Profile { profile } => {
+                if thread != scope {
+                    return Err(Error::Denied(
+                        "a thread can rebind only its own driver profile".into(),
+                    ));
+                }
+                let handoff = handoff.ok_or_else(|| {
+                    Error::invalid("rebind to profile requires a handoff payload")
+                })?;
+                handoff.validate().map_err(Error::invalid)?;
+                let binding: DriverBinding = host.prepare_handoff(mode, profile, &handoff).await?;
+                let result = json!({"binding":binding,"status":"queued_after_turn"});
+                output.thread_change = Some(ThreadChange::Driver { binding, handoff });
+                Ok(result)
+            }
+            RebindTarget::Workspace { workspace_id }
+            | RebindTarget::Worktree { workspace_id, .. } => {
+                host.authorize_move(mode, thread, &workspace_id).await?;
+                let result = json!({"workspace_id":workspace_id,"status":"queued_after_turn"});
+                output.thread_change = Some(ThreadChange::Workspace { workspace_id });
+                Ok(result)
+            }
+            RebindTarget::Host { .. } => Err(Error::Denied(
+                "cross-host thread rebind requires an active remote execution peer".into(),
+            )),
+        }
+    }
+}
+
+fn validate_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() || title.len() > 512 {
+        return Err(Error::invalid(
+            "thread spawn requires a title at most 512 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn child_audience(audience: Option<Audience>) -> Result<Audience> {
+    let audience = audience.unwrap_or(Audience::Explorer);
+    if audience == Audience::Root {
+        return Err(Error::Denied(
+            "child threads cannot have root audience".to_owned(),
+        ));
+    }
+    Ok(audience)
 }
 
 pub(crate) fn signal_thread(output: &mut ToolEffectOutput, target: ScopeId, text: String) {
@@ -474,7 +782,7 @@ pub(crate) fn signal_thread(output: &mut ToolEffectOutput, target: ScopeId, text
         handoff: None,
         artifacts: Vec::new(),
         action: ThreadDispatchAction::Message,
-        kind: octoii_core::agent::ThreadDispatchKind::Message,
+        kind: ThreadDispatchKind::Message,
         notify_on_settle: false,
     });
 }
@@ -488,13 +796,12 @@ pub(crate) fn register(
     if host.is_some() {
         operations.extend([
             Operation::List,
-            Operation::Send,
             Operation::Search,
-            Operation::Move,
-            Operation::Fork,
-            Operation::MergeBack,
+            Operation::Spawn,
+            Operation::Send,
             Operation::Wait,
             Operation::Cancel,
+            Operation::Rebind,
             Operation::Profiles,
         ]);
     }

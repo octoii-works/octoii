@@ -24,7 +24,7 @@ Thread-targeted mutations enforce `target.mode <= caller.mode` in the policy's a
 
 Prefer the Harness's native tool when the bound adapter can intercept and normalize its interaction. Keep native questions, approvals, step lists and lightweight same-model exploration subagents on the Harness path. Project them automatically into Octara. Questions and approvals that require a user decision resolve through the host-owned `SecuritySurface`. Keep one tool route and one projected interaction for each capability. The [adapter contract](HARNESS.md#native-interaction-projection) defines projection and response ownership.
 
-Guide external agents to `octoii_execute` for Octoii capabilities outside the Harness's native scope. These include dispatch across drivers, accounts or hosts, threads with isolated Git worktrees, shared E2EE `Memory` and scratchpads, durable schedules and webhooks, native views and `render_html`, and centrally managed external MCP tools. Route out-of-band secret requests through the direct `octoii_request_secret` intent. Apply ordinary `ToolAccess` checks to each platform operation.
+Guide external agents to `octoii_execute` for Octoii capabilities outside the Harness's native scope. These include dispatch across drivers, accounts or hosts, threads with isolated Git worktrees, shared E2EE `Memory` and scratchpads, durable schedules and webhooks, native views (`view.open` with `scene` / `html` payloads), and centrally managed external MCP tools. Route out-of-band secret requests through the direct `octoii_request_secret` intent. Apply ordinary `ToolAccess` checks to each platform operation.
 
 ### Per-call approval and progress
 
@@ -64,15 +64,15 @@ The `state` global is `undefined` unless supplied by the native invocation or a 
 
 ## Mutations and asynchronous settlement
 
-Every effectful `Platform` tool accepts an optional `idempotency_key`. This includes `thread.delegate`, `thread.send`, `forge.pr_create`, `issues.create`, `schedule.create` and `ssh.exec`. In Siphon, atomically reserve `(caller_thread_id, tool_name, key)` with the canonical input digest and persist the receipt. For external work, reserve the key with its durable execution intent before dispatch, then record the outcome. After authorization, a retry with identical input returns the stored receipt as-is, including an in-flight or `Unknown` receipt when applicable. Reusing a key with changed input fails. Resolve uncertain effects through reconciliation without automatic re-dispatch.
+Every effectful `Platform` tool accepts an optional `idempotency_key`. This includes `thread.spawn`, `thread.send`, `forge.pr_create`, `issues.create`, `schedule.create` and `ssh.exec`. In Siphon, atomically reserve `(caller_thread_id, tool_name, key)` with the canonical input digest and persist the receipt. For external work, reserve the key with its durable execution intent before dispatch, then record the outcome. After authorization, a retry with identical input returns the stored receipt as-is, including an in-flight or `Unknown` receipt when applicable. Reusing a key with changed input fails. Resolve uncertain effects through reconciliation without automatic re-dispatch.
 
 `turn_done` means the current turn has ended. `settled` means its tracked child dispatches and watches have finished and no associated wake-up remains. `has_pending_wakeup()` reports outstanding completion or alarm work so an idle runtime can resume when that work becomes runnable. A permanent schedule can settle its registration turn and wake a new turn per occurrence.
 
-`thread.delegate`, `forge.pr_watch` and `schedule.create` default to `notify_on_settle: true`. Subscribe to durable completion or timer events and wake the caller once for the relevant settlement. `thread.wait` uses an event subscription and waits at most **45 seconds**. On timeout return `{ "next": "end_turn" }`. Yield the turn and let the durable wake-up resume it. Polling and repeated waits that keep an MCP request open are forbidden.
+`thread.spawn`, `forge.pr_watch` and `schedule.create` default to `notify_on_settle: true`. Subscribe to durable completion or timer events and wake the caller once for the relevant settlement. `thread.send` returns `{ id, status: "queued", after_turn }` so callers can eliminate races when waiting. `thread.wait({ id, timeout_seconds?, after_turn? })` supports waiting on any authorized thread via event subscription, defaulting to **120 seconds** (`0..=600`, where `0` immediately arms a non-blocking subscription). On timeout (or `0`), it atomically registers a one-shot durable `WatchTrigger::ThreadSettled` watch on the caller thread and returns `{ "next": "end_turn", "watching": true, "watch_id": "..." }`. Yield the turn and let the durable wake-up resume it. Polling and repeated waits that keep an MCP request open are forbidden.
 
 ## Secret references
 
-`secret.list_refs` returns vault labels with opaque descriptor IDs. Use the label in `secret.request`, the direct intent exposed as `octoii_request_secret` for external MCP. The request names an existing vault key, a purpose, and the exact configured HTTPS MCP consumer shown in the tool description returned by `search()`, such as `example.publish @ https://example.com/mcp`. The host-owned `SecuritySurface` presents those details and requires device authentication for approval. Save new values through the protected **Save credential** form before requesting their use.
+`secret.list` returns vault labels with opaque descriptor IDs. Use the label in `secret.request` (with `mode: "authorize_existing" | "collect_new"`), the direct intent exposed as `octoii_request_secret` for external MCP. The request names an existing vault key, a purpose, and the exact configured HTTPS MCP consumer shown in the tool description returned by `search()`, such as `example.publish @ https://example.com/mcp`. The host-owned `SecuritySurface` presents those details and requires device authentication for approval. Save new values through the protected **Save credential** form before requesting their use.
 
 The approved result contains `secret_ref` and `expires_ms`. Pass the reference in the consumer's declared `octoii_secret_ref` input and the same purpose in `octoii_secret_purpose`. The reference is valid for one call within five minutes on the issuing node, scoped to the thread, bound Harness instance, purpose, and exact tool and HTTPS endpoint. The credential is placed in a sensitive Authorization header for that MCP session. The host strips the reference and purpose from the call arguments, disables redirects and retries, and returns only the operation's settlement. The value stays out of QuickJS, model context, logs, Inspect and repro artifacts. Credential consumers use HTTPS MCP endpoints without URL user info, query strings, or fragments. Other destinations and credential-file delivery require separate host integrations.
 
@@ -82,13 +82,13 @@ The kernel owns exactly seven syscall families. This table defines the agent-fac
 
 | Family | Verbs | Kernel authority |
 | --- | --- | --- |
-| `thread` | `list`, `read`, `send`, `search`, `delegate`, `handoff`, `migrate`, `move`, `fork`, `merge_back`, `wait`, `cancel`, `ask`, `profiles`, `submit_output` | Full-text search of authorized histories, [Handoff](HARNESS.md#handoff), in-place migration and durable outputs. `thread.ask` suspends the caller with a typed `Choice` interaction (prompt, optional structured `options`, `multi_select`, `allow_custom`) and raises `Needs You` in the unified Action Dock. `thread.profiles` lists available `HarnessInstance` records, capabilities and `QuotaLedger` rate-limit health. |
-| `memory` | `read`, `search`, `write`, `edit` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. |
-| `view` | `list`, `read`, `open`, `update`, `close`, `render_scene`, `render_html`, `send_to_user` | Durable canvas and non-blocking presentation for Diff, File, Scene, inline HTML and Plan. |
-| `artifact` | `create`, `read`, `edit`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. |
-| `schedule` | `list`, `read`, `create`, `update`, `delete` | `once`, `cron`, `heartbeat`, `watch` and `webhook` triggers. Verify webhook signatures and deduplicate deliveries. |
-| `secret` | `request`, `list_refs` | Host-owned `SecuritySurface` and the zero-plaintext agent boundary. |
-| `workspace` | `list`, `read`, `create`, `update`, `delete`, `clone`, `hosts`, `relocate`, `migrate`, `worktree`, `diff`, `checkpoint` | Project registration, host bindings, checkout migration and Git operations. |
+| `thread` | `list`, `read`, `search`, `spawn`, `send`, `wait`, `cancel`, `rebind`, `ask`, `submit_output`, `profiles` | Unified primary key `id`. `spawn` (`subagent \| fork \| group_member`) creates lineage-tracked threads. `send` carries messages, `artifact_ids`, or `include_output_from` merge-back and returns `after_turn`. `wait` waits up to 600s (default 120s) on any authorized thread and arms a durable `ThreadSettled` watch on timeout. `rebind` switches profile, workspace, worktree or host in place after turn settlement. `ask` raises structured `Choice` in the Action Dock. `profiles` lists `HarnessInstance` health. |
+| `memory` | `list`, `read`, `search`, `write`, `edit`, `delete` | Long-term `Memory` Scope and transactional shared scratchpads selected by `scope: global \| project \| thread`. Symmetric with `fs.write`/`fs.edit` with CAS `expected_rev`. |
+| `artifact` | `list`, `read`, `create`, `update` | Revisioned manifests and immutable FastCDC content addressed by `BlobCap`. Atomic `update` supports text `edits`, file additions/replacements and removals in one revision bump. |
+| `view` | `list`, `read`, `open`, `update`, `close`, `send_to_user` | Durable canvas and non-blocking presentation. `open` accepts typed `file`, `diff`, `artifact`, `plan`, `scene` (`octara.scene/2`) or `html` payloads; `send_to_user` emits immediate in-turn Markdown cards. |
+| `schedule` | `list`, `read`, `create`, `update`, `delete` | Six pure kernel triggers: `once`, `interval`, `cron`, `webhook`, `thread` (`WatchTrigger::ThreadSettled`) and `external` (generic extension events). |
+| `secret` | `list`, `request` | Host-owned `SecuritySurface` and the zero-plaintext agent boundary (`mode: authorize_existing \| collect_new`). |
+| `workspace` | `list`, `read`, `create`, `update`, `delete`, `clone`, `hosts`, `relocate`, `worktree`, `git` | Project registration, host bindings, local or cross-host `relocate` (`target_host` + `carry_dirty`), `worktree` and typed `git` (`diff \| checkpoint`). |
 
 Authorize `thread.search` under `thread:read` for each searched thread. `memory:read` authorizes memory and permitted scratchpads, including thread-scoped scratchpads. It confers no transcript access. `thread:read` confers no memory access. Filter both queries and returned records by their respective grants.
 
@@ -99,11 +99,11 @@ M4A commits artifact IDs and their source thread with `thread.send`. Native atta
 
 ### Scoped memory and artifact edits
 
-`memory.edit`, `artifact.edit` and `artifact.update` operate on records in Siphon E2EE scopes. External Harnesses can use these operations through the authorized platform surface. `fs.edit` is a `NativeDefault` tool and is disabled for external Harnesses by default. The scoped operations have no filesystem-edit dependency.
+`memory.edit` and `artifact.update` operate on records in Siphon E2EE scopes. External Harnesses can use these operations through the authorized platform surface. `fs.edit` is a `NativeDefault` tool and is disabled for external Harnesses by default. The scoped operations have no filesystem-edit dependency.
 
 `memory.edit` supports targeted `replace`, `append` and `patch` operations without resending the full record. When `expected_rev` is supplied, compare it with the live revision in the write transaction. On conflict, return the current revision to the authorized caller without changing the record. Without `expected_rev`, apply the operation to the current record in the same transaction. Each successful edit advances the revision.
 
-`artifact.edit` replaces part of a text file in an artifact. `artifact.update` adds, removes or replaces files. Prepare new immutable FastCDC `BlobCap` values for changed content and retain existing capabilities for unchanged files. Publish the new entries, increment `revision` on the logical manifest `a/<artifact_id>`, and emit `ThreadEvent::ArtifactUpdated` in one atomic commit after the referenced blobs are durable. Views open on that artifact automatically refresh from the committed manifest revision, and inline `:::artifact{id="..."}` / `octoii-artifact://<id>` references animate live updates via ephemeral `LiveEvent` hints without adding a separate document entity.
+`artifact.update` atomically applies text `edits`, file additions/replacements (`files`, `local_files`), file removals (`remove`), and title changes in a single revision bump. Prepare new immutable FastCDC `BlobCap` values for changed content and retain existing capabilities for unchanged files. Publish the new entries, increment `revision` on the logical manifest `a/<artifact_id>`, and emit `ThreadEvent::ArtifactUpdated` in one atomic commit after the referenced blobs are durable. Views open on that artifact automatically refresh from the committed manifest revision, and inline `:::artifact{id="..."}` / `octoii-artifact://<id>` references animate live updates via ephemeral `LiveEvent` hints without adding a separate document entity.
 
 ### Workspace lifecycle
 
@@ -115,12 +115,11 @@ Workspace references are opaque `workspace_id` values. `Catalog/w/<workspace_id>
 
 | Operation | Effect |
 | --- | --- |
-| `workspace.relocate({ id, new_path, move_files? })` | Attach the current host binding to a new local path. Verify checkout identity and atomically update that binding after any explicitly requested filesystem move completes. An affected external session is marked `NeedsHandoff { reason: WorkspaceRelocated }`. |
-| `workspace.migrate({ id, target_host, target_path, carry_dirty? })` | Stage a Git checkout on the authorized host using `git bundle` and, if selected, a diff patch for uncommitted changes. Whole-directory copies, including `target/` and `node_modules/`, are excluded from this operation. After verification, fence the commit that attaches the target `HostCheckout` under the existing `workspace_id`. Retain the source. |
+| `workspace.relocate({ id, new_path, move_files?, target_host?, carry_dirty? })` | Attach a host binding to a new local path or stage a Git checkout on an authorized `target_host` using `git bundle` and optional dirty patch. Verifies checkout identity before updating the binding. An affected external session is marked `NeedsHandoff { reason: WorkspaceRelocated }`. |
 
-`workspace.worktree` accepts `status`, `list`, `create`, `handoff` and `remove` for Git worktrees. `workspace.diff` reads the scoped change set. `workspace.checkpoint` records Git checkpoints asynchronously through hidden refs. Worktree operations and Git checkpoints require a Git-backed project.
+`workspace.worktree` accepts `status`, `list`, `create`, `handoff` and `remove` for Git worktrees. `workspace.git` accepts typed `action: "diff"` (reads the scoped change set) and `action: "checkpoint"` (records Git checkpoints asynchronously through hidden refs). Worktree operations and Git checkpoints require a Git-backed project.
 
-M4A registers local projects and supports configuration changes, cloning, registration-only deletion and verified local relocation. A plain folder can relocate through `move_files: true`, which verifies its directory identity after moving it. Managed Git worktrees support status, listing, creation and removal of clean worktrees. Removing a worktree leaves its branch in place. Workspace migration to another host, worktree handoff and relocation of a workspace with an attached external session require M5 executor coordination.
+M4A registers local projects and supports configuration changes, cloning, registration-only deletion and verified local relocation. A plain folder can relocate through `move_files: true`, which verifies its directory identity after moving it. Managed Git worktrees support status, listing, creation and removal of clean worktrees. Removing a worktree leaves its branch in place. Cross-host relocation (`target_host`), worktree handoff and relocation of a workspace with an attached external session require M5 executor coordination.
 
 ### Thread migration
 
@@ -129,13 +128,11 @@ Same-task moves keep the `Thread` Scope, history and cursor. Record an audit eve
 | Operation | Effect |
 | --- | --- |
 | `workspace.worktree({ action: "handoff", thread_id, branch, base_ref, carry_dirty? })` | Switch the Thread to a worktree or branch of the same repository. |
-| `thread.migrate({ id, target_host, target_profile?, transfer_git_state?, carry_dirty? })` | Move the executor to another authorized host. `OctoiiNative` uses Siphon lease handoff. External Harnesses bind the replacement provider handle in the same Thread. With `transfer_git_state`, prepare Git state through a bundle and optional dirty patch before switching. |
-| `thread.move({ id, target_workspace_id })` | Change Workspace affiliation and use the destination project's `Grants` for subsequent operations. |
-| `thread.handoff({ target_profile, handoff })` | Change driver or account in the current Thread using an authorized `Handoff` payload. |
-| `thread.fork({ from_seq? })` | Start a separate Thread for parallel exploration at the given cursor or the current committed cursor. |
-| `thread.merge_back({ source_id, target_id })` | Bring the fork's selected result and references back to the target with an audit event. Preserve both histories. |
+| `thread.rebind({ id?, target: { kind: "profile" \| "workspace" \| "worktree" \| "host", ... }, handoff?, carry_dirty? })` | Rebind the Thread's driver profile, Workspace affiliation (recomputing `Grants`), worktree, or execution host in place after the current turn settles. |
+| `thread.spawn({ kind: "fork", from_seq? })` | Start a separate Thread for parallel exploration at the given cursor or the current committed cursor. |
+| `thread.send({ id, include_output_from, message?, artifact_ids? })` | Bring a fork's structured output and references back to the target thread with a `PeerExchange` audit event. Preserve both histories. |
 
-M4A applies `thread.move` to the calling thread and an authorized local project after the current turn settles. The following turn uses the destination's grants. `thread.merge_back` sends the fork's latest stored structured output. Cross-host `thread.migrate` and transfer of Git state require M5.
+M4A applies `thread.rebind` to the calling thread for local `workspace` and `profile` targets after the current turn settles. `thread.send` with `include_output_from` sends the fork's latest stored structured output. Cross-host `rebind` (`kind: "host"`) and transfer of Git state require M5.
 
 ### Dirty worktrees
 
@@ -188,4 +185,4 @@ Verify signed built-in packages with `octara-release` before activation. A verif
 
 ### Declarative scene views
 
-Agents and L0/L1 extensions should prefer `view.render_scene` with an `octara::declarative::ScenePacket` (`octara.scene/2`). Validate packet bounds, declared bindings and `view:write` before the host lowers it to `FrameScene` for native Metal presentation. Reserve `octara-webview` for browsing, `preview` and heavy JavaScript charts. Apply host content restrictions to `view.render_html`. Authorized blocking questions use `thread.ask`. Keep executable UI code, native plug-ins and all drawing or styling of `SecuritySurface` under host ownership.
+Agents and L0/L1 extensions should prefer `view.open` with a `scene` payload (`octara::declarative::ScenePacket`, `octara.scene/2`). Validate packet bounds, declared bindings and `view:write` before the host lowers it to `FrameScene` for native Metal presentation. Reserve `octara-webview` for browsing, `preview` and heavy JavaScript charts. Apply host content restrictions to `view.open` `html` payloads. Authorized blocking questions use `thread.ask`. Keep executable UI code, native plug-ins and all drawing or styling of `SecuritySurface` under host ownership.

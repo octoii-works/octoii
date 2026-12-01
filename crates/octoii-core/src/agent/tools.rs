@@ -728,11 +728,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             if output.is_error
                 || !matches!(
                     tool_name.as_str(),
-                    "thread.send"
-                        | "thread.delegate"
-                        | "thread.fork"
-                        | "thread.merge_back"
-                        | "thread.cancel"
+                    "thread.send" | "thread.spawn" | "thread.cancel"
                 )
                 || input.mode != self.meta.mode
                 || self.meta.mode == crate::permissions::Mode::Plan
@@ -746,7 +742,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             }
             let peer_id = hex::encode(dispatch.target.0);
             if dispatch.notify_on_settle
-                && matches!(tool_name.as_str(), "thread.delegate" | "thread.fork")
+                && matches!(tool_name.as_str(), "thread.spawn" | "thread.send")
             {
                 self.state.child_dispatches.insert(peer_id.clone());
             }
@@ -796,10 +792,10 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         if let Some(change) = output.thread_change {
             let valid = match &change {
                 ThreadChange::Driver { handoff, .. } => {
-                    tool_name == "thread.handoff" && handoff.validate().is_ok()
+                    tool_name == "thread.rebind" && handoff.validate().is_ok()
                 }
                 ThreadChange::Workspace { workspace_id } => {
-                    tool_name == "thread.move" && !workspace_id.is_empty()
+                    tool_name == "thread.rebind" && !workspace_id.is_empty()
                 }
             };
             if !valid

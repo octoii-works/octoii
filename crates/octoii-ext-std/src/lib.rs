@@ -391,9 +391,9 @@ mod tests {
         publish(initial, 1_000).await;
         tools.blobs.release_published_blobs();
 
-        let edit = json!({"id":initial.id,"path":"notes.txt","expected_rev":1,"operation":{"kind":"replace","old":"prior","new":"current"}});
+        let edit = json!({"id":initial.id,"expected_rev":1,"edits":[{"path":"notes.txt","operation":{"kind":"replace","old":"prior","new":"current"}}]});
         let updated = tools
-            .run(EffectId([11; 16]), invoke("artifact.edit", edit.clone()))
+            .run(EffectId([11; 16]), invoke("artifact.update", edit.clone()))
             .await;
         let [
             ArtifactMutation::Update {
@@ -418,7 +418,7 @@ mod tests {
         publish(next, 1_001).await;
 
         let conflict = tools
-            .run(EffectId([12; 16]), invoke("artifact.edit", edit))
+            .run(EffectId([12; 16]), invoke("artifact.update", edit))
             .await;
         assert!(conflict.is_error);
         assert_eq!(conflict.result["current_rev"], 2);
@@ -801,8 +801,8 @@ mod tests {
                 ("shell.terminal", json!({"action":"open"})),
                 ("schedule.delete", json!({"id":"watch"})),
                 (
-                    "thread.delegate",
-                    json!({"title":"child", "handoff":{"narrative":"go"}}),
+                    "thread.spawn",
+                    json!({"kind":"subagent", "title":"child", "handoff":{"narrative":"go"}}),
                 ),
                 ("thread.ask", json!({"prompt":"proceed?"})),
                 ("artifact.create", json!({"title":"example"})),
@@ -814,7 +814,7 @@ mod tests {
                 ),
                 (
                     "thread.send",
-                    json!({ "scope_id":hex::encode([0;16]), "message":"text"}),
+                    json!({ "id":hex::encode([0;16]), "message":"text"}),
                 ),
             ] {
                 let mut input = test_input(Audience::Explorer, name, arguments);

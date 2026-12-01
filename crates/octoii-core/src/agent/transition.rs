@@ -186,6 +186,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                         .await?;
                     self.wake(seq).await?;
                 }
+                self.trigger_thread_settled(settlement.child, settlement.completed_turn)
+                    .await?;
             }
             _ => {}
         }

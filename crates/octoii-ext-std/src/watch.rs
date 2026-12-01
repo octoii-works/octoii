@@ -12,6 +12,7 @@ use octoii_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
+use siphon_store::ScopeId;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
@@ -258,20 +259,22 @@ enum Trigger {
         after_seconds: Option<u64>,
         until: Option<String>,
     },
-    Heartbeat {
+    Interval {
         every_seconds: NonZeroU64,
     },
     Cron {
         time: String,
         time_zone: String,
     },
-    Watch {
-        repository: String,
-        pull_request: NonZeroU64,
-        head: String,
-        check_run: Option<String>,
-    },
     Webhook {
+        filter: Value,
+    },
+    Thread {
+        #[serde(with = "octoii_core::schema::scope_id")]
+        id: ScopeId,
+        after_turn: Option<u64>,
+    },
+    External {
         filter: Value,
     },
 }
@@ -302,13 +305,13 @@ impl Trigger {
                 .ok_or_else(|| Error::invalid("schedule requires a future deadline"))?;
                 Ok(WatchTrigger::Timer { at })
             }
-            Self::Heartbeat { every_seconds } => {
+            Self::Interval { every_seconds } => {
                 let every_ms = every_seconds
                     .checked_mul(NonZeroU64::new(1_000).unwrap())
-                    .ok_or_else(|| Error::invalid("heartbeat period is out of range"))?;
+                    .ok_or_else(|| Error::invalid("interval period is out of range"))?;
                 let at = now
                     .checked_add(every_ms.get())
-                    .ok_or_else(|| Error::invalid("heartbeat deadline is out of range"))?;
+                    .ok_or_else(|| Error::invalid("interval deadline is out of range"))?;
                 Ok(WatchTrigger::Interval { at, every_ms })
             }
             Self::Cron { time, time_zone } => {
@@ -316,28 +319,24 @@ impl Trigger {
                 WatchTrigger::daily(time, time_zone, now)
                     .ok_or_else(|| Error::invalid("invalid daily schedule or time zone"))
             }
-            Self::Watch {
-                repository,
-                pull_request,
-                head,
-                check_run,
-            } => {
-                if !valid_repository(&repository) || head.trim().is_empty() {
-                    return Err(Error::invalid(
-                        "GitHub watch requires owner/repo, a PR number and a head",
-                    ));
-                }
-                Ok(WatchTrigger::External {
-                    filter: json!({ "type": "github_pr", "repository": repository, "pull_request": pull_request, "head": head, "check_run": check_run }),
-                })
-            }
             Self::Webhook { filter } => WatchTrigger::webhook(filter)
                 .ok_or_else(|| Error::invalid("webhook filter requires an object")),
+            Self::Thread { id, after_turn } => Ok(WatchTrigger::ThreadSettled {
+                target: id,
+                after_turn,
+            }),
+            Self::External { filter } => {
+                if !filter.is_object() {
+                    return Err(Error::invalid("external trigger filter requires an object"));
+                }
+                Ok(WatchTrigger::External { filter })
+            }
         }
     }
 }
 
 fn trigger_schema() -> Value {
+    let thread_id = json!({"type":"string","pattern":"^[a-fA-F0-9]{32}$"});
     variants(vec![
         tagged(
             "kind",
@@ -347,7 +346,7 @@ fn trigger_schema() -> Value {
         ),
         tagged(
             "kind",
-            "heartbeat",
+            "interval",
             json!({"every_seconds":{"type":"integer","minimum":1}}),
             &["every_seconds"],
         ),
@@ -359,13 +358,19 @@ fn trigger_schema() -> Value {
         ),
         tagged(
             "kind",
-            "watch",
-            json!({"repository":text(),"pull_request":{"type":"integer","minimum":1},"head":text(),"check_run":text()}),
-            &["repository", "pull_request", "head"],
+            "webhook",
+            json!({"filter":{"type":"object"}}),
+            &["filter"],
         ),
         tagged(
             "kind",
-            "webhook",
+            "thread",
+            json!({"id":thread_id,"after_turn":integer()}),
+            &["id"],
+        ),
+        tagged(
+            "kind",
+            "external",
             json!({"filter":{"type":"object"}}),
             &["filter"],
         ),
@@ -379,19 +384,6 @@ fn validate_label(value: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn valid_repository(repository: &str) -> bool {
-    repository.split_once('/').is_some_and(|(owner, name)| {
-        [owner, name].into_iter().all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        })
-    })
 }
 
 #[cfg(test)]
