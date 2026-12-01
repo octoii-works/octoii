@@ -16,7 +16,7 @@ use crate::{
     App,
     bridge::thread_title_text,
     design::{
-        tokens::{COMPOSER_BG, CONTROL_SM, HEADER_HEIGHT},
+        tokens::{CONTROL_SM, HEADER_HEIGHT},
         workbench::ActionGlyph,
     },
 };
@@ -186,7 +186,7 @@ fn search(b: &mut BuildCx<'_>, query: Signal<String>) -> El {
         .build(b)
         .test_id("sidebar-toolbar")
         .border(0.0)
-        .bg(COMPOSER_BG)
+        .bg(ColorToken::SurfaceElevated)
         .rounded_md()
         .px_2()
         .focus_within(|style| style.bg(ColorToken::SurfaceElevated).ring(0.0))

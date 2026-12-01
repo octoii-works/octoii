@@ -18,7 +18,7 @@ use octoii_ui_core::{
         controls::frameless_input,
         popups::{ContextMenuAction, attach_context_menu, picker_option, style_popover_panel},
         surface::ghost_trigger,
-        tokens::{DIFF_ADD_BG, DIFF_DEL_BG, HAIRLINE, SUB_TOOLBAR_HEIGHT},
+        tokens::SUB_TOOLBAR_HEIGHT,
         workbench::{diff_counts, telemetry},
     },
     theme::ThemeSettings,
@@ -1292,7 +1292,7 @@ fn diff_split_row(old: El, new: El) -> El {
     row()
         .min_w(0)
         .child(old.grow(1.).basis(0))
-        .child(el().w(1).bg(HAIRLINE))
+        .child(el().w(1).bg(ColorToken::BorderSubtle))
         .child(new.grow(1.).basis(0))
 }
 
@@ -1418,8 +1418,8 @@ fn diff_line(
         ),
     );
     let body = match line.kind {
-        DiffLineKind::Added => body.bg(DIFF_ADD_BG),
-        DiffLineKind::Removed => body.bg(DIFF_DEL_BG),
+        DiffLineKind::Added => body.bg(ColorToken::Success.alpha(0.12)),
+        DiffLineKind::Removed => body.bg(ColorToken::Danger.alpha(0.12)),
         _ => body,
     };
     let source = source_code(painted, theme).text_color(ColorToken::Text);

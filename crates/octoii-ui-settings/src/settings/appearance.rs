@@ -6,7 +6,7 @@ use octoii_ui_core::{
     App,
     design::controls::{frameless_input, segmented_control, setting_row},
     theme::{
-        AppearanceMode, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings,
+        AppearanceMode, InterfaceStyle, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings,
         TranscriptDensity,
     },
 };
@@ -34,16 +34,35 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
             )
             .into_view()
         }
-        Control::WindowTransparency => {
+        Control::InterfaceStyle => {
             let value = b.binding(
-                move |r| r.get(preferences.window_transparency()),
+                move |r| r.get(preferences.interface_style()),
+                move |w, style| {
+                    w.set_if_changed(preferences.interface_style(), style);
+                },
+            );
+            segmented_control(
+                b,
+                "appearance-interface-style",
+                setting.name,
+                value,
+                [
+                    (InterfaceStyle::Glass, "Glass", "glass"),
+                    (InterfaceStyle::Classic, "Classic", "classic"),
+                ],
+            )
+            .into_view()
+        }
+        Control::GlassPanes => {
+            let value = b.binding(
+                move |r| r.get(preferences.glass_panes()),
                 move |w, enabled| {
-                    w.set_if_changed(preferences.window_transparency(), enabled);
+                    w.set_if_changed(preferences.glass_panes(), enabled);
                 },
             );
             switch(value)
                 .label(setting.name)
-                .test_id("appearance-window-transparency")
+                .test_id("appearance-glass-panes")
                 .into_view()
         }
         Control::TranscriptDensity => {

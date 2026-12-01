@@ -17,7 +17,7 @@ use octoii_ui_core::{
     design::{
         navigation::{HistoryDirection, history_button},
         popups::style_popover_panel,
-        tokens::{HAIRLINE, HEADER_HEIGHT},
+        tokens::HEADER_HEIGHT,
     },
     state::ChromePadding,
 };
@@ -283,7 +283,7 @@ fn thread_panel(
                 .align(AlignItems::Center)
                 .gap(4)
                 .border_b(1.0)
-                .border_color(HAIRLINE)
+                .border_color(ColorToken::BorderSubtle)
                 .style_with(move |r, style| {
                     let chrome = r.get(toolbar_edges);
                     style

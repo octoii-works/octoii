@@ -24,7 +24,7 @@ use crate::{
         keyed_by,
         popups::{ContextMenuAction, attach_context_menu},
     },
-    theme::{CODE_BG, TEXT_STRONG, ThemeSettings, TranscriptDensity},
+    theme::{ThemeSettings, TranscriptDensity},
 };
 
 #[derive(Clone, PartialEq)]
@@ -220,7 +220,7 @@ pub fn compute_theme(
         };
 
         let text_color: ColorValue = ColorToken::Text.into();
-        let strong_color: Option<ColorValue> = Some(TEXT_STRONG.into());
+        let strong_color: Option<ColorValue> = Some(ColorToken::Text.into());
         let h_minor = (body_size - 0.5).max(11.0);
         let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
             size: size.into(),
@@ -231,7 +231,7 @@ pub fn compute_theme(
             bottom_spacing: px(0.0),
             border_bottom: None,
         };
-        let code_surface: ColorValue = CODE_BG.into();
+        let code_surface: ColorValue = ColorToken::SurfaceElevated.into();
         let markdown = MarkdownTheme {
             block_gap: px(block_gap),
             tight_list_gap: px(4.0),
@@ -249,7 +249,7 @@ pub fn compute_theme(
                 heading(h_minor, 550, 4.0),
             ],
             inline_code: InlineCodeStyle {
-                background: Some(CODE_BG.into()),
+                background: Some(ColorToken::SurfaceElevated.into()),
                 text_color: None,
                 border_color: None,
                 radius: 3.0,

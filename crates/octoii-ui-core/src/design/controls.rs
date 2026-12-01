@@ -6,10 +6,7 @@ use octara_kit::{Segmented, button, headless::Choice, segmented};
 
 use crate::{
     App,
-    design::{
-        tokens::{NAV_ROW_HEIGHT, SEGMENT_ACTIVE_BG, SEGMENT_TRACK_BG},
-        workbench::telemetry,
-    },
+    design::{tokens::NAV_ROW_HEIGHT, workbench::telemetry},
 };
 
 /// Quiet navigation / menu row used in sidebar, settings nav, and popovers.
@@ -158,14 +155,14 @@ pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         .style_track(|style| {
             style
                 .border(0.0)
-                .bg(SEGMENT_TRACK_BG)
+                .bg(ColorToken::SurfaceElevated)
                 .rounded_md()
                 .p(2.0)
                 .gap(2.0)
         })
         .style_indicator(|style| {
             style
-                .bg(SEGMENT_ACTIVE_BG)
+                .bg(ColorToken::SurfaceSelected)
                 .shadow(Shadows::None)
                 .rounded_sm()
         })

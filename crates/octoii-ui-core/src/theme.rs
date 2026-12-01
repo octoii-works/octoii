@@ -13,16 +13,6 @@ pub const MIN_FONT_SIZE: u16 = 8;
 pub const MAX_FONT_SIZE: u16 = 32;
 const DEFAULT_UI_FONT_SIZE: u16 = 16;
 
-pub const COMPOSER_BG: ColorToken = ColorToken::custom("composer-bg");
-pub const USER_BUBBLE_BG: ColorToken = ColorToken::custom("user-bubble-bg");
-pub const CODE_BG: ColorToken = ColorToken::custom("code-bg");
-pub const SEGMENT_TRACK_BG: ColorToken = ColorToken::custom("segment-track-bg");
-pub const SEGMENT_ACTIVE_BG: ColorToken = ColorToken::custom("segment-active-bg");
-pub const HAIRLINE: ColorToken = ColorToken::custom("hairline");
-pub const DIFF_ADD_BG: ColorToken = ColorToken::custom("diff-add-bg");
-pub const DIFF_DEL_BG: ColorToken = ColorToken::custom("diff-del-bg");
-pub const TEXT_STRONG: ColorToken = ColorToken::custom("text-strong");
-
 pub const READING_WIDTH: ContainerWidthToken = ContainerWidthToken::Xl2;
 
 const THEME_SCALE_TOKENS: [FontSizeToken; 6] = [
@@ -49,6 +39,39 @@ impl AppearanceMode {
             Self::System => system,
             Self::Light => ColorScheme::Light,
             Self::Dark => ColorScheme::Dark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceStyle {
+    Glass,
+    Classic,
+}
+
+impl Default for InterfaceStyle {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Glass
+        } else {
+            Self::Classic
+        }
+    }
+}
+
+impl InterfaceStyle {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "Glass",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub const fn window_material(self) -> WindowMaterial {
+        match self {
+            Self::Glass => WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground),
+            Self::Classic => WindowMaterial::Opaque,
         }
     }
 }
@@ -93,6 +116,8 @@ impl TranscriptDensity {
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeSettings {
     pub appearance: AppearanceMode,
+    pub interface_style: InterfaceStyle,
+    pub glass_panes: bool,
     pub ui_font: String,
     pub code_font: String,
     #[serde(deserialize_with = "deserialize_font_size")]
@@ -104,13 +129,14 @@ pub struct ThemeSettings {
     pub reduce_motion: ReduceMotion,
     pub density: TranscriptDensity,
     pub copy_on_select: bool,
-    pub window_transparency: bool,
 }
 
 impl Default for ThemeSettings {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
+            interface_style: InterfaceStyle::default(),
+            glass_panes: false,
             ui_font: String::new(),
             code_font: String::new(),
             ui_font_size: DEFAULT_UI_FONT_SIZE,
@@ -118,8 +144,7 @@ impl Default for ThemeSettings {
             code_font_size: 12,
             reduce_motion: ReduceMotion::System,
             density: TranscriptDensity::Comfortable,
-            copy_on_select: true,
-            window_transparency: false,
+            copy_on_select: false,
         }
     }
 }
@@ -132,7 +157,8 @@ impl ThemePack for ThemeSettings {
             &self.ui_font,
             &self.code_font,
             self.reduce_motion.enabled(false),
-            self.window_transparency,
+            self.interface_style,
+            self.glass_panes,
             self.density,
         )
     }
@@ -148,14 +174,16 @@ fn deserialize_font_size<'de, D: Deserializer<'de>>(input: D) -> Result<u16, D::
 
 pub fn native_theme(scheme: ColorScheme) -> Theme {
     let base = match scheme {
-        ColorScheme::Light => apply_matte_palette(
+        ColorScheme::Light => apply_palette(
             Theme::light().with_token_overlay(&LIGHT_MATTE),
             ColorScheme::Light,
+            InterfaceStyle::default(),
             false,
         ),
-        ColorScheme::Dark => apply_matte_palette(
+        ColorScheme::Dark => apply_palette(
             Theme::dark().with_token_overlay(&DARK_MATTE),
             ColorScheme::Dark,
+            InterfaceStyle::default(),
             false,
         ),
     };
@@ -163,7 +191,7 @@ pub fn native_theme(scheme: ColorScheme) -> Theme {
 }
 
 const LIGHT_MATTE: ThemeTokenOverlay = matte_materials(rgb(0xF4F4F5));
-const DARK_MATTE: ThemeTokenOverlay = matte_materials(rgb(0x1C1C20));
+const DARK_MATTE: ThemeTokenOverlay = matte_materials(rgb(0x202024));
 
 const fn matte_materials(fallback: Color) -> ThemeTokenOverlay {
     let matte = MaterialStyle {
@@ -189,8 +217,8 @@ fn apply_design_tokens(theme: Theme, density: TranscriptDensity) -> Theme {
         .radius(RadiusToken::Xs, 3.0)
         .radius(RadiusToken::Sm, 4.0)
         .radius(RadiusToken::Md, 6.0)
-        .radius(RadiusToken::Lg, 10.0)
-        .radius(RadiusToken::Xl, 14.0)
+        .radius(RadiusToken::Lg, 8.0)
+        .radius(RadiusToken::Xl, 12.0)
         .text_scale(
             FontSizeToken::Xs,
             TextScale::new(11.5, 16.0).with_tracking(0.03),
@@ -203,90 +231,108 @@ fn apply_design_tokens(theme: Theme, density: TranscriptDensity) -> Theme {
         .container(READING_WIDTH, 720.0)
 }
 
-fn apply_matte_palette(theme: Theme, scheme: ColorScheme, transparent: bool) -> Theme {
-    let diff_add = theme.get(ColorToken::Success).with_alpha(0.16);
-    let diff_del = theme.get(ColorToken::Danger).with_alpha(0.16);
+fn apply_palette(
+    theme: Theme,
+    scheme: ColorScheme,
+    interface_style: InterfaceStyle,
+    glass_panes: bool,
+) -> Theme {
+    let is_glass = interface_style == InterfaceStyle::Glass;
     match scheme {
         ColorScheme::Light => theme
             .color(
                 ColorToken::Background,
-                if transparent {
-                    rgb(0xFFFFFF).with_alpha(0.86)
+                if is_glass {
+                    rgb(0xF2F2F5).with_alpha(0.74)
+                } else {
+                    rgb(0xF2F2F5)
+                },
+            )
+            .color(
+                ColorToken::Surface,
+                if is_glass {
+                    rgb(0xFFFFFF).with_alpha(if glass_panes { 0.86 } else { 0.98 })
                 } else {
                     rgb(0xFFFFFF)
                 },
             )
-            .color(ColorToken::Surface, rgb(0xF7F7F8))
-            .color(ColorToken::SurfaceElevated, rgb(0xF4F4F5))
+            .color(
+                ColorToken::SurfaceElevated,
+                if is_glass {
+                    rgb(0xFFFFFF).with_alpha(0.72)
+                } else {
+                    rgb(0xF4F4F5)
+                },
+            )
             .color(ColorToken::SurfaceHover, rgb(0x000000).with_alpha(0.04))
-            .color(ColorToken::SurfacePressed, rgb(0x000000).with_alpha(0.08))
-            .color(ColorToken::SurfaceSelected, rgb(0x000000).with_alpha(0.06))
+            .color(ColorToken::SurfacePressed, rgb(0x000000).with_alpha(0.09))
+            .color(ColorToken::SurfaceSelected, rgb(0x000000).with_alpha(0.07))
             .color(ColorToken::Border, rgb(0x000000).with_alpha(0.08))
             .color(ColorToken::BorderSubtle, rgb(0x000000).with_alpha(0.055))
             .color(ColorToken::BorderStrong, rgb(0x000000).with_alpha(0.16))
             .color(ColorToken::Text, rgb(0x18181B))
-            .color(ColorToken::TextMuted, rgb(0x71717A))
-            .color(ColorToken::TextSubtle, rgb(0xA1A1AA))
-            .color(COMPOSER_BG, rgb(0xF4F4F5))
-            .color(USER_BUBBLE_BG, rgb(0xF4F4F5))
-            .color(CODE_BG, rgb(0xF7F7F8))
-            .color(SEGMENT_TRACK_BG, rgb(0xF4F4F5))
-            .color(SEGMENT_ACTIVE_BG, rgb(0xFFFFFF))
-            .color(HAIRLINE, rgb(0x000000).with_alpha(0.06))
-            .color(TEXT_STRONG, rgb(0x09090B))
-            .color(DIFF_ADD_BG, diff_add)
-            .color(DIFF_DEL_BG, diff_del),
+            .color(ColorToken::TextMuted, rgb(0x6E6E77))
+            .color(ColorToken::TextSubtle, rgb(0xA1A1AA)),
         ColorScheme::Dark => theme
             .color(
                 ColorToken::Background,
-                if transparent {
-                    rgb(0x111113).with_alpha(0.82)
+                if is_glass {
+                    rgb(0x0E0E10).with_alpha(0.72)
                 } else {
-                    rgb(0x111113)
+                    rgb(0x0E0E10)
                 },
             )
-            .color(ColorToken::Surface, rgb(0x161619))
-            .color(ColorToken::SurfaceElevated, rgb(0x1C1C20))
-            .color(ColorToken::SurfaceHover, rgb(0xFFFFFF).with_alpha(0.045))
-            .color(ColorToken::SurfacePressed, rgb(0xFFFFFF).with_alpha(0.08))
-            .color(ColorToken::SurfaceSelected, rgb(0x222227))
+            .color(
+                ColorToken::Surface,
+                if is_glass {
+                    rgb(0x17171A).with_alpha(if glass_panes { 0.84 } else { 0.98 })
+                } else {
+                    rgb(0x17171A)
+                },
+            )
+            .color(
+                ColorToken::SurfaceElevated,
+                if is_glass {
+                    rgb(0xFFFFFF).with_alpha(0.08)
+                } else {
+                    rgb(0x202024)
+                },
+            )
+            .color(ColorToken::SurfaceHover, rgb(0xFFFFFF).with_alpha(0.05))
+            .color(ColorToken::SurfacePressed, rgb(0xFFFFFF).with_alpha(0.09))
+            .color(ColorToken::SurfaceSelected, rgb(0x26262B))
             .color(ColorToken::Border, rgb(0xFFFFFF).with_alpha(0.08))
             .color(ColorToken::BorderSubtle, rgb(0xFFFFFF).with_alpha(0.055))
             .color(ColorToken::BorderStrong, rgb(0xFFFFFF).with_alpha(0.14))
-            .color(ColorToken::Text, rgb(0xE4E4E7))
-            .color(ColorToken::TextMuted, rgb(0x98989F))
-            .color(ColorToken::TextSubtle, rgb(0x63636C))
-            .color(COMPOSER_BG, rgb(0x17171A))
-            .color(USER_BUBBLE_BG, rgb(0x19191D))
-            .color(CODE_BG, rgb(0x161619))
-            .color(SEGMENT_TRACK_BG, rgb(0x17171A))
-            .color(SEGMENT_ACTIVE_BG, rgb(0x222227))
-            .color(HAIRLINE, rgb(0xFFFFFF).with_alpha(0.055))
-            .color(TEXT_STRONG, rgb(0xFAFAFA))
-            .color(DIFF_ADD_BG, diff_add)
-            .color(DIFF_DEL_BG, diff_del),
+            .color(ColorToken::Text, rgb(0xE6E6EA))
+            .color(ColorToken::TextMuted, rgb(0x8E8E96))
+            .color(ColorToken::TextSubtle, rgb(0x5C5C64)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_theme(
     scheme: ColorScheme,
     ui_size: u16,
     ui_font: &str,
     code_font: &str,
     reduced_motion: bool,
-    window_transparency: bool,
+    interface_style: InterfaceStyle,
+    glass_panes: bool,
     density: TranscriptDensity,
 ) -> Theme {
     let base = match scheme {
-        ColorScheme::Light => apply_matte_palette(
+        ColorScheme::Light => apply_palette(
             Theme::light().with_token_overlay(&LIGHT_MATTE),
             ColorScheme::Light,
-            window_transparency,
+            interface_style,
+            glass_panes,
         ),
-        ColorScheme::Dark => apply_matte_palette(
+        ColorScheme::Dark => apply_palette(
             Theme::dark().with_token_overlay(&DARK_MATTE),
             ColorScheme::Dark,
-            window_transparency,
+            interface_style,
+            glass_panes,
         ),
     };
     let mut theme = apply_design_tokens(base, density);
@@ -328,37 +374,136 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palettes_apply_ghostty_matte_tokens_and_kit_glass_resolves_to_matte() {
-        let light = native_theme(ColorScheme::Light);
-        assert_eq!(light.get(ColorToken::Background), rgb(0xFFFFFF));
-        assert_eq!(light.get(ColorToken::Surface), rgb(0xF7F7F8));
-        assert_eq!(light.get(ColorToken::SurfaceElevated), rgb(0xF4F4F5));
-        assert_eq!(light.get(ColorToken::Text), rgb(0x18181B));
-        assert_eq!(light.get(ColorToken::TextMuted), rgb(0x71717A));
-        assert_eq!(light.get(COMPOSER_BG), rgb(0xF4F4F5));
-        assert_eq!(light.get(CODE_BG), rgb(0xF7F7F8));
+    fn zero_custom_color_tokens_across_all_modes_and_schemes() {
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for interface_style in [InterfaceStyle::Glass, InterfaceStyle::Classic] {
+                for glass_panes in [false, true] {
+                    let settings = ThemeSettings {
+                        interface_style,
+                        glass_panes,
+                        ..ThemeSettings::default()
+                    };
+                    let theme = settings.theme(scheme);
+                    assert_eq!(
+                        theme.custom_color_names().count(),
+                        0,
+                        "expected zero custom tokens for {scheme:?}/{interface_style:?}/glass_panes={glass_panes}"
+                    );
+                }
+            }
+        }
+    }
 
-        let dark = native_theme(ColorScheme::Dark);
-        assert_eq!(dark.get(ColorToken::Background), rgb(0x111113));
-        assert_eq!(dark.get(ColorToken::Surface), rgb(0x161619));
-        assert_eq!(dark.get(ColorToken::SurfaceElevated), rgb(0x1C1C20));
-        assert_eq!(dark.get(ColorToken::SurfaceSelected), rgb(0x222227));
-        assert_eq!(dark.get(ColorToken::Text), rgb(0xE4E4E7));
-        assert_eq!(dark.get(ColorToken::TextMuted), rgb(0x98989F));
-        assert_eq!(dark.get(ColorToken::TextSubtle), rgb(0x63636C));
-        assert_eq!(dark.get(COMPOSER_BG), rgb(0x17171A));
-        assert_eq!(dark.get(USER_BUBBLE_BG), rgb(0x19191D));
-        assert_eq!(dark.get(CODE_BG), rgb(0x161619));
-        assert_eq!(dark.get(SEGMENT_TRACK_BG), rgb(0x17171A));
-        assert_eq!(dark.get(SEGMENT_ACTIVE_BG), rgb(0x222227));
-        assert_ne!(dark.get(HAIRLINE), octara::model::theme::MISSING);
-        assert_ne!(dark.get(DIFF_ADD_BG), octara::model::theme::MISSING);
-        assert_ne!(dark.get(DIFF_DEL_BG), octara::model::theme::MISSING);
+    #[test]
+    fn palettes_match_design_spec_and_kit_glass_resolves_without_blur_shaders() {
+        let dark_glass = ThemeSettings {
+            interface_style: InterfaceStyle::Glass,
+            glass_panes: false,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Dark);
+        assert_eq!(
+            dark_glass.get(ColorToken::Background),
+            rgb(0x0E0E10).with_alpha(0.72)
+        );
+        assert_eq!(
+            dark_glass.get(ColorToken::Surface),
+            rgb(0x17171A).with_alpha(0.98)
+        );
+        assert_eq!(
+            dark_glass.get(ColorToken::SurfaceElevated),
+            rgb(0xFFFFFF).with_alpha(0.08)
+        );
+        assert_eq!(
+            dark_glass.get(ColorToken::SurfaceHover),
+            rgb(0xFFFFFF).with_alpha(0.05)
+        );
+        assert_eq!(dark_glass.get(ColorToken::SurfaceSelected), rgb(0x26262B));
+        assert_eq!(dark_glass.get(ColorToken::Text), rgb(0xE6E6EA));
+        assert_eq!(dark_glass.get(ColorToken::TextMuted), rgb(0x8E8E96));
+        assert_eq!(dark_glass.get(ColorToken::TextSubtle), rgb(0x5C5C64));
 
-        for theme in [light, dark] {
+        let dark_glass_panes = ThemeSettings {
+            interface_style: InterfaceStyle::Glass,
+            glass_panes: true,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Dark);
+        assert_eq!(
+            dark_glass_panes.get(ColorToken::Surface),
+            rgb(0x17171A).with_alpha(0.84)
+        );
+
+        let dark_classic = ThemeSettings {
+            interface_style: InterfaceStyle::Classic,
+            glass_panes: true,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Dark);
+        assert_eq!(dark_classic.get(ColorToken::Background), rgb(0x0E0E10));
+        assert_eq!(dark_classic.get(ColorToken::Surface), rgb(0x17171A));
+        assert_eq!(dark_classic.get(ColorToken::SurfaceElevated), rgb(0x202024));
+
+        let light_glass = ThemeSettings {
+            interface_style: InterfaceStyle::Glass,
+            glass_panes: false,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Light);
+        assert_eq!(
+            light_glass.get(ColorToken::Background),
+            rgb(0xF2F2F5).with_alpha(0.74)
+        );
+        assert_eq!(
+            light_glass.get(ColorToken::Surface),
+            rgb(0xFFFFFF).with_alpha(0.98)
+        );
+        assert_eq!(
+            light_glass.get(ColorToken::SurfaceElevated),
+            rgb(0xFFFFFF).with_alpha(0.72)
+        );
+        assert_eq!(
+            light_glass.get(ColorToken::SurfaceHover),
+            rgb(0x000000).with_alpha(0.04)
+        );
+        assert_eq!(
+            light_glass.get(ColorToken::SurfaceSelected),
+            rgb(0x000000).with_alpha(0.07)
+        );
+        assert_eq!(light_glass.get(ColorToken::Text), rgb(0x18181B));
+        assert_eq!(light_glass.get(ColorToken::TextMuted), rgb(0x6E6E77));
+        assert_eq!(light_glass.get(ColorToken::TextSubtle), rgb(0xA1A1AA));
+
+        let light_glass_panes = ThemeSettings {
+            interface_style: InterfaceStyle::Glass,
+            glass_panes: true,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Light);
+        assert_eq!(
+            light_glass_panes.get(ColorToken::Surface),
+            rgb(0xFFFFFF).with_alpha(0.86)
+        );
+
+        let light_classic = ThemeSettings {
+            interface_style: InterfaceStyle::Classic,
+            glass_panes: false,
+            ..ThemeSettings::default()
+        }
+        .theme(ColorScheme::Light);
+        assert_eq!(light_classic.get(ColorToken::Background), rgb(0xF2F2F5));
+        assert_eq!(light_classic.get(ColorToken::Surface), rgb(0xFFFFFF));
+        assert_eq!(
+            light_classic.get(ColorToken::SurfaceElevated),
+            rgb(0xF4F4F5)
+        );
+
+        for theme in [dark_classic, light_classic] {
             assert_eq!(theme.container_of(READING_WIDTH), 720.0);
+            assert_eq!(theme.radius_of(RadiusToken::Sm), 4.0);
             assert_eq!(theme.radius_of(RadiusToken::Md), 6.0);
-            assert_eq!(theme.radius_of(RadiusToken::Lg), 10.0);
+            assert_eq!(theme.radius_of(RadiusToken::Lg), 8.0);
+            assert_eq!(theme.radius_of(RadiusToken::Xl), 12.0);
             assert_eq!(theme.density(), Density::Default);
             for token in [
                 MaterialToken::GlassThin,
@@ -375,14 +520,45 @@ mod tests {
     }
 
     #[test]
+    fn defaults_and_window_material_match_spec() {
+        let defaults = ThemeSettings::default();
+        assert!(!defaults.copy_on_select);
+        assert!(!defaults.glass_panes);
+        if cfg!(target_os = "macos") {
+            assert_eq!(defaults.interface_style, InterfaceStyle::Glass);
+            assert_eq!(
+                defaults.interface_style.window_material(),
+                WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+            );
+        } else {
+            assert_eq!(defaults.interface_style, InterfaceStyle::Classic);
+            assert_eq!(
+                defaults.interface_style.window_material(),
+                WindowMaterial::Opaque
+            );
+        }
+        assert_eq!(
+            InterfaceStyle::Glass.window_material(),
+            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+        );
+        assert_eq!(
+            InterfaceStyle::Classic.window_material(),
+            WindowMaterial::Opaque
+        );
+    }
+
+    #[test]
     fn preferences_round_trip_and_apply_to_stock_theme() {
         let settings = ThemeSettings {
             appearance: AppearanceMode::Dark,
+            interface_style: InterfaceStyle::Glass,
+            glass_panes: true,
             ui_font: "Helvetica".into(),
             code_font: "Menlo".into(),
             ui_font_size: 18,
             density: TranscriptDensity::Compact,
             reduce_motion: ReduceMotion::On,
+            copy_on_select: true,
             ..ThemeSettings::default()
         };
         let saved: ThemeSettings =
@@ -395,6 +571,7 @@ mod tests {
         assert_eq!(theme.density(), Density::Compact);
         assert_eq!(theme.text_scale_of(FontSizeToken::Base).size, 18.0);
         assert_eq!(theme.motion_scale(), 0.0);
+        assert_eq!(theme.custom_color_names().count(), 0);
         assert!(serde_json::from_str::<ThemeSettings>(r#"{"ui_font_size":0}"#).is_err());
         assert!(serde_json::from_str::<ThemeSettings>(r#"{"unknown":true}"#).is_err());
     }

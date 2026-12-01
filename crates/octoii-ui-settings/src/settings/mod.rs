@@ -16,7 +16,7 @@ use octoii_ui_core::{
     design::{
         controls::{frameless_input, setting_list},
         navigation::HistoryDirection,
-        tokens::{HAIRLINE, SETTINGS_NAV_WIDTH},
+        tokens::SETTINGS_NAV_WIDTH,
     },
 };
 
@@ -286,7 +286,7 @@ fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, body
     let panel = col()
         .bg(ColorToken::Background)
         .border(1.0)
-        .border_color(HAIRLINE)
+        .border_color(ColorToken::BorderSubtle)
         .rounded_lg()
         .test_id("settings")
         .min_w(0.0)
@@ -334,12 +334,15 @@ fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El 
         .gap_2()
         .style_with(move |r, style| {
             if r.get(compact) {
-                style.w(rel(1.0)).border_b(1.0).border_color(HAIRLINE)
+                style
+                    .w(rel(1.0))
+                    .border_b(1.0)
+                    .border_color(ColorToken::BorderSubtle)
             } else {
                 style
                     .w(SETTINGS_NAV_WIDTH)
                     .border_r(1.0)
-                    .border_color(HAIRLINE)
+                    .border_color(ColorToken::BorderSubtle)
             }
         })
         .child(frameless_input(

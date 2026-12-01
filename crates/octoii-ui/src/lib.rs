@@ -34,11 +34,7 @@ pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefi
 }
 
 fn window_options(settings: &ThemeSettings) -> WindowOptions {
-    let material = if settings.window_transparency {
-        WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
-    } else {
-        WindowMaterial::Opaque
-    };
+    let material = settings.interface_style.window_material();
     let mut window = WindowOptions {
         presentation: WindowPresentation {
             title: "Octoii".into(),
@@ -63,10 +59,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_configuration_is_opaque_in_every_scheme() {
+    fn window_configuration_follows_interface_style() {
         let mut settings = ThemeSettings::default();
         let default = window_options(&settings);
-        assert_eq!(default.presentation.material, WindowMaterial::Opaque);
+        assert_eq!(
+            default.presentation.material,
+            settings.interface_style.window_material()
+        );
         assert_eq!(default.min_size, Some(Size::new(800.0, 560.0)));
         assert_eq!(default.persistence_key.as_deref(), Some("octoii.main"));
         assert_eq!(
@@ -77,11 +76,12 @@ mod tests {
         );
 
         settings.appearance = theme::AppearanceMode::Dark;
+        settings.interface_style = theme::InterfaceStyle::Classic;
         let dark = window_options(&settings);
         assert_eq!(dark.presentation.material, WindowMaterial::Opaque);
         assert_eq!(dark.presentation.theme.scheme, ColorScheme::Dark);
 
-        settings.window_transparency = true;
+        settings.interface_style = theme::InterfaceStyle::Glass;
         let vibrant = window_options(&settings);
         assert_eq!(
             vibrant.presentation.material,

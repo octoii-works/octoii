@@ -23,7 +23,6 @@ use crate::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
         popups::{ContextMenuAction, attach_context_menu},
-        tokens::USER_BUBBLE_BG,
         workbench::telemetry,
     },
     prose::{copy_to_clipboard, selection_context_actions, strip_internal_directives},
@@ -414,15 +413,10 @@ fn user_message(app: App) -> El {
         .py(10.0)
         .px(14.0)
         .border(0.0)
+        .bg(ColorToken::SurfaceElevated)
         .style_with(move |r, style| {
             let prose = r.get(app.appearance.prose_theme);
-            let bg: ColorValue = if r.get(app.appearance.theme.window_transparency()) {
-                USER_BUBBLE_BG.alpha(0.85)
-            } else {
-                USER_BUBBLE_BG.into()
-            };
             style
-                .bg(bg)
                 .text_size(prose.user_size)
                 .line_height(LineHeight::Relative(prose.user_line_height))
         })

@@ -31,27 +31,14 @@ pub fn disclosure_row<V: IntoView + 'static>(
         .build(b)
 }
 
-/// Indented vertical guide rail aligned under the disclosure chevron.
+/// Indented disclosure body aligned with 16 px pure indentation (zero vertical guide rail).
 pub fn disclosure_branch(content: impl IntoView) -> El {
-    row()
+    col()
         .w(rel(1.0))
         .min_w(0.0)
-        .ml(6.5)
+        .pl(16.0)
         .mt_1()
         .pb(sp(1.0))
-        .gap_3()
-        .child(
-            el().w(1.0)
-                .shrink(0.0)
-                .bg(ColorToken::Border.alpha(0.55))
-                .a11y_hidden(),
-        )
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap_2()
-                .pb(sp(1.0))
-                .child(content),
-        )
+        .gap_2()
+        .child(content)
 }

@@ -196,7 +196,7 @@ async fn flat_sidebar_keeps_settings_host_status_and_automations_reachable() {
         let thread = create_thread(&runtime, &model, "Release schedule", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
-        assert_eq!(ui.width("sidebar-shell"), 248.0);
+        assert_eq!(ui.width("sidebar-shell"), 244.0);
         assert!(ui.has("sidebar-collapse"));
         assert!(ui.has("sidebar-new-thread"));
         assert!(ui.has("sidebar-search"));

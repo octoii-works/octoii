@@ -26,7 +26,7 @@ use crate::{
     bridge::SharedThread,
     design::{
         keyed_by,
-        tokens::{COMPOSER_BG, COMPOSER_MIN_HEIGHT, READING_WIDTH},
+        tokens::{COMPOSER_MIN_HEIGHT, READING_WIDTH},
     },
 };
 
@@ -300,7 +300,7 @@ fn editor_surface() -> El {
         .test_id("composer-card")
         .rounded_lg()
         .border(0.0)
-        .bg(COMPOSER_BG)
+        .bg(ColorToken::SurfaceElevated)
         .focus_within(|style| style.bg(ColorToken::SurfaceElevated))
         .min_h(COMPOSER_MIN_HEIGHT)
         .px_2()

@@ -7,12 +7,12 @@ use octara_kit::{ButtonVariant, Separator, button, separator, theme::parts::popu
 use crate::{
     App,
     design::navigation::history_controls,
-    design::tokens::{HAIRLINE, HEADER_HEIGHT, SUB_TOOLBAR_HEIGHT},
+    design::tokens::{HEADER_HEIGHT, SUB_TOOLBAR_HEIGHT},
     design::workbench::Border,
 };
 
 pub fn hairline_divider() -> Separator {
-    separator().bg(HAIRLINE)
+    separator().bg(ColorToken::BorderSubtle)
 }
 
 #[ui]

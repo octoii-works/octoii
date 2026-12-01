@@ -13,7 +13,6 @@ use crate::{
     App,
     design::popups::{ContextMenuAction, attach_context_menu},
     prose::{copy_to_clipboard, selection_context_actions},
-    theme::CODE_BG,
 };
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
@@ -117,7 +116,7 @@ pub fn tool_payload_card(
         .min_w(0.0)
         .rounded_md()
         .bg(match tone {
-            CodeTone::Neutral => CODE_BG.into(),
+            CodeTone::Neutral => ColorToken::SurfaceElevated.into(),
             CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
         })
         .scroll_policy(ScrollPolicy {

@@ -21,7 +21,8 @@ pub(super) struct SectionSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Control {
     AppearanceMode,
-    WindowTransparency,
+    InterfaceStyle,
+    GlassPanes,
     TranscriptDensity,
     CopyOnSelect,
     Font,
@@ -89,11 +90,18 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
                 "Follow your system or choose Light or Dark",
             ),
             Setting::new(
-                WindowTransparency,
-                "setting-window-transparency",
-                "Window transparency",
-                &["vibrancy", "translucent", "glass"],
-                "Use a unified translucent backing across the window",
+                InterfaceStyle,
+                "setting-interface-style",
+                "Interface style",
+                &["vibrancy", "translucent", "glass", "classic", "opaque"],
+                "Choose native macOS Glass vibrancy or opaque Classic chrome",
+            ),
+            Setting::new(
+                GlassPanes,
+                "setting-glass-panes",
+                "Glass panes",
+                &["vibrancy", "translucent", "panes", "glass"],
+                "Let window vibrancy breathe through tiled panes in Glass mode",
             ),
             Setting::new(
                 TranscriptDensity,

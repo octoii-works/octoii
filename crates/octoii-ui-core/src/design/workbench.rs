@@ -4,9 +4,7 @@ use octara::prelude::*;
 use octara_icons::{self as icons, LucideIcon};
 use octoii_core::catalog::WorkspaceColor;
 
-use crate::theme::HAIRLINE;
-
-const BORDER_INK: ColorValue = ColorValue::Token(HAIRLINE);
+const BORDER_INK: ColorValue = ColorValue::Token(ColorToken::BorderSubtle);
 
 pub const fn workspace_color(color: WorkspaceColor) -> Color {
     rgb(match color {

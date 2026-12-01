@@ -1,4 +1,4 @@
-use octara::prelude::{ColorToken, WindowMaterial};
+use octara::prelude::ColorToken;
 
 use super::*;
 
@@ -131,7 +131,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
                 .unwrap()
                 .presentation()
                 .material,
-            WindowMaterial::Opaque
+            ThemeSettings::default().interface_style.window_material()
         );
         assert_eq!(
             tree.visual(tree.test_ids("composer-send")[0]).motion.color,

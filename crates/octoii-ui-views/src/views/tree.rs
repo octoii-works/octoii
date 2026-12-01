@@ -4,11 +4,7 @@ use octara::prelude::*;
 use octara_headless::{SelectionModel, TreeViewState, data::tree_view::TreeItem};
 use octara_icons as icons;
 use octara_kit::{DrawerSide, DrawerState, drawer, tree_view};
-use octoii_ui_core::{
-    App,
-    design::{tokens::HAIRLINE, workbench::telemetry},
-    state::WorkbenchPaneWidth,
-};
+use octoii_ui_core::{App, design::workbench::telemetry, state::WorkbenchPaneWidth};
 
 use super::ScrollBookmark;
 
@@ -143,7 +139,11 @@ pub(super) struct TreeStyle {
 
 #[ui]
 pub(super) fn tree_rail() -> El {
-    col().w(172).shrink(0.).border_r(1.).border_color(HAIRLINE)
+    col()
+        .w(172)
+        .shrink(0.)
+        .border_r(1.)
+        .border_color(ColorToken::BorderSubtle)
 }
 
 pub(super) fn file_tree<T>(

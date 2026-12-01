@@ -11,7 +11,7 @@ use octara_kit::{
 };
 use octoii_client::RuntimeHandle;
 
-use crate::design::tokens::{HAIRLINE, SIDEBAR_WIDTH};
+use crate::design::tokens::SIDEBAR_WIDTH;
 use crate::selection::Selection;
 use crate::{PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings};
 
@@ -58,11 +58,8 @@ pub(crate) fn root(
     b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
     b.bind_window_material(move |r| {
-        if r.get(app.appearance.theme.window_transparency()) {
-            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
-        } else {
-            WindowMaterial::Opaque
-        }
+        r.get(app.appearance.theme.interface_style())
+            .window_material()
     });
     b.bind_window_title(move |r| {
         if r.with(app.security, Option::is_some) {
@@ -93,7 +90,7 @@ pub(crate) fn root(
                     .gap(8.0)
                     .p(8.0)
                     .border_t(1.0)
-                    .border_color(HAIRLINE)
+                    .border_color(ColorToken::BorderSubtle)
                     .child(
                         text(bind(move |r| r.get(app.status.error).unwrap_or_default())).grow(1.0),
                     )
@@ -378,7 +375,7 @@ fn resize_handle(resize: Resizable, id: &'static str, label: &'static str, width
                     el().w(1.0)
                         .h(FILL)
                         .a11y_hidden()
-                        .bg(HAIRLINE)
+                        .bg(ColorToken::BorderSubtle)
                         .when(When::GroupHover("pane-resizer"), |style| {
                             style.bg(ColorToken::Focus)
                         }),
