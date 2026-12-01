@@ -37,7 +37,7 @@ pub use script::{ScriptResidency, ScriptStepping};
 pub use secret::{IssuedSecretRef, SecretConsumer, SecretHost};
 pub use services::ToolServices;
 pub use storage::{BlobLoader, BlobStager};
-pub use thread::{ChildDispatch, ThreadHost, ThreadWait};
+pub use thread::{ChildDispatch, ChildKind, ThreadHost, ThreadWait};
 pub use workspace_tools::{WorkspaceHost, WorkspacePatch, WorkspaceRequest, WorktreeAction};
 
 use octoii_core::{

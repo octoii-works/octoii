@@ -434,7 +434,7 @@ pub(super) fn match_delegated_child(
             catalog
                 .threads
                 .values()
-                .find(|s| s.parent_thread_id.as_deref() == Some(parent) && s.title == title)
+                .find(|s| s.lineage.parent_thread() == Some(parent) && s.title == title)
                 .cloned()
         })
     })
@@ -676,6 +676,8 @@ mod tests {
                     is_error: false,
                     interrupted: false,
                     view_id: None,
+                    duration_ms: None,
+                    file_diff: None,
                 }),
             );
             rows.insert(

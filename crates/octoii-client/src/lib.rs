@@ -12,6 +12,7 @@ pub mod reactive;
 mod reader;
 #[doc(hidden)]
 pub mod records;
+pub mod timeline;
 pub mod workspace;
 
 pub use endpoint::SyncEndpoint;

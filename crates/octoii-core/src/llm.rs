@@ -150,6 +150,12 @@ pub struct LlmResponse {
     pub context_tokens: Option<u64>,
     pub live_watermark: Option<u64>,
     pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_ms: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]

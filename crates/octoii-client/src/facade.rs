@@ -239,6 +239,29 @@ impl RuntimeHandle {
         .await
     }
 
+    /// Fork an independent peer thread from `source_thread` at `at_seq` (or current head).
+    pub async fn fork_thread(&self, source_thread: &str, at_seq: Option<u64>) -> Result<String> {
+        match self
+            .execute(RuntimeOp::ForkThread {
+                source_thread: source_thread.into(),
+                at_seq,
+            })
+            .await?
+        {
+            RuntimeReply::Thread(id) => Ok(id),
+            _ => Err(Error::DaemonProtocol("expected thread id")),
+        }
+    }
+
+    /// Rewind to `turn_id` and re-dispatch that turn's user message cleanly.
+    pub async fn retry_turn(&self, thread: &str, turn_id: u64) -> Result<()> {
+        self.ack(RuntimeOp::RetryTurn {
+            thread: thread.into(),
+            turn_id,
+        })
+        .await
+    }
+
     pub async fn configure_thread(&self, thread: &str, model: String, mode: Mode) -> Result<()> {
         self.ack(RuntimeOp::ConfigureThread {
             thread: thread.into(),

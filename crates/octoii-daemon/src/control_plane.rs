@@ -533,7 +533,7 @@ fn payload_digest(
     last_event_id: &[u8],
     body: &[u8],
 ) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("octoii/v2/control-plane");
+    let mut hash = blake3::Hasher::new_derive_key("octoii/v1/control-plane");
     for field in [
         &audience.0,
         method.as_str().as_bytes(),

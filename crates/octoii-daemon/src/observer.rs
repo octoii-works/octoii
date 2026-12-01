@@ -98,7 +98,7 @@ impl GitHubObserver {
                     continue;
                 }
             };
-            let hash = blake3::derive_key("octoii/v2/watch-observation", id.as_bytes());
+            let hash = blake3::derive_key("octoii/v1/watch-observation", id.as_bytes());
             ready.push(RoutedSignal {
                 id: SignalId(*hash.first_chunk().expect("signal ID fits in BLAKE3 hash")),
                 target: scope.id(),

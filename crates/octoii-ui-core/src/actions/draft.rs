@@ -605,15 +605,7 @@ fn text_parts(draft: &str) -> Vec<MessagePart> {
 }
 
 fn same_parts(left: &[MessagePart], right: &[MessagePart]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| match (left, right) {
-                (MessagePart::Content(left), MessagePart::Content(right)) => left == right,
-                (MessagePart::ViewRef(left), MessagePart::ViewRef(right)) => left == right,
-                _ => false,
-            })
+    left == right
 }
 
 fn draft_title(draft: &str, file: Option<&DraftFile>) -> String {

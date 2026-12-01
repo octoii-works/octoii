@@ -372,6 +372,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     calls.iter().any(|call| cancelled.contains(&call.call.id))
                 }
                 ApprovalKind::Question { call_id, .. } => cancelled.contains(call_id),
+                ApprovalKind::SecretRequest { call, .. } => cancelled.contains(&call.call.id),
                 ApprovalKind::Harness(_) => false,
             };
             if !changed {
@@ -533,6 +534,7 @@ fn retain_approval(request: &mut ApprovalRequest, cancelled: &BTreeSet<String>) 
             !calls.is_empty()
         }
         ApprovalKind::Question { call_id, .. } => !cancelled.contains(call_id),
+        ApprovalKind::SecretRequest { call, .. } => !cancelled.contains(&call.call.id),
         ApprovalKind::Harness(_) => true,
     }
 }

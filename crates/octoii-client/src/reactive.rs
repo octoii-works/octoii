@@ -75,6 +75,7 @@ pub struct ThreadProjection {
     pub advisories: Arc<BTreeMap<String, Advisory>>,
     pub phase: AgentPhase,
     pub pending_approval: Option<ApprovalRequest>,
+    pub queued_approvals: Arc<Vec<ApprovalRequest>>,
     pub queued_messages: Arc<Vec<QueuedMessage>>,
     /// User envelopes still in the canonical inbox or this device's detached proposal.
     pub pending_inbox_messages: Arc<Vec<PendingInboxMessage>>,
@@ -767,8 +768,19 @@ impl ThreadProjection {
                             state.queued_messages().clone();
                         inputs_changed = true;
                     }
+                    let queued_approvals: Vec<ApprovalRequest> =
+                        state.queued_approvals().iter().cloned().collect();
                     self.phase = state.phase;
                     self.pending_approval = state.pending_approval;
+                    if self.queued_approvals.len() != queued_approvals.len()
+                        || self
+                            .queued_approvals
+                            .iter()
+                            .zip(&queued_approvals)
+                            .any(|(left, right)| left.id != right.id)
+                    {
+                        self.queued_approvals = Arc::new(queued_approvals);
+                    }
                     if *self.active_watches != state.active_watches {
                         self.active_watches = Arc::new(state.active_watches);
                     }
@@ -1208,7 +1220,7 @@ mod tests {
             driver_binding: octoii_core::driver::DriverBinding::OctoiiNative,
             mode: Mode::Default,
             workspace_id: Some("workspace".into()),
-            parent_thread_id: None,
+            lineage: octoii_core::schema::ThreadLineage::Root,
             audience: Audience::Root,
             system_prompt_hash: [1; 32],
             created_hlc: Default::default(),
@@ -1231,6 +1243,9 @@ mod tests {
                 call_id: "call-1".into(),
                 tool_name: "question".into(),
                 prompt: "Continue?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
             },
         });
         let event = ThreadEvent::AssistantTurn(LlmResponse {
@@ -1363,7 +1378,9 @@ mod tests {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: None,
-            parent_thread_id: None,
+            lineage: octoii_core::schema::ThreadLineage::Root,
+            latest_excerpt: None,
+            context_label: None,
             active_watch_count: 0,
             completed_turn: None,
             active_view_id: None,

@@ -420,6 +420,17 @@ fn validate_resolution(
             },
         ) => validate_tool_decisions(calls, decisions, requested_instead.as_deref()),
         (
+            ApprovalKind::SecretRequest { call, .. },
+            ApprovalOutcome::ToolCalls {
+                decisions,
+                requested_instead,
+            },
+        ) => validate_tool_decisions(
+            std::slice::from_ref(call.as_ref()),
+            decisions,
+            requested_instead.as_deref(),
+        ),
+        (
             ApprovalKind::Harness(_) | ApprovalKind::Question { .. },
             ApprovalOutcome::Response { .. },
         ) => Ok(()),
@@ -462,6 +473,7 @@ fn approved_tools<'a>(
 ) -> impl Iterator<Item = (&'a ToolEffectInput, ApprovalDecision)> {
     let calls = match &request.kind {
         ApprovalKind::ToolCalls(calls) => calls.as_slice(),
+        ApprovalKind::SecretRequest { call, .. } => std::slice::from_ref(call.as_ref()),
         _ => &[],
     };
     let decisions = match &resolution.outcome {
@@ -743,6 +755,9 @@ mod tests {
                 call_id: "call".into(),
                 tool_name: "ask".into(),
                 prompt: "Choose a folder".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
             },
             review_reason: None,
         };

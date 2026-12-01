@@ -378,6 +378,12 @@ fn show_event(event: &ThreadEvent) {
         ThreadEvent::ApprovalRequested(request) => {
             match &request.kind {
                 ApprovalKind::Question { prompt, .. } => println!("{prompt}"),
+                ApprovalKind::SecretRequest {
+                    label,
+                    purpose,
+                    consumer,
+                    ..
+                } => println!("Secret request '{label}' for {consumer}: {purpose}"),
                 ApprovalKind::Harness(interaction) => println!("{}", interaction.description()),
                 ApprovalKind::ToolCalls(calls) => {
                     let tools = calls

@@ -335,7 +335,7 @@ impl LocalProfile {
             },
             mode,
             workspace_id: Some(workspace_id.into()),
-            parent_thread_id: None,
+            lineage: octoii_core::schema::ThreadLineage::Root,
             audience: Audience::Root,
             system_prompt_hash: [0; 32],
             created_hlc: self.timestamp(),
@@ -357,7 +357,7 @@ impl LocalProfile {
             driver_binding: DriverBinding::OctoiiNative,
             mode,
             workspace_id,
-            parent_thread_id: None,
+            lineage: octoii_core::schema::ThreadLineage::Root,
             audience: Audience::Root,
             system_prompt_hash: [0; 32],
             created_hlc: self.timestamp(),
@@ -394,7 +394,7 @@ impl LocalProfile {
                     .map(|stored| decode::<Handoff>(stored.as_ref()))
                     .transpose()?;
                 if existing.thread_id != id
-                    || existing.parent_thread_id != metadata.parent_thread_id
+                    || existing.lineage != metadata.lineage
                     || existing.title != metadata.title
                     || existing.audience != metadata.audience
                     || existing_handoff.as_ref() != handoff
@@ -431,7 +431,9 @@ impl LocalProfile {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: metadata.workspace_id,
-            parent_thread_id: metadata.parent_thread_id,
+            lineage: metadata.lineage,
+            latest_excerpt: None,
+            context_label: None,
             active_watch_count: 0,
             completed_turn: None,
             active_view_id: None,
@@ -832,6 +834,10 @@ impl LocalProfile {
         self.update_thread_summary(thread, |summary| {
             if let Some(metadata) = &metadata {
                 summary.workspace_id.clone_from(&metadata.workspace_id);
+                summary.lineage = metadata.lineage.clone();
+            }
+            if state.latest_excerpt.is_some() {
+                summary.latest_excerpt.clone_from(&state.latest_excerpt);
             }
             summary.status = current;
             summary.completed_turn = state.completed_turn;
@@ -1060,6 +1066,8 @@ mod tests {
             is_error: false,
             interrupted: false,
             view_id: None,
+            duration_ms: None,
+            file_diff: None,
         };
         let encoded = encode(&event).unwrap();
         assert!(encoded.len() > 128 * 1024);

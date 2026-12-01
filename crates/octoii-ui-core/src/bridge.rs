@@ -413,7 +413,10 @@ fn counted_parent(summary: &ThreadSummary) -> Option<&String> {
     if summary.archived {
         None
     } else {
-        summary.parent_thread_id.as_ref()
+        match &summary.lineage {
+            octoii_core::schema::ThreadLineage::Subagent { parent, .. } => Some(parent),
+            _ => None,
+        }
     }
 }
 

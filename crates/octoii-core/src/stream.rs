@@ -27,10 +27,26 @@ pub struct AssistantItemId(pub u64);
 pub enum LiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
-    ToolProgress { call_id: String, message: String },
-    TerminalChunk { terminal: String, data: Vec<u8> },
-    ViewTouched { id: ViewId, revision: u64 },
-    TurnStateChanged { phase: String },
+    ToolProgress {
+        call_id: String,
+        message: String,
+    },
+    TerminalChunk {
+        terminal: String,
+        data: Vec<u8>,
+    },
+    ViewTouched {
+        id: ViewId,
+        revision: u64,
+    },
+    ArtifactTouched {
+        id: crate::schema::ArtifactId,
+        revision: u64,
+        updating: bool,
+    },
+    TurnStateChanged {
+        phase: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +289,9 @@ impl LiveState {
                 self.text.clear();
                 self.reasoning.clear();
             }
-            LiveEvent::ViewTouched { .. } | LiveEvent::TurnStateChanged { .. } => {}
+            LiveEvent::ViewTouched { .. }
+            | LiveEvent::ArtifactTouched { .. }
+            | LiveEvent::TurnStateChanged { .. } => {}
         }
     }
 

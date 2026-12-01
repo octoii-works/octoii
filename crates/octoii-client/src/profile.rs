@@ -30,7 +30,7 @@ pub use keys::{ProfileRootStore, install_profile_root_store, persist_profile_key
 pub const IDENTITY_FILE: &str = "identity";
 pub const AUTHORITY_FILE: &str = "authority";
 pub const MEMBERSHIP_FILE: &str = "membership.json";
-const REQUEST_DOMAIN: &[u8] = b"octoii/v2/device-request\0";
+const REQUEST_DOMAIN: &[u8] = b"octoii/v1/device-request\0";
 const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
 
 /// Cost defaults shared by the native profile writer and its readers.

@@ -63,6 +63,8 @@ pub struct AgentState {
     pub(super) child_dispatches: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) parent_settlement_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_excerpt: Option<String>,
 }
 
 impl AgentState {
@@ -79,6 +81,10 @@ impl AgentState {
 
     pub fn queued_messages(&self) -> &VecDeque<QueuedMessage> {
         &self.queued_messages
+    }
+
+    pub fn queued_approvals(&self) -> &VecDeque<ApprovalRequest> {
+        &self.queued_approvals
     }
 
     pub fn pending_messages(&self) -> impl Iterator<Item = &UserMessage> {
@@ -114,11 +120,49 @@ pub enum PendingEffectMeta {
     ManagedReconciliation { input: ToolEffectInput },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StepDiffLine {
+    pub kind: StepDiffLineKind,
+    pub line_no: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StepFileDiff {
+    pub path: String,
+    pub added: u64,
+    pub removed: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<StepDiffLine>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub truncated_lines: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePart {
     Content(crate::llm::InputContent),
     ViewRef(ViewRef),
+    Quote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_thread: Option<crate::schema::ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_seq: Option<u64>,
+        label: String,
+        excerpt: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -263,6 +307,27 @@ impl InboxSignal {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretRequestMode {
+    #[default]
+    AuthorizeExisting,
+    CollectNew,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApprovalRequest {
     pub id: String,
@@ -280,13 +345,27 @@ pub enum ApprovalKind {
         call_id: String,
         tool_name: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<ChoiceOption>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multi_select: bool,
+        #[serde(default = "default_true")]
+        allow_custom: bool,
+    },
+    SecretRequest {
+        call: Box<ToolEffectInput>,
+        label: String,
+        purpose: String,
+        consumer: String,
+        #[serde(default)]
+        mode: SecretRequestMode,
     },
 }
 
 impl ApprovalKind {
     pub fn requires_presence(&self) -> bool {
         match self {
-            Self::ToolCalls(_) => true,
+            Self::ToolCalls(_) | Self::SecretRequest { .. } => true,
             Self::Harness(interaction) => {
                 interaction.kind == crate::harness::HarnessInteractionKind::Approval
             }
@@ -343,6 +422,10 @@ impl ApprovalResolution {
                     .collect(),
                 requested_instead: answer,
             },
+            ApprovalKind::SecretRequest { call, .. } => ApprovalOutcome::ToolCalls {
+                decisions: BTreeMap::from([(call.call.id.clone(), decision)]),
+                requested_instead: answer,
+            },
             _ => ApprovalOutcome::Response { decision, answer },
         };
         Self {
@@ -359,6 +442,17 @@ impl ApprovalResolution {
             } => requested_instead.as_deref(),
         }
     }
+}
+
+pub const PEER_EXCHANGE_EXCERPT_MAX_CHARS: usize = 2_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerExchangeDirection {
+    Sent,
+    Received,
+    Forked,
+    MergedBack,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -411,12 +505,30 @@ pub enum ThreadEvent {
         is_error: bool,
         interrupted: bool,
         view_id: Option<ViewId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_diff: Option<StepFileDiff>,
     },
     ViewUpdated {
         view_id: ViewId,
         kind: ViewKind,
         revision: u64,
         title: String,
+    },
+    ArtifactUpdated {
+        artifact_id: crate::schema::ArtifactId,
+        title: String,
+        revision: u64,
+    },
+    PeerExchange {
+        direction: PeerExchangeDirection,
+        peer_thread: crate::schema::ThreadId,
+        excerpt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifact_ids: Vec<crate::schema::ArtifactId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stat: Option<(u64, u64)>,
     },
     ApprovalRequested(ApprovalRequest),
     ApprovalResolved(ApprovalResolution),
@@ -747,6 +859,10 @@ pub struct ToolEffectOutput {
     pub result: Value,
     pub script: Option<ScriptYield>,
     pub completed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_diff: Option<StepFileDiff>,
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "ToolEffectStatus::is_confirmed")]
     pub status: ToolEffectStatus,
@@ -801,6 +917,16 @@ pub enum ArtifactMutation {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadDispatchKind {
+    #[default]
+    Message,
+    Delegate,
+    Fork,
+    MergeBack,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ThreadDispatch {
     #[serde(with = "crate::schema::scope_id")]
@@ -812,6 +938,8 @@ pub struct ThreadDispatch {
     pub artifacts: Vec<crate::schema::ArtifactId>,
     #[serde(default)]
     pub action: ThreadDispatchAction,
+    #[serde(default)]
+    pub kind: ThreadDispatchKind,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_settle: bool,
 }
@@ -828,6 +956,8 @@ pub struct ThreadSignal {
     pub artifacts: Vec<crate::schema::ArtifactId>,
     #[serde(default)]
     pub action: ThreadDispatchAction,
+    #[serde(default)]
+    pub kind: ThreadDispatchKind,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -872,7 +1002,15 @@ pub struct ChildSettlement {
 #[serde(rename_all = "snake_case")]
 pub enum ToolWait {
     Dormant,
-    Question { prompt: String },
+    Question {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<ChoiceOption>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multi_select: bool,
+        #[serde(default = "default_true")]
+        allow_custom: bool,
+    },
 }
 
 mod effect_map {

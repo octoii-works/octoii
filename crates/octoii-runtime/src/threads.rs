@@ -9,11 +9,14 @@ use octoii_core::{
     index::{SearchIndex, SearchScope},
     memory::MemoryPartition,
     permissions::Mode,
-    schema::{Audience, STATE, THREAD_OUTPUT, ThreadMeta, artifact_key, decode, view_key},
+    schema::{
+        Audience, STATE, THREAD_OUTPUT, ThreadLineage, ThreadMeta, artifact_key, decode, view_key,
+    },
     view::{ArtifactManifest, DurableView},
 };
 use octoii_ext_std::{
-    ChildDispatch, Error, GitExtension, HandoffProfile, MemoryHost, Result, ThreadHost, ThreadWait,
+    ChildDispatch, ChildKind, Error, GitExtension, HandoffProfile, MemoryHost, Result, ThreadHost,
+    ThreadWait,
 };
 use serde_json::{Value, json};
 use siphon_db::{GcsParams, KeyRange};
@@ -51,8 +54,8 @@ impl ProfileThreads {
                 .workspace_id
                 .as_ref()
                 .is_some_and(|id| thread.workspace_id.as_ref() == Some(id))
-            || thread.parent_thread_id.as_deref() == Some(self.metadata.thread_id.as_str())
-            || self.metadata.parent_thread_id.as_deref() == Some(thread.id.as_str())
+            || thread.lineage.parent_thread() == Some(self.metadata.thread_id.as_str())
+            || self.metadata.lineage.parent_thread() == Some(thread.id.as_str())
     }
 
     async fn authorized(&self, target: ScopeId) -> Result<ThreadSummary> {
@@ -337,7 +340,7 @@ impl ThreadHost for ProfileThreads {
     async fn output_for_merge(&self, source: ScopeId, target: ScopeId) -> Result<Value> {
         let source = self.authorized(source).await?;
         let target = self.authorized(target).await?;
-        if source.parent_thread_id.as_deref() != Some(target.id.as_str()) {
+        if source.lineage.parent_thread() != Some(target.id.as_str()) {
             return Err(Error::Denied(
                 "source must have been forked from the target thread".into(),
             ));
@@ -381,6 +384,7 @@ impl ThreadHost for ProfileThreads {
         let ChildDispatch {
             title,
             audience,
+            kind,
             handoff,
             notify_on_settle,
         } = request;
@@ -391,12 +395,28 @@ impl ThreadHost for ProfileThreads {
         }
         let mut child = self.caller(mode).await?;
         self.validate_handoff(handoff).await?;
-        let mut hash = blake3::Hasher::new_derive_key("octoii/v4/child-thread");
+        let mut hash = blake3::Hasher::new_derive_key("octoii/v1/child-thread");
         hash.update(&parent.0);
         hash.update(&effect.0);
         let mut id = [0; 16];
         id.copy_from_slice(&hash.finalize().as_bytes()[..16]);
-        child.parent_thread_id = Some(child.thread_id.clone());
+        let parent_id = child.thread_id.clone();
+        child.lineage = match kind {
+            ChildKind::Subagent {
+                parent_turn,
+                batch_id,
+                role,
+            } => ThreadLineage::Subagent {
+                parent: parent_id,
+                parent_turn,
+                batch_id: batch_id.map(str::to_owned),
+                role: role.map(str::to_owned),
+            },
+            ChildKind::Fork { source_seq } => ThreadLineage::Fork {
+                source: parent_id,
+                source_seq,
+            },
+        };
         child.title = title.into();
         child.audience = audience;
         child.driver_binding = DriverBinding::OctoiiNative;
@@ -442,6 +462,9 @@ impl ThreadHost for ProfileThreads {
                 ChildDispatch {
                     title: &title,
                     audience: Audience::Explorer,
+                    kind: ChildKind::Fork {
+                        source_seq: seq.map_or(0, NonZeroU64::get),
+                    },
                     handoff: &handoff,
                     notify_on_settle: true,
                 },
@@ -569,6 +592,11 @@ mod tests {
             ChildDispatch {
                 title: "Child",
                 audience: Audience::Explorer,
+                kind: ChildKind::Subagent {
+                    parent_turn: 1,
+                    batch_id: None,
+                    role: None,
+                },
                 handoff,
                 notify_on_settle: true,
             }
@@ -614,10 +642,8 @@ mod tests {
             child
         );
         let metadata = profile.thread_metadata(child).await.unwrap();
-        assert_eq!(
-            metadata.parent_thread_id.as_deref(),
-            Some(parent.id.as_str())
-        );
+        assert_eq!(metadata.lineage.parent_thread(), Some(parent.id.as_str()));
+        assert!(metadata.lineage.is_subagent());
         assert_eq!(metadata.driver_binding, DriverBinding::OctoiiNative);
         let scope = profile.scope(child).unwrap();
         let reader = scope.reader();

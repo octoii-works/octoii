@@ -655,6 +655,82 @@ impl Node {
         .await
     }
 
+    pub async fn fork_thread(
+        self: &Rc<Self>,
+        source_thread: &str,
+        at_seq: Option<u64>,
+    ) -> Result<String> {
+        let source = self.profile.thread(source_thread).await?;
+        let scope = self.profile.scope(source.scope_id)?;
+        let snapshot = scope.reader().snapshot().await?;
+        let head = siphon_durable::ReadScopeCx::at(scope.reader(), &snapshot)
+            .event_cursor()
+            .await?;
+        let source_seq = at_seq.unwrap_or(head).min(head);
+        let mut child_meta = self.profile.thread_metadata(source.scope_id).await?;
+        child_meta.title = format!(
+            "Fork of {}",
+            child_meta.title.chars().take(120).collect::<String>()
+        );
+        child_meta.lineage = octoii_core::schema::ThreadLineage::Fork {
+            source: source.id,
+            source_seq,
+        };
+        child_meta.audience = octoii_core::schema::Audience::Root;
+        child_meta.driver_binding = octoii_core::driver::DriverBinding::OctoiiNative;
+        let handoff = octoii_core::handoff::Handoff {
+            narrative: "Forked from source thread for parallel exploration.".into(),
+            source_thread: std::num::NonZeroU64::new(source_seq).map(|seq| {
+                octoii_core::handoff::ThreadCursor {
+                    scope_id: source.scope_id,
+                    seq,
+                }
+            }),
+            anchors: Vec::new(),
+            output_schema: None,
+        };
+        let summary = self
+            .profile
+            .publish_thread(child_meta, Some(&handoff))
+            .await?;
+        Ok(summary.id)
+    }
+
+    pub async fn retry_turn(self: &Rc<Self>, thread: &str, turn_id: u64) -> Result<()> {
+        let summary = self.profile.thread(thread).await?;
+        let scope = self.profile.scope(summary.scope_id)?;
+        let snapshot = scope.reader().snapshot().await?;
+        let raw = scope
+            .reader()
+            .get(&snapshot, &octoii_core::schema::event_key(turn_id))
+            .await?
+            .ok_or(Error::InvalidService("turn event not found"))?;
+        let event: octoii_core::agent::ThreadEvent = octoii_core::schema::decode(raw.as_ref())?;
+        let octoii_core::agent::ThreadEvent::UserMessage {
+            parts,
+            active_view,
+            sender_device,
+        } = event
+        else {
+            return Err(Error::InvalidService(
+                "retry target must be a user message turn",
+            ));
+        };
+        self.revert_thread_checkpoint(thread, turn_id).await?;
+        self.submit_with_options(
+            thread,
+            octoii_core::agent::InboxItem::SubmitMessage(octoii_core::agent::UserMessage {
+                parts,
+                active_view,
+                sender_device,
+            }),
+            None,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn run_pending_thread(self: &Rc<Self>, thread: &str) -> Result<()> {
         let scope = self.profile.thread(thread).await?.scope_id;
         let gate = self.turn_gate(thread);

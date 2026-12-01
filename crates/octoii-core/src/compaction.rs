@@ -319,6 +319,8 @@ mod tests {
                     is_error: false,
                     interrupted: false,
                     view_id: None,
+                    duration_ms: None,
+                    file_diff: None,
                 },
             ),
             (

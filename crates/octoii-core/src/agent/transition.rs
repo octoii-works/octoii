@@ -77,6 +77,22 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
     }
 
     pub(super) async fn append(&mut self, event: ThreadEvent) -> Result<u64, AgentError> {
+        let excerpt = match &event {
+            ThreadEvent::AssistantTurn(response) => crate::catalog::bounded_excerpt(
+                &response.text,
+                crate::catalog::SUMMARY_EXCERPT_MAX_CHARS,
+            ),
+            ThreadEvent::UserMessage { parts, .. } => parts.iter().find_map(|part| match part {
+                MessagePart::Content(crate::llm::InputContent::InputText { text }) => {
+                    crate::catalog::bounded_excerpt(text, crate::catalog::SUMMARY_EXCERPT_MAX_CHARS)
+                }
+                _ => None,
+            }),
+            _ => None,
+        };
+        if excerpt.is_some() {
+            self.state.latest_excerpt = excerpt;
+        }
         Ok(self.cx.emit(encode(&event)?).await?)
     }
 
@@ -122,14 +138,38 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 if signal.action == ThreadDispatchAction::Cancel {
                     return self.cancel().await;
                 }
-                let seq = self
-                    .append(ThreadEvent::ThreadSignal(json!({
-                        "sender": hex::encode(signal.sender.0),
-                        "text": signal.text,
-                        "handoff": signal.handoff,
-                        "artifact_ids": signal.artifacts,
-                    })))
-                    .await?;
+                let sender_id = hex::encode(signal.sender.0);
+                let seq = match signal.kind {
+                    ThreadDispatchKind::Message | ThreadDispatchKind::MergeBack => {
+                        let direction = if signal.kind == ThreadDispatchKind::MergeBack {
+                            PeerExchangeDirection::MergedBack
+                        } else {
+                            PeerExchangeDirection::Received
+                        };
+                        let excerpt = crate::catalog::bounded_excerpt(
+                            &signal.text,
+                            PEER_EXCHANGE_EXCERPT_MAX_CHARS,
+                        )
+                        .unwrap_or_default();
+                        self.append(ThreadEvent::PeerExchange {
+                            direction,
+                            peer_thread: sender_id,
+                            excerpt,
+                            artifact_ids: signal.artifacts,
+                            diff_stat: None,
+                        })
+                        .await?
+                    }
+                    ThreadDispatchKind::Delegate | ThreadDispatchKind::Fork => {
+                        self.append(ThreadEvent::ThreadSignal(json!({
+                            "sender": sender_id,
+                            "text": signal.text,
+                            "handoff": signal.handoff,
+                            "artifact_ids": signal.artifacts,
+                        })))
+                        .await?
+                    }
+                };
                 self.wake(seq).await?;
             }
             THREAD_SETTLED_TOPIC => {
@@ -330,6 +370,9 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 } => {
                     self.cancelled_tool(call_id, tool_name).await?;
                 }
+                ApprovalKind::SecretRequest { call, .. } => {
+                    self.cancelled_tool(call.call.id, call.call.name).await?;
+                }
                 ApprovalKind::Harness(_) => {}
             }
         }
@@ -374,6 +417,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             is_error: true,
             interrupted: true,
             view_id: None,
+            duration_ms: None,
+            file_diff: None,
         })
         .await?;
         Ok(())
@@ -428,7 +473,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             audience: self.meta.audience,
         };
         let id = self
-            .effect_id("octoii/v2/llm-effect", LLM_EFFECT_KIND)
+            .effect_id("octoii/v1/llm-effect", LLM_EFFECT_KIND)
             .await?;
         self.state
             .pending_effects
@@ -545,6 +590,8 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                                 is_error: true,
                                 interrupted: false,
                                 view_id: None,
+                                duration_ms: None,
+                                file_diff: None,
                             })
                             .await?;
                         }
@@ -574,14 +621,14 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         }
         let (domain, meta, retention) = match request {
             CompactionRequest::Overflow => (
-                "octoii/v2/compact",
+                "octoii/v1/compact",
                 PendingEffectMeta::Compact,
                 Retention::TokenBudget {
                     initiating_user: self.state.active_turn_id,
                 },
             ),
             CompactionRequest::User => (
-                "octoii/v2/requested-compact",
+                "octoii/v1/requested-compact",
                 PendingEffectMeta::ManualCompact,
                 Retention::LatestTurn,
             ),
@@ -702,7 +749,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             let completed_turn = self.cx.event_cursor().await?;
             self.state.completed_turn = Some(completed_turn);
             self.state.completed_turn_outcome = Some(outcome);
-            if self.meta.parent_thread_id.is_some()
+            if self.meta.lineage.parent_thread().is_some()
                 && !self.state.parent_settlement_sent
                 && !self.state.has_pending_wakeup()
                 && let Some(subscription) =

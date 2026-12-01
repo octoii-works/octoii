@@ -89,7 +89,11 @@ impl ThreadRunner {
                     ));
                 }
             }
-            tool.exec(id, input).await.map_err(Error::Extension)?
+            let started_ms = self.profile.clock().now_ms();
+            let mut out = tool.exec(id, input).await.map_err(Error::Extension)?;
+            let now_ms = self.profile.clock().now_ms();
+            out.duration_ms = Some(now_ms.saturating_sub(started_ms));
+            out
         };
         output.completed_ms = Some(self.profile.clock().now_ms() as i64);
         self.blobs.bound_output(id, &mut output).await?;

@@ -162,6 +162,7 @@ fn thread_text(event: ThreadEvent) -> Option<String> {
                         ViewEvidence::Text { snippet } => Some(snippet.as_str()),
                         ViewEvidence::Snapshot { .. } => reference.note.as_deref(),
                     },
+                    MessagePart::Quote { excerpt, .. } => Some(excerpt.as_str()),
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -196,7 +197,9 @@ mod tests {
             archived: false,
             status: ThreadStatus::Idle,
             workspace_id: None,
-            parent_thread_id: None,
+            lineage: crate::schema::ThreadLineage::Root,
+            latest_excerpt: None,
+            context_label: None,
             active_watch_count: 0,
             completed_turn: None,
             active_view_id: None,

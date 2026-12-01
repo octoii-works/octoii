@@ -40,7 +40,7 @@ impl ApprovalPresentation {
                 }
                 _ => Self::Card,
             },
-            ApprovalKind::Harness(_) => Self::Card,
+            ApprovalKind::Harness(_) | ApprovalKind::SecretRequest { .. } => Self::Card,
         }
     }
 }

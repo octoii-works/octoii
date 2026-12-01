@@ -65,11 +65,19 @@ impl ApprovalPresence {
             (count != 0).then(|| format!("{label} {count} {noun}"))
         })
         .collect();
-        let reason = format!(
-            "{} for Octoii tool request {}",
-            choices.join(", "),
-            request.id
-        );
+        let reason = match &request.kind {
+            octoii_core::agent::ApprovalKind::SecretRequest {
+                label,
+                purpose,
+                consumer,
+                ..
+            } => format!("Authorize secret '{label}' for {consumer}: {purpose}"),
+            _ => format!(
+                "{} for Octoii tool request {}",
+                choices.join(", "),
+                request.id
+            ),
+        };
         let deadline = Instant::now() + CONFIRMATION_TIMEOUT;
         // The fresh OS evaluation belongs to this immutable intent and connection. No
         // success token is accepted from the caller or returned for use on another RPC.

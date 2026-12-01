@@ -136,6 +136,14 @@ pub enum RuntimeOp {
         thread: String,
         turn_id: u64,
     },
+    ForkThread {
+        source_thread: String,
+        at_seq: Option<u64>,
+    },
+    RetryTurn {
+        thread: String,
+        turn_id: u64,
+    },
     KeepCatalogAdvisory {
         id: String,
     },
@@ -321,10 +329,26 @@ struct WireEnvelope {
 enum WireLiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
-    ToolProgress { call_id: String, message: String },
-    TerminalChunk { terminal: String, data: Vec<u8> },
-    ViewTouched { id: String, revision: u64 },
-    TurnStateChanged { phase: String },
+    ToolProgress {
+        call_id: String,
+        message: String,
+    },
+    TerminalChunk {
+        terminal: String,
+        data: Vec<u8>,
+    },
+    ViewTouched {
+        id: String,
+        revision: u64,
+    },
+    ArtifactTouched {
+        id: String,
+        revision: u64,
+        updating: bool,
+    },
+    TurnStateChanged {
+        phase: String,
+    },
 }
 
 #[cfg(test)]
@@ -360,6 +384,9 @@ mod tests {
                 call_id: "call".into(),
                 tool_name: "ask".into(),
                 prompt: "Continue?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
             },
             review_reason: None,
         };

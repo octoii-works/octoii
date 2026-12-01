@@ -845,7 +845,7 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
                     .values()
                     .filter(|s| {
                         !s.archived
-                            && s.parent_thread_id.as_deref() == Some(parent_id.as_ref())
+                            && s.lineage.subagent_parent() == Some(parent_id.as_ref())
                             && (!has_delegate_calls
                                 || matches!(
                                     s.status,

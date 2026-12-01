@@ -109,6 +109,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 is_error,
                 interrupted,
                 view_id,
+                duration_ms: None,
+                file_diff: None,
             }));
         }
         self.cx.put(

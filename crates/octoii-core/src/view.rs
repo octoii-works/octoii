@@ -348,15 +348,18 @@ pub mod blob_cap {
 }
 
 pub const VIEW_SCHEME: &str = "octoii-view://";
+pub const ARTIFACT_SCHEME: &str = "octoii-artifact://";
 pub const THREAD_SCHEME: &str = "octoii-thread://";
 pub const FILE_SCHEME: &str = "octoii-file://";
 
-/// A reference to a durable view or thread. IDs use one or more ASCII letters,
+/// A reference to a durable view, artifact, or thread. IDs use one or more ASCII letters,
 /// digits, hyphens, or underscores. Use the parsers to validate external input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CardRef {
     InlineView(ViewId),
     BlockView(ViewId),
+    InlineArtifact(ArtifactId),
+    BlockArtifact(ArtifactId),
     Thread(ThreadId),
 }
 
@@ -369,6 +372,12 @@ impl CardRef {
         if let Some(id) = url.strip_prefix(VIEW_SCHEME).filter(|id| is_card_id(id)) {
             return Some(Self::InlineView(id.into()));
         }
+        if let Some(id) = url
+            .strip_prefix(ARTIFACT_SCHEME)
+            .filter(|id| is_card_id(id))
+        {
+            return Some(Self::InlineArtifact(id.into()));
+        }
         let id = url
             .strip_prefix(THREAD_SCHEME)
             .filter(|id| is_card_id(id))?;
@@ -379,7 +388,7 @@ impl CardRef {
         name: &str,
         attrs: &[(impl AsRef<str>, impl AsRef<str>)],
     ) -> Option<Self> {
-        if name != "view" {
+        if !matches!(name, "view" | "artifact") {
             return None;
         }
         let mut ids = attrs
@@ -387,12 +396,19 @@ impl CardRef {
             .filter(|(key, _)| key.as_ref() == "id")
             .map(|(_, value)| value.as_ref());
         let id = ids.next()?;
-        (is_card_id(id) && ids.next().is_none()).then(|| Self::BlockView(id.into()))
+        if !is_card_id(id) || ids.next().is_some() {
+            return None;
+        }
+        Some(match name {
+            "artifact" => Self::BlockArtifact(id.into()),
+            _ => Self::BlockView(id.into()),
+        })
     }
 
     fn url_parts(&self) -> (&'static str, &str) {
         match self {
             Self::InlineView(id) | Self::BlockView(id) => (VIEW_SCHEME, id),
+            Self::InlineArtifact(id) | Self::BlockArtifact(id) => (ARTIFACT_SCHEME, id),
             Self::Thread(id) => (THREAD_SCHEME, id),
         }
     }
@@ -437,7 +453,8 @@ fn is_card_id(id: &str) -> bool {
 }
 
 const BLOCK_VIEW_OPEN: &str = ":::view{id=";
-const BLOCK_VIEW_CLOSE: &str = "}\n:::";
+const BLOCK_ARTIFACT_OPEN: &str = ":::artifact{id=";
+const BLOCK_DIRECTIVE_CLOSE: &str = "}\n:::";
 
 impl FromStr for CardRef {
     type Err = InvalidCard;
@@ -446,21 +463,37 @@ impl FromStr for CardRef {
         if let Some(card) = Self::from_url(text) {
             return Ok(card);
         }
-        let id = text
+        if let Some(id) = text
             .strip_prefix(BLOCK_VIEW_OPEN)
-            .and_then(|body| body.strip_suffix(BLOCK_VIEW_CLOSE))
+            .and_then(|body| body.strip_suffix(BLOCK_DIRECTIVE_CLOSE))
+        {
+            return Self::from_directive("view", &[("id", id)]).ok_or(InvalidCard);
+        }
+        let id = text
+            .strip_prefix(BLOCK_ARTIFACT_OPEN)
+            .and_then(|body| body.strip_suffix(BLOCK_DIRECTIVE_CLOSE))
             .ok_or(InvalidCard)?;
-        Self::from_directive("view", &[("id", id)]).ok_or(InvalidCard)
+        Self::from_directive("artifact", &[("id", id)]).ok_or(InvalidCard)
     }
 }
 
 impl fmt::Display for CardRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::BlockView(id) = self {
-            return write!(formatter, "{BLOCK_VIEW_OPEN}{id}{BLOCK_VIEW_CLOSE}");
+        match self {
+            Self::BlockView(id) => {
+                write!(formatter, "{BLOCK_VIEW_OPEN}{id}{BLOCK_DIRECTIVE_CLOSE}")
+            }
+            Self::BlockArtifact(id) => {
+                write!(
+                    formatter,
+                    "{BLOCK_ARTIFACT_OPEN}{id}{BLOCK_DIRECTIVE_CLOSE}"
+                )
+            }
+            _ => {
+                let (scheme, id) = self.url_parts();
+                write!(formatter, "{scheme}{id}")
+            }
         }
-        let (scheme, id) = self.url_parts();
-        write!(formatter, "{scheme}{id}")
     }
 }
 

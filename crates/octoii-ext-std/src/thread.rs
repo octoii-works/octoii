@@ -65,9 +65,21 @@ pub enum ThreadWait {
     EndTurn,
 }
 
+pub enum ChildKind<'a> {
+    Subagent {
+        parent_turn: u64,
+        batch_id: Option<&'a str>,
+        role: Option<&'a str>,
+    },
+    Fork {
+        source_seq: u64,
+    },
+}
+
 pub struct ChildDispatch<'a> {
     pub title: &'a str,
     pub audience: Audience,
+    pub kind: ChildKind<'a>,
     pub handoff: &'a Handoff,
     pub notify_on_settle: bool,
 }
@@ -349,6 +361,7 @@ impl ThreadTool {
                 let (target, handoff) = self.host()?.fork(effect, input.mode, from_seq).await?;
                 signal_thread(output, target, String::new());
                 if let Some(dispatch) = output.dispatch.as_mut() {
+                    dispatch.kind = octoii_core::agent::ThreadDispatchKind::Fork;
                     dispatch.handoff = Some(handoff);
                     dispatch.notify_on_settle = true;
                 }
@@ -362,14 +375,10 @@ impl ThreadTool {
                 let host = self.host()?;
                 host.authorize_dispatch(target_id, input.mode).await?;
                 let merged = host.output_for_merge(source_id, target_id).await?;
-                signal_thread(
-                    output,
-                    target_id,
-                    format!(
-                        "Fork {} submitted this output:\n{merged}",
-                        hex::encode(source_id.0)
-                    ),
-                );
+                signal_thread(output, target_id, merged.to_string());
+                if let Some(dispatch) = output.dispatch.as_mut() {
+                    dispatch.kind = octoii_core::agent::ThreadDispatchKind::MergeBack;
+                }
                 Ok(
                     json!({"scope_id":hex::encode(target_id.0),"source_id":hex::encode(source_id.0),"status":"queued"}),
                 )
@@ -402,6 +411,7 @@ impl ThreadTool {
                     handoff: None,
                     artifacts: Vec::new(),
                     action: ThreadDispatchAction::Cancel,
+                    kind: octoii_core::agent::ThreadDispatchKind::Message,
                     notify_on_settle: false,
                 });
                 Ok(json!({"scope_id":hex::encode(id.0),"status":"queued"}))
@@ -464,6 +474,7 @@ pub(crate) fn signal_thread(output: &mut ToolEffectOutput, target: ScopeId, text
         handoff: None,
         artifacts: Vec::new(),
         action: ThreadDispatchAction::Message,
+        kind: octoii_core::agent::ThreadDispatchKind::Message,
         notify_on_settle: false,
     });
 }

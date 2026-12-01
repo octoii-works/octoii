@@ -15,7 +15,9 @@ use siphon_durable::EffectId;
 use siphon_store::ScopeId;
 
 use crate::tool_schema::{array, native, object, tagged, text, variants};
-use crate::{ChildDispatch, Error, Result, ThreadHost, args, thread::signal_thread, with_result};
+use crate::{
+    ChildDispatch, ChildKind, Error, Result, ThreadHost, args, thread::signal_thread, with_result,
+};
 
 pub(crate) struct DelegateTool {
     pub(crate) parent: ScopeId,
@@ -29,6 +31,8 @@ struct Delegate {
     handoff: Handoff,
     audience: Option<Audience>,
     notify_on_settle: Option<bool>,
+    batch_id: Option<String>,
+    role: Option<String>,
 }
 
 impl Tool for DelegateTool {
@@ -37,13 +41,15 @@ impl Tool for DelegateTool {
             "thread.delegate",
             ToolExposure::Platform,
             ToolInvocation::Script,
-            "Start an Explorer or Working child thread with a Markdown handoff.",
+            "Start an Explorer or Working subagent thread with a Markdown handoff.",
             object(
                 json!({
                     "title": text(),
                     "handoff": handoff_schema(),
                     "audience": { "enum": ["explorer", "working"] },
-                    "notify_on_settle": { "type": "boolean", "default": true }
+                    "notify_on_settle": { "type": "boolean", "default": true },
+                    "batch_id": text(),
+                    "role": text()
                 }),
                 &["title", "handoff"],
             ),
@@ -79,6 +85,8 @@ impl DelegateTool {
             handoff,
             audience,
             notify_on_settle,
+            batch_id,
+            role,
         } = args(input.call.arguments)?;
         let notify_on_settle = notify_on_settle.unwrap_or(true);
         handoff.validate().map_err(Error::invalid)?;
@@ -102,6 +110,11 @@ impl DelegateTool {
                 ChildDispatch {
                     title: &title,
                     audience,
+                    kind: ChildKind::Subagent {
+                        parent_turn: 0,
+                        batch_id: batch_id.as_deref(),
+                        role: role.as_deref(),
+                    },
                     handoff: &handoff,
                     notify_on_settle,
                 },
@@ -109,6 +122,7 @@ impl DelegateTool {
             .await?;
         signal_thread(output, target, String::new());
         if let Some(dispatch) = output.dispatch.as_mut() {
+            dispatch.kind = octoii_core::agent::ThreadDispatchKind::Delegate;
             dispatch.handoff = Some(handoff);
             dispatch.notify_on_settle = notify_on_settle;
         }

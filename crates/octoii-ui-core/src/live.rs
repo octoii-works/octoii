@@ -371,7 +371,7 @@ impl ThreadLiveHub {
                     w.push_row(self.tools, call_id, message);
                 }
             }
-            LiveEvent::TurnStateChanged { .. } => {}
+            LiveEvent::TurnStateChanged { .. } | LiveEvent::ArtifactTouched { .. } => {}
             LiveEvent::TerminalChunk { .. } | LiveEvent::ViewTouched { .. } => unreachable!(),
         }
         Ok(())

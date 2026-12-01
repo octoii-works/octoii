@@ -66,6 +66,12 @@ pub(crate) fn ask_dock(
         ApprovalKind::ToolCalls(calls) => {
             permission(b, approval, calls, request.review_reason.clone())
         }
+        ApprovalKind::SecretRequest { call, .. } => permission(
+            b,
+            approval,
+            std::slice::from_ref(call),
+            request.review_reason.clone(),
+        ),
     }
 }
 

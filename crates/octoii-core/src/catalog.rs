@@ -9,7 +9,7 @@ use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 use crate::{
     advisory::ADVISORIES,
     driver::HarnessInstanceRef,
-    schema::{ThreadId, ViewId, WorkspaceId, device_id, hlc, named_key, scope_id},
+    schema::{ThreadId, ThreadLineage, ViewId, WorkspaceId, device_id, hlc, named_key, scope_id},
 };
 
 pub const GRANTS: &[u8] = b"grant/";
@@ -37,6 +37,22 @@ pub enum ThreadStatus {
     Failed,
 }
 
+pub const SUMMARY_EXCERPT_MAX_CHARS: usize = 1_000;
+
+pub fn bounded_excerpt(text: &str, max_chars: usize) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: ThreadId,
@@ -48,7 +64,11 @@ pub struct ThreadSummary {
     pub status: ThreadStatus,
     pub workspace_id: Option<WorkspaceId>,
     #[serde(default)]
-    pub parent_thread_id: Option<ThreadId>,
+    pub lineage: ThreadLineage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_label: Option<String>,
     #[serde(default)]
     pub active_watch_count: usize,
     #[serde(default)]

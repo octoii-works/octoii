@@ -130,6 +130,11 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
                 for part in parts {
                     match part {
                         MessagePart::Content(part) => content.push(part.clone()),
+                        MessagePart::Quote { label, excerpt, .. } => {
+                            content.push(InputContent::text(format!(
+                                "Quoted from {label}:\n> {excerpt}"
+                            )));
+                        }
                         MessagePart::ViewRef(reference) => {
                             if let Some(note) = &reference.note {
                                 content.push(InputContent::text(format!(
@@ -169,6 +174,27 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
             ThreadEvent::ThreadSignal(payload) => LlmMessage::Content(vec![InputContent::text(
                 format!("Message from another thread:\n{payload}"),
             )]),
+            ThreadEvent::PeerExchange {
+                direction,
+                peer_thread,
+                excerpt,
+                ..
+            } if matches!(
+                direction,
+                octoii_core::agent::PeerExchangeDirection::Received
+                    | octoii_core::agent::PeerExchangeDirection::MergedBack
+            ) =>
+            {
+                let label = match direction {
+                    octoii_core::agent::PeerExchangeDirection::MergedBack => {
+                        "Fork merged back output"
+                    }
+                    _ => "Message from peer thread",
+                };
+                LlmMessage::Content(vec![InputContent::text(format!(
+                    "{label} ({peer_thread}):\n{excerpt}"
+                ))])
+            }
             ThreadEvent::ChildSettled {
                 child_id,
                 completed_turn,
@@ -414,6 +440,8 @@ mod tests {
                 is_error: false,
                 interrupted: false,
                 view_id: None,
+                duration_ms: None,
+                file_diff: None,
             },
         ];
         let history = history(events.iter());

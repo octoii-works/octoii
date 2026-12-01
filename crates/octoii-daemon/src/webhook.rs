@@ -137,11 +137,11 @@ pub(crate) async fn matched_signals(
             }
             let hash = if watch.automation.is_some() {
                 blake3::derive_key(
-                    "octoii/v2/webhook-delivery",
+                    "octoii/v1/webhook-delivery",
                     &[delivery.as_slice(), id.as_bytes()].concat(),
                 )
             } else {
-                blake3::derive_key("octoii/v2/webhook-wake", id.as_bytes())
+                blake3::derive_key("octoii/v1/webhook-wake", id.as_bytes())
             };
             signals.push(RoutedSignal {
                 id: SignalId(*hash.first_chunk().expect("signal ID fits in BLAKE3 hash")),

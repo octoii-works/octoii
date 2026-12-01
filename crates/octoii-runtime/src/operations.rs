@@ -118,6 +118,17 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
         RuntimeOp::RevertThreadCheckpoint { thread, turn_id } => {
             node.revert_thread_checkpoint(&thread, turn_id).await?
         }
+        RuntimeOp::ForkThread {
+            source_thread,
+            at_seq,
+        } => {
+            return Ok(RuntimeReply::Thread(
+                node.fork_thread(&source_thread, at_seq).await?,
+            ));
+        }
+        RuntimeOp::RetryTurn { thread, turn_id } => {
+            node.retry_turn(&thread, turn_id).await?;
+        }
         RuntimeOp::ConfigureThread {
             thread,
             model,

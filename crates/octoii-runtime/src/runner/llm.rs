@@ -19,6 +19,7 @@ use octoii_core::{
     schema::encode,
     stream::LiveEvent,
 };
+use siphon_durable::Clock;
 
 use crate::{Error, LocalProfile, Result, history::history};
 
@@ -273,6 +274,7 @@ impl ThreadRunner {
         turn_live.publish(LiveEvent::TurnStateChanged {
             phase: "running_llm".into(),
         });
+        let started_ms = self.profile.clock().now_ms();
         let response = provider
             .ai
             .complete_turn(
@@ -281,8 +283,8 @@ impl ThreadRunner {
                     reasoning: provider.reasoning,
                     system: format!(
                         "You are Octoii, a local-first personal assistant.\n\
-                         Reference a durable view with [title](octoii-view://VIEW_ID) and a thread with [title](octoii-thread://THREAD_ID). \
-                         To show a view card, write :::view{{id=VIEW_ID}} on its own line followed by ::: on the next line. \
+                         Reference a durable view with [title](octoii-view://VIEW_ID), an artifact with [title](octoii-artifact://ARTIFACT_ID), and a thread with [title](octoii-thread://THREAD_ID). \
+                         To show a view card or artifact chip, write :::view{{id=VIEW_ID}} or :::artifact{{id=ARTIFACT_ID}} on its own line followed by ::: on the next line. \
                          Leave a blank line between the directive and surrounding Markdown. Use the exact ID returned by the tool.\n\n{context}"
                     ),
                     messages,
@@ -300,7 +302,9 @@ impl ThreadRunner {
             }
             .into(),
         });
-        let response = response?;
+        let mut response = response?;
+        response.model_id = Some(provider.model.clone());
+        response.duration_ms = Some(self.profile.clock().now_ms().saturating_sub(started_ms));
         provider.persist(&self.profile).await?;
         let encoded = encode(&response)?;
         if encoded.len() > 48 * 1024 {

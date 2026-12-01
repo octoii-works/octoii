@@ -341,6 +341,9 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                         MessagePart::ViewRef(reference) => {
                             cards::reference_chip(b, app, thread, seq, index, reference)
                         }
+                        MessagePart::Quote { label, .. } => {
+                            chip(format!("Quote · {label}")).build(b)
+                        }
                     }
                 }));
             let bubble = attach_context_menu(
@@ -562,6 +565,9 @@ fn provisional(
                         )
                         .align_self(AlignItems::Start)
                         .build(b),
+                        MessagePart::Quote { label, .. } => chip(format!("Quote · {label}"))
+                            .align_self(AlignItems::Start)
+                            .build(b),
                     }
                 }))
                 .children(
@@ -609,6 +615,7 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
                     MessagePart::Content(InputContent::InputText { text }) => text.clone(),
                     MessagePart::Content(content) => attachment_name(content),
                     MessagePart::ViewRef(reference) => reference.view_id.clone(),
+                    MessagePart::Quote { excerpt, .. } => excerpt.clone(),
                 };
                 markdown = Some(parts.iter().map(text).collect::<Vec<_>>().join("\n"));
                 parts

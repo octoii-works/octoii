@@ -280,7 +280,7 @@ fn append_part_blobs<'a>(
                     blobs.push(decode_blob_cap(encoded)?);
                 }
             }
-            MessagePart::Content(InputContent::InputText { .. }) => {}
+            MessagePart::Content(InputContent::InputText { .. }) | MessagePart::Quote { .. } => {}
         }
     }
     Ok(())
@@ -445,6 +445,8 @@ mod tests {
             is_error: false,
             interrupted: false,
             view_id: None,
+            duration_ms: None,
+            file_diff: None,
         };
         let clock = profile.clock();
         let claim = claim_and_commit_turn(

@@ -124,7 +124,7 @@ pub(super) struct Projection<'a> {
 pub(super) struct SidebarSummary {
     pub id: String,
     pub workspace_id: Option<String>,
-    pub parent_thread_id: Option<String>,
+    pub lineage: octoii_core::schema::ThreadLineage,
     title: String,
     status: ThreadStatus,
     archived: bool,
@@ -138,7 +138,7 @@ impl SidebarSummary {
             id: summary.id.clone(),
             title: thread_title_text(Some(summary)).into(),
             workspace_id: summary.workspace_id.clone(),
-            parent_thread_id: summary.parent_thread_id.clone(),
+            lineage: summary.lineage.clone(),
             status: summary.status,
             archived: summary.archived,
             updated: (updated.physical_ms, updated.logical, updated.node_id),
@@ -182,7 +182,7 @@ pub(super) fn project_sidebar<'a>(
     let mut recent = Vec::new();
     for (summary, observed, stats) in entries {
         let status = RunStatus::merge(summary.status, observed);
-        let is_subagent = summary.parent_thread_id.is_some();
+        let is_subagent = summary.lineage.is_subagent();
         if is_subagent && status != RunStatus::Waiting {
             continue;
         }
@@ -214,8 +214,8 @@ pub(super) fn project_sidebar<'a>(
             && *projection.filter == ProjectFilter::All
             && !projection.workspaces.is_empty();
         let parent_title = summary
-            .parent_thread_id
-            .as_deref()
+            .lineage
+            .subagent_parent()
             .map(|parent| titles.get(parent).copied().unwrap_or("Parent").to_owned());
         let metadata = Metadata {
             workspace: workspace.filter(|_| show_workspace).map(str::to_owned),
@@ -288,7 +288,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             workspace_id: None,
-            parent_thread_id: None,
+            lineage: octoii_core::schema::ThreadLineage::Root,
             status,
             archived: false,
             updated: (updated, 0, 0),

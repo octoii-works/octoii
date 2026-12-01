@@ -389,7 +389,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
 }
 
 fn watch_alarm(id: &str) -> AlarmId {
-    let digest = blake3::derive_key("octoii/v2/watch-alarm", id.as_bytes());
+    let digest = blake3::derive_key("octoii/v1/watch-alarm", id.as_bytes());
     AlarmId(*digest.first_chunk().expect("ID fits in a BLAKE3 hash"))
 }
 

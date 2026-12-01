@@ -311,7 +311,7 @@ fn lineage_ancestors(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<(Str
     visited.insert(current_id.to_owned());
     let mut chain = Vec::new();
     let mut cursor = r.with_row(app.data.summaries, &current_id.to_owned(), |row| {
-        row.and_then(|summary| summary.parent_thread_id.clone())
+        row.and_then(|summary| summary.lineage.parent_thread().map(str::to_owned))
     });
     while let Some(parent_id) = cursor {
         if !visited.insert(parent_id.clone()) {
@@ -321,7 +321,7 @@ fn lineage_ancestors(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<(Str
             row.map(|summary| {
                 (
                     thread_title_text(Some(summary)).to_owned(),
-                    summary.parent_thread_id.clone(),
+                    summary.lineage.parent_thread().map(str::to_owned),
                 )
             })
         });
@@ -384,7 +384,7 @@ fn collect_lineage_tree(r: &mut ReadCx<'_>, app: App, current_id: &str) -> Vec<L
         });
         for child in entries
             .iter()
-            .filter(|item| item.parent_thread_id.as_deref() == Some(id))
+            .filter(|item| item.lineage.parent_thread() == Some(id))
         {
             visit(entries, &child.id, depth + 1, current_id, seen, out);
         }
@@ -403,7 +403,7 @@ fn lineage_children(
             .threads
             .values()
             .filter(|summary| {
-                !summary.archived && summary.parent_thread_id.as_deref() == Some(parent_id)
+                !summary.archived && summary.lineage.parent_thread() == Some(parent_id)
             })
             .map(|summary| {
                 (

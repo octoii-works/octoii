@@ -31,6 +31,71 @@ pub enum Audience {
     Explorer,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadLineage {
+    #[default]
+    Root,
+    Subagent {
+        parent: ThreadId,
+        parent_turn: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    Fork {
+        source: ThreadId,
+        source_seq: u64,
+    },
+    GroupMember {
+        group_id: String,
+        coordinator: ThreadId,
+        role: String,
+    },
+}
+
+impl ThreadLineage {
+    pub fn is_subagent(&self) -> bool {
+        matches!(self, Self::Subagent { .. })
+    }
+
+    pub fn is_fork(&self) -> bool {
+        matches!(self, Self::Fork { .. })
+    }
+
+    pub fn parent_thread(&self) -> Option<&str> {
+        match self {
+            Self::Root => None,
+            Self::Subagent { parent, .. } => Some(parent.as_str()),
+            Self::Fork { source, .. } => Some(source.as_str()),
+            Self::GroupMember { coordinator, .. } => Some(coordinator.as_str()),
+        }
+    }
+
+    pub fn subagent_parent(&self) -> Option<&str> {
+        match self {
+            Self::Subagent { parent, .. } => Some(parent.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn fork_source(&self) -> Option<&str> {
+        match self {
+            Self::Fork { source, .. } => Some(source.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn role(&self) -> Option<&str> {
+        match self {
+            Self::Subagent { role, .. } => role.as_deref(),
+            Self::GroupMember { role, .. } => Some(role.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadMeta {
@@ -40,7 +105,8 @@ pub struct ThreadMeta {
     pub driver_binding: DriverBinding,
     pub mode: crate::permissions::Mode,
     pub workspace_id: Option<WorkspaceId>,
-    pub parent_thread_id: Option<ThreadId>,
+    #[serde(default)]
+    pub lineage: ThreadLineage,
     pub audience: Audience,
     pub system_prompt_hash: [u8; 32],
     #[serde(with = "hlc")]

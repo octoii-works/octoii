@@ -940,6 +940,7 @@ mod tests {
                     handoff: None,
                     artifacts: Vec::new(),
                     action: Default::default(),
+                    kind: Default::default(),
                 })
                 .unwrap(),
             };
@@ -956,7 +957,20 @@ mod tests {
             mac.sync(&client).await.unwrap();
             assert_eq!(Box::pin(engine.step()).await.unwrap(), Step::Idle);
             let events = mac.history(&thread.id).await.unwrap();
-            assert_eq!(events.iter().filter(|(_,event)|matches!(event,ThreadEvent::ThreadSignal(payload) if payload["text"]=="relayed exactly once")).count(),1);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(_, event)| matches!(
+                        event,
+                        ThreadEvent::PeerExchange {
+                            direction: octoii_core::agent::PeerExchangeDirection::Received,
+                            excerpt,
+                            ..
+                        } if excerpt == "relayed exactly once"
+                    ))
+                    .count(),
+                1
+            );
         };
         tokio::select! {
             result = tokio::time::timeout(std::time::Duration::from_secs(20), Box::pin(exercise)) => result.unwrap(),

@@ -200,7 +200,7 @@ mod tests {
                     driver_binding: crate::driver::DriverBinding::OctoiiNative,
                     mode,
                     workspace_id,
-                    parent_thread_id: None,
+                    lineage: crate::schema::ThreadLineage::Root,
                     audience: Audience::Root,
                     system_prompt_hash: [0; 32],
                     created_hlc: at,
@@ -627,6 +627,7 @@ mod tests {
                 handoff: None,
                 artifacts: Vec::new(),
                 action: Default::default(),
+                kind: Default::default(),
             })
             .unwrap(),
         };
@@ -655,9 +656,14 @@ mod tests {
             .unwrap();
         assert_eq!(engine.step().await.unwrap(), Step::Signal);
         let event = read_event(scope, 1).await;
-        assert!(
-            matches!(event, ThreadEvent::ThreadSignal(payload) if payload["text"] == "queued before a mode change")
-        );
+        assert!(matches!(
+            event,
+            ThreadEvent::PeerExchange {
+                direction: crate::agent::PeerExchangeDirection::Received,
+                excerpt,
+                ..
+            } if excerpt == "queued before a mode change"
+        ));
     }
 
     #[tokio::test]
@@ -2463,6 +2469,9 @@ mod tests {
             ToolEffectOutput {
                 wait: Some(ToolWait::Question {
                     prompt: "Proceed?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_custom: true,
                 }),
                 ..ToolEffectOutput::default()
             },

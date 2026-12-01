@@ -753,6 +753,9 @@ impl Projection {
             context_tokens: None,
             live_watermark: Some(live.watermark()),
             generation: live.generation(),
+            model_id: None,
+            duration_ms: None,
+            thinking_ms: None,
         });
         HarnessOutcome {
             response,

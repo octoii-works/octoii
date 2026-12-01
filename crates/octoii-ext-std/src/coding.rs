@@ -101,13 +101,14 @@ where
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
+            let mut output = ToolEffectOutput::default();
             let result: Result<Value> = async {
                 let executor = self.workspace.executor(input.writes)?;
                 let root = self.workspace.root()?;
-                write(executor, root, input.call.arguments).await
+                write(executor, root, input.call.arguments, &mut output).await
             }
             .await;
-            Ok(tool_result(result))
+            Ok(crate::with_result(output, result))
         })
     }
 }
@@ -144,13 +145,14 @@ where
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
+            let mut output = ToolEffectOutput::default();
             let result: Result<Value> = async {
                 let executor = self.workspace.executor(input.writes)?;
                 let root = self.workspace.root()?;
-                edit(executor, root, input.call.arguments).await
+                edit(executor, root, input.call.arguments, &mut output).await
             }
             .await;
-            Ok(tool_result(result))
+            Ok(crate::with_result(output, result))
         })
     }
 }
@@ -369,11 +371,20 @@ pub(crate) async fn write(
     executor: &impl Executor,
     root: &Path,
     arguments: Value,
+    output: &mut ToolEffectOutput,
 ) -> Result<Value> {
     let input: WriteArgs = args(arguments)?;
+    let full_path = root.join(&input.path);
+    let previous = executor
+        .read_file(&full_path)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+        .unwrap_or_default();
     executor
-        .write_file(&root.join(&input.path), input.content.as_bytes())
+        .write_file(&full_path, input.content.as_bytes())
         .await?;
+    output.file_diff = Some(build_step_file_diff(&input.path, &previous, &input.content));
     Ok(json!({ "path": input.path, "bytes": input.content.len() }))
 }
 
@@ -385,14 +396,91 @@ struct EditArgs {
     new: String,
 }
 
-pub(crate) async fn edit(executor: &impl Executor, root: &Path, arguments: Value) -> Result<Value> {
+pub(crate) async fn edit(
+    executor: &impl Executor,
+    root: &Path,
+    arguments: Value,
+    output: &mut ToolEffectOutput,
+) -> Result<Value> {
     let input: EditArgs = args(arguments)?;
     let path = root.join(&input.path);
     let old = executor.read_file(&path).await?;
     let old = str::from_utf8(&old).map_err(Error::external)?;
     let new = replace_unique(old, &input.old, &input.new)?;
     executor.write_file(&path, new.as_bytes()).await?;
+    output.file_diff = Some(build_step_file_diff(&input.path, old, &new));
     Ok(json!({ "path": input.path }))
+}
+
+const MAX_STEP_DIFF_LINES: usize = 24;
+const MAX_STEP_DIFF_LINE_CHARS: usize = 240;
+
+fn build_step_file_diff(path: &Path, old: &str, new: &str) -> octoii_core::agent::StepFileDiff {
+    use octoii_core::agent::{StepDiffLine, StepDiffLineKind, StepFileDiff};
+
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid_end = old_lines.len().saturating_sub(suffix);
+    let new_mid_end = new_lines.len().saturating_sub(suffix);
+    let removed = (old_mid_end - prefix) as u64;
+    let added = (new_mid_end - prefix) as u64;
+
+    let mut preview = Vec::new();
+    let mut total_preview_candidates = 0usize;
+    let mut push_line = |kind: StepDiffLineKind, line_no: usize, raw: &str| {
+        total_preview_candidates += 1;
+        if preview.len() < MAX_STEP_DIFF_LINES {
+            let text = if raw.chars().count() > MAX_STEP_DIFF_LINE_CHARS {
+                let mut s: String = raw.chars().take(MAX_STEP_DIFF_LINE_CHARS).collect();
+                s.push('…');
+                s
+            } else {
+                raw.to_owned()
+            };
+            preview.push(StepDiffLine {
+                kind,
+                line_no: line_no as u32,
+                text,
+            });
+        }
+    };
+
+    let ctx_before_start = prefix.saturating_sub(2);
+    for (idx, line) in old_lines[ctx_before_start..prefix].iter().enumerate() {
+        push_line(StepDiffLineKind::Context, ctx_before_start + idx + 1, line);
+    }
+    for (idx, line) in old_lines[prefix..old_mid_end].iter().enumerate() {
+        push_line(StepDiffLineKind::Removed, prefix + idx + 1, line);
+    }
+    for (idx, line) in new_lines[prefix..new_mid_end].iter().enumerate() {
+        push_line(StepDiffLineKind::Added, prefix + idx + 1, line);
+    }
+    let ctx_after_end = (new_mid_end + 2).min(new_lines.len());
+    for (idx, line) in new_lines[new_mid_end..ctx_after_end].iter().enumerate() {
+        push_line(StepDiffLineKind::Context, new_mid_end + idx + 1, line);
+    }
+
+    StepFileDiff {
+        path: path.to_string_lossy().into_owned(),
+        added,
+        removed,
+        truncated_lines: total_preview_candidates.saturating_sub(preview.len()) as u64,
+        lines: preview,
+    }
 }
 
 fn replace_unique(text: &str, old: &str, new: &str) -> Result<String> {

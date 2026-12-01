@@ -197,6 +197,9 @@ mod tests {
                 call_id: "call".into(),
                 tool_name: "thread.ask".into(),
                 prompt: "Continue?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
             },
             review_reason: None,
         };

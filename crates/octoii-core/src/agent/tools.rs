@@ -34,7 +34,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 continue;
             }
             let id = self
-                .effect_id("octoii/v2/tool-effect", call.call.id.as_bytes())
+                .effect_id("octoii/v1/tool-effect", call.call.id.as_bytes())
                 .await?;
             if let Some(event) = self.reserve_tool_receipt(id, &call).await? {
                 self.record_tool_result(event).await?;
@@ -57,7 +57,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         input: ToolEffectInput,
     ) -> Result<(), AgentError> {
         let id = self
-            .effect_id("octoii/v2/tool-effect", input.call.id.as_bytes())
+            .effect_id("octoii/v1/tool-effect", input.call.id.as_bytes())
             .await?;
         self.schedule_tool_effect_with_id(id, input)
     }
@@ -88,7 +88,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         input: ToolEffectInput,
     ) -> Result<(), AgentError> {
         let id = self
-            .effect_id("octoii/v2/tool-reconcile-managed", input.call.id.as_bytes())
+            .effect_id("octoii/v1/tool-reconcile-managed", input.call.id.as_bytes())
             .await?;
         let payload = encode(&input)?;
         self.state
@@ -216,7 +216,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         }
         if !reviews.is_empty() {
             let id = self
-                .effect_id("octoii/v2/review", REVIEW_EFFECT_KIND)
+                .effect_id("octoii/v1/review", REVIEW_EFFECT_KIND)
                 .await?;
             let payload = encode(&ReviewInput {
                 calls: reviews.clone(),
@@ -231,8 +231,40 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             });
         }
         if !gated.is_empty() {
-            self.request_approval(ApprovalKind::ToolCalls(gated))
-                .await?;
+            let kind = if gated.len() == 1 && gated[0].call.name == "secret.request" {
+                let call = gated.pop().expect("single secret request");
+                let label = call
+                    .call
+                    .arguments
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("secret")
+                    .to_owned();
+                let purpose = call
+                    .call
+                    .arguments
+                    .get("purpose")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let consumer = call
+                    .call
+                    .arguments
+                    .get("consumer")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                ApprovalKind::SecretRequest {
+                    call: Box::new(call),
+                    label,
+                    purpose,
+                    consumer,
+                    mode: SecretRequestMode::AuthorizeExisting,
+                }
+            } else {
+                ApprovalKind::ToolCalls(gated)
+            };
+            self.request_approval(kind).await?;
         }
         self.schedule_tools(automatic).await?;
         self.advance_tools().await
@@ -350,6 +382,23 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 .await?;
             }
             (
+                ApprovalKind::SecretRequest { call, .. },
+                ApprovalOutcome::ToolCalls {
+                    decisions,
+                    requested_instead,
+                },
+            ) => {
+                self.resolve_tool_calls(
+                    vec![*call],
+                    decisions,
+                    requested_instead,
+                    verified.managed_approvals,
+                    verified.tool_approvals,
+                    policies,
+                )
+                .await?;
+            }
+            (
                 ApprovalKind::Question {
                     call_id, tool_name, ..
                 },
@@ -379,6 +428,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     is_error,
                     interrupted: false,
                     view_id: None,
+                    duration_ms: None,
+                    file_diff: None,
                 })
                 .await?;
             }
@@ -451,13 +502,15 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                         is_error: true,
                         interrupted: false,
                         view_id: None,
+                        duration_ms: None,
+                        file_diff: None,
                     })
                     .await?;
                 }
             }
         }
         if !persistent.is_empty() {
-            let id = self.effect_id("octoii/v2/grant", GRANT_EFFECT_KIND).await?;
+            let id = self.effect_id("octoii/v1/grant", GRANT_EFFECT_KIND).await?;
             let payload = encode(&persistent)?;
             self.state
                 .pending_effects
@@ -605,6 +658,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     is_error: true,
                     interrupted: true,
                     view_id: None,
+                    duration_ms: None,
+                    file_diff: None,
                 })
                 .await?;
                 self.interrupt(id, started_epoch, &summary).await?;
@@ -633,6 +688,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 is_error: true,
                 interrupted: true,
                 view_id: None,
+                duration_ms: None,
+                file_diff: None,
             }));
         }
         if let Some(at) = output.completed_ms {
@@ -661,6 +718,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                         is_error: true,
                         interrupted: false,
                         view_id: None,
+                        duration_ms: None,
+                        file_diff: None,
                     }));
                 }
             }
@@ -685,12 +744,40 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     "thread dispatch denied".into(),
                 )));
             }
+            let peer_id = hex::encode(dispatch.target.0);
             if dispatch.notify_on_settle
                 && matches!(tool_name.as_str(), "thread.delegate" | "thread.fork")
             {
-                self.state
-                    .child_dispatches
-                    .insert(hex::encode(dispatch.target.0));
+                self.state.child_dispatches.insert(peer_id.clone());
+            }
+            let outbound_direction = match dispatch.kind {
+                ThreadDispatchKind::Message if dispatch.action == ThreadDispatchAction::Message => {
+                    Some(PeerExchangeDirection::Sent)
+                }
+                ThreadDispatchKind::Fork => Some(PeerExchangeDirection::Forked),
+                ThreadDispatchKind::MergeBack => Some(PeerExchangeDirection::MergedBack),
+                _ => None,
+            };
+            if let Some(direction) = outbound_direction {
+                let raw_excerpt = if !dispatch.text.trim().is_empty() {
+                    dispatch.text.as_str()
+                } else {
+                    dispatch
+                        .handoff
+                        .as_ref()
+                        .map_or("", |handoff| handoff.narrative.as_str())
+                };
+                let excerpt =
+                    crate::catalog::bounded_excerpt(raw_excerpt, PEER_EXCHANGE_EXCERPT_MAX_CHARS)
+                        .unwrap_or_default();
+                self.append(ThreadEvent::PeerExchange {
+                    direction,
+                    peer_thread: peer_id,
+                    excerpt,
+                    artifact_ids: dispatch.artifacts.clone(),
+                    diff_stat: None,
+                })
+                .await?;
             }
             self.cx.directive(Directive::SendSignal {
                 target: dispatch.target,
@@ -702,6 +789,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     handoff: dispatch.handoff,
                     artifacts: dispatch.artifacts,
                     action: dispatch.action,
+                    kind: dispatch.kind,
                 })?,
             });
         }
@@ -758,11 +846,19 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         }
         match output.wait {
             Some(ToolWait::Dormant) => self.state.dormancy_requested = true,
-            Some(ToolWait::Question { prompt }) => {
+            Some(ToolWait::Question {
+                prompt,
+                options,
+                multi_select,
+                allow_custom,
+            }) => {
                 self.request_approval(ApprovalKind::Question {
                     call_id,
                     tool_name,
                     prompt,
+                    options,
+                    multi_select,
+                    allow_custom,
                 })
                 .await?;
                 return Ok(None);
@@ -776,6 +872,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             is_error: output.is_error,
             interrupted: false,
             view_id,
+            duration_ms: output.duration_ms,
+            file_diff: output.file_diff,
         }))
     }
 
@@ -824,6 +922,12 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 .insert(artifact.id.clone(), ArtifactSummary::from(&artifact));
             self.cx
                 .put(artifact_key(&artifact.id), encode(&artifact)?)?;
+            self.append(ThreadEvent::ArtifactUpdated {
+                artifact_id: artifact.id,
+                title: artifact.title,
+                revision: artifact.revision,
+            })
+            .await?;
         }
         self.cx.put(ARTIFACT_INDEX, encode(&index)?)?;
         Ok(())
@@ -838,6 +942,8 @@ fn invalid_tool_arguments(call: ToolCall, error: &'static str) -> ThreadEvent {
         is_error: true,
         interrupted: false,
         view_id: None,
+        duration_ms: None,
+        file_diff: None,
     }
 }
 
@@ -885,5 +991,7 @@ pub(super) fn failed_tool(call_id: String, tool_name: String, summary: String) -
         is_error: true,
         interrupted: false,
         view_id: None,
+        duration_ms: None,
+        file_diff: None,
     }
 }
