@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use octoii_ai::vocabulary::ReasoningEffort;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use siphon_db::{MergePolicies, MergePolicy};
 use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
@@ -34,6 +34,7 @@ pub enum ThreadStatus {
     Running,
     WaitingApproval,
     Dormant,
+    Failed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -62,6 +63,8 @@ pub struct ThreadSummary {
 pub struct WorkspaceSpec {
     pub id: WorkspaceId,
     pub name: String,
+    #[serde(default, skip_serializing_if = "WorkspaceMarker::is_empty")]
+    pub marker: WorkspaceMarker,
     #[serde(with = "checkout_map")]
     pub host_bindings: BTreeMap<DeviceId, HostCheckout>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,6 +73,90 @@ pub struct WorkspaceSpec {
     pub default_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceColor {
+    Rose,
+    Amber,
+    Olive,
+    Sage,
+    Teal,
+    Blue,
+    Violet,
+    Slate,
+}
+
+impl WorkspaceColor {
+    pub const ALL: [Self; 8] = [
+        Self::Rose,
+        Self::Amber,
+        Self::Olive,
+        Self::Sage,
+        Self::Teal,
+        Self::Blue,
+        Self::Violet,
+        Self::Slate,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rose => "Rose",
+            Self::Amber => "Amber",
+            Self::Olive => "Olive",
+            Self::Sage => "Sage",
+            Self::Teal => "Teal",
+            Self::Blue => "Blue",
+            Self::Violet => "Violet",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("Enter a single emoji or leave it blank")]
+pub struct InvalidWorkspaceEmoji;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMarker {
+    #[serde(default, deserialize_with = "deserialize_emoji")]
+    emoji: Option<String>,
+    #[serde(default)]
+    pub color: Option<WorkspaceColor>,
+}
+
+impl WorkspaceMarker {
+    pub fn new(emoji: &str, color: Option<WorkspaceColor>) -> Result<Self, InvalidWorkspaceEmoji> {
+        let emoji = emoji.trim();
+        let emoji = if emoji.is_empty() {
+            None
+        } else {
+            Some(
+                emojis::get(emoji)
+                    .ok_or(InvalidWorkspaceEmoji)?
+                    .as_str()
+                    .to_owned(),
+            )
+        };
+        Ok(Self { emoji, color })
+    }
+
+    pub fn emoji(&self) -> Option<&str> {
+        self.emoji.as_deref()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.emoji.is_none() && self.color.is_none()
+    }
+}
+
+fn deserialize_emoji<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let value = Option::<String>::deserialize(input)?;
+    WorkspaceMarker::new(value.as_deref().unwrap_or_default(), None)
+        .map(|marker| marker.emoji)
+        .map_err(de::Error::custom)
 }
 
 impl WorkspaceSpec {
@@ -314,6 +401,7 @@ mod tests {
         let mut project = WorkspaceSpec {
             id: "project".into(),
             name: "Project".into(),
+            marker: WorkspaceMarker::default(),
             host_bindings: BTreeMap::from([(local, primary), (peer, secondary)]),
             tracked_folders: Vec::new(),
             default_profile: None,
@@ -321,6 +409,7 @@ mod tests {
         };
         let encoded = encode(&project).unwrap();
         let value: serde_json::Value = decode(&encoded).unwrap();
+        assert!(value.get("marker").is_none());
         assert_eq!(
             value["host_bindings"][hex::encode(local.0)]["state"],
             "ready"
@@ -330,6 +419,35 @@ mod tests {
         assert_eq!(project.select_checkout(DeviceId([3; 32])), None);
         project.host_bindings.get_mut(&local).unwrap().state = CheckoutState::Unavailable;
         assert_eq!(project.select_checkout(local).unwrap().0, peer);
+    }
+
+    #[test]
+    fn workspace_markers_validate_and_normalize_emoji_in_memory_and_on_wire() {
+        let marker = WorkspaceMarker::new("  🏳️‍🌈 ", Some(WorkspaceColor::Teal)).unwrap();
+        assert_eq!(marker.emoji(), Some("🏳️‍🌈"));
+        assert_eq!(
+            decode::<WorkspaceMarker>(&encode(&marker).unwrap()).unwrap(),
+            marker
+        );
+        assert!(WorkspaceMarker::new("", None).unwrap().is_empty());
+        for invalid in ["x", "🚀🌎", "\nfoo", "✨\u{202e}"] {
+            assert_eq!(
+                WorkspaceMarker::new(invalid, None),
+                Err(InvalidWorkspaceEmoji)
+            );
+            assert!(
+                serde_json::from_value::<WorkspaceMarker>(serde_json::json!({
+                    "emoji": invalid
+                }))
+                .is_err()
+            );
+        }
+        assert!(
+            serde_json::from_value::<WorkspaceMarker>(serde_json::json!({
+                "color": "#FF0000"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

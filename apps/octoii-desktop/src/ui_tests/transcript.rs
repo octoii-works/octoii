@@ -162,21 +162,6 @@ async fn transcript_pages_automatically_and_restores_the_single_reader() {
         })
         .await;
 
-        ui.press("prompt-ruler-119");
-        ui.wait_for("the ruler reveals a prompt", |tree| {
-            transcript_row_offset(tree, "thread-row-119") == Some(0.0)
-        })
-        .await;
-        assert_eq!(ui.snapshot().focus, composer);
-        ui.driver
-            .app_mut()
-            .update_window(ui.window, |w| w.focus("prompt-ruler"))
-            .unwrap();
-        ui.key(Key::Down, Modifiers::empty());
-        ui.wait_for("keyboard navigation reveals the next prompt", |tree| {
-            transcript_row_offset(tree, "thread-row-120") == Some(0.0)
-        })
-        .await;
         ui.close();
         runtime.shutdown().await.unwrap();
         stop.send(()).unwrap();
@@ -264,6 +249,18 @@ async fn high_frequency_live_tokens_keep_the_history_and_tool_rows_mounted() {
         let tool = ui.node("live-call-task").target;
         ui.wait_for("the snapshot's text", |tree| has_text(tree, "Late join"))
             .await;
+        let tree = ui.runtime_window().tree();
+        let live_block = tree.test_ids("live-message")[0];
+        let live_text = tree
+            .subtree(live_block)
+            .find(|&id| {
+                tree.text(id)
+                    .is_some_and(|text| text.text.as_ref() == "Late join")
+            })
+            .expect("live Markdown text node");
+        assert!(tree.text_reveal(live_text).is_some_and(|reveal| {
+            !reveal.finished && reveal.revealed_bytes == "Late join".len()
+        }));
         let report = Instant::now();
         let mut expected = String::from("Late join");
         for _ in 0..16 {

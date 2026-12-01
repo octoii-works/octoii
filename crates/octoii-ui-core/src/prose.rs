@@ -21,7 +21,7 @@ use crate::{
         keyed_by,
         tokens::{RADIUS_MD, SPACE_3},
     },
-    theme::{ThemeSettings, WELL},
+    theme::ThemeSettings,
 };
 
 #[derive(Clone, PartialEq)]
@@ -112,8 +112,8 @@ pub fn compute_theme(theme: Store<ThemeSettings>) -> impl Fn(&mut ReadCx<'_>) ->
                 font_size: Some(code_size),
             },
             code_block: CodeBlockStyle {
-                background: WELL.into(),
-                header_background: WELL.into(),
+                background: ColorToken::Surface.into(),
+                header_background: ColorToken::Surface.into(),
                 border_color: Color::TRANSPARENT.into(),
                 radius: RADIUS_MD.into(),
                 padding: px(SPACE_3),

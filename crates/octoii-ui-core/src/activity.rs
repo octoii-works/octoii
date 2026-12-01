@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use octara::prelude::*;
 use octoii_client::reactive::CatalogProjection;
 
-use crate::{App, Section, ThreadNotification, ThreadNotificationKind, bridge::thread_title_text};
+use crate::{App, ThreadNotification, ThreadNotificationKind, bridge::thread_title_text};
 
 const UNDO_DURATION: Duration = Duration::from_secs(5);
 
@@ -61,7 +61,7 @@ impl Activity {
                     return;
                 };
                 let reading = w.read(|r| {
-                    if r.get(self.window_active) && r.get(app.layout.section) == Section::Thread {
+                    if r.get(self.window_active) && r.get(app.layout.section).has_thread() {
                         r.get(app.layout.current)
                     } else {
                         None
@@ -108,7 +108,7 @@ impl Activity {
         );
         b.watch(
             move |r| {
-                (r.get(self.window_active) && r.get(app.layout.section) == Section::Thread)
+                (r.get(self.window_active) && r.get(app.layout.section).has_thread())
                     .then(|| r.get(app.layout.current))
                     .flatten()
             },

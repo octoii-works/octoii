@@ -6,7 +6,7 @@ use octoii_core::catalog::{McpConfig, McpTransport};
 use octoii_ui_core::{
     App,
     design::{
-        controls::{segmented_control, surface_control},
+        controls::segmented_control,
         disclosure::disclosure_row,
         keyed_by,
         surface::{hairline_divider, section_heading},
@@ -347,11 +347,12 @@ fn probe(w: &mut WriteCx<'_>, app: App, name: &str, health: Signal<Health>) {
 fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
     let transport = segmented_control(
         b,
+        "mcp-transport",
         "Transport",
         editor.transport.into(),
         [
-            (Transport::Stdio, "Stdio", "mcp-stdio"),
-            (Transport::Http, "HTTP", "mcp-http"),
+            (Transport::Stdio, "Stdio", "stdio"),
+            (Transport::Http, "HTTP", "http"),
         ],
     );
     col()
@@ -361,7 +362,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
             move |r| r.get(editor.target) == Some(Target::New),
             move |_| field(editor.name, editor.saving, "Server name", "Server name"),
         ))
-        .child(transport.disabled_when(editor.saving))
+        .child(transport.configure(move |group| group.disabled_when(editor.saving)))
         .child(keyed_by(
             "mcp-transport-details",
             move |r| r.get(editor.transport),
@@ -375,7 +376,8 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
                         "/path/to/program",
                     ))
                     .child(
-                        surface_control(text_area(editor.args.into()).build())
+                        text_area(editor.args.into())
+                            .build()
                             .disabled_when(editor.saving)
                             .rows(2, 4)
                             .label("Program arguments")
@@ -468,7 +470,8 @@ fn field(
     placeholder: &'static str,
 ) -> El {
     col().child(
-        surface_control(text_field(signal.into()).build())
+        text_field(signal.into())
+            .build()
             .disabled_when(saving)
             .label(label)
             .placeholder(placeholder),

@@ -6,7 +6,9 @@ use siphon_db::BlobCap;
 use siphon_durable::EffectId;
 use siphon_store::{DeviceId, ScopeId};
 
-use super::{SignedApprovalResolution, WatchControl, WatchDirective, WatchRecord};
+use super::{
+    AutomationRunOutcome, SignedApprovalResolution, WatchControl, WatchDirective, WatchRecord,
+};
 
 use crate::llm::{LlmResponse, ToolCall};
 use crate::routing::DeviceSelector;
@@ -36,6 +38,8 @@ pub struct AgentState {
     pub active_turn_id: Option<u64>,
     #[serde(default)]
     pub completed_turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_turn_outcome: Option<AutomationRunOutcome>,
     #[serde(with = "effect_map")]
     pub pending_effects: BTreeMap<EffectId, PendingEffectMeta>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

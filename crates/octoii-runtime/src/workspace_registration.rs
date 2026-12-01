@@ -67,7 +67,9 @@ fn read(directory: &Path) -> Result<BTreeMap<String, String>> {
 
 #[cfg(test)]
 mod tests {
-    use octoii_core::catalog::{CheckoutState, HostCheckout, WorkspaceSpec, workspace_key};
+    use octoii_core::catalog::{
+        CheckoutState, HostCheckout, WorkspaceColor, WorkspaceMarker, WorkspaceSpec, workspace_key,
+    };
 
     use super::*;
     use crate::LocalProfile;
@@ -85,6 +87,7 @@ mod tests {
         let forged = WorkspaceSpec {
             id: "forged".into(),
             name: "forged".into(),
+            marker: Default::default(),
             tracked_folders: Vec::new(),
             default_profile: None,
             scripts: BTreeMap::new(),
@@ -108,13 +111,32 @@ mod tests {
 
         let workspace = profile.register_workspace(root.clone()).await.unwrap();
         assert_ne!(workspace.id, forged.id);
+        assert!(workspace.marker.is_empty());
         assert_eq!(
             profile.register_workspace(root.clone()).await.unwrap(),
             workspace
         );
+        let marker = WorkspaceMarker::new("🚀", Some(WorkspaceColor::Blue)).unwrap();
+        assert!(matches!(
+            profile
+                .set_workspace_marker("missing", marker.clone())
+                .await,
+            Err(Error::UnknownWorkspace(_))
+        ));
+        profile
+            .set_workspace_marker(&workspace.id, marker.clone())
+            .await
+            .unwrap();
+        let registered_again = profile.register_workspace(root.clone()).await.unwrap();
+        assert_eq!(registered_again.marker, marker);
+        assert_eq!(registered_again.host_bindings, workspace.host_bindings);
         drop(profile);
 
         let profile = LocalProfile::open(&profile_path).await.unwrap();
+        assert_eq!(
+            profile.workspace(&workspace.id).await.unwrap().marker,
+            marker
+        );
         assert_eq!(
             profile.workspace_root(&workspace.id).await.unwrap(),
             root.canonicalize().unwrap()

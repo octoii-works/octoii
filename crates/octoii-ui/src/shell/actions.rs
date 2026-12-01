@@ -1,8 +1,9 @@
 use octara::prelude::*;
 use octoii_core::agent::AgentPhase;
-use octoii_ui_views::panel::PanelState;
+use octoii_ui_core::{SettingsPage, design::navigation::HistoryDirection};
+use octoii_ui_views::panel::{PanelState, browser_is_active};
 
-use crate::{App, Section};
+use crate::{App, WorkspaceRoute};
 
 pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState, root: El) -> El {
     b.menus(move |r| {
@@ -12,7 +13,9 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                 items: vec![menu("Close Window", "octoii.close", "mod+w")],
             }];
         }
-        let thread = (r.get(app.layout.section) == Section::Thread)
+        let thread = r
+            .get(app.layout.section)
+            .has_thread()
             .then(|| r.get(app.layout.current))
             .flatten();
         let running = thread.as_deref().is_some_and(|id| {
@@ -50,7 +53,15 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                         checked: None,
                         shortcut: None,
                     },
-                    menu("Focus Composer", "octoii.focus", "mod+l"),
+                    menu(
+                        if browser_is_active(r, app, panel) {
+                            "Focus Address"
+                        } else {
+                            "Focus Composer"
+                        },
+                        "octoii.focus",
+                        "mod+l",
+                    ),
                     menu("Next Approval", "octoii.next-approval", "mod+shift+a"),
                     MenuItem::Action {
                         id: "octoii.stop".into(),
@@ -82,21 +93,13 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
     }
     root.on_command("octoii.new", move |w| app.begin_new(w))
         .on_command("octoii.settings", move |w| {
-            app.navigate(w, Section::Settings)
+            app.open_settings(w, SettingsPage::General)
         })
         .on_command("octoii.settings.accounts", move |w| {
-            w.set(
-                app.layout.settings_destination,
-                Some(octoii_ui_core::SettingsDestination::Accounts),
-            );
-            app.navigate(w, Section::Settings);
+            app.open_settings(w, SettingsPage::Accounts);
         })
         .on_command("octoii.settings.workspaces", move |w| {
-            w.set(
-                app.layout.settings_destination,
-                Some(octoii_ui_core::SettingsDestination::Workspaces),
-            );
-            app.navigate(w, Section::Settings);
+            app.open_settings(w, SettingsPage::Workspaces);
         })
         .on_command("octoii.commands", move |w| {
             w.update(app.layout.commands_open, |open| *open = !*open)
@@ -111,13 +114,35 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
                 w.request_command_after_commit("workbench.focus-conversation");
             }
         })
-        .on_command("workbench.focus-conversation", |w| {
-            w.focus("thread-panel-toggle")
+        .on_command("workbench.focus-conversation", move |w| {
+            if w.get(app.layout.section) == WorkspaceRoute::ThreadDetails {
+                w.focus("workbench-route-focus");
+            } else {
+                w.focus("thread-panel-toggle");
+            }
         })
-        .on_command("octoii.focus", move |w| w.focus("composer"))
+        .on_command("workbench.focus-route", move |w| {
+            let panel_full = w.get(app.layout.panel_open)
+                && (w.get(app.layout.compact) || w.get(app.layout.panel_filled));
+            if panel_full {
+                w.focus("workbench-panel-route-focus");
+            } else {
+                w.focus("workbench-route-focus");
+            }
+        })
+        .on_command("octoii.focus", move |w| {
+            if w.get(app.layout.commands_open) || w.get(app.layout.settings_open) {
+                return;
+            }
+            if w.read(|r| browser_is_active(r, app, panel)) {
+                w.request_command("browser.address");
+            } else {
+                w.focus("composer");
+            }
+        })
         .on_command("octoii.next-approval", move |w| app.next_approval(w))
         .on_command("octoii.changes", move |w| {
-            if w.get(app.layout.section) == Section::Thread {
+            if w.get(app.layout.section).has_thread() {
                 crate::panel::open_changes(w, &app, panel, None);
             }
         })
@@ -133,7 +158,7 @@ pub(super) fn register_commands(b: &mut BuildCx<'_>, app: App, panel: PanelState
             } else if w.get(app.layout.sidebar_open) && w.get(app.layout.compact) {
                 w.set(app.layout.sidebar_open, false);
             } else {
-                app.navigate(w, Section::Thread);
+                app.travel(w, HistoryDirection::Back);
             }
         })
 }

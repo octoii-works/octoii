@@ -2014,6 +2014,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "emojis"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589871e639330783bc20ad89d32ac1b049e02c273d96c907ca27478c8bc674a2"
+dependencies = [
+ "phf 0.13.1",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4941,8 +4950,8 @@ dependencies = [
 
 [[package]]
 name = "octara"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara-kernel",
  "octara-macros",
@@ -4957,8 +4966,8 @@ dependencies = [
 
 [[package]]
 name = "octara-biometrics"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "futures-lite",
@@ -4974,8 +4983,8 @@ dependencies = [
 
 [[package]]
 name = "octara-desktop-shell"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "async-lock",
  "futures-lite",
@@ -4991,8 +5000,8 @@ dependencies = [
 
 [[package]]
 name = "octara-devtools"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara",
  "octara-inspect",
@@ -5003,8 +5012,8 @@ dependencies = [
 
 [[package]]
 name = "octara-gpu"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -5023,8 +5032,8 @@ dependencies = [
 
 [[package]]
 name = "octara-haptics"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "js-sys",
  "objc2 0.6.5",
@@ -5037,16 +5046,16 @@ dependencies = [
 
 [[package]]
 name = "octara-headless"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara",
 ]
 
 [[package]]
 name = "octara-host-native"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -5091,8 +5100,8 @@ dependencies = [
 
 [[package]]
 name = "octara-icons"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara-kernel",
  "octara-model",
@@ -5100,8 +5109,8 @@ dependencies = [
 
 [[package]]
 name = "octara-inspect"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -5120,13 +5129,13 @@ dependencies = [
 
 [[package]]
 name = "octara-kernel"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 
 [[package]]
 name = "octara-kit"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara",
  "octara-headless",
@@ -5135,8 +5144,8 @@ dependencies = [
 
 [[package]]
 name = "octara-macros"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5145,8 +5154,8 @@ dependencies = [
 
 [[package]]
 name = "octara-markdown"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -5159,8 +5168,8 @@ dependencies = [
 
 [[package]]
 name = "octara-model"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "bitflags",
  "color",
@@ -5176,8 +5185,8 @@ dependencies = [
 
 [[package]]
 name = "octara-network"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "async-io",
  "block2 0.6.2",
@@ -5193,8 +5202,8 @@ dependencies = [
 
 [[package]]
 name = "octara-notifications"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "futures-lite",
@@ -5215,8 +5224,8 @@ dependencies = [
 
 [[package]]
 name = "octara-picker"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "js-sys",
@@ -5238,8 +5247,8 @@ dependencies = [
 
 [[package]]
 name = "octara-pipeline"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "accesskit",
  "bitflags",
@@ -5260,8 +5269,8 @@ dependencies = [
 
 [[package]]
 name = "octara-render"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -5280,8 +5289,8 @@ dependencies = [
 
 [[package]]
 name = "octara-render-metal"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -5300,8 +5309,8 @@ dependencies = [
 
 [[package]]
 name = "octara-render-vulkan"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "ash",
  "octara-kernel",
@@ -5312,8 +5321,8 @@ dependencies = [
 
 [[package]]
 name = "octara-runtime"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "octara-kernel",
  "octara-model",
@@ -5327,8 +5336,8 @@ dependencies = [
 
 [[package]]
 name = "octara-secure-store"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "futures-lite",
  "js-sys",
@@ -5343,8 +5352,8 @@ dependencies = [
 
 [[package]]
 name = "octara-tree"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "bitflags",
  "octara-kernel",
@@ -5357,8 +5366,8 @@ dependencies = [
 
 [[package]]
 name = "octara-webview"
-version = "0.1.7"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.7#071fe7f548fdb1c0b01252435587050ffff7d3aa"
+version = "0.1.8"
+source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.8#5932f88a95ae11cb5925789189568342860cb1ee"
 dependencies = [
  "block2 0.6.2",
  "gdkx11",
@@ -5473,6 +5482,7 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "ed25519-dalek 2.2.0",
+ "emojis",
  "futures-util",
  "globset",
  "hex",
@@ -5982,6 +5992,7 @@ dependencies = [
  "octoii-core",
  "octoii-ui-core",
  "serde",
+ "url",
 ]
 
 [[package]]
@@ -6289,6 +6300,15 @@ dependencies = [
 
 [[package]]
 name = "phf"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
+dependencies = [
+ "phf_shared 0.13.1",
+]
+
+[[package]]
+name = "phf"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
@@ -6359,6 +6379,15 @@ name = "phf_shared"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
 dependencies = [
  "siphasher",
 ]

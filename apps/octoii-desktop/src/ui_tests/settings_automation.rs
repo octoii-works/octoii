@@ -1,7 +1,7 @@
 use super::*;
 use octara::{
     HostCommand,
-    prelude::{Answer, Ask, WindowViewport},
+    prelude::{Answer, Ask, Checked, Rect, WindowViewport},
 };
 use octoii_core::agent::{
     AutomationRunOutcome, AutomationRunStatus, AutomationState, WatchRecord, WatchTrigger,
@@ -18,20 +18,22 @@ async fn app_launch_at_login_requires_an_explicit_setting_change() {
         });
         let mut ui = Ui::launch_on(runtime.clone(), SCREEN_WIDE, platform);
         ui.press("sidebar-settings");
-        ui.press("settings-daemon");
         ui.wait_for("app launch at login is off", |tree| {
-            shows_text(tree, "Launch app at login")
+            node(tree, "desktop-launch-at-login").and_then(|item| item.checked)
+                == Some(Checked::Unchecked)
         })
         .await;
 
         ui.press("desktop-launch-at-login");
         ui.wait_for("app launch at login is on", |tree| {
-            shows_text(tree, "Disable app launch at login")
+            node(tree, "desktop-launch-at-login").and_then(|item| item.checked)
+                == Some(Checked::Checked)
         })
         .await;
         ui.press("desktop-launch-at-login");
         ui.wait_for("app launch at login is off again", |tree| {
-            shows_text(tree, "Launch app at login")
+            node(tree, "desktop-launch-at-login").and_then(|item| item.checked)
+                == Some(Checked::Unchecked)
         })
         .await;
 
@@ -78,7 +80,10 @@ async fn desktop_creates_pauses_and_resumes_a_durable_automation() {
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.press(&sidebar_id(&target));
         ui.wait_for_title("Release checklist").await;
-        ui.press("sidebar-automations");
+        ui.press("sidebar-commands");
+        ui.wait_for_node("command-palette-search").await;
+        ui.text("Automations");
+        ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for("the unopened thread's watch", |tree| {
             shows_text(tree, "Unopened audit watch")
         })
@@ -92,7 +97,7 @@ async fn desktop_creates_pauses_and_resumes_a_durable_automation() {
         );
 
         ui.press("new-automation");
-        ui.press("automation-interval");
+        ui.press("automation-trigger-option-interval");
         ui.replace_text("automation-name", "Release status");
         ui.replace_text("automation-instructions", "Read the release checklist.");
         ui.replace_text("automation-trigger-value", "60");
@@ -159,7 +164,7 @@ async fn desktop_settings_previews_edits_and_deletes_a_saved_skill() {
         let runtime = connect(&profile).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.press("sidebar-settings");
-        ui.press("settings-integrations");
+        ui.press("settings-extensions");
         ui.wait_for("Skills & MCP settings", |tree| {
             shows_text(tree, "Skills") && shows_text(tree, "MCP servers")
         })
@@ -228,17 +233,47 @@ async fn settings_search_reveals_and_focuses_the_exact_setting() {
         let opener = ui.snapshot().focus;
         ui.command("octoii.settings");
 
-        ui.replace_text("settings-search", "diff markers");
-        assert!(ui.has("appearance-diff-markers-color"));
-        assert!(ui.has("find-setting-diff-markers"));
+        let tree = ui.snapshot();
+        let window = ui.runtime_window();
+        let bounds = |id| {
+            let target = node(&tree, id).unwrap().target;
+            let rect = window.devtools_node_bounds(target.node().unwrap()).unwrap();
+            (target, rect)
+        };
+        let (_, pane) = bounds("settings-scroll");
+        let (font, control) = bounds("appearance-ui-font");
+        let point = point(control.x + control.w / 2.0, control.y + control.h / 2.0);
+        assert!(pane.contains(point));
+        assert_eq!(window.hit_test(point).unwrap().action, Some(font));
+
+        let navigation = ui.node("settings-sections").target;
+        let categories = tree
+            .nodes
+            .iter()
+            .filter(|item| item.parent == Some(navigation))
+            .filter_map(|item| item.test_id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            categories,
+            [
+                "settings-general",
+                "settings-models",
+                "settings-accounts",
+                "settings-workspaces",
+                "settings-extensions",
+                "settings-secrets",
+            ]
+        );
+        ui.replace_text("settings-search", "code font");
+        assert!(ui.has("find-setting-code-font"));
         ui.key(Key::Enter, Modifiers::empty());
         assert_eq!(
             ui.snapshot().focus,
-            Some(ui.node("setting-diff-markers").target)
+            Some(ui.node("setting-code-font").target)
         );
 
         ui.replace_text("settings-search", "missing setting");
-        assert!(shows_text(&ui.snapshot(), "No settings found"));
+        assert!(shows_text(&ui.snapshot(), "No results"));
         ui.press("settings-search-clear");
         assert!(ui.has("settings-models"));
 
@@ -267,7 +302,7 @@ async fn settings_share_the_editor_and_leave_guard_across_widths() {
         let runtime = connect(&profile).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.command("octoii.settings");
-        ui.press("settings-integrations");
+        ui.press("settings-extensions");
         ui.press("new-skill");
         ui.replace_text("skill-instructions", "Unsaved instructions");
         let field = ui.node("skill-instructions").target;
@@ -283,7 +318,32 @@ async fn settings_share_the_editor_and_leave_guard_across_widths() {
             Some("Unsaved instructions")
         );
 
-        ui.press("settings-close");
+        ui.back();
+        answer_discard_prompt(&mut ui, 0);
+        assert_eq!(ui.snapshot().focus, Some(field));
+        assert_eq!(ui.node("skill-instructions").target, field);
+
+        let close = ui.node("settings-close").target;
+        let bounds = ui
+            .driver
+            .app()
+            .runtime()
+            .window(ui.window)
+            .unwrap()
+            .devtools_node_bounds(close.node().unwrap())
+            .unwrap();
+        let pos = point(bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0);
+        assert!(
+            Rect::new(0.0, 0.0, SCREEN_COMPACT.width, SCREEN_COMPACT.height).contains(pos),
+            "close target {bounds:?} is outside the compact viewport"
+        );
+        ui.act(
+            close,
+            AgentAction::Tap {
+                pos,
+                modifiers: Modifiers::empty(),
+            },
+        );
         answer_discard_prompt(&mut ui, 0);
         assert_eq!(ui.snapshot().focus, Some(field));
         assert_eq!(

@@ -126,6 +126,7 @@ fn fixture_app(
     octoii_ui::app(runtime, platform)
         .with_module(octara_biometrics::mock())
         .with_module(octara_desktop_shell::mock())
+        .with_module(octara_haptics::mock())
         .with_module(octara_network::mock())
         .with_module(notifications)
         .with_module(octara_picker::mock())
@@ -135,7 +136,7 @@ fn fixture_app(
 struct Ui {
     driver: Box<HeadlessDriver>,
     window: WindowId,
-    carets: octoii_ui::DraftCarets,
+    carets: octoii_ui::EditorSelections,
 }
 
 impl Ui {
@@ -143,7 +144,7 @@ impl Ui {
         Self {
             driver: Box::new(driver),
             window,
-            carets: octoii_ui::DraftCarets::default(),
+            carets: octoii_ui::EditorSelections::default(),
         }
     }
 

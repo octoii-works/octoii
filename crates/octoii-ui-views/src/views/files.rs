@@ -2,13 +2,14 @@
 
 use std::{ops::Range, sync::Arc};
 
-use octara::prelude::*;
+use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::{button, icon_button, separator};
+use octara_kit::{button, icon_button};
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
     design::code::{SOURCE_PREVIEW_BYTES, source_language, source_lines},
+    theme::ThemeSettings,
 };
 
 use super::{
@@ -18,7 +19,7 @@ use super::{
 };
 use super::{
     source::{MAX_LINE_PREVIEW_BYTES, next_revision, row_height, text_chunk},
-    tree::{TreeNavigation, TreeStyle, file_tree, project_files, workbench_wide},
+    tree::{TreeNavigation, TreeStyle, file_tree, project_files, tree_rail, workbench_wide},
 };
 use crate::panel::{PanelState, TabKey};
 
@@ -41,6 +42,12 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let wide = workbench_wide(b, app);
     let navigation = TreeNavigation::new(b);
     let rail = b.signal(true);
+    let controls = FileTreeControls {
+        wide,
+        navigation,
+        rail,
+        tree,
+    };
     let selection = b.binding(
         move |r| panel.file(r, &read_thread),
         move |w, path| {
@@ -50,6 +57,11 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
             }
         },
     );
+    let file_tree = move || {
+        loaded(tree, "Loading workspace files…", move |b, paths| {
+            workspace_tree(b, paths, navigation, selection)
+        })
+    };
     let body = row()
         .grow(1.)
         .basis(0)
@@ -57,18 +69,7 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         .min_w(0)
         .child(show(
             move |r| r.get(wide) && r.get(rail) && !r.get(navigation.jump),
-            move |_| {
-                col()
-                    .w(172)
-                    .shrink(0.)
-                    .border_r(1.0)
-                    .border_color(octoii_ui_core::design::workbench::HAIRLINE)
-                    .child(loaded(
-                        tree,
-                        "Loading workspace files…",
-                        move |b, paths| workspace_tree(b, paths, navigation, selection),
-                    ))
-            },
+            move |_| tree_rail().child(file_tree()),
         ))
         .child(keyed(
             move |r| r.get(selection).unwrap_or_default(),
@@ -77,6 +78,7 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                     return col()
                         .grow(1.)
                         .min_w(0)
+                        .child(toolbar().child(controls.buttons()))
                         .child(status("Select a file to preview."))
                         .child(
                             button("Jump to File")
@@ -86,7 +88,7 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                         );
                 }
                 let owner = ViewOwner::new(app, panel, &file_thread, TabKey::Files, file_id(path));
-                file(b, owner, path.clone(), ViewAnchor::Whole)
+                file_with_controls(b, owner, path.clone(), ViewAnchor::Whole, Some(controls))
             },
         ));
     col()
@@ -97,44 +99,55 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
         .on_command("workbench.jump-to-file", move |w| {
             w.set(navigation.jump, true)
         })
-        .child(
-            toolbar()
-                .child(keyed(
-                    move |r| r.get(wide),
-                    move |_, wide| {
-                        if *wide {
-                            icon_button(icons::FOLDER)
-                                .label("Toggle file tree")
-                                .test_id("panel-files-tree-toggle")
-                                .on_press(move |w| w.update(rail, |open| *open = !*open))
-                                .build()
-                        } else {
-                            button("Jump to File")
-                                .sm()
-                                .ghost()
-                                .test_id("panel-files-jump")
-                                .on_press(move |w| w.set(navigation.jump, true))
-                                .build()
-                        }
-                    },
-                ))
-                .child(spacer())
-                .child(
-                    icon_button(icons::REFRESH_CW)
-                        .label("Refresh files")
-                        .test_id("panel-files-refresh")
-                        .on_press(move |w| tree.refresh(w)),
-                ),
-        )
-        .child(separator())
         .child(body)
-        .child(navigation.drawer(b, "panel-files-jump-drawer", move |_| {
-            col().h(360.).min_h(0).child(loaded(
-                tree,
-                "Loading workspace files…",
-                move |b, paths| workspace_tree(b, paths, navigation, selection),
+        .child(navigation.drawer(b, "panel-files-jump-drawer", move |_| file_tree()))
+}
+
+#[derive(Clone, Copy)]
+struct FileTreeControls {
+    wide: Memo<bool>,
+    navigation: TreeNavigation,
+    rail: Signal<bool>,
+    tree: Resource<Arc<Vec<String>>>,
+}
+
+impl FileTreeControls {
+    fn buttons(self) -> El {
+        let Self {
+            wide,
+            navigation,
+            rail,
+            tree,
+        } = self;
+        row()
+            .align(AlignItems::Center)
+            .shrink(0.)
+            .child(keyed(
+                move |r| r.get(wide),
+                move |_, wide| {
+                    if *wide {
+                        icon_button(icons::FOLDER)
+                            .label("Toggle file tree")
+                            .test_id("panel-files-tree-toggle")
+                            .on_press(move |w| w.update(rail, |open| *open = !*open))
+                            .build()
+                    } else {
+                        button("Jump to File")
+                            .sm()
+                            .ghost()
+                            .test_id("panel-files-jump")
+                            .on_press(move |w| w.set(navigation.jump, true))
+                            .build()
+                    }
+                },
             ))
-        }))
+            .child(
+                icon_button(icons::REFRESH_CW)
+                    .label("Refresh files")
+                    .test_id("panel-files-refresh")
+                    .on_press(move |w| tree.refresh(w)),
+            )
+    }
 }
 
 fn workspace_tree(
@@ -149,22 +162,47 @@ fn workspace_tree(
     file_tree(
         b,
         nav,
-        Arc::new(project_files(
-            paths.iter().map(|path| (path.as_str(), None)),
-        )),
+        &project_files(paths.iter().map(|path| (path.as_str(), ()))),
         selection,
         TreeStyle {
             id: "panel-file-tree",
             path_id: "panel-file-tree-",
             label: "Workspace file tree",
         },
+        |_| None,
     )
 }
 
 pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial: ViewAnchor) -> El {
-    let app = owner.app;
-    let bytes = file_query(b, app, &owner.thread, &path);
+    file_with_controls(b, owner, path, initial, None)
+}
+
+fn file_with_controls(
+    b: &mut BuildCx<'_>,
+    owner: ViewOwner,
+    path: String,
+    initial: ViewAnchor,
+    controls: Option<FileTreeControls>,
+) -> El {
+    let bytes = file_query(b, owner.app, &owner.thread, &path);
     let scroll = ScrollBookmark::new(b);
+    let selection_owner = owner.clone();
+    let range = b.memo(move |r| {
+        let max = r.with(bytes.read_only(), |state| {
+            ready_file(state).map_or(0, |text| text.len(ExtentAxis::Row) as u64)
+        });
+        let anchor = selection_owner
+            .panel
+            .anchor(r, &selection_owner.thread, &selection_owner.key);
+        match anchor.as_ref().unwrap_or(&initial) {
+            &ViewAnchor::Lines { start, end } if (1..=max).contains(&start) => {
+                Some((start, end.min(max).max(start)))
+            }
+            _ => None,
+        }
+    });
+    let reference = owner.clone();
+    let reference_path = path.clone();
     col()
         .test_id("panel-file")
         .grow(1.)
@@ -173,12 +211,48 @@ pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial:
         .min_w(0)
         .child(
             toolbar()
+                .children(controls.map(FileTreeControls::buttons))
                 .child(
                     text(path.clone())
-                        .text_size(FontSizeToken::Sm)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(FontSizeToken::Xs)
                         .min_w(0)
                         .grow(1.)
                         .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(
+                    quiet(bind(move |r| match r.get(range) {
+                        Some((line, end)) if line == end => format!("Line {line}"),
+                        Some((start, end)) => format!("Lines {start}–{end}"),
+                        None => "Select a line".into(),
+                    }))
+                    .text_family(FontFamilyToken::Mono)
+                    .test_id("panel-file-selection"),
+                )
+                .child(
+                    icon_button(icons::PAPERCLIP)
+                        .label("Add reference")
+                        .test_id("panel-file-reference")
+                        .disabled(bind(move |r| r.get(range).is_none()))
+                        .on_press(move |w| {
+                            let Some((start, end)) = w.get(range) else {
+                                return;
+                            };
+                            let snippet = w.with(bytes.read_only(), |state| {
+                                let text = ready_file(state)?;
+                                let ranks = (start - 1) as usize..end as usize;
+                                Some(excerpt(ranks.map(|rank| text.line(rank)), 12 * 1024))
+                            });
+                            if let Some(snippet) = snippet {
+                                reference.stage_text(
+                                    w,
+                                    ViewKind::File,
+                                    ViewAnchor::Lines { start, end },
+                                    &format!("{reference_path}:{start}–{end}\n{snippet}"),
+                                    None,
+                                );
+                            }
+                        }),
                 )
                 .child(
                     icon_button(icons::REFRESH_CW)
@@ -187,22 +261,26 @@ pub(super) fn file(b: &mut BuildCx<'_>, owner: ViewOwner, path: String, initial:
                         .on_press(move |w| bytes.refresh(w)),
                 ),
         )
-        .child(separator())
         .child(loaded(
             bytes,
             "Loading file…",
             move |b, value| match value.as_ref() {
-                FileContents::Text(text) => file_lines(
-                    b,
-                    owner.clone(),
-                    path.clone(),
-                    text.clone(),
-                    &initial,
-                    scroll,
-                ),
+                FileContents::Text(text) => {
+                    file_lines(b, owner.clone(), &path, text.clone(), range, scroll)
+                }
                 FileContents::Status(message) => status(message),
             },
         ))
+}
+
+fn ready_file(state: &ResourceState<Arc<FileContents>>) -> Option<&FileText> {
+    let ResourceState::Ready(file) = state else {
+        return None;
+    };
+    match file.as_ref() {
+        FileContents::Text(text) => Some(text),
+        FileContents::Status(_) => None,
+    }
 }
 
 fn file_query(
@@ -337,6 +415,7 @@ pub(super) fn file_inline(
     anchor: ViewAnchor,
 ) -> El {
     let bytes = file_query(b, app, thread, path);
+    let theme = app.appearance.theme;
     let path = path.to_owned();
     let scroll = ScrollBookmark::new(b);
     col()
@@ -369,56 +448,38 @@ pub(super) fn file_inline(
             let shortened = text.has_shortened_lines(window.clone());
             let painted = (!shortened && snippet.len() <= SOURCE_PREVIEW_BYTES)
                 .then(|| Arc::new(source_lines(snippet, source_language(&path))));
-            let rows = b.list_from(window.map(|rank| (rank as u64 + 1, rank)));
             let height = (bottom - top).min(336.) as f32;
             let highlighted = anchor.clone();
+            let rows = b.list_from(
+                window
+                    .enumerate()
+                    .map(|(offset, rank)| (rank as u64 + 1, offset)),
+            );
             col()
                 .min_w(0)
                 .children(shortened.then(|| status("Long lines are shortened in this preview.")))
-                .child(keyed(
-                    move |r| r.get(app.appearance.theme.code_font_size()),
-                    move |b, _| {
-                        let cache = scroll.cache(b, ());
-                        let highlighted = highlighted.clone();
-                        let painted = painted.clone();
-                        let render = text.clone();
-                        let extents = text.clone();
-                        let copy = text.clone();
-                        source_viewport(col().test_id("inline-file-content").h(height).min_w(0))
-                            .child(virtual_each_with_copy(
-                                rows,
-                                code_rows(cache)
-                                    .row_label(u64::to_string)
-                                    .measure_height(move |_, rank, _| row_height(&*extents, *rank)),
-                                move |b, line, value| {
-                                    let line = *line;
-                                    let rank = b.sample(value);
-                                    let label = painted.as_ref().map_or_else(
-                                        || render.preview_line(rank).into(),
-                                        |painted| painted[(line - first) as usize].clone(),
-                                    );
-                                    let visual = numbered_line(app, line, label)
-                                        .min_w(rel(1.0))
-                                        .min_h(CODE_ROW_HEIGHT)
-                                        .px(8)
-                                        .test_id(format!("inline-file-line-{line}"));
-                                    match highlighted {
-                                        ViewAnchor::Lines { start, end }
-                                            if (start..=end).contains(&line) =>
-                                        {
-                                            visual.bg(ColorToken::SurfaceSelected)
-                                        }
-                                        _ => visual,
-                                    }
-                                },
-                                move |_, rank| source_row_text(copy.preview_line(*rank)),
-                            ))
+                .child(file_source(
+                    theme,
+                    text,
+                    rows,
+                    painted,
+                    scroll,
+                    move || col().test_id("inline-file-content").h(height).min_w(0),
+                    move |visual, line| {
+                        let visual = visual.px(8).test_id(format!("inline-file-line-{line}"));
+                        match highlighted {
+                            ViewAnchor::Lines { start, end } if (start..=end).contains(&line) => {
+                                visual.bg(ColorToken::SurfaceSelected)
+                            }
+                            _ => visual,
+                        }
                     },
                 ))
         }))
 }
 
-fn numbered_line(app: App, line: u64, label: impl IntoText) -> El {
+#[ui]
+fn numbered_line(theme: Store<ThemeSettings>, line: u64, label: impl IntoText) -> El {
     row()
         .gap(8)
         .align(AlignItems::Center)
@@ -432,38 +493,61 @@ fn numbered_line(app: App, line: u64, label: impl IntoText) -> El {
                 .select_none()
                 .a11y_hidden(),
         )
-        .child(source_code(label, app).shrink(0.))
+        .child(source_code(label, theme).shrink(0.))
+}
+
+fn file_source(
+    theme: Store<ThemeSettings>,
+    text: Arc<FileText>,
+    rows: StateList<u64, usize>,
+    painted: Option<Arc<Vec<Rich>>>,
+    scroll: ScrollBookmark<u64>,
+    body: impl Fn() -> El + 'static,
+    decorate: impl Fn(El, u64) -> El + Clone + 'static,
+) -> View {
+    keyed(
+        move |r| r.get(theme.code_font_size()),
+        move |b, _| {
+            let cache = scroll.cache(b, ());
+            let painted = painted.clone();
+            let render = text.clone();
+            let extents = text.clone();
+            let copy = text.clone();
+            let decorate = decorate.clone();
+            source_viewport(body().contain_strict()).child(virtual_each_with_copy(
+                rows,
+                code_rows(cache)
+                    .row_label(u64::to_string)
+                    .measure_height(move |&line, _, _| row_height(&*extents, (line - 1) as usize)),
+                move |b, &line, offset| {
+                    let label = painted.as_ref().map_or_else(
+                        || render.preview_line((line - 1) as usize).into(),
+                        |painted| painted[b.sample(offset)].clone(),
+                    );
+                    decorate(numbered_line(theme, line, label), line)
+                        .min_w(rel(1.0))
+                        .min_h(CODE_ROW_HEIGHT)
+                },
+                move |&line, _| source_row_text(copy.preview_line((line - 1) as usize)),
+            ))
+        },
+    )
 }
 
 fn file_lines(
     b: &mut BuildCx<'_>,
     owner: ViewOwner,
-    path: String,
+    path: &str,
     text: Arc<FileText>,
-    initial: &ViewAnchor,
+    range: Memo<Option<(u64, u64)>>,
     scroll: ScrollBookmark<u64>,
 ) -> El {
     let max = text.len(ExtentAxis::Row) as u64;
-    let app = owner.app;
+    let theme = owner.app.appearance.theme;
     let shortened = text.has_shortened_lines(0..max as usize);
     let painted = (!shortened && text.text.len() <= SOURCE_PREVIEW_BYTES)
-        .then(|| Arc::new(source_lines(&text.text, source_language(&path))));
-    let initial = initial.clone();
-    let selection_owner = owner.clone();
-    let range = b.memo(move |r| {
-        let anchor = selection_owner
-            .panel
-            .anchor(r, &selection_owner.thread, &selection_owner.key);
-        match anchor.as_ref().unwrap_or(&initial) {
-            &ViewAnchor::Lines { start, end } if (1..=max).contains(&start) => {
-                Some((start, end.min(max).max(start)))
-            }
-            _ => None,
-        }
-    });
-    let row_owner = owner.clone();
-    let content = b.list_from((1..=max).map(|line| (line, ())));
-    let evidence = text.clone();
+        .then(|| Arc::new(source_lines(&text.text, source_language(path))));
+    let rows = b.list_from((0..max as usize).map(|rank| (rank as u64 + 1, rank)));
     let scroll_id = "panel-file-content";
     let restoring = scroll.position(b, &()).is_some();
     b.watch(
@@ -481,92 +565,37 @@ fn file_lines(
         .min_h(0)
         .min_w(0)
         .children(shortened.then(|| status("Long lines are shortened in this preview.")))
-        .child(
-            toolbar()
-                .child(
-                    quiet(bind(move |r| match r.get(range) {
-                        Some((line, end)) if line == end => format!("Line {line}"),
-                        Some((start, end)) => format!("Lines {start}–{end}"),
-                        None => "Select a line".into(),
-                    }))
-                    .test_id("panel-file-selection"),
-                )
-                .child(spacer())
-                .child(
-                    button("Add reference")
-                        .sm()
-                        .ghost()
-                        .test_id("panel-file-reference")
-                        .disabled(bind(move |r| r.get(range).is_none()))
-                        .on_press(move |w| {
-                            let Some((start, end)) = w.get(range) else {
-                                return;
-                            };
-                            let from = (start - 1) as usize;
-                            let to = end as usize;
-                            let excerpt =
-                                excerpt((from..to).map(|rank| evidence.line(rank)), 12 * 1024);
-                            owner.stage_text(
-                                w,
-                                ViewKind::File,
-                                ViewAnchor::Lines { start, end },
-                                &format!("{path}:{start}–{end}\n{excerpt}"),
-                                None,
-                            );
-                        }),
-                ),
-        )
-        .child(keyed(
-            move |r| r.get(app.appearance.theme.code_font_size()),
-            move |b, _| {
-                let cache = scroll.cache(b, ());
-                let row_owner = row_owner.clone();
-                let painted = painted.clone();
-                let render = text.clone();
-                let extents = text.clone();
-                let copy = text.clone();
-                source_viewport(viewport())
-                    .test_id(scroll_id)
-                    .child(virtual_each_with_copy(
-                        content,
-                        code_rows(cache).row_label(u64::to_string).measure_height(
-                            move |line, _, _| row_height(&*extents, (*line - 1) as usize),
-                        ),
-                        move |_, line, _| {
-                            let line = *line;
-                            let owner = row_owner.clone();
-                            let rank = (line - 1) as usize;
-                            let label = painted.as_ref().map_or_else(
-                                || render.preview_line(rank).into(),
-                                |painted| painted[rank].clone(),
-                            );
-                            source_line_action(numbered_line(app, line, label))
-                                .min_w(rel(1.0))
-                                .min_h(CODE_ROW_HEIGHT)
-                                .py(0)
-                                .justify(JustifyContent::Start)
-                                .test_id(format!("panel-file-line-{line}"))
-                                .style_with(move |r, style| {
-                                    if r.get(range)
-                                        .is_some_and(|(start, end)| (start..=end).contains(&line))
-                                    {
-                                        style.bg(ColorToken::SurfaceSelected)
-                                    } else {
-                                        style
-                                    }
-                                })
-                                .on_press(move |w| {
-                                    let (start, end) = match w.get(range) {
-                                        Some((current, end)) if current == end => {
-                                            (current.min(line), current.max(line))
-                                        }
-                                        _ => (line, line),
-                                    };
-                                    owner.select(w, ViewAnchor::Lines { start, end });
-                                })
-                        },
-                        move |line, _| source_row_text(copy.preview_line((*line - 1) as usize)),
-                    ))
+        .child(file_source(
+            theme,
+            text,
+            rows,
+            painted,
+            scroll,
+            move || viewport().test_id(scroll_id),
+            move |visual, line| {
+                let owner = owner.clone();
+                source_line_action(visual)
+                    .py(0)
+                    .justify(JustifyContent::Start)
+                    .test_id(format!("panel-file-line-{line}"))
+                    .style_with(move |r, style| {
+                        if r.get(range)
+                            .is_some_and(|(start, end)| (start..=end).contains(&line))
+                        {
+                            style.bg(ColorToken::SurfaceSelected)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_press(move |w| {
+                        let (start, end) = match w.get(range) {
+                            Some((current, end)) if current == end => {
+                                (current.min(line), current.max(line))
+                            }
+                            _ => (line, line),
+                        };
+                        owner.select(w, ViewAnchor::Lines { start, end });
+                    })
             },
         ))
 }

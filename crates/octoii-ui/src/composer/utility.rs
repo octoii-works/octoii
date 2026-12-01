@@ -12,7 +12,6 @@ use crate::{
         tokens::{RADIUS_SM, SPACE_1},
         workbench::{Border, telemetry},
     },
-    theme::{DIFF_ADDED, DIFF_REMOVED},
 };
 
 use super::controls::{environment, mode_picker};
@@ -207,13 +206,13 @@ fn diff_capsule(b: &mut BuildCx<'_>, app: App) -> View {
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("+{}", r.get(diff).unwrap_or_default().0)
                 })
-                .text_color(DIFF_ADDED),
+                .text_color(ColorToken::Success),
             )
             .child(
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("−{}", r.get(diff).unwrap_or_default().1)
                 })
-                .text_color(DIFF_REMOVED),
+                .text_color(ColorToken::Danger),
             )
         },
     )

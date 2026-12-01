@@ -109,28 +109,34 @@ impl RequestKey {
     ) {
         let runtime = app.runtime(w);
         let thread = self.thread.clone();
-        let owner = if runtime.uses_resident_daemon()
-            && intent.approves()
+        let protected = intent.approves()
             && w.read(|r| {
                 self.with_current(r, app, |request| request.kind.requires_presence())
                     .unwrap_or(false)
-            }) {
+            });
+        let owner = if runtime.uses_resident_daemon() && protected {
             w.scope()
         } else {
             app.scope
         };
         w.set(app.activity.resolved_approval, Some(thread.clone()));
         w.spawn_in(owner, "Resolve approval", move |task| async move {
-            if let Err(error) = runtime.resolve_approval(&thread, intent).await {
-                task.write(move |w| {
+            let result = runtime.resolve_approval(&thread, intent).await;
+            task.write(move |w| match result {
+                Ok(_) => {
+                    if protected {
+                        w.notify_module(HapticToken::ImpactLight);
+                    }
+                }
+                Err(error) => {
                     if w.with(app.activity.resolved_approval, |id| {
                         id.as_ref() == Some(&thread)
                     }) {
                         w.set(app.activity.resolved_approval, None);
                     }
                     on_failure(w, error);
-                });
-            }
+                }
+            });
         });
     }
 }

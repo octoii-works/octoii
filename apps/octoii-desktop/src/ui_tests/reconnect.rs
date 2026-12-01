@@ -48,13 +48,13 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
     let (models, model) = fixture_models(transport);
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
-        let status = runtime.daemon_status().await.unwrap();
+        let status = runtime.daemon_status().unwrap();
         let thread = create_thread(&runtime, &model, "Resident turn", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.press(&sidebar_id(&thread));
         ui.wait_for_title("Resident turn").await;
         ui.wait_for_model(&model).await;
-        assert!(!ui.has("sidebar-needs-you"));
+        assert!(!ui.has("sidebar-thread-needs-you"));
         assert_eq!(menu_enabled(&ui.driver.take_host_commands(), "octoii.stop"), Some(false));
         ui.send("Ask a question").await;
         ui.wait_for_node("security-inline-surface").await;
@@ -79,7 +79,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
             turn_handoff_timeout(),
             "inline answer is resolved",
             |tree| {
-                has_text(tree, "Question answered.") && node(tree, "sidebar-needs-you").is_none()
+                has_text(tree, "Question answered.") && node(tree, "sidebar-thread-needs-you").is_none()
             },
         )
         .await;
@@ -95,17 +95,17 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         .await;
         assert!(ui.has("composer"));
         assert!(ui.has("thread-waiting"));
-        ui.press("sidebar-needs-you");
+        ui.key(Key::Char('a'), Modifiers::META | Modifiers::SHIFT);
         ui.wait_for_title("Resident turn").await;
         ui.press("approval-open-security");
         assert!(ui.has("ask-effect-0"));
         ui.capture_workbench_fixture("m4b-protected-approval.png");
-        assert!(!ui.has("sidebar-needs-you"));
-        assert!(!ui.has("ask-effect-0-details"));
-        ui.press("ask-effect-0-details-toggle");
-        assert!(ui.has("ask-effect-0-details"));
-        ui.press("ask-effect-0-details-toggle");
-        assert!(!ui.has("ask-effect-0-details"));
+        assert!(!ui.has("sidebar-thread-needs-you"));
+        assert!(!ui.has("ask-effect-0-details-content"));
+        ui.press("ask-effect-0-details-trigger");
+        assert!(ui.has("ask-effect-0-details-content"));
+        ui.press("ask-effect-0-details-trigger");
+        assert!(!ui.has("ask-effect-0-details-content"));
         assert!(ui.has("ask-dock"));
         assert!(!ui.has("triage"));
         let mut attempts = 0;
@@ -124,11 +124,13 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         ui.press("ask-allow");
         ui.wait_for_within(
             turn_handoff_timeout(),
-            "tool approval clears the inbox",
-            |tree| node(tree, "ask-dock").is_none(),
+            "tool approval clears the inbox and catalog attention",
+            |tree| {
+                node(tree, "ask-dock").is_none()
+                    && node(tree, "sidebar-thread-needs-you").is_none()
+            },
         )
         .await;
-        assert!(!ui.has("sidebar-needs-you"));
 
         ui.wait_for("the first SSE chunk reaches the transcript", |tree| {
             node(tree, "live-text").is_some() && has_text(tree, STREAMED)
@@ -189,7 +191,7 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         .expect("the daemon commits the reply while the desktop is disconnected");
 
         let reconnected = connect(&profile).await;
-        let reconnected_status = reconnected.daemon_status().await.unwrap();
+        let reconnected_status = reconnected.daemon_status().unwrap();
         assert_eq!(reconnected_status.pid, status.pid);
         assert_eq!(reconnected_status.device, status.device);
         let mut ui = Ui::launch(reconnected.clone(), SCREEN_WIDE);

@@ -23,7 +23,7 @@ use crate::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
         tokens::{SPACE_1, SPACE_2, SPACE_3, SPACE_4},
-        workbench::{Border, TINT, telemetry},
+        workbench::{Border, telemetry},
     },
     selection::{ReplyItem, ReplySource},
 };
@@ -141,6 +141,7 @@ pub(super) fn reply_block(
         })
         .flatten()
     };
+    // Octara applies paint-time text reveal to the unfinished cached block.
     let mut block = markdown_block(b, move |r| {
         r.try_with(source, |row| match row {
             TimelineRow::Markdown { block, .. } => Some(block.resolve().clone()),
@@ -345,10 +346,9 @@ fn user_message() -> El {
             Border::LeadingRail.apply(
                 el().position(Position::Absolute)
                     .left(-SPACE_2)
-                    .right(-SPACE_2)
+                    .w(2.0)
                     .top(0.0)
                     .bottom(0.0)
-                    .bg(TINT)
                     .pointer_events_none()
                     .a11y_hidden(),
             ),

@@ -4,7 +4,6 @@ use octoii_core::memory::MemoryEntry;
 use octoii_ui_core::{
     App,
     design::{
-        controls::surface_control,
         disclosure::disclosure_row,
         surface::{hairline_divider, section_heading},
         tokens::{SPACE_2, SPACE_3},
@@ -224,14 +223,16 @@ fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>
         .gap(SPACE_2)
         .child(hairline_divider())
         .child(
-            surface_control(text_field(editor.title.into()).build())
+            text_field(editor.title.into())
+                .build()
                 .disabled_when(editor.saving)
                 .label("Skill name")
                 .placeholder("Skill name")
                 .test_id("skill-name"),
         )
         .child(
-            surface_control(text_area(editor.instructions.into()).build())
+            text_area(editor.instructions.into())
+                .build()
                 .disabled_when(editor.saving)
                 .rows(3, 7)
                 .label("Skill instructions")

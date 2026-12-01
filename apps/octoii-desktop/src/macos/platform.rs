@@ -10,12 +10,11 @@ use objc2_foundation::{NSString, NSURL};
 use octara::prelude::{BuildCx, WriteCx};
 use octoii_client::launchd;
 use octoii_ui::{
-    App, BrowserSnapshotCallback, PlatformBridge, ThreadNotification, WorkspaceDestination,
-    theme::ThemeSettings,
+    App, PlatformBridge, ThreadNotification, WorkspaceDestination, theme::ThemeSettings,
 };
 use tokio::sync::watch;
 
-use super::{browser, desktop_services, modifiers::PrimaryModifier};
+use super::{desktop_services, modifiers::PrimaryModifier};
 
 pub(super) struct Desktop {
     directory: PathBuf,
@@ -104,10 +103,6 @@ impl PlatformBridge for Desktop {
         true
     }
 
-    fn snapshot_browser(&self, expected_url: &str, done: BrowserSnapshotCallback) {
-        done(browser::snapshot(expected_url));
-    }
-
     fn open_workspace(&self, path: &Path, destination: WorkspaceDestination) -> Result<(), String> {
         let directory = path
             .canonicalize()
@@ -139,7 +134,12 @@ impl PlatformBridge for Desktop {
     fn open_url(&self, url: &str) -> Result<(), String> {
         let url = NSURL::URLWithString(&NSString::from_str(url))
             .ok_or_else(|| "invalid browser URL".to_string())?;
-        if !browser::is_http_url(&url) {
+        if !url.scheme().is_some_and(|scheme| {
+            matches!(
+                scheme.to_string().to_ascii_lowercase().as_str(),
+                "http" | "https"
+            )
+        }) {
             return Err("the external browser requires an HTTP or HTTPS URL".into());
         }
         if NSWorkspace::sharedWorkspace().openURL(&url) {

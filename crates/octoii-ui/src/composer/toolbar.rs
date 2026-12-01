@@ -11,7 +11,6 @@ use crate::{
         tokens::{CONTROL_SM, SPACE_1},
         workbench::ActionGlyph,
     },
-    theme::WELL,
 };
 
 use super::{
@@ -343,7 +342,7 @@ fn send_button(
         .bg(ColorToken::Accent)
         .text_color(ColorToken::AccentText)
         .disabled_style(|p| {
-            p.bg(WELL.mix(ColorToken::Text, 0.055))
+            p.bg(ColorToken::Surface.mix(ColorToken::Text, 0.055))
                 .text_color(ColorToken::TextMuted.alpha(0.6))
         })
         .disabled(move |r: &mut ReadCx<'_>| !r.get(controls.can_send))

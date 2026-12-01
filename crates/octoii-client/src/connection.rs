@@ -35,9 +35,13 @@ pub(crate) enum Job {
     Shutdown,
 }
 
+pub(crate) struct Startup {
+    pub(crate) device: DeviceId,
+    pub(crate) status: Option<DaemonStatus>,
+}
+
 pub(crate) struct Connection {
     pub(crate) backend: Rc<dyn Backend>,
-    pub(crate) status: Option<DaemonStatus>,
     pub(crate) store: ReactiveStore,
     state: Mutex<ReadState>,
     binding: Mutex<()>,
@@ -71,7 +75,7 @@ pub(crate) async fn serve(
     connected: Result<BackendConnection>,
     store: ReactiveStore,
     mut jobs: mpsc::Receiver<Job>,
-    ready: oneshot::Sender<Result<DeviceId>>,
+    ready: oneshot::Sender<Result<Startup>>,
 ) {
     let connected = match connected {
         Ok(connected) => connected,
@@ -97,13 +101,12 @@ pub(crate) async fn serve(
     };
     let connection = Rc::new(Connection {
         backend,
-        status,
         store,
         state: Mutex::new(state),
         binding: Mutex::default(),
         focus: Mutex::default(),
     });
-    if ready.send(Ok(device)).is_err() {
+    if ready.send(Ok(Startup { device, status })).is_err() {
         return;
     }
 

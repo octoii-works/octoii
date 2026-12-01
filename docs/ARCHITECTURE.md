@@ -11,14 +11,14 @@ Cut over with fresh profiles and one contract per schema, storage format and wir
 | Layer | v4 coordinate | Ownership |
 | --- | --- | --- |
 | Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
-| UI and platform | `octara* 0.1.7` at `071fe7f548fdb1c0b01252435587050ffff7d3aa` from `ssh://git@github.com/devxiyang/octara.git` | Reactive UI, layout, text, unified `FrameScene`, native drawing, Inspect and platform modules |
+| UI and platform | `octara* 0.1.8` at `5932f88a95ae11cb5925789189568342860cb1ee` from `ssh://git@github.com/devxiyang/octara.git` | Reactive UI, layout, text, unified `FrameScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |
 | Model integration | `octoii-ai 0.0.2` on crates.io | Model catalog, multimodal vocabulary, credentials, usage and provider drivers |
 | Deterministic JavaScript | QuickJS-NG `v0.18.0` | JIT-free VM embedded only by `octoii-script` for bounded, replayable execution, including on iOS |
 
-Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.7"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
+Consume the private engines by Cargo Git tag with exact revisions in `Cargo.lock`. Use `tag = "v0.0.1"` for Siphon and `tag = "0.1.8"` for Octara. Select the Siphon preset per host with `default-features = false`. The Rust baseline is edition 2024 and MSRV 1.100.
 
 ## 2. Mechanism and policy
 
@@ -184,18 +184,18 @@ Observers use a no-op `MetricsSink` by default. Enabled sinks record scope trans
 
 Mount one transcript viewport per window. Render block-keyed Markdown with Octara virtual lists, `DocumentCache` and `ExtentCache`. Preserve scroll and selection through stable row and block identity. Drafts and carets stay UI-local. Follow-ups stay in the durable inbox.
 
-Octara `0.1.7` renders through a single `FrameScene` to Metal. Use `octara-markdown::MarkdownComposer` with replaceable block slots for the workbench editor. Pair `octara-kernel` Myers/Bitap for in-view search with authorized Trigram/GCS predicate pushdown in `siphon-db` for persisted corpus search.
+Octara `0.1.8` renders through a single `FrameScene` to Metal. Use `octara-markdown::MarkdownComposer` with replaceable block slots for the workbench editor. Pair `octara-kernel` Myers/Bitap for in-view search with authorized Trigram/GCS predicate pushdown in `siphon-db` for persisted corpus search.
 
 Prefer `octara::declarative::ScenePacket` (`octara.scene/2`) for Agent and L0/L1 extension views. The host lowers `view.render_scene` to the native presentation path designed for 120 Hz. Use `octara-webview` for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
 
 Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 
 - **L0 typed styles**. Delete `tw!()` and redundant wrappers in `octoii-ui-core/src/design/`. Prefer short typed `Styled` methods and static `CompiledStyle` references for reusable styles. On the 64-bit target a static reference occupies eight bytes. Layout, visual and text styles use their independent `LayoutStyleId`, `VisualStyleId` and `TextStyleId` pools.
-- **Themes**. Build ChatGPT Light and Dark defaults through `ThemePack`, scoped `ThemePatch` and `ThemeTokenOverlay`. Keep `codex-theme-v1` import and export at the settings boundary. Resolve colors with `OklchColor` and validate perceptual contrast with APCA. Use `MotionToken` and spring settings for motion, `Radius::Concentric` for nested chrome, and expose `Density::{Compact, Default, Comfortable}` in Appearance.
-- **Materials**. Default to opaque native windows and paint persistent workbench chrome with flat theme colors. Use an opaque `Elevated` tone for the command palette, popovers and Inspector, and resolve Kit overlay materials to matte surfaces. Transcript, code and diff content use an opaque `Surface` or `Solid`. Apply explicit theme translucency to the native window and honor the system’s reduced-transparency setting. Respect reduced motion independently of transparency.
+- **Themes**. Start with Octara's System, Light, and Dark appearance, native font preferences, and independently resolved reduced motion. Use `Radius::Concentric` for nested chrome. The [Rex interface design](UI_DESIGN.md) owns the visual and interaction contracts.
+- **Materials**. Use one opaque native `Background` canvas for the workbench. Hairlines separate its regions. Resolve transient Kit overlays to matte elevated colors. Code and change highlights use local semantic contrast.
 - **L1–L3 components**. Mark static skeletons with `#[ui]` and structure fixed children as tuples where helpful. Use Octara's eligible static subtree promotion. Compose Fluent `octara-kit` builders with `Styled` and `IntoView` for navigation, data views, settings, command palette and overlays. Use `Sortable<K>`, `Swipeable` and `Resizable` for the matching interactions and retain keyboard and accessibility semantics. Keep product-specific components, such as thread rows and the approval dock, in Octoii.
 - **Borrowed SPI**. Adapt immutable revisioned source chunks to `ExternalTextSource` for long diff, file preview and terminal content. Supply the application-owned row and column index through `ExternalExtentSource` where applicable. Provide stable UTF-8 boundaries and monotone finite offsets for a frame. Read visible ranges without cloning a second full document or extent index.
-- **`SecuritySurface`**. The host owns and composes approval cards, credential entry and trust indicators in an exclusive presentation layer. Content, theme patches and extensions cannot restyle, replace or draw over it. The host supplies accessibility and authentication. Ordinary workbench chrome remains themeable.
+- **`SecuritySurface`**. The host owns and composes approval cards, credential entry and trust indicators in an exclusive presentation layer. Content, theme patches and extensions cannot restyle, replace or draw over it. The host supplies accessibility and authentication. Ordinary chrome follows the active native appearance.
 
 ## 7. Privacy and platform modules
 
@@ -240,10 +240,10 @@ Apple deployment baselines are macOS 15.4 and iOS 18.4. Apple UI targets use the
 | M3.5 | Align Siphon M10 and Octara `0.1.7`. Gate on `python3 tools/check_layers.py`, workspace tests with and without the control plane, exact replay, both strict Clippy configurations, fmt and diff, six-library iOS checks, real Keychain reads and writes, ARM64 bundle smoke and matched Apple M4 frame telemetry. |
 | M4A complete at `79f9b0ec` | Opt into external adapters with `harnesses`. Deliver isolated accounts, local `Handoff`, `octoii-script` v2, CodeMode-over-MCP, `octoii exec` and the core syscall surface. Verify feature-off isolation, delivery recovery and equivalent authorization across entry points. |
 | M4A.5 | Pin Harness `0.0.2` with stable ACP v1, verify isolated AGY negotiation and publish the [UI design](UI_DESIGN.md). |
-| M4B planned | Simplify the workbench and shared UI around Octara `0.1.7` and verify [workbench acceptance](#m4b-workbench-acceptance). |
+| M4B planned | Simplify the workbench and shared UI around Octara `0.1.8` and verify [workbench acceptance](#m4b-workbench-acceptance). |
 | M5 planned | Deliver host feature gates, the [companion extension repository](#extension-repositories), signed built-in packages, hot updates, durable script workflows, community extension loading, asynchronous hidden Git ref checkpoints, three-priority Git limits and standalone `octoii-pty` with native Program Status Protocol parsing. Add remote Harness launch over `octoii/exec/v1`, Workspace and Thread migration with durable advisories, Remote-SSH bootstrap and attach, and separately gated agentless `ssh.*` tools. Verify least privilege, target dependencies, replay, interrupted migration recovery, dirty-worktree decisions, guarded cleanup and both SSH paths through a `ProxyJump` fixture. |
 
-M2.5 tests cover pack recovery and rollover, coalesced ref notifications, cold/hot cursor continuity, stale GC refusal, peer admission and credit under bulk load, and leased tool recovery. M3 tests exercise light and dark themes, density and accessibility preferences, UI and host module mocks, release dependency exclusion, and the fixture replay.
+M2.5 tests cover pack recovery and rollover, coalesced ref notifications, cold/hot cursor continuity, stale GC refusal, peer admission and credit under bulk load, and leased tool recovery. The UI gate exercises light and dark modes, font and accessibility preferences, UI and host module mocks, release dependency exclusion, and fixture replay.
 
 Compare M3.5 Apple M4 Release `FrameTelemetry` to `4dd23be` and M3 `0.1.4`. Match the Retina 2560 × 1600 drawable, display and input rates, visibility and fixture. Report sample counts, whole-frame GPU p95, scroll presentation gaps, cold sidebar and right panel open/close p95, positive presentation timestamps during 121 software resize updates and ARM64 binary size. Record OS live resize separately when measured.
 

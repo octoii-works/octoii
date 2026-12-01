@@ -1,27 +1,20 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use octara::prelude::*;
-use octara_icons as icons;
 use octara_kit::{
-    DialogState, KitLocale, choice_row, dialog,
-    headless::{Choice, Collection, ComboboxState, SelectionModel},
-    icon_button,
-    theme::parts::{editor_style, option_list, option_row},
+    KitLocale,
+    overlay::command_palette::{Command, CommandPaletteState, command_palette},
 };
 use octoii_core::{catalog::ThreadStatus, permissions::Mode, view::CardRef};
-use octoii_ui_core::state::PalettePage;
+use octoii_ui_core::{SettingsPage, WorkspaceRoute, design::keyed_by, state::PalettePage};
 
 use crate::{
-    App, Section,
+    App,
     bridge::thread_title_text,
     panel::{BUILTIN_TABS, PanelState, open_tab},
-    theme::{AppearanceMode, ThemePreset},
+    theme::AppearanceMode,
 };
 
-const PAGES: [(&str, &str, Section); 2] = [
-    ("settings", "Settings", Section::Settings),
-    ("automations", "Automations", Section::Automations),
-];
 const APPEARANCES: [(&str, &str, AppearanceMode); 3] = [
     ("system", "System appearance", AppearanceMode::System),
     ("light", "Light appearance", AppearanceMode::Light),
@@ -34,9 +27,9 @@ const MODES: [(&str, &str, Mode); 4] = [
     ("plan", "Plan", Mode::Plan),
 ];
 const RECENT_LIMIT: usize = 8;
-const SCROLL_ID: &str = "command-palette-scroll";
+const BACK: &str = "back";
 
-type Choices = Vec<(String, Choice)>;
+type Commands = Vec<(String, Command)>;
 
 fn submenu(command: &str) -> Option<PalettePage> {
     match command {
@@ -56,27 +49,27 @@ fn page_heading(page: PalettePage) -> &'static str {
     }
 }
 
-fn search_placeholder(page: PalettePage, locale: KitLocale) -> Arc<str> {
-    Arc::from(match page {
+fn search_placeholder(page: PalettePage, locale: KitLocale) -> &'static str {
+    match page {
         PalettePage::Main => locale.search_commands,
         PalettePage::Models => "Search models",
         PalettePage::Modes => "Search permission modes",
         PalettePage::Workspaces => "Search workspaces",
-    })
+    }
 }
 
-fn page_choices(r: &mut ReadCx<'_>, app: App, page: PalettePage) -> Choices {
+fn page_commands(r: &mut ReadCx<'_>, app: App, page: PalettePage) -> Commands {
     match page {
         PalettePage::Main => Vec::new(),
         PalettePage::Models => r.with(app.composer.models, |models| {
             models
                 .iter()
-                .map(|model| (format!("model/{}", model.id), Choice::new(&model.id)))
+                .map(|model| (format!("model/{}", model.id), Command::new(&model.id)))
                 .collect()
         }),
         PalettePage::Modes => MODES
             .into_iter()
-            .map(|(id, label, _)| (format!("mode/{id}"), Choice::new(label)))
+            .map(|(id, label, _)| (format!("mode/{id}"), Command::new(label)))
             .collect(),
         PalettePage::Workspaces => {
             let local = app.local_device(r);
@@ -88,10 +81,10 @@ fn page_choices(r: &mut ReadCx<'_>, app: App, page: PalettePage) -> Choices {
                         let (_, checkout) = workspace.select_checkout(local)?;
                         Some((
                             format!("workspace/{}", workspace.id),
-                            Choice::new(&workspace.name).description(&checkout.root_path),
+                            Command::new(&workspace.name).description(&checkout.root_path),
                         ))
                     })
-                    .collect::<Choices>();
+                    .collect::<Commands>();
                 rows.sort_by(|(_, left), (_, right)| left.label.cmp(&right.label));
                 rows
             })
@@ -125,7 +118,7 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
                 .as_ref()
                 .and_then(|id| projects.get(id))
                 .map_or("", String::as_str);
-            Choice::new(thread_title_text(Some(thread))).description(project)
+            Command::new(thread_title_text(Some(thread))).description(project)
         });
     let page = app.layout.palette_page;
     b.watch(
@@ -136,114 +129,70 @@ pub(crate) fn palette(b: &mut BuildCx<'_>, app: App) -> View {
             }
         },
     );
-    dialog(DialogState::controlled(app.layout.commands_open.into()))
-        .test_id("command-palette")
-        .title("Command palette")
-        .style_panel(|style| style.material(MaterialToken::Elevated).rounded_concentric())
-        .content(move |b| {
+    keyed_by(
+        "command-palette-page",
+        move |r| r.get(page),
+        move |b, &current| {
             let locale = KitLocale::get(b);
-            let query = b.signal(String::new());
-            let choices = b.derive_list(move |r| {
-                let page = r.get(page);
-                let query = r.with(query, |query| query.trim().to_lowercase());
-                if page == PalettePage::Main {
+            b.provide(KitLocale {
+                search_commands: search_placeholder(current, locale),
+                ..locale
+            });
+            let commands = b.derive_list(move |r| {
+                if !r.get(app.layout.commands_open) {
+                    return Vec::new();
+                }
+                if current == PalettePage::Main {
                     let recent = r.get(recent);
-                    root_choices(r, app, threads, &recent, &query)
+                    root_commands(r, app, threads, &recent)
                 } else {
-                    let entries = page_choices(r, app, page);
-                    let mut rows = Vec::new();
-                    add_group(&mut rows, page_heading(page), entries, &query);
-                    rows
+                    let mut commands = page_commands(r, app, current);
+                    for (_, command) in &mut commands {
+                        command.group = page_heading(current).into();
+                    }
+                    commands.push((BACK.into(), Command::new("Back to commands")));
+                    commands
                 }
             });
-            let selected = b.binding(
-                |_| None,
-                move |w, command: Option<String>| {
-                    let Some(command) = command else {
-                        return;
+            let state = CommandPaletteState::new(
+                b,
+                app.layout.commands_open,
+                commands,
+                move |w, command| {
+                    let next = if command == BACK {
+                        Some(PalettePage::Main)
+                    } else {
+                        submenu(&command)
                     };
-                    if let Some(submenu) = submenu(&command) {
-                        w.set(page, submenu);
-                        w.set(query, String::new());
-                        return;
+                    if let Some(next) = next {
+                        // Kit closes after a selection. Start a fresh search in the next page.
+                        w.set(page, next);
+                        w.set(app.layout.commands_open, true);
+                    } else {
+                        w.update(recent, |recent| remember(recent, command.clone()));
+                        dispatch(w, app, panel, &command);
                     }
-                    w.set(app.layout.commands_open, false);
-                    w.update(recent, |recent| remember(recent, command.clone()));
-                    dispatch(w, app, panel, &command);
                 },
             );
-            let collection = Collection::choices(b, choices);
-            let available = b.memo(|_| true);
-            let selection = SelectionModel::single(b, selected);
-            let picker = ComboboxState::with_collection(b, collection, selection, query, available)
-                .within_layer();
-            b.watch(
-                move |r| r.get(page),
-                move |w, _, previous| {
-                    if previous.is_some() {
-                        picker.close(w);
-                    }
-                    picker.open(w);
-                },
-            );
-            col()
-                .gap(sp(2.0))
-                .child(
-                    row()
-                        .align(AlignItems::Center)
-                        .gap(sp(2.0))
-                        .child(show(
-                            move |r| r.get(page) != PalettePage::Main,
-                            move |_| {
-                                icon_button(icons::ARROW_LEFT)
-                                    .label("Back to commands")
-                                    .build()
-                                    .test_id("command-palette-back")
-                                    .preserve_focus_on_press()
-                                    .on_press(move |w| {
-                                        w.set(page, PalettePage::Main);
-                                        w.set(query, String::new());
-                                    })
-                            },
-                        ))
-                        .child(
-                            picker.input(
-                                editor_style(input())
-                                    .test_id("command-palette-search")
-                                    .label(move |r: &mut ReadCx<'_>| {
-                                        search_placeholder(r.get(page), locale)
-                                    })
-                                    .placeholder(move |r: &mut ReadCx<'_>| {
-                                        search_placeholder(r.get(page), locale)
-                                    })
-                                    .grow(1.0)
-                                    .autofocus(),
-                            ),
-                        ),
-                )
-                .child(show(
-                    move |r| picker.is_open(r),
-                    move |b| palette_options(b, picker, locale),
-                ))
-        })
-        .into_view()
+            command_palette(state).title("Command palette").build()
+        },
+    )
 }
 
-fn root_choices(
+fn root_commands(
     r: &mut ReadCx<'_>,
     app: App,
-    threads: ReadList<String, Choice>,
+    threads: ReadList<String, Command>,
     recent: &[String],
-    query: &str,
-) -> Choices {
+) -> Commands {
     let mut actions = vec![
-        ("new".into(), Choice::new("New thread").description("⌘N")),
+        ("new".into(), Command::new("New thread").description("⌘N")),
         (
             "select-workspace".into(),
-            Choice::new("New thread in workspace"),
+            Command::new("New thread in workspace"),
         ),
-        ("select-model".into(), Choice::new("Switch model")),
-        ("select-mode".into(), Choice::new("Switch permission mode")),
+        ("select-model".into(), Command::new("Switch model")),
+        ("select-mode".into(), Command::new("Switch permission mode")),
     ];
     let mut views = Vec::new();
     if let Some(thread) = current_thread(r, app) {
@@ -256,11 +205,11 @@ fn root_choices(
                     )
             })
         }) {
-            actions.push(("archive".into(), Choice::new("Archive thread")));
+            actions.push(("archive".into(), Command::new("Archive thread")));
         }
         actions.extend([
-            ("compact".into(), Choice::new("Compact context")),
-            ("copy-link".into(), Choice::new("Copy thread link")),
+            ("compact".into(), Command::new("Compact context")),
+            ("copy-link".into(), Command::new("Copy thread link")),
         ]);
         views.extend(BUILTIN_TABS.into_iter().map(|(key, title, _)| {
             let description = if title == "Changes" {
@@ -270,31 +219,31 @@ fn root_choices(
             };
             (
                 format!("panel/{key}"),
-                Choice::new(title).description(description),
+                Command::new(title).description(description),
             )
         }));
     }
     if app.waiting_approval_count(r) > 0 {
         actions.insert(
             0,
-            ("next-approval".into(), Choice::new("Next waiting approval")),
+            (
+                "next-approval".into(),
+                Command::new("Next waiting approval"),
+            ),
         );
     }
-    let mut navigation = PAGES
-        .into_iter()
-        .map(|(id, title, _)| (id.into(), Choice::new(title)))
-        .collect::<Choices>();
-    navigation.push(("sync".into(), Choice::new("Sync now").description("Daemon")));
+    let navigation = vec![
+        ("settings".into(), Command::new("Settings")),
+        ("automations".into(), Command::new("Automations")),
+        (
+            "sync".into(),
+            Command::new("Sync now").description("Daemon"),
+        ),
+    ];
     let appearance = APPEARANCES
         .into_iter()
-        .map(|(id, title, _)| (id.into(), Choice::new(title)))
-        .chain(ThemePreset::ALL.into_iter().map(|preset| {
-            (
-                format!("theme/{}", preset.label()),
-                Choice::new(preset.label()).description("Theme"),
-            )
-        }))
-        .collect::<Choices>();
+        .map(|(id, title, _)| (id.into(), Command::new(title)))
+        .collect::<Commands>();
     let threads = r
         .keys(threads)
         .into_iter()
@@ -302,7 +251,7 @@ fn root_choices(
             r.get_row(threads, &id)
                 .map(|choice| (format!("thread/{id}"), choice))
         })
-        .collect::<Choices>();
+        .collect::<Commands>();
     let groups = [
         ("Actions", actions),
         ("Views", views),
@@ -310,62 +259,32 @@ fn root_choices(
         ("Navigation", navigation),
         ("Appearance", appearance),
     ];
-    let mut rows = Vec::new();
-    let recent_rows = recent
-        .iter()
-        .filter_map(|id| {
-            if let Some((_, choice)) = groups
-                .iter()
-                .flat_map(|(_, items)| items)
-                .find(|(key, _)| key == id)
-            {
-                return Some((id.clone(), choice.clone()));
-            }
+    let current = groups.iter().flat_map(|(_, items)| items);
+    let recent_commands = recent.iter().filter_map(|id| {
+        let command = if let Some((_, command)) = current.clone().find(|(key, _)| key == id) {
+            command.clone()
+        } else {
             let page = match id.split_once('/')?.0 {
                 "model" => PalettePage::Models,
                 "mode" => PalettePage::Modes,
                 "workspace" => PalettePage::Workspaces,
                 _ => return None,
             };
-            page_choices(r, app, page)
+            let (_, command) = page_commands(r, app, page)
                 .into_iter()
-                .find(|(key, _)| key == id)
-        })
-        .collect::<Choices>();
-    add_group(&mut rows, "Recent", recent_rows, query);
-    for (heading, entries) in groups {
-        let fresh = entries.into_iter().filter(|(id, _)| !recent.contains(id));
-        add_group(&mut rows, heading, fresh, query);
-    }
-    rows
-}
-
-fn add_group(
-    rows: &mut Choices,
-    heading: &'static str,
-    entries: impl IntoIterator<Item = (String, Choice)>,
-    query: &str,
-) {
-    let mut matched = entries
-        .into_iter()
-        .filter(|(_, choice)| {
-            if query.is_empty() {
-                return true;
-            }
-            let label = choice.label.to_lowercase();
-            let description = choice.description.to_lowercase();
-            query
-                .split_whitespace()
-                .all(|word| label.contains(word) || description.contains(word))
-        })
-        .peekable();
-    if matched.peek().is_some() {
-        rows.push((
-            format!("heading/{heading}"),
-            Choice::new(heading).disabled(true),
-        ));
-        rows.extend(matched);
-    }
+                .find(|(key, _)| key == id)?;
+            command
+        };
+        Some((id.clone(), command.group("Recent")))
+    });
+    let mut commands: Commands = recent_commands.collect();
+    commands.extend(groups.into_iter().flat_map(|(group, items)| {
+        items
+            .into_iter()
+            .filter(|(key, _)| !recent.contains(key))
+            .map(move |(key, command)| (key, command.group(group)))
+    }));
+    commands
 }
 
 fn remember(recent: &mut Vec<String>, command: String) {
@@ -374,62 +293,9 @@ fn remember(recent: &mut Vec<String>, command: String) {
     recent.truncate(RECENT_LIMIT);
 }
 
-fn palette_options(b: &mut BuildCx<'_>, picker: ComboboxState<String>, locale: KitLocale) -> El {
-    let collection = picker.collection();
-    let geometry = b.signal(None::<LayoutBox>);
-    collection.observe_virtual(b, SCROLL_ID, geometry);
-    let list = picker
-        .options_part(col().test_id("command-palette-list").label(locale.commands))
-        .min_h(0.0)
-        .shrink(1.0)
-        .child(
-            option_list(col().id(SCROLL_ID).observe_geometry(geometry)).child(virtual_each(
-                collection.rows(),
-                VirtualOptions {
-                    estimated_row_height: 44.0,
-                    ..Default::default()
-                },
-                move |b, key, choice| {
-                    if let Some(heading) = key.strip_prefix("heading/") {
-                        return text(heading)
-                            .role(Role::Heading)
-                            .px(sp(3.0))
-                            .py(sp(2.0))
-                            .text_size(FontSizeToken::Xs)
-                            .text_weight(600)
-                            .text_color(ColorToken::TextMuted);
-                    }
-                    let row =
-                        choice_row(b, key, choice).test_id(format!("command-palette-option-{key}"));
-                    let active = key.clone();
-                    picker.option(
-                        option_row(row).style_with(move |r, p| {
-                            if collection.active(r).as_ref() == Some(&active) {
-                                p.bg(ColorToken::SurfacePressed)
-                            } else {
-                                p
-                            }
-                        }),
-                        key.clone(),
-                    )
-                },
-            )),
-        );
-    col().shrink(1.0).min_h(0).child(list).child(show(
-        move |r| collection.is_empty(r),
-        move |_| {
-            text(locale.no_results)
-                .test_id("command-palette-empty")
-                .px(sp(3.0))
-                .py(sp(2.0))
-                .text_size(FontSizeToken::Sm)
-                .text_color(ColorToken::TextMuted)
-        },
-    ))
-}
-
 fn current_thread(r: &mut ReadCx<'_>, app: App) -> Option<String> {
-    (r.get(app.layout.section) == Section::Thread)
+    r.get(app.layout.section)
+        .has_thread()
         .then(|| r.get(app.layout.current))
         .flatten()
 }
@@ -438,6 +304,8 @@ fn dispatch(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &str) {
     match command {
         "new" => w.request_command_after_commit("octoii.new"),
         "sync" => app.sync(w),
+        "settings" => app.open_settings(w, SettingsPage::General),
+        "automations" => app.navigate(w, WorkspaceRoute::Automations),
         "next-approval" => app.next_approval(w),
         "archive" | "compact" | "copy-link" => {
             if let Some(thread) = w.read(|r| current_thread(r, app)) {
@@ -453,11 +321,7 @@ fn dispatch(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &str) {
 }
 
 fn dispatch_option(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &str) {
-    if let Some((_, _, section)) = PAGES.into_iter().find(|(id, _, _)| *id == command) {
-        app.navigate(w, section);
-    } else if let Some((_, _, appearance)) =
-        APPEARANCES.into_iter().find(|(id, _, _)| *id == command)
-    {
+    if let Some((_, _, appearance)) = APPEARANCES.into_iter().find(|(id, _, _)| *id == command) {
         app.set_appearance(w, appearance);
     } else if let Some((kind, selected)) = command.split_once('/') {
         match kind {
@@ -467,14 +331,6 @@ fn dispatch_option(w: &mut WriteCx<'_>, app: App, panel: PanelState, command: &s
             "mode" => {
                 if let Some((_, _, mode)) = MODES.into_iter().find(|(id, _, _)| *id == selected) {
                     configure_thread(w, app, Configuration::Mode(mode));
-                }
-            }
-            "theme" => {
-                if let Some(preset) = ThemePreset::ALL
-                    .into_iter()
-                    .find(|preset| preset.label() == selected)
-                {
-                    crate::settings::apply_preset(w, app, preset);
                 }
             }
             "panel" => {
@@ -548,29 +404,5 @@ mod tests {
         remember(&mut recent, "3".into());
         remember(&mut recent, "new".into());
         assert_eq!(recent, ["new", "3", "0", "1", "2", "4", "5", "6"]);
-    }
-
-    #[test]
-    fn search_matches_description_and_removes_empty_groups() {
-        let mut rows = Vec::new();
-        add_group(
-            &mut rows,
-            "Views",
-            [(
-                "panel/changes".into(),
-                Choice::new("Changes").description("Workspace diff"),
-            )],
-            "workspace diff",
-        );
-        add_group(
-            &mut rows,
-            "Actions",
-            [("new".into(), Choice::new("New thread"))],
-            "workspace diff",
-        );
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, "heading/Views");
-        assert!(rows[0].1.disabled);
-        assert_eq!(rows[1].0, "panel/changes");
     }
 }

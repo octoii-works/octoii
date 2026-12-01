@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{button, icon_button, progress};
+use octara_kit::{button, headless::DisclosureState, icon_button, progress};
 use octoii_client::{
     reactive::ThreadProjection,
     workspace::{DiffScope, WorkspaceDiff},
@@ -22,8 +22,9 @@ use crate::{
     design::{
         controls::{diff_badge, thread_link},
         keyed_by,
+        navigation::history_controls,
         surface::{hairline_divider, inspector_surface},
-        tokens::{DETAILS_FLOAT_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{DETAILS_FLOAT_WIDTH, HEADER_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
     },
     panel,
 };
@@ -42,7 +43,7 @@ pub(crate) fn float(
         .ml(SPACE_3)
         .overflow_y(Overflow::Scroll)
         .contain_content()
-        .child(panel_content(b, app, projection, open))
+        .child(panel_content(b, app, projection, Some(open)))
 }
 
 pub(crate) fn content(
@@ -51,17 +52,65 @@ pub(crate) fn content(
     projection: ReadSignal<SharedThread>,
     open: Signal<bool>,
 ) -> El {
-    panel_content(b, app, projection, open)
+    panel_content(b, app, projection, Some(open))
         .w(264.0)
         .max_h(500.0)
         .overflow_y(Overflow::Scroll)
+}
+
+#[ui]
+pub(crate) fn compact(b: &mut BuildCx<'_>, app: App) -> El {
+    let projection = b.memo(move |r| {
+        SharedThread(
+            r.get(app.layout.current)
+                .and_then(|id| app.data.thread(r, &id)),
+        )
+    });
+    col()
+        .test_id("thread-details-page")
+        .size(rel(1.0))
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(
+            row()
+                .window_drag_region(true)
+                .align(AlignItems::Center)
+                .shrink(0.0)
+                .gap(SPACE_2)
+                .style_with(move |r, style| {
+                    let chrome = r.get(app.layout.chrome_padding);
+                    style
+                        .min_h(HEADER_HEIGHT.max(chrome.bottom))
+                        .pl(SPACE_3 + chrome.left)
+                        .pr(SPACE_3 + chrome.right)
+                })
+                .child(history_controls(
+                    "navigation",
+                    app.layout.workspace,
+                    move |w, step| app.travel(w, step),
+                ))
+                .child(
+                    text("Thread details")
+                        .id("workbench-route-focus")
+                        .focusable()
+                        .tab_index(-1)
+                        .role(Role::Heading)
+                        .level(1),
+                ),
+        )
+        .child(hairline_divider())
+        .child(
+            panel_content(b, app, projection, None)
+                .grow(1.0)
+                .overflow_y(Overflow::Scroll),
+        )
 }
 
 fn panel_content(
     b: &mut BuildCx<'_>,
     app: App,
     projection: ReadSignal<SharedThread>,
-    open: Signal<bool>,
+    open: Option<Signal<bool>>,
 ) -> El {
     let mut spending = SpendingCache::default();
     let mut spending_thread = None;
@@ -115,11 +164,11 @@ fn panel_content(
             });
     let children = children.map(b, Child::from_summary);
     let children = b.memo(move |r| child_rows(r, children));
-    let path_open = b.signal(false);
+    let path = DisclosureState::new(b, false);
     b.watch(
         move |r| r.get(app.layout.current),
         move |w, _, _| {
-            w.set_if_changed(path_open, false);
+            path.set_open(w, false);
         },
     );
     col()
@@ -134,7 +183,7 @@ fn panel_content(
                 let id = r.get(app.layout.current)?;
                 workspace_details(r, app, &id)
             },
-            move |_, info| workspace_section(info.as_ref(), open, path_open),
+            move |_, info| workspace_section(info.as_ref(), open, path),
         ))
         .child(repository(app, PanelState::from_context(b)))
         .child(activities(b, app, projection))
@@ -268,14 +317,16 @@ pub(crate) fn local_workspace_path(r: &mut ReadCx<'_>, app: App, thread: &str) -
 
 fn workspace_section(
     info: Option<&WorkspaceDetails>,
-    open: Signal<bool>,
-    path_open: Signal<bool>,
+    open: Option<Signal<bool>>,
+    disclosure: DisclosureState,
 ) -> El {
-    let close = icon_button(icons::X)
-        .label("Close thread details")
-        .build()
-        .test_id("thread-details-close")
-        .on_press(move |w| w.set(open, false));
+    let close = open.map(|open| {
+        icon_button(icons::X)
+            .label("Close thread details")
+            .build()
+            .test_id("thread-details-close")
+            .on_press(move |w| w.set(open, false))
+    });
     let header = row()
         .min_w(0.0)
         .align(AlignItems::Center)
@@ -283,6 +334,9 @@ fn workspace_section(
         .pl(SPACE_4)
         .pr(SPACE_2);
     let Some(info) = info else {
+        if close.is_none() {
+            return el();
+        }
         return header
             .py(SPACE_2)
             .child(
@@ -292,7 +346,7 @@ fn workspace_section(
                     .text_size(13.0)
                     .text_weight(500),
             )
-            .child(close);
+            .children(close);
     };
     let host = info.connection.as_ref().map_or_else(
         || info.host.clone(),
@@ -306,58 +360,57 @@ fn workspace_section(
         .child(
             header
                 .child(
-                    button("")
-                        .sm()
-                        .ghost()
-                        .build()
-                        .child(
-                            detail_row(icons::LAPTOP, info.name.clone(), Some(aside(host)))
-                                .grow(1.0)
-                                .child(icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden()),
-                        )
-                        .test_id("thread-details-workspace")
-                        .label("Workspace path")
-                        .px(0.0)
-                        .text_weight(400)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .expanded(path_open)
-                        .on_press(move |w| w.update(path_open, |open| *open = !*open)),
-                )
-                .child(close),
-        )
-        .child(show(
-            move |r| r.get(path_open),
-            move |_| {
-                let copy = path.clone();
-                row()
-                    .min_w(0.0)
-                    .pl(12.0)
-                    .pr(5.0)
-                    .gap(4.0)
-                    .align(AlignItems::Center)
-                    .child(
-                        detail_row(icons::FOLDER, path.clone(), None)
-                            .test_id("thread-details-workspace-path")
-                            .text_color(ColorToken::TextMuted)
-                            .grow(1.0),
-                    )
-                    .child(
-                        icon_button(icons::COPY)
-                            .label("Copy workspace path")
+                    disclosure.button(
+                        button("")
+                            .sm()
+                            .ghost()
                             .build()
-                            .test_id("thread-details-copy-path")
-                            .on_press(move |w| {
-                                w.request_service(
-                                    ServiceRequest::WriteClipboard {
-                                        items: vec![ClipboardItem::Text(copy.clone())],
-                                    },
-                                    |_, _| {},
-                                );
-                            }),
-                    )
-            },
-        ))
+                            .child(
+                                detail_row(icons::LAPTOP, info.name.clone(), Some(aside(host)))
+                                    .grow(1.0)
+                                    .child(
+                                        icon(icons::CHEVRON_DOWN.into()).size(12.0).a11y_hidden(),
+                                    ),
+                            )
+                            .test_id("thread-details-workspace")
+                            .label("Workspace path")
+                            .px(0.0)
+                            .text_weight(400)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+                )
+                .children(close),
+        )
+        .child(disclosure.panel(move |_| {
+            let copy = path.clone();
+            row()
+                .min_w(0.0)
+                .pl(12.0)
+                .pr(5.0)
+                .gap(4.0)
+                .align(AlignItems::Center)
+                .child(
+                    detail_row(icons::FOLDER, path.clone(), None)
+                        .test_id("thread-details-workspace-path")
+                        .text_color(ColorToken::TextMuted)
+                        .grow(1.0),
+                )
+                .child(
+                    icon_button(icons::COPY)
+                        .label("Copy workspace path")
+                        .build()
+                        .test_id("thread-details-copy-path")
+                        .on_press(move |w| {
+                            w.request_service(
+                                ServiceRequest::WriteClipboard {
+                                    items: vec![ClipboardItem::Text(copy.clone())],
+                                },
+                                |_, _| {},
+                            );
+                        }),
+                )
+        }))
 }
 
 pub(crate) fn change_counts(diff: &WorkspaceDiff) -> (usize, u64, u64) {
@@ -598,6 +651,7 @@ fn status(status: ThreadStatus) -> &'static str {
         ThreadStatus::WaitingApproval => "Waiting for you",
         ThreadStatus::Idle => "Idle",
         ThreadStatus::Dormant => "Dormant",
+        ThreadStatus::Failed => "Failed",
     }
 }
 

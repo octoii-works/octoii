@@ -1,5 +1,5 @@
 use octara::HostCommand;
-use octoii_core::view::{ViewAnchor, ViewKind, ViewRef};
+use octara::prelude::Checked;
 
 use super::*;
 
@@ -142,9 +142,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         let shell_nodes = shell.map(|id| ui.node(id).target.node().unwrap());
         let transcript = ui.node("thread-transcript").target.node().unwrap();
         let notes_title = format!("sidebar-thread-title-{notes}");
-        let notes_actions = format!("sidebar-thread-actions-{notes}");
         let title_width = ui.width(&notes_title);
-        assert!(!ui.has(&notes_actions));
         let notes_target = ui.node(&sidebar_id(&notes)).target;
         ui.act(
             notes_target,
@@ -152,8 +150,12 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
                 action: A11yAction::Focus,
             },
         );
-        ui.wait_for_node(&notes_actions).await;
+        assert_eq!(ui.snapshot().focus, Some(notes_target));
         assert_eq!(ui.width(&notes_title), title_width);
+        ui.key(Key::F(10), Modifiers::SHIFT);
+        ui.wait_for_node(&format!("sidebar-thread-menu-{notes}"))
+            .await;
+        ui.key(Key::Escape, Modifiers::empty());
         ui.press(&sidebar_id(&notes));
         ui.wait_for_title("Architecture notes").await;
         ui.wait_for_node("thread-transcript").await;
@@ -228,9 +230,19 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(!ui.has("conversation"));
         assert!(!ui.has("panel-splitter"));
         assert_eq!(ui.width("right-panel"), SCREEN_WIDE.width - sidebar_width);
+        let split = "panel-diff-layout-option-Split";
+        ui.wait_for_node(split).await;
+        assert!(ui.width(split) >= 24.0);
+        ui.press(split);
+        assert_eq!(ui.node(split).checked, Some(Checked::Checked));
         ui.press("panel-fill");
         assert_eq!(ui.node("conversation").target.node(), Some(conversation));
         assert_eq!(ui.width("right-panel"), split_width);
+        assert!(!ui.has("panel-diff-layout"));
+        ui.press("panel-fill");
+        ui.wait_for_node(split).await;
+        assert_eq!(ui.node(split).checked, Some(Checked::Checked));
+        ui.press("panel-fill");
 
         ui.press("panel-tab-files");
         assert!(ui.has("panel-files"));
@@ -258,7 +270,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         }));
         ui.wait_for_node("settings").await;
         assert!(ui.has("settings-search"));
-        assert!(ui.has("appearance-system"));
+        assert!(ui.has("appearance-mode-option-system"));
         assert!(ui.has("conversation"));
         ui.press("settings-close");
         assert!(!ui.has("settings"));
@@ -276,9 +288,12 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         );
         ui.wait_for_node(&menu).await;
         ui.press(&format!("sidebar-settle-{notes}"));
-        ui.wait_for_node("sidebar-settled-toggle").await;
-        assert!(!ui.has(&notes_id));
-        ui.press("sidebar-settled-toggle");
+        ui.wait_for("the archived thread leaves the default timeline", |tree| {
+            node(tree, &notes_id).is_none()
+        })
+        .await;
+        ui.replace_text("sidebar-search", "Architecture");
+        ui.wait_for_node(&notes_id).await;
         let target = ui.node(&notes_id).target;
         ui.act(
             target,
@@ -288,12 +303,14 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         );
         ui.press(&format!("sidebar-restore-{notes}"));
         ui.wait_for("the restored thread returns to the active list", |tree| {
-            node(tree, &notes_id).is_some() && node(tree, "sidebar-settled-toggle").is_none()
+            node(tree, &notes_id).is_some_and(|row| {
+                row.label
+                    .as_deref()
+                    .is_some_and(|label| !label.contains("Archived"))
+            })
         })
         .await;
 
-        ui.tap("sidebar-search");
-        ui.text("Architecture");
         ui.wait_for("sidebar search narrows the thread list", |tree| {
             node(tree, &sidebar_id(&notes)).is_some() && node(tree, &sidebar_id(&planner)).is_none()
         })
@@ -308,14 +325,12 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
 }
 
 #[tokio::test]
-async fn compact_changes_notes_send_exact_view_reference_without_using_the_draft() {
-    let (models, model) = fixture_models(mock([assistant_reply("Comment received.")]));
+async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let workspace = git_workspace(profile.parent().unwrap());
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Review this change", Some(workspace)).await;
-        let diff = runtime.workspace_diff(&thread, DiffScope::Uncommitted).await.unwrap();
-        let (old, new) = (diff.old.unwrap(), diff.new.unwrap());
         let mut ui = Ui::launch(runtime.clone(), SCREEN_COMPACT);
 
         assert!(!ui.has("sidebar"));
@@ -325,10 +340,10 @@ async fn compact_changes_notes_send_exact_view_reference_without_using_the_draft
         assert!(!ui.has("sidebar-drawer"));
         ui.wait_for_title("Review this change").await;
         ui.press("thread-details");
-        assert!(ui.has("thread-details-popover"));
+        assert!(ui.has("thread-details-page"));
         assert!(!ui.has("thread-details-float"));
-        ui.press("thread-details-close");
-        assert!(!ui.has("thread-details-popover"));
+        ui.back();
+        assert!(!ui.has("thread-details-page"));
 
         ui.press("thread-changes");
         assert_eq!(ui.width("right-panel"), SCREEN_COMPACT.width);
@@ -345,54 +360,42 @@ async fn compact_changes_notes_send_exact_view_reference_without_using_the_draft
         ui.press("panel-diff-file-notes.txt");
         ui.wait_for("Jump to File finishes closing", |tree| {
             node(tree, "panel-diff-jump-drawer").is_none()
-        }).await;
+        })
+        .await;
         let line = "panel-diff-line-unified-2";
         ui.wait_for_node(line).await;
-        assert_eq!(ui.node("panel-diff-annotate-unified-2").label.as_deref(), Some("Comment on new line 1"));
-        let theme = octoii_ui::theme::ThemeSettings::default()
-            .theme(octoii_ui::theme::ThemeVariant::Light);
-        let [r, g, b, _] = theme.get(octara::prelude::ColorToken::Surface).components;
-        let [tr, tg, tb, _] = theme.get(octoii_ui::theme::DIFF_ADDED).components;
-        let tint = octara::prelude::Color::new([
-            r + (tr - r) * 0.16,
-            g + (tg - g) * 0.16,
-            b + (tb - b) * 0.16,
-            1.0,
-        ]);
+        assert!(has_text(&ui.snapshot(), "updated notes"));
+        assert!(!ui.has("panel-diff-layout"));
+        let theme = octoii_ui::theme::native_theme(ColorScheme::Light);
+        let tint = octara::prelude::ColorToken::Success
+            .alpha(0.16)
+            .resolve(&theme)
+            .0;
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
+        for id in ["right-panel", "panel-toolbar", "panel-diff-lines"] {
+            assert_eq!(tree.visual(tree.test_ids(id)[0]).background, None, "{id}");
+        }
         assert_eq!(tree.visual(tree.test_ids(line)[0]).background, Some(tint));
-        ui.press("panel-diff-annotate-unified-2");
-        ui.node("panel-diff-comment-input");
-        ui.text("Clarify these notes.");
-        ui.press("panel-diff-comment-add");
-
-        assert!(ui.has("right-panel"));
-        ui.press("panel-diff-notes");
-        ui.press("panel-diff-notes-send");
         ui.press("panel-back");
         assert!(!ui.has("right-panel"));
         assert!(!ui.has("composer-view-ref-0"));
         let composer = ui.node("composer").target;
-        ui.act(composer, AgentAction::Accessibility { action: A11yAction::Focus });
-        assert_eq!(ui.snapshot().editor.and_then(|editor| editor.value).as_deref(), Some("Separate unsent draft"));
-        ui.wait_for("committed reply", |tree| has_text(tree, "Comment received.")).await;
-        let history = ReadProfile::open(&profile).await.unwrap().history(&thread).await.unwrap();
-        let expected = ViewRef {
-            view_id: "diff:notes.txt".into(),
-            kind: ViewKind::Diff,
-            anchor: ViewAnchor::Lines { start: 1, end: 1 },
-            evidence: ViewEvidence::Text {
-                snippet: format!("notes.txt:1 (new) ({old} → {new})\n+updated notes"),
+        ui.act(
+            composer,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
             },
-            note: Some("Clarify these notes.".into()),
-        };
-        let submitted: Vec<_> = history.iter().filter_map(|(_, event)| match event {
-            ThreadEvent::UserMessage { parts, .. } => Some(parts.as_slice()),
-            _ => None,
-        }).collect();
-        assert!(matches!(submitted.as_slice(), [[MessagePart::ViewRef(reference)]] if reference == &expected), "{submitted:?}");
+        );
+        assert_eq!(
+            ui.snapshot()
+                .editor
+                .and_then(|editor| editor.value)
+                .as_deref(),
+            Some("Separate unsent draft")
+        );
 
         ui.close();
         runtime.shutdown().await.unwrap();
-    }).await;
+    })
+    .await;
 }

@@ -6,11 +6,13 @@ pub mod bridge;
 pub mod design;
 pub mod live;
 pub mod prose;
+mod routes;
 pub mod security;
 pub mod state;
 pub mod theme;
 
-pub use state::{App, DraftFile, LaunchAgentAction, MessagePreview, Section, SettingsDestination};
+pub use routes::{SettingsPage, SettingsRoute, WorkspaceRoute};
+pub use state::{App, DraftFile, LaunchAgentAction, MessagePreview};
 
 use octara::prelude::{BuildCx, WriteCx};
 use std::path::Path;
@@ -22,8 +24,6 @@ pub enum WorkspaceDestination {
     Editor,
     Terminal,
 }
-
-pub type BrowserSnapshotCallback = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadNotification {
@@ -58,12 +58,6 @@ pub trait PlatformBridge: Send + Sync + 'static {
 
     fn native_browser(&self) -> bool {
         false
-    }
-
-    fn snapshot_browser(&self, _expected_url: &str, done: BrowserSnapshotCallback) {
-        done(Err(
-            "Native browser evidence is unavailable on this host".into()
-        ));
     }
 
     fn open_workspace(

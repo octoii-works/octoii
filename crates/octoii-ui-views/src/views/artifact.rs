@@ -7,7 +7,10 @@ use octara_kit::{button, separator};
 use octoii_core::view::{ArtifactEntry, ArtifactManifest, ViewAnchor, ViewEvidence, ViewKind};
 use octoii_ui_core::{
     App,
-    design::code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
+    design::{
+        code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
+        workbench::HAIRLINE,
+    },
 };
 
 use super::{
@@ -181,14 +184,6 @@ fn artifact_files(
         .basis(0)
         .min_w(0)
         .min_h(0)
-        .child(
-            toolbar().child(
-                text(manifest.title.clone())
-                    .min_w(0)
-                    .text_overflow(TextOverflow::Ellipsis),
-            ),
-        )
-        .child(separator())
         .child(artifact_entries(
             &manifest,
             selected,
@@ -202,7 +197,7 @@ fn artifact_files(
                 );
             },
         ))
-        .child(separator())
+        .child(separator().bg(HAIRLINE))
         .child(keyed(
             move |r| r.get(selected).unwrap_or_default(),
             move |b, path| {
@@ -250,6 +245,7 @@ fn artifact_files(
                                 toolbar()
                                     .child(
                                         quiet(media_type.clone())
+                                            .text_family(FontFamilyToken::Mono)
                                             .min_w(0)
                                             .text_overflow(TextOverflow::Ellipsis),
                                     )

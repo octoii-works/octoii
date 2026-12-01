@@ -7,7 +7,7 @@ mod rewind;
 mod toolbar;
 mod utility;
 
-pub use carets::DraftCarets;
+pub use carets::EditorSelections;
 pub(crate) use rewind::rewind_menu;
 mod queue;
 
@@ -34,7 +34,6 @@ use crate::{
         },
         workbench::Border,
     },
-    theme::WELL,
 };
 
 use self::{
@@ -56,7 +55,7 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                 .test_id("thread-dock")
                 .w(rel(1.0))
                 .min_w(0.0)
-                .style_with(move |r, style| style.max_w(app.reading_width(r, READING_MAX_WIDTH)))
+                .max_w(READING_MAX_WIDTH)
                 .child(keyed_by(
                     "approval-dock",
                     move |r| {
@@ -144,7 +143,7 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
             col()
                 .w(rel(1.0))
                 .pb(64.0)
-                .style_with(move |r, style| style.max_w(app.reading_width(r, NEW_THREAD_MAX_WIDTH)))
+                .max_w(NEW_THREAD_MAX_WIDTH)
                 .child(
                     col()
                         .align(AlignItems::Center)
@@ -290,7 +289,6 @@ fn editor_surface() -> El {
         .apply(col())
         .test_id("composer-card")
         .rounded(RADIUS_SM)
-        .bg(WELL)
         .min_h(76.0)
         .pl(14.0)
         .pr(SPACE_3)

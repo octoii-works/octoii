@@ -14,11 +14,9 @@ use crate::{
     App,
     bridge::SharedThread,
     design::{
-        controls::surface_control,
         tokens::{RADIUS_SM, SPACE_1},
         workbench::{ActionGlyph, Border},
     },
-    theme::WELL,
 };
 
 #[derive(Clone)]
@@ -109,7 +107,6 @@ pub(super) fn strip(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<Shared
             Border::Hairline
                 .apply(strip)
                 .rounded(RADIUS_SM)
-                .bg(WELL)
                 .text_color(ColorToken::TextMuted)
                 .text_size(12.0)
         },
@@ -191,7 +188,8 @@ fn queued_row(
         .child(show(
             move |r| r.get(is_editing),
             move |_| {
-                surface_control(text_field(draft.into()).build())
+                text_field(draft.into())
+                    .build()
                     .id(id.clone())
                     .test_id(id.clone())
                     .label("Edit queued message")

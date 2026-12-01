@@ -5,10 +5,7 @@ use octoii_core::agent::AgentPhase;
 
 use crate::{
     App,
-    design::{
-        popups::{picker_option, picker_popup},
-        tokens::SPACE_2,
-    },
+    design::{popups::picker_option, tokens::SPACE_2},
 };
 
 pub(crate) fn rewind_menu(
@@ -23,7 +20,7 @@ pub(crate) fn rewind_menu(
     let selected = thread.clone();
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id(format!("rewind-turn-{turn_id}"))
-        .popup(picker_popup().placement(Placement::BELOW.align(Align::Start).fit(true)))
+        .placement(Placement::BELOW.align(Align::Start).fit(true))
         .trigger(
             icon_button(icons::UNDO_2)
                 .label("Rewind")

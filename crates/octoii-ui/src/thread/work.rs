@@ -126,14 +126,9 @@ pub(super) struct History {
     stretch: Option<usize>,
     positions: BTreeMap<String, (usize, usize, Option<usize>)>,
     rows: Vec<Row>,
-    prompts: Arc<Vec<u64>>,
 }
 
 impl History {
-    pub(super) fn prompts(&self) -> Arc<Vec<u64>> {
-        self.prompts.clone()
-    }
-
     pub(super) fn sync(
         &mut self,
         w: &mut WriteCx<'_>,
@@ -275,7 +270,6 @@ impl History {
             ThreadEvent::UserMessage { .. } => {
                 self.stretch = None;
                 self.add_row(seq, TimelineRow::Event(row()));
-                Arc::make_mut(&mut self.prompts).push(seq);
                 None
             }
             ThreadEvent::HarnessActivity(_)
@@ -429,23 +423,25 @@ fn run_scenes(b: &mut BuildCx<'_>, app: App, thread: &str, source: RowSignal<Tim
     let scenes = b.list();
     b.watch(
         move |r| {
-            let Some(projected) = app.data.thread(r, &read_thread) else {
-                return Vec::new();
-            };
-            r.try_with(source, |row| {
-                let TimelineRow::Work(calls) = row else {
-                    return Vec::new();
-                };
-                let mut scenes = Vec::new();
-                collect_scene_ids(&calls.0, &mut scenes, |id| {
-                    projected
-                        .views
-                        .get(id)
-                        .is_some_and(|view| is_scene(&view.content))
-                });
-                scenes
-            })
-            .unwrap_or_default()
+            let mut ids = Vec::new();
+            let _ = r.try_with(source, |row| {
+                if let TimelineRow::Work(calls) = row {
+                    collect_view_ids(&calls.0, &mut ids);
+                }
+            });
+            if !ids.is_empty() {
+                if let Some(thread) = app.data.thread(r, &read_thread) {
+                    ids.retain(|id| {
+                        thread
+                            .views
+                            .get(id)
+                            .is_some_and(|view| is_scene(&view.content))
+                    });
+                } else {
+                    ids.clear();
+                }
+            }
+            ids
         },
         move |w, ids, _| w.reconcile_list(scenes, ids.iter().cloned().map(|id| (id, ())).collect()),
     );
@@ -458,11 +454,7 @@ fn is_scene(content: &ViewPayload) -> bool {
     matches!(content, ViewPayload::Target(ViewTarget::Scene { .. }))
 }
 
-fn collect_scene_ids(
-    calls: &[Call],
-    scenes: &mut Vec<String>,
-    is_scene: impl Fn(&str) -> bool + Copy,
-) {
+fn collect_view_ids(calls: &[Call], ids: &mut Vec<String>) {
     for call in calls {
         let view = call
             .result
@@ -472,12 +464,12 @@ fn collect_scene_ids(
                 ThreadEvent::ScriptToolResult { output, .. } => output.get("view_id")?.as_str(),
                 _ => None,
             });
-        if let Some(id) = view.filter(|id| is_scene(id))
-            && !scenes.iter().any(|existing| existing == id)
+        if let Some(id) = view
+            && !ids.iter().any(|existing| existing == id)
         {
-            scenes.push(id.to_owned());
+            ids.push(id.to_owned());
         }
-        collect_scene_ids(&call.children.0, scenes, is_scene);
+        collect_view_ids(&call.children.0, ids);
     }
 }
 

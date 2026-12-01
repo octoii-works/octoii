@@ -12,7 +12,8 @@ use octoii_core::agent::{
 use octoii_core::catalog::{
     CheckoutState, DEVICES, DeviceCapability, DeviceProfile, HostCheckout, McpConfig, McpTransport,
     PREFS, Preferences, ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
-    WorkspaceSpec, catalog_scope_id, device_key, mcp_key, provider_key, thread_key, workspace_key,
+    WorkspaceMarker, WorkspaceSpec, catalog_scope_id, device_key, mcp_key, provider_key,
+    thread_key, workspace_key,
 };
 use octoii_core::driver::{DriverBinding, ProviderHandleChain};
 use octoii_core::extension::validate_extension_id;
@@ -492,6 +493,7 @@ impl LocalProfile {
                         .unwrap_or("/")
                         .into(),
                     host_bindings: BTreeMap::new(),
+                    marker: WorkspaceMarker::default(),
                     tracked_folders: Vec::new(),
                     default_profile: None,
                     scripts: BTreeMap::new(),
@@ -538,6 +540,47 @@ impl LocalProfile {
 
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceSpec>> {
         self.catalog_values(WORKSPACES).await
+    }
+
+    pub(crate) async fn set_workspace_marker(
+        &self,
+        id: &str,
+        marker: WorkspaceMarker,
+    ) -> Result<()> {
+        self.update_workspace(id, |workspace| {
+            workspace.marker.clone_from(&marker);
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn update_workspace(
+        &self,
+        id: &str,
+        edit: impl Fn(&mut WorkspaceSpec) -> Result<()>,
+    ) -> Result<WorkspaceSpec> {
+        let key = workspace_key(id);
+        let catalog = self.catalog();
+        loop {
+            let mut tx = catalog.begin().await?;
+            let record = catalog
+                .get_in(&tx, &key)
+                .await?
+                .ok_or_else(|| Error::UnknownWorkspace(id.to_owned()))?;
+            let mut workspace: WorkspaceSpec = decode(record.as_ref())?;
+            if workspace.id != id {
+                return Err(siphon_store::StoreError::IntegrityMismatch.into());
+            }
+            edit(&mut workspace)?;
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(key.clone(), encode(&workspace)?)?;
+            match catalog.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(workspace),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn directory(&self) -> &Path {
@@ -769,6 +812,12 @@ impl LocalProfile {
         };
         let state: AgentState = decode(state.as_ref())?;
         let current = match state.phase {
+            AgentPhase::Idle | AgentPhase::Dormant
+                if state.completed_turn_outcome
+                    == Some(octoii_core::agent::AutomationRunOutcome::Failed) =>
+            {
+                ThreadStatus::Failed
+            }
             AgentPhase::Idle => ThreadStatus::Idle,
             AgentPhase::RunningLlm | AgentPhase::RunningTools => ThreadStatus::Running,
             AgentPhase::WaitingApproval => ThreadStatus::WaitingApproval,

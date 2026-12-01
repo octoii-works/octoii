@@ -14,25 +14,12 @@ use octoii_core::{
 };
 
 use crate::{
-    PlatformBridge,
+    PlatformBridge, SettingsRoute, WorkspaceRoute,
     activity::Activity,
     bridge::{Bridge, SharedEvents},
     security::SecurityRequest,
-    theme::{CodexThemeSpec, ThemeSettings, ThemeVariant, window_material},
+    theme::{ThemeSettings, resolve_theme},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    Thread,
-    Settings,
-    Automations,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsDestination {
-    Accounts,
-    Workspaces,
-}
 
 /// Logical width of the mounted workbench panel.
 #[derive(Clone, Copy)]
@@ -154,18 +141,19 @@ impl ChromePadding {
 #[derive(Clone, Copy)]
 pub struct LayoutState {
     pub current: Signal<Option<String>>,
-    pub section: Signal<Section>,
+    pub workspace: Navigator<WorkspaceRoute>,
+    pub section: Memo<WorkspaceRoute>,
     pub compact: Memo<bool>,
     pub chrome_padding: Memo<ChromePadding>,
     pub sidebar_open: Binding<bool>,
-    pub panel_open: Signal<bool>,
+    pub panel_open: Binding<bool>,
     pub panel_filled: Signal<bool>,
     pub details_float: Signal<bool>,
     pub peek: Signal<Option<crate::prose::PeekTarget>>,
     pub commands_open: Signal<bool>,
     pub palette_page: Signal<PalettePage>,
-    pub settings_open: Signal<bool>,
-    pub settings_destination: Signal<Option<SettingsDestination>>,
+    pub settings: Navigator<SettingsRoute>,
+    pub settings_open: Memo<bool>,
 }
 
 impl LayoutState {
@@ -190,20 +178,62 @@ impl LayoutState {
                 w.set_if_changed(open, value);
             },
         );
+        let workspace = WorkspaceRoute::router(b).navigator();
+        let section = b.memo(move |r| workspace.current(r));
+        let desktop_panel = b.persisted("octoii.panel-open", || false);
+        let panel_open = b.binding(
+            move |r| match r.get(section) {
+                WorkspaceRoute::Workbench => true,
+                WorkspaceRoute::Thread => !r.get(compact) && r.get(desktop_panel),
+                WorkspaceRoute::Automations | WorkspaceRoute::ThreadDetails => false,
+            },
+            move |w, open| {
+                let route = w.get(section);
+                if route == WorkspaceRoute::Workbench {
+                    if !open {
+                        workspace.pop(w);
+                    }
+                } else if w.get(compact) && open {
+                    if matches!(
+                        route,
+                        WorkspaceRoute::Thread | WorkspaceRoute::ThreadDetails
+                    ) {
+                        workspace.push(w, WorkspaceRoute::Workbench);
+                    }
+                } else {
+                    w.set_if_changed(desktop_panel, open);
+                }
+            },
+        );
+        b.watch(
+            move |r| r.get(compact),
+            move |w, compact, previous| {
+                if *compact
+                    && previous.is_some()
+                    && w.get(desktop_panel)
+                    && w.get(section) == WorkspaceRoute::Thread
+                {
+                    w.set(desktop_panel, false);
+                    workspace.push(w, WorkspaceRoute::Workbench);
+                }
+            },
+        );
+        let settings = SettingsRoute::router(b).navigator();
         Self {
             current: b.persisted("octoii.selected-thread", || None),
-            section: b.signal(Section::Thread),
+            workspace,
+            section,
             compact,
             chrome_padding: ChromePadding::memo(b),
             sidebar_open,
-            panel_open: b.persisted("octoii.panel-open", || false),
+            panel_open,
             panel_filled: b.persisted("octoii.panel-filled", || false),
             details_float: b.persisted("octoii.details-float", || true),
             peek: b.signal(None),
             commands_open: b.signal(false),
             palette_page: b.signal(PalettePage::Main),
-            settings_open: b.signal(false),
-            settings_destination: b.signal(None),
+            settings,
+            settings_open: b.memo(move |r| settings.current(r).is_open()),
         }
     }
 }
@@ -275,9 +305,8 @@ impl ComposerState {
 #[derive(Clone, Copy)]
 pub struct AppearanceState {
     pub theme: Store<ThemeSettings>,
-    pub variant: Memo<ThemeVariant>,
+    pub scheme: Memo<ColorScheme>,
     pub active_theme: Memo<Theme>,
-    pub material: Memo<WindowMaterial>,
     pub reduce_motion: Memo<bool>,
     pub prose_theme: Memo<crate::prose::ProseTheme>,
 }
@@ -286,24 +315,19 @@ impl AppearanceState {
     fn new(b: &mut BuildCx<'_>, settings: ThemeSettings) -> Self {
         let theme = b.store(settings);
         let preferences = b.system_preferences();
-        let variant = b.memo(move |r| {
+        let scheme = b.memo(move |r| {
             r.get(theme.appearance())
-                .variant(r.get(preferences).color_scheme.into())
-        });
-        let material = b.memo(move |r| {
-            let spec = r.get(variant).spec_store(theme);
-            window_material(r.get(spec.palette().opaque_windows()))
+                .scheme(r.get(preferences).color_scheme)
         });
         let reduce_motion = b.memo(move |r| {
             r.get(theme.reduce_motion())
                 .enabled(r.get(preferences).reduced_motion)
         });
-        let active_theme = b.memo(Self::compute_active_theme(theme, variant, reduce_motion));
+        let active_theme = b.memo(Self::compute_active_theme(theme, scheme, reduce_motion));
         Self {
             theme,
-            variant,
+            scheme,
             active_theme,
-            material,
             reduce_motion,
             prose_theme: b.memo(crate::prose::compute_theme(theme)),
         }
@@ -311,20 +335,17 @@ impl AppearanceState {
 
     fn compute_active_theme(
         theme: Store<ThemeSettings>,
-        variant: Memo<ThemeVariant>,
+        scheme: Memo<ColorScheme>,
         reduce_motion: Memo<bool>,
     ) -> impl Fn(&mut ReadCx<'_>) -> Theme {
         move |r| {
-            let spec = r.get(variant).spec_store(theme);
+            let scheme = r.get(scheme);
             let size = r.get(theme.ui_font_size());
-            let density = r.get(theme.density());
             let reduced = r.get(reduce_motion);
-            r.with(spec, |spec| spec.resolved_theme(size, density, reduced))
+            r.with2(theme.ui_font(), theme.code_font(), |ui, code| {
+                resolve_theme(scheme, size, ui, code, reduced)
+            })
         }
-    }
-
-    pub fn active_spec(self, r: &mut ReadCx<'_>) -> Store<CodexThemeSpec> {
-        r.get(self.variant).spec_store(self.theme)
     }
 }
 
@@ -411,6 +432,8 @@ impl App {
                 w.set_app_badge((count > 0).then(|| Arc::from(count.to_string())));
                 if previous == Some(&0) && count > 0 {
                     w.request_user_attention(UserAttention::Informational);
+                } else if count == 0 && previous.is_some_and(|previous| *previous > 0) {
+                    w.notify_module(HapticToken::Selection);
                 }
             },
         );
@@ -545,18 +568,6 @@ impl App {
     pub fn platform(&self, r: &mut ReadCx<'_>) -> Arc<dyn PlatformBridge> {
         r.get(self.platform)
     }
-
-    pub fn reading_width(&self, r: &mut ReadCx<'_>, width: f32) -> Length {
-        px(self.reading_measure(r, width))
-    }
-
-    pub fn reading_measure(&self, r: &mut ReadCx<'_>, width: f32) -> f32 {
-        if r.get(self.appearance.theme.full_width_pages()) {
-            crate::design::tokens::READING_WIDE_WIDTH
-        } else {
-            width
-        }
-    }
 }
 
 #[cfg(test)]
@@ -592,7 +603,7 @@ mod tests {
                     b,
                     AppearanceState::compute_active_theme(
                         appearance.theme,
-                        appearance.variant,
+                        appearance.scheme,
                         appearance.reduce_motion,
                     ),
                 );
@@ -602,10 +613,6 @@ mod tests {
             .unwrap();
         let evaluations = || (active_evaluations.get(), prose_evaluations.get());
         let initial_theme = app.update(|w| w.get(active_theme)).unwrap();
-        assert_eq!(evaluations(), (1, 1));
-
-        app.update(|w| w.set(theme.full_width_pages(), !settings.full_width_pages))
-            .unwrap();
         assert_eq!(evaluations(), (1, 1));
 
         let code_size = settings.code_font_size + 1;
@@ -627,13 +634,13 @@ mod tests {
         assert_ne!(updated_theme, initial_theme);
         assert_eq!(evaluations(), (2, 2));
 
-        let density = app
+        let selected = app
             .update(|w| {
-                w.set(theme.density(), Density::Compact);
-                w.get(active_theme).density()
+                w.set(theme.appearance(), crate::theme::AppearanceMode::Dark);
+                w.get(active_theme).scheme
             })
             .unwrap();
-        assert_eq!(density, Density::Compact);
+        assert_eq!(selected, ColorScheme::Dark);
         assert_eq!(evaluations(), (3, 2));
     }
 }

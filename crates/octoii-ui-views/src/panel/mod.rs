@@ -9,22 +9,29 @@ use octara_headless::{
     nav::tabs::{Activation, Orientation},
 };
 use octara_icons as icons;
-use octara_kit::{
-    Button, ButtonVariant, PopoverState, Size, button, icon_button, popover, separator,
-};
+use octara_kit::{Button, ButtonVariant, PopoverState, Size, button, icon_button, popover};
 use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
 use octoii_core::view::{DurableView, ViewAnchor, ViewKind, ViewTarget};
-use octoii_ui_core::{App, design::tokens::HEADER_HEIGHT, state::ChromePadding};
+use octoii_ui_core::{
+    App,
+    design::{
+        navigation::{HistoryDirection, history_button},
+        tokens::HEADER_HEIGHT,
+        workbench::HAIRLINE,
+    },
+    state::ChromePadding,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{provide_prose, views};
 
 pub(crate) use state::open_target;
 pub use state::{
-    BUILTIN_TABS, PanelState, TabKey, active_context, open_changes, open_peek, open_tab, open_view,
+    BUILTIN_TABS, PanelState, TabKey, active_context, browser_is_active, open_changes, open_peek,
+    open_tab, open_view,
 };
-pub(crate) use state::{DiffLayout, DiffNote};
-use state::{Tab, TerminalPresentation, close_tab, focus, selected};
+pub(crate) use state::{DiffLayout, close_tab};
+use state::{Tab, TerminalPresentation, focus, selected};
 
 // Octara's persisted value tag includes this record's module path.
 #[derive(Default, Deserialize, Serialize)]
@@ -83,11 +90,13 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
     });
     col()
         .test_id("right-panel")
+        .id("workbench-panel-route-focus")
+        .focusable()
+        .tab_index(-1)
         .label("Workbench drawer")
         .size(rel(1.0))
         .min_w(0)
         .min_h(0)
-        .material(MaterialToken::Surface)
         .on_command("navigation.back", move |w| {
             if w.get(app.layout.compact) && w.get(app.layout.panel_open) {
                 close_panel(w, app);
@@ -99,10 +108,12 @@ pub fn panel(b: &mut BuildCx<'_>, app: App) -> El {
                 if thread.is_empty() {
                     row()
                         .window_drag_region(true)
+                        .align(AlignItems::Center)
                         .style_with(move |r, style| {
                             let chrome = r.get(toolbar_edges);
                             style.pl(chrome.left).pr(chrome.right).min_h(chrome.bottom)
                         })
+                        .child(compact_history(app))
                         .child(views::status("Select a thread to open its views."))
                 } else {
                     thread_panel(b, app, panel, thread.clone(), toolbar_edges)
@@ -149,6 +160,32 @@ fn close_panel(w: &mut WriteCx<'_>, app: App) {
     w.request_command_after_commit("workbench.focus-conversation");
 }
 
+fn compact_history(app: App) -> View {
+    show(
+        move |r| r.get(app.layout.compact),
+        move |_| {
+            row()
+                .role(Role::Navigation)
+                .label("Navigation history")
+                .shrink(0.0)
+                .child((
+                    history_button(app.layout.workspace, HistoryDirection::Back, move |w, _| {
+                        close_panel(w, app);
+                    })
+                    .test_id("panel-back"),
+                    history_button(
+                        app.layout.workspace,
+                        HistoryDirection::Forward,
+                        move |w, step| {
+                            app.travel(w, step);
+                        },
+                    )
+                    .test_id("panel-forward"),
+                ))
+        },
+    )
+}
+
 fn sortable_tabs(
     b: &mut BuildCx<'_>,
     panel: PanelState,
@@ -172,6 +209,7 @@ fn sortable_tabs(
                 previous.len() == keys.len() && keys.iter().all(|key| previous.contains(key))
             }) {
                 panel.set_tab_order(w, &thread, keys.clone());
+                w.notify_module(HapticToken::Selection);
             }
         },
     );
@@ -244,6 +282,8 @@ fn thread_panel(
                 .window_drag_region(true)
                 .align(AlignItems::Center)
                 .gap(4)
+                .border_b(1.0)
+                .border_color(HAIRLINE)
                 .style_with(move |r, style| {
                     let chrome = r.get(toolbar_edges);
                     style
@@ -252,15 +292,7 @@ fn thread_panel(
                         .min_h(HEADER_HEIGHT.max(chrome.bottom))
                 })
                 .shrink(0.0)
-                .child(show(
-                    move |r| r.get(compact),
-                    move |_| {
-                        icon_button(icons::ARROW_LEFT)
-                            .label("Back")
-                            .test_id("panel-back")
-                            .on_press(move |w| close_panel(w, app))
-                    },
-                ))
+                .child(compact_history(app))
                 .child(
                     control
                         .list(
@@ -319,7 +351,6 @@ fn thread_panel(
                     },
                 )),
         )
-        .child(separator())
         .child(show(
             move |r| r.len(choices) == 0,
             move |_| empty_panel(app, panel, &empty_thread),
@@ -394,7 +425,6 @@ fn panel_tab(
     tab: RowSignal<Tab>,
 ) -> El {
     let panel = PanelState::from_context(b);
-    let current = key.clone();
     let close_visible = key.clone();
     let close = key.clone();
     let close_key = key.clone();
@@ -402,45 +432,34 @@ fn panel_tab(
     let close_owner = owner.clone();
     let label =
         move |r: &mut ReadCx<'_>| r.try_with(tab, |tab| tab.label.clone()).unwrap_or_default();
-    let content = row()
-        .align(AlignItems::Center)
-        .gap(5)
-        .px(6)
-        .min_w(42)
-        .max_w(132)
-        .text_size(FontSizeToken::Xs)
-        .text_weight(500)
-        .a11y_hidden()
-        .select_none()
-        .child(keyed(
+    let tab_root = button(bind(label))
+        .sm()
+        .ghost()
+        .style_content(|style| style.gap(5).min_w(42).max_w(132))
+        .style_label(|style| {
+            style
+                .min_w(0)
+                .max_lines(1)
+                .text_overflow(TextOverflow::Ellipsis)
+        })
+        .leading(keyed(
             move |r| {
                 r.try_with(tab, |tab| kind_name(tab.kind))
                     .unwrap_or("surface")
             },
             move |_, name| icon(kind_icon(name)).size(13).shrink(0.),
         ))
-        .child(
-            text(bind(label))
-                .min_w(0)
-                .text_overflow(TextOverflow::Ellipsis),
-        );
-    let tab_root = octara_kit::theme::parts::focus_outline(row())
-        .border_color(Color::TRANSPARENT)
-        .align(AlignItems::Center)
+        .label(bind(label))
+        .build()
+        .px(6)
+        .py(0)
         .shrink(0.)
         .min_h(26)
-        .when(When::Touch, |style| style.min_h(44).min_w(44))
-        .rounded_concentric()
+        .rounded(0)
         .group("tab")
-        .label(bind(label))
         .test_id(format!("panel-tab-{key}"))
-        .hover(|style| style.bg(ColorToken::SurfaceHover))
-        .style_with(move |r, style| {
-            if control.is_selected(r, &current) {
-                style.bg(ColorToken::SurfacePressed)
-            } else {
-                style
-            }
+        .when(State::SELECTED, |style| {
+            style.bg(ColorToken::Text.alpha(0.012))
         })
         .on_key(move |w, key| {
             if key.key == Key::Delete {
@@ -449,7 +468,6 @@ fn panel_tab(
             }
             false
         })
-        .child(content)
         .child(
             icon_button(icons::X)
                 .label("Close tab")

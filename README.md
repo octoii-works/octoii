@@ -7,7 +7,7 @@ Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop 
 | Dependency | Target version |
 | --- | --- |
 | Siphon from private Git `devxiyang/siphon` | Tag `v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` |
-| Octara from private Git `devxiyang/octara` | Tag `0.1.7` at `071fe7f548fdb1c0b01252435587050ffff7d3aa` |
+| Octara from private Git `devxiyang/octara` | Tag `0.1.8` at `5932f88a95ae11cb5925789189568342860cb1ee` |
 | `octoii-e2ee` and `octoii-durable` from crates.io | `0.0.1` |
 | `octoii-tunnel` from crates.io | `0.0.2` |
 | `octoii-ai` from crates.io | `0.0.2` |

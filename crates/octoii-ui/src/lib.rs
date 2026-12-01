@@ -14,14 +14,13 @@ use std::sync::Arc;
 use octara::prelude::*;
 use octoii_client::RuntimeHandle;
 
-use theme::{ThemeSettings, ThemeVariant};
+use theme::ThemeSettings;
 
-pub use composer::DraftCarets;
+pub use composer::EditorSelections;
 pub use octoii_ui_core::{
-    App, BrowserSnapshotCallback, PlatformBridge, ThreadNotification, ThreadNotificationKind,
-    WorkspaceDestination, theme,
+    App, PlatformBridge, ThreadNotification, ThreadNotificationKind, WorkspaceDestination, theme,
 };
-use octoii_ui_core::{Section, bridge, design, prose};
+use octoii_ui_core::{WorkspaceRoute, bridge, design, prose};
 use octoii_ui_settings::{automations, settings};
 use octoii_ui_views::{cards, panel, views};
 pub use selection::{set_window_active, sync_reply_selection};
@@ -29,18 +28,18 @@ pub use selection::{set_window_active, sync_reply_selection};
 /// Builds one native Octara window backed by the supplied runtime connection.
 pub fn app(runtime: RuntimeHandle, platform: Arc<dyn PlatformBridge>) -> AppDefinition {
     let settings = platform.load_theme().unwrap_or_default();
-    let window = window_options(&settings, ThemeVariant::Light);
+    let window = window_options(&settings);
     AppDefinition::new().window(WindowDefinition::new(window, move |b| {
         shell::root(b, runtime, platform, settings)
     }))
 }
 
-fn window_options(settings: &ThemeSettings, system: ThemeVariant) -> WindowOptions {
+fn window_options(settings: &ThemeSettings) -> WindowOptions {
     let mut window = WindowOptions {
         presentation: WindowPresentation {
             title: "Octoii".into(),
-            theme: settings.theme(system),
-            material: theme::window_material(settings.active(system).palette.opaque_windows),
+            theme: settings.theme(settings.appearance.scheme(ColorScheme::Light)),
+            material: WindowMaterial::Opaque,
             ..WindowPresentation::default()
         },
         titlebar: TitlebarStyle::HiddenInset {
@@ -60,9 +59,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_material_follows_the_active_theme() {
+    fn window_configuration_is_opaque_in_every_scheme() {
         let mut settings = ThemeSettings::default();
-        let default = window_options(&settings, ThemeVariant::Dark);
+        let default = window_options(&settings);
         assert_eq!(default.presentation.material, WindowMaterial::Opaque);
         assert_eq!(default.min_size, Some(Size::new(800.0, 560.0)));
         assert_eq!(default.persistence_key.as_deref(), Some("octoii.main"));
@@ -73,18 +72,9 @@ mod tests {
             }
         );
 
-        settings.dark.palette.opaque_windows = false;
-        assert_eq!(
-            window_options(&settings, ThemeVariant::Dark)
-                .presentation
-                .material,
-            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
-        );
-        assert_eq!(
-            window_options(&settings, ThemeVariant::Light)
-                .presentation
-                .material,
-            WindowMaterial::Opaque
-        );
+        settings.appearance = theme::AppearanceMode::Dark;
+        let dark = window_options(&settings);
+        assert_eq!(dark.presentation.material, WindowMaterial::Opaque);
+        assert_eq!(dark.presentation.theme.scheme, ColorScheme::Dark);
     }
 }

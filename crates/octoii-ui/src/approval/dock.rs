@@ -6,7 +6,7 @@ use octara_biometrics::{
     Authenticate, Authentication, BiometricCapability, GetBiometricCapability,
 };
 use octara_icons as icons;
-use octara_kit::{ButtonVariant, button, text_area, text_field};
+use octara_kit::{ButtonVariant, button, disclosure, text_area, text_field};
 use octoii_client::{Error, ipc::ApprovalPresenceError};
 use octoii_core::agent::{
     ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalOutcome, ApprovalRequest,
@@ -22,10 +22,9 @@ use super::{
 use crate::{
     App,
     design::{
-        tokens::{CONTROL_SM, SPACE_2, SPACE_4},
+        tokens::{SPACE_2, SPACE_4},
         workbench::Border,
     },
-    theme::WELL,
 };
 
 pub(crate) fn ask_dock(
@@ -236,7 +235,6 @@ impl Approval {
     fn action(
         &self,
         label: &'static str,
-        id: &'static str,
         variant: ButtonVariant,
         decision: ApprovalDecision,
         content: Answer,
@@ -245,15 +243,17 @@ impl Approval {
         let keyboard = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
+        let id = match decision {
+            ApprovalDecision::Approve => "ask-allow",
+            ApprovalDecision::Deny => "ask-deny",
+            ApprovalDecision::ForThread => "ask-for-thread",
+            ApprovalDecision::Always => "ask-always",
+        };
         button(label)
             .sm()
             .variant(variant)
             .test_id(id)
-            .px(11.0)
-            .py(0.0)
-            .min_h(CONTROL_SM)
             .shrink(0.0)
-            .text_size(12.0)
             .disabled(move |r: &mut ReadCx<'_>| {
                 r.get(submitting)
                     || (matches!(content, Answer::Required)
@@ -285,7 +285,6 @@ fn command(b: &mut BuildCx<'_>, approval: Approval, call: &ToolEffectInput) -> E
             approval
                 .action(
                     "Deny",
-                    "ask-deny",
                     ButtonVariant::Secondary,
                     ApprovalDecision::Deny,
                     Answer::Omit,
@@ -296,7 +295,6 @@ fn command(b: &mut BuildCx<'_>, approval: Approval, call: &ToolEffectInput) -> E
             approval
                 .action(
                     "Allow",
-                    "ask-allow",
                     ButtonVariant::Primary,
                     ApprovalDecision::Approve,
                     Answer::Omit,
@@ -375,14 +373,12 @@ fn question(approval: Approval, prompt: &str) -> El {
                 .gap(6.0)
                 .child(approval.action(
                     "Skip",
-                    "ask-deny",
                     ButtonVariant::Secondary,
                     ApprovalDecision::Deny,
                     Answer::Omit,
                 ))
                 .child(approval.action(
                     "Reply",
-                    "ask-allow",
                     ButtonVariant::Primary,
                     ApprovalDecision::Approve,
                     Answer::Required,
@@ -396,23 +392,15 @@ fn permission(
     calls: &[ToolEffectInput],
     review: Option<String>,
 ) -> El {
-    let title = match calls {
-        [] => "Allow this request?".to_owned(),
-        [call] => prompt(call),
-        _ => format!("Allow these {} actions?", calls.len()),
-    };
-    let mut preview = col()
-        .gap(7.0)
-        .min_w(0.0)
-        .max_h(180.0)
-        .overflow_y(Overflow::Scroll);
-    for (index, call) in calls.iter().enumerate() {
-        let title = (calls.len() > 1).then(|| prompt(call));
-        preview = preview.child(effect(b, &approval, index, call, title));
-    }
+    let title = calls
+        .first()
+        .map_or_else(|| "Allow this request?".to_owned(), prompt);
+    let preview = calls
+        .first()
+        .map(|call| effect(b, &approval, 0, call, None));
     let submitting = approval.submitting;
     card(title, icons::SHIELD_QUESTION_MARK)
-        .child(preview)
+        .children(preview)
         .children(
             review
                 .filter(|reason| !reason.trim().is_empty())
@@ -438,18 +426,12 @@ fn permission(
                         .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
                         .min_w(0.0)
                         .basis(0.0)
-                        .grow(1.0)
-                        .min_h(CONTROL_SM)
-                        .text_size(12.0)
-                        .px(10.0)
-                        .py(5.0)
-                        .bg(WELL),
+                        .grow(1.0),
                 )
                 .child(
                     approval
                         .action(
                             "Deny",
-                            "ask-deny",
                             ButtonVariant::Secondary,
                             ApprovalDecision::Deny,
                             Answer::Optional,
@@ -461,7 +443,6 @@ fn permission(
                     approval
                         .action(
                             "Allow",
-                            "ask-allow",
                             ButtonVariant::Primary,
                             ApprovalDecision::Approve,
                             Answer::Omit,
@@ -531,7 +512,6 @@ fn batch_permission(
             .gap(6.0)
             .child(approval.action(
                 "Deny all",
-                "ask-deny",
                 ButtonVariant::Secondary,
                 ApprovalDecision::Deny,
                 Answer::Omit,
@@ -561,7 +541,6 @@ fn batch_permission(
             )
             .child(approval.action(
                 "Approve all",
-                "ask-allow",
                 ButtonVariant::Secondary,
                 ApprovalDecision::Approve,
                 Answer::Omit,
@@ -636,14 +615,12 @@ fn provider_permission(approval: Approval, description: &str) -> El {
                 .gap(6.0)
                 .child(approval.action(
                     "Deny",
-                    "ask-deny",
                     ButtonVariant::Secondary,
                     ApprovalDecision::Deny,
                     Answer::Omit,
                 ))
                 .child(approval.action(
                     "Allow once",
-                    "ask-allow",
                     ButtonVariant::Primary,
                     ApprovalDecision::Approve,
                     Answer::Omit,
@@ -679,7 +656,6 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
                     .gap(SPACE_2)
                     .child(approval.action(
                         "Allow in this thread",
-                        "ask-for-thread",
                         ButtonVariant::Secondary,
                         ApprovalDecision::ForThread,
                         Answer::Omit,
@@ -687,7 +663,6 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
                     .children(in_project.then(|| {
                         approval.action(
                             "Always allow",
-                            "ask-always",
                             ButtonVariant::Secondary,
                             ApprovalDecision::Always,
                             Answer::Omit,
@@ -735,7 +710,6 @@ fn effect(
         .find_map(|key| nonblank_argument(input, key));
     let cwd = working_directory(b, approval.app, input);
     let expanded = b.signal(false);
-    let details_id = format!("ask-effect-{index}-details");
     let mut preview = col()
         .test_id(format!("ask-effect-{index}"))
         .min_w(0.0)
@@ -745,7 +719,18 @@ fn effect(
             .pt(6.0)
             .child(el().h(1.0).mb(3.0).bg(ColorToken::Border).a11y_hidden());
     }
-    preview = preview.children(title.map(|title| text(title).text_size(12.0).text_weight(500)));
+    if let Some(title) = title {
+        let packet = serde_json::json!({
+            "format": octara::declarative::SCENE_FORMAT,
+            "nodes": [{ "content": { "kind": "text", "value": title } }],
+        });
+        preview = preview.child(
+            col()
+                .text_size(12.0)
+                .text_weight(500)
+                .child(octoii_ui_views::views::read_only_scene(&packet.to_string())),
+        );
+    }
     if input.call.name == "secret.request" {
         for (field, label) in [
             ("label", "Vault key"),
@@ -807,52 +792,28 @@ fn effect(
     }
     let tool = input.call.name.clone();
     let request = approval.request.clone();
-    preview
-        .child(
-            button("Details")
-                .sm()
-                .ghost()
-                .leading(keyed(
-                    move |r| r.get(expanded),
-                    |_, expanded| {
-                        let glyph = if *expanded {
-                            icons::CHEVRON_DOWN
-                        } else {
-                            icons::CHEVRON_RIGHT
-                        };
-                        icon(glyph.into()).size(11.0).a11y_hidden()
-                    },
-                ))
-                .test_id(format!("{details_id}-toggle"))
-                .align_self(AlignItems::Start)
-                .on_press(move |w| w.update(expanded, |value| *value = !*value))
-                .build()
-                .controls(details_id.clone())
-                .expanded(expanded),
-        )
-        .child(show(
-            move |r| r.get(expanded),
-            move |_| {
+    preview.child(
+        disclosure(expanded)
+            .id(format!("ask-effect-{index}-details"))
+            .header(text("Details"))
+            .content(move |_| {
                 let ApprovalKind::ToolCalls(calls) = &request.kind else {
                     return el();
                 };
-                let arguments = arguments_json(&calls[index]);
                 col()
-                    .id(details_id.clone())
-                    .test_id(details_id.clone())
                     .child(
                         text(tool.clone())
                             .text_size(11.0)
                             .text_color(ColorToken::TextMuted),
                     )
                     .child(
-                        text(arguments)
+                        text(arguments_json(&calls[index]))
                             .text_family(FontFamilyToken::Mono)
                             .text_size(12.0)
                             .text_wrap(TextWrap::Words),
                     )
-            },
-        ))
+            }),
+    )
 }
 
 fn working_directory(b: &mut BuildCx<'_>, app: App, input: &ToolEffectInput) -> Option<String> {

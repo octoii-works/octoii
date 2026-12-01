@@ -6,8 +6,9 @@ use octoii_core::{
     advisory::{Advisory, AdvisoryKind, AdvisoryStatus},
     agent::InboxItem,
 };
+use octoii_ui_core::SettingsPage;
 
-use crate::{App, Section, WorkspaceDestination, design::keyed_by};
+use crate::{App, WorkspaceDestination, design::keyed_by};
 
 #[ui]
 pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
@@ -100,7 +101,7 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                                     app.report(w, error);
                                 }
                             } else {
-                                app.navigate(w, Section::Settings);
+                                app.open_settings(w, SettingsPage::General);
                             }
                         })
                 } else {
@@ -117,7 +118,7 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                         if queued {
                             w.request_command("octoii.focus");
                         } else {
-                            app.navigate(w, Section::Settings);
+                            app.open_settings(w, SettingsPage::General);
                         }
                     })
                 };
@@ -147,8 +148,8 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                     .px(6.0)
                     .py(4.0)
                     .gap(2.0)
-                    .bg(ColorToken::AccentSubtle)
-                    .rounded(6.0)
+                    .border_t(1.0)
+                    .border_color(crate::design::workbench::HAIRLINE)
                     .child((
                         text(message)
                             .text_size(12.0)

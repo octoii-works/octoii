@@ -1,4 +1,4 @@
-//! Settings sections: Models, Workspaces, Devices, Daemon, and Keybindings.
+//! Settings for models, accounts, workspaces, secrets, and host services.
 
 use std::path::{Path, PathBuf};
 
@@ -6,31 +6,33 @@ use octara::module::ModuleError;
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    button, combobox,
+    FormDefinition, FormField, FormState, ListboxState, PopupOptions, button, combobox, form_field,
+    form_submit,
     headless::{Choice, ComboboxState, SelectionModel},
-    text_area, text_field,
+    kbd, select, switch, text_area, text_field,
 };
 use octara_picker::{PickFolder, PickedFolder};
 use octoii_client::{DeviceId, DeviceRequest, PeerTunnelConfig};
-use octoii_core::catalog::{DeviceProfile, HarnessInstanceDescriptor};
+use octoii_core::catalog::{
+    DeviceProfile, HarnessInstanceDescriptor, WorkspaceColor, WorkspaceMarker,
+};
 
 use octoii_ui_core::{
     App, LaunchAgentAction,
     design::{
-        controls::{compact_setting_row, setting_list, surface_control},
-        keyed_by,
-        popups::{choice_details, picker_popup},
+        controls::{compact_setting_row, setting_list, setting_row},
+        popups::choice_details,
         surface::{hairline_divider, section_heading},
-        tokens::{RADIUS_SM, SPACE_2, SPACE_3},
-        workbench::telemetry,
+        tokens::{SPACE_2, SPACE_3},
+        workbench::{telemetry, workspace_color},
     },
     security::SecurityRequest,
 };
 
-use super::{Draft, LeaveGuard};
+use super::{Draft, LeaveGuard, registry::Setting};
 
 fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'static) -> El {
-    surface_control(button(label).sm().secondary().build()).on_press(click)
+    button(label).sm().on_press(click).build()
 }
 
 pub(super) fn provider_diagnostics(app: App) -> El {
@@ -58,15 +60,17 @@ pub(super) fn provider_diagnostics(app: App) -> El {
         )
 }
 
-pub(super) fn model(b: &mut BuildCx<'_>, app: App) -> El {
+pub(super) fn model(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
     let model = b.binding(
         move |r| r.get(app.composer.model),
         move |w, model| w.set(app.composer.model, model),
     );
-    col().child(
-        surface_control(text_field(model).build())
+    setting_row(
+        setting.name,
+        setting.help,
+        text_field(model)
             .test_id("settings-model-identifier")
-            .label("Model identifier")
+            .label(setting.name)
             .placeholder("provider/model")
             .text_family(FontFamilyToken::Mono),
     )
@@ -86,11 +90,6 @@ pub(super) fn credentials(b: &mut BuildCx<'_>, app: App) -> El {
         .gap(SPACE_2)
         .py(SPACE_2)
         .child(section_heading("Credentials"))
-        .child(
-            text("High-sensitivity vault")
-                .text_size(12.0)
-                .text_color(ColorToken::TextMuted),
-        )
         .child(each(names, move |_, _, row| {
             text(bind(move |r| r.try_get(row).unwrap_or_default()))
                 .text_size(13.0)
@@ -174,9 +173,6 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
                 .test_id("settings-account-host")
                 .label("Account host")
                 .placeholder("Search hosts…")
-                .popup(picker_popup())
-                .trigger(|label| button("Host").sm().secondary().build().label(label))
-                .render(choice_details(choice))
                 .build(b)
                 .align_self(AlignItems::Start),
         )
@@ -251,17 +247,263 @@ fn workspace_picker(b: &mut BuildCx<'_>, app: App) -> View {
         .test_id("workspace-picker")
         .label("Workspace")
         .placeholder("Search workspaces…")
-        .popup(picker_popup().width(260.0))
-        .trigger(|label| button("Workspace").md().secondary().build().label(label))
+        .popup(PopupOptions::default().width(260.0))
         .render(choice_details(choice))
         .build(b)
         .into_view()
 }
 
+pub(super) fn workspace_markers(
+    b: &mut BuildCx<'_>,
+    app: App,
+    guard: LeaveGuard,
+    setting: &Setting,
+) -> El {
+    const EMOJI_ID: &str = "workspace-marker-emoji";
+    const EMOJI_LABEL: &str = "Workspace emoji";
+    let selected = b.signal(None::<String>);
+    let saving = b.signal(false);
+    let workspaces = b.derive_list(move |r| {
+        r.with(app.data.catalog, |catalog| {
+            catalog
+                .workspaces
+                .iter()
+                .map(|(id, workspace)| (id.clone(), Choice::new(&workspace.name)))
+                .collect()
+        })
+    });
+    let target = b.memo(move |r| {
+        let id = r.get(selected);
+        r.with(app.data.catalog, |catalog| {
+            let workspace = id
+                .as_ref()
+                .and_then(|id| catalog.workspaces.get(id))
+                .or_else(|| catalog.workspaces.values().next())?;
+            Some((workspace.id.clone(), workspace.marker.clone()))
+        })
+    });
+    let initial = b.sample(target);
+    let draft = b.signal(initial.as_ref().map_or_else(Default::default, marker_draft));
+    b.watch(
+        move |r| r.get(target),
+        move |w, next, previous| {
+            let previous = previous.and_then(Option::as_ref);
+            let next = next.as_ref();
+            if next.map(|(id, _)| id) != previous.map(|(id, _)| id)
+                || previous.is_some_and(|(_, marker)| !w.with(draft, |edit| edit.changed(marker)))
+            {
+                w.set_if_changed(draft, next.map_or_else(Default::default, marker_draft));
+            }
+        },
+    );
+    let changed = b.memo(move |r| {
+        r.with2(target, draft, |target, edit| {
+            target
+                .as_ref()
+                .is_some_and(|(_, marker)| edit.changed(marker))
+        })
+    });
+    guard.track(b, Draft::WorkspaceMarkers, move |r| r.get(changed));
+    let selected_workspace = b.binding(
+        move |r| r.with(target, |target| target.as_ref().map(|(id, _)| id.clone())),
+        move |w, id| {
+            if !w.get(changed) && !w.get(saving) {
+                w.set(selected, id);
+            }
+        },
+    );
+    let emoji = b.binding(
+        move |r| r.with(draft, |edit| edit.emoji.clone()),
+        move |w, emoji| w.update(draft, |edit| edit.emoji = emoji),
+    );
+    let form = FormState::new(
+        b,
+        FormDefinition::new().field(FormField::new(EMOJI_ID, EMOJI_LABEL, emoji).validate(
+            |emoji| {
+                WorkspaceMarker::new(emoji, None)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        )),
+    );
+    col()
+        .gap(SPACE_2)
+        .child(section_heading(setting.name))
+        .child(show(
+            move |r| r.with(target, Option::is_none),
+            |_| text("Register a workspace to customize its marker").text_muted(),
+        ))
+        .child(show(
+            move |r| r.with(target, Option::is_some),
+            move |b| {
+                let selection = SelectionModel::single(b, selected_workspace);
+                let picker = select(ListboxState::new(b, workspaces, selection))
+                    .test_id("workspace-marker-workspace")
+                    .label("Workspace")
+                    .build(b)
+                    .disabled(move |r: &mut ReadCx<'_>| r.get(changed) || r.get(saving));
+                form.root(col())
+                    .gap(SPACE_2)
+                    .child(picker)
+                    .child(
+                        form_field(form)
+                            .test_id(EMOJI_ID)
+                            .label(EMOJI_LABEL)
+                            .control(
+                                text_field(emoji)
+                                    .placeholder("Optional")
+                                    .disabled(saving)
+                                    .build(),
+                            ),
+                    )
+                    .child(marker_color_picker(b, draft).disabled_when(saving))
+                    .child(
+                        row().gap(SPACE_2).child((
+                            form_submit(form)
+                                .content(text("Save marker"))
+                                .test_id("workspace-marker-save")
+                                .on_valid(move |w| {
+                                    let Some((workspace, _)) = w.get(target) else {
+                                        return;
+                                    };
+                                    save_marker(w, app, workspace, draft, saving);
+                                })
+                                .build()
+                                .disabled(move |r: &mut ReadCx<'_>| {
+                                    !r.get(changed) || r.get(saving)
+                                }),
+                            button("Discard edits")
+                                .sm()
+                                .test_id("workspace-marker-discard")
+                                .on_press(move |w| {
+                                    let next = w.read(|r| {
+                                        r.with(target, |target| {
+                                            target
+                                                .as_ref()
+                                                .map_or_else(Default::default, marker_draft)
+                                        })
+                                    });
+                                    w.set_if_changed(draft, next);
+                                })
+                                .build()
+                                .disabled(move |r: &mut ReadCx<'_>| {
+                                    !r.get(changed) || r.get(saving)
+                                }),
+                        )),
+                    )
+            },
+        ))
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct MarkerDraft {
+    emoji: String,
+    color: Option<WorkspaceColor>,
+}
+
+impl MarkerDraft {
+    fn changed(&self, saved: &WorkspaceMarker) -> bool {
+        !WorkspaceMarker::new(&self.emoji, self.color).is_ok_and(|marker| marker == *saved)
+    }
+}
+
+fn marker_draft((_, marker): &(String, WorkspaceMarker)) -> MarkerDraft {
+    MarkerDraft {
+        emoji: marker.emoji().unwrap_or_default().to_owned(),
+        color: marker.color,
+    }
+}
+
+fn marker_color(label: &str) -> Option<WorkspaceColor> {
+    WorkspaceColor::ALL
+        .into_iter()
+        .find(|color| color.label() == label)
+}
+
+fn marker_color_picker(b: &mut BuildCx<'_>, draft: Signal<MarkerDraft>) -> El {
+    const NONE: &str = "No color";
+    let choices = b.list_from(
+        std::iter::once(NONE)
+            .chain(WorkspaceColor::ALL.map(WorkspaceColor::label))
+            .map(|label| (label, Choice::new(label))),
+    );
+    let value = b.binding(
+        move |r| {
+            r.with(draft, |edit| {
+                Some(edit.color.map_or(NONE, WorkspaceColor::label))
+            })
+        },
+        move |w, label: Option<&str>| {
+            if let Some(label) = label {
+                w.update(draft, |edit| edit.color = marker_color(label));
+            }
+        },
+    );
+    let selection = SelectionModel::single(b, value);
+    select(ListboxState::new(b, choices, selection))
+        .test_id("workspace-marker-color")
+        .label("Workspace color")
+        .render(|_, label, _| {
+            row()
+                .align(AlignItems::Center)
+                .gap(SPACE_2)
+                .children(marker_color(label).map(|color| {
+                    el().size(12)
+                        .rounded(RadiusToken::Sm)
+                        .bg(workspace_color(color))
+                        .a11y_hidden()
+                }))
+                .child(text(*label))
+        })
+        .build(b)
+}
+
+fn save_marker(
+    w: &mut WriteCx<'_>,
+    app: App,
+    workspace: String,
+    draft: Signal<MarkerDraft>,
+    saving: Signal<bool>,
+) {
+    if w.get(saving) {
+        return;
+    }
+    let submitted = w.get(draft);
+    let marker = WorkspaceMarker::new(&submitted.emoji, submitted.color)
+        .expect("form validated the workspace emoji");
+    let runtime = app.runtime(w);
+    w.set(saving, true);
+    w.spawn_in(app.scope, "Save workspace marker", move |task| async move {
+        let result = runtime.set_workspace_marker(&workspace, marker).await;
+        task.write(move |w| {
+            if w.try_get(saving).is_some() {
+                w.set(saving, false);
+            }
+            if let Err(error) = result {
+                app.report(w, error);
+            }
+        });
+    });
+}
+
 pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
+    const PATH_ID: &str = "settings-workspace-path";
+    const PATH_LABEL: &str = "Workspace directory";
     let path = b.signal(String::new());
     let direct = b.signal(String::new());
     let relays = b.signal(String::new());
+    let path_form = FormState::new(
+        b,
+        FormDefinition::new().field(FormField::new(PATH_ID, PATH_LABEL, path.into()).validate(
+            |path: &String| {
+                if Path::new(path.trim()).is_absolute() {
+                    Ok(())
+                } else {
+                    Err("Enter an absolute workspace path".into())
+                }
+            },
+        )),
+    );
     guard.track(b, Draft::WorkspacePath, move |r| {
         r.with(path, |path| !path.trim().is_empty())
     });
@@ -278,7 +520,6 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
     });
     col()
         .gap(SPACE_3)
-        .child(section_heading("Workspaces"))
         .child(each(list, move |_, _, entry| {
             text(bind(move |r| {
                 let local = app.local_device(r);
@@ -294,28 +535,36 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
             .text_color(ColorToken::TextMuted)
         }))
         .child(
-            row()
+            path_form
+                .root(col())
                 .gap(SPACE_2)
-                .align(AlignItems::Center)
                 .child(
-                    surface_control(text_field(path.into()).build())
-                        .test_id("settings-workspace-path")
-                        .label("Workspace directory")
-                        .placeholder("/path/to/project")
-                        .min_w(0.0)
-                        .grow(1.0),
+                    row()
+                        .gap(SPACE_2)
+                        .align(AlignItems::End)
+                        .child(
+                            form_field(path_form)
+                                .test_id(PATH_ID)
+                                .label(PATH_LABEL)
+                                .control(text_field(path.into()).placeholder("/path/to/project").build())
+                                .grow(1.0),
+                        )
+                        .child(browse_workspace(app, path)),
                 )
-                .child(browse_workspace(app, path)),
-        )
-        .child(
-            row()
-                .gap(SPACE_2)
-                .align(AlignItems::Center)
-                .child(secondary_action("Register workspace", move |w| {
-                    let directory = PathBuf::from(w.get(path).trim());
-                    register_workspace(w, app, directory, path);
-                }))
-                .child(workspace_picker(b, app)),
+                .child(
+                    row()
+                        .gap(SPACE_2)
+                        .align(AlignItems::Center)
+                        .child(
+                            form_submit(path_form)
+                                .content(text("Register workspace"))
+                                .on_valid(move |w| {
+                                    let directory = PathBuf::from(w.get(path).trim());
+                                    register_workspace(w, app, directory, path);
+                                }),
+                        )
+                        .child(workspace_picker(b, app)),
+                ),
         )
         .child(show(
             move |r| {
@@ -335,13 +584,13 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
                 col()
                     .gap(SPACE_2)
                     .child(
-                        surface_control(text_area(direct.into()).build())
+                        text_area(direct.into())
                             .rows(1, 3)
                             .label("Direct addresses")
                             .placeholder("Direct socket addresses, one per line"),
                     )
                     .child(
-                        surface_control(text_area(relays.into()).build())
+                        text_area(relays.into())
                             .rows(1, 3)
                             .label("Relay URLs")
                             .placeholder("Relay URLs, one per line"),
@@ -400,37 +649,32 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
 }
 
 fn browse_workspace(app: App, path: Signal<String>) -> El {
-    surface_control(
-        button("").sm().secondary().build().child(
-            row()
-                .gap(SPACE_2)
-                .align(AlignItems::Center)
-                .child(icon(icons::FOLDER_OPEN.into()).size(14.0).a11y_hidden())
-                .child(text("Browse…")),
-        ),
-    )
-    .test_id("settings-browse-workspace")
-    .label("Browse for a workspace folder")
-    .shrink(0.0)
-    .on_press(move |w| {
-        w.call_module(
-            PickFolder {
-                title: Some("Choose workspace folder".into()),
-                ..PickFolder::default()
-            },
-            move |w, result| match result {
-                Ok(PickedFolder::Path(directory)) => {
-                    w.set(path, directory.path().to_string_lossy().into_owned());
-                    register_workspace(w, app, directory, path);
-                }
-                Ok(PickedFolder::Files { .. }) => {
-                    app.report(w, "A workspace requires a local directory path");
-                }
-                Err(ModuleError::Cancelled) => {}
-                Err(error) => app.report(w, format!("Cannot choose a workspace: {error}")),
-            },
-        );
-    })
+    button("Browse…")
+        .sm()
+        .leading(icon(icons::FOLDER_OPEN.into()).size(14.0).a11y_hidden())
+        .test_id("settings-browse-workspace")
+        .label("Browse for a workspace folder")
+        .shrink(0.0)
+        .on_press(move |w| {
+            w.call_module(
+                PickFolder {
+                    title: Some("Choose workspace folder".into()),
+                    ..PickFolder::default()
+                },
+                move |w, result| match result {
+                    Ok(PickedFolder::Path(directory)) => {
+                        w.set(path, directory.path().to_string_lossy().into_owned());
+                        register_workspace(w, app, directory, path);
+                    }
+                    Ok(PickedFolder::Files { .. }) => {
+                        app.report(w, "A workspace requires a local directory path");
+                    }
+                    Err(ModuleError::Cancelled) => {}
+                    Err(error) => app.report(w, format!("Cannot choose a workspace: {error}")),
+                },
+            );
+        })
+        .build()
 }
 
 fn clear_submitted(w: &mut WriteCx<'_>, field: Signal<String>, submitted: &str) {
@@ -556,68 +800,54 @@ pub fn device_enrollment(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 fn enrollment_form(b: &mut BuildCx<'_>, app: App, guard: Option<LeaveGuard>) -> El {
+    const REQUEST_ID: &str = "device-enrollment-request";
+    const REQUEST_LABEL: &str = "Device enrollment request";
     let request = b.signal(String::new());
     let grant = b.signal(None::<String>);
     let submitting = b.signal(false);
+    let form = FormState::new(
+        b,
+        FormDefinition::new().field(
+            FormField::new(REQUEST_ID, REQUEST_LABEL, request.into()).validate(|text: &String| {
+                serde_json::from_str::<DeviceRequest>(text)
+                    .map(|_| ())
+                    .map_err(|_| "Enter a valid device enrollment request".into())
+            }),
+        ),
+    );
     if let Some(guard) = guard {
         guard.track(b, Draft::Enrollment, move |r| {
             r.with(request, |request| !request.trim().is_empty())
         });
     }
-    col()
+    form.root(col())
         .gap(SPACE_2)
         .child(
-            surface_control(text_area(request.into()).build())
-                .test_id("device-enrollment-request")
-                .rows(2, 3)
-                .disabled_when(submitting)
-                .label("Device enrollment request")
-                .placeholder("Paste a device enrollment request"),
+            form_field(form)
+                .test_id(REQUEST_ID)
+                .label(REQUEST_LABEL)
+                .control(
+                    text_area(request.into())
+                        .rows(2, 3)
+                        .disabled(submitting)
+                        .placeholder("Paste a device enrollment request")
+                        .build(),
+                ),
         )
         .child(
             row()
                 .gap(SPACE_2)
                 .child(
-                    secondary_action("Add device", move |w| {
-                        if w.get(submitting) {
-                            return;
-                        }
-                        let submitted = w.get(request);
-                        let device_request = match serde_json::from_str::<DeviceRequest>(&submitted)
-                        {
-                            Ok(request) => request,
-                            Err(_) => {
-                                app.report(w, "Enter a valid device enrollment request");
-                                return;
+                    form_submit(form)
+                        .content(text("Add device"))
+                        .test_id("device-enrollment-add")
+                        .on_valid(move |w| {
+                            if !w.get(submitting) {
+                                add_device(w, app, request, grant, submitting);
                             }
-                        };
-                        w.set(submitting, true);
-                        w.set(grant, None);
-                        let runtime = app.runtime(w);
-                        w.spawn_in(app.scope, "Add device", move |task| async move {
-                            let result = runtime.add_device(device_request).await;
-                            task.write(move |w| {
-                                if w.try_get(submitting).is_some() {
-                                    w.set(submitting, false);
-                                }
-                                match result {
-                                    Ok(value) if w.try_get(grant).is_some() => {
-                                        match serde_json::to_string(&value) {
-                                            Ok(value) => {
-                                                w.set(grant, Some(value));
-                                                clear_submitted(w, request, &submitted);
-                                            }
-                                            Err(error) => app.report(w, error),
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => app.report(w, error),
-                                }
-                            });
-                        });
-                    })
-                    .test_id("device-enrollment-add")
-                    .disabled_when(submitting),
+                        })
+                        .build()
+                        .disabled_when(submitting),
                 )
                 .child(show(
                     move |r| r.get(grant).is_some(),
@@ -642,25 +872,52 @@ fn enrollment_form(b: &mut BuildCx<'_>, app: App, guard: Option<LeaveGuard>) -> 
         )
 }
 
-pub(super) fn launch_at_login(app: App) -> El {
-    col().child(keyed_by(
-        "launch-at-login",
-        move |r| r.get(app.status.launch_at_login),
-        move |_, launch_at_login| {
-            launch_at_login.map_or_else(el, |enabled| {
-                secondary_action(
-                    if enabled {
-                        "Disable app launch at login"
-                    } else {
-                        "Launch app at login"
-                    },
-                    move |w| app.set_launch_at_login(w, !enabled),
-                )
-                .test_id("desktop-launch-at-login")
-                .align_self(AlignItems::Start)
-            })
-        },
-    ))
+fn add_device(
+    w: &mut WriteCx<'_>,
+    app: App,
+    request: Signal<String>,
+    grant: Signal<Option<String>>,
+    submitting: Signal<bool>,
+) {
+    let submitted = w.get(request);
+    let device_request = serde_json::from_str::<DeviceRequest>(&submitted)
+        .expect("form validated the device request");
+    w.set(submitting, true);
+    w.set(grant, None);
+    let runtime = app.runtime(w);
+    w.spawn_in(app.scope, "Add device", move |task| async move {
+        let result = runtime.add_device(device_request).await;
+        task.write(move |w| {
+            if w.try_get(submitting).is_some() {
+                w.set(submitting, false);
+            }
+            match result {
+                Ok(value) if w.try_get(grant).is_some() => match serde_json::to_string(&value) {
+                    Ok(value) => {
+                        w.set(grant, Some(value));
+                        clear_submitted(w, request, &submitted);
+                    }
+                    Err(error) => app.report(w, error),
+                },
+                Ok(_) => {}
+                Err(error) => app.report(w, error),
+            }
+        });
+    });
+}
+
+pub(super) fn launch_at_login(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
+    let value = b.binding(
+        move |r| r.get(app.status.launch_at_login).unwrap_or_default(),
+        move |w, value| app.set_launch_at_login(w, value),
+    );
+    setting_row(
+        setting.name,
+        setting.help,
+        switch(value)
+            .label(setting.name)
+            .test_id("desktop-launch-at-login"),
+    )
 }
 
 pub(super) fn daemon(app: App) -> El {
@@ -718,7 +975,7 @@ pub(super) fn daemon(app: App) -> El {
 }
 
 pub(super) fn keybindings() -> El {
-    setting_list(
+    let bindings = setting_list(
         [
             ("Command palette", "⌘K"),
             ("New thread", "⌘N"),
@@ -731,20 +988,11 @@ pub(super) fn keybindings() -> El {
             ("Close window", "⌘W"),
             ("Dismiss dialog", "Esc"),
         ]
-        .map(|(label, shortcut)| {
-            compact_setting_row(
-                label,
-                telemetry(shortcut)
-                    .px(SPACE_2)
-                    .py(2.0)
-                    .rounded(RADIUS_SM)
-                    .border(1.0)
-                    .border_color(ColorToken::Border)
-                    .text_size(12.0)
-                    .text_color(ColorToken::TextMuted),
-            )
-        }),
-    )
+        .map(|(label, shortcut)| compact_setting_row(label, kbd(shortcut))),
+    );
+    col()
+        .gap(SPACE_2)
+        .child((section_heading("Keyboard shortcuts"), bindings))
 }
 
 #[cfg(test)]

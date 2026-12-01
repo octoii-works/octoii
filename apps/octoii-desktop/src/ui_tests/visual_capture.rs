@@ -1,5 +1,8 @@
-use octoii_core::{llm::ReasoningEffort, view::CardRef};
-use octoii_ui::theme::ThemeVariant;
+use octoii_core::{
+    catalog::{WorkspaceColor, WorkspaceMarker},
+    llm::ReasoningEffort,
+    view::CardRef,
+};
 
 use super::*;
 
@@ -10,12 +13,8 @@ impl Ui {
         }
     }
 
-    fn launch_with_theme(runtime: RuntimeHandle, size: Size, variant: ThemeVariant) -> Self {
+    fn launch_with_theme(runtime: RuntimeHandle, size: Size, scheme: ColorScheme) -> Self {
         let mut ui = Self::launch(runtime, size);
-        let scheme = match variant {
-            ThemeVariant::Light => ColorScheme::Light,
-            ThemeVariant::Dark => ColorScheme::Dark,
-        };
         ui.set_system_scheme(scheme);
         ui
     }
@@ -154,6 +153,21 @@ async fn capture_workbench_screens() {
         let samples = profile.parent().unwrap().join("samples");
         fs::create_dir(&samples).unwrap();
         let samples = runtime.register_workspace(samples).await.unwrap();
+        let project = runtime
+            .register_workspace(named_workspace.clone())
+            .await
+            .unwrap();
+        runtime
+            .set_workspace_marker(&samples.id, WorkspaceMarker::new("🧪", None).unwrap())
+            .await
+            .unwrap();
+        runtime
+            .set_workspace_marker(
+                &project.id,
+                WorkspaceMarker::new("", Some(WorkspaceColor::Teal)).unwrap(),
+            )
+            .await
+            .unwrap();
         for (driver, label) in [
             (octoii_core::driver::HarnessDriverKind::Codex, "Codex"),
             (octoii_core::driver::HarnessDriverKind::Acp, "Antigravity"),
@@ -206,7 +220,7 @@ async fn capture_workbench_screens() {
         )
         .await;
 
-        let mut ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
+        let mut ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ColorScheme::Dark);
         ui.press(&sidebar_id(&main_thread));
         ui.wait_for_title("Resident daemon UDS + TokioPackReader")
             .await;
@@ -314,7 +328,26 @@ async fn capture_workbench_screens() {
         ui.press("panel-open-files");
         ui.wait_for_node("panel-files").await;
         ui.press("panel-tab-changes");
-        ui.wait_for_node("panel-diff-line-unified-2").await;
+        ui.wait_for(
+            "Changes lays out the added line after switching tabs",
+            |tree| {
+                let Some(row) = node(tree, "panel-diff-line-unified-5") else {
+                    return false;
+                };
+                tree.nodes.iter().any(|source| {
+                    source.parent == Some(row.target)
+                        && source.shown
+                        && source
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("let socket ="))
+                        && source
+                            .geometry
+                            .is_some_and(|layout| !layout.rect.is_empty())
+                })
+            },
+        )
+        .await;
         ui.capture_png(&out_dir.join("m4b-right-panel-changes-dark.png"));
         ui.press("panel-hide");
 
@@ -337,7 +370,7 @@ async fn capture_workbench_screens() {
         ui.capture_png(&out_dir.join("m4b-model-picker-dark.png"));
         ui.press("composer-model");
         ui.press("sidebar-settings");
-        ui.wait_for_node("appearance-dark").await;
+        ui.wait_for_node("appearance-mode-option-dark").await;
         ui.capture_png(&out_dir.join("m4b-settings-dark.png"));
         ui.replace_text("settings-search", "font");
         ui.capture_png(&out_dir.join("m4b-settings-search.png"));
@@ -361,7 +394,7 @@ async fn capture_workbench_screens() {
         ui.capture_png(&out_dir.join("m4b-personal-conversation.png"));
         ui.close();
 
-        let mut new_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Dark);
+        let mut new_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ColorScheme::Dark);
         new_ui.wait_for_node("new-thread-page").await;
         new_ui.wait_for_model(&model).await;
         new_ui.capture_png(&out_dir.join("m4b-new-thread-dark.png"));
@@ -399,7 +432,7 @@ async fn capture_workbench_screens() {
         new_ui.capture_png(&out_dir.join("m4b-composer-completion-dark.png"));
         new_ui.close();
 
-        let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ThemeVariant::Light);
+        let mut light_ui = Ui::launch_with_theme(runtime.clone(), SCREEN_WIDE, ColorScheme::Light);
         light_ui.press(&sidebar_id(&main_thread));
         light_ui
             .wait_for_title("Resident daemon UDS + TokioPackReader")
@@ -418,7 +451,7 @@ async fn capture_workbench_screens() {
         light_ui.close();
 
         let mut mobile_ui =
-            Ui::launch_with_theme(runtime.clone(), SCREEN_COMPACT, ThemeVariant::Dark);
+            Ui::launch_with_theme(runtime.clone(), SCREEN_COMPACT, ColorScheme::Dark);
         mobile_ui.press("show-sidebar");
         mobile_ui.press(&sidebar_id(&main_thread));
         mobile_ui

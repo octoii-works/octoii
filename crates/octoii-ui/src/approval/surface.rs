@@ -17,7 +17,7 @@ use crate::{
         tokens::SPACE_4,
         workbench::{ActionGlyph, Border, StatusGlyph},
     },
-    theme::{ThemePreset, ThemeVariant},
+    theme::native_theme,
 };
 
 const FOCUS_SUMMARY: &str = "octoii.approval.focus-summary";
@@ -209,12 +209,7 @@ pub(super) fn escape_fold(
 
 fn secure_theme(b: &mut BuildCx<'_>) -> Theme {
     let preferences = b.system_preferences();
-    let variant = if b.sample(preferences).color_scheme == ColorScheme::Dark {
-        ThemeVariant::Dark
-    } else {
-        ThemeVariant::Light
-    };
-    ThemePreset::Default.spec(variant).theme()
+    native_theme(b.sample(preferences).color_scheme)
 }
 
 pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El) -> View {
@@ -247,13 +242,9 @@ pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El
             }
         })
         // Hiding the authored root also hides its detached portals and native views.
-        .child(ordinary.style_with(move |r, style| {
-            if r.with(app.security, Option::is_some) {
-                style.display(Display::None)
-            } else {
-                style
-            }
-        }))
+        .child(
+            ordinary.visible_when(move |r: &mut ReadCx<'_>| r.with(app.security, Option::is_none)),
+        )
         .child(keyed_by(
             "security-request",
             move |r| r.get(app.security),
@@ -374,7 +365,6 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
     Border::Hairline
         .apply(col())
         .gap(SPACE_4)
-        .bg(ColorToken::Surface)
         .rounded(6.0)
         .p(SPACE_4)
         .child(text("Save credential").text_size(15.0).text_weight(600))

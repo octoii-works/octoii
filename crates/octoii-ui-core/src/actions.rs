@@ -7,8 +7,9 @@ use octara_desktop_shell::{GetLaunchAtLogin, SetLaunchAtLogin};
 use octoii_client::TurnOutcome;
 use octoii_core::{agent::AgentPhase, llm::ReasoningEffort, permissions::Mode};
 
+use crate::design::navigation::HistoryDirection;
 use crate::theme::AppearanceMode;
-use crate::{App, LaunchAgentAction, Section};
+use crate::{App, LaunchAgentAction, SettingsPage, SettingsRoute, WorkspaceRoute};
 
 impl App {
     pub fn has_workbench(&self, r: &mut ReadCx<'_>) -> bool {
@@ -54,17 +55,29 @@ impl App {
         });
     }
 
-    pub fn navigate(&self, w: &mut WriteCx<'_>, section: Section) {
-        if section == Section::Settings {
-            w.set(self.layout.settings_open, true);
-            return;
-        }
-        w.set_if_changed(self.layout.section, section);
-        if section != Section::Thread {
-            w.set(self.layout.panel_open, false);
+    pub fn navigate(&self, w: &mut WriteCx<'_>, route: WorkspaceRoute) {
+        if w.get(self.layout.section) != route {
+            self.layout.workspace.push(w, route);
         }
         if w.get(self.layout.compact) {
             w.set(self.layout.sidebar_open, false);
+        }
+    }
+
+    pub fn open_settings(&self, w: &mut WriteCx<'_>, page: SettingsPage) {
+        let route = SettingsRoute::Page(page);
+        let settings = self.layout.settings;
+        if w.read(|r| settings.current(r)) != route {
+            settings.push(w, route);
+        }
+    }
+
+    pub fn travel(&self, w: &mut WriteCx<'_>, direction: HistoryDirection) {
+        if direction.go(self.layout.workspace, w) {
+            if w.get(self.layout.compact) {
+                w.set(self.layout.sidebar_open, false);
+            }
+            w.request_command_after_commit("workbench.focus-route");
         }
     }
 
@@ -86,7 +99,7 @@ impl App {
 
     pub fn begin_new(&self, w: &mut WriteCx<'_>) {
         self.stash_draft(w);
-        self.navigate(w, Section::Thread);
+        self.navigate(w, WorkspaceRoute::Thread);
         let catalog = w.get(self.data.catalog);
         if w.get(self.layout.current).is_some() {
             w.set(
@@ -114,7 +127,7 @@ impl App {
         if w.read(|r| self.is_removing(r, id)) {
             return;
         }
-        self.navigate(w, Section::Thread);
+        self.navigate(w, WorkspaceRoute::Thread);
         if w.get(self.layout.current).as_deref() == Some(id) {
             return;
         }

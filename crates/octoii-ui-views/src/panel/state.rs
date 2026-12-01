@@ -1,14 +1,10 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use octara::prelude::*;
 use octoii_client::workspace::DiffScope;
 use octoii_core::agent::ViewVisibility;
 use octoii_core::view::{
-    ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewRef, ViewTarget,
+    ActiveViewContext, ArtifactManifest, DurableView, ViewAnchor, ViewKind, ViewPayload, ViewTarget,
 };
 use octoii_ui_core::{App, live::TerminalStreamState, prose::PeekTarget};
 use serde::{Deserialize, Serialize};
@@ -20,22 +16,13 @@ use crate::views;
 pub struct PanelState {
     threads: Signal<BTreeMap<String, ThreadTabs>>,
     pub(crate) diff_layout: Signal<DiffLayout>,
-    pub(crate) notes: Signal<BTreeMap<String, Vec<DiffNote>>>,
-    pub(crate) sending_notes: Signal<BTreeSet<String>>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub(crate) enum DiffLayout {
     #[default]
     Unified,
     Split,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DiffNote {
-    pub id: u64,
-    pub label: String,
-    pub reference: ViewRef,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -108,8 +95,6 @@ impl PanelState {
         let panel = Self {
             threads: b.persisted("octoii.panel-tabs", BTreeMap::new),
             diff_layout: b.persisted("octoii.diff-layout", DiffLayout::default),
-            notes: b.signal(BTreeMap::new()),
-            sending_notes: b.signal(BTreeSet::new()),
         };
         b.provide(panel);
         panel
@@ -515,7 +500,7 @@ pub fn open_changes(w: &mut WriteCx<'_>, app: &App, panel: PanelState, path: Opt
     open_tab(w, *app, panel, &thread, TabKey::Changes);
 }
 
-pub(super) fn close_tab(
+pub(crate) fn close_tab(
     w: &mut WriteCx<'_>,
     app: App,
     panel: PanelState,
@@ -630,6 +615,34 @@ pub fn active_context(
         kind,
         location: anchor.unwrap_or(initial),
     })
+}
+
+pub fn browser_is_active(r: &mut ReadCx<'_>, app: App, panel: PanelState) -> bool {
+    if !r.get(app.layout.panel_open) {
+        return false;
+    }
+    let Some(thread) = r.get(app.layout.current) else {
+        return false;
+    };
+    let all = tabs(app, panel, r, &thread);
+    match selected(r, app, panel, &thread, all.iter().map(|tab| &tab.key)) {
+        Some(TabKey::Browser) => true,
+        Some(TabKey::Target(index)) => {
+            matches!(
+                panel.target(r, &thread, index),
+                Some(ViewTarget::Browser { .. })
+            )
+        }
+        Some(TabKey::View(id)) => app.data.thread(r, &thread).is_some_and(|thread| {
+            thread.views.get(&id).is_some_and(|view| {
+                matches!(
+                    view.content,
+                    ViewPayload::Target(ViewTarget::Browser { .. })
+                )
+            })
+        }),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

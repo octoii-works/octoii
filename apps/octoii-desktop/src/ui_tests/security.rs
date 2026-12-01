@@ -15,7 +15,7 @@ async fn credential_entry_keeps_secret_text_out_of_inspect_captures_and_repros()
         let runtime = connect(&profile).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
         ui.press("sidebar-settings");
-        ui.press("settings-models");
+        ui.press("settings-secrets");
         ui.press("credential-open-security");
         assert!(ui.has("security-surface"));
         assert!(!ui.has("settings"));

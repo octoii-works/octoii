@@ -1,96 +1,122 @@
 use std::fmt;
 
-use octara::prelude::*;
+use octara::{
+    model::input::{GestureEvent, GesturePhase},
+    prelude::*,
+};
 use octara_icons as icons;
 use octara_kit::{
-    headless::{Choice, MenuState},
+    headless::{Choice, MenuState, Sortable},
     theme::parts::popup_surface,
 };
 use octoii_core::catalog::ThreadSummary;
-use octoii_ui_core::bridge::Attention;
 
 use crate::{
-    App, Section,
+    App,
     design::{
-        controls::{nav_row, quiet_text},
-        tokens::{CONTROL_SM, SPACE_1, SPACE_2, THREAD_ROW_HEIGHT},
-        workbench::{ActionGlyph, StatusGlyph, telemetry},
+        controls::nav_row,
+        keyed_by,
+        tokens::{SPACE_2, THREAD_ROW_HEIGHT},
+        workbench::telemetry,
     },
-    details::change_counts,
-    sidebar::{ProjectFilter, ProjectNames, metadata_icon, project_badge, thread_title},
-    theme::{DIFF_ADDED, DIFF_REMOVED},
+    sidebar::{
+        SidebarState,
+        filters::{Project, Projects, project_caption},
+        thread_title,
+    },
 };
 
-const ROW_INSET: f32 = SPACE_2 + 2.0;
-const TOUCH_ACTION_SIZE: f32 = 44.0;
-const ROW_GROUP: &str = "sidebar-thread-row";
+use super::{
+    Navigation, RowKey, RunStatus, SECONDARY_HEIGHT, Section, SidebarRow, projection::Metadata,
+};
 
-use super::{Navigation, RowKey, SidebarRow};
+const ROW_HOVER: &str = "sidebar-thread";
+const AGE_WIDTH: f32 = 36.0;
 
-static THREAD_LAYOUT: CompiledStyle = CompiledStyle::new(
-    [
-        CompiledStyle::fingerprint("octoii sidebar thread layout"),
-        0,
-        0,
-    ],
-    &[
-        StyleProp::Width(rel(1.0)),
-        StyleProp::Height(px(THREAD_ROW_HEIGHT)),
-        StyleProp::MinWidth(px(0.0)),
-        StyleProp::AlignItems(AlignItems::Stretch),
-        StyleProp::Justify(JustifyContent::Center),
-        StyleProp::Gap(px(SPACE_1)),
-        StyleProp::PaddingLeft(px(ROW_INSET)),
-        StyleProp::PaddingRight(px(ROW_INSET + CONTROL_SM)),
-    ],
-    &[],
-    &[],
-    &[],
-);
-
-#[ui]
 pub(super) fn thread_row(
+    id: &str,
+    now: Signal<u64>,
+    projected: RowSignal<SidebarRow>,
+    navigation: Navigation,
+    projects: ReadSignal<Projects>,
+    sortable: Sortable<String>,
+) -> El {
+    let sort_key = id.to_owned();
+    let sortable_row = move |r: &mut ReadCx<'_>| {
+        r.try_with(projected, |row| {
+            matches!(
+                row,
+                SidebarRow::Thread {
+                    section: Section::Pinned,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_default()
+    };
+    col()
+        .min_w(0.0)
+        .child(keyed(sortable_row, move |b, enabled| {
+            let row = thread_content(b, &sort_key, now, projected, navigation, projects);
+            if *enabled {
+                // Keep Enter and Space on the thread button. The enclosing row owns drag.
+                sortable
+                    .item(b, col().min_w(0.0).child(row), &sort_key)
+                    .tab_index(-1)
+            } else {
+                row
+            }
+        }))
+}
+
+fn thread_content(
     b: &mut BuildCx<'_>,
     id: &str,
     now: Signal<u64>,
-    projects: ReadSignal<ProjectNames>,
     projected: RowSignal<SidebarRow>,
     navigation: Navigation,
+    projects: ReadSignal<Projects>,
 ) -> El {
     let app = navigation.app;
     let summary = b.row_signal(app.data.summaries, id.to_owned());
+    let key = RowKey::Thread(id.to_owned());
     let press = id.to_owned();
     let selected = id.to_owned();
     let unread_id = id.to_owned();
+    let unread = b.memo(move |r| app.is_unread(r, &unread_id));
     let status = b.memo(move |r| {
-        r.try_with(projected, |row| row.attention)
-            .unwrap_or(Attention::Settled)
+        r.try_with(projected, |row| match row {
+            SidebarRow::Thread { status, .. } => *status,
+            _ => RunStatus::Quiet,
+        })
+        .unwrap_or_default()
     });
+    let metadata = b.memo(move |r| {
+        r.try_with(projected, |row| match row {
+            SidebarRow::Thread { metadata, .. } => metadata.clone(),
+            _ => Metadata::default(),
+        })
+        .unwrap_or_default()
+    });
+    let anchor = b.signal(None);
     let trigger = col()
         .role(Role::Button)
         .focusable()
+        .group(ROW_HOVER)
+        .test_id(key.test_id())
+        .w(rel(1.0))
+        .min_w(0.0)
+        .shrink(0.0)
         .rounded(RadiusToken::Sm)
-        .when(State::FOCUS_VISIBLE, |style| {
-            style.ring(1.0).ring_color(ColorToken::Accent)
-        })
+        .focus_visible(|style| style.ring(1.0).ring_color(ColorToken::Focus))
         .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
         .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
-        .compiled_style(&THREAD_LAYOUT)
-        .test_id(format!("sidebar-thread-{id}"))
-        .style_with(move |r, style| {
-            let curve = if r.get(app.appearance.reduce_motion) {
-                Curve::Instant
-            } else {
-                Spring::SNAP.into()
-            };
-            style.style(StyleProp::ColorMotion(curve))
-        })
         .label(move |r: &mut ReadCx<'_>| {
             let phase = r.get(status);
-            let unread = app.is_unread(r, &unread_id);
+            let unread = r.get(unread);
             r.try_with(summary, |thread| {
                 let title = thread_title(Some(thread));
-                let state = if thread.archived {
+                let state = if thread.archived && !phase.working() {
                     "Archived"
                 } else {
                     phase.label()
@@ -103,245 +129,201 @@ pub(super) fn thread_row(
             })
             .unwrap_or_else(|| thread_title(None))
         })
-        .selected(move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected))
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
+            if selected_thread(r, app, &selected) {
+                ColorToken::Text.alpha(0.012)
+            } else {
+                Color::TRANSPARENT.into()
+            }
+        })
+        .selected({
+            let selected = id.to_owned();
+            move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected)
+        })
         .on_press(move |w| {
             navigation.cancel_preview(w);
             app.select(w, &press);
         })
-        .py(SPACE_2)
-        .when(When::Touch, |style| {
-            style.pr(ROW_INSET + TOUCH_ACTION_SIZE).py(SPACE_2)
-        })
-        .text_size(13.0)
-        .text_weight(400)
-        .text_color(ColorToken::TextMuted)
-        .child(thread_content(b, app, id, summary, status, now, projects));
-    let trigger = navigation.row(b, &RowKey::Thread(id.into()), trigger);
-    thread_actions(b, app, id, summary, status, trigger)
-}
-
-#[ui]
-fn thread_content(
-    b: &mut BuildCx<'_>,
-    app: App,
-    id: &str,
-    summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<Attention>,
-    now: Signal<u64>,
-    projects: ReadSignal<ProjectNames>,
-) -> View {
-    let project = b.memo(move |r| {
-        let workspace = r
-            .try_with(summary, |thread| thread.workspace_id.clone())
-            .flatten();
-        workspace
-            .map(|id| ProjectFilter::Workspace(id).label(r, projects))
-            .unwrap_or_default()
-    });
-    let count = b.row_signal(app.data.child_counts, id.to_owned());
-    let unread_id = id.to_owned();
-    let unread = b.memo(move |r| app.is_unread(r, &unread_id));
-    let model_id = id.to_owned();
-    let model = b.memo(move |r| {
-        r.with_row(app.data.threads, &model_id, |thread| {
-            thread
-                .and_then(|thread| thread.meta.as_ref())
-                .map(|meta| meta.model.as_str())
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned)
-        })
-    });
-
-    let primary_row = row()
-        .align(AlignItems::Center)
-        .min_w(0.0)
-        .gap(SPACE_2)
-        .child(show(
-            move |r| r.get(unread),
-            move |_| {
-                icon(StatusGlyph::Unread.icon().into())
-                    .size(10.0)
-                    .text_color(ColorToken::Accent)
-                    .a11y_hidden()
-                    .test_id("sidebar-thread-unread")
-            },
-        ))
-        .child(show(
-            move |r| {
-                r.try_with(summary, |thread| thread.parent_thread_id.is_some())
-                    .unwrap_or_default()
-            },
-            move |_| metadata_icon(icons::CORNER_DOWN_RIGHT),
-        ))
         .child(
-            text(move |r: &mut ReadCx<'_>| {
-                r.try_with(summary, |thread| thread_title(Some(thread)))
-                    .unwrap_or_else(|| thread_title(None))
-            })
-            .test_id(format!("sidebar-thread-title-{id}"))
-            .grow(1.0)
-            .basis(0.0)
-            .min_w(0.0)
-            .max_lines(1)
-            .text_size(13.0)
-            .style_with(move |r, style| style.text_weight(if r.get(unread) { 600 } else { 450 }))
-            .text_color(ColorToken::Text)
-            .text_overflow(TextOverflow::Ellipsis),
-        )
-        .child(thread_status(b, summary, status, now));
-
-    let meta_row = row()
-        .min_w(0.0)
-        .align(AlignItems::Center)
-        .gap(SPACE_1 + 2.0)
-        .child(show(
-            move |r| r.with(project, |project| !project.is_empty()),
-            move |_| project_badge(project),
-        ))
-        .child(show(
-            move |r| {
-                r.try_with(summary, |thread| thread.pinned)
-                    .unwrap_or_default()
-            },
-            move |_| metadata_icon(icons::PIN),
-        ))
-        .child(
-            quiet_text(move |r: &mut ReadCx<'_>| r.get(project))
+            row()
+                .h(THREAD_ROW_HEIGHT)
+                .shrink(0.0)
                 .min_w(0.0)
-                .grow(1.0)
-                .basis(0.0)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis),
-        )
-        .child(child_count(count))
-        .child(thread_changes(b, app, id, summary, status))
-        .child(show(
-            move |r| r.with(model, Option::is_some),
-            move |_| model_label(model),
-        ));
-
-    View::fragment([primary_row, meta_row])
-}
-
-fn child_count(count: RowSignal<usize>) -> View {
-    show(
-        move |r| r.try_get(count).is_some_and(|count| count > 0),
-        move |_| {
-            row()
-                .gap(3.0)
+                .px(SPACE_2)
+                .gap(4.0)
                 .align(AlignItems::Center)
-                .shrink(0.0)
-                .child(metadata_icon(icons::BOT))
+                .child(attention_mark(status, unread))
                 .child(
-                    telemetry(move |r: &mut ReadCx<'_>| {
-                        r.try_get(count).unwrap_or_default().to_string()
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.try_with(summary, |thread| thread_title(Some(thread)))
+                            .unwrap_or_else(|| thread_title(None))
                     })
-                    .text_size(11.0),
-                )
-        },
-    )
-}
-
-fn thread_changes(
-    b: &mut BuildCx<'_>,
-    app: App,
-    id: &str,
-    summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<Attention>,
-) -> View {
-    let id = id.to_owned();
-    let counts = b.memo(move |r| {
-        if !matches!(r.get(status), Attention::Settled)
-            || !r
-                .try_with(summary, |thread| !thread.archived)
-                .unwrap_or_default()
-        {
-            return None;
-        }
-        r.with(app.workspace_info, |map| {
-            let diff = map.get(&id)?;
-            (!diff.files.is_empty()).then(|| change_counts(diff))
-        })
-    });
-    show(
-        move |r| r.with(counts, Option::is_some),
-        move |_| {
-            row()
-                .gap(3.0)
-                .shrink(0.0)
-                .text_size(11.0)
-                .child(
-                    telemetry(move |r: &mut ReadCx<'_>| {
-                        format!("+{}", r.get(counts).unwrap_or_default().1)
+                    .test_id(format!("sidebar-thread-title-{id}"))
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_size(13.0)
+                    .style_with(move |r, style| {
+                        style.text_weight(if r.get(unread) { 600 } else { 450 })
                     })
-                    .text_color(DIFF_ADDED),
+                    .text_color(ColorToken::Text)
+                    .text_overflow(TextOverflow::Ellipsis),
                 )
-                .child(
-                    telemetry(move |r: &mut ReadCx<'_>| {
-                        format!("−{}", r.get(counts).unwrap_or_default().2)
-                    })
-                    .text_color(DIFF_REMOVED),
-                )
-        },
-    )
-}
-
-#[ui]
-fn thread_status(
-    b: &mut BuildCx<'_>,
-    summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<Attention>,
-    now: Signal<u64>,
-) -> El {
-    let elapsed = b.memo(move |r| {
-        let (archived, updated) = r.try_with(summary, |thread| {
-            (thread.archived, thread.updated_hlc.physical_ms)
-        })?;
-        if updated == 0 {
-            return None;
-        }
-        match (archived, r.get(status)) {
-            (false, Attention::NeedsYou) => None,
-            (false, Attention::Running) => Some(working_time(r.get(now), updated)),
-            _ => Some(relative_time(r.get(now), updated)),
-        }
-    });
-    row()
-        .align(AlignItems::Center)
-        .gap(3.0)
-        .shrink(0.0)
-        .child(keyed(
-            move |r| r.get(status),
-            |_, attention| {
-                let (glyph, ink) = match attention {
-                    Attention::NeedsYou => (StatusGlyph::NeedsYou, ColorToken::Warning),
-                    Attention::Running => (StatusGlyph::Running, ColorToken::Accent),
-                    Attention::Settled => return el(),
-                };
-                icon(glyph.icon().into())
-                    .size(12.0)
-                    .text_color(ink)
-                    .tooltip(attention.label())
-                    .a11y_hidden()
-            },
-        ))
-        .child(
-            telemetry(move |r: &mut ReadCx<'_>| {
-                r.get(elapsed)
-                    .map_or_else(String::new, |age| age.to_string())
-            })
-            .text_size(11.0)
-            .text_color(ColorToken::TextMuted),
+                .child(age_slot(id, summary, status, now, anchor)),
         )
+        .child(metadata_row(metadata, projects));
+    let trigger = navigation.row(b, &key, trigger);
+    thread_actions(b, navigation, id, summary, status, anchor, trigger)
 }
 
-fn model_label(model: ReadSignal<Option<String>>) -> El {
+fn attention_mark(status: ReadSignal<RunStatus>, unread: Memo<bool>) -> El {
     row()
-        .align(AlignItems::Center)
         .w(16.0)
         .shrink(0.0)
-        .tooltip(move |r: &mut ReadCx<'_>| r.get(model).unwrap_or_default())
-        .child(metadata_icon(icons::CPU))
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .a11y_hidden()
+        .child(keyed_by(
+            "sidebar-thread-status",
+            move |r| (r.get(status), r.get(unread)),
+            |_, (status, unread)| {
+                let (glyph, ink, id) = match status {
+                    RunStatus::Waiting => {
+                        ("●", ColorToken::Warning.into(), "sidebar-thread-needs-you")
+                    }
+                    RunStatus::Running => {
+                        ("◐", ColorToken::Accent.into(), "sidebar-thread-running")
+                    }
+                    RunStatus::Failed => ("×", ColorToken::Danger.into(), "sidebar-thread-failed"),
+                    RunStatus::Quiet if *unread => {
+                        ("•", ColorToken::Accent.alpha(0.55), "sidebar-thread-unread")
+                    }
+                    RunStatus::Quiet => return el(),
+                };
+                text(glyph).text_size(13.0).text_color(ink).test_id(id)
+            },
+        ))
+}
+
+fn age_slot(
+    id: &str,
+    summary: RowSignal<ThreadSummary>,
+    status: ReadSignal<RunStatus>,
+    now: Signal<u64>,
+    anchor: Signal<Option<MenuAnchor>>,
+) -> El {
+    row()
+        .w(AGE_WIDTH)
+        .h(24.0)
+        .shrink(0.0)
+        .position(Position::Relative)
+        .align(AlignItems::Center)
+        .justify(JustifyContent::End)
+        .child(
+            telemetry(move |r: &mut ReadCx<'_>| {
+                let time = r.get(now);
+                let attention = r.get(status);
+                if attention == RunStatus::Waiting {
+                    return "wait".into();
+                }
+                r.try_with(summary, |thread| {
+                    let updated = thread.updated_hlc.physical_ms;
+                    if updated == 0 {
+                        String::new()
+                    } else if attention == RunStatus::Running {
+                        working_time(time, updated).to_string()
+                    } else {
+                        relative_time(time, updated).to_string()
+                    }
+                })
+                .unwrap_or_default()
+            })
+            .text_size(11.0)
+            .text_color(move |r: &mut ReadCx<'_>| {
+                if r.get(status) == RunStatus::Waiting {
+                    ColorToken::Warning
+                } else {
+                    ColorToken::TextMuted
+                }
+            })
+            .when(When::GroupHover(ROW_HOVER), |style| {
+                style.display(Display::None)
+            }),
+        )
+        .child(
+            row()
+                .role(Role::Button)
+                .label("Thread actions")
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .size(24.0)
+                .rounded(RadiusToken::Sm)
+                .text_color(ColorToken::TextMuted)
+                .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
+                .child(icon(icons::ELLIPSIS.into()).size(14.0).a11y_hidden())
+                .test_id(format!("sidebar-thread-actions-{id}"))
+                .absolute()
+                .right(0.0)
+                .top(0.0)
+                .display(Display::None)
+                .when(When::GroupHover(ROW_HOVER), |style| {
+                    style.display(Display::Flex)
+                })
+                .preserve_focus_on_press()
+                .on_press(move |w| {
+                    w.set_if_changed(anchor, Some(MenuAnchor::Row));
+                }),
+        )
+}
+
+fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> View {
+    show(
+        move |r| r.with(metadata, Metadata::visible),
+        move |b| {
+            let stats = b.derive_list(move |r| {
+                r.with(metadata, |meta| {
+                    meta.stats.iter().cloned().enumerate().collect()
+                })
+            });
+            row()
+                .test_id("sidebar-thread-metadata")
+                .h(SECONDARY_HEIGHT)
+                .shrink(0.0)
+                .min_w(0.0)
+                .pl(28.0)
+                .pr(8.0)
+                .gap(6.0)
+                .align(AlignItems::Start)
+                .text_color(ColorToken::TextMuted)
+                .child(show(
+                    move |r| r.with(metadata, |meta| meta.workspace.is_some()),
+                    move |_| {
+                        project_caption(
+                            move |r| {
+                                let workspace = r
+                                    .with(metadata, |meta| meta.workspace.clone())
+                                    .unwrap_or_default();
+                                r.with(projects, |projects| projects.get(&workspace).cloned())
+                                    .unwrap_or_else(|| Project {
+                                        name: workspace,
+                                        ..Default::default()
+                                    })
+                            },
+                            true,
+                        )
+                        .test_id("sidebar-thread-project")
+                    },
+                ))
+                .child(each(stats, |_, _, stat| {
+                    telemetry(move |r: &mut ReadCx<'_>| r.try_get(stat).unwrap_or_default())
+                        .text_size(11.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                }))
+        },
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -355,9 +337,9 @@ impl Settlement {
     fn read(
         r: &mut ReadCx<'_>,
         summary: RowSignal<ThreadSummary>,
-        status: ReadSignal<Attention>,
+        status: ReadSignal<RunStatus>,
     ) -> Self {
-        let settled = r.get(status) == Attention::Settled;
+        let settled = !r.get(status).working();
         r.try_with(summary, |thread| {
             if thread.archived {
                 Self::Restore
@@ -401,31 +383,22 @@ enum MenuAnchor {
 
 fn thread_actions(
     b: &mut BuildCx<'_>,
-    app: App,
+    navigation: Navigation,
     id: &str,
     summary: RowSignal<ThreadSummary>,
-    status: ReadSignal<Attention>,
+    status: ReadSignal<RunStatus>,
+    anchor: Signal<Option<MenuAnchor>>,
     trigger: El,
 ) -> El {
-    let actions_id = format!("sidebar-thread-actions-{id}");
     let trigger_id = format!("sidebar-thread-{id}");
     let panel_id = format!("sidebar-thread-menu-{id}");
     let menu_id = id.to_owned();
     let settlement = b.memo(move |r| Settlement::read(r, summary, status));
-    let selected_id = id.to_owned();
-    let anchor = b.signal(None);
-    let focused = b.signal(false);
     let is_open = move |r: &mut ReadCx<'_>| r.with(anchor, Option::is_some);
-    let trigger = trigger
+    trigger
         .id(trigger_id.clone())
         .expanded(is_open)
         .controls(panel_id.clone())
-        .on_focus(move |w| {
-            w.set_if_changed(focused, true);
-        })
-        .on_blur(move |w| {
-            w.set_if_changed(focused, false);
-        })
         .on_context_menu(move |w, event| {
             w.set_if_changed(
                 anchor,
@@ -433,7 +406,17 @@ fn thread_actions(
             );
             true
         })
-        // The portal owns the menu's choices and focus state for the lifetime of the popup.
+        .on_gesture(move |w, event| {
+            let GestureEvent::LongPress {
+                phase: GesturePhase::Started,
+                ..
+            } = event
+            else {
+                return false;
+            };
+            w.set_if_changed(anchor, Some(MenuAnchor::Row));
+            true
+        })
         .overlay_target(
             Placement::BELOW.align(Align::End).fit(true),
             move |r: &mut ReadCx<'_>| match r.get(anchor) {
@@ -444,100 +427,46 @@ fn thread_actions(
             move |b| {
                 thread_action_menu(
                     b,
-                    app,
+                    navigation.app,
+                    navigation.state,
                     &menu_id,
                     settlement,
                     anchor,
                     (&trigger_id, &panel_id),
                 )
             },
-        );
-    row()
-        .group(ROW_GROUP)
-        .position(Position::Relative)
-        .w(rel(1.0))
-        .h(THREAD_ROW_HEIGHT)
-        .shrink(0.0)
-        .rounded(RadiusToken::Md)
-        .style_with(move |r, style| {
-            if selected_thread(r, app, &selected_id) {
-                style.bg(ColorToken::SurfaceSelected)
-            } else {
-                style
-            }
-        })
-        .align(AlignItems::Center)
-        .min_w(0.0)
-        .child(trigger)
-        .child(thread_action_slot(actions_id, focused, anchor))
-}
-
-fn thread_action_slot(id: String, focused: Signal<bool>, anchor: Signal<Option<MenuAnchor>>) -> El {
-    let label = "Thread actions";
-    // Keep the fixed-size slot out of the title's layout and keep the row's focus ring unclipped.
-    el().position(Position::Absolute)
-        .right(0.0)
-        .top((THREAD_ROW_HEIGHT - CONTROL_SM) / 2.0)
-        .size(CONTROL_SM)
-        .contain_strict()
-        .pointer_events_none()
-        .when(When::Touch, |style| {
-            style
-                .size(TOUCH_ACTION_SIZE)
-                .top((THREAD_ROW_HEIGHT - TOUCH_ACTION_SIZE) / 2.0)
-        })
-        .child(
-            el().test_id(id)
-                .role(Role::Button)
-                .label(label)
-                .tooltip(label)
-                .preserve_focus_on_press()
-                .size(rel(1.0))
-                .align(AlignItems::Center)
-                .justify(JustifyContent::Center)
-                .rounded(RadiusToken::Md)
-                .border(1.0)
-                .border_color(Color::TRANSPARENT)
-                .style(StyleProp::ColorMotion(Spring::SNAP.into()))
-                .text_color(ColorToken::TextMuted)
-                .style_with(move |r, style| {
-                    style.display(if r.get(focused) {
-                        Display::Flex
-                    } else {
-                        Display::None
-                    })
-                })
-                .when(When::GroupHover(ROW_GROUP), |style| {
-                    style.display(Display::Flex)
-                })
-                .when(When::Touch, |style| style.display(Display::Flex))
-                .when(State::HOVER, |style| {
-                    style
-                        .bg(ColorToken::SurfaceHover)
-                        .text_color(ColorToken::Text)
-                })
-                .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
-                .child(icon(ActionGlyph::More.icon().into()).a11y_hidden())
-                .on_press(move |w| {
-                    w.set_if_changed(anchor, Some(MenuAnchor::Row));
-                }),
         )
 }
 
 fn thread_action_menu(
     b: &mut BuildCx<'_>,
     app: App,
+    state: SidebarState,
     id: &str,
     settlement: ReadSignal<Settlement>,
     anchor: Signal<Option<MenuAnchor>>,
     ids: (&str, &str),
 ) -> El {
     const ITEM: &str = "settlement";
+    const PIN: &str = "pin";
     const DELETE: &str = "delete";
     let (trigger_id, panel_id) = ids;
+    let pin_key = id.to_owned();
+    let pin_label = move |r: &mut ReadCx<'_>| {
+        if r.with(state.pins, |pins| pins.contains(&pin_key)) {
+            "Unpin thread"
+        } else {
+            "Pin thread"
+        }
+    };
+    let label = pin_label.clone();
     let choices = b.derive_list(move |r| {
         let action = r.get(settlement);
         vec![
+            (
+                PIN,
+                Choice::new(label(r)).disabled(action == Settlement::Restore),
+            ),
             (
                 ITEM,
                 Choice::new(action.label()).disabled(action == Settlement::InProgress),
@@ -555,6 +484,7 @@ fn thread_action_menu(
     );
     let menu = MenuState::new(b, open, choices);
     b.provide_close(move |w| menu.set_open(w, false));
+    let pin_id = id.to_owned();
     let action_id = id.to_owned();
     let delete = id.to_owned();
     let id = id.to_owned();
@@ -563,6 +493,14 @@ fn thread_action_menu(
             .test_id(panel_id.to_owned())
             .min_w(144.0)
             .p(4.0)
+            .child(
+                menu.item(
+                    nav_row(text(pin_label))
+                        .test_id(format!("sidebar-pin-{pin_id}"))
+                        .on_press(move |w| state.toggle_pin(w, &pin_id)),
+                    &PIN,
+                ),
+            )
             .child(
                 menu.item(
                     nav_row(text(move |r: &mut ReadCx<'_>| r.get(settlement).label()))
@@ -586,7 +524,7 @@ fn thread_action_menu(
 }
 
 fn selected_thread(r: &mut ReadCx<'_>, app: App, id: &str) -> bool {
-    r.get(app.layout.section) == Section::Thread
+    r.get(app.layout.section).has_thread()
         && r.with(app.layout.current, |current| current.as_deref() == Some(id))
 }
 
@@ -627,48 +565,5 @@ fn working_time(now: u64, began: u64) -> ThreadAge {
         ThreadAge::Seconds(seconds)
     } else {
         relative_time(now, began)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use octara_inspect::driver::HeadlessDriver;
-
-    use super::*;
-
-    #[test]
-    fn touch_action_is_visible_and_hittable_without_hover() {
-        const ROW_WIDTH: f32 = 160.0;
-        let mut driver = HeadlessDriver::default();
-        let options = WindowOptions {
-            touch: true,
-            ..Default::default()
-        };
-        let id = driver
-            .app_mut()
-            .open_window(options, |b| {
-                row()
-                    .position(Position::Relative)
-                    .w(ROW_WIDTH)
-                    .h(THREAD_ROW_HEIGHT)
-                    .child(thread_action_slot(
-                        "actions".into(),
-                        b.signal(false),
-                        b.signal(None),
-                    ))
-            })
-            .unwrap();
-        let window = driver.app().runtime().window(id).unwrap();
-        let action = window.tree().test_ids("actions")[0];
-        assert!(window.tree().is_shown(action));
-        let bounds = window.geometry(action).unwrap().rect;
-        assert_eq!((bounds.w, bounds.h), (TOUCH_ACTION_SIZE, TOUCH_ACTION_SIZE));
-        let target = window
-            .hit_test(point(
-                ROW_WIDTH - TOUCH_ACTION_SIZE / 2.0,
-                THREAD_ROW_HEIGHT / 2.0,
-            ))
-            .unwrap();
-        assert_eq!(target.action.and_then(|guard| guard.node()), Some(action));
     }
 }

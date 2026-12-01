@@ -1,42 +1,38 @@
-//! Changes / Diff view with Unified & Split layouts, visible-row syntax highlighting,
-//! inline line comments, and revert/commit actions.
+//! Changes view with Unified and Split layouts, syntax highlighting, and workspace actions.
 
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use octara::{prelude::*, view::Rich};
+use octara::{model::style::Shadows, prelude::*, view::Rich};
 use octara_icons as icons;
 use octara_kit::{
-    ButtonVariant as Variant, DialogState, PopoverState, button, dialog, headless::DisclosureState,
-    icon_button, popover, separator, text_area, text_field,
+    ButtonVariant as Variant, DialogState, PopoverState, PopupOptions, Segmented, button, dialog,
+    headless::{Choice, DisclosureState},
+    icon_button, popover, segmented, text_field,
 };
 use octoii_client::workspace::{DiffFile, DiffLine, DiffLineKind, DiffScope, WorkspaceDiff};
-use octoii_core::{
-    agent::{InboxItem, MessagePart, UserMessage},
-    view::{ViewAnchor, ViewEvidence, ViewKind, ViewRef},
-};
 
 use octoii_ui_core::{
     App,
     design::{
         code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
-        popups::{picker_option, picker_popup},
+        popups::picker_option,
         surface::picker_trigger,
-        workbench::{ActionGlyph, HAIRLINE, telemetry},
+        workbench::{HAIRLINE, telemetry},
     },
-    theme::{DIFF_ADDED, DIFF_REMOVED, DiffMarkers, WELL},
+    theme::ThemeSettings,
 };
 
 use super::source::{LineExtents, MAX_LINE_PREVIEW_BYTES, next_revision, row_height, text_chunk};
 use super::{
-    CODE_ROW_HEIGHT, ScrollBookmark, ViewOwner, code_rows, committed_generation, diff_id, loaded,
-    prefix, preview_viewport, query, selectable_row, source_code, source_row_text, source_viewport,
-    status, toolbar,
+    CODE_ROW_HEIGHT, ScrollBookmark, code_rows, committed_generation, loaded, prefix,
+    preview_viewport, query, selectable_row, source_code, source_row_text, source_viewport, status,
+    toolbar,
     tree::{
-        ChangeCount, TreeEntry, TreeNavigation, TreeStyle, file_tree, project_files, workbench_wide,
+        ChangeCount, TreeNavigation, TreeStyle, file_tree, project_files, tree_rail, workbench_wide,
     },
     viewport,
 };
-use crate::panel::{DiffLayout, DiffNote, PanelState, TabKey, open_tab};
+use crate::panel::{DiffLayout, PanelState, TabKey, open_tab};
 
 #[derive(Clone)]
 pub(super) enum DiffSource {
@@ -45,24 +41,17 @@ pub(super) enum DiffSource {
 }
 
 pub(super) struct DiffTarget {
-    pub owner: ViewOwner,
     pub old: Option<String>,
     pub new: Option<String>,
     pub path: Option<String>,
 }
 
-impl DiffLayout {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Unified => "Unified",
-            Self::Split => "Split",
-        }
-    }
-}
-
 impl fmt::Display for DiffLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
+        f.write_str(match self {
+            Self::Unified => "Unified",
+            Self::Split => "Split",
+        })
     }
 }
 
@@ -79,9 +68,9 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
         }
     });
     let selection = b.signal(None::<String>);
+    let selected_label = b.signal(String::new());
     let scroll = ScrollBookmark::new(b);
     let navigation = TreeNavigation::new(b);
-    let notes = notes_button(b, app, panel, thread.clone());
     let workspace = matches!(source, DiffSource::Workspace);
     let revisions = match &source {
         DiffSource::View(target) => Some((target.old.clone(), target.new.clone())),
@@ -134,9 +123,25 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                             .on_press(move |w| w.set(navigation.jump, true))
                     },
                 ))
-                .child(spacer())
-                .child(show(move |r| r.get(wide), move |_| layout_selector(panel)))
-                .child(notes)
+                .child(
+                    text(bind(move |r| {
+                        if r.get(has_files) {
+                            r.get(selected_label)
+                        } else {
+                            String::new()
+                        }
+                    }))
+                    .test_id("panel-diff-selected-file")
+                    .text_family(FontFamilyToken::Mono)
+                    .text_size(FontSizeToken::Xs)
+                    .grow(1.)
+                    .min_w(0)
+                    .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(show(
+                    move |r| r.get(wide),
+                    move |b| layout_selector(b, panel),
+                ))
                 .child(
                     icon_button(icons::REFRESH_CW)
                         .label("Refresh changes")
@@ -144,7 +149,6 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                         .on_press(move |w| queried.refresh(w)),
                 ),
         )
-        .child(separator())
         .child(loaded(queried, "Loading changes…", move |b, diff| {
             diff_body(
                 b,
@@ -154,6 +158,7 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                 DiffControls {
                     layout,
                     selection,
+                    selected_label,
                     scroll,
                     wide,
                     navigation,
@@ -223,7 +228,7 @@ fn inline_files(
     app: App,
     diff: Arc<WorkspaceDiff>,
     path: Option<&str>,
-    scroll: ScrollBookmark<DiffSlotKey, String>,
+    scroll: ScrollBookmark<DiffRowKey, String>,
 ) -> El {
     let visible = visible_files(&diff, path);
     let body = preview_viewport().test_id("inline-changes").p(4);
@@ -301,28 +306,28 @@ fn file_indices<'a>(
         .filter(move |(_, file)| path.is_none_or(|path| path == file.path))
 }
 
-fn layout_selector(panel: PanelState) -> El {
-    row()
-        .test_id("panel-diff-layout")
-        .label("Diff layout")
-        .gap(2)
-        .children([DiffLayout::Unified, DiffLayout::Split].map(|layout| {
-            button(layout.label())
-                .sm()
-                .ghost()
-                .selected(move |r: &mut ReadCx<'_>| r.get(panel.diff_layout) == layout)
-                .build()
-                .style_with(move |r, style| {
-                    if r.get(panel.diff_layout) == layout {
-                        style.bg(ColorToken::SurfaceSelected)
-                    } else {
-                        style
-                    }
-                })
-                .on_press(move |w| w.set(panel.diff_layout, layout))
-        }))
+fn layout_selector(b: &mut BuildCx<'_>, panel: PanelState) -> Segmented<DiffLayout> {
+    let value = b.binding(
+        move |r| Some(r.get(panel.diff_layout)),
+        move |w, layout| {
+            if let Some(layout) = layout {
+                w.set(panel.diff_layout, layout);
+            }
+        },
+    );
+    let choices = b.list_from(
+        [DiffLayout::Unified, DiffLayout::Split]
+            .map(|layout| (layout, Choice::new(layout.to_string()))),
+    );
+    segmented(value, choices)
+        .id("panel-diff-layout")
+        .sm()
+        .configure(|root| root.label("Diff layout"))
+        .style_track(|style| style.p(0).gap(2).border(0).bg(Color::TRANSPARENT))
+        .style_indicator(|style| style.bg(ColorToken::Text.alpha(0.05)).shadow(Shadows::None))
 }
 
+#[ui]
 fn diff_file_label(file: &DiffFile) -> El {
     row()
         .w(rel(1.0))
@@ -336,13 +341,14 @@ fn diff_file_label(file: &DiffFile) -> El {
         )
         .child(
             text(file.path.clone())
+                .text_family(FontFamilyToken::Mono)
                 .text_size(FontSizeToken::Sm)
                 .min_w(0)
                 .grow(1.)
                 .text_overflow(TextOverflow::Ellipsis),
         )
-        .child(telemetry(format!("+{}", file.added)).text_color(DIFF_ADDED))
-        .child(telemetry(format!("−{}", file.removed)).text_color(DIFF_REMOVED))
+        .child(telemetry(format!("+{}", file.added)).text_color(ColorToken::Success))
+        .child(telemetry(format!("−{}", file.removed)).text_color(ColorToken::Danger))
 }
 
 fn scope_label(scope: DiffScope) -> &'static str {
@@ -365,7 +371,7 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
     popover(PopoverState::new(b, open))
         .test_id("panel-diff-scope")
         .popup(
-            picker_popup()
+            PopupOptions::default()
                 .placement(Placement::BELOW.fit(true))
                 .min_width(160.0),
         )
@@ -395,10 +401,12 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
 
 type DiffDocument = (&'static str, String);
 
+#[derive(Clone, Copy)]
 struct DiffControls {
     layout: Memo<DiffLayout>,
     selection: Signal<Option<String>>,
-    scroll: ScrollBookmark<DiffSlotKey, DiffDocument>,
+    selected_label: Signal<String>,
+    scroll: ScrollBookmark<DiffRowKey, DiffDocument>,
     wide: Memo<bool>,
     navigation: TreeNavigation,
     request: Resource<Arc<WorkspaceDiff>>,
@@ -413,12 +421,12 @@ fn diff_body(
     diff: Arc<WorkspaceDiff>,
 ) -> El {
     let DiffControls {
-        layout,
         selection,
-        scroll,
+        selected_label,
         wide,
         navigation,
         request,
+        ..
     } = controls;
     let panel = PanelState::from_context(b);
     let thread = Arc::<str>::from(thread);
@@ -473,17 +481,7 @@ fn diff_body(
         .iter()
         .filter_map(|row| row.value.map(|(index, _)| (row.path.clone(), index)))
         .collect::<HashMap<_, _>>();
-    let files = Arc::new(
-        files
-            .into_iter()
-            .map(|row| TreeEntry {
-                path: row.path,
-                parent: row.parent,
-                name: row.name,
-                value: row.value.map(|(_, count)| Some(count)),
-            })
-            .collect::<Vec<_>>(),
-    );
+    let files = Arc::new(files);
     let scope = match &source {
         DiffSource::Workspace => b.read(|r| scope_label(panel.change_scope(r, &thread))),
         DiffSource::View(_) => "",
@@ -515,22 +513,39 @@ fn diff_body(
     let actions_thread = thread.clone();
     let actions_diff = diff.clone();
     let selectable = matches!(source, DiffSource::Workspace);
-    if selectable {
-        let watch_diff = diff.clone();
-        let watch_thread = thread.clone();
-        b.watch(
-            move |r| r.get(picked),
-            move |w, index, _| {
-                let path = &watch_diff.files[*index].path;
+    let watch_diff = diff.clone();
+    let watch_thread = thread.clone();
+    b.watch(
+        move |r| r.get(picked),
+        move |w, index, _| {
+            let file = &watch_diff.files[*index];
+            w.set_if_changed(
+                selected_label,
+                format!("{} +{} −{}", file.path, file.added, file.removed),
+            );
+            if selectable {
                 let current = w.read(|r| panel.change_path(r, &watch_thread));
-                if current.as_ref() != Some(path) {
-                    panel.set_change_path(w, &watch_thread, path.clone());
+                if current.as_ref() != Some(&file.path) {
+                    panel.set_change_path(w, &watch_thread, file.path.clone());
                 }
+            }
+        },
+    );
+    let tree = move |b: &mut BuildCx<'_>| {
+        file_tree(
+            b,
+            navigation,
+            &files,
+            tree_selection,
+            TreeStyle {
+                id: "panel-diff-files",
+                path_id: "panel-diff-file-",
+                label: "Changed files",
             },
-        );
-    }
-    let rail = files.clone();
-    let selected = diff.clone();
+            |&(_, count)| Some(count),
+        )
+    };
+    let rail = tree.clone();
     let body = row()
         .grow(1.0)
         .basis(0)
@@ -538,37 +553,19 @@ fn diff_body(
         .min_w(0)
         .child(show(
             move |r| r.get(wide) && !r.get(navigation.jump),
-            move |b| {
-                col()
-                    .w(172)
-                    .shrink(0.)
-                    .border_r(1.0)
-                    .border_color(HAIRLINE)
-                    .child(diff_tree(b, navigation, rail.clone(), tree_selection))
-            },
+            move |b| tree_rail().child(rail(b)),
         ))
         .child(keyed(
             move |r| r.get(picked),
             move |b, index| {
-                let file = &selected_file.files[*index];
-                let owner = match &source {
-                    DiffSource::Workspace => ViewOwner::new(
-                        app,
-                        panel,
-                        &thread,
-                        TabKey::Changes,
-                        diff_id(Some(&file.path)),
-                    ),
-                    DiffSource::View(target) => target.owner.clone(),
-                };
                 diff_file(
                     b,
-                    owner,
+                    app,
+                    thread.clone(),
                     selected_file.clone(),
                     *index,
-                    layout,
-                    scroll,
-                    (scope, file.path.clone()),
+                    controls,
+                    scope,
                 )
             },
         ));
@@ -577,71 +574,13 @@ fn diff_body(
         .basis(0)
         .min_h(0)
         .min_w(0)
-        .child(keyed(
-            move |r| r.get(picked),
-            move |_, index| {
-                let file = &selected.files[*index];
-                diff_file_label(file)
-                    .min_h(26)
-                    .px(8)
-                    .test_id("panel-diff-selected-file")
-            },
-        ))
         .child(body)
-        .child(navigation.drawer(b, "panel-diff-jump-drawer", move |b| {
-            col()
-                .h(360.)
-                .min_h(0)
-                .child(diff_tree(b, navigation, files.clone(), tree_selection))
-        }))
+        .child(navigation.drawer(b, "panel-diff-jump-drawer", tree))
         .children(
             selectable.then(|| {
                 diff_actions(b, app, panel, actions_thread, actions_diff, picked, request)
             }),
         )
-}
-
-fn diff_tree(
-    b: &mut BuildCx<'_>,
-    navigation: TreeNavigation,
-    files: Arc<Vec<TreeEntry<Option<ChangeCount>>>>,
-    selection: Binding<Option<String>>,
-) -> El {
-    file_tree(
-        b,
-        navigation,
-        files,
-        selection,
-        TreeStyle {
-            id: "panel-diff-files",
-            path_id: "panel-diff-file-",
-            label: "Changed files",
-        },
-    )
-}
-
-#[derive(Clone)]
-struct LineComment {
-    line: usize,
-    label: String,
-    focus_id: String,
-    anchor: ViewAnchor,
-    evidence: String,
-}
-
-struct DiffReader {
-    owner: ViewOwner,
-    path: String,
-    comparison: String,
-    comment: Signal<Option<LineComment>>,
-    draft: Signal<String>,
-    text: Arc<DiffText>,
-}
-
-impl DiffReader {
-    fn lines(&self) -> &[DiffLine] {
-        self.text.lines()
-    }
 }
 
 struct DiffText {
@@ -741,60 +680,43 @@ fn preview_status(file: &DiffFile) -> Option<&'static str> {
 
 fn diff_file(
     b: &mut BuildCx<'_>,
-    owner: ViewOwner,
+    app: App,
+    thread: Arc<str>,
     diff: Arc<WorkspaceDiff>,
     file_index: usize,
-    layout: Memo<DiffLayout>,
-    scroll: ScrollBookmark<DiffSlotKey, DiffDocument>,
-    document: DiffDocument,
+    controls: DiffControls,
+    scope: &'static str,
 ) -> El {
     let file = &diff.files[file_index];
     if let Some(message) = preview_status(file) {
-        let panel = owner.panel;
-        let app = owner.app;
-        let thread = owner.thread.clone();
+        let panel = PanelState::from_context(b);
         let path = file.path.clone();
         return col().grow(1.).child(status(message)).child(
             button("Open file").sm().ghost().on_press(move |w| {
                 panel.set_file(w, &thread, path.clone());
-                crate::panel::open_tab(w, app, panel, &thread, TabKey::Files);
+                open_tab(w, app, panel, &thread, TabKey::Files);
             }),
         );
     }
-    let comment = b.signal(None::<LineComment>);
-    let draft = b.signal(String::new());
-    let comparison = match (diff.old.as_deref(), diff.new.as_deref()) {
-        (Some(old), Some(new)) => format!(" ({old} → {new})"),
-        (Some(old), None) => format!(" (from {old})"),
-        (None, Some(new)) => format!(" (to {new})"),
-        (None, None) => String::new(),
-    };
-    let reader = Arc::new(DiffReader {
-        owner,
-        path: file.path.clone(),
-        comparison,
-        comment,
-        draft,
-        text: Arc::new(DiffText::new(diff, file_index)),
-    });
-    let app = reader.owner.app;
+    let DiffControls { layout, scroll, .. } = controls;
+    let document = (scope, file.path.clone());
+    let text = Arc::new(DiffText::new(diff, file_index));
+    let theme = app.appearance.theme;
     col()
         .grow(1.)
         .basis(0)
         .min_h(0)
         .min_w(0)
         .children(
-            reader
-                .text
-                .has_shortened_lines()
+            text.has_shortened_lines()
                 .then(|| status("Long lines are shortened in this preview.")),
         )
         .child(keyed(
-            move |r| r.get(app.appearance.theme.code_font_size()),
+            move |r| r.get(theme.code_font_size()),
             move |b, _| {
                 let unified = ExtentCache::new(b);
                 let split = ExtentCache::new(b);
-                let reader = reader.clone();
+                let text = text.clone();
                 let document = document.clone();
                 keyed(
                     move |r| r.get(layout),
@@ -803,63 +725,19 @@ fn diff_file(
                             DiffLayout::Unified => unified,
                             DiffLayout::Split => split,
                         };
-                        let entries = Arc::new(diff_rows(reader.lines(), *layout));
-                        let extents = LineExtents {
-                            revision: next_revision(),
-                            rows: entries.len(),
-                            height: CODE_ROW_HEIGHT,
-                        };
+                        let entries = Arc::new(diff_rows(text.lines(), *layout));
                         let restore = entries.clone();
                         scroll.track(b, document.clone(), cache, move |position| {
                             project_position(position, &restore)
                         });
-                        let slots =
-                            b.list_from(entries.iter().enumerate().map(|(rank, (key, row))| {
-                                (DiffSlotKey::Line(key.clone()), DiffSlot::Line(rank, *row))
-                            }));
-                        let comment = reader.comment;
-                        b.watch(
-                            move |r| {
-                                r.with(comment, |comment| comment.as_ref().map(|value| value.line))
-                            },
-                            move |w, line, previous| {
-                                if let Some(Some(previous)) = previous {
-                                    w.remove_row(slots, &DiffSlotKey::Editor(*previous));
-                                }
-                                if let Some(line) = line
-                                    && let Some(rank) =
-                                        entries.iter().position(|(_, row)| row.contains(*line))
-                                {
-                                    w.insert_row(
-                                        slots,
-                                        rank + 1,
-                                        DiffSlotKey::Editor(*line),
-                                        DiffSlot::Editor,
-                                    );
-                                }
-                            },
-                        );
-                        let render = reader.clone();
-                        let copy = reader.clone();
-                        source_viewport(viewport())
-                            .test_id("panel-diff-lines")
-                            .child(virtual_each_with_copy(
-                                slots,
-                                diff_options(cache).measure_height(move |_, slot, _| match *slot {
-                                    DiffSlot::Line(rank, _) => row_height(&extents, rank),
-                                    DiffSlot::Editor => 0., // The inline editor is measured by Octara.
-                                }),
-                                move |b, _, slot| match b.sample(slot) {
-                                    DiffSlot::Line(rank, row) => diff_row(row, rank, &render),
-                                    DiffSlot::Editor => {
-                                        comment_editor(b, &render).min_w(rel(1.0)).select_none()
-                                    }
-                                },
-                                move |_, slot| match slot {
-                                    DiffSlot::Line(_, row) => diff_copy(*row, &copy.text),
-                                    DiffSlot::Editor => source_row_text(""),
-                                },
-                            ))
+                        diff_viewport(
+                            b,
+                            cache,
+                            &entries,
+                            text.clone(),
+                            theme,
+                            DiffPresentation::Panel,
+                        )
                     },
                 )
             },
@@ -870,56 +748,87 @@ fn diff_file_inline(
     app: App,
     diff: Arc<WorkspaceDiff>,
     index: usize,
-    scroll: ScrollBookmark<DiffSlotKey, String>,
+    scroll: ScrollBookmark<DiffRowKey, String>,
 ) -> El {
     let file = &diff.files[index];
     if let Some(message) = preview_status(file) {
         return status(message);
     }
     let text = Arc::new(DiffText::new(diff, index));
+    let theme = app.appearance.theme;
     col().min_w(0).child(keyed(
-        move |r| r.get(app.appearance.theme.code_font_size()),
+        move |r| r.get(theme.code_font_size()),
         move |b, _| {
-            let file = &text.diff.files[index];
-            let cache = scroll.cache(b, file.path.clone());
-            let extents = LineExtents {
-                revision: text.revision(),
-                rows: file.lines.len(),
-                height: CODE_ROW_HEIGHT,
-            };
-            let height = extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row));
-            let rows = b.list_from(
-                diff_rows(&file.lines, DiffLayout::Unified)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (key, _))| (DiffSlotKey::Line(key), index)),
-            );
-            let render = text.clone();
-            let copy = text.clone();
-            source_viewport(
-                col()
-                    .test_id("inline-diff-lines")
-                    .h(height.min(300.) as f32)
-                    .min_w(0),
+            let cache = scroll.cache(b, text.diff.files[index].path.clone());
+            diff_viewport(
+                b,
+                cache,
+                &diff_rows(text.lines(), DiffLayout::Unified),
+                text.clone(),
+                theme,
+                DiffPresentation::Inline,
             )
-            .child(virtual_each_with_copy(
-                rows,
-                diff_options(cache).measure_height(move |_, rank, _| row_height(&extents, *rank)),
-                move |b, _, line| {
-                    let line_index = b.sample(line);
-                    diff_line(
-                        app,
-                        &render.lines()[line_index],
-                        DiffColumn::Unified,
-                        render.label(line_index),
-                        None,
-                    )
-                    .min_w(rel(1.0))
-                    .test_id(format!("inline-diff-line-{line_index}"))
-                },
-                move |_, line| source_row_text(copy.preview_line(*line)),
-            ))
         },
+    ))
+}
+
+enum DiffPresentation {
+    Panel,
+    Inline,
+}
+
+fn diff_viewport(
+    b: &mut BuildCx<'_>,
+    cache: ExtentCache<DiffRowKey>,
+    entries: &[(DiffRowKey, DiffRow)],
+    text: Arc<DiffText>,
+    theme: Store<ThemeSettings>,
+    presentation: DiffPresentation,
+) -> El {
+    let extents = LineExtents {
+        revision: next_revision(),
+        rows: entries.len(),
+        height: CODE_ROW_HEIGHT,
+    };
+    let rows = b.list_from(
+        entries
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(rank, (key, row))| (key, (rank, row))),
+    );
+    let body = match presentation {
+        DiffPresentation::Panel => viewport().test_id("panel-diff-lines").contain_content(),
+        DiffPresentation::Inline => {
+            let height = extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row));
+            col()
+                .test_id("inline-diff-lines")
+                .h(height.min(300.) as f32)
+                .min_w(0)
+                .contain_strict()
+        }
+    };
+    let copy = text.clone();
+    source_viewport(body).child(virtual_each_with_copy(
+        rows,
+        code_rows(cache)
+            .row_label(|key| format!("{key:?}"))
+            .measure_height(move |_, (rank, _), _| row_height(&extents, *rank)),
+        move |b, _, row| {
+            let (rank, row) = b.sample(row);
+            match presentation {
+                DiffPresentation::Panel => diff_row(row, rank, &text, theme),
+                DiffPresentation::Inline => diff_line(
+                    theme,
+                    &text.lines()[rank],
+                    DiffColumn::Unified,
+                    text.label(rank),
+                )
+                .min_w(rel(1.0))
+                .test_id(format!("inline-diff-line-{rank}")),
+            }
+        },
+        move |_, (_, row)| diff_copy(*row, &copy),
     ))
 }
 
@@ -929,31 +838,10 @@ enum DiffRow {
     Split(Option<usize>, Option<usize>),
 }
 
-impl DiffRow {
-    fn contains(self, line: usize) -> bool {
-        match self {
-            Self::Unified(index) => line == index,
-            Self::Split(old, new) => old == Some(line) || new == Some(line),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum DiffRowKey {
     Hunk(Arc<str>, usize),
     Numbered { old: Option<u64>, new: Option<u64> },
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-enum DiffSlotKey {
-    Line(DiffRowKey),
-    Editor(usize),
-}
-
-#[derive(Clone, Copy)]
-enum DiffSlot {
-    Line(usize, DiffRow),
-    Editor,
 }
 
 fn diff_rows(lines: &[DiffLine], layout: DiffLayout) -> Vec<(DiffRowKey, DiffRow)> {
@@ -990,14 +878,14 @@ fn diff_rows(lines: &[DiffLine], layout: DiffLayout) -> Vec<(DiffRowKey, DiffRow
 }
 
 fn project_position(
-    mut position: ExtentPosition<DiffSlotKey>,
+    mut position: ExtentPosition<DiffRowKey>,
     rows: &[(DiffRowKey, DiffRow)],
-) -> ExtentPosition<DiffSlotKey> {
+) -> ExtentPosition<DiffRowKey> {
     if position.anchor == Some(AnchorState::End) {
         return position;
     }
     let Some(AnchorState::Row {
-        key: DiffSlotKey::Line(anchor),
+        key: anchor,
         offset,
     }) = position.anchor.take()
     else {
@@ -1017,17 +905,10 @@ fn project_position(
         })
     });
     position.anchor = matched.map(|(key, _)| AnchorState::Row {
-        key: DiffSlotKey::Line(key.clone()),
+        key: key.clone(),
         offset,
     });
     position
-}
-
-fn diff_options<T>(cache: ExtentCache<DiffSlotKey>) -> VirtualOptions<DiffSlotKey, T> {
-    code_rows(cache).row_label(|key| match key {
-        DiffSlotKey::Line(key) => format!("{key:?}"),
-        DiffSlotKey::Editor(line) => format!("comment-{line}"),
-    })
 }
 
 fn diff_copy(row: DiffRow, text: &DiffText) -> VirtualRowText {
@@ -1080,12 +961,12 @@ enum DiffColumn {
     New,
 }
 
-fn diff_row(line: DiffRow, index: usize, reader: &Arc<DiffReader>) -> El {
+fn diff_row(line: DiffRow, index: usize, text: &DiffText, theme: Store<ThemeSettings>) -> El {
     let visual = match line {
-        DiffRow::Unified(entry) => diff_cell(Some(entry), DiffColumn::Unified, index, reader),
+        DiffRow::Unified(entry) => diff_cell(Some(entry), DiffColumn::Unified, index, text, theme),
         DiffRow::Split(old, new) => diff_split_row(
-            diff_cell(old, DiffColumn::Old, index, reader),
-            diff_cell(new, DiffColumn::New, index, reader),
+            diff_cell(old, DiffColumn::Old, index, text, theme),
+            diff_cell(new, DiffColumn::New, index, text, theme),
         ),
     };
     visual.min_w(rel(1.0))
@@ -1122,154 +1003,76 @@ fn diff_cell(
     entry: Option<usize>,
     column: DiffColumn,
     index: usize,
-    reader: &Arc<DiffReader>,
+    text: &DiffText,
+    theme: Store<ThemeSettings>,
 ) -> El {
     let Some(line_idx) = entry else {
-        return el().min_w(0).min_h(CODE_ROW_HEIGHT).bg(ColorToken::Surface);
+        return el().min_w(0).min_h(CODE_ROW_HEIGHT);
     };
-    let app = reader.owner.app;
-    let line = &reader.lines()[line_idx];
-    let label = reader.text.label(line_idx);
+    let line = &text.lines()[line_idx];
+    let body = diff_line(theme, line, column, text.label(line_idx));
     if line.kind == DiffLineKind::Header {
-        return diff_line(app, line, column, label, None)
-            .test_id(format!("panel-diff-hunk-{index}"));
+        return body.test_id(format!("panel-diff-hunk-{index}"));
     }
-    let (anchor, side) = match column {
-        DiffColumn::Unified => (line.new.or(line.old), "unified"),
-        DiffColumn::Old => (line.old, "old"),
-        DiffColumn::New => (line.new, "new"),
+    let side = match column {
+        DiffColumn::Unified => "unified",
+        DiffColumn::Old => "old",
+        DiffColumn::New => "new",
     };
-    let Some(number) = anchor else {
-        return diff_line(app, line, column, label, None);
-    };
-    let (sign, color) = line_marker(line.kind);
-    let part = if matches!(column, DiffColumn::Old) || line.kind == DiffLineKind::Removed {
-        "old"
-    } else {
-        "new"
-    };
-    let row_id = format!("panel-diff-line-{side}-{index}");
-    let gutter_id = format!("panel-diff-annotate-{side}-{index}");
-    let row_label = format!("Comment on {part} line {number}");
-    let open = {
-        let reader = reader.clone();
-        let focus_id = gutter_id.clone();
-        move |w: &mut WriteCx<'_>| {
-            let current = w.get(reader.comment);
-            if current
-                .as_ref()
-                .is_some_and(|comment| comment.focus_id == focus_id)
-            {
-                w.focus("panel-diff-comment-input");
-                return;
-            }
-            let anchor = ViewAnchor::Lines {
-                start: number,
-                end: number,
-            };
-            let label = format!("{}:{number} ({part})", reader.path);
-            let evidence = format!(
-                "{label}{}\n{sign}{}",
-                reader.comparison,
-                prefix(reader.text.line(line_idx), 12 * 1024),
-            );
-            reader.owner.select(w, anchor.clone());
-            w.set(reader.draft, String::new());
-            w.set(
-                reader.comment,
-                Some(LineComment {
-                    line: line_idx,
-                    label,
-                    focus_id: focus_id.clone(),
-                    anchor,
-                    evidence,
-                }),
-            );
-            if current.is_some_and(|comment| comment.line == line_idx) {
-                w.focus("panel-diff-comment-input");
-            }
-        }
-    };
-    let gutter = icon_button(ActionGlyph::Add.icon())
-        .label(row_label)
-        .test_id(gutter_id)
-        .size(18.)
-        .shrink(0.)
-        .on_press(open)
-        .build()
-        .when(When::Touch, |style| style.min_w(44.).min_h(44.));
-    diff_line(app, line, column, label, Some(gutter))
-        .test_id(row_id)
-        .style_with(move |r, style| diff_tint(r, style, app, color, 0.16))
+    body.test_id(format!("panel-diff-line-{side}-{index}"))
 }
 
 fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
     match kind {
-        DiffLineKind::Added => ("+", DIFF_ADDED),
-        DiffLineKind::Removed => ("−", DIFF_REMOVED),
+        DiffLineKind::Added => ("+", ColorToken::Success),
+        DiffLineKind::Removed => ("−", ColorToken::Danger),
         _ => (" ", ColorToken::Text),
     }
 }
 
 fn diff_line(
-    app: App,
+    theme: Store<ThemeSettings>,
     line: &DiffLine,
     column: DiffColumn,
     painted: Rich,
-    annotate: Option<El>,
 ) -> El {
     if line.kind == DiffLineKind::Header {
-        return source_code(painted, app)
+        return source_code(painted, theme)
             .min_h(CODE_ROW_HEIGHT)
             .py(3)
             .px(10)
-            .text_color(ColorToken::TextMuted)
-            .bg(WELL);
+            .text_color(ColorToken::TextMuted);
     }
-    let number = |line: Option<u64>| line.map(|value| value.to_string()).unwrap_or_default();
     let (sign, color) = line_marker(line.kind);
-    let old = number(line.old);
-    let new = number(line.new);
-    let numbers = [old, new]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, number)| {
-            let visible = matches!(column, DiffColumn::Unified)
-                || matches!(column, DiffColumn::Old) == (index == 0);
-            visible.then(|| {
-                source_code(number, app)
-                    .w(28)
-                    .tabular_nums(true)
-                    .shrink(0.)
-                    .text_align(TextAlign::End)
-                    .text_color(ColorToken::TextMuted)
-                    .select_none()
-                    .a11y_hidden()
-            })
-        });
+    let numbers = match column {
+        DiffColumn::Unified => [Some(line.old), Some(line.new)],
+        DiffColumn::Old => [Some(line.old), None],
+        DiffColumn::New => [Some(line.new), None],
+    };
+    let numbers = numbers.into_iter().flatten().map(|number| {
+        source_code(number.map(|n| n.to_string()).unwrap_or_default(), theme)
+            .w(28)
+            .tabular_nums(true)
+            .shrink(0.)
+            .text_align(TextAlign::End)
+            .text_color(ColorToken::TextMuted)
+            .select_none()
+            .a11y_hidden()
+    });
     let body = diff_line_frame().child(
-        diff_gutter()
-            .style_with(move |r, style| diff_tint(r, style, app, color, 0.20))
-            .children(numbers)
-            .children(annotate)
-            .child(
-                source_code(
-                    bind(move |r| {
-                        if r.get(app.appearance.theme.diff_markers()) == DiffMarkers::PlusMinus {
-                            sign
-                        } else {
-                            ""
-                        }
-                    }),
-                    app,
-                )
+        diff_gutter().children(numbers).child(
+            source_code(sign, theme)
                 .w(12)
                 .shrink(0.)
                 .select_none()
                 .a11y_hidden(),
-            ),
+        ),
     );
-    let source = source_code(painted, app).text_color(ColorToken::Text);
+    let body = match line.kind {
+        DiffLineKind::Added | DiffLineKind::Removed => body.bg(color.alpha(0.16)),
+        _ => body,
+    };
+    let source = source_code(painted, theme).text_color(ColorToken::Text);
     match column {
         DiffColumn::Unified => body.child(source.shrink(0.)),
         DiffColumn::Old | DiffColumn::New => body
@@ -1277,264 +1080,6 @@ fn diff_line(
             .overflow_x(Overflow::Hidden)
             .child(source.grow(1.).min_w(0)),
     }
-}
-
-fn diff_tint(
-    r: &mut ReadCx<'_>,
-    style: StylePatch,
-    app: App,
-    color: ColorToken,
-    amount: f32,
-) -> StylePatch {
-    if matches!(color, DIFF_ADDED | DIFF_REMOVED)
-        && r.get(app.appearance.theme.diff_markers()) == DiffMarkers::Color
-    {
-        style.bg(ColorToken::Surface.mix(color, amount))
-    } else {
-        style
-    }
-}
-
-fn comment_editor(b: &mut BuildCx<'_>, reader: &DiffReader) -> El {
-    b.watch(|_| (), |w, _, _| w.focus("panel-diff-comment-input"));
-    let comment = reader.comment;
-    let draft = reader.draft;
-    let owner = reader.owner.clone();
-    let close = move |w: &mut WriteCx<'_>| {
-        if let Some(line) = w.get(comment) {
-            w.set(comment, None);
-            w.focus(&line.focus_id);
-        }
-    };
-    let submit = move |w: &mut WriteCx<'_>| {
-        let Some(line) = w.get(comment) else { return };
-        let note = w.get(draft);
-        let note = note.trim();
-        if note.is_empty() {
-            return;
-        }
-        let value = DiffNote {
-            id: next_revision(),
-            label: line.label,
-            reference: ViewRef {
-                view_id: owner.id.clone(),
-                kind: ViewKind::Diff,
-                anchor: line.anchor,
-                evidence: ViewEvidence::Text {
-                    snippet: line.evidence,
-                },
-                note: Some(note.into()),
-            },
-        };
-        w.update(owner.panel.notes, |notes| {
-            notes
-                .entry(owner.thread.to_string())
-                .or_default()
-                .push(value)
-        });
-        close(w);
-    };
-    col()
-        .test_id("panel-diff-comment")
-        .p(8)
-        .gap(6)
-        .bg(ColorToken::Surface)
-        .on_key(move |w, event| {
-            if event.key == Key::Escape {
-                close(w);
-                return true;
-            }
-            false
-        })
-        .child(
-            text_area(draft.into())
-                .test_id("panel-diff-comment-input")
-                .label("Comment on this line")
-                .placeholder("What should change here?")
-                .w(rel(1.0))
-                .rows(1, 4)
-                .submit_on_enter()
-                .on_submit(submit.clone()),
-        )
-        .child(
-            row()
-                .justify(JustifyContent::End)
-                .gap(6)
-                .child(
-                    button("Cancel")
-                        .sm()
-                        .ghost()
-                        .test_id("panel-diff-comment-cancel")
-                        .on_press(close),
-                )
-                .child(
-                    button("Add note")
-                        .sm()
-                        .primary()
-                        .test_id("panel-diff-comment-add")
-                        .disabled(bind(move |r| {
-                            r.with(draft, |draft| draft.trim().is_empty())
-                        }))
-                        .on_press(submit),
-                ),
-        )
-}
-
-fn notes_button(b: &mut BuildCx<'_>, app: App, panel: PanelState, thread: Arc<str>) -> El {
-    let open = b.signal(false);
-    let read_thread = thread.clone();
-    let notes = b.derive_list(move |r| {
-        r.with(panel.notes, |notes| {
-            notes
-                .get(read_thread.as_ref())
-                .into_iter()
-                .flatten()
-                .map(|note| (note.id, note.clone()))
-                .collect()
-        })
-    });
-    let read_thread = thread.clone();
-    let sending = b.memo(move |r| {
-        r.with(panel.sending_notes, |threads| {
-            threads.contains(read_thread.as_ref())
-        })
-    });
-    popover(PopoverState::new(b, open))
-        .test_id("panel-diff-notes")
-        .popup(
-            picker_popup()
-                .placement(Placement::BELOW.fit(true))
-                .min_width(240.0),
-        )
-        .trigger(
-            button(bind(move |r| match r.len(notes) {
-                0 => "Notes".to_owned(),
-                count => format!("Notes {count}"),
-            }))
-            .sm()
-            .ghost()
-            .build(),
-        )
-        .content(move |_| {
-            let remove_thread = thread.clone();
-            let send_thread = thread.clone();
-            col()
-                .gap(4)
-                .p(4)
-                .child(show(
-                    move |r| r.len(notes) == 0,
-                    move |_| status("No notes yet"),
-                ))
-                .child(col().max_h(240.).overflow_y(Overflow::Scroll).child(each(
-                    notes,
-                    move |b, id, note| {
-                        let note = b.sample(note);
-                        let id = *id;
-                        let thread = remove_thread.clone();
-                        row()
-                            .gap(4)
-                            .p(4)
-                            .align(AlignItems::Start)
-                            .child(
-                                col()
-                                    .grow(1.)
-                                    .min_w(0)
-                                    .gap(2)
-                                    .child(super::code(note.label))
-                                    .child(
-                                        text(note.reference.note.unwrap_or_default())
-                                            .text_wrap(TextWrap::Words),
-                                    ),
-                            )
-                            .child(
-                                icon_button(ActionGlyph::Close.icon())
-                                    .label("Remove note")
-                                    .test_id(format!("panel-diff-note-remove-{id}"))
-                                    .on_press(move |w| {
-                                        w.mutate(panel.notes, |notes| {
-                                            let Some(entries) = notes.get_mut(thread.as_ref())
-                                            else {
-                                                return false;
-                                            };
-                                            entries.retain(|note| note.id != id);
-                                            !entries.is_empty()
-                                                || notes.remove(thread.as_ref()).is_some()
-                                        });
-                                    }),
-                            )
-                    },
-                )))
-                .child(
-                    button("Send to agent")
-                        .sm()
-                        .primary()
-                        .test_id("panel-diff-notes-send")
-                        .disabled(bind(move |r| r.len(notes) == 0 || r.get(sending)))
-                        .on_press(move |w| send_notes(w, app, panel, send_thread.clone(), open)),
-                )
-        })
-        .build(b)
-}
-
-fn send_notes(
-    w: &mut WriteCx<'_>,
-    app: App,
-    panel: PanelState,
-    thread: Arc<str>,
-    open: Signal<bool>,
-) {
-    let pending = w.with(panel.notes, |notes| {
-        notes.get(thread.as_ref()).cloned().unwrap_or_default()
-    });
-    if pending.is_empty()
-        || w.with(panel.sending_notes, |threads| {
-            threads.contains(thread.as_ref())
-        })
-    {
-        return;
-    }
-    w.update(panel.sending_notes, |threads| {
-        threads.insert(thread.to_string());
-    });
-    w.set(open, false);
-    let runtime = app.runtime(w);
-    let ids = pending
-        .iter()
-        .map(|note| note.id)
-        .collect::<std::collections::BTreeSet<_>>();
-    let message = UserMessage {
-        parts: pending
-            .into_iter()
-            .map(|note| MessagePart::ViewRef(note.reference))
-            .collect(),
-        active_view: None,
-        sender_device: runtime.device_id(),
-    };
-    w.spawn_in(app.scope, "Send diff notes", move |task| async move {
-        let result = runtime
-            .queue(&thread, InboxItem::SubmitMessage(message))
-            .await;
-        task.write(move |w| {
-            w.update(panel.sending_notes, |threads| {
-                threads.remove(thread.as_ref());
-            });
-            match result {
-                Ok(()) => {
-                    w.mutate(panel.notes, |notes| {
-                        let Some(entries) = notes.get_mut(thread.as_ref()) else {
-                            return false;
-                        };
-                        entries.retain(|note| !ids.contains(&note.id));
-                        if entries.is_empty() {
-                            notes.remove(thread.as_ref());
-                        }
-                        true
-                    });
-                }
-                Err(error) => app.report(w, error),
-            }
-        });
-    });
 }
 
 fn diff_actions(
@@ -1559,9 +1104,10 @@ fn diff_actions(
         r.get(busy) || panel.change_scope(r, &read_thread) != DiffScope::Uncommitted
     };
     col()
-        .child(separator())
         .child(
             toolbar()
+                .border_b(0.)
+                .border_t(1.)
                 .test_id("panel-diff-actions")
                 .child(spacer())
                 .child(
@@ -1746,7 +1292,7 @@ mod tests {
         let split = diff_rows(&lines, DiffLayout::Split);
         let before = ExtentPosition {
             anchor: Some(AnchorState::Row {
-                key: DiffSlotKey::Line(unified[2].0.clone()),
+                key: unified[2].0.clone(),
                 offset: 7.0,
             }),
             offset: Vec2::new(12.0, 53.0),
@@ -1755,7 +1301,7 @@ mod tests {
         assert!(
             after.anchor
                 == Some(AnchorState::Row {
-                    key: DiffSlotKey::Line(split[1].0.clone()),
+                    key: split[1].0.clone(),
                     offset: 7.0
                 })
         );

@@ -2,28 +2,16 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{
-    button,
-    headless::{Choice, RadioGroupState},
-    slider, switch,
-};
+use octara_kit::{Segmented, button, headless::Choice, segmented};
 
 use crate::{
     App,
     design::{
         surface::hairline_divider,
-        tokens::{NAV_ROW_HEIGHT, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4},
         workbench::telemetry,
     },
-    theme::{DIFF_ADDED, DIFF_REMOVED},
 };
-
-pub fn surface_control<C>(control: El<C>) -> El<C> {
-    control
-        .bg(ColorToken::Surface)
-        .border_color(ColorToken::Border)
-        .text_color(ColorToken::Text)
-}
 
 /// Quiet navigation / menu row used in sidebar, settings nav, and popovers.
 pub fn nav_row(content: El) -> El {
@@ -33,35 +21,14 @@ pub fn nav_row(content: El) -> El {
         .build()
         .child(content)
         .justify(JustifyContent::Start)
-        .rounded(RADIUS_SM)
-        .px(SPACE_2 + 2.0)
         .min_h(NAV_ROW_HEIGHT)
-        .text_size(13.0)
-        .text_weight(400)
-        .text_color(ColorToken::Text)
-}
-
-/// Compact selectable list row used in panel file/diff lists and pickers.
-pub fn list_row(content: El) -> El {
-    button("")
-        .sm()
-        .ghost()
-        .build()
-        .child(content)
-        .min_w(0.0)
-        .justify(JustifyContent::Start)
-        .text_weight(400)
 }
 
 /// Quiet secondary metadata caption.
-pub fn muted_text(content: impl IntoText) -> El {
-    text(content)
-        .text_size(12.0)
-        .text_color(ColorToken::TextMuted)
-}
-
 pub fn quiet_text(content: impl IntoText) -> El {
-    muted_text(content).text_size(11.5)
+    text(content)
+        .text_size(11.5)
+        .text_color(ColorToken::TextMuted)
 }
 
 pub fn thread_link(app: App, id: &str) -> El {
@@ -130,7 +97,7 @@ pub fn compact_setting_row(label: impl IntoText, control: impl IntoView) -> El {
 }
 
 /// Clean frameless vertical list separated solely by subtle 1px hairlines.
-pub fn setting_list(rows: impl IntoIterator<Item = El>) -> El {
+pub fn setting_list(rows: impl IntoIterator<Item = impl IntoView>) -> El {
     let mut list = col().min_w(0.0);
     for (index, entry) in rows.into_iter().enumerate() {
         if index > 0 {
@@ -149,9 +116,11 @@ pub fn diff_badge(added: u64, removed: u64) -> El {
         .text_size(FontSizeToken::Xs)
         .children(
             (added > 0 || removed == 0)
-                .then(|| telemetry(format!("+{added}")).text_color(DIFF_ADDED)),
+                .then(|| telemetry(format!("+{added}")).text_color(ColorToken::Success)),
         )
-        .children((removed > 0).then(|| telemetry(format!("−{removed}")).text_color(DIFF_REMOVED)))
+        .children(
+            (removed > 0).then(|| telemetry(format!("−{removed}")).text_color(ColorToken::Danger)),
+        )
 }
 
 /// Quiet tinted status pill (e.g., "Waiting for you").
@@ -169,28 +138,14 @@ pub fn status_pill(tone: ColorToken, glyph: icons::LucideIcon, label: &'static s
         .child(text(label).text_size(11.5).text_weight(500).a11y_hidden())
 }
 
-/// Minimal pill switch matching native macOS aesthetics.
-pub fn switch_control(app: App, label: &'static str, id: &'static str, value: Binding<bool>) -> El {
-    switch(value)
-        .test_id(id)
-        .label(label)
-        .build()
-        .style_with(move |r, style| {
-            if r.get(app.appearance.reduce_motion) {
-                style.motion_instant()
-            } else {
-                style.motion_tactile()
-            }
-        })
-}
-
-/// Quiet segmented control (e.g., System | On | Off, Color | +/-).
+/// Binds a typed product choice to a Kit segmented control.
 pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
     b: &mut BuildCx<'_>,
+    group_id: &'static str,
     label: &'static str,
     value: Binding<T>,
     choices: [(T, &'static str, &'static str); N],
-) -> El {
+) -> Segmented<&'static str> {
     let selected = b.binding(
         move |r| {
             let value = r.get(value);
@@ -206,42 +161,8 @@ pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         },
     );
     let options = b.list_from(choices.map(|(_, label, id)| (id, Choice::new(label))));
-    let state = RadioGroupState::new(b, options.read_only(), selected);
-    state
-        .group(row().gap(2.0).label(label))
-        .child(View::fragment(choices.map(|(_, label, id)| {
-            state
-                .radio(
-                    button(label)
-                        .sm()
-                        .ghost()
-                        .build()
-                        .test_id(id)
-                        .rounded(Radius::Full)
-                        .px(10.0)
-                        .py(0.0)
-                        .min_h(26.0)
-                        .when(State::CHECKED, |style| {
-                            style.bg(ColorToken::SurfaceSelected)
-                        }),
-                    id,
-                )
-                .into_view()
-        })))
-}
-
-/// Clean continuous slider with subtle track and circular thumb.
-pub fn slider_control(
-    b: &mut BuildCx<'_>,
-    id: &'static str,
-    label: &'static str,
-    value: Binding<f64>,
-) -> El {
-    slider(value)
-        .range(0.0, 100.0)
-        .step(1.0)
-        .test_id(id)
-        .label(label)
-        .w(140.0)
-        .build(b)
+    segmented(selected, options)
+        .id(group_id)
+        .sm()
+        .configure(move |group| group.label(label))
 }

@@ -1,23 +1,11 @@
-//! Product styling for Kit pickers.
+//! Product metadata for Kit picker options.
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, button, choice_row, headless::Choice, theme::parts::option_row};
-
-use super::{surface::popover_style, tokens::SPACE_2};
-
-pub fn picker_popup() -> PopupOptions {
-    PopupOptions::default().surface_style(popover_style().p(SPACE_2).gap(SPACE_2))
-}
+use octara_kit::{button, choice_row, headless::Choice, theme::parts::option_row};
 
 pub fn picker_option(label: &'static str) -> El {
-    option_row(button(label).sm().ghost().build())
-        .justify(JustifyContent::Start)
-        .when(State::SELECTED, |style| {
-            style
-                .bg(ColorToken::SurfaceSelected)
-                .text_color(ColorToken::Text)
-        })
+    option_row(button(label).sm().ghost().build()).justify(JustifyContent::Start)
 }
 
 pub fn choice_details(
@@ -25,26 +13,23 @@ pub fn choice_details(
 ) -> impl FnMut(&mut BuildCx<'_>, &String, RowSignal<Choice>) -> El + Clone + 'static {
     move |b, key, choice| {
         let selected_key = key.clone();
+        let description = move |r: &mut ReadCx<'_>| {
+            r.try_with(choice, |choice| choice.description.clone())
+                .unwrap_or_default()
+        };
         row()
             .align(AlignItems::Center)
-            .gap(SPACE_2)
+            .gap_2()
+            .description(description)
+            .child(choice_row(b, key, choice).max_lines(1).grow(1.0))
             .child(
-                choice_row(b, key, choice)
+                text(description)
+                    .max_w(rel(0.55))
                     .max_lines(1)
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .text_color(ColorToken::Text),
-            )
-            .child(
-                text(move |r: &mut ReadCx<'_>| {
-                    r.try_with(choice, |choice| choice.description.clone())
-                        .unwrap_or_default()
-                })
-                .max_w(rel(0.55))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .text_color(ColorToken::TextMuted)
-                .text_size(11.5),
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .text_muted()
+                    .text_xs()
+                    .a11y_hidden(),
             )
             .child(row().w(13.0).shrink(0.0).child(show(
                 move |r| r.with(selected, |key| key.as_ref() == Some(&selected_key)),
@@ -67,8 +52,8 @@ mod tests {
     };
     use octara_inspect::HeadlessDriver;
     use octara_kit::{
-        ComboboxState, DialogState, PopoverState, combobox, dialog, headless::SelectionModel,
-        popover,
+        ComboboxState, DialogState, PopoverState, PopupOptions, combobox, dialog,
+        headless::SelectionModel, popover,
     };
 
     #[test]
@@ -101,7 +86,7 @@ mod tests {
                     .child(
                         popover(PopoverState::controlled(open.into()))
                             .test_id("menu")
-                            .popup(picker_popup().min_width(160.0))
+                            .popup(PopupOptions::default().min_width(160.0))
                             .trigger(text("Menu"))
                             .content(|_| {
                                 picker_option("Choice")
@@ -115,7 +100,7 @@ mod tests {
                             .test_id("picker")
                             .label("Picker")
                             .placeholder("Search")
-                            .popup(picker_popup().width(320.0))
+                            .popup(PopupOptions::default().width(320.0))
                             .trigger(|caption| text(caption))
                             .render(choice_details(selected.into()))
                             .build(b),
@@ -203,11 +188,7 @@ mod tests {
             } else if id == "menu" {
                 let choice = tree.test_ids("menu-choice")[0];
                 let theme = tree.theme_at(popup);
-                assert_eq!(
-                    tree.visual(choice).background,
-                    Some(theme.get(ColorToken::SurfaceSelected))
-                );
-                assert_eq!(tree.visual(choice).text, theme.get(ColorToken::Text));
+                assert_eq!(tree.visual(choice).text, theme.get(ColorToken::Accent));
             }
             app.dispatch(
                 window,

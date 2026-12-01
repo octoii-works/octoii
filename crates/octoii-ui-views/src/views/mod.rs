@@ -9,6 +9,8 @@ mod surface;
 mod terminal;
 mod tree;
 
+pub use browser::BrowserAddressFocus;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -25,10 +27,7 @@ use octoii_client::{RuntimeHandle, workspace::WorkspaceDiff};
 use octoii_core::view::{
     DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,
 };
-use octoii_ui_core::{
-    App,
-    design::{controls::list_row, surface::toolbar_bar},
-};
+use octoii_ui_core::{App, design::workbench::HAIRLINE, theme::ThemeSettings};
 
 use crate::panel::{PanelState, TabKey};
 
@@ -123,7 +122,7 @@ pub(crate) fn inline_target(
             artifact::artifact_inline(app, thread, artifact_id, path.clone())
         }
         ViewTarget::Browser { page } => browser::browser_inline(page, None),
-        ViewTarget::Scene { packet } => scene(packet),
+        ViewTarget::Scene { packet } => read_only_scene(packet),
         ViewTarget::Html { document } => browser::html_preview(b, app, document),
     }
 }
@@ -260,23 +259,19 @@ fn target_view(b: &mut BuildCx<'_>, owner: ViewOwner, target: ViewTarget) -> El 
                 b,
                 app,
                 &thread,
-                diff::DiffSource::View(Arc::new(diff::DiffTarget {
-                    owner,
-                    old,
-                    new,
-                    path,
-                })),
+                diff::DiffSource::View(Arc::new(diff::DiffTarget { old, new, path })),
             )
         }
         ViewTarget::Terminal { terminal: id } => terminal::terminal(b, owner, &id),
         ViewTarget::Artifact { artifact_id, path } => artifact::artifact(owner, &artifact_id, path),
         ViewTarget::Browser { page } => browser::browser(b, owner, &page),
-        ViewTarget::Scene { packet } => scene(&packet),
-        ViewTarget::Html { document } => browser::html_preview(b, owner.app, &document),
+        ViewTarget::Scene { packet } => read_only_scene(&packet),
+        ViewTarget::Html { document } => browser::preview_page(b, owner, &document),
     }
 }
 
-fn scene(packet: &str) -> El {
+/// Mount scene content with no application command bindings.
+pub fn read_only_scene(packet: &str) -> El {
     use octara::declarative::ScenePacket;
 
     match ScenePacket::parse(packet)
@@ -306,14 +301,12 @@ pub(super) fn viewport() -> El {
 }
 
 fn source_viewport(body: El) -> El {
-    body.material(MaterialToken::Surface)
-        .contain_strict()
-        .scroll_policy(ScrollPolicy {
-            axes: ScrollAxes::Both,
-            anchor: ScrollAnchorPolicy::MaintainFirstVisible,
-            ..ScrollPolicy::default()
-        })
-        .selectable(true)
+    body.scroll_policy(ScrollPolicy {
+        axes: ScrollAxes::Both,
+        anchor: ScrollAnchorPolicy::MaintainFirstVisible,
+        ..ScrollPolicy::default()
+    })
+    .selectable(true)
 }
 
 fn code_rows<K, T>(cache: ExtentCache<K>) -> VirtualOptions<K, T> {
@@ -402,8 +395,17 @@ impl<K: Clone + Eq + Hash + 'static, D: Clone + Eq + Hash + 'static> ScrollBookm
     }
 }
 
+#[ui]
 pub(super) fn toolbar() -> El {
-    toolbar_bar()
+    row()
+        .min_h(32)
+        .min_w(0)
+        .shrink(0.)
+        .align(AlignItems::Center)
+        .gap(4)
+        .px(8)
+        .border_b(1.)
+        .border_color(HAIRLINE)
 }
 
 pub(super) fn quiet(label: impl IntoText) -> El {
@@ -420,9 +422,9 @@ pub(super) fn code(label: impl IntoText) -> El {
         .text_wrap(TextWrap::None)
 }
 
-pub(super) fn source_code(label: impl IntoText, app: App) -> El {
+pub(super) fn source_code(label: impl IntoText, theme: Store<ThemeSettings>) -> El {
     code(label).style_with(move |r, style| {
-        let size = r.get(app.appearance.theme.code_font_size());
+        let size = r.get(theme.code_font_size());
         style.text_size(f32::from(size))
     })
 }
@@ -448,7 +450,13 @@ fn preview_markdown(b: &mut BuildCx<'_>, app: App, content: &str) -> El {
 }
 
 pub(super) fn selectable_row(content: El) -> El {
-    list_row(content)
+    button("")
+        .sm()
+        .ghost()
+        .build()
+        .child(content)
+        .min_w(0.0)
+        .justify(JustifyContent::Start)
 }
 
 pub(super) fn committed_generation(r: &mut ReadCx<'_>, app: App, thread: &str) -> Option<u64> {
@@ -702,7 +710,7 @@ mod tests {
                         let rows = b.list_from((0..100).map(|row| (row, ())));
                         let cache = bookmark.cache(b, ());
                         let long = *long;
-                        source_viewport(col().w(160).h(75))
+                        source_viewport(col().w(160).h(75).contain_strict())
                             .test_id("source-port")
                             .child(virtual_each(
                                 rows,

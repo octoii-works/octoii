@@ -13,18 +13,15 @@ use octoii_core::{
 };
 
 use crate::{
-    App, Section,
+    App,
     bridge::thread_title_text,
-    design::{
-        keyed_by,
-        tokens::{RADIUS_SM, SPACE_2, SPACE_3},
-    },
+    design::{keyed_by, tokens::SPACE_3},
     panel::{PanelState, TabKey, open_tab},
     prose::{reply_excerpt, view_kind_glyph},
 };
 
 use octoii_ui_core::DraftFile;
-use octoii_ui_core::state::PalettePage;
+use octoii_ui_core::{SettingsPage, state::PalettePage};
 
 use super::{Draft, Target};
 
@@ -70,10 +67,7 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
             if refs.is_empty() && files.is_empty() {
                 return el();
             }
-            row()
-                .test_id("composer-attachments")
-                .wrap(FlexWrap::Wrap)
-                .gap(4.0)
+            attachment_strip()
                 .children(refs.iter().enumerate().map(|(index, reference)| {
                     let label = reference
                         .note
@@ -127,29 +121,18 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                 }))
                 .children(files.iter().enumerate().map(|(index, (name, content))| {
                     let content = content.clone();
-                    chip(name)
-                        .remove_item(name.clone())
-                        .configure_remove(move |remove| {
-                            remove
-                                .test_id(format!("composer-remove-file-{index}"))
-                                .on_press(move |w| {
-                                    let Some(thread) = w.get(app.layout.current) else {
-                                        return;
-                                    };
-                                    w.update(app.composer.attachments, |files| {
-                                        if let Some(files) = files.get_mut(&thread)
-                                            && files
-                                                .get(index)
-                                                .is_some_and(|file| file.content == content)
-                                        {
-                                            files.remove(index);
-                                        }
-                                    });
-                                })
-                        })
-                        .test_id(format!("composer-file-{index}"))
-                        .max_w(rel(1.0))
-                        .build(b)
+                    file_chip(b, name, index, move |w| {
+                        let Some(thread) = w.get(app.layout.current) else {
+                            return;
+                        };
+                        w.update(app.composer.attachments, |files| {
+                            if let Some(files) = files.get_mut(&thread)
+                                && files.get(index).is_some_and(|file| file.content == content)
+                            {
+                                files.remove(index);
+                            }
+                        });
+                    })
                 }))
         },
     ))
@@ -167,34 +150,47 @@ pub(super) fn new_file_chips(app: App) -> El {
             if files.is_empty() {
                 return el();
             }
-            row()
-                .test_id("composer-attachments")
-                .gap(4.0)
-                .wrap(FlexWrap::Wrap)
-                .children(files.iter().enumerate().map(|(index, name)| {
-                    chip(name)
-                        .remove_item(name.clone())
-                        .configure_remove(move |remove| {
-                            remove
-                                .test_id(format!("composer-remove-file-{index}"))
-                                .on_press(move |w| {
-                                    if !w.get(app.composer.new_thread.sending) {
-                                        w.mutate(app.composer.new_thread.files, |files| {
-                                            if index >= files.len() {
-                                                return false;
-                                            }
-                                            files.remove(index);
-                                            true
-                                        });
-                                    }
-                                })
-                        })
-                        .test_id(format!("composer-file-{index}"))
-                        .max_w(rel(1.0))
-                        .build(b)
-                }))
+            attachment_strip().children(files.iter().enumerate().map(|(index, name)| {
+                file_chip(b, name, index, move |w| {
+                    if !w.get(app.composer.new_thread.sending) {
+                        w.mutate(app.composer.new_thread.files, |files| {
+                            if index >= files.len() {
+                                return false;
+                            }
+                            files.remove(index);
+                            true
+                        });
+                    }
+                })
+            }))
         },
     ))
+}
+
+#[ui]
+fn attachment_strip() -> El {
+    row()
+        .test_id("composer-attachments")
+        .wrap(FlexWrap::Wrap)
+        .gap_1()
+}
+
+fn file_chip(
+    b: &mut BuildCx<'_>,
+    name: &str,
+    index: usize,
+    remove: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    chip(name)
+        .remove_item(name)
+        .configure_remove(move |button| {
+            button
+                .test_id(format!("composer-remove-file-{index}"))
+                .on_press(remove)
+        })
+        .test_id(format!("composer-file-{index}"))
+        .max_w(rel(1.0))
+        .build(b)
 }
 
 pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
@@ -210,15 +206,7 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-attach")
         .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
-        .trigger(
-            icon_button(icons::PAPERCLIP)
-                .label("Attach files")
-                .build()
-                .size(26.0)
-                .rounded(RADIUS_SM)
-                .shrink(0.0)
-                .text_color(ColorToken::TextMuted),
-        )
+        .trigger(icon_button(icons::PAPERCLIP).label("Attach files").build())
         .content(move |_| {
             file_dropzone("Choose or drop files")
                 .test_id("composer-dropzone")
@@ -392,7 +380,7 @@ pub(super) fn completion_editor(
 
     let completion_thread = thread.clone();
     let panel = PanelState::from_context(b);
-    composer.editor_with_completion_row(
+    composer.editor_with_completion(
         b,
         editor,
         move |r, query| {
@@ -416,68 +404,7 @@ pub(super) fn completion_editor(
                 );
             }
         },
-        completion_row,
     )
-}
-
-fn completion_row(_: &mut BuildCx<'_>, item: RowSignal<Completion>, _: ReadSignal<bool>) -> El {
-    row()
-        .min_w(0.0)
-        .grow(1.0)
-        .align(AlignItems::Start)
-        .gap(SPACE_2)
-        .child(keyed_by(
-            "completion-icon",
-            move |r| r.try_with(item, |item| item.icon.clone()).flatten(),
-            |_, glyph| {
-                glyph.as_ref().map_or_else(el, |glyph| {
-                    icon(glyph.clone())
-                        .size(14.0)
-                        .shrink(0.0)
-                        .text_color(ColorToken::TextMuted)
-                })
-            },
-        ))
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .child(
-                    text(move |r: &mut ReadCx<'_>| {
-                        r.try_with(item, |item| item.label.clone())
-                            .unwrap_or_default()
-                    })
-                    .max_lines(2)
-                    .text_wrap(TextWrap::Words)
-                    .text_size(13.0),
-                )
-                .child(
-                    row()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .text_color(ColorToken::TextMuted)
-                        .text_size(10.5)
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| {
-                                r.try_with(item, |item| item.description.clone())
-                                    .flatten()
-                                    .unwrap_or_default()
-                            })
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis),
-                        )
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| {
-                                r.try_with(item, |item| item.category.clone())
-                                    .flatten()
-                                    .unwrap_or_default()
-                            })
-                            .shrink(0.0),
-                        ),
-                ),
-        )
 }
 
 enum CompletionCache<T> {
@@ -558,6 +485,7 @@ fn reference_suggestions(
                         ThreadStatus::Running => "Working",
                         ThreadStatus::WaitingApproval => "Needs you",
                         ThreadStatus::Dormant => "Dormant",
+                        ThreadStatus::Failed => "Failed",
                     });
                 mention_completion(title, CardRef::Thread(entry.id.clone()).url())
                     .icon(icons::MESSAGE_SQUARE)
@@ -700,7 +628,7 @@ fn apply_command(
             }
         }
         "new" => w.request_command_after_commit("octoii.new"),
-        "settings" => app.navigate(w, Section::Settings),
+        "settings" => app.open_settings(w, SettingsPage::General),
         "model" | "mode" => {
             let page = if key == "model" {
                 PalettePage::Models

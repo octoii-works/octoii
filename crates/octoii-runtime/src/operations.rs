@@ -215,6 +215,9 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
                 profile.register_workspace(path).await?.id,
             ));
         }
+        RuntimeOp::SetWorkspaceMarker { workspace, marker } => {
+            profile.set_workspace_marker(&workspace, marker).await?;
+        }
         RuntimeOp::SetRemoteWorkspace { workspace, config } => {
             node.set_remote_workspace(&workspace, config).await?
         }

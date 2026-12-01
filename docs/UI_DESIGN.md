@@ -1,60 +1,55 @@
 # Octoii UI design
 
-This is the UI and interaction specification for M4B and later. [Architecture](ARCHITECTURE.md#6-native-presentation-and-design-system) owns rendering and shell constraints. [Tools and extensions](TOOLS.md) owns tool authority. [Orca v1.4.214](https://github.com/stablyai/orca/releases/tag/v1.4.214) informs workspace navigation and change review. [Paseo v0.18.1](https://github.com/getpaseo/paseo/releases/tag/v0.18.1) informs agent attention, queueing and remote workspace controls.
+Rex is the visual reference for Octoii. The workbench brings the Superlogical and Ghostty terminal aesthetic to one native interface. [Architecture](ARCHITECTURE.md#6-native-presentation-and-design-system) owns rendering and host boundaries. [Tools](TOOLS.md) owns action authority.
 
 ## Visual principles
 
-1. Separate flat chrome and matte floating surfaces with 2–4% surface tone changes and 1 px hairlines at 6–10% alpha. Keep chrome free of box shadows. Group related items in the same surface.
-2. Use system sans-serif for human language and monospace with tabular numbers for timestamps, branches, diff counts, tool names, durations, model and Harness names, shortcuts and context percentages.
-3. Use 4–6 px radii and `Radius::Concentric` for nested shapes. Align the left edges of content, controls and headings. Give rows compact, consistent vertical spacing.
-4. Keep roughly 95% of the surface neutral. Reserve color for meaning. Use amber for Needs You, red and green for changes and failures where appropriate, and a small accent for focus or unread. Convey those states with text or glyphs as well.
-5. Use a 22–24 px Utility Belt for quiet status and shortcuts. Keep it subordinate to the transcript and input.
+1. Use a single opaque `ColorToken::Background` canvas. It is white in Light mode and deep neutral in Dark mode. The sidebar, headers, transcript, Composer, statusline, and right workbench share the canvas. Separate regions with 1 px hairlines at 6–10% opacity and keep chrome free of shadows.
+2. Use system sans-serif for conversation and monospace with tabular numbers for times, branches, diff counts, tools, model names, shortcuts, and other telemetry.
+3. Keep corners small at 4–6 px and use `Radius::Concentric` for nested shapes. Align text and controls to common left edges.
+4. Keep roughly 95% of the canvas neutral. Reserve color for focus, unread state, approvals, failures, and changes. Keep selected rows faint and use local contrast when the content needs it, such as change marks and code. Repeat color signals with text or glyphs.
+5. Use a 22 px statusline for the Composer's environment, context, and shortcuts. Keep it subordinate to the reading flow.
 
-Use one native view hierarchy and one scroll owner per region. Exclude separate card templates for three attention states, a JSON layout-template engine for the shell, DOM portals and view transitions, nested scroll views, and silent long-press archive. Render typed Octara views and validated inline scenes.
+Start with default Octara Kit component styling. Compose layout, matte material, and product semantics through typed Octara styles. Each region has one native scroll owner.
 
-## Sidebar and AppRail
+## Sidebar
 
-- Start with threads and account controls on a single host without workspaces. Reveal workspace, Harness and host grouping as those entities are added. Hide the Host label when there is only one host.
-- Keep AppRail 40 px wide and outside the scroll area. Use 28 × 28 px controls at a 38 px pitch. Collapse secondary entries from the bottom up and keep Account and Settings at the bottom.
-- Default the sidebar to 248 px and let users resize it within 220–460 px. Use an invisible 9 px resize target with a 1 px highlight on hover or focus. Double-click resets the width. Dock where the center can retain 420 pt, otherwise overlay. Use a native drawer at `Breakpoint::Compact`. Retain scroll position across modes. Use a fused 36 px top bar and leave at least 80 px for the macOS traffic lights.
-- Order by Needs You, Running and Settled. Never hide a Needs You, Running or selected item behind folding or truncation. A collapsed header aggregates the state of its hidden children. Remove that aggregate when the group opens.
-- Use one pure `project_sidebar -> Vec<SidebarRow>` projection for the one virtual list, keyboard navigation and numbered shortcuts. Up and Down traverse that sequence. Debounce repeat previews by 50–150 ms. Keys 1–9 make relative jumps without changing row width. Compute tree connectors per visible row using rail, branch, elbow and stem segments.
-- Keep filters and one-click Reset available on empty results. Place one bounded slot for durable `Advisory` items above the footer. Expose desktop hover actions through keyboard or explicit menus too. On touch, put archive and destructive actions behind a confirmation or explicit menu. A long press never archives a thread.
+- Use a 36 px titlebar. Put the sidebar toggle and **New thread** after the macOS traffic lights. New threads inherit the current project filter. Use one Kit search field and **⌘K** for the Kit command palette.
+- Show a 24 px filter row when projects or active work exist. The project picker offers **All**, **Personal**, and each workspace with its marker. A workspace selection has a clear action. The other control filters active work and surfaces the waiting count.
+- Render one flat virtual list with at most three sections. **Needs You** comes first and covers pending approvals, questions, and failures. **Pinned** starts in most-recent order and supports explicit drag ordering, context-menu pinning, and **⌘⇧P**. **Recent** shows the remaining timeline newest first. Omit empty sections and omit the Recent heading when it stands alone. The same projection drives keyboard navigation.
+- Use a 32 px primary row with a 16 px status column, 13 px title, and fixed monospaced time or amber `wait` slot. Use `●` for Needs You, `◐` for Running, `×` for Failed, a faint `•` for unread, and silence for settled, read threads. The slot exposes an explicit menu on desktop hover without moving text. Keyboard and touch can reach the same actions.
+- Under the primary row, an optional 11 px monospaced line shows the workspace's emoji or a 6 px muted color dot and its name. Hide that name in single-project results. Show at most two or three useful details such as working-tree changes, Harness, or remote host. Personal threads with no extra details stay at 32 px. Workspaces settings owns the optional emoji and subdued color.
+- Keep host status, **⌘K**, and Settings in a 32 px footer below a hairline. Present actionable advisories and transient Undo beside the footer.
+- Dock the sidebar when the conversation can retain at least 420 pt. At narrower widths, use the compact drawer and preserve the sidebar scroll position. Double-clicking the resize edge restores its default width.
 
-## Messages and transcript
+## Transcript and Composer
 
-- Align every human prompt and assistant reply to the same left edge. Use a full-row, faint prompt tint with a 2 px leading rule or a `>` marker. Use 736 px for the reading measure and 960 px in wide mode. The Composer shares the exact content width.
-- Anchor action bars to their turns and reserve their geometry so they never move the reading position. Group consecutive calls in one terminal-style `ToolRun` line. Parse and mount details only on expansion. Hold the visible row anchor on expand and collapse.
-- Use the host-owned `SecuritySurface`. Routine tool approvals use an inline command row. High-risk approvals, credential input, plans and multi-step questions use a hairline surface. Escape folds the interaction into a one-line summary above the Composer and leaves the request pending. Restore keyboard focus predictably on reopening.
-- Treat an upward scroll as an immediate end to tail-follow. Reattach after the reader scrolls within 4 px of the end or explicitly chooses **Jump to latest**. Jump preserves focus. Hold anchors as rows mount and the live tail becomes durable.
-- Use a continuous 2 px right-edge prompt ruler and expose its navigation through keyboard controls. Render validated `octara.scene/2` views inline within the reading flow.
+- Give prompts and replies the same left edge. Distinguish prompts with a 2 px leading rule and spacing on the shared background. The Composer shares the 736 px reading measure. Reserve action-bar geometry so hovering or expanding controls preserves the reading anchor.
+- Group consecutive tool calls into a compact expandable ToolRun. Mount details on expansion and preserve the visible row anchor. Render validated `octara.scene/2` cards in the reading flow.
+- Detach from the tail when the reader scrolls upward. Reattach within 4 px of the end or when the reader chooses **Jump to latest**, preserving focus. Octara's paced text and native reveal handle streaming. Respect reduced motion and keep the live-to-durable replacement anchored.
+- The host-owned `SecuritySurface` presents routine approvals inline and places protected approvals, credentials, plans and questions on a hairline surface. Escape collapses the interaction to a pending summary. Restore focus on reopening.
+- Use the shared background inside the Composer and keep its hairline constant. Grow to eight lines, or three while an inline question is open. An active IME composition owns Enter. Use MarkdownComposer and stock completion components. Preserve Steer, Queue, Stop, and draft restoration on Rewind.
 
-## Composer
+## Right workbench
 
-- Keep the hairline border constant across focus and input changes. Grow to eight lines, or three while an inline question is open. While an IME composition is active, Enter belongs to the editor and cannot submit.
-- Use one typed `ComposerControlItem` projection. Configure five levels of progressive compression with 12 px hysteresis. Decide with measured widths and preserve access to overflowed controls.
-- During a run, expose Stop and Send. Keep Stop idempotent during an in-flight cancel so a second click cannot act on the next run. Holding Cmd or Ctrl previews Queue or Steer in place. Keep the Queued list collapsible and editable.
-- Render a 16 px context ring after a 150 ms visibility delay, without shifting focus. Show the `+A -D` diff capsule when changes are available. Keep the Composer Utility Belt at 22 px.
-- Rewind offers conversation, files, or both. Recover the prior prompt into the input only when the draft is empty.
+- Split the right workbench from the transcript with one visible 1 px hairline. Use Octara `Resizable` with a wider invisible pointer target for accessibility and double-click reset.
+- Use a single flat Kit tabs strip. Keep Changes, Terminal, Files, Browser, Artifact, and Surface on the same matte background with restrained hairlines and monospaced telemetry.
+- Browser and Preview use one 32 px navigation row. Place Back, Forward, Reload, a monospaced URL field, Open externally, and Close in that row as Kit controls. The WebView fills the area directly below the hairline.
+- Enter visits the address. Bare loopback addresses (`localhost`, `127.0.0.1`, `[::1]`) use HTTP. Other bare hosts use HTTPS. The platform modifier with L focuses and selects the address, Escape cancels edits, [ and ] traverse history, and R reloads or stops the active load. The address follows page navigation.
+- Keep one authoritative file tree. Compress single-child directories and retain expansion by real path. Use the narrow Jump to File drawer and select Unified diff on compact screens while preserving the desktop preference.
+- Adapt large Diff, Terminal, and File content through `ExternalTextSource` and `ExternalExtentSource`. Bound large and binary previews. Use validated `ScenePacket` content for declarative surfaces. Compact **Thread Details** and the workbench participate in native route history.
 
-## Right Workbench Drawer
+## Settings
 
-- Use Octara `ExternalTextSource` and `ExternalExtentSource` throughout Diff and Terminal. Keep one file tree ordering authority. Compress single-child directories and store expansion against the deepest real path.
-- On wide screens show TreeRail and the Unified/Split selector. Fall back to Unified on narrow screens and preserve the saved desktop preference. Give mobile a Jump to File drawer.
-- Bound expensive large or binary previews and give the empty state a direct way to switch files or views. Open line annotations from the `+` in the line-number slot. Aggregate them under Notes with one send-to-agent action.
-- Give the left resize edge an invisible 8 px target and native resize semantics.
+Use two columns with one Kit search field and six sections. **General**, **Models & Harnesses**, **Accounts**, **Workspaces**, **Extensions**, and **Secrets** share the same typed registry for navigation, weighted search, and rendering. General owns System, Light, and Dark mode, font preferences, and reduced motion. Keep the window matte and opaque.
 
-## Settings, accounts and credentials
-
-- Split settings into **App** and **Host**. Drive rendering and weighted search from one declarative Rust registry. Search updates immediately, expands matching sections and highlights the target. Rank exact setting names ahead of aliases, section and help matches.
-- Share one form and validation state across widths. Use a single leave guard for unsaved changes and one focus restore path. Keep an explicit System Default account for local CLI login and key asynchronous account reads and responses by `host_scope`.
-- Keep provider detail sections in fixed order, with diagnostics first. Show secrets in a separate high-sensitivity section. Require host authentication, including system biometrics when available, before protected operations. Keep secret values out of search and accessibility text.
+The same form state serves compact and wide layouts. One leave guard handles unsaved edits. Account operations remain scoped to the selected host. Secrets use host authentication and stay outside search, semantics, logs, snapshots, and extension rendering.
 
 ## Terminal parity
 
-1. Represent hierarchy with semantic `Border::{None, Hairline, LeadingRail}`. Every boundary remains legible without shadows, translucency or blur.
-2. Use typed `StatusGlyph` and `ActionGlyph`. The GUI draws vectors. A terminal backend maps the same values to single-cell Unicode or Nerd Font symbols.
-3. Give every hover action a keyboard or explicit command path. Use declarative regions and borrowed text sources instead of pixel offsets to establish structure. Treat each dimension above as a GUI token.
-4. Define native `octara.scene/2` card primitives in terms of semantic content. A terminal backend can render the same tables and progress as cells and text while preserving ordering and meaning.
+1. Represent hierarchy with semantic `Border::{None, Hairline, LeadingRail}`.
+2. Use typed `StatusGlyph` and `ActionGlyph`. GUI renders vectors. A terminal backend maps these to single-cell symbols.
+3. Give every hover action a keyboard or explicit command path. Use declarative regions and borrowed text sources for geometry.
+4. Use semantic `ScenePacket` primitives so tables and progress keep their meaning and order in a terminal renderer.
 
-Verify the projections independently of the renderer. Cover empty filters, all attention states, keyboard paths, compact and overlay transitions, live-tail detachment, row anchoring, IME Enter, unchanged drafts on Rewind, and host-scoped settings responses. See the [M4B workbench acceptance](ARCHITECTURE.md#m4b-workbench-acceptance) for native performance gates.
+See [M4B workbench acceptance](ARCHITECTURE.md#m4b-workbench-acceptance) for renderer-independent interaction coverage and native performance measurements.

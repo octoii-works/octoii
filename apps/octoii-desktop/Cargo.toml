@@ -12,7 +12,7 @@ block2 = "0.6"
 clap.workspace = true
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSImageRep", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSResponder", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSKeyValueCoding", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
 octara.workspace = true
 octara-biometrics = { workspace = true, features = ["platform"] }

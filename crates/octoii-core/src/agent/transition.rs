@@ -701,6 +701,7 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             self.settle_watch_runs(turn_id, outcome);
             let completed_turn = self.cx.event_cursor().await?;
             self.state.completed_turn = Some(completed_turn);
+            self.state.completed_turn_outcome = Some(outcome);
             if self.meta.parent_thread_id.is_some()
                 && !self.state.parent_settlement_sent
                 && !self.state.has_pending_wakeup()

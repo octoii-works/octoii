@@ -1,9 +1,10 @@
 use octara_picker::{PickFolder, PickedFolder};
+use octoii_core::catalog::{WorkspaceColor, WorkspaceMarker};
 
 use super::*;
 
 #[tokio::test]
-async fn workspace_browse_requests_one_native_directory_and_registers_it() {
+async fn workspace_settings_register_a_native_directory_and_save_a_marker() {
     let (models, _) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
@@ -35,6 +36,35 @@ async fn workspace_browse_requests_one_native_directory_and_registers_it() {
                 .values()
                 .filter_map(|entry| entry.checkout(runtime.device_id()))
                 .any(|checkout| Path::new(&checkout.root_path) == workspace)
+        );
+        ui.wait_for_node("workspace-marker-emoji").await;
+        ui.replace_text("workspace-marker-emoji", "two 🚀 emojis 🦊");
+        ui.press("workspace-marker-save");
+        ui.wait_for_node("workspace-marker-emoji-error").await;
+        let snapshot = runtime.reactive().snapshot();
+        let registered_workspace = snapshot.catalog.workspaces.values().next().unwrap();
+        assert!(registered_workspace.marker.is_empty());
+        let workspace_id = registered_workspace.id.clone();
+        ui.replace_text("workspace-marker-emoji", "🦊");
+        ui.press("workspace-marker-color");
+        ui.wait_for_node("workspace-marker-color-option-Teal").await;
+        ui.press("workspace-marker-color-option-Teal");
+        ui.press("workspace-marker-save");
+        let expected = WorkspaceMarker::new("🦊", Some(WorkspaceColor::Teal)).unwrap();
+        ui.wait_for("the marker is projected from the catalog", |_| {
+            runtime
+                .reactive()
+                .snapshot()
+                .catalog
+                .workspaces
+                .get(&workspace_id)
+                .is_some_and(|workspace| workspace.marker == expected)
+        })
+        .await;
+        let persisted = ReadProfile::open(&profile).await.unwrap();
+        assert_eq!(
+            persisted.workspace(&workspace_id).await.unwrap().marker,
+            expected
         );
         ui.audit("workspace settings");
         ui.close();

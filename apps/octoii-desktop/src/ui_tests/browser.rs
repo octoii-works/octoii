@@ -17,7 +17,15 @@ impl Ui {
             }),
         )
         .unwrap();
-        let commands = app.runtime_mut().take_typed_native_commands();
+        self.assert_browser_command(expected);
+    }
+
+    fn assert_browser_command(&mut self, expected: WebViewCommand) {
+        let commands = self
+            .driver
+            .app_mut()
+            .runtime_mut()
+            .take_typed_native_commands();
         assert!(
             commands.iter().any(|(window, command)| {
                 *window == self.window
@@ -48,8 +56,8 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         ui.press("panel-new-tab");
         ui.press("panel-open-browser");
         ui.tap("panel-browser-url");
-        ui.text("https://example.invalid/start");
-        ui.press("panel-browser-go");
+        ui.text("example.invalid/start");
+        ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for_node("panel-browser-native").await;
 
         {
@@ -59,20 +67,21 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
             assert_eq!(native.slot, NativeSlot::Underlay);
             assert!(native.live);
         }
-        ui.replace_text("panel-browser-url", "https://example.invalid/current");
-        ui.press("panel-browser-go");
+        ui.key(Key::Char('l'), Modifiers::META);
+        ui.text("example.invalid/current");
+        ui.key(Key::Enter, Modifiers::empty());
         assert_eq!(
             ui.node("panel-browser-url").value.as_deref(),
             Some("https://example.invalid/current")
         );
         assert!(!ui.node("panel-browser-forward").interactive);
 
-        ui.press("panel-browser-back");
+        ui.key(Key::Char('['), Modifiers::META);
         assert_eq!(
             ui.node("panel-browser-url").value.as_deref(),
             Some("https://example.invalid/start")
         );
-        ui.press("panel-browser-forward");
+        ui.key(Key::Char(']'), Modifiers::META);
         assert_eq!(
             ui.node("panel-browser-url").value.as_deref(),
             Some("https://example.invalid/current")
@@ -98,10 +107,50 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
             )
             .unwrap();
         ui.driver.app_mut().runtime_mut().settle().unwrap();
+        ui.expect_browser_command("panel-browser-reload", WebViewCommand::Reload);
+        ui.driver
+            .app()
+            .runtime()
+            .module_dispatcher()
+            .emit_native_event(
+                ui.window,
+                native.into(),
+                TypedNativeEvent::new(
+                    "navigation",
+                    WebViewEvent::Navigation(NavigationState {
+                        url: Some("https://example.invalid/current".into()),
+                        loading: true,
+                        ..NavigationState::default()
+                    }),
+                    None,
+                ),
+            )
+            .unwrap();
+        ui.driver.app_mut().runtime_mut().settle().unwrap();
+        assert!(ui.has("panel-browser-stop"));
+        ui.driver
+            .app_mut()
+            .dispatch(
+                ui.window,
+                Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                    Key::Char('r'),
+                    Modifiers::META,
+                ))),
+            )
+            .unwrap();
+        ui.assert_browser_command(WebViewCommand::StopLoading);
+        ui.key(Key::Char('l'), Modifiers::META);
+        ui.text("uncommitted edit");
+        ui.key(Key::Escape, Modifiers::empty());
         assert_eq!(
-            ui.node("panel-browser-title").text.as_deref(),
-            Some("Current page")
+            ui.node("panel-browser-url").value.as_deref(),
+            Some("https://example.invalid/current")
         );
+        assert_eq!(
+            ui.node("panel-browser-navigation").geometry.unwrap().rect.h,
+            32.0
+        );
+        ui.capture_workbench_fixture("rex-browser.png");
         ui.key(Key::Char('k'), Modifiers::META);
         assert!(ui.has("panel-browser-native"));
         ui.wait_for_node("command-palette-search").await;
@@ -109,29 +158,6 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         assert!(has_text(&ui.snapshot(), "New thread"));
         ui.key(Key::Escape, Modifiers::empty());
         assert!(!ui.has("command-palette"));
-        ui.key(Key::Char('f'), Modifiers::META);
-        ui.wait_for_node("panel-browser-find-query").await;
-        ui.tap("panel-browser-find-query");
-        ui.text("fixture");
-        ui.expect_browser_command(
-            "panel-browser-find-next",
-            WebViewCommand::Find {
-                query: "fixture".into(),
-                backwards: false,
-                case_sensitive: false,
-            },
-        );
-        ui.expect_browser_command(
-            "panel-browser-find-previous",
-            WebViewCommand::Find {
-                query: "fixture".into(),
-                backwards: true,
-                case_sensitive: false,
-            },
-        );
-        ui.expect_browser_command("panel-browser-find-close", WebViewCommand::ClearFind);
-        assert!(!ui.has("panel-browser-find-query"));
-
         let split_width = ui.width("panel-browser-native");
         ui.press("panel-fill");
         assert_eq!(ui.node("panel-browser-native").target.node(), Some(native));
@@ -143,6 +169,8 @@ async fn browser_underlay_keeps_commands_and_palette_interactive() {
         assert!(!ui.runtime_window().tree().is_live(native));
         ui.press("thread-panel-toggle");
         assert_ne!(ui.node("panel-browser-native").target.node(), Some(native));
+        ui.press("panel-browser-close");
+        assert!(!ui.has("panel-browser-native"));
 
         ui.close();
         runtime.shutdown().await.unwrap();

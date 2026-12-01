@@ -98,30 +98,18 @@ impl ProfileWorkspaces {
             }
             WorkspaceRequest::Update { id, config } => {
                 let root = self.root(&id, writes).await?;
-                let key = workspace_key(&id);
-                let catalog = profile.catalog();
-                loop {
-                    let mut tx = catalog.begin().await?;
-                    let record = catalog
-                        .get_in(&tx, &key)
-                        .await?
-                        .ok_or_else(|| Error::UnknownWorkspace(id.clone()))?;
-                    let mut workspace: WorkspaceSpec = decode(record.as_ref())?;
-                    let checkout = workspace
-                        .checkout(profile.device_id())
-                        .ok_or(Error::InvalidWorkspace)?;
-                    if Path::new(&checkout.root_path) != root {
-                        return Err(Error::WorkspaceBindingChanged(id));
-                    }
-                    update_config(&mut workspace, &root, &config)?;
-                    let at = profile.commit_time(tx.snapshot())?;
-                    tx.put(key.clone(), encode(&workspace)?)?;
-                    match catalog.commit(tx, at, Durability::FullSync).await {
-                        Ok(_) => return Ok(json!(workspace)),
-                        Err(siphon_db::DbError::Conflict(_)) => continue,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                let workspace = profile
+                    .update_workspace(&id, |workspace| {
+                        let checkout = workspace
+                            .checkout(profile.device_id())
+                            .ok_or(Error::InvalidWorkspace)?;
+                        if Path::new(&checkout.root_path) != root {
+                            return Err(Error::WorkspaceBindingChanged(id.clone()));
+                        }
+                        update_config(workspace, &root, &config)
+                    })
+                    .await?;
+                json!(workspace)
             }
             WorkspaceRequest::Delete { id } => {
                 self.root(&id, writes).await?;

@@ -2,78 +2,38 @@
 //! reasoning traces, and compaction recaps.
 
 use octara::prelude::*;
-use octara_icons as icons;
-use octara_kit::{button, headless::DisclosureState};
+use octara_kit::disclosure;
 
-use crate::design::tokens::{RADIUS_SM, SPACE_1, SPACE_2, SPACE_3};
+use crate::design::tokens::{SPACE_1, SPACE_2, SPACE_3};
 
-/// A full-width disclosure container whose trigger sits flush on the reading
-/// axis (`pl(0)`) with the semantic icon on the left and a quiet chevron on the
-/// right of the label.
+/// A disclosure whose trigger sits flush on the transcript's reading axis.
 pub fn disclosure_row<V: IntoView + 'static>(
     b: &mut BuildCx<'_>,
     id: &str,
     open: Binding<bool>,
     header: impl IntoView,
-    mut content: impl FnMut(&mut BuildCx<'_>) -> V + 'static,
+    content: impl FnMut(&mut BuildCx<'_>) -> V + 'static,
 ) -> El {
-    let disclosure = DisclosureState::new(b, open);
-    let content_id = format!("{id}-content");
-    let trigger = button("")
-        .sm()
-        .ghost()
-        .test_id(format!("{id}-trigger"))
-        .build()
-        .child(
-            row()
-                .min_w(0.0)
-                .align(AlignItems::Center)
-                .justify(JustifyContent::Start)
-                .child(header)
-                .child(keyed(
-                    move |r| disclosure.is_open(r),
-                    move |_, expanded| {
-                        let glyph = if *expanded {
-                            icons::CHEVRON_DOWN
-                        } else {
-                            icons::CHEVRON_RIGHT
-                        };
-                        icon(glyph.into())
-                            .size(11.0)
-                            .ms(SPACE_1 + 2.0)
-                            .shrink(0.0)
-                            .text_color(ColorToken::TextMuted.alpha(0.75))
-                            .a11y_hidden()
-                    },
-                )),
-        )
-        .align_self(AlignItems::Start)
-        .min_w(0.0)
-        .max_w(rel(1.0))
-        .min_h(26.0)
-        .pl(0.0)
-        .pr(SPACE_2)
-        .py(2.0)
-        .rounded(RADIUS_SM)
-        .text_weight(450)
-        .text_color(ColorToken::TextMuted);
-
-    col()
-        .test_id(id.to_owned())
-        .role(Role::Group)
+    disclosure(open)
+        .id(id)
         .w(rel(1.0))
         .min_w(0.0)
-        .child(disclosure.button(trigger))
-        .child(disclosure.panel(move |b| {
-            col()
-                .test_id(content_id.clone())
-                .w(rel(1.0))
+        .header(header)
+        .haptic(HapticToken::ImpactLight)
+        .style_trigger(|style| {
+            style
+                .align_self(AlignItems::Start)
                 .min_w(0.0)
-                .child(content(b))
-        }))
+                .max_w(rel(1.0))
+                .justify(JustifyContent::Start)
+                .pl(0.0)
+        })
+        .style_panel(|style| style.min_w(0.0))
+        .content(content)
+        .build(b)
 }
 
-/// Indented vertical guide rail aligned optically under the 14px trigger icon.
+/// Indented vertical guide rail aligned under the disclosure chevron.
 pub fn disclosure_branch(content: impl IntoView) -> El {
     row()
         .w(rel(1.0))

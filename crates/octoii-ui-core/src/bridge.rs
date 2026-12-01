@@ -161,12 +161,7 @@ impl Bridge {
     pub fn bind(b: &mut BuildCx<'_>, runtime: RuntimeHandle) -> Self {
         let mut updates = runtime.reactive().subscribe();
         let initial = updates.borrow_and_update().clone();
-        let bridge = Self::new(b, &initial);
-        let daemon = runtime.clone();
-        b.spawn("Daemon status", move |task| async move {
-            let status = daemon.daemon_status().await.ok();
-            task.write(|w| w.set(bridge.daemon, status));
-        });
+        let bridge = Self::new(b, &initial, runtime.daemon_status().ok());
         b.spawn("Runtime projection", move |task| async move {
             let mut previous = initial;
             while updates.changed().await.is_ok() {
@@ -201,7 +196,7 @@ impl Bridge {
         bridge
     }
 
-    pub fn new(b: &mut BuildCx<'_>, initial: &Projection) -> Self {
+    fn new(b: &mut BuildCx<'_>, initial: &Projection, daemon: Option<DaemonStatus>) -> Self {
         let mut child_counts = BTreeMap::new();
         for parent in initial.catalog.threads.values().filter_map(counted_parent) {
             *child_counts.entry(parent.clone()).or_insert(0) += 1;
@@ -222,7 +217,7 @@ impl Bridge {
                     .iter()
                     .map(|(id, thread)| (id.clone(), thread.clone())),
             ),
-            daemon: b.signal(None),
+            daemon: b.signal(daemon),
             focused_views: b.signal(initial.focused_views.clone()),
             approvals: b.signal(approvals(initial)),
         }

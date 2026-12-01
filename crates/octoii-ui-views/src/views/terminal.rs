@@ -4,7 +4,7 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{button, icon_button, separator};
+use octara_kit::{button, icon_button};
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
@@ -115,7 +115,8 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
             toolbar()
                 .child(
                     text(id.to_owned())
-                        .text_size(FontSizeToken::Sm)
+                        .text_family(FontFamilyToken::Mono)
+                        .text_size(FontSizeToken::Xs)
                         .min_w(0)
                         .grow(1.)
                         .text_overflow(TextOverflow::Ellipsis),
@@ -180,7 +181,6 @@ pub(super) fn terminal(b: &mut BuildCx<'_>, owner: ViewOwner, id: &str) -> El {
                         }),
                 ),
         )
-        .child(separator())
         .child(terminal_output(b, viewport(), rows, "panel-terminal"))
 }
 
@@ -225,7 +225,6 @@ fn terminal_output(
 ) -> El {
     let cache = ExtentCache::new(b);
     body.test_id(format!("{id}-output"))
-        .material(MaterialToken::Surface)
         .contain_strict()
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Y,
@@ -244,8 +243,8 @@ fn terminal_output(
                 ..VirtualOptions::default()
             }
             .extent_cache(cache)
-            .measure_height(|_, line, width| {
-                let extents = TerminalExtents { line, width };
+            .measure_height(|_, line: &TerminalLine, width| {
+                let extents = line.extents(width);
                 extents.offset(ExtentAxis::Row, extents.len(ExtentAxis::Row)) as f32
             }),
             move |_, index, row| {
@@ -286,6 +285,21 @@ impl TerminalLine {
         text_chunk(self, 0..self.len_bytes())
     }
 
+    fn extents(&self, width: f32) -> LineExtents {
+        // Estimate wrapping before Octara has measured the glyph layout.
+        let rows = if width > 24. && width.is_finite() {
+            let columns = ((width - 24.) / TERMINAL_CELL_WIDTH).max(1.) as usize;
+            self.columns.div_ceil(columns).max(1)
+        } else {
+            1
+        };
+        LineExtents {
+            revision: self.revision.rotate_left(32) ^ u64::from(width.to_bits()),
+            rows,
+            height: TERMINAL_ROW_HEIGHT,
+        }
+    }
+
     fn extend(&mut self, revision: u64, trim: usize, text: &str) {
         self.revision = revision;
         self.columns += terminal_columns(text);
@@ -312,42 +326,8 @@ impl ExternalTextSource for TerminalLine {
     }
 }
 
-// Wrapping remains native. The decoded row's character count estimates columns for
-// the sparse viewport before it has a measured glyph layout.
 fn terminal_columns(text: &str) -> usize {
     text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum()
-}
-
-struct TerminalExtents<'a> {
-    line: &'a TerminalLine,
-    width: f32,
-}
-
-impl ExternalExtentSource for TerminalExtents<'_> {
-    fn revision(&self) -> u64 {
-        self.line.revision().rotate_left(32) ^ u64::from(self.width.to_bits())
-    }
-
-    fn len(&self, axis: ExtentAxis) -> usize {
-        match axis {
-            ExtentAxis::Row => {
-                if self.width <= 24.0 || !self.width.is_finite() {
-                    return 1;
-                }
-                let columns = ((self.width - 24.0) / TERMINAL_CELL_WIDTH).max(1.0) as usize;
-                self.len(ExtentAxis::Column).div_ceil(columns).max(1)
-            }
-            ExtentAxis::Column => self.line.columns,
-        }
-    }
-
-    fn offset(&self, axis: ExtentAxis, boundary: usize) -> f64 {
-        let unit = match axis {
-            ExtentAxis::Row => TERMINAL_ROW_HEIGHT,
-            ExtentAxis::Column => TERMINAL_CELL_WIDTH,
-        };
-        boundary as f64 * f64::from(unit)
-    }
 }
 
 fn terminal_excerpt(r: &mut ReadCx<'_>, output: TerminalRows) -> String {

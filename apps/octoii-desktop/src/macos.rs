@@ -17,7 +17,6 @@ use octara_host_native::{ShellError, ShellHook};
 use octara_secure_store::{MacOsKeychain, module_with_macos_keychain};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
-mod browser;
 pub(crate) mod desktop_services;
 mod modifiers;
 mod platform;
@@ -55,7 +54,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         application,
         WindowHooks {
             memory,
-            carets: octoii_ui::DraftCarets::default(),
+            carets: octoii_ui::EditorSelections::default(),
             selection: None,
             save_after_input: false,
         },
@@ -290,7 +289,7 @@ impl Drop for WindowMemory {
 
 struct WindowHooks {
     memory: Option<WindowMemory>,
-    carets: octoii_ui::DraftCarets,
+    carets: octoii_ui::EditorSelections,
     selection: Option<WindowId>,
     save_after_input: bool,
 }

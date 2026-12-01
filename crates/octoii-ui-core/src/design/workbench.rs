@@ -2,9 +2,22 @@
 
 use octara::prelude::*;
 use octara_icons::{self as icons, LucideIcon};
+use octoii_core::catalog::WorkspaceColor;
 
 pub const HAIRLINE: ColorValue = ColorToken::Text.alpha(0.08);
-pub const TINT: ColorValue = ColorToken::Text.alpha(0.03);
+
+pub const fn workspace_color(color: WorkspaceColor) -> Color {
+    rgb(match color {
+        WorkspaceColor::Rose => 0xad737d,
+        WorkspaceColor::Amber => 0xaf8758,
+        WorkspaceColor::Olive => 0x86905d,
+        WorkspaceColor::Sage => 0x6b987f,
+        WorkspaceColor::Teal => 0x5f9994,
+        WorkspaceColor::Blue => 0x688eac,
+        WorkspaceColor::Violet => 0x8a7cac,
+        WorkspaceColor::Slate => 0x818b98,
+    })
+}
 
 const ZERO: Length = Length::Px(0.0);
 const ONE: Length = Length::Px(1.0);

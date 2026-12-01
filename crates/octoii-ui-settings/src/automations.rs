@@ -9,7 +9,7 @@ use jiff::{
 };
 use octara::prelude::*;
 use octara_kit::{
-    button, combobox,
+    PopupOptions, combobox,
     headless::{Choice, ComboboxState, SelectionModel},
     text_area, text_field,
 };
@@ -21,9 +21,9 @@ use octoii_core::agent::{
 use octoii_ui_core::{
     App,
     design::{
-        controls::{segmented_control, surface_control},
+        controls::segmented_control,
         keyed_by,
-        popups::{choice_details, picker_popup},
+        popups::choice_details,
         surface::{feature_page, hairline_divider, section_heading},
         tokens::{SPACE_2, SPACE_3, SPACE_4},
     },
@@ -370,32 +370,18 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
         .label("Target thread")
         .options(options)
         .placeholder("Search threads…")
-        .popup(picker_popup().width(300.0))
-        .trigger(move |_| {
-            surface_control(
-                button(bind(move |r| {
-                    let thread = r.get(target);
-                    r.with(app.data.catalog, |catalog| {
-                        thread
-                            .and_then(|id| catalog.threads.get(&id))
-                            .map(|thread| thread.title.clone())
-                    })
-                    .unwrap_or_else(|| "Select thread".into())
-                }))
-                .sm()
-                .build(),
-            )
-        })
+        .popup(PopupOptions::default().width(300.0))
         .render(choice_details(target.into()));
     let schedule = segmented_control(
         b,
+        "automation-trigger",
         "Trigger",
         preset.into(),
         [
-            (Preset::Once, "Once", "automation-once"),
-            (Preset::Interval, "Interval", "automation-interval"),
-            (Preset::Daily, "Daily", "automation-daily"),
-            (Preset::Webhook, "Webhook", "automation-webhook"),
+            (Preset::Once, "Once", "once"),
+            (Preset::Interval, "Interval", "interval"),
+            (Preset::Daily, "Daily", "daily"),
+            (Preset::Webhook, "Webhook", "webhook"),
         ],
     );
 
@@ -405,7 +391,8 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
         .child(thread_picker)
         .child(field(name, "automation-name", "Name", "Automation name"))
         .child(
-            surface_control(text_area(instructions.into()).build())
+            text_area(instructions.into())
+                .build()
                 .rows(2, 4)
                 .label("Instructions")
                 .test_id("automation-instructions")
@@ -515,7 +502,8 @@ fn field(
     placeholder: &'static str,
 ) -> El {
     col().child(
-        surface_control(text_field(signal.into()).build())
+        text_field(signal.into())
+            .build()
             .label(label)
             .placeholder(placeholder)
             .test_id(id),

@@ -3,6 +3,7 @@
 pub mod code;
 pub mod controls;
 pub mod disclosure;
+pub mod navigation;
 pub mod popups;
 pub mod surface;
 pub mod tokens;

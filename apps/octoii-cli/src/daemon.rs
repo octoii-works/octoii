@@ -108,7 +108,7 @@ async fn daemon_command(directory: &Path, command: DaemonCommand) -> Result<()> 
     match command {
         DaemonCommand::Status => {
             if let Some(runtime) = connect_daemon(directory).await? {
-                let status = runtime.daemon_status().await?;
+                let status = runtime.daemon_status()?;
                 println!(
                     "Daemon running (PID {}, device {}, IPC {}, {})",
                     status.pid,
@@ -331,7 +331,7 @@ mod tests {
         let reader = ReadProfile::open(path).await.unwrap();
         with_daemon(&daemon, async {
             let runtime = connect_daemon(path).await.unwrap().expect("daemon running");
-            let status = runtime.daemon_status().await.unwrap();
+            let status = runtime.daemon_status().unwrap();
             assert_eq!(status.device, device);
             assert!(LocalProfile::open(path).await.is_err());
 

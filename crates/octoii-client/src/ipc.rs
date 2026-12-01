@@ -11,7 +11,7 @@ use std::{
 
 use octoii_core::{
     agent::{ApprovalIntent, CodeModeOperation, CodeModeReceipt, InboxItem},
-    catalog::McpConfig,
+    catalog::{McpConfig, WorkspaceMarker},
     llm::ReasoningEffort,
     permissions::Mode,
     stream::{LiveEnvelope, LiveEvent, LiveSnapshot},
@@ -25,7 +25,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 11;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 12;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +70,10 @@ pub enum RuntimeOp {
     },
     RemoveMcp(String),
     RegisterWorkspace(PathBuf),
+    SetWorkspaceMarker {
+        workspace: String,
+        marker: WorkspaceMarker,
+    },
     SetRemoteWorkspace {
         workspace: String,
         config: PeerTunnelConfig,
@@ -574,6 +578,28 @@ mod tests {
         };
         assert_eq!(peer, "peer");
         assert_eq!(path, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn workspace_marker_frames_preserve_each_optional_value() {
+        use octoii_core::catalog::{WorkspaceColor, WorkspaceMarker};
+
+        for emoji in ["", "🧪"] {
+            for color in [None, Some(WorkspaceColor::Teal)] {
+                let expected = WorkspaceMarker::new(emoji, color).unwrap();
+                let RuntimeOp::SetWorkspaceMarker { workspace, marker } =
+                    roundtrip(RuntimeOp::SetWorkspaceMarker {
+                        workspace: "workspace".into(),
+                        marker: expected.clone(),
+                    })
+                    .await
+                else {
+                    panic!("expected a workspace marker operation");
+                };
+                assert_eq!(workspace, "workspace");
+                assert_eq!(marker, expected);
+            }
+        }
     }
 
     #[tokio::test]

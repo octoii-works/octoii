@@ -10,7 +10,7 @@ use octoii_core::{
         ApprovalIntent, InboxItem, QueuedMessage, QueuedMessageAction, QueuedMessageId,
         UserMessage, ViewVisibility, WatchControl, WatchDirective, WatchRecord, WatchTrigger,
     },
-    catalog::{McpConfig, ThreadSummary, WorkspaceSpec},
+    catalog::{McpConfig, ThreadSummary, WorkspaceMarker, WorkspaceSpec},
     llm::{InputContent, ReasoningEffort},
     memory::MemoryEntry,
     permissions::Mode,
@@ -26,7 +26,7 @@ use tokio::{
 use crate::{
     DeviceGrant, DeviceId, DeviceRequest, Error, ModelInfo, NewThread, PeerTunnelConfig, Result,
     RuntimeEvent, RuntimeOp, RuntimeReply, TurnOutcome,
-    connection::{Connection, Job},
+    connection::{Connection, Job, Startup},
     ipc::{DaemonStatus, TurnOptions},
     reactive::ReactiveStore,
     workspace::{
@@ -63,7 +63,7 @@ pub struct RuntimeHandle {
     closed: watch::Receiver<()>,
     device: DeviceId,
     turn_options: TurnOptions,
-    resident: bool,
+    daemon: Option<Arc<DaemonStatus>>,
 }
 
 impl RuntimeHandle {
@@ -98,14 +98,14 @@ impl RuntimeHandle {
                 }
                 drop(running);
             })?;
-        let device = startup.await.map_err(|_| Error::RuntimeStopped)??;
+        let Startup { device, status } = startup.await.map_err(|_| Error::RuntimeStopped)??;
         Ok(Self {
             jobs,
             store,
             closed,
             device,
             turn_options: TurnOptions::default(),
-            resident: false,
+            daemon: status.map(Arc::new),
         })
     }
 
@@ -146,16 +146,15 @@ impl RuntimeHandle {
     ) -> Result<Self> {
         let profile = directory.clone();
         let hub = options.hub.clone();
-        let mut handle = Self::launch(directory, move |_| async move {
+        let handle = Self::launch(directory, move |_| async move {
             crate::ipc::client::connect(&profile, executable.as_deref(), hub.as_deref()).await
         })
         .await?;
-        handle.resident = true;
         Ok(handle.with_turn_options(options))
     }
 
     pub fn uses_resident_daemon(&self) -> bool {
-        self.resident
+        self.daemon.is_some()
     }
 
     pub fn with_turn_options(mut self, options: TurnOptions) -> Self {
@@ -688,11 +687,12 @@ impl RuntimeHandle {
         self.ack(RuntimeOp::SyncPeer { device, config }).await
     }
 
-    pub async fn daemon_status(&self) -> Result<DaemonStatus> {
-        self.invoke(
-            |connection| async move { connection.status.clone().ok_or(Error::NotDaemonRuntime) },
-        )
-        .await
+    /// The authenticated daemon identity reported when this connection opened.
+    pub fn daemon_status(&self) -> Result<DaemonStatus> {
+        self.daemon
+            .as_deref()
+            .cloned()
+            .ok_or(Error::NotDaemonRuntime)
     }
 
     pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
@@ -760,6 +760,18 @@ impl RuntimeHandle {
     pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
         self.invoke(move |connection| async move { connection.register_workspace(path).await })
             .await
+    }
+
+    pub async fn set_workspace_marker(
+        &self,
+        workspace: &str,
+        marker: WorkspaceMarker,
+    ) -> Result<()> {
+        self.ack(RuntimeOp::SetWorkspaceMarker {
+            workspace: workspace.into(),
+            marker,
+        })
+        .await
     }
 
     pub async fn set_remote_workspace(

@@ -3,6 +3,111 @@ use octara::prelude::WindowViewport;
 use super::*;
 
 #[tokio::test]
+async fn workspace_history_restores_native_pages_and_compact_panels() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let thread = create_thread(&runtime, &model, "A thread to inspect", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&thread));
+        ui.wait_for_title("A thread to inspect").await;
+
+        let open = |ui: &mut Ui, url| {
+            use octara::prelude::{SystemEvent, UrlPayload, UrlSource};
+            ui.driver
+                .app_mut()
+                .dispatch_system(
+                    Some(ui.window),
+                    SystemEvent::OpenUrl(
+                        UrlPayload::new(url, UrlSource::ApplicationLaunch).unwrap(),
+                    ),
+                )
+                .unwrap()
+                .handled
+        };
+        assert!(!open(&mut ui, "octoii://app.invalid/automations"));
+        assert!(open(&mut ui, "octoii://app/automations"));
+        assert!(ui.has("automations"));
+        ui.press("navigation-back");
+        assert!(ui.has("conversation"));
+        assert_eq!(ui.snapshot().focus, Some(ui.node("thread-title").target));
+        ui.press("navigation-forward");
+        assert!(ui.has("automations"));
+        ui.press("navigation-back");
+
+        let resize = |ui: &mut Ui, size| {
+            let viewport = ui.snapshot().viewport;
+            ui.dispatch(Input::Host(HostReply::ViewportChanged(WindowViewport {
+                size,
+                ..viewport
+            })));
+        };
+        resize(&mut ui, SCREEN_COMPACT);
+        ui.press("thread-details");
+        assert!(ui.has("thread-details-page"));
+        assert!(!ui.has("conversation"));
+        ui.back();
+        assert!(ui.has("conversation"));
+        ui.press("navigation-forward");
+        assert!(ui.has("thread-details-page"));
+        ui.press("navigation-back");
+
+        ui.press("thread-panel-toggle");
+        assert!(ui.has("right-panel"));
+        assert!(!ui.has("conversation"));
+        ui.press("panel-back");
+        assert!(ui.has("conversation"));
+        ui.press("navigation-forward");
+        assert!(ui.has("right-panel"));
+        ui.back();
+        assert!(!ui.has("right-panel"));
+        assert!(ui.has("conversation"));
+
+        resize(&mut ui, SCREEN_WIDE);
+        ui.press("thread-panel-toggle");
+        assert!(ui.has("right-panel"));
+        assert!(ui.has("conversation"));
+        resize(&mut ui, SCREEN_COMPACT);
+        assert!(ui.has("right-panel"));
+        assert!(!ui.has("conversation"));
+        resize(&mut ui, SCREEN_WIDE);
+        assert!(ui.has("right-panel"));
+        assert!(ui.has("conversation"));
+        ui.press("panel-hide");
+        assert!(!ui.has("right-panel"));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settings_history_keeps_the_current_form_and_restores_search_focus() {
+    let (models, _) = fixture_models(mock([]));
+    with_daemon(models, |profile| async move {
+        let runtime = connect(&profile).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.command("octoii.settings");
+        ui.press("settings-accounts");
+        assert!(ui.has("settings-account-system-default"));
+        ui.press("settings-workspaces");
+        assert!(ui.has("settings-browse-workspace"));
+        ui.back();
+        assert!(ui.has("settings-account-system-default"));
+        assert_eq!(ui.snapshot().focus, Some(ui.node("settings-search").target));
+        ui.command("navigation.forward");
+        assert!(ui.has("settings-browse-workspace"));
+        ui.press("settings-close");
+        assert!(!ui.has("settings"));
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
     let (models, _) = fixture_models(mock([]));
     with_daemon(models, |profile| async move {
@@ -37,7 +142,7 @@ async fn sidebar_visibility_follows_the_viewport_at_launch_and_on_resize() {
 }
 
 #[tokio::test]
-async fn sidebar_keyboard_previews_one_projected_sequence_and_resets_empty_filters() {
+async fn sidebar_keyboard_previews_one_projected_sequence_and_clears_search() {
     let (models, model) = fixture_models(mock([]));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
@@ -79,7 +184,7 @@ async fn sidebar_keyboard_previews_one_projected_sequence_and_resets_empty_filte
 
         ui.replace_text("sidebar-search", "no matching thread");
         assert!(ui.has("sidebar-empty"));
-        ui.press("sidebar-filter-clear");
+        ui.press("sidebar-search-clear");
         assert!(!ui.has("sidebar-empty"));
         assert!(ui.has(&first_id));
         assert!(ui.has(&second_id));
@@ -92,53 +197,18 @@ async fn sidebar_keyboard_previews_one_projected_sequence_and_resets_empty_filte
 }
 
 #[tokio::test]
-async fn app_rail_uses_icon_buttons_and_marks_armed_automations() {
+async fn flat_sidebar_keeps_settings_host_status_and_automations_reachable() {
     let (models, model) = fixture_models(Arc::new(MockTransport::default()));
     with_daemon(models, move |profile| async move {
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Release schedule", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
 
-        let tree = ui.snapshot();
-        let rail = node(&tree, "app-rail").unwrap();
-        assert_eq!(rail.geometry.unwrap().rect.w, 40.0);
-        let descendants = tree.nodes.iter().filter(|item| {
-            let mut parent = item.parent;
-            while let Some(target) = parent {
-                if target == rail.target {
-                    return item.shown;
-                }
-                parent = tree
-                    .nodes
-                    .iter()
-                    .find(|node| node.target == target)
-                    .and_then(|node| node.parent);
-            }
-            false
-        });
-        let mut buttons = Vec::new();
-        for item in descendants {
-            assert!(
-                item.text.is_none(),
-                "rail labels should be accessible names: {item:?}"
-            );
-            if item.role == Some(Role::Button) {
-                let rect = item.geometry.unwrap().rect;
-                assert_eq!((rect.w, rect.h), (28.0, 28.0));
-                buttons.push(item.label.as_deref());
-            }
-        }
-        assert_eq!(
-            buttons,
-            [
-                Some("Threads"),
-                Some("Automations"),
-                Some("Daemon and peers"),
-                Some("Account"),
-                Some("Settings"),
-            ],
-        );
-        assert!(!ui.has("sidebar-automation-active"));
+        assert_eq!(ui.width("sidebar-shell"), 248.0);
+        assert!(ui.has("sidebar-collapse"));
+        assert!(ui.has("sidebar-new-thread"));
+        assert!(ui.has("sidebar-search"));
+        assert!(!ui.has("sidebar-filters"));
 
         runtime
             .schedule_watch(
@@ -148,17 +218,76 @@ async fn app_rail_uses_icon_buttons_and_marks_armed_automations() {
             )
             .await
             .unwrap();
-        ui.wait_for_node("sidebar-automation-active").await;
-
         ui.press("sidebar-settings");
         ui.wait_for_node("settings").await;
         ui.press("settings-close");
-        ui.press("sidebar-automations");
+        ui.press("sidebar-commands");
+        ui.wait_for_node("command-palette-search").await;
+        ui.text("Automations");
+        ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for_node("automations").await;
         ui.press("sidebar-peers");
         ui.wait_for_node("sidebar-daemon-status").await;
         ui.press("sidebar-pair");
         ui.wait_for_node("device-enrollment-request").await;
+
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sidebar_filter_seeds_add_and_pins_selected_threads() {
+    let (models, model) = fixture_models(mock([]));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let checkout = git_workspace(profile.parent().unwrap());
+        let workspace = runtime.register_workspace(checkout.clone()).await.unwrap();
+        let project = create_thread(&runtime, &model, "Project follow-up", Some(checkout)).await;
+        let personal = create_thread(&runtime, &model, "Personal follow-up", None).await;
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.wait_for_node("sidebar-thread-project").await;
+
+        ui.press("sidebar-project-filter");
+        ui.press(&format!("sidebar-filter-workspace-{}", workspace.id));
+        assert!(!ui.has(&sidebar_id(&personal)));
+        assert!(!ui.has("sidebar-thread-project"));
+        ui.press("sidebar-new-thread");
+        ui.wait_for("Add preselects the filtered project", |tree| {
+            let Some(picker) = node(tree, "new-thread-workspace") else {
+                return false;
+            };
+            let Some(page) = node(tree, "new-thread-page") else {
+                return false;
+            };
+            tree.nodes.iter().any(|item| {
+                if !item.shown || item.text.as_deref() != Some(workspace.name.as_str()) {
+                    return false;
+                }
+                let mut parent = item.parent;
+                while let Some(target) = parent {
+                    if target == picker.target || target == page.target {
+                        return true;
+                    }
+                    parent = tree
+                        .nodes
+                        .iter()
+                        .find(|node| node.target == target)
+                        .and_then(|node| node.parent);
+                }
+                false
+            })
+        })
+        .await;
+        ui.press("sidebar-project-clear");
+        ui.press(&sidebar_id(&project));
+        ui.wait_for_title("Project follow-up").await;
+        ui.key(Key::Char('p'), Modifiers::META | Modifiers::SHIFT);
+        ui.wait_for_node("sidebar-section-pinned").await;
+        open_thread_menu(&mut ui, &project);
+        ui.press(&format!("sidebar-pin-{project}"));
+        assert!(!ui.has("sidebar-section-pinned"));
 
         ui.close();
         runtime.shutdown().await.unwrap();
@@ -185,9 +314,7 @@ async fn sidebar_undo_restores_archive_and_delete_and_restarts_the_delete_grace_
         ui.press("sidebar-undo-action");
         ui.wait_for(
             "Undo returns the archived thread to the active list",
-            |tree| {
-                node(tree, &thread_row).is_some() && node(tree, "sidebar-settled-toggle").is_none()
-            },
+            |tree| node(tree, &thread_row).is_some(),
         )
         .await;
         assert!(!reader.thread(&thread).await.unwrap().archived);
@@ -272,15 +399,22 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
         ui.key(Key::Char('k'), Modifiers::META);
         ui.text("workspace diff");
         let tree = ui.snapshot();
-        assert!(palette_heading(&tree, "Views"));
+        assert!(has_text(&tree, "Views"));
         assert!(node(&tree, "command-palette-option-panel/changes").is_some());
         ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for_node("panel-changes").await;
         assert!(!ui.has("command-palette"));
 
+        let opener = ui.node(&sidebar_id(&thread)).target;
+        ui.act(
+            opener,
+            AgentAction::Accessibility {
+                action: A11yAction::Focus,
+            },
+        );
         ui.key(Key::Char('k'), Modifiers::META);
         let tree = ui.snapshot();
-        assert!(palette_heading(&tree, "Recent"));
+        assert!(has_text(&tree, "Recent"));
         assert_eq!(
             tree.nodes
                 .iter()
@@ -293,8 +427,24 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
         );
         ui.text("new thread in workspace");
         ui.key(Key::Enter, Modifiers::empty());
-        ui.wait_for_node("command-palette-back").await;
-        assert!(palette_heading(&ui.snapshot(), "Workspace"));
+        ui.wait_for_node("command-palette-option-back").await;
+        let tree = ui.snapshot();
+        assert!(has_text(&tree, "Workspace"));
+        assert_eq!(tree.focus, Some(ui.node("command-palette-search").target));
+        assert_eq!(tree.editor.unwrap().value.as_deref(), Some(""));
+        ui.key(Key::PageDown, Modifiers::empty());
+        ui.key(Key::Enter, Modifiers::empty());
+        ui.wait_for_node("command-palette-option-select-workspace")
+            .await;
+        assert!(!ui.has("command-palette-option-back"));
+        ui.key(Key::Escape, Modifiers::empty());
+        assert!(!ui.has("command-palette"));
+        assert_eq!(ui.snapshot().focus, Some(opener));
+
+        ui.key(Key::Char('k'), Modifiers::META);
+        ui.text("new thread in workspace");
+        ui.key(Key::Enter, Modifiers::empty());
+        ui.wait_for_node("command-palette-option-back").await;
         ui.text(&workspace.name);
         ui.key(Key::Enter, Modifiers::empty());
         ui.wait_for("the workspace is preselected in the new draft", |tree| {
@@ -318,7 +468,7 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
         let mut ui = Ui::new(driver, window);
         ui.key(Key::Char('k'), Modifiers::META);
         let tree = ui.snapshot();
-        assert!(palette_heading(&tree, "Recent"));
+        assert!(has_text(&tree, "Recent"));
         let workspace_action = format!("command-palette-option-workspace/{}", workspace.id);
         assert!(node(&tree, &workspace_action).is_some());
         ui.key(Key::Enter, Modifiers::empty());
@@ -332,10 +482,4 @@ async fn command_palette_groups_search_results_and_restores_recent_workspace_act
         runtime.shutdown().await.unwrap();
     })
     .await;
-}
-
-fn palette_heading(tree: &TreeSnapshot, title: &str) -> bool {
-    tree.nodes.iter().any(|node| {
-        node.shown && node.role == Some(Role::Heading) && node.text.as_deref() == Some(title)
-    })
 }

@@ -14,8 +14,7 @@ use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
 
 use crate::{
     App,
-    design::tokens::{RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3},
-    theme::WELL,
+    design::tokens::{RADIUS_SM, SPACE_1, SPACE_2},
 };
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
@@ -119,7 +118,7 @@ pub fn tool_payload_card(
         .min_w(0.0)
         .rounded(RADIUS_SM)
         .bg(match tone {
-            CodeTone::Neutral => ColorToken::Background.mix(WELL, 0.72),
+            CodeTone::Neutral => ColorToken::Background.mix(ColorToken::Surface, 0.72),
             CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
         })
         .scroll_policy(ScrollPolicy {
@@ -184,21 +183,6 @@ fn line_ranges(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
         };
         Some(start..start + visible.len())
     })
-}
-
-pub fn code_block(app: App, source: String) -> El {
-    text(source)
-        .w(rel(1.0))
-        .px(SPACE_3)
-        .py(SPACE_2)
-        .rounded(RADIUS_MD)
-        .bg(WELL)
-        .text_family(FontFamilyToken::Mono)
-        .style_with(move |r, style| {
-            let size = r.get(app.appearance.theme.code_font_size());
-            style.text_size(f32::from(size))
-        })
-        .text_wrap(TextWrap::Words)
 }
 
 fn code_header(

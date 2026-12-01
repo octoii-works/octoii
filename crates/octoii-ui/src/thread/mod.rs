@@ -20,13 +20,14 @@ use octoii_client::workspace::{DiffScope, WorkspaceDiff};
 use octoii_core::agent::AgentPhase;
 
 use crate::{
-    App, WorkspaceDestination,
+    App, WorkspaceDestination, WorkspaceRoute,
     bridge::{Attention, SharedThread},
     composer,
     design::{
         controls::status_pill,
         disclosure::disclosure_branch,
         keyed_by,
+        navigation::history_controls,
         tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_2, SPACE_3, SPACE_6},
         workbench::{ActionGlyph, StatusGlyph},
     },
@@ -159,10 +160,23 @@ fn header_bar(app: App, wide: ReadSignal<bool>) -> El {
         .child(show(
             move |r| r.get(app.layout.compact) || !r.get(app.layout.sidebar_open),
             move |_| {
-                icon_button(icons::PANEL_LEFT)
-                    .label("Show sidebar")
-                    .test_id("show-sidebar")
-                    .on_press(move |w| w.set(app.layout.sidebar_open, true))
+                row().items_center().gap_1().child((
+                    icon_button(icons::PANEL_LEFT)
+                        .label("Show sidebar")
+                        .test_id("show-sidebar")
+                        .on_press(move |w| w.set(app.layout.sidebar_open, true)),
+                    icon_button(icons::PLUS)
+                        .label("New thread")
+                        .on_press(|w| w.request_command("octoii.new")),
+                ))
+            },
+        ))
+        .child(show(
+            move |r| app.layout.workspace.can_go_back(r) || app.layout.workspace.can_go_forward(r),
+            move |_| {
+                history_controls("navigation", app.layout.workspace, move |w, step| {
+                    app.travel(w, step);
+                })
             },
         ))
 }
@@ -181,6 +195,9 @@ fn header_title(app: App, projection: ReadSignal<SharedThread>) -> El {
             .unwrap_or_else(|| "Thread".to_owned())
     })
     .test_id("thread-title")
+    .id("workbench-route-focus")
+    .focusable()
+    .tab_index(-1)
     .role(Role::Heading)
     .level(1)
     .min_w(0.0)
@@ -300,13 +317,19 @@ fn header_controls(
             move |r| app.has_workbench(r),
             move |_| changes_button(app, panel),
         ))
-        .child(keyed(
-            move |r| r.get(can_float),
-            move |b, room| {
+        .child(keyed_by(
+            "thread-details-control",
+            move |r| (r.get(app.layout.compact), r.get(can_float)),
+            move |b, (compact, room)| {
                 let trigger = icon_button(icons::SQUARE_MENU)
                     .label("Thread details")
                     .build();
-                if *room {
+                if *compact {
+                    trigger.test_id("thread-details").on_press(move |w| {
+                        app.navigate(w, WorkspaceRoute::ThreadDetails);
+                        w.request_command_after_commit("workbench.focus-route");
+                    })
+                } else if *room {
                     trigger
                         .test_id("thread-details")
                         .expanded_state(move |r: &mut ReadCx<'_>| {
@@ -360,7 +383,6 @@ fn project_crumb(wide: ReadSignal<bool>, name: &str) -> El {
         .min_w(0.0)
         .gap(SPACE_2)
         .align(AlignItems::Center)
-        .child(crate::sidebar::project_mark(&name))
         .child(show(
             move |r| r.get(wide),
             move |_| {
@@ -564,7 +586,6 @@ fn active_transcript(b: &mut BuildCx<'_>, app: App, id: &str, memory: ViewportMe
         ))
         .child(transcript_width(
             col().min_h(0.0).child(cards::inline_peek(b, app, id)),
-            app,
         ))
 }
 
@@ -728,11 +749,9 @@ fn turn_changes(
     ))
 }
 
-fn transcript_width(body: El, app: App) -> El {
+fn transcript_width(body: El) -> El {
     body.w(rel(1.0))
-        .style_with(move |r, style| {
-            style.max_w(app.reading_measure(r, READING_MAX_WIDTH) + 2.0 * SPACE_6)
-        })
+        .max_w(READING_MAX_WIDTH + 2.0 * SPACE_6)
         .align_self(AlignItems::Center)
         .px(SPACE_6)
 }

@@ -12,7 +12,7 @@ use octoii_core::{
 };
 
 use crate::{
-    App, DraftFile, Section,
+    App, DraftFile, WorkspaceRoute,
     bridge::Events,
     state::{Attachment, Delivery, MessagePreview, PendingMessage},
 };
@@ -453,7 +453,7 @@ impl App {
                 w.set(app.composer.new_thread.files, Vec::new());
                 w.set(app.composer.new_thread.sending, false);
                 if w.get(app.layout.current).is_none()
-                    && w.get(app.layout.section) == Section::Thread
+                    && w.get(app.layout.section) == WorkspaceRoute::Thread
                 {
                     app.select(w, &thread);
                     w.set(app.composer.model, model);

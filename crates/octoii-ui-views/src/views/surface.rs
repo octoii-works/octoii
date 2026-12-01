@@ -14,10 +14,7 @@ use octara_kit::{
 use octoii_core::view::{
     ChecklistStatus, SurfaceContent, TableColumn, TableRow, ViewKind, ViewTarget,
 };
-use octoii_ui_core::{
-    App,
-    theme::{DIFF_ADDED, DIFF_REMOVED},
-};
+use octoii_ui_core::App;
 
 use super::{
     IndexSource, ViewOwner, durable_index, index_view, preview_markdown, preview_viewport, quiet,
@@ -135,8 +132,8 @@ fn surface_content(
             .role(Role::List)
             .children(items.iter().map(|item| {
                 let (glyph, state, color) = match item.status {
-                    ChecklistStatus::Pass => (icons::CHECK, "Passed", DIFF_ADDED),
-                    ChecklistStatus::Fail => (icons::X, "Failed", DIFF_REMOVED),
+                    ChecklistStatus::Pass => (icons::CHECK, "Passed", ColorToken::Success),
+                    ChecklistStatus::Fail => (icons::X, "Failed", ColorToken::Danger),
                     ChecklistStatus::Skipped => {
                         (icons::CIRCLE_MINUS, "Skipped", ColorToken::TextMuted)
                     }
@@ -156,7 +153,7 @@ fn surface_content(
                             .children(item.scope.as_ref().map(|scope| quiet(scope.clone())))
                             .children(item.detail.as_ref().map(|detail| quiet(detail.clone()))),
                     )
-                    .child(quiet(state));
+                    .child(quiet(state).text_family(FontFamilyToken::Mono));
                 link(
                     format!("{id}-item-{}", item.id),
                     visual,
@@ -188,6 +185,9 @@ fn surface_table(
     let count = columns.len();
     let targets = Arc::<[TableColumn]>::from(columns);
     data_table(state, rows)
+        .border(0)
+        .rounded(0)
+        .style_header(|style| style.bg(Color::TRANSPARENT))
         .sort_by(|column, first, second| first.cells.get(*column).cmp(&second.cells.get(*column)))
         .cell(move |b, column, index, row| {
             let Some(entry) = b.read(|r| r.try_get(row)) else {
@@ -218,6 +218,8 @@ fn pair(label: &str, value: &str) -> El {
         )
         .child(
             text(value.to_owned())
+                .text_family(FontFamilyToken::Mono)
+                .tabular_nums(true)
                 .text_size(FontSizeToken::Sm)
                 .text_color(ColorToken::TextMuted),
         )

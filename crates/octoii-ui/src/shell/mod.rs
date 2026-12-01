@@ -11,22 +11,14 @@ use octara_kit::{
 };
 use octoii_client::RuntimeHandle;
 
-use crate::design::{
-    tokens::{APP_RAIL_WIDTH, SIDEBAR_WIDTH},
-    workbench::HAIRLINE,
-};
+use crate::design::{tokens::SIDEBAR_WIDTH, workbench::HAIRLINE};
 use crate::selection::Selection;
-use crate::{
-    PlatformBridge,
-    bridge::thread_title_text,
-    panel,
-    theme::{SIDEBAR, ThemeSettings},
-};
+use crate::{PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings};
 
 use octoii_ui_core::{live::ThreadLiveHub, state::WorkbenchPaneWidth};
 use octoii_ui_views::panel::PanelState;
 
-use crate::{App, Section};
+use crate::{App, WorkspaceRoute};
 
 const FILL: Length = rel(1.0);
 const PANEL_MIN_WIDTH: f32 = 300.0;
@@ -65,18 +57,11 @@ pub(crate) fn root(
     let hub = ThreadLiveHub::bind(b, app, runtime);
     b.provide(hub);
     b.bind_window_theme(move |r| r.get(app.appearance.active_theme));
-    b.bind_window_material(move |r| {
-        if r.with(app.security, Option::is_some) {
-            WindowMaterial::Opaque
-        } else {
-            r.get(app.appearance.material)
-        }
-    });
     b.bind_window_title(move |r| {
         if r.with(app.security, Option::is_some) {
             return "Octoii Security".to_owned();
         }
-        if r.get(app.layout.section) == Section::Thread
+        if r.get(app.layout.section).has_thread()
             && let Some(id) = r.get(app.layout.current)
         {
             r.with_row(app.data.summaries, &id, |thread| {
@@ -89,12 +74,7 @@ pub(crate) fn root(
     let root = col()
         .test_id("octoii")
         .size(FILL)
-        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
-            match r.get(app.appearance.material) {
-                WindowMaterial::Opaque => ColorToken::Background.into(),
-                WindowMaterial::Vibrancy(_) => Color::TRANSPARENT.into(),
-            }
-        });
+        .bg(ColorToken::Background);
     let ordinary = actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
         .child(workspace(b, app, selection))
         .child(show(
@@ -105,7 +85,8 @@ pub(crate) fn root(
                     .align(AlignItems::Center)
                     .gap(8.0)
                     .p(8.0)
-                    .bg(ColorToken::Surface)
+                    .border_t(1.0)
+                    .border_color(HAIRLINE)
                     .child(
                         text(bind(move |r| r.get(app.status.error).unwrap_or_default())).grow(1.0),
                     )
@@ -141,7 +122,7 @@ fn sidebar_placement(
     if !open {
         SidebarPlacement::Hidden
     } else if breakpoint == Breakpoint::Compact
-        || width - sidebar - APP_RAIL_WIDTH - SIDEBAR_HANDLE_WIDTH - panel < CONVERSATION_MIN_WIDTH
+        || width - sidebar - SIDEBAR_HANDLE_WIDTH - panel < CONVERSATION_MIN_WIDTH
     {
         SidebarPlacement::Drawer
     } else {
@@ -175,7 +156,7 @@ impl WorkspaceGeometry {
         };
         let sidebar = sidebar_placement(sidebar_open, breakpoint, width, sidebar_width, desired);
         let docked = if sidebar == SidebarPlacement::Docked {
-            sidebar_width + APP_RAIL_WIDTH + SIDEBAR_HANDLE_WIDTH
+            sidebar_width + SIDEBAR_HANDLE_WIDTH
         } else {
             0.0
         };
@@ -241,18 +222,20 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
         move |w, full, _| {
             if *full {
                 selection.clear(w);
+                if w.get(app.layout.section) == WorkspaceRoute::Workbench {
+                    w.request_command_after_commit("workbench.focus-route");
+                }
             }
         },
     );
     let center_width = b.memo(move |r| r.get(geometry).center_width);
     let side_group = LayerGroupId::new();
-    let side_state = crate::sidebar::SidebarState::new(b);
+    let side_state = crate::sidebar::SidebarState::new(b, app);
     b.provide(side_state);
     let sidebar = crate::sidebar::sidebar(b, app)
         .min_w(0.0)
         .grow(1.0)
         .basis(0.0);
-    let rail = crate::sidebar::app_rail(b, app);
     row().grow(1.0).basis(0.0).min_h(0.0).min_w(0.0).child((
         show(
             move |r| r.get(sidebar_placement) == SidebarPlacement::Drawer,
@@ -274,14 +257,13 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
         row()
             .test_id("sidebar-shell")
             .contain_strict()
-            .material(MaterialToken::Solid)
-            .bg(SIDEBAR)
+            .bg(ColorToken::Background)
             .layer_group(side_group)
             .min_h(0.0)
             .h(FILL)
             .shrink(0.0)
             .style_with(move |r, style| {
-                let width = r.get(sidebar_width) + APP_RAIL_WIDTH;
+                let width = r.get(sidebar_width);
                 match r.get(sidebar_placement) {
                     SidebarPlacement::Hidden => style.display(Display::None),
                     SidebarPlacement::Docked => style.w(width),
@@ -294,7 +276,7 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
                         .w(width.min(r.get(viewport_width)).max(0.0)),
                 }
             })
-            .child((rail, sidebar)),
+            .child(sidebar),
         show(
             move |r| {
                 !r.get(app.layout.compact) && r.get(sidebar_placement) != SidebarPlacement::Hidden
@@ -315,7 +297,7 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
                             .position(Position::Absolute)
                             .top(0.0)
                             .bottom(0.0)
-                            .left(r.get(sidebar_width) + APP_RAIL_WIDTH)
+                            .left(r.get(sidebar_width))
                             .z(3)
                     } else {
                         style
@@ -328,7 +310,6 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .contain_strict()
-            .material(MaterialToken::Surface)
             .style_with(move |r, style| {
                 if r.get(placement) == PanelPlacement::Full {
                     style.display(Display::None)
@@ -337,10 +318,16 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
                 }
             })
             .child(keyed(
-                move |r| format!("{:?}", r.get(app.layout.section)),
-                move |b, section| match section.as_str() {
-                    "Automations" => crate::automations::automations(b, app),
-                    _ => crate::thread::conversation(b, app, center_width),
+                move |r| match r.get(app.layout.section) {
+                    WorkspaceRoute::Workbench => WorkspaceRoute::Thread,
+                    route => route,
+                },
+                move |b, route| match route {
+                    WorkspaceRoute::Automations => crate::automations::automations(b, app),
+                    WorkspaceRoute::ThreadDetails => crate::details::compact(b, app),
+                    WorkspaceRoute::Thread | WorkspaceRoute::Workbench => {
+                        crate::thread::conversation(b, app, center_width)
+                    }
                 },
             )),
         show(
@@ -369,27 +356,29 @@ fn workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El {
 
 #[ui]
 fn resize_handle(resize: Resizable, id: &'static str, label: &'static str, width: f32) -> El {
-    resize.handle(
-        row()
-            .test_id(id)
-            .label(label)
-            .group("pane-resizer")
-            .w(width)
-            .h(FILL)
-            .shrink(0.0)
-            .justify(JustifyContent::Center)
-            .cursor(CursorStyle::ResizeLeftRight)
-            .focus_visible(|style| style.bg(ColorToken::Focus.alpha(0.12)))
-            .child(
-                el().w(1.0)
-                    .h(FILL)
-                    .a11y_hidden()
-                    .bg(HAIRLINE)
-                    .when(When::GroupHover("pane-resizer"), |style| {
-                        style.bg(ColorToken::Focus)
-                    }),
-            ),
-    )
+    resize
+        .handle(
+            row()
+                .test_id(id)
+                .label(label)
+                .group("pane-resizer")
+                .w(width)
+                .h(FILL)
+                .shrink(0.0)
+                .justify(JustifyContent::Center)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .focus_visible(|style| style.bg(ColorToken::Focus.alpha(0.12)))
+                .child(
+                    el().w(1.0)
+                        .h(FILL)
+                        .a11y_hidden()
+                        .bg(HAIRLINE)
+                        .when(When::GroupHover("pane-resizer"), |style| {
+                            style.bg(ColorToken::Focus)
+                        }),
+                ),
+        )
+        .on_double_press(|w| w.notify_module(HapticToken::Selection))
 }
 
 fn sidebar_edge(b: &mut BuildCx<'_>, app: App) -> View {
@@ -429,8 +418,7 @@ mod tests {
 
     #[test]
     fn sidebar_docks_only_if_the_conversation_keeps_its_reading_width() {
-        let fits =
-            SIDEBAR_WIDTH + APP_RAIL_WIDTH + SIDEBAR_HANDLE_WIDTH + 520.0 + CONVERSATION_MIN_WIDTH;
+        let fits = SIDEBAR_WIDTH + SIDEBAR_HANDLE_WIDTH + 520.0 + CONVERSATION_MIN_WIDTH;
         assert!(matches!(
             sidebar_placement(true, Breakpoint::Medium, fits, SIDEBAR_WIDTH, 520.0),
             SidebarPlacement::Docked

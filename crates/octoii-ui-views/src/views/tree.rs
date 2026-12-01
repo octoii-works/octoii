@@ -1,13 +1,14 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use octara::prelude::*;
 use octara_headless::{SelectionModel, TreeViewState, data::tree_view::TreeItem};
 use octara_icons as icons;
 use octara_kit::{DrawerSide, DrawerState, drawer, tree_view};
-use octoii_ui_core::{App, design::workbench::telemetry, state::WorkbenchPaneWidth};
+use octoii_ui_core::{
+    App,
+    design::workbench::{HAIRLINE, telemetry},
+    state::WorkbenchPaneWidth,
+};
 
 use super::ScrollBookmark;
 
@@ -117,18 +118,18 @@ impl TreeNavigation {
         }
     }
 
-    pub fn drawer(
+    pub fn drawer<V: IntoView + 'static>(
         self,
         b: &mut BuildCx<'_>,
         id: &'static str,
-        body: impl Fn(&mut BuildCx<'_>) -> El + 'static,
+        body: impl Fn(&mut BuildCx<'_>) -> V + 'static,
     ) -> El {
         let state = DrawerState::new(b, self.jump, DrawerSide::Right, 320.0);
         drawer(state)
             .test_id(id)
             .width(320.0)
             .title("Jump to File")
-            .content(body)
+            .content(move |b| col().h(360.).min_h(0).child(body(b)))
             .build()
     }
 }
@@ -140,12 +141,18 @@ pub(super) struct TreeStyle {
     pub label: &'static str,
 }
 
-pub(super) fn file_tree(
+#[ui]
+pub(super) fn tree_rail() -> El {
+    col().w(172).shrink(0.).border_r(1.).border_color(HAIRLINE)
+}
+
+pub(super) fn file_tree<T>(
     b: &mut BuildCx<'_>,
     nav: TreeNavigation,
-    rows: Arc<Vec<TreeEntry<Option<ChangeCount>>>>,
+    rows: &[TreeEntry<T>],
     selection: Binding<Option<String>>,
     style: TreeStyle,
+    counts: impl Fn(&T) -> Option<ChangeCount>,
 ) -> El {
     let selected = b.read(|r| r.get(selection));
     let defaults = rows
@@ -169,15 +176,12 @@ pub(super) fn file_tree(
         item.parent = row.parent.clone();
         (row.path.clone(), item)
     }));
-    let leaves = rows
-        .iter()
-        .filter(|row| row.value.is_some())
-        .map(|row| row.path.clone())
-        .collect::<BTreeSet<_>>();
-    let counts = rows
-        .iter()
-        .filter_map(|row| Some((row.path.clone(), row.value.flatten()?)))
-        .collect::<BTreeMap<_, _>>();
+    let leaves = Arc::new(
+        rows.iter()
+            .filter_map(|row| Some((row.path.clone(), counts(row.value.as_ref()?))))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let paths = leaves.clone();
     let selected_leaf = b.binding(
         // The drawer accepts a navigation target even if its file is already active.
         move |r| {
@@ -188,7 +192,7 @@ pub(super) fn file_tree(
             }
         },
         move |w, path: Option<String>| {
-            if path.as_ref().is_some_and(|path| leaves.contains(path)) {
+            if path.as_ref().is_some_and(|path| paths.contains_key(path)) {
                 w.set(selection, path);
             }
         },
@@ -213,7 +217,7 @@ pub(super) fn file_tree(
                 return el();
             };
             let path = path.clone();
-            let counts = counts.get(&path).copied();
+            let counts = leaves.get(&path).copied().flatten();
             let content = row()
                 .align(AlignItems::Center)
                 .gap(5)
@@ -252,7 +256,7 @@ pub(super) fn file_tree(
                 .test_id(format!("{}{path}", style.path_id));
             if details.has_children {
                 content.on_press(move |w| {
-                    let open = w.with(expanded, |keys| keys.contains(&path));
+                    let open = w.try_with(row_signal, |row| row.expanded).unwrap_or(false);
                     tree.set_expanded(w, &path, !open);
                 })
             } else {
@@ -269,17 +273,16 @@ pub(super) fn file_tree(
 }
 
 fn change_count(counts: ChangeCount) -> El {
-    use octoii_ui_core::theme::{DIFF_ADDED, DIFF_REMOVED};
     row()
         .gap(3)
         .shrink(0.)
         .children(
             (counts.added > 0)
-                .then(|| telemetry(format!("+{}", counts.added)).text_color(DIFF_ADDED)),
+                .then(|| telemetry(format!("+{}", counts.added)).text_color(ColorToken::Success)),
         )
         .children(
             (counts.removed > 0)
-                .then(|| telemetry(format!("−{}", counts.removed)).text_color(DIFF_REMOVED)),
+                .then(|| telemetry(format!("−{}", counts.removed)).text_color(ColorToken::Danger)),
         )
 }
 
@@ -342,7 +345,7 @@ mod tests {
                         w.set(nav.jump, false);
                     },
                 );
-                let rows = Arc::new(project_files([("src/core/lib.rs", None)]));
+                let rows = project_files([("src/core/lib.rs", ())]);
                 col()
                     .child(
                         button("Jump to File")
@@ -350,17 +353,18 @@ mod tests {
                             .on_press(move |w| w.set(nav.jump, true)),
                     )
                     .child(nav.drawer(b, "jump-drawer", move |b| {
-                        col().h(260.).child(file_tree(
+                        file_tree(
                             b,
                             nav,
-                            rows.clone(),
+                            &rows,
                             selection,
                             TreeStyle {
                                 id: "files",
                                 label: "Files",
                                 path_id: "file-",
                             },
-                        ))
+                            |_| None,
+                        )
                     }))
             })
             .unwrap();

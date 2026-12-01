@@ -1,55 +1,17 @@
 //! The settings shown by the workbench and the terms that locate them.
 
-use std::fmt;
-
 use octara_icons as icons;
+use octoii_ui_core::SettingsPage;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Scope {
-    App,
-    Host,
-}
-
-impl Scope {
-    pub(super) const ALL: [Self; 2] = [Self::App, Self::Host];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::App => "App",
-            Self::Host => "Host",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Section {
-    Appearance,
-    Keybindings,
-    Models,
-    Accounts,
-    Integrations,
-    Workspaces,
-    Daemon,
-}
-
-impl fmt::Display for Section {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.spec().id)
-    }
-}
-
-impl Section {
-    pub(super) fn spec(self) -> &'static SectionSpec {
-        SECTIONS
-            .iter()
-            .find(|spec| spec.section == self)
-            .expect("each settings section has a registry entry")
-    }
+pub(super) fn spec(page: SettingsPage) -> &'static SectionSpec {
+    SECTIONS
+        .iter()
+        .find(|spec| spec.section == page)
+        .expect("each settings page has a registry entry")
 }
 
 pub(super) struct SectionSpec {
-    pub section: Section,
-    pub scope: Scope,
+    pub section: SettingsPage,
     pub label: &'static str,
     pub id: &'static str,
     pub icon: icons::LucideIcon,
@@ -59,22 +21,12 @@ pub(super) struct SectionSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Control {
     AppearanceMode,
-    Theme,
-    Accent,
-    Background,
-    Foreground,
     Font,
-    Density,
     UiFontSize,
     ContentFontSize,
     CodeFontSize,
     ReduceMotion,
-    SeparateModes,
     CodeFont,
-    OpaqueWindows,
-    Contrast,
-    FullWidthPages,
-    DiffMarkers,
     ResetAppearance,
     Keybindings,
     ProviderDiagnostics,
@@ -84,6 +36,7 @@ pub(super) enum Control {
     Skills,
     Mcp,
     Workspaces,
+    WorkspaceMarkers,
     Devices,
     LaunchAtLogin,
     Daemon,
@@ -96,7 +49,6 @@ pub(super) struct Setting {
     pub name: &'static str,
     aliases: &'static [&'static str],
     pub help: &'static str,
-    pub advanced: bool,
 }
 
 impl Setting {
@@ -113,13 +65,7 @@ impl Setting {
             name,
             aliases,
             help,
-            advanced: false,
         }
-    }
-
-    const fn advanced(mut self) -> Self {
-        self.advanced = true;
-        self
     }
 }
 
@@ -127,9 +73,8 @@ use Control::*;
 
 pub(super) const SECTIONS: &[SectionSpec] = &[
     SectionSpec {
-        section: Section::Appearance,
-        scope: Scope::App,
-        label: "Appearance",
+        section: SettingsPage::General,
+        label: "General",
         id: "settings-general",
         icon: icons::SLIDERS_HORIZONTAL,
         settings: &[
@@ -141,34 +86,6 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
                 "Follow your system or choose Light or Dark",
             ),
             Setting::new(
-                Theme,
-                "setting-theme",
-                "Theme",
-                &["preset", "theme import", "theme export", "copy theme"],
-                "Start with a preset, then adjust its colors and fonts",
-            ),
-            Setting::new(
-                Accent,
-                "setting-accent",
-                "Accent",
-                &["highlight color"],
-                "Set the color for highlights and selected controls",
-            ),
-            Setting::new(
-                Background,
-                "setting-background",
-                "Background",
-                &["surface color"],
-                "Set the color behind app content",
-            ),
-            Setting::new(
-                Foreground,
-                "setting-foreground",
-                "Foreground",
-                &["ink", "text color"],
-                "Choose the main text color",
-            ),
-            Setting::new(
                 Font,
                 "setting-font",
                 "Font",
@@ -176,165 +93,138 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
                 "Set the font for menus and controls",
             ),
             Setting::new(
-                Density,
-                "setting-density",
-                "Density",
-                &["compact", "comfortable", "spacing"],
-                "Adjust the spacing and height of controls",
-            )
-            .advanced(),
-            Setting::new(
                 UiFontSize,
                 "setting-ui-font-size",
                 "UI font size",
                 &["interface text size"],
                 "Adjust the base size for menus and controls",
-            )
-            .advanced(),
+            ),
             Setting::new(
                 ContentFontSize,
                 "setting-content-font-size",
                 "Content font size",
                 &["transcript text size"],
                 "Adjust the base size for messages and pages",
-            )
-            .advanced(),
-            Setting::new(
-                CodeFontSize,
-                "setting-code-font-size",
-                "Code font size",
-                &["monospace size"],
-                "Adjust the base size for code across chats and diffs",
-            )
-            .advanced(),
-            Setting::new(
-                ReduceMotion,
-                "setting-reduce-motion",
-                "Reduce motion",
-                &["animations"],
-                "Reduce animations or match your system",
-            )
-            .advanced(),
-            Setting::new(
-                SeparateModes,
-                "setting-separate-modes",
-                "Separate light and dark modes",
-                &["per-mode themes"],
-                "Choose a theme, colors, and font for each",
-            )
-            .advanced(),
+            ),
             Setting::new(
                 CodeFont,
                 "setting-code-font",
                 "Code font",
                 &["monospace"],
                 "Set the font for code",
-            )
-            .advanced(),
+            ),
             Setting::new(
-                OpaqueWindows,
-                "setting-opaque-windows",
-                "Opaque windows",
-                &["transparency", "opacity"],
-                "Use an opaque native window background",
-            )
-            .advanced(),
+                CodeFontSize,
+                "setting-code-font-size",
+                "Code font size",
+                &["monospace size"],
+                "Adjust the base size for code across chats and diffs",
+            ),
             Setting::new(
-                Contrast,
-                "setting-contrast",
-                "Contrast",
-                &["palette contrast"],
-                "Adjust how strongly text and controls stand out from the background",
-            )
-            .advanced(),
-            Setting::new(
-                FullWidthPages,
-                "setting-full-width",
-                "Full width pages",
-                &["wide mode", "reading measure"],
-                "Use the full page width for conversation content",
-            )
-            .advanced(),
-            Setting::new(
-                DiffMarkers,
-                "setting-diff-markers",
-                "Diff markers",
-                &["plus minus"],
-                "Show changes using colors or +/− markers",
-            )
-            .advanced(),
+                ReduceMotion,
+                "setting-reduce-motion",
+                "Reduce motion",
+                &["animations"],
+                "Reduce animations or match your system",
+            ),
             Setting::new(
                 ResetAppearance,
                 "setting-reset-appearance",
-                "Reset to default",
-                &["reset theme"],
+                "Reset appearance",
+                &["reset theme", "reset to default"],
                 "Restore the default appearance settings",
+            ),
+            Setting::new(
+                LaunchAtLogin,
+                "setting-launch-at-login",
+                "Launch app at login",
+                &["desktop startup"],
+                "Open the desktop app when you sign in",
+            ),
+            Setting::new(
+                Keybindings,
+                "setting-keybindings",
+                "Keyboard shortcuts",
+                &["hotkeys"],
+                "Open the command palette, send a message, or focus the composer",
             ),
         ],
     },
     SectionSpec {
-        section: Section::Keybindings,
-        scope: Scope::App,
-        label: "Keybindings",
-        id: "settings-keybindings",
-        icon: icons::KEYBOARD,
+        section: SettingsPage::Models,
+        label: "Models & Harnesses",
+        id: "settings-models",
+        icon: icons::SPARKLES,
         settings: &[Setting::new(
-            Keybindings,
-            "setting-keybindings",
-            "Keyboard shortcuts",
-            &["hotkeys"],
-            "Open the command palette, send a message, or focus the composer",
+            DefaultModel,
+            "setting-default-model",
+            "Model identifier",
+            &["default model", "provider model", "harness model"],
+            "Choose the provider and model for the composer",
         )],
     },
     SectionSpec {
-        section: Section::Models,
-        scope: Scope::Host,
-        label: "Models",
-        id: "settings-models",
-        icon: icons::SPARKLES,
+        section: SettingsPage::Accounts,
+        label: "Accounts",
+        id: "settings-accounts",
+        icon: icons::USERS,
         settings: &[
+            Setting::new(
+                Accounts,
+                "setting-accounts",
+                "Provider accounts",
+                &["System Default", "CLI login", "harness profile"],
+                "View local CLI login and the registered Harness accounts for a host",
+            ),
             Setting::new(
                 ProviderDiagnostics,
                 "setting-provider-diagnostics",
                 "Provider diagnostics",
-                &["status", "health"],
+                &["status", "health", "connection diagnostics"],
                 "Inspect the runtime and its bundled model catalogue",
             ),
             Setting::new(
-                DefaultModel,
-                "setting-default-model",
-                "Model identifier",
-                &["default model", "provider model"],
-                "Choose the provider and model for the composer",
-            ),
-            Setting::new(
-                Credentials,
-                "setting-credentials",
-                "Credentials",
-                &["API key", "secret", "vault"],
-                "Manage references to credentials in the high-sensitivity vault",
+                Daemon,
+                "setting-daemon",
+                "Background service",
+                &["LaunchAgent", "PID", "sync", "daemon"],
+                "Manage the resident daemon and sync",
             ),
         ],
     },
     SectionSpec {
-        section: Section::Accounts,
-        scope: Scope::Host,
-        label: "Accounts",
-        id: "settings-accounts",
-        icon: icons::USERS,
-        settings: &[Setting::new(
-            Accounts,
-            "setting-accounts",
-            "Provider accounts",
-            &["System Default", "CLI login", "harness profile"],
-            "View local CLI login and the registered Harness accounts for a host",
-        )],
+        section: SettingsPage::Workspaces,
+        label: "Workspaces",
+        id: "settings-workspaces",
+        icon: icons::FOLDER,
+        settings: &[
+            Setting::new(
+                Workspaces,
+                "setting-workspace",
+                "Workspace directories",
+                &["register workspace", "directory", "relay"],
+                "Register a project folder or configure remote workspace addresses",
+            ),
+            Setting::new(
+                WorkspaceMarkers,
+                "setting-workspace-markers",
+                "Workspace markers",
+                &["workspace emoji", "workspace color", "terminal color"],
+                "Choose an emoji and muted color for a workspace",
+            ),
+            Setting::new(
+                Devices,
+                "setting-devices",
+                "Paired devices",
+                &["device enrollment", "grant", "peer", "revoke"],
+                "Pair, sync, or revoke devices",
+            ),
+        ],
     },
     SectionSpec {
-        section: Section::Integrations,
-        scope: Scope::Host,
-        label: "Skills & MCP",
-        id: "settings-integrations",
+        section: SettingsPage::Extensions,
+        label: "Extensions",
+        id: "settings-extensions",
         icon: icons::PUZZLE,
         settings: &[
             Setting::new(
@@ -354,56 +244,23 @@ pub(super) const SECTIONS: &[SectionSpec] = &[
         ],
     },
     SectionSpec {
-        section: Section::Workspaces,
-        scope: Scope::Host,
-        label: "Workspaces & Devices",
-        id: "settings-workspaces",
-        icon: icons::FOLDER,
-        settings: &[
-            Setting::new(
-                Workspaces,
-                "setting-workspace",
-                "Workspaces",
-                &["register workspace", "directory", "relay"],
-                "Register a project folder or configure remote workspace addresses",
-            ),
-            Setting::new(
-                Devices,
-                "setting-devices",
-                "Paired devices",
-                &["device enrollment", "grant", "peer", "revoke"],
-                "Pair, sync, or revoke devices",
-            ),
-        ],
-    },
-    SectionSpec {
-        section: Section::Daemon,
-        scope: Scope::Host,
-        label: "Daemon",
-        id: "settings-daemon",
-        icon: icons::SERVER,
-        settings: &[
-            Setting::new(
-                LaunchAtLogin,
-                "setting-launch-at-login",
-                "Launch app at login",
-                &["desktop startup"],
-                "Open the desktop app when you sign in",
-            ),
-            Setting::new(
-                Daemon,
-                "setting-daemon",
-                "Background service",
-                &["LaunchAgent", "PID", "sync"],
-                "Manage the resident daemon and sync",
-            ),
-        ],
+        section: SettingsPage::Secrets,
+        label: "Secrets",
+        id: "settings-secrets",
+        icon: icons::KEY_ROUND,
+        settings: &[Setting::new(
+            Credentials,
+            "setting-credentials",
+            "Credentials",
+            &["API key", "secret", "vault"],
+            "Manage references to credentials in the high-sensitivity vault",
+        )],
     },
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Hit {
-    pub section: Section,
+    pub section: SettingsPage,
     pub setting: &'static Setting,
 }
 
@@ -420,7 +277,7 @@ fn rank(query: &str, section: &SectionSpec, setting: &Setting) -> Option<(u8, us
     if aliases.iter().any(|alias| alias == query) {
         return Some((1, 0));
     }
-    let section = format!("{} {}", section.scope.label(), section.label).to_lowercase();
+    let section = section.label.to_lowercase();
     let help = setting.help.to_lowercase();
     query
         .split_whitespace()
@@ -477,8 +334,6 @@ mod tests {
         assert_eq!(search("  Code FONt ")[0].setting.control, CodeFont);
         assert_eq!(search("MCP servers")[0].setting.control, Mcp);
         assert_eq!(search("model")[0].setting.control, DefaultModel);
-        assert_eq!(search("density")[0].setting.control, Density);
-        assert!(search("density")[0].setting.advanced);
     }
 
     #[test]

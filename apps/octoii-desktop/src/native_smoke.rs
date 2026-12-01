@@ -116,7 +116,7 @@ mod tests {
         );
         assert!(
             differs(80, 200),
-            "sidebar branding did not render alongside the native chrome"
+            "sidebar actions did not render alongside the native chrome"
         );
     }
 
@@ -305,7 +305,7 @@ mod tests {
                 .unwrap();
             runtime.block_on(async {
                 let client = RuntimeHandle::connect_daemon(self.profile()).await.unwrap();
-                let pid = client.daemon_status().await.unwrap().pid;
+                let pid = client.daemon_status().unwrap().pid;
                 client.shutdown().await.unwrap();
                 assert_eq!(self.daemon_processes(), [pid]);
                 pid

@@ -6,18 +6,19 @@ use octara::{
     model::input::{Button, InteractionEvent},
     tree::editor::EditorSession,
 };
+use octoii_ui_views::views::BrowserAddressFocus;
 
 #[derive(Clone)]
 pub(super) struct DraftThread(pub(super) Arc<str>);
 
-/// Remembers directional UTF-8 selections while only the active editor is mounted.
+/// Restores UTF-8 draft selections and applies selection requests from the active editor.
 #[derive(Default)]
-pub struct DraftCarets {
+pub struct EditorSelections {
     mounted: BTreeMap<WindowId, NodeId>,
     selection: BTreeMap<Arc<str>, (usize, usize)>,
 }
 
-impl DraftCarets {
+impl EditorSelections {
     /// A pointer press sets a fresh caret in the editor receiving it.
     pub fn before_input(&mut self, app: &App, id: WindowId, input: &Input) {
         let Input::Interaction(InteractionEvent::PointerDown {
@@ -60,11 +61,26 @@ impl DraftCarets {
             return Ok(());
         };
         let node = state.session.node;
+        let value = editor.editor().value();
+        if let Some((_, focus)) = window.node_context::<BrowserAddressFocus>(runtime.world(), node)
+        {
+            let selection = (0, value.len());
+            if focus.take() && state.selection != selection {
+                app.dispatch(
+                    id,
+                    Input::Editor(EditorEvent::Select {
+                        session: state.session,
+                        expected_rev: state.revision,
+                        selection,
+                    }),
+                )?;
+            }
+            return Ok(());
+        }
         let Some((_, DraftThread(thread))) = window.node_context(runtime.world(), node) else {
             return Ok(());
         };
         let remounted = self.mounted.insert(id, node) != Some(node);
-        let value = editor.editor().value();
         let selection = if remounted {
             self.selection
                 .get(&thread)

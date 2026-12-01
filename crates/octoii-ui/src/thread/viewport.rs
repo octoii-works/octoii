@@ -9,7 +9,10 @@ use octara::{
     model::identity::LogicalGroupKey,
     model::scroll::ScrollAnchorPolicy,
     prelude::*,
-    runtime::{ScopedState, graph::delta::Changes},
+    runtime::{
+        ScopedState,
+        graph::delta::{Changes, Cursor},
+    },
 };
 use octara_markdown::{
     CachedBlock, CachedDocument, DocumentPrefetch, Kind, StreamingDocumentStore, StreamingFilter,
@@ -41,7 +44,6 @@ pub(super) type BlockKey = (EntryKey, usize);
 enum ViewportAnchor {
     FollowScroll,
     HoldRow,
-    Prompt(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -181,33 +183,25 @@ pub(super) fn build(
     let theme = b.sample(app.appearance.prose_theme).theme;
     let documents = DocumentPrefetch::for_build(b, theme, crate::prose::parse_options());
     let announcement = b.signal(String::new());
-    let prompts = b.signal(Arc::new(Vec::new()));
-    let footer = EntryKey::new(&thread, Entry::Footer);
-    let entries = b.list_from([(footer, TimelineRow::Footer)]);
-    sync_transcript(
+    let entries = sync_transcript(
         b,
         live,
+        app.appearance.reduce_motion,
         thread.clone(),
         projection,
-        entries,
         &documents,
-        TranscriptFeedback {
-            announcement,
-            prompts,
-        },
+        announcement,
     );
     let rows = entries
         .read_only()
         .flat_map(b, move |row| project(row, &documents));
     let live_thread = thread.clone();
     let streaming = b.memo(move |r| live.owns(r, &live_thread) && r.get(live.has_live));
-    let measure = b.memo(move |r| app.reading_measure(r, READING_MAX_WIDTH));
-    let estimate_measure = b.sample(measure);
     let gutter = b.memo(move |r| {
         let Some(viewport) = r.get(viewport) else {
             return SPACE_6;
         };
-        ((viewport.rect.w - r.get(measure)) * 0.5).max(SPACE_6)
+        ((viewport.rect.w - READING_MAX_WIDTH) * 0.5).max(SPACE_6)
     });
     let row_thread = thread.clone();
     // Virtualization already bounds visible work to individual blocks. Mount
@@ -217,7 +211,7 @@ pub(super) fn build(
         ..VirtualOptions::default()
     }
     .extent_cache(cache)
-    .measure_height(move |_, row, width| estimate(row, width, estimate_measure))
+    .measure_height(move |_, row, width| estimate(row, width))
     .row_label(|(source, part)| format!("{:?}/{part}", source.entry))
     .logical_group(|(source, _)| {
         LogicalGroupKey(match source.entry {
@@ -237,7 +231,6 @@ pub(super) fn build(
         .basis(0.0)
         .min_h(0.0)
         .min_w(0.0)
-        .material(MaterialToken::Solid)
         .overflow_y(Overflow::Scroll)
         .style_with(move |r, style| {
             style.scroll_policy(ScrollPolicy {
@@ -246,9 +239,7 @@ pub(super) fn build(
                     ViewportAnchor::FollowScroll => ScrollAnchorPolicy::FollowTail {
                         threshold_px: FOLLOW_THRESHOLD,
                     },
-                    ViewportAnchor::HoldRow | ViewportAnchor::Prompt(_) => {
-                        ScrollAnchorPolicy::MaintainFirstVisible
-                    }
+                    ViewportAnchor::HoldRow => ScrollAnchorPolicy::MaintainFirstVisible,
                 },
                 ..ScrollPolicy::default()
             })
@@ -278,7 +269,6 @@ pub(super) fn build(
             },
             |_, row| message::copy_text(row),
         ));
-    let ruler = prompt_ruler(thread, projection, prompts, cache, anchor);
     let jump = move |w: &mut WriteCx<'_>| {
         w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
         w.set_if_changed(trim_enabled, true);
@@ -291,7 +281,6 @@ pub(super) fn build(
         .min_w(0.0)
         .min_h(0.0)
         .child(crate::selection::copy_menu(b, transcript))
-        .child(ruler)
         .child(
             el().size(0.0)
                 .live(Live::Polite)
@@ -316,153 +305,6 @@ fn observe_bottom(element: El, bottom: Signal<Option<LayoutBox>>) -> El {
                 .observe_geometry(bottom)
         },
     )
-}
-
-#[ui]
-fn prompt_ruler(
-    thread: Arc<str>,
-    projection: ReadSignal<SharedThread>,
-    prompts: Signal<Arc<Vec<u64>>>,
-    cache: ExtentCache<BlockKey>,
-    anchor: Signal<ViewportAnchor>,
-) -> El {
-    let marker_thread = thread.clone();
-    col()
-        .test_id("prompt-ruler")
-        .role(Role::Navigation)
-        .label("Prompt ruler")
-        .tooltip("Up or Down to jump between prompts")
-        .focusable()
-        .position(Position::Absolute)
-        .top(0.0)
-        .right(2.0)
-        .bottom(0.0)
-        .w(12.0)
-        .on_key(move |w, event| {
-            let step = match event.key {
-                Key::Up => PromptStep::Previous,
-                Key::Down => PromptStep::Next,
-                Key::Home => PromptStep::First,
-                Key::End => PromptStep::Last,
-                _ => return false,
-            };
-            let seq = w.read(|r| {
-                let current = if let ViewportAnchor::Prompt(seq) = r.get(anchor) {
-                    Some(seq)
-                } else {
-                    cache
-                        .position(r)
-                        .and_then(|position| match position.anchor {
-                            Some(AnchorState::Row { key: (key, _), .. }) => match key.entry {
-                                Entry::History(seq) => Some(seq),
-                                Entry::Assistant(id) => Some(id.0),
-                                _ => None,
-                            },
-                            _ => None,
-                        })
-                };
-                r.with(prompts, |prompts| prompt_target(prompts, current, step))
-            });
-            if let Some(seq) = seq {
-                reveal_prompt(w, anchor, &thread, seq);
-            }
-            true
-        })
-        .child(
-            el().w(2.0)
-                .h(rel(1.0))
-                .align_self(AlignItems::End)
-                .bg(ColorToken::Text.alpha(0.08))
-                .a11y_hidden()
-                .pointer_events_none(),
-        )
-        .child(keyed_by(
-            "prompt-ruler-marks",
-            move |r| {
-                let bounds = r.with(projection, |projected| {
-                    let history = &projected.0.as_ref()?.events;
-                    Some((*history.first_key_value()?.0, *history.last_key_value()?.0))
-                });
-                (r.get(prompts), bounds)
-            },
-            move |_, (prompts, bounds)| {
-                let Some((first, last)) = *bounds else {
-                    return el();
-                };
-                col()
-                    .position(Position::Absolute)
-                    .top(5.0)
-                    .bottom(5.0)
-                    .left(0.0)
-                    .right(0.0)
-                    .children(prompts.iter().enumerate().map(|(index, &seq)| {
-                        let thread = marker_thread.clone();
-                        let position = seq.saturating_sub(first) as f32
-                            / last.saturating_sub(first).max(1) as f32;
-                        row()
-                            .test_id(format!("prompt-ruler-{seq}"))
-                            .label(format!("Jump to prompt {}", index + 1))
-                            .role(Role::Button)
-                            .tab_index(-1)
-                            .selected(move |r: &mut ReadCx<'_>| {
-                                r.get(anchor) == ViewportAnchor::Prompt(seq)
-                            })
-                            .position(Position::Absolute)
-                            .top(rel(position))
-                            .right(0.0)
-                            .w(12.0)
-                            .h(10.0)
-                            .align(AlignItems::Center)
-                            .justify(JustifyContent::End)
-                            .preserve_focus_on_press()
-                            .on_press(move |w| reveal_prompt(w, anchor, &thread, seq))
-                            .child(
-                                el().w(2.0)
-                                    .h(6.0)
-                                    .bg(move |r: &mut ReadCx<'_>| {
-                                        if r.get(anchor) == ViewportAnchor::Prompt(seq) {
-                                            ColorToken::Accent
-                                        } else {
-                                            ColorToken::TextMuted
-                                        }
-                                    })
-                                    .a11y_hidden(),
-                            )
-                    }))
-            },
-        ))
-}
-
-#[derive(Clone, Copy)]
-enum PromptStep {
-    Previous,
-    Next,
-    First,
-    Last,
-}
-
-fn prompt_target(prompts: &[u64], current: Option<u64>, step: PromptStep) -> Option<u64> {
-    match step {
-        PromptStep::First => prompts.first(),
-        PromptStep::Last => prompts.last(),
-        PromptStep::Previous => match current {
-            Some(seq) => prompts.iter().rev().find(|&&prompt| prompt < seq),
-            None => prompts.last(),
-        },
-        PromptStep::Next => match current {
-            Some(seq) => prompts.iter().find(|&&prompt| prompt > seq),
-            None => prompts.first(),
-        },
-    }
-    .copied()
-}
-
-fn reveal_prompt(w: &mut WriteCx<'_>, anchor: Signal<ViewportAnchor>, thread: &Arc<str>, seq: u64) {
-    w.set_if_changed(anchor, ViewportAnchor::Prompt(seq));
-    w.reveal_row(
-        TRANSCRIPT,
-        (EntryKey::new(thread, Entry::History(seq)), 0_usize),
-    );
 }
 
 #[derive(Clone)]
@@ -618,27 +460,45 @@ fn reply_rows(
     rows
 }
 
-struct TranscriptFeedback {
-    announcement: Signal<String>,
-    prompts: Signal<Arc<Vec<u64>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LiveReply {
+    item: AssistantItemId,
+    buffer: TextBuffer,
+    text: Cursor,
+    reasoning: Cursor,
+}
+
+fn live_text(
+    b: &mut BuildCx<'_>,
+    source: TextBuffer,
+    reduce_motion: ReadSignal<bool>,
+) -> ReadSignal<TextBuffer> {
+    let display = paced(b, source);
+    let preferences = b.system_preferences();
+    b.memo(move |r| {
+        if r.get(reduce_motion) || r.get(preferences).reduced_motion {
+            source
+        } else {
+            display
+        }
+    })
 }
 
 fn sync_transcript(
     b: &mut BuildCx<'_>,
     live: ThreadLiveHub,
+    reduce_motion: ReadSignal<bool>,
     thread: Arc<str>,
     projection: ReadSignal<SharedThread>,
-    entries: Entries,
     profile: &DocumentPrefetch,
-    TranscriptFeedback {
-        announcement,
-        prompts,
-    }: TranscriptFeedback,
-) {
+    announcement: Signal<String>,
+) -> Entries {
+    let footer = EntryKey::new(&thread, Entry::Footer);
+    let entries = b.list_from([(footer, TimelineRow::Footer)]);
+    let text = live_text(b, live.text_buffer, reduce_motion);
     let mut history = History::default();
     let mut held = BTreeSet::new();
     let mut blocks = StreamingBlocks::new(profile);
-    let mut text_cursor = b.read(|r| r.text_cursor(live.text_buffer));
     let source_thread = thread.clone();
     b.watch(
         move |r| {
@@ -651,40 +511,53 @@ fn sync_transcript(
             });
             let active = live.assistant_item(r, &source_thread).filter(|id| committed.is_none_or(|seq| id.0 > seq));
             let tools = live.owns(r, &source_thread) && r.len(live.tools) > 0;
-            let activity = active.map(|id| (id, r.text_cursor(live.text_buffer), r.text_cursor(live.reasoning_buffer)));
+            let activity = active.map(|item| {
+                let buffer = r.get(text);
+                LiveReply {
+                    item,
+                    buffer,
+                    text: r.text_cursor(buffer),
+                    reasoning: r.text_cursor(live.reasoning_buffer),
+                }
+            });
             (events, committed, activity, tools)
         },
         move |w, (events, committed, activity, tools), previous| {
-            let prior_prompts = history.prompts();
             history.sync(w, entries, &thread, events.as_ref());
-            let next_prompts = history.prompts();
-            if !Arc::ptr_eq(&prior_prompts, &next_prompts) {
-                w.set(prompts, next_prompts);
-            }
             retire_unsettled(w, entries, &thread, &mut held, *committed);
 
-            if let Some((id, text, reasoning)) = *activity {
-                let prior = previous.and_then(|(_, _, prior, _)| *prior);
-                let same_item = prior.is_some_and(|(previous, _, _)| previous == id);
+            if let Some(LiveReply { item: id, buffer, text, reasoning }) = *activity {
+                let prior = previous
+                    .and_then(|(_, _, prior, _)| *prior)
+                    .filter(|prior| prior.item == id);
                 let key = EntryKey::new(&thread, Entry::Assistant(id));
                 let previous_count = w.with_row(entries, &key, |row| match row {
                     Some(TimelineRow::Provisional(reply)) => reply.blocks.len(),
                     _ => 0,
                 });
 
-                let patch = if !same_item || prior.is_some_and(|(_, old, _)| old != text) {
-                    let appended = w.read(|r| {
-                        matches!(r.text_changes(live.text_buffer, &mut text_cursor),
-                            Changes::Delta(changes) if !changes.is_empty()
-                                && changes.iter().all(|edit| matches!(edit, TextBufferEdit::Append(_))))
+                let patch = if prior.is_none_or(|prior| prior.text != text) {
+                    let appended = prior.is_some_and(|prior| {
+                        let mut cursor = prior.text;
+                        w.read(|r| {
+                            matches!(r.text_changes(buffer, &mut cursor),
+                                Changes::Delta(changes) if !changes.is_empty()
+                                    && changes.iter().all(|edit| matches!(edit, TextBufferEdit::Append(_))))
+                        })
                     });
-                    w.with_text(live.text_buffer, |source| {
-                        blocks.update(id, source, same_item && appended, previous_count)
+                    // The generation and Octara's paced mirror advance on separate watches.
+                    let beginning = (prior.is_none() && buffer != live.text_buffer)
+                        .then(|| w.text(live.text_buffer));
+                    w.with_text(buffer, |source| {
+                        if beginning.as_deref().is_some_and(|raw| !raw.starts_with(source)) {
+                            return None;
+                        }
+                        blocks.update(id, source, appended, previous_count)
                     })
                 } else {
                     None
                 };
-                let reasoning = if !same_item || prior.is_some_and(|(_, _, old)| old != reasoning) {
+                let reasoning = if prior.is_none_or(|prior| prior.reasoning != reasoning) {
                     let previous = w.with_row(entries, &key, |row| match row {
                         Some(TimelineRow::Provisional(reply)) => Arc::clone(&reply.reasoning),
                         _ => Arc::default(),
@@ -724,8 +597,8 @@ fn sync_transcript(
             if *tools {
                 if !w.with_row(entries, &key, |row| row.is_some()) {
                     let rank = w.read(|r| {
-                        activity.and_then(|(id, _, _)| {
-                            r.rank(entries, &EntryKey::new(&thread, Entry::Assistant(id)))
+                        activity.and_then(|reply| {
+                            r.rank(entries, &EntryKey::new(&thread, Entry::Assistant(reply.item)))
                         }).unwrap_or_else(|| r.len(entries) - 1)
                     });
                     w.insert_row(entries, rank, key, TimelineRow::LiveTools);
@@ -735,6 +608,7 @@ fn sync_transcript(
             }
         },
     );
+    entries
 }
 
 /// The live buffers may disappear or advance before verified history catches up.
@@ -1007,10 +881,10 @@ fn render_footer(
         .child(now)
 }
 
-fn estimate(row: &TimelineRow, viewport_width: f32, measure: f32) -> f32 {
+fn estimate(row: &TimelineRow, viewport_width: f32) -> f32 {
     match row {
         TimelineRow::Markdown { block, last, .. } => {
-            let width = (viewport_width - 2.0 * SPACE_6).min(measure);
+            let width = (viewport_width - 2.0 * SPACE_6).min(READING_MAX_WIDTH);
             block.height(width) + if *last { message::ACTION_HEIGHT } else { 0.0 }
         }
         TimelineRow::Event(event)
@@ -1049,10 +923,8 @@ fn prefetch(
     };
     let markdown_theme = b.sample(app.appearance.prose_theme).theme;
     let width = b.read(|r| {
-        r.get(viewport).map(|port| {
-            let limit = app.reading_measure(r, READING_MAX_WIDTH);
-            (port.rect.w - 2.0 * SPACE_6).clamp(0.0, limit)
-        })
+        r.get(viewport)
+            .map(|port| (port.rect.w - 2.0 * SPACE_6).clamp(0.0, READING_MAX_WIDTH))
     });
     let blocks: Vec<MarkdownBlock> = b.read(|r| {
         keys.iter()
@@ -1103,6 +975,81 @@ mod tests {
 
     fn tree(driver: &HeadlessDriver, window: WindowId) -> &octara::Tree {
         driver.app().runtime().window(window).unwrap().tree()
+    }
+
+    #[test]
+    fn native_stream_paces_utf8_and_bypasses_pending_text_for_reduced_motion() {
+        const START: &str = "**Start** ";
+
+        let mut driver = HeadlessDriver::default();
+        let (source, display, reduced) = driver
+            .app_mut()
+            .build(|b| {
+                let source = b.text_buffer(START);
+                let reduced = b.signal(false);
+                (source, live_text(b, source, reduced.read_only()), reduced)
+            })
+            .unwrap();
+        let visible = |driver: &mut HeadlessDriver| {
+            driver
+                .app_mut()
+                .update(|w| {
+                    let buffer = w.get(display);
+                    w.text(buffer)
+                })
+                .unwrap()
+        };
+        let append = "見👋β".repeat(256);
+        let complete = format!("{START}{append}");
+        driver
+            .app_mut()
+            .update(|w| w.append_text(source, &append))
+            .unwrap();
+        assert_eq!(visible(&mut driver), START);
+
+        let deadline = driver.app().runtime().next_deadline().unwrap();
+        driver.advance_to(deadline).unwrap();
+        let partial = visible(&mut driver);
+        assert!(partial.len() > START.len() && partial.len() < complete.len());
+        assert!(complete.starts_with(&partial));
+
+        driver.app_mut().update(|w| w.set(reduced, true)).unwrap();
+        assert_eq!(visible(&mut driver), complete);
+
+        driver
+            .app_mut()
+            .runtime_mut()
+            .set_system_preferences(SystemPreferences {
+                reduced_motion: true,
+                ..Default::default()
+            })
+            .unwrap();
+        driver.app_mut().update(|w| w.set(reduced, false)).unwrap();
+        assert_eq!(visible(&mut driver), complete);
+
+        let profile = DocumentPrefetch::new(
+            octara_markdown::DocumentCache::default(),
+            MarkdownTheme::default(),
+            crate::prose::parse_options(),
+        );
+        let mut blocks = StreamingBlocks::new(&profile);
+        let item = AssistantItemId(1);
+        let (_, shown) = blocks.update(item, &complete, false, 0).unwrap();
+        driver
+            .app_mut()
+            .runtime_mut()
+            .set_system_preferences(SystemPreferences::default())
+            .unwrap();
+        assert_eq!(visible(&mut driver), partial);
+        assert!(blocks.update(item, &partial, false, shown.len()).is_none());
+
+        for _ in 0..64 {
+            let Some(deadline) = driver.app().runtime().next_deadline() else {
+                break;
+            };
+            driver.advance_to(deadline).unwrap();
+        }
+        assert_eq!(visible(&mut driver), complete);
     }
 
     #[test]

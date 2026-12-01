@@ -145,7 +145,12 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
         octoii_ui::set_window_active(ui.driver.app_mut(), ui.window, false).unwrap();
         ui.press(&sidebar_id(&other));
         release.send(()).unwrap();
-        ui.wait_for_node("sidebar-thread-unread").await;
+        ui.wait_for("the thread is marked unread", |tree| {
+            node(tree, &sidebar)
+                .and_then(|row| row.label.as_deref())
+                .is_some_and(|label| label.contains("Unread"))
+        })
+        .await;
         let notification = crate::macos::desktop_services::notification_id(
             &notification_profile,
             &thread,
@@ -158,7 +163,13 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
         octoii_ui::set_window_active(ui.driver.app_mut(), ui.window, true).unwrap();
         assert!(notifications.tap(&notification).unwrap());
         ui.wait_for_title("Background job").await;
-        assert!(!ui.has("sidebar-thread-unread"));
+        assert!(
+            !ui.node(&sidebar)
+                .label
+                .as_deref()
+                .unwrap()
+                .contains("Unread")
+        );
         ui.close();
         runtime.shutdown().await.unwrap();
     })
