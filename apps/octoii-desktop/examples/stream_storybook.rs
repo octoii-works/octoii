@@ -50,8 +50,8 @@ mod macos {
                 CalloutTone, CodeBlockSurface, CollapsibleUserBubble, EditorialTable,
                 GenerativeViewCard, InlineCallout, InlineDetails, InlineLinkKind, StepDiffLine,
                 StepInlineDiff, TableAlign, TableColumn, TimelineMilestone, WorkingShimmerLine,
-                assistant_turn_footer, external_link, footnote_pill, inline_link_pill,
-                jump_to_latest_pill, liquid_glass_selection_bar, math_block, page_document_chip,
+                artifact_document_chip, assistant_turn_footer, external_link, footnote_pill,
+                inline_link_pill, jump_to_latest_pill, liquid_glass_selection_bar, math_block,
                 thematic_break,
             },
         },
@@ -383,13 +383,13 @@ mod macos {
                 row()
                     .w(rel(1.0))
                     .gap(8.0)
-                    .child(page_document_chip(
+                    .child(artifact_document_chip(
                         "Octoii v4 Sync Spec",
                         "6 sections · v3",
                         None,
                         None,
                     ))
-                    .child(page_document_chip(
+                    .child(artifact_document_chip(
                         "Metal Material Guide",
                         "updating v4…",
                         Some(elevated_color),

@@ -86,8 +86,8 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         ui.wait_for_title("Customize appearance").await;
         ui.send("Review the changes").await;
         ui.wait_for_code("let change = true;").await;
-        assert_eq!(ui.font_size("Review the change."), 14.0);
-        assert_eq!(ui.font_size("let change = true;"), 12.5);
+        assert_eq!(ui.font_size("Review the change."), 13.0);
+        assert_eq!(ui.font_size("let change = true;"), 12.0);
 
         ui.press("sidebar-settings");
         ui.press("appearance-mode-option-dark");
@@ -115,7 +115,7 @@ async fn appearance_preferences_apply_to_the_open_thread() {
         })
         .await;
         ui.press("settings-close");
-        assert_eq!(ui.font_size("Review the change."), 19.0);
+        assert_eq!(ui.font_size("Review the change."), 18.0);
         assert_eq!(ui.font_size("let change = true;"), 14.0);
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
         let root = tree.test_ids("octoii")[0];

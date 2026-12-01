@@ -39,6 +39,7 @@ use self::{
 };
 
 pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
+    let active_index = b.signal(0_usize);
     col()
         .w(rel(1.0))
         .min_w(0.0)
@@ -56,23 +57,96 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                 .child(keyed_by(
                     "approval-dock",
                     move |r| {
-                        let thread = r.get(app.layout.current)?;
-                        r.with(projection, |projection| {
-                            projection
-                                .0
-                                .as_ref()?
-                                .pending_approval
-                                .as_ref()
-                                .map(|request| (thread, request.id.clone()))
-                        })
-                    },
-                    move |b, request| {
-                        if let Some((thread, request_id)) = request {
-                            return el()
-                                .pb(sp(1.0))
-                                .child(review_request(b, app, thread, request_id));
+                        let focused = r.get(app.layout.current)?;
+                        let mut queue: Vec<(String, String, String)> = Vec::new();
+                        if let Some(req) = r.with(projection, |p| {
+                            p.0.as_ref().and_then(|t| t.pending_approval.clone())
+                        }) {
+                            let title = r
+                                .with_row(app.data.summaries, &focused, |row| {
+                                    row.map(|s| s.title.clone())
+                                })
+                                .unwrap_or_default();
+                            queue.push((focused.clone(), req.id, title));
                         }
-                        el()
+                        let mut children: Vec<_> = r.with(app.data.catalog, |catalog| {
+                            catalog
+                                .threads
+                                .values()
+                                .filter(|s| s.lineage.parent_thread() == Some(focused.as_str()))
+                                .cloned()
+                                .collect()
+                        });
+                        children.sort_by_key(|s| s.updated_hlc);
+                        for child in children {
+                            if let Some(req) = app
+                                .data
+                                .thread(r, &child.id)
+                                .and_then(|t| t.pending_approval.clone())
+                            {
+                                queue.push((child.id, req.id, child.title));
+                            }
+                        }
+                        if queue.is_empty() {
+                            return None;
+                        }
+                        let total = queue.len();
+                        let index = r.get(active_index).min(total - 1);
+                        let (thread, request_id, owner_title) = queue.swap_remove(index);
+                        Some((thread, request_id, owner_title, index, total))
+                    },
+                    move |b, item| {
+                        let Some((thread, request_id, owner_title, index, total)) = item.clone()
+                        else {
+                            return el();
+                        };
+                        let pager = (total > 1).then(|| {
+                            let prev_idx = if index == 0 { total - 1 } else { index - 1 };
+                            let next_idx = (index + 1) % total;
+                            row()
+                                .test_id("action-dock-pager")
+                                .align(AlignItems::Center)
+                                .justify(JustifyContent::SpaceBetween)
+                                .pb(sp(1.0))
+                                .child(
+                                    text(format!(
+                                        "{} / {} · {}",
+                                        index + 1,
+                                        total,
+                                        if owner_title.is_empty() {
+                                            "Thread"
+                                        } else {
+                                            owner_title.as_str()
+                                        }
+                                    ))
+                                    .text_xs()
+                                    .text_color(ColorToken::TextMuted),
+                                )
+                                .child(
+                                    row()
+                                        .gap(4.0)
+                                        .child(
+                                            octara_kit::button("Prev")
+                                                .sm()
+                                                .variant(octara_kit::ButtonVariant::Ghost)
+                                                .test_id("action-dock-prev")
+                                                .on_press(move |w| w.set(active_index, prev_idx)),
+                                        )
+                                        .child(
+                                            octara_kit::button("Next")
+                                                .sm()
+                                                .variant(octara_kit::ButtonVariant::Ghost)
+                                                .test_id("action-dock-next")
+                                                .on_press(move |w| w.set(active_index, next_idx)),
+                                        ),
+                                )
+                        });
+                        col().pb(sp(1.0)).children(pager).child(review_request(
+                            b,
+                            app,
+                            &thread,
+                            &request_id,
+                        ))
                     },
                 ))
                 .child(composer(b, app, projection)),

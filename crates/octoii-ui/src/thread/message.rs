@@ -9,7 +9,7 @@ use octara_icons as icons;
 use octara_kit::chip;
 use octara_markdown::{DocumentStore, ParseOptions, markdown, markdown_block};
 use octoii_core::{
-    agent::{AgentPhase, MessagePart, ThreadEvent},
+    agent::{AgentPhase, MessagePart, PeerExchangeDirection, ThreadEvent},
     llm::InputContent,
 };
 
@@ -20,12 +20,14 @@ use super::{
 use crate::{
     App,
     design::{
+        delegation::{PeerThreadCard, PeerThreadRelation, thread_migration_notice},
         keyed_by,
         menus::{ContextMenuAction, attach_context_menu},
         primitives::IconAction,
         scaffolds::{PaneWidthClass, ReadingWidthContext},
         stream::{HoverActionSlot, HoverSlotAlign, LinearEntry, mono_meta},
         tokens::HOVER_ACTION_HEIGHT,
+        transcript::artifact_document_chip,
     },
     prose::{copy_to_clipboard, selection_context_actions, strip_internal_directives},
     selection::{ReplyItem, ReplySource},
@@ -479,6 +481,68 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                 text(answer).text_sm().text_color(ColorToken::TextMuted)
             })
         }
+        ThreadEvent::PeerExchange {
+            direction,
+            peer_thread,
+            excerpt,
+            artifact_ids,
+            diff_stat,
+        } => {
+            let relation = match direction {
+                PeerExchangeDirection::Sent => PeerThreadRelation::SentTo,
+                PeerExchangeDirection::Received => PeerThreadRelation::ReplyFrom,
+                PeerExchangeDirection::Forked => PeerThreadRelation::Forked,
+                PeerExchangeDirection::MergedBack => PeerThreadRelation::MergedBack,
+            };
+            let peer_id = peer_thread.clone();
+            let (title, context) = b.read(|r| {
+                r.with_row(app.data.summaries, &peer_id, |summary| {
+                    let title = summary
+                        .map(|s| s.title.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| format!("Thread {}", &peer_id[..peer_id.len().min(8)]));
+                    let context = summary
+                        .and_then(|s| s.context_label.clone())
+                        .unwrap_or_else(|| "Peer thread".to_owned());
+                    (title, context)
+                })
+            });
+            let mut card = PeerThreadCard::new(relation, title, context, excerpt.clone());
+            if let Some(first_artifact) = artifact_ids.first() {
+                let label = if artifact_ids.len() > 1 {
+                    format!("{first_artifact} +{}", artifact_ids.len() - 1)
+                } else {
+                    first_artifact.clone()
+                };
+                card = card.attachment(label);
+            }
+            if let Some((added, removed)) = *diff_stat {
+                card = card.diff_stat(added, removed);
+            }
+            let open_peer = peer_id.clone();
+            card.on_open(move |w| app.select(w, &open_peer))
+                .build()
+                .test_id(format!("peer-exchange-{seq}"))
+        }
+        ThreadEvent::ArtifactUpdated {
+            artifact_id,
+            title,
+            revision,
+        } => artifact_document_chip(title.clone(), format!("v{revision}"), None, None)
+            .test_id(format!("artifact-updated-{artifact_id}-{seq}")),
+        ThreadEvent::DriverHandoffCommitted { from, to } => thread_migration_notice(
+            "Driver handoff",
+            format!("{:?} → {:?}", from.kind(), to.kind()),
+        )
+        .test_id(format!("driver-handoff-{seq}")),
+        ThreadEvent::WorkspaceMoved { from, to } => thread_migration_notice(
+            "Workspace rebound",
+            match from {
+                Some(prev) => format!("{prev} → {to}"),
+                None => to.clone(),
+            },
+        )
+        .test_id(format!("workspace-moved-{seq}")),
         _ => el(),
     }
 }
@@ -640,6 +704,10 @@ pub(super) fn copy_text(row: &TimelineRow) -> VirtualRowText {
             ThreadEvent::ApprovalResolved(resolution) => {
                 resolution.answer().unwrap_or_default().to_owned()
             }
+            ThreadEvent::PeerExchange { excerpt, .. } => excerpt.clone(),
+            ThreadEvent::ArtifactUpdated {
+                title, revision, ..
+            } => format!("{title} (v{revision})"),
             _ => String::new(),
         },
         TimelineRow::Work(calls) => work::stretch_title(&calls.0),

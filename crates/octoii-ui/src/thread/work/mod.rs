@@ -302,7 +302,11 @@ impl History {
             | ThreadEvent::TurnFailed { .. }
             | ThreadEvent::InterruptNotice { .. }
             | ThreadEvent::CompactionRecap { .. }
-            | ThreadEvent::CheckpointReverted { .. } => {
+            | ThreadEvent::CheckpointReverted { .. }
+            | ThreadEvent::PeerExchange { .. }
+            | ThreadEvent::ArtifactUpdated { .. }
+            | ThreadEvent::DriverHandoffCommitted { .. }
+            | ThreadEvent::WorkspaceMoved { .. } => {
                 self.stretch = None;
                 self.add_row(seq, TimelineRow::Event(row()));
                 None

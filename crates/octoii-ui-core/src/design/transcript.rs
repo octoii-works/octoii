@@ -4,7 +4,7 @@
 //! - [`WorkingShimmerLine`] (live working tail with zero-halo Metal text shimmer)
 //! - [`CodeBlockSurface`] (seamless syntax-highlighted code block with subtle top-rim sheen, hover Copy & long-block collapse)
 //! - CommonMark & Directives: [`EditorialTable`] (open typographic), [`InlineCallout`] (de-boxed airy tint),
-//!   [`InlineDetails`], [`GenerativeViewCard`], [`page_document_chip`] (compact shrink-fit + live shimmer),
+//!   [`InlineDetails`], [`GenerativeViewCard`], [`artifact_document_chip`] (compact shrink-fit + live shimmer),
 //!   [`inline_link_pill`], [`external_link`], [`footnote_pill`], [`thematic_break`],
 //!   [`math_block`], [`liquid_glass_selection_bar`], [`jump_to_latest_pill`], [`assistant_turn_footer`].
 
@@ -1242,10 +1242,11 @@ impl IntoView for GenerativeViewCard {
 }
 
 /// Compact shrink-fit `:::page` document chip (`📄 Title · 6 sections · v3`) —
+/// Compact shrink-fit Artifact Document Chip (e.g. `:::artifact{id="..."}` / `octoii-artifact://`):
 /// zero full-width slab box and zero static `↗` clutter; supports zero-halo Metal shimmer
 /// on live incremental revisions (`live_surface: Some(surface_color)`).
 #[ui]
-pub fn page_document_chip(
+pub fn artifact_document_chip(
     title: impl Into<String>,
     meta: impl Into<String>,
     live_surface: Option<Color>,

@@ -199,7 +199,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         let conversation = ui.node("conversation").target.node().unwrap();
         let splitter = ui.node("panel-splitter").target;
         let gap = ui.width("panel-splitter");
-        let outer_x = gap * 2.0;
+        let outer_x = 4.0;
         let split_width = ui.width("right-panel");
         assert_eq!(gap, 6.0);
         assert_eq!(
@@ -221,7 +221,7 @@ async fn desktop_selects_threads_and_manages_panel_tabs() {
         assert!(!ui.has("panel-splitter"));
         assert_eq!(
             ui.width("right-panel"),
-            SCREEN_WIDE.width - outer_x - sidebar_width
+            SCREEN_WIDE.width - gap - sidebar_width
         );
         ui.press("panel-diff-more");
         let split = "panel-diff-layout-option-Split";

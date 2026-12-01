@@ -10,7 +10,7 @@ use octara_kit::{ButtonVariant, button, disclosure, text_area, text_field};
 use octoii_client::{Error, ipc::ApprovalPresenceError};
 use octoii_core::agent::{
     ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalOutcome, ApprovalRequest,
-    ApprovalResolution, ToolEffectInput,
+    ApprovalResolution, ChoiceOption, SecretRequestMode, ToolEffectInput,
 };
 
 use super::{
@@ -51,13 +51,19 @@ pub(crate) fn ask_dock(
         return command(b, approval, call);
     }
     match &request.kind {
-        ApprovalKind::Question { prompt, .. } => question(approval, prompt),
+        ApprovalKind::Question {
+            prompt,
+            options,
+            multi_select,
+            allow_custom,
+            ..
+        } => question(b, approval, prompt, options, *multi_select, *allow_custom),
         ApprovalKind::Harness(interaction) => {
             let description = interaction.description();
             if request.kind.requires_presence() {
                 provider_permission(approval, &description)
             } else {
-                question(approval, &description)
+                question(b, approval, &description, &[], false, true)
             }
         }
         ApprovalKind::ToolCalls(calls) if calls.len() > 1 => {
@@ -66,10 +72,19 @@ pub(crate) fn ask_dock(
         ApprovalKind::ToolCalls(calls) => {
             permission(b, approval, calls, request.review_reason.clone())
         }
-        ApprovalKind::SecretRequest { call, .. } => permission(
-            b,
+        ApprovalKind::SecretRequest {
+            call,
+            label,
+            purpose,
+            consumer,
+            mode,
+        } => secret_request(
             approval,
             std::slice::from_ref(call),
+            label,
+            purpose,
+            consumer,
+            *mode,
             request.review_reason.clone(),
         ),
     }
@@ -330,10 +345,61 @@ fn command(b: &mut BuildCx<'_>, approval: Approval, call: &ToolEffectInput) -> E
         .child(approval.feedback())
 }
 
-fn question(approval: Approval, prompt: &str) -> El {
+fn question(
+    b: &mut BuildCx<'_>,
+    approval: Approval,
+    prompt: &str,
+    options: &[ChoiceOption],
+    multi_select: bool,
+    allow_custom: bool,
+) -> El {
     let submitting = approval.submitting;
     let submit = approval.clone();
     let keyboard = approval.clone();
+    let selected_ids = b.signal(std::collections::BTreeSet::<String>::new());
+    let options_bar = (!options.is_empty()).then(|| {
+        let mut list = row().test_id("ask-options").wrap(FlexWrap::Wrap).gap(6.0);
+        for opt in options {
+            let opt_id = opt.id.clone();
+            let opt_label = opt.label.clone();
+            let opt_desc = opt.description.clone();
+            let answer_sig = approval.text;
+            let all_options: Vec<(String, String)> = options
+                .iter()
+                .map(|o| (o.id.clone(), o.label.clone()))
+                .collect();
+            let mut btn = button(opt_label.clone())
+                .sm()
+                .variant(ButtonVariant::Secondary)
+                .test_id(format!("ask-option-{opt_id}"))
+                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
+                .on_press(move |w| {
+                    let mut next = w.get(selected_ids);
+                    if multi_select {
+                        if !next.remove(&opt_id) {
+                            next.insert(opt_id.clone());
+                        }
+                    } else {
+                        next.clear();
+                        next.insert(opt_id.clone());
+                    }
+                    let summary = all_options
+                        .iter()
+                        .filter(|(id, _)| next.contains(id))
+                        .map(|(_, label)| label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    w.set(selected_ids, next);
+                    w.set(answer_sig, summary);
+                });
+            if let Some(desc) = opt_desc {
+                btn = btn.tooltip(desc);
+            }
+            list = list.child(btn);
+        }
+        list
+    });
+    let show_input = allow_custom || options.is_empty();
     card("Agent question", icons::CHAT_CIRCLE)
         .child(
             text(prompt)
@@ -342,13 +408,14 @@ fn question(approval: Approval, prompt: &str) -> El {
                 .max_h(150.0)
                 .overflow_y(Overflow::Scroll),
         )
+        .children(options_bar)
         .child(
             text("Your answer is shared with the agent.")
                 .text_size(12.0)
                 .text_color(ColorToken::TextMuted),
         )
         .child(approval.feedback())
-        .child(
+        .children(show_input.then(|| {
             text_area(approval.text.into())
                 .test_id("ask-answer")
                 .label("Answer")
@@ -361,8 +428,8 @@ fn question(approval: Approval, prompt: &str) -> El {
                 .submit_on_enter()
                 .on_submit(move |w| {
                     submit.submit(w, ApprovalDecision::Approve, Answer::Required);
-                }),
-        )
+                })
+        }))
         .child(
             row()
                 .justify(JustifyContent::Start)
@@ -448,6 +515,86 @@ fn permission(
                 ),
         )
         .children(can_grant(calls, ApprovalDecision::ForThread).then(|| more(b, &approval, calls)))
+}
+
+fn secret_request(
+    approval: Approval,
+    calls: &[ToolEffectInput],
+    label: &str,
+    purpose: &str,
+    consumer: &str,
+    mode: SecretRequestMode,
+    review: Option<String>,
+) -> El {
+    let submitting = approval.submitting;
+    let title = match mode {
+        SecretRequestMode::AuthorizeExisting => format!("Octoii Security · Use {label}"),
+        SecretRequestMode::CollectNew => format!("Octoii Security · Save {label}"),
+    };
+    let detail = if consumer.is_empty() {
+        purpose.to_owned()
+    } else if purpose.is_empty() {
+        format!("Consumer: {consumer}")
+    } else {
+        format!("{purpose} · {consumer}")
+    };
+    card(title, icons::LOCK_SIMPLE)
+        .child(
+            text(detail)
+                .test_id("ask-secret-detail")
+                .text_wrap(TextWrap::Words)
+                .text_sm(),
+        )
+        .children(
+            review
+                .filter(|reason| !reason.trim().is_empty())
+                .map(review_feedback),
+        )
+        .child(
+            text("Device authentication is required. Secret values stay out of model context.")
+                .text_size(12.0)
+                .text_color(ColorToken::TextMuted),
+        )
+        .child(approval.feedback())
+        .child(
+            row()
+                .test_id("ask-actions")
+                .align(AlignItems::Center)
+                .gap(6.0)
+                .min_w(0.0)
+                .child(
+                    text_field(approval.text.into())
+                        .test_id("ask-deny-reason")
+                        .label("What to do instead")
+                        .placeholder("What to do instead (optional)")
+                        .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
+                        .min_w(0.0)
+                        .basis(0.0)
+                        .grow(1.0),
+                )
+                .child(
+                    approval
+                        .action(
+                            "Deny",
+                            ButtonVariant::Secondary,
+                            ApprovalDecision::Deny,
+                            Answer::Optional,
+                        )
+                        .tooltip("Deny (N)")
+                        .on_key(shortcuts(&approval, calls)),
+                )
+                .child(
+                    approval
+                        .action(
+                            "Authorize",
+                            ButtonVariant::Primary,
+                            ApprovalDecision::Approve,
+                            Answer::Omit,
+                        )
+                        .tooltip("Authorize with device authentication (Y)")
+                        .on_key(shortcuts(&approval, calls)),
+                ),
+        )
 }
 
 type ToolDecisions = BTreeMap<String, ApprovalDecision>;

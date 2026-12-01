@@ -7,8 +7,8 @@
 //!   routes decisions to the unified bottom Action Dock; `2+` concurrent workers group under
 //!   a compact timeline header with a whisper-thin vertical guide rail.
 //! - **Peer Threads** (`PeerThreadCard`, `thread_migration_notice`, `thread_hover_peek`):
-//!   independent durable conversation scopes (`thread.send`, reply, `thread.fork`,
-//!   `thread.merge_back`, `thread.migrate`) styled as editorial dispatches with a `2 px`
+//!   independent durable conversation scopes (`thread.send`, reply, `thread.spawn` fork,
+//!   `thread.send(include_output_from)`, `thread.rebind`) styled as editorial dispatches with a `2 px`
 //!   leading semantic rule, hover ghost-card reveal, hover-only `Split` pill, and Z2 Metal
 //!   Liquid Glass hover preview for inline `thread://` pills.
 
@@ -368,9 +368,9 @@ pub enum PeerThreadRelation {
     SentTo,
     /// Inbound reply / durable wake-up from a peer thread.
     ReplyFrom,
-    /// Branched parallel exploration (`thread.fork`).
+    /// Branched parallel exploration (`thread.spawn({ kind: "fork" })`).
     Forked,
-    /// Merged structured result & audit back into this thread (`thread.merge_back`).
+    /// Merged structured result & audit back into this thread (`thread.send({ include_output_from })`).
     MergedBack,
 }
 
@@ -394,8 +394,8 @@ impl PeerThreadRelation {
     }
 }
 
-/// First-class Peer Thread editorial dispatch (`thread.send`, reply, `thread.fork`,
-/// `thread.merge_back`): zero heavy card box at rest — uses a crisp `2 px` semantic leading
+/// First-class Peer Thread editorial dispatch (`thread.send`, reply, `thread.spawn` fork,
+/// merge-back): zero heavy card box at rest — uses a crisp `2 px` semantic leading
 /// rule directly on L1 `Surface`, revealing a whisper-soft ghost-card plate and `Split` pill
 /// strictly on hover.
 pub struct PeerThreadCard {
@@ -627,7 +627,7 @@ impl IntoView for PeerThreadCard {
     }
 }
 
-/// Ultra-quiet lineage transition row (`thread.migrate` / `thread.move` / `thread.handoff`).
+/// Ultra-quiet lineage transition row (`thread.rebind`).
 #[ui]
 pub fn thread_migration_notice(headline: impl Into<String>, detail: impl Into<String>) -> El {
     row()

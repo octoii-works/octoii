@@ -98,8 +98,8 @@ impl ReduceMotion {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TranscriptDensity {
-    #[default]
     Comfortable,
+    #[default]
     Compact,
 }
 
@@ -143,7 +143,7 @@ impl Default for ThemeSettings {
             content_font_size: 14,
             code_font_size: 12,
             reduce_motion: ReduceMotion::System,
-            density: TranscriptDensity::Comfortable,
+            density: TranscriptDensity::Compact,
             copy_on_select: false,
         }
     }
@@ -559,7 +559,7 @@ mod tests {
             assert_eq!(theme.radius_of(RadiusToken::Md), 6.0);
             assert_eq!(theme.radius_of(RadiusToken::Lg), 8.0);
             assert_eq!(theme.radius_of(RadiusToken::Xl), 14.0);
-            assert_eq!(theme.density(), Density::Default);
+            assert_eq!(theme.density(), Density::Compact);
             for token in [
                 MaterialToken::GlassThin,
                 MaterialToken::GlassRegular,
@@ -577,6 +577,7 @@ mod tests {
     #[test]
     fn defaults_and_window_material_match_spec() {
         let defaults = ThemeSettings::default();
+        assert_eq!(defaults.density, TranscriptDensity::Compact);
         assert!(!defaults.copy_on_select);
         assert!(!defaults.glass_panes);
         if cfg!(target_os = "macos") {
