@@ -480,6 +480,7 @@ pub struct TimelineMilestone {
     show_open_changes: bool,
     on_press: Option<PressHandler>,
     on_open_changes: Option<PressHandler>,
+    test_id: Option<String>,
 }
 
 impl TimelineMilestone {
@@ -527,7 +528,13 @@ impl TimelineMilestone {
             show_open_changes: false,
             on_press: None,
             on_open_changes: None,
+            test_id: None,
         }
+    }
+
+    pub fn test_id(mut self, id: impl Into<String>) -> Self {
+        self.test_id = Some(id.into());
+        self
     }
 
     pub fn expanded(mut self, expanded: bool) -> Self {
@@ -662,6 +669,10 @@ impl TimelineMilestone {
                 .on_press(move |w| on_press(w));
         } else {
             header = interactive_chrome(header);
+        }
+
+        if let Some(id) = self.test_id {
+            header = header.test_id(id);
         }
 
         let mut container = col().w(rel(1.0)).min_w(0.0).child(header);

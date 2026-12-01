@@ -358,8 +358,8 @@ fn question(
     let keyboard = approval.clone();
     let selected_ids = b.signal(std::collections::BTreeSet::<String>::new());
     let options_bar = (!options.is_empty()).then(|| {
-        let mut list = row().test_id("ask-options").wrap(FlexWrap::Wrap).gap(6.0);
-        for opt in options {
+        let mut list = col().test_id("ask-options").w(rel(1.0)).min_w(0.0).gap(4.0);
+        for (idx, opt) in options.iter().enumerate() {
             let opt_id = opt.id.clone();
             let opt_label = opt.label.clone();
             let opt_desc = opt.description.clone();
@@ -368,34 +368,83 @@ fn question(
                 .iter()
                 .map(|o| (o.id.clone(), o.label.clone()))
                 .collect();
-            let mut btn = button(opt_label.clone())
-                .sm()
-                .variant(ButtonVariant::Secondary)
-                .test_id(format!("ask-option-{opt_id}"))
-                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
-                .on_press(move |w| {
-                    let mut next = w.get(selected_ids);
-                    if multi_select {
-                        if !next.remove(&opt_id) {
+            let selected_check = opt_id.clone();
+            let badge_num = (idx + 1).to_string();
+            let row_btn = crate::design::motion::interactive_hand(
+                row()
+                    .w(rel(1.0))
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .align(AlignItems::Center)
+                    .rounded(10.0)
+                    .role(Role::Button)
+                    .focusable()
+                    .test_id(format!("ask-option-{opt_id}"))
+                    .style_with(move |r, style| {
+                        if r.with(selected_ids, |set| set.contains(&selected_check)) {
+                            style.bg(ColorToken::Accent.alpha(0.12))
+                        } else {
+                            style.bg(ColorToken::SurfaceHover.alpha(0.42))
+                        }
+                    })
+                    .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover))
+                    .child(
+                        row()
+                            .size(20.0)
+                            .shrink(0.0)
+                            .align(AlignItems::Center)
+                            .justify(JustifyContent::Center)
+                            .rounded(Radius::Full)
+                            .bg(ColorToken::Surface)
+                            .child(
+                                crate::design::stream::mono_meta(badge_num)
+                                    .text_color(ColorToken::TextMuted),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(opt_label.clone())
+                                    .text_sm()
+                                    .text_weight(500)
+                                    .text_color(ColorToken::Text),
+                            )
+                            .children(opt_desc.map(|desc| {
+                                text(desc)
+                                    .text_xs()
+                                    .text_color(ColorToken::TextMuted)
+                                    .text_wrap(TextWrap::Words)
+                            })),
+                    )
+                    .on_press(move |w| {
+                        if w.get(submitting) {
+                            return;
+                        }
+                        let mut next = w.get(selected_ids);
+                        if multi_select {
+                            if !next.remove(&opt_id) {
+                                next.insert(opt_id.clone());
+                            }
+                        } else {
+                            next.clear();
                             next.insert(opt_id.clone());
                         }
-                    } else {
-                        next.clear();
-                        next.insert(opt_id.clone());
-                    }
-                    let summary = all_options
-                        .iter()
-                        .filter(|(id, _)| next.contains(id))
-                        .map(|(_, label)| label.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    w.set(selected_ids, next);
-                    w.set(answer_sig, summary);
-                });
-            if let Some(desc) = opt_desc {
-                btn = btn.tooltip(desc);
-            }
-            list = list.child(btn);
+                        let summary = all_options
+                            .iter()
+                            .filter(|(id, _)| next.contains(id))
+                            .map(|(_, label)| label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        w.set(selected_ids, next);
+                        w.set(answer_sig, summary);
+                    }),
+            );
+            list = list.child(row_btn);
         }
         list
     });

@@ -464,18 +464,45 @@ fn diff_line(
             label
         }
     });
-    let body = diff_line_frame().child(
+    let leading_bar = match line.kind {
+        DiffLineKind::Added => el()
+            .w(2.0)
+            .h(rel(1.0))
+            .shrink(0.0)
+            .light(|s| s.bg(ColorToken::Success.alpha(0.65)))
+            .dark(|s| s.bg(ColorToken::Success.alpha(0.32)))
+            .a11y_hidden(),
+        DiffLineKind::Removed => el()
+            .w(2.0)
+            .h(rel(1.0))
+            .shrink(0.0)
+            .light(|s| s.bg(ColorToken::Danger.alpha(0.60)))
+            .dark(|s| s.bg(ColorToken::Danger.alpha(0.32)))
+            .a11y_hidden(),
+        _ => el().w(2.0).h(rel(1.0)).shrink(0.0).a11y_hidden(),
+    };
+    let sign_color = match line.kind {
+        DiffLineKind::Added => ColorToken::Success,
+        DiffLineKind::Removed => ColorToken::Danger,
+        _ => ColorToken::TextSubtle,
+    };
+    let body = diff_line_frame().child(leading_bar).child(
         diff_gutter().children(numbers).child(
             source_code(sign, theme)
                 .w(12)
                 .shrink(0.)
+                .text_color(sign_color)
                 .select_none()
                 .a11y_hidden(),
         ),
     );
     let body = match line.kind {
-        DiffLineKind::Added => body.bg(ColorToken::Success.alpha(0.12)),
-        DiffLineKind::Removed => body.bg(ColorToken::Danger.alpha(0.12)),
+        DiffLineKind::Added => body
+            .light(|s| s.bg(ColorToken::Success.alpha(0.145)))
+            .dark(|s| s.bg(ColorToken::Success.alpha(0.015))),
+        DiffLineKind::Removed => body
+            .light(|s| s.bg(ColorToken::Danger.alpha(0.125)))
+            .dark(|s| s.bg(ColorToken::Danger.alpha(0.015))),
         _ => body,
     };
     let source = source_code(painted, theme).text_color(ColorToken::Text);

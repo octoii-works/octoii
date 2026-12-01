@@ -16,9 +16,8 @@ use crate::{
         code::{source_language, source_lines},
         delegation::SubagentWorker,
         keyed_by,
-        stream::{DiffStat, LinearEntry, mono_meta},
         surfaces::FloatingSurface,
-        transcript::{StepDiffKind, StepDiffLine, StepInlineDiff},
+        transcript::{StepDiffKind, StepDiffLine, StepInlineDiff, TimelineMilestone},
     },
     views,
 };
@@ -88,24 +87,35 @@ pub(in crate::thread) fn work(
                     let t = thread_owned.clone();
                     let label = b.sample(summary_title);
                     let is_err = b.sample(failed);
-                    let entry = if is_err {
-                        LinearEntry::error(label)
-                    } else {
-                        LinearEntry::details(label, open)
-                    };
-                    entry
-                        .expandable(open, move |_| {
+                    let trigger_id = collapsed_id.clone();
+                    el().w(rel(1.0)).min_w(0.0).child(keyed_by(
+                        "work-collapsed-milestone",
+                        move |r| r.get(open),
+                        move |_, &is_open| {
                             let t = t.clone();
-                            col()
-                                .w(rel(1.0))
-                                .min_w(0.0)
-                                .gap(4.0)
-                                .child(each(calls_list, move |b, &index, call| {
-                                    call_entry(b, app, &t, seq, index, call)
-                                }))
-                        })
-                        .test_id(collapsed_id.clone())
-                        .build()
+                            let milestone = if is_err {
+                                TimelineMilestone::command_retried(label.clone(), "failed")
+                            } else {
+                                TimelineMilestone::explored(label.clone())
+                            };
+                            milestone
+                                .expanded(is_open)
+                                .on_press(move |w| w.update(open, |shown| *shown = !*shown))
+                                .body(
+                                    col()
+                                        .w(rel(1.0))
+                                        .min_w(0.0)
+                                        .pl(14.0)
+                                        .pt(4.0)
+                                        .gap(4.0)
+                                        .child(each(calls_list, move |b, &index, call| {
+                                            call_entry(b, app, &t, seq, index, call)
+                                        })),
+                                )
+                                .test_id(trigger_id.clone())
+                                .build()
+                        },
+                    ))
                 }
             },
         ))
@@ -130,16 +140,16 @@ fn call_entry(
 
     let open = super::super::viewport::anchored_disclosure(b);
     let panel = PanelState::from_context(b);
-    let (headline, summary, is_failed, is_write, duration_ms, file_diff) = b.read(|r| {
+    let (semantic, summary, is_failed, is_write, duration_ms, file_diff) = b.read(|r| {
         r.try_with(call, |c| {
-            let headline = call_title(c);
+            let semantic = semantic_milestone(c);
             let is_failed = call_failed(c);
             let summary = call_summary_line(c, is_failed);
             let is_write = is_write_tool(c.call());
             let duration_ms = c.duration_ms();
             let file_diff = c.file_diff().cloned();
             (
-                headline,
+                semantic,
                 summary,
                 is_failed,
                 is_write,
@@ -147,40 +157,172 @@ fn call_entry(
                 file_diff,
             )
         })
-        .unwrap_or_else(|| ("Tool".into(), None, false, false, None, None))
+        .unwrap_or_else(|| {
+            (
+                SemanticStep::Explored("Tool".into()),
+                None,
+                false,
+                false,
+                None,
+                None,
+            )
+        })
     });
 
     let detail_thread = thread.to_owned();
-    let mut entry = if is_failed {
-        LinearEntry::error(headline)
-    } else {
-        LinearEntry::tool(headline)
-    };
-    if let Some(summary) = summary {
-        entry = entry.summary(summary);
-    }
-    if file_diff.is_some() || duration_ms.is_some() {
-        let mut trailing = row().align(AlignItems::Center).gap(6.0);
-        if let Some(diff) = &file_diff {
-            trailing = trailing.child(DiffStat::new(diff.added, diff.removed).build());
+    let trigger_id = format!("call-{seq}-{index}-trigger");
+    el().w(rel(1.0)).min_w(0.0).child(keyed_by(
+        "call-milestone-row",
+        move |r| r.get(open),
+        move |b, &is_open| {
+            let detail_summary = match (&summary, duration_ms) {
+                (Some(s), Some(ms)) => format!("{s} · {}", format_duration(ms)),
+                (Some(s), None) => s.clone(),
+                (None, Some(ms)) => format_duration(ms),
+                (None, None) => String::new(),
+            };
+            let mut milestone = match (&semantic, &file_diff) {
+                (SemanticStep::Edited(path), Some(diff)) => {
+                    TimelineMilestone::edited(path.clone(), diff.added, diff.removed)
+                }
+                (SemanticStep::Edited(path), None) => {
+                    TimelineMilestone::explored(format!("Edited {path}"))
+                }
+                (SemanticStep::Command(cmd), _) if is_failed => TimelineMilestone::command_retried(
+                    cmd.clone(),
+                    if detail_summary.is_empty() {
+                        "failed".into()
+                    } else {
+                        detail_summary
+                    },
+                ),
+                (SemanticStep::Command(cmd), _) => {
+                    TimelineMilestone::command(cmd.clone(), detail_summary)
+                }
+                (SemanticStep::Explored(label), _) if is_failed => {
+                    TimelineMilestone::command_retried(
+                        label.clone(),
+                        if detail_summary.is_empty() {
+                            "failed".into()
+                        } else {
+                            detail_summary
+                        },
+                    )
+                }
+                (SemanticStep::Explored(label), _) => {
+                    if let Some(ms) = duration_ms {
+                        TimelineMilestone::explored(format!("{label} · {}", format_duration(ms)))
+                    } else {
+                        TimelineMilestone::explored(label.clone())
+                    }
+                }
+            };
+            if let Some(diff) = file_diff.clone() {
+                let diff_path = diff.path.clone();
+                milestone = milestone
+                    .expanded(is_open)
+                    .on_press(move |w| w.update(open, |shown| *shown = !*shown))
+                    .on_open_changes(move |w| open_changes(w, &app, panel, Some(diff_path.clone())))
+                    .body(step_inline_diff_view(app, panel, &diff, seq, index));
+            } else if is_write {
+                milestone = milestone
+                    .on_press(move |w| open_changes(w, &app, panel, None))
+                    .on_open_changes(move |w| open_changes(w, &app, panel, None));
+            } else {
+                milestone = milestone
+                    .expanded(is_open)
+                    .on_press(move |w| w.update(open, |shown| *shown = !*shown))
+                    .body(call_detail(b, app, &detail_thread, seq, index, call));
+            }
+            milestone.test_id(trigger_id.clone()).build()
+        },
+    ))
+}
+
+#[derive(Clone)]
+enum SemanticStep {
+    Edited(String),
+    Command(String),
+    Explored(String),
+}
+
+fn extract_js_string_field<'a>(code: &'a str, key: &str) -> Option<&'a str> {
+    for pattern in [
+        format!("\"{key}\":\""),
+        format!("\"{key}\": \""),
+        format!("{key}:'"),
+        format!("{key}: '"),
+        format!("{key}:\""),
+        format!("{key}: \""),
+    ] {
+        if let Some(start) = code.find(&pattern) {
+            let rest = &code[start + pattern.len()..];
+            let quote = pattern.chars().last().unwrap_or('"');
+            if let Some(end) = rest.find(quote) {
+                let value = rest[..end].trim();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
         }
-        if let Some(ms) = duration_ms {
-            trailing = trailing.child(mono_meta(format_duration(ms)));
+    }
+    None
+}
+
+fn semantic_milestone(call: &Call) -> SemanticStep {
+    let tool = call.call();
+    if let Some(path) = tool
+        .arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+    {
+        return match tool.name.as_str() {
+            "fs.write" | "fs.edit" | "write" | "edit" | "update" => {
+                SemanticStep::Edited(path.to_owned())
+            }
+            "fs.read" | "read" => SemanticStep::Explored(format!("Read {path}")),
+            other => SemanticStep::Explored(format!("{other} {path}")),
+        };
+    }
+    if let Some(cmd) = tool
+        .arguments
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+    {
+        let short: String = cmd.lines().next().unwrap_or(cmd).chars().take(60).collect();
+        return SemanticStep::Command(short);
+    }
+    if tool.name == "execute"
+        && let Some(code) = tool
+            .arguments
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+    {
+        if (code.contains("tools.fs.write") || code.contains("tools.fs.edit"))
+            && let Some(path) = extract_js_string_field(code, "path")
+        {
+            return SemanticStep::Edited(path.to_owned());
         }
-        entry = entry.trailing(trailing);
+        if code.contains("tools.fs.read")
+            && let Some(path) = extract_js_string_field(code, "path")
+        {
+            return SemanticStep::Explored(format!("Read {path}"));
+        }
+        if code.contains("tools.view.open")
+            && let Some(title) = extract_js_string_field(code, "title")
+        {
+            return SemanticStep::Explored(format!("Opened {title}"));
+        }
+        if code.contains("tools.shell.")
+            && let Some(cmd) = extract_js_string_field(code, "command")
+        {
+            return SemanticStep::Command(cmd.chars().take(60).collect());
+        }
+        if code.contains("tools.thread.ask") {
+            return SemanticStep::Explored("Asked a question".into());
+        }
     }
-    if let Some(diff) = file_diff {
-        entry = entry.expandable(open, move |_| {
-            step_inline_diff_view(app, panel, &diff, seq, index)
-        });
-    } else if is_write {
-        entry = entry.on_press(move |w| open_changes(w, &app, panel, None));
-    } else {
-        entry = entry.expandable(open, move |b| {
-            call_detail(b, app, &detail_thread, seq, index, call)
-        });
-    }
-    entry.test_id(format!("call-{seq}-{index}-trigger")).build()
+    SemanticStep::Explored(call_title(call))
 }
 
 fn format_duration(ms: u64) -> String {

@@ -302,25 +302,48 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
         .px_4()
         .pb(sp(4.0))
         .overflow_y(Overflow::Scroll)
-        .child(
+        .child(crate::design::gpu::apply_liquid_glass_overlay(
             col()
                 .w(rel(1.0))
-                .max_w(640.0)
+                .max_w(560.0)
+                .rounded(16.0)
+                .p(20.0)
+                .border(0.0)
                 .gap_4()
                 .child(
                     row()
                         .align(AlignItems::Center)
                         .gap_2()
-                        .child(icon(icons::SHIELD_CHECK.into()).size(20.0).a11y_hidden())
+                        .child(
+                            icon(icons::SHIELD_CHECK.into())
+                                .size(18.0)
+                                .text_color(ColorToken::Accent)
+                                .a11y_hidden(),
+                        )
                         .child(
                             text("Octoii Security")
                                 .role(Role::Heading)
-                                .text_lg()
-                                .text_weight(600)
-                                .grow(1.0),
+                                .text_base()
+                                .text_weight(600),
                         )
                         .child(
+                            row()
+                                .h(20.0)
+                                .px(7.0)
+                                .align(AlignItems::Center)
+                                .rounded(Radius::Full)
+                                .bg(ColorToken::SurfaceHover.alpha(0.7))
+                                .child(
+                                    text("Host Verified")
+                                        .text_xs()
+                                        .text_weight(500)
+                                        .text_color(ColorToken::TextMuted),
+                                ),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
                             button(if return_to.is_some() { "Fold" } else { "Close" })
+                                .sm()
                                 .ghost()
                                 .test_id("security-close")
                                 .autofocus()
@@ -330,7 +353,7 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
                         ),
                 )
                 .child(content),
-        )
+        ))
 }
 
 fn close_surface(w: &mut WriteCx<'_>, app: App, return_to: Option<&'static str>) {

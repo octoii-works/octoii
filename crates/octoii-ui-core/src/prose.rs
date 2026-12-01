@@ -68,20 +68,21 @@ pub fn view_kind_glyph(kind: ViewKind) -> icons::PhosphorIcon {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirectiveRef {
     View(String),
-    Page(String),
+    Artifact(String),
 }
 
 type DirectiveRenderer = fn(&mut BuildCx<'_>, App, &str, &DirectiveRef) -> El;
 
 pub fn strip_internal_directives(raw: &str) -> String {
-    if !raw.contains(":::view{") && !raw.contains(":::page{") {
+    if !raw.contains(":::view{") && !raw.contains(":::artifact{") {
         return raw.to_owned();
     }
     let mut out = String::with_capacity(raw.len());
     let mut in_directive = false;
     for line in raw.split_inclusive('\n') {
         let trimmed = line.trim();
-        if !in_directive && (trimmed.starts_with(":::view{") || trimmed.starts_with(":::page{")) {
+        if !in_directive && (trimmed.starts_with(":::view{") || trimmed.starts_with(":::artifact{"))
+        {
             in_directive = true;
             continue;
         }
@@ -379,15 +380,46 @@ impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for
     fn render_code_block(&self, b: &mut BuildCx<'_>, block: &RenderBlock) -> El {
         let app = self.app;
         let reference = block.clone();
+        let copy_ref = block.clone();
         let inner = default_code_block(b, block).style_with(move |r, style| {
             let line_height = r.get(app.appearance.prose_theme).code_line_height;
             style.line_height(LineHeight::Relative(line_height))
         });
+        let copy_btn = crate::design::primitives::IconAction::ghost(icons::COPY, "Copy code")
+            .size(22.0)
+            .icon_size(12.0)
+            .on_press(move |w| {
+                if let Some(code) = w.read(|r| {
+                    copy_ref.read(r).and_then(|ast| match &ast.kind {
+                        Kind::Code { text, .. } => Some(text.to_owned()),
+                        _ => None,
+                    })
+                }) {
+                    copy_to_clipboard(w, app, code);
+                }
+            })
+            .build()
+            .position(Position::Absolute)
+            .top(6.0)
+            .right(6.0)
+            .opacity(0.0)
+            .group_hover("prose-code-block", |s| s.opacity(1.0))
+            .focus_within(|s| s.opacity(1.0));
+        let wrapped = col()
+            .position(Position::Relative)
+            .group("prose-code-block")
+            .w(rel(1.0))
+            .min_w(0.0)
+            .rounded(10.0)
+            .overflow_x(Overflow::Hidden)
+            .overflow_y(Overflow::Hidden)
+            .child(inner)
+            .child(copy_btn);
         attach_context_menu(
             b,
             "code-block-context-menu",
             "Code block actions",
-            inner,
+            wrapped,
             move |w, items| {
                 let mut actions = selection_context_actions(app, items);
                 let code = w.read(|r| {
@@ -428,19 +460,9 @@ fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<DirectiveRef
     let Kind::Directive { name, attrs, .. } = &ast.kind else {
         return None;
     };
-    if name == "page" {
-        let mut ids = attrs
-            .iter()
-            .filter(|(k, _)| *k == "id")
-            .map(|(_, v)| v.as_str());
-        let id = ids.next()?;
-        if ids.next().is_some() || id.is_empty() {
-            return None;
-        }
-        return Some(DirectiveRef::Page(id.to_owned()));
-    }
     match CardRef::from_directive(name, attrs) {
         Some(CardRef::BlockView(id)) => Some(DirectiveRef::View(id)),
+        Some(CardRef::BlockArtifact(id)) => Some(DirectiveRef::Artifact(id)),
         _ => None,
     }
 }

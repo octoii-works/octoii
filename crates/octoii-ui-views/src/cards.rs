@@ -10,7 +10,7 @@ use octoii_ui_core::{
     App,
     design::{
         keyed_by,
-        primitives::{GhostTrigger, IconAction, Pill},
+        primitives::{GhostTrigger, IconAction},
         surfaces::FloatingSurface,
     },
     prose::{DirectiveRef, PeekTarget, view_kind_glyph},
@@ -75,7 +75,7 @@ pub fn inline_directive(
 ) -> El {
     match directive {
         DirectiveRef::View(id) => inline_view_card(b, app, thread, id),
-        DirectiveRef::Page(id) => inline_page_chip(b, app, thread, id),
+        DirectiveRef::Artifact(id) => inline_artifact_chip(b, app, thread, id),
     }
 }
 
@@ -112,11 +112,11 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
         .w(rel(1.0))
 }
 
-pub fn inline_page_chip(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
+pub fn inline_artifact_chip(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -> El {
     let panel = PanelState::from_context(b);
     let projection = b.row_signal(app.data.threads, thread.to_owned());
     let read_id = id.to_owned();
-    let meta = b.memo(move |r| {
+    let meta = b.read(|r| {
         r.try_with(projection, |thread| {
             CardMeta::new(thread.views.get(&read_id).map(AsRef::as_ref), &read_id)
         })
@@ -126,20 +126,22 @@ pub fn inline_page_chip(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
     let open_thread = thread.to_owned();
 
     row()
-        .test_id(format!("thread-page-chip-{id}"))
+        .test_id(format!("thread-artifact-chip-{id}"))
         .align(AlignItems::Center)
         .child(
-            Pill::chrome(bind(move |r| {
-                let meta = r.get(meta);
+            octoii_ui_core::design::transcript::artifact_document_chip(
+                meta.title,
                 if meta.subtitle.is_empty() {
-                    meta.title
+                    "Artifact".to_owned()
                 } else {
-                    format!("{} · {}", meta.title, meta.subtitle)
-                }
-            }))
-            .leading_icon(icons::FILE_TEXT)
-            .trailing_icon(icons::ARROW_UP_RIGHT)
-            .test_id(format!("thread-page-open-{id}"))
+                    meta.subtitle
+                },
+                None,
+                None,
+            )
+            .role(Role::Button)
+            .focusable()
+            .test_id(format!("thread-artifact-open-{id}"))
             .on_press(move |w| {
                 panel::open_view(w, &app, panel, &open_thread, &open_id);
             }),

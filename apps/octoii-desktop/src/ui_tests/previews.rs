@@ -369,7 +369,7 @@ async fn compact_changes_navigates_to_a_file_and_preserves_the_draft() {
         assert!(!ui.has("panel-diff-layout"));
         let theme = octoii_ui::theme::native_theme(ColorScheme::Light);
         let tint = octara::prelude::ColorToken::Success
-            .alpha(0.12)
+            .alpha(0.145)
             .resolve(&theme)
             .0;
         let tree = ui.driver.app().runtime().window(ui.window).unwrap().tree();
