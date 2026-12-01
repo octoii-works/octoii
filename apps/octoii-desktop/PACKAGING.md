@@ -1,9 +1,9 @@
 # Package Octoii on macOS
 
-Build the resident CLI first. Octara 0.1.8 packages the `octoii-desktop` binary for Apple Silicon and stages the resident CLI as an executable resource. The bundled app runs the same native hooks as the directly launched desktop for window state, draft carets, and reply selection.
+Build the resident CLI first. Octara 0.1.9 packages the `octoii-desktop` binary for Apple Silicon and stages the resident CLI as an executable resource. The bundled app runs the same native hooks as the directly launched desktop for window state, draft carets, and reply selection.
 
 ```sh
-cargo install --git ssh://git@github.com/devxiyang/octara.git --tag 0.1.8 --locked octara-cli
+cargo install --git ssh://git@github.com/devxiyang/octara.git --tag 0.1.9 --locked octara-cli
 cargo build --locked --release --target aarch64-apple-darwin -p octoii-cli --bin octoii
 install -m 755 target/aarch64-apple-darwin/release/octoii apps/octoii-desktop/bundle-assets/octoii
 octara bundle macos --locked --package octoii-desktop --out-dir target/octoii-package

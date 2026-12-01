@@ -53,22 +53,22 @@ octoii-e2ee = { version = "0.0.1", default-features = false }
 octoii-durable = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
-octara = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-kit = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-icons = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-host-native = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-inspect = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-headless = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8" }
-octara-markdown = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", features = ["highlight", "math", "media", "composer"] }
-octara-picker = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-webview = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-notifications = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-desktop-shell = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-network = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-secure-store = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-biometrics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-haptics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
-octara-devtools = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.8", default-features = false }
+octara = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-kit = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-icons = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-host-native = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-inspect = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-headless = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9" }
+octara-markdown = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", features = ["highlight", "math", "media", "composer"] }
+octara-picker = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-webview = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-notifications = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-desktop-shell = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-network = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-secure-store = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-biometrics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-haptics = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
+octara-devtools = { git = "ssh://git@github.com/devxiyang/octara.git", tag = "0.1.9", default-features = false }
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
