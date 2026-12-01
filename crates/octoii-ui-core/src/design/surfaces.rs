@@ -163,7 +163,7 @@ impl FloatingSurface {
             SurfaceRole::Block => concentric(col(), RadiusToken::Lg, self.padding_steps)
                 .bg(ColorToken::SurfaceElevated)
                 .border(0.0)
-                .shadow(Shadows::Token(ShadowToken::Xs)),
+                .shadow(Shadows::None),
             SurfaceRole::Overlay => {
                 apply_liquid_glass_overlay(concentric(col(), RadiusToken::Lg, self.padding_steps))
                     .border(0.0)

@@ -191,7 +191,7 @@ pub fn native_theme(scheme: ColorScheme) -> Theme {
 }
 
 const LIGHT_MATTE: ThemeTokenOverlay = matte_materials(rgb(0xF5F5F7));
-const DARK_MATTE: ThemeTokenOverlay = matte_materials(rgb(0x202022));
+const DARK_MATTE: ThemeTokenOverlay = matte_materials(rgb(0x1E1E21));
 
 const fn matte_materials(fallback: Color) -> ThemeTokenOverlay {
     let matte = MaterialStyle {
@@ -315,15 +315,15 @@ fn apply_palette(
             .color(
                 ColorToken::Surface,
                 if is_glass {
-                    rgb(0x161618).with_alpha(if glass_panes { 0.88 } else { 0.98 })
+                    rgb(0x18181A).with_alpha(if glass_panes { 0.88 } else { 0.98 })
                 } else {
-                    rgb(0x161618)
+                    rgb(0x18181A)
                 },
             )
-            .color(ColorToken::SurfaceElevated, rgb(0x202022))
-            .color(ColorToken::SurfaceHover, rgb(0x2B2B2E))
-            .color(ColorToken::SurfacePressed, rgb(0x3E3E42))
-            .color(ColorToken::SurfaceSelected, rgb(0x333336))
+            .color(ColorToken::SurfaceElevated, rgb(0x1E1E21))
+            .color(ColorToken::SurfaceHover, rgb(0x27272B))
+            .color(ColorToken::SurfacePressed, rgb(0x3C3C40))
+            .color(ColorToken::SurfaceSelected, rgb(0x313135))
             .color(ColorToken::Border, rgb(0xFFFFFF).with_alpha(0.028))
             .color(ColorToken::BorderSubtle, rgb(0xFFFFFF).with_alpha(0.014))
             .color(ColorToken::BorderStrong, rgb(0xFFFFFF).with_alpha(0.06))
@@ -468,11 +468,11 @@ mod tests {
         );
         assert_eq!(
             dark_glass.get(ColorToken::Surface),
-            rgb(0x161618).with_alpha(0.98)
+            rgb(0x18181A).with_alpha(0.98)
         );
-        assert_eq!(dark_glass.get(ColorToken::SurfaceElevated), rgb(0x202022));
-        assert_eq!(dark_glass.get(ColorToken::SurfaceHover), rgb(0x2B2B2E));
-        assert_eq!(dark_glass.get(ColorToken::SurfaceSelected), rgb(0x333336));
+        assert_eq!(dark_glass.get(ColorToken::SurfaceElevated), rgb(0x1E1E21));
+        assert_eq!(dark_glass.get(ColorToken::SurfaceHover), rgb(0x27272B));
+        assert_eq!(dark_glass.get(ColorToken::SurfaceSelected), rgb(0x313135));
         assert_eq!(dark_glass.get(ColorToken::Text), rgb(0xF2F2F4));
         assert_eq!(dark_glass.get(ColorToken::TextMuted), rgb(0x98989D));
         assert_eq!(dark_glass.get(ColorToken::TextSubtle), rgb(0x68686E));
@@ -490,7 +490,7 @@ mod tests {
         .theme(ColorScheme::Dark);
         assert_eq!(
             dark_glass_panes.get(ColorToken::Surface),
-            rgb(0x161618).with_alpha(0.88)
+            rgb(0x18181A).with_alpha(0.88)
         );
 
         let dark_classic = ThemeSettings {
@@ -500,8 +500,8 @@ mod tests {
         }
         .theme(ColorScheme::Dark);
         assert_eq!(dark_classic.get(ColorToken::Background), rgb(0x242426));
-        assert_eq!(dark_classic.get(ColorToken::Surface), rgb(0x161618));
-        assert_eq!(dark_classic.get(ColorToken::SurfaceElevated), rgb(0x202022));
+        assert_eq!(dark_classic.get(ColorToken::Surface), rgb(0x18181A));
+        assert_eq!(dark_classic.get(ColorToken::SurfaceElevated), rgb(0x1E1E21));
 
         let light_glass = ThemeSettings {
             interface_style: InterfaceStyle::Glass,

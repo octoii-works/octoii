@@ -171,3 +171,194 @@ pub fn apply_liquid_glass_pill(el: El) -> El {
         .dark(|s| s.bg(ColorToken::SurfaceElevated.alpha(0.48)))
         .backdrop_filter(liquid_glass_pill_filter())
 }
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const TEXT_SHIMMER_METAL: &str = r#"
+float4 octara_material(float2 uv, float4 params, float time) {
+    // params.rgb = host surface sRGB color; params.a = negative for animated (abs = dim),
+    // or positive [0..1] for deterministic static phase (for storybook captures).
+    float3 srgb = params.rgb;
+    float3 lo = srgb / 12.92f;
+    float3 hi = pow(max((srgb + 0.055f) / 1.055f, float3(0.0f)), float3(2.4f));
+    float3 surface = select(hi, lo, srgb <= 0.04045f);
+
+    float phase = params.a < 0.0f ? fract(time * 0.42f) : params.a;
+    float dim = params.a < 0.0f ? clamp(-params.a, 0.15f, 0.72f) : 0.58f;
+
+    // Subtle diagonal beam sweeps across the text:
+    // outside beam -> blends toward surface (muted); inside beam -> 0 alpha (crisp full ink).
+    float sweep_pos = mix(-0.22f, 1.22f, phase);
+    float diagonal_x = uv.x - (uv.y - 0.5f) * 0.06f;
+    float dist = (diagonal_x - sweep_pos) / 0.16f;
+    float beam = exp(-dist * dist);
+    float alpha = dim * (1.0f - beam);
+    return float4(surface, clamp(alpha, 0.0f, 0.65f));
+}
+"#;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const TEXT_SHIMMER_WGSL: &str = r#"
+fn octara_material(uv: vec2f, params: vec4f, time: f32) -> vec4f {
+    let srgb = params.rgb;
+    let lo = srgb / 12.92;
+    let hi = pow(max((srgb + 0.055) / 1.055, vec3f(0.0)), vec3f(2.4));
+    let surface = select(hi, lo, srgb <= vec3f(0.04045));
+
+    let phase = select(params.a, fract(time * 0.42), params.a < 0.0);
+    let dim = select(0.58, clamp(-params.a, 0.15, 0.72), params.a < 0.0);
+
+    let sweep_pos = mix(-0.22, 1.22, phase);
+    let diagonal_x = uv.x - (uv.y - 0.5) * 0.06;
+    let dist = (diagonal_x - sweep_pos) / 0.16;
+    let beam = exp(-dist * dist);
+    let alpha = dim * (1.0 - beam);
+    return vec4f(surface, clamp(alpha, 0.0, 0.65));
+}
+"#;
+
+/// Animated zero-halo GPU text shimmer shader.
+///
+/// Overlays the host surface color with a traveling zero-alpha window so text
+/// glyphs gleam smoothly without creating a bright box behind the text.
+pub fn text_shimmer_program(animated: bool) -> PaintProgram {
+    static ANIMATED: OnceLock<PaintProgram> = OnceLock::new();
+    static STATIC: OnceLock<PaintProgram> = OnceLock::new();
+    let slot = if animated { &ANIMATED } else { &STATIC };
+    slot.get_or_init(|| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let artifact = ShaderArtifact::Metal(TEXT_SHIMMER_METAL);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let artifact = ShaderArtifact::Wgsl(TEXT_SHIMMER_WGSL);
+        let material = ShaderMaterial::new(artifact);
+        PaintProgram::from(if animated {
+            material.animated()
+        } else {
+            material
+        })
+    })
+    .clone()
+}
+
+/// Zero-halo shimmer overlay for active working/thinking status text.
+///
+/// Pass `static_phase: None` for live animation (`dim = 0.44`), or `Some(0.0..=1.0)`
+/// for deterministic storybook / snapshot captures.
+#[ui]
+pub fn text_shimmer_overlay(surface_color: Color, static_phase: Option<f32>) -> El {
+    let [r, g, b, _] = surface_color.to_rgba8().to_u8_array();
+    let control = match static_phase {
+        Some(phase) => phase.clamp(0.0, 1.0),
+        None => -0.44,
+    };
+    el().position(Position::Absolute)
+        .inset(0.0)
+        .pointer_events_none()
+        .a11y_hidden()
+        .paint(
+            text_shimmer_program(static_phase.is_none()),
+            PaintInput::from([
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                control,
+            ]),
+        )
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const SPARKLINE_AREA_METAL: &str = r#"
+static float octoii_spark_curve(float x) {
+    // Smooth telemetry latency curve (normalized y in 0..1, 0 = top, 1 = bottom).
+    float trend = 0.56f - 0.26f * x;
+    float wave = 0.11f * sin(x * 11.5f + 0.4f) + 0.065f * cos(x * 23.0f - 0.8f);
+    return clamp(trend + wave, 0.14f, 0.86f);
+}
+
+float4 octara_material(float2 uv, float4 params, float time) {
+    (void)time;
+    float3 srgb = params.rgb;
+    float3 lo = srgb / 12.92f;
+    float3 hi = pow(max((srgb + 0.055f) / 1.055f, float3(0.0f)), float3(2.4f));
+    float3 accent = select(hi, lo, srgb <= 0.04045f);
+    float fill_strength = params.a;
+
+    float y_curve = octoii_spark_curve(uv.x);
+    float dy = (octoii_spark_curve(uv.x + 0.004f) - octoii_spark_curve(uv.x - 0.004f)) / 0.008f;
+    float perp_dist = abs(uv.y - y_curve) / sqrt(1.0f + dy * dy * 0.16f);
+
+    // Crisp anti-aliased 1.8 px equivalent stroke + soft vertical gradient area fill underneath.
+    float stroke = 1.0f - smoothstep(0.016f, 0.038f, perp_dist);
+    float under = smoothstep(y_curve - 0.01f, y_curve + 0.015f, uv.y);
+    float depth = clamp(1.0f - (uv.y - y_curve) / max(1.0f - y_curve, 0.08f), 0.0f, 1.0f);
+    float area = under * pow(depth, 1.8f) * fill_strength;
+
+    // Subtle terminal dot at x = 0.96 for Apple Stocks-style live reading anchor (aspect-corrected for ~10.5:1 chart).
+    float2 tip = float2(0.96f, octoii_spark_curve(0.96f));
+    float2 d_tip = (uv - tip) * float2(10.5f, 1.0f);
+    float dot_mask = 1.0f - smoothstep(0.055f, 0.085f, length(d_tip));
+
+    float alpha = clamp(max(max(stroke * 0.92f, area), dot_mask), 0.0f, 1.0f);
+    return float4(accent, alpha);
+}
+"#;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const SPARKLINE_AREA_WGSL: &str = r#"
+fn octoii_spark_curve(x: f32) -> f32 {
+    let trend = 0.56 - 0.26 * x;
+    let wave = 0.11 * sin(x * 11.5 + 0.4) + 0.065 * cos(x * 23.0 - 0.8);
+    return clamp(trend + wave, 0.14, 0.86);
+}
+
+fn octara_material(uv: vec2f, params: vec4f, _time: f32) -> vec4f {
+    let srgb = params.rgb;
+    let lo = srgb / 12.92;
+    let hi = pow(max((srgb + 0.055) / 1.055, vec3f(0.0)), vec3f(2.4));
+    let accent = select(hi, lo, srgb <= vec3f(0.04045));
+    let fill_strength = params.a;
+
+    let y_curve = octoii_spark_curve(uv.x);
+    let dy = (octoii_spark_curve(uv.x + 0.004) - octoii_spark_curve(uv.x - 0.004)) / 0.008;
+    let perp_dist = abs(uv.y - y_curve) / sqrt(1.0 + dy * dy * 0.16);
+    let stroke = 1.0 - smoothstep(0.016, 0.038, perp_dist);
+    let under = smoothstep(y_curve - 0.01, y_curve + 0.015, uv.y);
+    let depth = clamp(1.0 - (uv.y - y_curve) / max(1.0 - y_curve, 0.08), 0.0, 1.0);
+    let area = under * pow(depth, 1.8) * fill_strength;
+
+    let tip = vec2f(0.96, octoii_spark_curve(0.96));
+    let d_tip = (uv - tip) * vec2f(10.5, 1.0);
+    let dot_mask = 1.0 - smoothstep(0.055, 0.085, length(d_tip));
+
+    let alpha = clamp(max(max(stroke * 0.92, area), dot_mask), 0.0, 1.0);
+    return vec4f(accent, alpha);
+}
+"#;
+
+/// Single-pass anti-aliased GPU area sparkline for `:::view` Generative UI charts.
+pub fn sparkline_area_program() -> PaintProgram {
+    static PROGRAM: OnceLock<PaintProgram> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let artifact = ShaderArtifact::Metal(SPARKLINE_AREA_METAL);
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let artifact = ShaderArtifact::Wgsl(SPARKLINE_AREA_WGSL);
+            PaintProgram::from(ShaderMaterial::new(artifact))
+        })
+        .clone()
+}
+
+/// GPU area sparkline surface (`0` offscreen passes, Apple Stocks-style smooth curve + fade).
+#[ui]
+pub fn sparkline_area_chart(accent: Color, fill_strength: f32) -> El {
+    let [r, g, b, _] = accent.to_rgba8().to_u8_array();
+    el().w(rel(1.0)).h(64.0).rounded_md().paint(
+        sparkline_area_program(),
+        PaintInput::from([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            fill_strength.clamp(0.0, 0.5),
+        ]),
+    )
+}

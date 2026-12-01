@@ -1,6 +1,8 @@
 //! Zero-line Glass design system: tokens, motion, 5 scaffolds, and 24 orthogonal components.
 
+pub mod action_dock;
 pub mod code;
+pub mod delegation;
 pub mod feedback;
 pub mod gpu;
 pub mod inputs;
@@ -12,6 +14,7 @@ pub mod scaffolds;
 pub mod stream;
 pub mod surfaces;
 pub mod tokens;
+pub mod transcript;
 pub mod workbench;
 
 use octara::prelude::*;
