@@ -327,6 +327,7 @@ async fn capture_workbench_screens() {
         ui.press("panel-new-tab");
         ui.press("panel-open-files");
         ui.wait_for_node("panel-files").await;
+        ui.wait_for_node("panel-file-tree").await;
         ui.capture_png(&out_dir.join("m4b-right-panel-files-dark.png"));
         ui.press("panel-tab-changes");
         ui.wait_for(
@@ -352,6 +353,10 @@ async fn capture_workbench_screens() {
         )
         .await;
         ui.capture_png(&out_dir.join("m4b-right-panel-changes-dark.png"));
+        ui.press("panel-new-tab");
+        ui.press("panel-open-terminals");
+        ui.wait_for_node("panel-terminals").await;
+        ui.capture_png(&out_dir.join("m4b-right-panel-terminal-dark.png"));
         ui.press("thread-panel-toggle");
 
         ui.press(&sidebar_id(&ask_thread));
@@ -446,6 +451,21 @@ async fn capture_workbench_screens() {
         light_ui.wait_for_node("turn-change-summary").await;
         light_ui.wait_for_node("composer-diff").await;
         light_ui.capture_png(&out_dir.join("m4b-thread-light.png"));
+        light_ui.press("composer-diff");
+        light_ui.wait_for_node("panel-diff-line-unified-1").await;
+        light_ui.capture_png(&out_dir.join("m4b-right-panel-changes-light.png"));
+        light_ui.press("panel-new-tab");
+        light_ui.press("panel-open-files");
+        light_ui.wait_for_node("panel-files").await;
+        light_ui.wait_for_node("panel-file-tree").await;
+        light_ui.capture_png(&out_dir.join("m4b-right-panel-files-light.png"));
+        light_ui.press("thread-panel-toggle");
+        light_ui.press("sidebar-settings");
+        light_ui
+            .wait_for_node("appearance-mode-option-system")
+            .await;
+        light_ui.capture_png(&out_dir.join("m4b-settings-light.png"));
+        light_ui.press("settings-close");
         light_ui.close();
 
         let mut mobile_ui =

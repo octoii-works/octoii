@@ -414,7 +414,7 @@ pub(super) fn threads(
             }
         })
         .test_id("sidebar-empty")
-        .px(8.0)
+        .px_2()
         .py(7.0),
     });
     (list, activity)
@@ -438,7 +438,7 @@ fn thread_viewport(
     col()
         .compiled_style(&VIEWPORT_STYLE)
         .test_id(VIEWPORT)
-        .px(6.0)
+        .px(sp(1.5))
         .contain_strict()
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Y,
@@ -453,8 +453,7 @@ fn section_heading(section: Section) -> El {
         .test_id(RowKey::Section(section).test_id())
         .h(SECTION_HEIGHT)
         .align(AlignItems::Center)
-        .pl(26.0)
-        .pr(8.0)
+        .px_2()
         .role(Role::Heading)
         .label(section.label())
         .child(quiet_text(section.label()).text_weight(550))

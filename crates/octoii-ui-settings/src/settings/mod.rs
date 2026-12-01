@@ -16,8 +16,7 @@ use octoii_ui_core::{
     design::{
         controls::{frameless_input, setting_list},
         navigation::HistoryDirection,
-        tokens::{SETTINGS_NAV_WIDTH, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_7},
-        workbench::HAIRLINE,
+        tokens::{HAIRLINE, SETTINGS_NAV_WIDTH},
     },
 };
 
@@ -288,7 +287,7 @@ fn settings_frame(state: DialogState, viewport: ReadSignal<WindowViewport>, body
         .bg(ColorToken::Background)
         .border(1.0)
         .border_color(HAIRLINE)
-        .rounded(8.0)
+        .rounded_lg()
         .test_id("settings")
         .min_w(0.0)
         .min_h(0.0)
@@ -331,8 +330,8 @@ fn navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>) -> El 
         .shrink(0.0)
         .min_w(0.0)
         .min_h(0.0)
-        .p(SPACE_3)
-        .gap(SPACE_2)
+        .p_3()
+        .gap_2()
         .style_with(move |r, style| {
             if r.get(compact) {
                 style.w(rel(1.0)).border_b(1.0).border_color(HAIRLINE)
@@ -373,10 +372,16 @@ fn section_navigation(b: &mut BuildCx<'_>, session: Session, compact: Memo<bool>
         .test_id("settings-sections")
         .label("Settings categories")
         .child(View::fragment(SECTIONS.iter().map(|spec| {
-            list_item(row().align(AlignItems::Center).gap_2().child((
-                icon(spec.icon.into()).size(14.0).a11y_hidden(),
-                text(spec.label),
-            )))
+            list_item(
+                row().align(AlignItems::Center).gap_2().child((
+                    icon(spec.icon.into()).size(14.0).a11y_hidden(),
+                    text(spec.label)
+                        .text_sm()
+                        .max_lines(1)
+                        .text_wrap(TextWrap::None)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )),
+            )
             .test_id(spec.id)
             .selected(move |r: &mut ReadCx<'_>| {
                 session.nav.current(r) == SettingsRoute::Page(spec.section)
@@ -483,7 +488,7 @@ fn page_body(
             .focusable()
             .tab_index(-1)
             .min_w(0.0)
-            .rounded(5.0)
+            .rounded_md()
             .bg(move |r: &mut ReadCx<'_>| -> Fill {
                 let hit = session
                     .preview(r, section)
@@ -513,12 +518,12 @@ fn page_body(
             session.travel(w, HistoryDirection::Back)
         })
         .min_w(0.0)
-        .gap(SPACE_4)
+        .gap_4()
         .style_with(move |r, style| {
             if r.get(compact) {
-                style.p(SPACE_4)
+                style.p_4().pb(sp(6.0))
             } else {
-                style.px(SPACE_7).py(SPACE_5)
+                style.px(sp(7.0)).pt(sp(5.0)).pb(sp(6.0))
             }
         })
         .child(text(spec.label).role(Role::Heading).level(2).text_lg())

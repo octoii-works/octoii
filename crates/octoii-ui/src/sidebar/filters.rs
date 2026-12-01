@@ -10,8 +10,8 @@ use crate::{
     design::{
         controls::nav_row,
         keyed_by,
-        tokens::SPACE_3,
-        workbench::{HAIRLINE, telemetry, workspace_color},
+        popups::style_popover_panel,
+        workbench::{telemetry, workspace_color},
     },
 };
 
@@ -113,8 +113,8 @@ pub(super) fn strip(
                 .h(STRIP_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .pl(SPACE_3)
-                .pr(SPACE_3)
+                .pl(sp(3.5))
+                .pr(sp(3.5))
                 .gap(2.0)
                 .align(AlignItems::Center)
                 .child(show(any_projects, move |b| {
@@ -132,16 +132,16 @@ pub(super) fn strip(
                     })
                     .sm()
                     .ghost()
-                    .style_label(|style| style.text_size(11.0))
+                    .style_label(|style| style.text_xs())
                     .build()
                     .test_id("sidebar-active-filter")
                     .h(STRIP_HEIGHT)
                     .min_h(0.0)
-                    .px(5.0)
+                    .px(sp(1.5))
                     .shrink(0.0)
                     .selected(state.active)
                     .when(State::SELECTED, |style| {
-                        style.bg(ColorToken::Text.alpha(0.045))
+                        style.bg(ColorToken::SurfaceSelected)
                     })
                     .on_press(move |w| w.update(state.active, |active| *active = !*active))
                 }))
@@ -189,14 +189,7 @@ fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal
                 .width(196.0)
                 .max_height(260.0),
         )
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
+        .style_panel(style_popover_panel)
         .trigger(
             button("")
                 .sm()
@@ -290,7 +283,7 @@ pub(super) fn project_caption(
     row()
         .min_w(0.0)
         .align(AlignItems::Center)
-        .gap(3.0)
+        .gap(sp(1.5))
         .child(keyed_by(
             "sidebar-workspace-marker",
             move |r| {
@@ -314,13 +307,17 @@ pub(super) fn project_caption(
                             }
                         }));
                 } else if let Some(color) = color {
-                    badge = badge.child(el().size(6.0).rounded(3.0).bg(workspace_color(*color)));
+                    badge = badge.child(
+                        el().size(6.0)
+                            .rounded(Radius::Full)
+                            .bg(workspace_color(*color)),
+                    );
                 }
                 badge
             },
         ))
         .child(
-            name.text_size(11.0)
+            name.text_xs()
                 .min_w(0.0)
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis),

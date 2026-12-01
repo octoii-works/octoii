@@ -16,7 +16,7 @@ use crate::{
     App,
     bridge::thread_title_text,
     design::{
-        tokens::{CONTROL_SM, HEADER_HEIGHT, SPACE_1, SPACE_2, SPACE_3},
+        tokens::{COMPOSER_BG, CONTROL_SM, HEADER_HEIGHT},
         workbench::ActionGlyph,
     },
 };
@@ -143,17 +143,17 @@ fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
             let left = if chrome.left > 0.0 {
-                chrome.left + SPACE_2
+                chrome.left + 8.0
             } else {
-                SPACE_3
+                14.0
             };
             style
                 .h(HEADER_HEIGHT.max(chrome.bottom))
                 .pl(left)
-                .pr(chrome.right + SPACE_2)
+                .pr((chrome.right + 8.0).max(14.0))
         })
         .align(AlignItems::Center)
-        .gap(SPACE_1)
+        .gap_1()
         .child(
             icon_button(ActionGlyph::Sidebar.icon())
                 .label("Hide sidebar")
@@ -186,12 +186,12 @@ fn search(b: &mut BuildCx<'_>, query: Signal<String>) -> El {
         .build(b)
         .test_id("sidebar-toolbar")
         .border(0.0)
-        .bg(Color::TRANSPARENT)
-        .rounded(RadiusToken::Sm)
-        .px(SPACE_1)
-        .focus_within(|style| style.bg(ColorToken::Text.alpha(0.04)).ring(0.0))
-        .mx(SPACE_2)
-        .my(SPACE_1)
+        .bg(COMPOSER_BG)
+        .rounded_md()
+        .px_2()
+        .focus_within(|style| style.bg(ColorToken::SurfaceElevated).ring(0.0))
+        .mx(sp(3.5))
+        .my(sp(1.0))
         .min_w(0.0)
         .shrink(0.0)
 }
@@ -203,7 +203,7 @@ fn thread_title(thread: Option<&ThreadSummary>) -> String {
 fn dot(token: ColorToken) -> El {
     el().size(6.0)
         .shrink(0.0)
-        .rounded(3.0)
+        .rounded(Radius::Full)
         .bg(token)
         .a11y_hidden()
 }

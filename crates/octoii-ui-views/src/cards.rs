@@ -13,7 +13,6 @@ use octoii_ui_core::{
         disclosure::disclosure_branch,
         keyed_by,
         surface::{hairline_divider, popover_frame},
-        tokens::{SPACE_1, SPACE_2},
     },
     prose::{PeekTarget, view_kind_glyph},
 };
@@ -107,17 +106,8 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
         .child(
             row()
                 .min_w(0.0)
-                .gap(SPACE_1)
+                .gap_1()
                 .align(AlignItems::Center)
-                .child(
-                    el().w(1.5)
-                        .align_self(AlignItems::Stretch)
-                        .my(5.0)
-                        .shrink(0.0)
-                        .rounded(1.0)
-                        .bg(ColorToken::Border.alpha(0.65))
-                        .a11y_hidden(),
-                )
                 .child(keyed_by(
                     "view-card-header",
                     move |r| r.get(header),
@@ -127,7 +117,7 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                             .min_w(0.0)
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
-                            .text_size(13.0)
+                            .text_sm()
                             .text_weight(500);
                         let subtitle = (!header.subtitle.is_empty()).then(|| {
                             text(&header.subtitle)
@@ -135,7 +125,7 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                                 .min_w(0.0)
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis)
-                                .text_size(12.0)
+                                .text_xs()
                                 .text_color(ColorToken::TextMuted)
                         });
                         disclosure.button(
@@ -144,7 +134,7 @@ pub fn inline_view_card(b: &mut BuildCx<'_>, app: App, thread: &str, id: &str) -
                                     .w(rel(1.0))
                                     .min_w(0.0)
                                     .align(AlignItems::Center)
-                                    .gap(SPACE_2)
+                                    .gap_2()
                                     .child(icon(glyph.into()).size(14.0).shrink(0.0).a11y_hidden())
                                     .child(title)
                                     .children(subtitle)
@@ -208,7 +198,7 @@ pub fn panel_action(
     button(caption)
         .sm()
         .ghost()
-        .style_content(|style| style.gap(SPACE_1))
+        .style_content(|style| style.gap_1())
         .style_label(|style| style.max_lines(1).text_overflow(TextOverflow::Ellipsis))
         .trailing(icon(icons::ARROW_UP_RIGHT.into()).size(12.0).shrink(0.0))
         .test_id(id.into())
@@ -271,15 +261,15 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                         .align(AlignItems::Center)
                         .shrink(0.0)
                         .min_w(0.0)
-                        .px(SPACE_2)
-                        .gap(SPACE_1)
+                        .px_2()
+                        .gap_1()
                         .child(
                             title
                                 .min_w(0.0)
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis)
                                 .grow(1.0)
-                                .text_size(12.5)
+                                .text_xs()
                                 .text_weight(500),
                         )
                         .child(panel_action(
@@ -299,7 +289,7 @@ pub fn inline_peek(b: &BuildCx<'_>, app: App, thread: &str) -> View {
                         ),
                 )
                 .child(hairline_divider())
-                .child(preview_body(preview).p(SPACE_2))
+                .child(preview_body(preview).p_2())
         },
     )
 }
@@ -370,7 +360,7 @@ pub fn reference_chip(
             col()
                 .w(320.0)
                 .max_w(rel(1.0))
-                .gap(SPACE_2)
+                .gap_2()
                 .child(preview_body(reference_preview(b, app, &thread, &reference)).max_h(200.0))
                 .child(
                     panel_action("Open in panel", panel_id, move |w| {

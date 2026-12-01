@@ -7,12 +7,12 @@ use std::sync::{
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{icon_button, separator, text_field};
+use octara_kit::{icon_button, text_field};
 use octara_webview::{
     NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProfile,
     WebViewProps, WebViewSandboxPolicy,
 };
-use octoii_ui_core::{App, design::workbench::HAIRLINE};
+use octoii_ui_core::App;
 
 use super::{ViewOwner, quiet, status};
 use crate::panel::{PanelState, TabKey, close_tab};
@@ -265,7 +265,7 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                     .label("Web address")
                     .placeholder("Enter an address")
                     .text_family(FontFamilyToken::Mono)
-                    .text_size(12.0)
+                    .text_xs()
                     .grow(1.)
                     .min_w(0)
                     .submit_on_enter()
@@ -290,10 +290,10 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                     .build()
                     .border(0.0)
                     .bg(Color::TRANSPARENT)
-                    .rounded(6.0)
+                    .rounded_md()
                     .when(State::FOCUS_WITHIN, |style| {
                         style
-                            .bg(ColorToken::Text.alpha(0.05))
+                            .bg(ColorToken::SurfaceSelected)
                             .ring(1.0)
                             .ring_color(ColorToken::Focus.alpha(0.45))
                     }),
@@ -308,7 +308,6 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                     }),
             )),
         )
-        .child(separator().bg(HAIRLINE))
         .child(browser_error(validation, "panel-browser-error"))
         .child(browser_error(state.failure, "panel-browser-load-error"))
         .child(show(
@@ -348,7 +347,6 @@ pub(super) fn preview_page(b: &mut BuildCx<'_>, owner: ViewOwner, document: &str
         .min_w(0)
         .min_h(0)
         .child(navigation_row().child((quiet("HTML preview").grow(1.0), close_button(&owner))))
-        .child(separator().bg(HAIRLINE))
         .child(html_preview(b, owner.app, document).min_h(0))
 }
 
@@ -361,7 +359,7 @@ fn navigation_row() -> El {
         .min_w(0)
         .items_center()
         .gap_1()
-        .px_1()
+        .px_4()
 }
 
 fn close_button(owner: &ViewOwner) -> El {
@@ -378,7 +376,7 @@ pub(super) fn browser_inline(url: &str, title: Option<&str>) -> El {
         .test_id("inline-browser")
         .min_w(0)
         .gap(3)
-        .p(8)
+        .p_2()
         .children(
             page_title(title, url)
                 .filter(|title| *title != url)

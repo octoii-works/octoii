@@ -244,7 +244,7 @@ fn terminal_output(
                     r.try_with(row, |line| line.text().to_owned())
                         .unwrap_or_default()
                 }))
-                .px(12)
+                .px_4()
                 .text_size(12.5)
                 .min_h(TERMINAL_ROW_HEIGHT)
                 .test_id(format!("{id}-line-{index}"))

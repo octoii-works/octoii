@@ -24,7 +24,6 @@ use crate::{
         code::{CodeTone, tool_payload_card},
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
-        tokens::{SPACE_1, SPACE_2},
         workbench::{StatusGlyph, telemetry},
     },
 };
@@ -406,7 +405,7 @@ pub(super) fn work(
                             col()
                                 .w(rel(1.0))
                                 .min_w(0.0)
-                                .gap(SPACE_1)
+                                .gap_1()
                                 .child(each(calls, move |b, &seq, call| {
                                     call_line(b, app, &thread, seq, call)
                                 }))
@@ -767,9 +766,9 @@ pub(super) fn subagent_status_row(app: App, test_id: String, info: &SubagentRow)
         .w(rel(1.0))
         .min_w(0.0)
         .min_h(26.0)
-        .px(SPACE_2)
-        .rounded(6.0)
-        .gap(SPACE_2)
+        .px_2()
+        .rounded_md()
+        .gap_2()
         .align(AlignItems::Center)
         .child(
             telemetry(label)
@@ -777,22 +776,18 @@ pub(super) fn subagent_status_row(app: App, test_id: String, info: &SubagentRow)
                 .grow(1.0)
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis)
-                .text_size(12.0)
+                .text_xs()
                 .text_color(ColorToken::TextMuted),
         )
         .child(
             telemetry(status_label)
                 .shrink(0.0)
-                .text_size(11.5)
+                .text_xs()
                 .text_color(status_tone),
         )
         .child(show(
             move |_| target.is_some(),
-            |_| {
-                telemetry("↗")
-                    .text_size(11.5)
-                    .text_color(ColorToken::TextMuted)
-            },
+            |_| telemetry("↗").text_xs().text_color(ColorToken::TextMuted),
         ));
     if let Some(child_id) = info.id.clone() {
         button("")
@@ -840,7 +835,7 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
     col()
         .w(rel(1.0))
         .min_w(0.0)
-        .gap(SPACE_2)
+        .gap_2()
         .child(tool_payload_card(
             b,
             app,
@@ -906,7 +901,7 @@ fn call_detail(b: &mut BuildCx<'_>, app: App, thread: &str, seq: u64, call: RowS
                         Some(view) => col()
                             .w(rel(1.0))
                             .min_w(0.0)
-                            .gap(SPACE_2)
+                            .gap_2()
                             .child(card)
                             .child(non_scene_view(app, &result_thread, view)),
                         None => card,
@@ -997,7 +992,7 @@ fn work_icon(glyph: icons::LucideIcon, tone: ColorToken) -> El {
     icon(glyph.into())
         .w(14.0)
         .h(13.0)
-        .me(SPACE_2)
+        .me(sp(2.0))
         .shrink(0.0)
         .text_color(tone)
         .a11y_hidden()
@@ -1011,7 +1006,7 @@ fn work_header(leading: impl IntoView, caption: impl IntoText) -> impl IntoView 
         .align(AlignItems::Center)
         .max_lines(1)
         .text_overflow(TextOverflow::Ellipsis)
-        .text_size(12.5)
+        .text_xs()
         .text_color(ColorToken::TextMuted);
     (leading, caption)
 }

@@ -23,7 +23,6 @@ use octoii_ui_core::{
         controls::{compact_setting_row, frameless_input, setting_row},
         popups::{choice_details, style_combobox_popover, style_select_popover},
         surface::section_heading,
-        tokens::{SPACE_2, SPACE_3, SPACE_4},
         workbench::{telemetry, workspace_color},
     },
     security::SecurityRequest,
@@ -37,14 +36,14 @@ fn secondary_action(label: &'static str, click: impl Fn(&mut WriteCx<'_>) + 'sta
         .ghost()
         .on_press(click)
         .build()
-        .bg(ColorToken::Text.alpha(0.04))
-        .hover(|style| style.bg(ColorToken::Text.alpha(0.08)))
+        .bg(ColorToken::Surface)
+        .hover(|style| style.bg(ColorToken::SurfaceHover))
 }
 
 pub(super) fn provider_diagnostics(app: App) -> El {
     col()
-        .gap(SPACE_2)
-        .py(SPACE_2)
+        .gap_2()
+        .py_2()
         .child(section_heading("Provider diagnostics"))
         .child(
             text(bind(move |r| {
@@ -54,14 +53,14 @@ pub(super) fn provider_diagnostics(app: App) -> El {
                     "Using the local runtime"
                 }
             }))
-            .text_size(13.0)
+            .text_sm()
             .text_color(ColorToken::TextMuted),
         )
         .child(
             telemetry(bind(move |r| {
                 format!("{} bundled models", r.with(app.composer.models, Vec::len))
             }))
-            .text_size(12.0)
+            .text_xs()
             .text_color(ColorToken::TextMuted),
         )
 }
@@ -96,12 +95,12 @@ pub(super) fn credentials(b: &mut BuildCx<'_>, app: App) -> El {
         })
     });
     col()
-        .gap(SPACE_2)
-        .py(SPACE_2)
+        .gap_2()
+        .py_2()
         .child(section_heading("Credentials"))
         .child(each(names, move |_, _, row| {
             text(bind(move |r| r.try_get(row).unwrap_or_default()))
-                .text_size(13.0)
+                .text_sm()
                 .text_color(ColorToken::TextMuted)
         }))
         .child(
@@ -176,7 +175,7 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
         })
     });
     col()
-        .gap(SPACE_3)
+        .gap_3()
         .child(
             style_combobox_popover(
                 combobox(ComboboxState::new(b, hosts, selection))
@@ -196,7 +195,7 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
                     .child(section_heading("System Default"))
                     .child(
                         text("CLI login managed on this host")
-                            .text_size(13.0)
+                            .text_sm()
                             .text_color(ColorToken::TextMuted),
                     )
             },
@@ -205,14 +204,14 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
             move |r| r.len(list) == 0,
             |_| {
                 text("No registered Harness accounts")
-                    .text_size(13.0)
+                    .text_sm()
                     .text_color(ColorToken::TextMuted)
             },
         ))
         .child(each(list, move |_, _, entry| {
             col()
                 .gap(2.0)
-                .pt(SPACE_2)
+                .pt(sp(2.0))
                 .child(
                     text(bind(move |r| {
                         r.try_with(entry, |account| account.name.clone())
@@ -225,7 +224,7 @@ pub(super) fn accounts(b: &mut BuildCx<'_>, app: App) -> El {
                         r.try_with(entry, |account| account.identity.driver.as_str())
                             .unwrap_or_default()
                     }))
-                    .text_size(12.0)
+                    .text_xs()
                     .text_color(ColorToken::TextMuted),
                 )
         }))
@@ -340,7 +339,7 @@ pub(super) fn workspace_markers(
         )),
     );
     col()
-        .gap(SPACE_2)
+        .gap_2()
         .child(section_heading(setting.name))
         .child(show(
             move |r| r.with(target, Option::is_none),
@@ -358,7 +357,7 @@ pub(super) fn workspace_markers(
                 .build(b)
                 .disabled(move |r: &mut ReadCx<'_>| r.get(changed) || r.get(saving));
                 form.root(col())
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(picker)
                     .child(
                         form_field(form)
@@ -373,7 +372,7 @@ pub(super) fn workspace_markers(
                     )
                     .child(marker_color_picker(b, draft).disabled_when(saving))
                     .child(
-                        row().gap(SPACE_2).child((
+                        row().gap_2().child((
                             form_submit(form)
                                 .content(text("Save marker"))
                                 .test_id("workspace-marker-save")
@@ -462,10 +461,10 @@ fn marker_color_picker(b: &mut BuildCx<'_>, draft: Signal<MarkerDraft>) -> El {
             .render(|_, label, _| {
                 row()
                     .align(AlignItems::Center)
-                    .gap(SPACE_2)
+                    .gap_2()
                     .children(marker_color(label).map(|color| {
                         el().size(12)
-                            .rounded(RadiusToken::Sm)
+                            .rounded_sm()
                             .bg(workspace_color(color))
                             .a11y_hidden()
                     }))
@@ -536,7 +535,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
             .collect()
     });
     col()
-        .gap(SPACE_3)
+        .gap_3()
         .child(each(list, move |_, _, entry| {
             text(bind(move |r| {
                 let local = app.local_device(r);
@@ -548,16 +547,16 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
                 })
                 .unwrap_or_default()
             }))
-            .text_size(13.0)
+            .text_sm()
             .text_color(ColorToken::TextMuted)
         }))
         .child(
             path_form
                 .root(col())
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     row()
-                        .gap(SPACE_2)
+                        .gap_2()
                         .align(AlignItems::End)
                         .child(
                             form_field(path_form)
@@ -572,7 +571,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
                 )
                 .child(
                     row()
-                        .gap(SPACE_2)
+                        .gap_2()
                         .align(AlignItems::Center)
                         .child(
                             form_submit(path_form)
@@ -601,7 +600,7 @@ pub(super) fn workspaces(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El
             },
             move |_| {
                 col()
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(
                         text_area(direct.into())
                             .rows(1, 3)
@@ -739,12 +738,12 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
         })
     });
     col()
-        .gap(SPACE_3)
+        .gap_3()
         .child(section_heading("Paired devices"))
         .child(each(devices, move |b, _, entry| {
             let device = b.memo(move |r| r.try_get(entry));
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .align(AlignItems::Center)
                 .min_w(0.0)
                 .child(
@@ -755,7 +754,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
                     }))
                     .grow(1.0)
                     .min_w(0.0)
-                    .text_size(13.0)
+                    .text_sm()
                     .text_color(ColorToken::TextMuted),
                 )
                 .child(show(
@@ -765,7 +764,7 @@ pub(super) fn devices(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
                     },
                     move |_| {
                         row()
-                            .gap(SPACE_2)
+                            .gap_2()
                             .child(secondary_action("Sync", move |w| {
                                 if let Some(device) = w.get(device) {
                                     let runtime = app.runtime(w);
@@ -840,7 +839,7 @@ fn enrollment_form(b: &mut BuildCx<'_>, app: App, guard: Option<LeaveGuard>) -> 
         });
     }
     form.root(col())
-        .gap(SPACE_2)
+        .gap_2()
         .child(
             form_field(form)
                 .test_id(REQUEST_ID)
@@ -855,7 +854,7 @@ fn enrollment_form(b: &mut BuildCx<'_>, app: App, guard: Option<LeaveGuard>) -> 
         )
         .child(
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     form_submit(form)
                         .content(text("Add device"))
@@ -941,7 +940,7 @@ pub(super) fn launch_at_login(b: &mut BuildCx<'_>, app: App, setting: &Setting) 
 
 pub(super) fn daemon(app: App) -> El {
     col()
-        .gap(SPACE_3)
+        .gap_3()
         .child(section_heading("Background service"))
         .child(
             telemetry(bind(move |r| {
@@ -950,7 +949,7 @@ pub(super) fn daemon(app: App) -> El {
                     |status| format!("Daemon PID {}", status.pid),
                 )
             }))
-            .text_size(14.0),
+            .text_sm(),
         )
         .child(show(
             move |r| r.get(app.status.launch_agent).is_some(),
@@ -962,14 +961,14 @@ pub(super) fn daemon(app: App) -> El {
                         "LaunchAgent available"
                     }
                 }))
-                .text_size(13.0)
+                .text_sm()
                 .text_color(ColorToken::TextMuted)
             },
         ))
         .child(
             row()
                 .wrap(FlexWrap::Wrap)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(secondary_action("Sync now", move |w| app.sync(w)))
                 .child(show(
                     move |r| r.get(app.status.launch_agent).is_some(),
@@ -1014,14 +1013,14 @@ pub(super) fn keybindings() -> El {
                 label,
                 kbd(shortcut)
                     .border(0.0)
-                    .bg(ColorToken::Text.alpha(0.04))
-                    .rounded(4.0),
+                    .bg(ColorToken::Surface)
+                    .rounded_sm(),
             )
         }),
     );
     col()
-        .pt(SPACE_4)
-        .gap(SPACE_2)
+        .pt(sp(4.0))
+        .gap_2()
         .child((section_heading("Keyboard shortcuts"), bindings))
 }
 

@@ -101,7 +101,7 @@ impl Selection {
                     .sm()
                     .secondary()
                     .leading(icon(icons::QUOTE.into()).size(12.0).a11y_hidden())
-                    .text_size(11.5)
+                    .text_xs()
                     .build()
                     .test_id("quote-assistant-selection")
                     .position(Position::Absolute)

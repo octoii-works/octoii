@@ -10,7 +10,7 @@ use crate::{
     design::{
         controls::quiet_text,
         surface::hairline_divider,
-        tokens::{CONTROL_SM, SPACE_1, SPACE_2},
+        tokens::CONTROL_SM,
         workbench::{ActionGlyph, telemetry},
     },
 };
@@ -19,15 +19,15 @@ pub(super) fn footer(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .test_id("sidebar-footer")
         .shrink(0.0)
-        .pt(SPACE_1)
+        .pt(sp(1.0))
         .child(undo(app))
         .child(
             row()
                 .test_id("sidebar-footer-controls")
                 .shrink(0.0)
                 .align(AlignItems::Center)
-                .gap(SPACE_1)
-                .px(SPACE_2)
+                .gap_1()
+                .px_2()
                 .h(32.0)
                 .child(
                     icon_button(ActionGlyph::Settings.icon())
@@ -69,8 +69,8 @@ fn undo(app: App) -> View {
                 .test_id("sidebar-undo")
                 .role(Role::Status)
                 .align(AlignItems::Center)
-                .gap(SPACE_2)
-                .px(SPACE_2)
+                .gap_2()
+                .px(sp(3.5))
                 .child(
                     quiet_text(move |r: &mut ReadCx<'_>| {
                         r.with(app.activity.undo, |undo| {
@@ -149,11 +149,11 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
     col()
         .min_h(0.0)
         .overflow_y(Overflow::Scroll)
-        .gap(SPACE_2)
+        .gap_2()
         .child(
             text("Daemon & peers")
                 .role(Role::Heading)
-                .text_size(13.0)
+                .text_sm()
                 .text_weight(600),
         )
         .child(
@@ -203,7 +203,7 @@ fn peer_panel(b: &mut BuildCx<'_>, app: App) -> El {
         ))
         .child(
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     button("Sync now")
                         .sm()
@@ -232,7 +232,7 @@ fn peer_row(app: App, key: &str, entry: RowSignal<(DeviceProfile, Option<PeerPat
     row()
         .test_id(format!("sidebar-peer-{key}"))
         .align(AlignItems::Center)
-        .gap(SPACE_2)
+        .gap_2()
         .child(
             col()
                 .grow(1.0)
@@ -242,7 +242,7 @@ fn peer_row(app: App, key: &str, entry: RowSignal<(DeviceProfile, Option<PeerPat
                         r.try_with(entry, |(device, _)| device.name.clone())
                             .unwrap_or_default()
                     })
-                    .text_size(12.0)
+                    .text_xs()
                     .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(quiet_text(move |r: &mut ReadCx<'_>| {

@@ -13,7 +13,10 @@ use octoii_core::catalog::ThreadSummary;
 
 use crate::{
     App,
-    design::{controls::nav_row, keyed_by, tokens::THREAD_ROW_HEIGHT, workbench::telemetry},
+    design::{
+        controls::nav_row, keyed_by, popups::style_popover_panel, tokens::THREAD_ROW_HEIGHT,
+        workbench::telemetry,
+    },
     sidebar::{
         SidebarState,
         filters::{Project, Projects, project_caption},
@@ -102,7 +105,7 @@ fn thread_content(
         .w(rel(1.0))
         .min_w(0.0)
         .shrink(0.0)
-        .rounded(RadiusToken::Sm)
+        .rounded_md()
         .focus_visible(|style| style.ring(1.0).ring_color(ColorToken::Focus))
         .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
         .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
@@ -126,7 +129,7 @@ fn thread_content(
         })
         .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
             if selected_thread(r, app, &selected) {
-                ColorToken::Text.alpha(0.012)
+                ColorToken::SurfaceSelected.into()
             } else {
                 Color::TRANSPARENT.into()
             }
@@ -144,26 +147,33 @@ fn thread_content(
                 .h(THREAD_ROW_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .px(6.0)
-                .gap(4.0)
+                .px_2()
+                .gap(sp(1.5))
                 .align(AlignItems::Center)
-                .child(attention_mark(status, unread))
                 .child(
-                    text(move |r: &mut ReadCx<'_>| {
-                        r.try_with(summary, |thread| thread_title(Some(thread)))
-                            .unwrap_or_else(|| thread_title(None))
-                    })
-                    .test_id(format!("sidebar-thread-title-{id}"))
-                    .grow(1.0)
-                    .basis(0.0)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .text_size(13.0)
-                    .style_with(move |r, style| {
-                        style.text_weight(if r.get(unread) { 600 } else { 450 })
-                    })
-                    .text_color(ColorToken::Text)
-                    .text_overflow(TextOverflow::Ellipsis),
+                    row()
+                        .grow(1.0)
+                        .basis(0.0)
+                        .min_w(0.0)
+                        .align(AlignItems::Center)
+                        .child(attention_mark(status, unread))
+                        .child(
+                            text(move |r: &mut ReadCx<'_>| {
+                                r.try_with(summary, |thread| thread_title(Some(thread)))
+                                    .unwrap_or_else(|| thread_title(None))
+                            })
+                            .test_id(format!("sidebar-thread-title-{id}"))
+                            .grow(1.0)
+                            .basis(0.0)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .text_sm()
+                            .style_with(move |r, style| {
+                                style.text_weight(if r.get(unread) { 600 } else { 450 })
+                            })
+                            .text_color(ColorToken::Text)
+                            .text_overflow(TextOverflow::Ellipsis),
+                        ),
                 )
                 .child(age_slot(id, summary, status, now, anchor)),
         )
@@ -172,33 +182,30 @@ fn thread_content(
     thread_actions(b, navigation, id, summary, status, anchor, trigger)
 }
 
-fn attention_mark(status: ReadSignal<RunStatus>, unread: Memo<bool>) -> El {
-    row()
-        .w(16.0)
-        .shrink(0.0)
-        .align(AlignItems::Center)
-        .justify(JustifyContent::Center)
-        .a11y_hidden()
-        .child(keyed_by(
-            "sidebar-thread-status",
-            move |r| (r.get(status), r.get(unread)),
-            |_, (status, unread)| {
-                let (glyph, ink, id) = match status {
-                    RunStatus::Waiting => {
-                        ("●", ColorToken::Warning.into(), "sidebar-thread-needs-you")
-                    }
-                    RunStatus::Running => {
-                        ("◐", ColorToken::Accent.into(), "sidebar-thread-running")
-                    }
-                    RunStatus::Failed => ("×", ColorToken::Danger.into(), "sidebar-thread-failed"),
-                    RunStatus::Quiet if *unread => {
-                        ("•", ColorToken::Accent.alpha(0.55), "sidebar-thread-unread")
-                    }
-                    RunStatus::Quiet => return el(),
-                };
-                text(glyph).text_size(13.0).text_color(ink).test_id(id)
-            },
-        ))
+fn attention_mark(status: ReadSignal<RunStatus>, unread: Memo<bool>) -> View {
+    keyed_by(
+        "sidebar-thread-status",
+        move |r| (r.get(status), r.get(unread)),
+        |_, (status, unread)| {
+            let (glyph, ink, id) = match status {
+                RunStatus::Waiting => ("●", ColorToken::Warning.into(), "sidebar-thread-needs-you"),
+                RunStatus::Running => ("◐", ColorToken::Accent.into(), "sidebar-thread-running"),
+                RunStatus::Failed => ("×", ColorToken::Danger.into(), "sidebar-thread-failed"),
+                RunStatus::Quiet if *unread => {
+                    ("•", ColorToken::Accent.alpha(0.55), "sidebar-thread-unread")
+                }
+                RunStatus::Quiet => return el(),
+            };
+            row()
+                .w(10.0)
+                .mr(sp(1.5))
+                .shrink(0.0)
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Start)
+                .a11y_hidden()
+                .child(text(glyph).text_sm().text_color(ink).test_id(id))
+        },
+    )
 }
 
 fn age_slot(
@@ -286,9 +293,8 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                 .h(SECONDARY_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
-                .pl(26.0)
-                .pr(6.0)
-                .gap(6.0)
+                .px_2()
+                .gap(sp(1.5))
                 .align(AlignItems::Start)
                 .text_color(ColorToken::TextMuted)
                 .child(show(
@@ -512,10 +518,8 @@ fn thread_action_menu(
     let delete = id.to_owned();
     let id = id.to_owned();
     menu.items(
-        popup_surface(col())
-            .test_id(panel_id.to_owned())
+        style_popover_panel(popup_surface(col()).test_id(panel_id.to_owned()))
             .min_w(144.0)
-            .p(4.0)
             .child(
                 menu.item(
                     nav_row(text(pin_label))

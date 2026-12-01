@@ -2,7 +2,10 @@
 
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
-use octara::{model::input::ContextMenuItem, prelude::*};
+use octara::{
+    model::{input::ContextMenuItem, style::Shadows},
+    prelude::*,
+};
 use octara_icons as icons;
 use octara_kit::{
     Combobox, Select, button, choice_row,
@@ -10,7 +13,16 @@ use octara_kit::{
     theme::parts::{option_row, popup_surface},
 };
 
-use super::{controls::nav_row, workbench::HAIRLINE};
+use super::controls::nav_row;
+
+pub fn style_popover_panel<S: Styled>(style: S) -> S {
+    style
+        .bg(ColorToken::SurfaceElevated)
+        .border(0.0)
+        .shadow(Shadows::None)
+        .rounded_lg()
+        .p_1()
+}
 
 pub fn picker_option(label: &'static str) -> El {
     option_row(button(label).sm().ghost().build()).justify(JustifyContent::Start)
@@ -41,36 +53,17 @@ pub fn style_select_popover<K: Clone + Eq + Hash + Display + 'static, T: 'static
     picker: Select<K, T>,
 ) -> Select<K, T> {
     picker
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
-        .style_row(|style| style.rounded(5.0))
+        .style_panel(style_popover_panel)
+        .style_row(|style| style.rounded_md())
 }
 
 pub fn style_combobox_popover<K: Clone + Eq + Hash + Display + 'static, T: 'static, E: 'static>(
     picker: Combobox<K, T, E>,
 ) -> Combobox<K, T, E> {
     picker
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
-        .style_editor(|style| {
-            style
-                .border(0.0)
-                .bg(ColorToken::Text.alpha(0.04))
-                .rounded(6.0)
-        })
-        .style_row(|style| style.rounded(5.0))
+        .style_panel(style_popover_panel)
+        .style_editor(|style| style.border(0.0).bg(ColorToken::Surface).rounded_md())
+        .style_row(|style| style.rounded_md())
 }
 
 pub fn render_select_or_combobox<K: Clone + Eq + Hash + Display + 'static>(_count: usize) -> bool {
@@ -211,31 +204,28 @@ pub fn attach_context_menu(
                 let state = MenuState::new(b, open, rows);
                 b.provide_close(move |w| state.set_open(w, false));
                 state.items(
-                    popup_surface(col())
-                        .test_id(menu_id.clone())
-                        .label(aria_label)
-                        .bg(ColorToken::SurfaceElevated)
-                        .border(1.0)
-                        .border_color(HAIRLINE)
-                        .rounded(8.0)
-                        .min_w(160.0)
-                        .p(4.0)
-                        .children(actions.into_iter().map(|action| {
-                            let id = action.id;
-                            let on_select = action.on_select;
-                            state.item(
-                                nav_row(text(action.label))
-                                    .test_id(action.test_id)
-                                    .disabled(action.disabled)
-                                    .on_press(move |w| {
-                                        if w.with(menu, Option::is_some) {
-                                            w.set(menu, None);
-                                        }
-                                        on_select(w);
-                                    }),
-                                &id,
-                            )
-                        })),
+                    style_popover_panel(
+                        popup_surface(col())
+                            .test_id(menu_id.clone())
+                            .label(aria_label),
+                    )
+                    .min_w(160.0)
+                    .children(actions.into_iter().map(|action| {
+                        let id = action.id;
+                        let on_select = action.on_select;
+                        state.item(
+                            nav_row(text(action.label))
+                                .test_id(action.test_id)
+                                .disabled(action.disabled)
+                                .on_press(move |w| {
+                                    if w.with(menu, Option::is_some) {
+                                        w.set(menu, None);
+                                    }
+                                    on_select(w);
+                                }),
+                            &id,
+                        )
+                    })),
                 )
             },
         )

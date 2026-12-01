@@ -28,8 +28,9 @@ use crate::{
         disclosure::disclosure_branch,
         keyed_by,
         navigation::history_controls,
-        tokens::{HEADER_HEIGHT, READING_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6},
-        workbench::{ActionGlyph, HAIRLINE, StatusGlyph, diff_counts, telemetry},
+        popups::style_popover_panel,
+        tokens::{HEADER_HEIGHT, READING_WIDTH},
+        workbench::{ActionGlyph, StatusGlyph, diff_counts, telemetry},
     },
     panel, views,
 };
@@ -95,21 +96,29 @@ fn header_bar(app: App, width: ReadSignal<f32>) -> El {
         .shrink(0.0)
         .style_with(move |r, style| {
             let chrome = r.get(app.layout.chrome_padding);
+            let reading_w = r.with(app.appearance.active_theme, |theme| {
+                theme.container_of(READING_WIDTH)
+            });
+            let docked_sidebar = !r.get(app.layout.compact)
+                && r.get(app.layout.sidebar_open)
+                && !r.get(app.layout.main_zoomed);
+            let chrome_left = if docked_sidebar { 0.0 } else { chrome.left };
+            let chrome_right = if r.get(app.layout.panel_open) {
+                0.0
+            } else {
+                chrome.right
+            };
             let show_leading = r.get(app.layout.compact)
                 || !r.get(app.layout.sidebar_open)
                 || app.layout.workspace.can_go_back(r)
                 || app.layout.workspace.can_go_forward(r);
-            let col_left = ((r.get(width) - READING_MAX_WIDTH) / 2.0).max(SPACE_6);
+            let col_gutter = ((r.get(width) - reading_w) * 0.5).max(24.0);
             let left = if show_leading {
-                chrome.left.max(SPACE_6)
+                chrome_left.max(24.0)
             } else {
-                col_left.max(chrome.left + SPACE_6)
+                col_gutter.max(chrome_left + 24.0)
             };
-            let right = if r.get(app.layout.panel_open) {
-                SPACE_3
-            } else {
-                SPACE_4 + chrome.right
-            };
+            let right = col_gutter.max(chrome_right + 16.0);
             style
                 .min_h(HEADER_HEIGHT.max(chrome.bottom))
                 .pl(left)
@@ -119,7 +128,7 @@ fn header_bar(app: App, width: ReadSignal<f32>) -> El {
         .child(show(
             move |r| r.get(app.layout.compact) || !r.get(app.layout.sidebar_open),
             move |_| {
-                row().items_center().gap_1().pr(SPACE_2).child((
+                row().items_center().gap_1().pr(sp(2.0)).child((
                     icon_button(icons::PANEL_LEFT)
                         .label("Show sidebar")
                         .test_id("show-sidebar")
@@ -136,7 +145,7 @@ fn header_bar(app: App, width: ReadSignal<f32>) -> El {
                 history_controls("navigation", app.layout.workspace, move |w, step| {
                     app.travel(w, step);
                 })
-                .pr(SPACE_2)
+                .pr(sp(2.0))
             },
         ))
 }
@@ -274,7 +283,7 @@ fn header(
                 .min_w(0.0)
                 .grow(1.0)
                 .basis(0.0)
-                .gap(SPACE_2)
+                .gap_2()
                 .align(AlignItems::Center)
                 .child(keyed_by(
                     "header-workspace",
@@ -321,13 +330,13 @@ fn header(
                         row()
                             .test_id("thread-lineage-breadcrumbs")
                             .min_w(0.0)
-                            .gap(SPACE_2)
+                            .gap_2()
                             .align(AlignItems::Center)
                             .children(ancestors.iter().map(|(ancestor_id, ancestor_title)| {
                                 let target = ancestor_id.clone();
                                 row()
                                     .min_w(0.0)
-                                    .gap(SPACE_2)
+                                    .gap_2()
                                     .align(AlignItems::Center)
                                     .child(
                                         button(ancestor_title.clone())
@@ -335,7 +344,7 @@ fn header(
                                             .ghost()
                                             .build()
                                             .test_id(format!("lineage-crumb-{ancestor_id}"))
-                                            .px(0.0)
+                                            .px_0()
                                             .min_h(0.0)
                                             .h(22.0)
                                             .border(0.0)
@@ -346,13 +355,13 @@ fn header(
                                                     .text_color(ColorToken::Text)
                                             })
                                             .text_color(ColorToken::TextMuted)
-                                            .text_size(13.0)
+                                            .text_sm()
                                             .max_w(160.0)
                                             .on_press(move |w| app.select(w, &target)),
                                     )
                                     .child(
                                         text("/")
-                                            .text_size(13.0)
+                                            .text_sm()
                                             .text_color(ColorToken::TextMuted)
                                             .a11y_hidden(),
                                     )
@@ -376,14 +385,7 @@ fn header(
                             .test_id("thread-lineage-popover")
                             .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
                             .style_panel(|style| {
-                                style
-                                    .bg(ColorToken::SurfaceElevated)
-                                    .border(1.0)
-                                    .border_color(HAIRLINE)
-                                    .rounded(8.0)
-                                    .p(SPACE_2)
-                                    .min_w(260.0)
-                                    .max_w(360.0)
+                                style_popover_panel(style).p_2().min_w(260.0).max_w(360.0)
                             })
                             .trigger(
                                 button("")
@@ -493,20 +495,16 @@ fn lineage_popover_content(app: App) -> View {
                 .gap(2.0)
                 .child(
                     row()
-                        .px(SPACE_2)
-                        .py(SPACE_1)
+                        .px_2()
+                        .py_1()
                         .align(AlignItems::Center)
                         .justify(JustifyContent::SpaceBetween)
                         .child(
                             telemetry("Lineage")
-                                .text_size(11.0)
+                                .text_xs()
                                 .text_color(ColorToken::TextMuted),
                         )
-                        .child(
-                            telemetry("⌘⇧L")
-                                .text_size(10.5)
-                                .text_color(ColorToken::TextMuted),
-                        ),
+                        .child(telemetry("⌘⇧L").text_xs().text_color(ColorToken::TextMuted)),
                 )
                 .children(nodes.iter().map(|node| {
                     let target = node.id.clone();
@@ -526,25 +524,25 @@ fn lineage_popover_content(app: App) -> View {
                         .w(rel(1.0))
                         .min_h(26.0)
                         .h(26.0)
-                        .pl(SPACE_2 + indent)
-                        .pr(SPACE_2)
-                        .rounded(6.0)
+                        .pl(8.0 + indent)
+                        .pr(8.0)
+                        .rounded_md()
                         .bg(if current {
-                            ColorToken::Text.alpha(0.08)
+                            ColorValue::Token(ColorToken::SurfaceSelected)
                         } else {
                             ColorValue::Color(Color::TRANSPARENT)
                         })
-                        .hover(|style| style.bg(ColorToken::Text.alpha(0.05)))
+                        .hover(|style| style.bg(ColorToken::SurfaceHover))
                         .justify(JustifyContent::Start)
-                        .gap(SPACE_2)
-                        .child(telemetry(glyph).text_size(11.5).text_color(glyph_tone))
+                        .gap_2()
+                        .child(telemetry(glyph).text_xs().text_color(glyph_tone))
                         .child(
                             text(&node.title)
                                 .min_w(0.0)
                                 .grow(1.0)
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis)
-                                .text_size(12.5)
+                                .text_xs()
                                 .text_weight(if current { 500 } else { 400 })
                                 .text_color(if current {
                                     ColorToken::Text
@@ -586,16 +584,16 @@ fn project_crumb(wide: ReadSignal<bool>, name: &str) -> El {
         .role(Role::Group)
         .label(name.clone())
         .min_w(0.0)
-        .gap(SPACE_2)
+        .gap_2()
         .align(AlignItems::Center)
         .child(show(
             move |r| r.get(wide),
             move |_| {
                 row()
                     .min_w(0.0)
-                    .gap(SPACE_2)
+                    .gap_2()
                     .align(AlignItems::Center)
-                    .text_size(13.0)
+                    .text_sm()
                     .text_color(ColorToken::TextMuted)
                     .child(
                         text(&name)
@@ -697,7 +695,7 @@ fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) 
     row()
         .w(rel(1.0))
         .shrink(0.0)
-        .pb(SPACE_2)
+        .pb(sp(2.0))
         .justify(JustifyContent::Center)
         .pointer_events_none()
         .child(
@@ -710,14 +708,13 @@ fn bottom_pill(app: App, streaming: Memo<bool>, jump: impl Fn(&mut WriteCx<'_>) 
                         .a11y_hidden(),
                 )
                 .trailing(show(move |r| r.get(streaming), move |b| pulse_dot(b, app)))
-                .text_size(11.5)
+                .text_xs()
                 .build()
                 .test_id("thread-back-to-bottom")
                 .pointer_events(true)
                 .preserve_focus_on_press()
                 .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
+                .border(0.0)
                 .rounded(Radius::Full)
                 .on_press(jump),
         )
@@ -820,12 +817,12 @@ fn turn_changes(
                         diff_counts(added, removed),
                         cards::disclosure_chevron(disclosure),
                     ))
-                    .text_size(12.5)
+                    .text_xs()
                     .text_color(ColorToken::TextMuted)
                     .build()
                     .test_id("turn-change-summary")
                     .pl(0.0)
-                    .pr(SPACE_2)
+                    .pr(sp(2.0))
                     .label(format!(
                         "Review {title} from the last turn, +{added} −{removed}"
                     ))
@@ -857,8 +854,10 @@ fn turn_changes(
 }
 
 fn transcript_width(body: El) -> El {
-    body.w(rel(1.0))
-        .max_w(READING_MAX_WIDTH + 2.0 * SPACE_6)
-        .align_self(AlignItems::Center)
-        .px(SPACE_6)
+    col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .px(sp(6.0))
+        .align(AlignItems::Center)
+        .child(body.w(rel(1.0)).max_w(READING_WIDTH))
 }

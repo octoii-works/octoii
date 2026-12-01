@@ -4,8 +4,6 @@
 use octara::prelude::*;
 use octara_kit::disclosure;
 
-use crate::design::tokens::{SPACE_1, SPACE_2, SPACE_3};
-
 /// A disclosure whose trigger sits flush on the transcript's reading axis.
 pub fn disclosure_row<V: IntoView + 'static>(
     b: &mut BuildCx<'_>,
@@ -39,9 +37,9 @@ pub fn disclosure_branch(content: impl IntoView) -> El {
         .w(rel(1.0))
         .min_w(0.0)
         .ml(6.5)
-        .mt(SPACE_1)
-        .pb(SPACE_1)
-        .gap(SPACE_3)
+        .mt_1()
+        .pb(sp(1.0))
+        .gap_3()
         .child(
             el().w(1.0)
                 .shrink(0.0)
@@ -52,8 +50,8 @@ pub fn disclosure_branch(content: impl IntoView) -> El {
             col()
                 .min_w(0.0)
                 .grow(1.0)
-                .gap(SPACE_2)
-                .pb(SPACE_1)
+                .gap_2()
+                .pb(sp(1.0))
                 .child(content),
         )
 }

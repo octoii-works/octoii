@@ -29,10 +29,7 @@ use super::{
 use crate::{
     App,
     bridge::{SharedEvents, SharedThread, thread_title_text},
-    design::{
-        keyed_by,
-        tokens::{READING_MAX_WIDTH, SPACE_1, SPACE_6},
-    },
+    design::{keyed_by, tokens::READING_WIDTH},
 };
 
 const PREFETCH_BLOCKS: usize = 12;
@@ -202,10 +199,16 @@ pub(super) fn build(
     let live_thread = thread.clone();
     let streaming = b.memo(move |r| live.owns(r, &live_thread) && r.get(live.has_live));
     let gutter = b.memo(move |r| {
+        let (reading_w, min_gutter) = r.with(app.appearance.active_theme, |theme| {
+            (
+                theme.container_of(READING_WIDTH),
+                theme.spacing_step() * 6.0,
+            )
+        });
         let Some(viewport) = r.get(viewport) else {
-            return SPACE_6;
+            return min_gutter;
         };
-        ((viewport.rect.w - READING_MAX_WIDTH) * 0.5).max(SPACE_6)
+        ((viewport.rect.w - reading_w) * 0.5).max(min_gutter)
     });
     let row_thread = thread.clone();
     // Virtualization already bounds visible work to individual blocks. Mount
@@ -942,7 +945,7 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
             col()
                 .test_id("thread-subagents")
                 .min_w(0.0)
-                .gap(SPACE_1)
+                .gap_1()
                 .children(rows.iter().map(|info| {
                     let key = info.id.as_deref().unwrap_or("unknown");
                     subagent_status_row(app, format!("subagent-row-{key}"), info)
@@ -952,9 +955,11 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
 }
 
 fn estimate(row: &TimelineRow, viewport_width: f32) -> f32 {
+    const FALLBACK_READING_WIDTH: f32 = 720.0;
+    const FALLBACK_GUTTER: f32 = 24.0;
     match row {
         TimelineRow::Markdown { block, .. } => {
-            let width = (viewport_width - 2.0 * SPACE_6).min(READING_MAX_WIDTH);
+            let width = (viewport_width - 2.0 * FALLBACK_GUTTER).min(FALLBACK_READING_WIDTH);
             block.height(width)
         }
         TimelineRow::Event(event)
@@ -993,8 +998,14 @@ fn prefetch(
     };
     let markdown_theme = b.sample(app.appearance.prose_theme).theme;
     let width = b.read(|r| {
+        let (reading_w, min_gutter) = r.with(app.appearance.active_theme, |theme| {
+            (
+                theme.container_of(READING_WIDTH),
+                theme.spacing_step() * 6.0,
+            )
+        });
         r.get(viewport)
-            .map(|port| (port.rect.w - 2.0 * SPACE_6).clamp(0.0, READING_MAX_WIDTH))
+            .map(|port| (port.rect.w - 2.0 * min_gutter).clamp(0.0, reading_w))
     });
     let blocks: Vec<MarkdownBlock> = b.read(|r| {
         keys.iter()

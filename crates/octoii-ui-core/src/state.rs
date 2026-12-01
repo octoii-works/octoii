@@ -353,8 +353,9 @@ impl AppearanceState {
             let size = r.get(theme.ui_font_size());
             let reduced = r.get(reduce_motion);
             let transparent = r.get(theme.window_transparency());
+            let density = r.get(theme.density());
             r.with2(theme.ui_font(), theme.code_font(), |ui, code| {
-                resolve_theme(scheme, size, ui, code, reduced, transparent)
+                resolve_theme(scheme, size, ui, code, reduced, transparent, density)
             })
         }
     }

@@ -10,14 +10,7 @@ use octoii_core::{
     llm::InputContent,
 };
 
-use crate::{
-    App,
-    bridge::SharedThread,
-    design::{
-        tokens::{RADIUS_SM, SPACE_1},
-        workbench::{ActionGlyph, Border},
-    },
-};
+use crate::{App, bridge::SharedThread, design::workbench::ActionGlyph};
 
 #[derive(Clone)]
 struct Queue {
@@ -92,23 +85,23 @@ pub(super) fn strip(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<Shared
                 .header(text(move |r: &mut ReadCx<'_>| {
                     format!("Queued · {}", r.len(rows))
                 }))
-                .style_trigger(|p| p.h(24.0).min_h(24.0).px(8.0).text_size(12.0))
+                .style_trigger(|p| p.h(24.0).min_h(24.0).px_2().text_xs())
                 .content(move |_| {
                     col()
                         .max_h(144.0)
-                        .px(8.0)
-                        .pb(SPACE_1)
+                        .px_2()
+                        .pb(sp(1.0))
                         .overflow_y(Overflow::Scroll)
                         .child(each(rows, move |b, id, row| {
                             queued_row(b, app, id, row, editor)
                         }))
                 })
                 .build(b);
-            Border::Hairline
-                .apply(strip)
-                .rounded(RADIUS_SM)
+            strip
+                .bg(ColorToken::Surface)
+                .rounded_md()
                 .text_color(ColorToken::TextMuted)
-                .text_size(12.0)
+                .text_xs()
         },
     )
 }

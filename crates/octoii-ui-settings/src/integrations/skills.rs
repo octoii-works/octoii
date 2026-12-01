@@ -6,7 +6,6 @@ use octoii_ui_core::{
     design::{
         disclosure::disclosure_row,
         surface::{hairline_divider, section_heading},
-        tokens::{SPACE_2, SPACE_3},
     },
 };
 
@@ -78,11 +77,11 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
 
     col()
         .min_w(0.0)
-        .gap(SPACE_3)
+        .gap_3()
         .child(
             row()
                 .align(AlignItems::Center)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(section_heading("Skills").grow(1.0))
                 .child(
                     action_button("New skill", move |w| {
@@ -118,7 +117,7 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
             let confirm_action = format!("skill-{id}-confirm-delete");
             col()
                 .min_w(0.0)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(hairline_divider())
                 .child(disclosure_row(
                     b,
@@ -131,14 +130,14 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
                     .text_weight(550),
                     move |_| {
                         col()
-                            .gap(SPACE_2)
+                            .gap_2()
                             .child(muted(bind(move |r| {
                                 r.try_with(entry, |entry| entry.body.clone())
                                     .unwrap_or_default()
                             })))
                             .child(
                                 row()
-                                    .gap(SPACE_2)
+                                    .gap_2()
                                     .child(
                                         action_button("Edit", {
                                             let id = edit_id.clone();
@@ -175,7 +174,7 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
                                     row()
                                         .align(AlignItems::Center)
                                         .wrap(FlexWrap::Wrap)
-                                        .gap(SPACE_2)
+                                        .gap_2()
                                         .child(muted("Delete this skill?"))
                                         .child(
                                             action_button("Delete skill", move |w| {
@@ -220,7 +219,7 @@ pub(crate) fn skills(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
 
 fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>>>) -> El {
     col()
-        .gap(SPACE_2)
+        .gap_2()
         .child(hairline_divider())
         .child(
             text_field(editor.title.into())
@@ -241,7 +240,7 @@ fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>
         )
         .child(
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     action_button("Save skill", move |w| {
                         let Some(target) = w.get(editor.target) else {
@@ -293,7 +292,5 @@ fn editor_form(app: App, editor: Editor, entries: Signal<Option<Vec<MemoryEntry>
 }
 
 fn muted(value: impl IntoText) -> El {
-    text(value)
-        .text_size(13.0)
-        .text_color(ColorToken::TextMuted)
+    text(value).text_sm().text_color(ColorToken::TextMuted)
 }

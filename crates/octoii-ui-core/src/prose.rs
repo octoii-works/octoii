@@ -23,9 +23,8 @@ use crate::{
         code::provide_fence_highlighter,
         keyed_by,
         popups::{ContextMenuAction, attach_context_menu},
-        tokens::SPACE_3,
     },
-    theme::{ThemeSettings, TranscriptDensity},
+    theme::{CODE_BG, TEXT_STRONG, ThemeSettings, TranscriptDensity},
 };
 
 #[derive(Clone, PartialEq)]
@@ -167,7 +166,7 @@ pub fn compute_theme(
         let code_font_size = r.get(theme.code_font_size());
         let density = r.get(theme.density());
         let zoom = r.get(content_zoom);
-        let scheme = r.get(scheme);
+        let _ = r.get(scheme);
 
         let (
             body_size,
@@ -220,10 +219,8 @@ pub fn compute_theme(
             }
         };
 
-        let (text_color, strong_color) = match scheme {
-            ColorScheme::Dark => (rgb(0xE4E4E7).into(), Some(rgb(0xFAFAFA).into())),
-            ColorScheme::Light => (rgb(0x18181B).into(), Some(rgb(0x09090B).into())),
-        };
+        let text_color: ColorValue = ColorToken::Text.into();
+        let strong_color: Option<ColorValue> = Some(TEXT_STRONG.into());
         let h_minor = (body_size - 0.5).max(11.0);
         let heading = |size: f32, weight: FontWeight, top: f32| HeadingStyle {
             size: size.into(),
@@ -234,7 +231,7 @@ pub fn compute_theme(
             bottom_spacing: px(0.0),
             border_bottom: None,
         };
-        let code_surface = ColorToken::Text.alpha(0.035);
+        let code_surface: ColorValue = CODE_BG.into();
         let markdown = MarkdownTheme {
             block_gap: px(block_gap),
             tight_list_gap: px(4.0),
@@ -252,7 +249,7 @@ pub fn compute_theme(
                 heading(h_minor, 550, 4.0),
             ],
             inline_code: InlineCodeStyle {
-                background: Some(ColorToken::Text.alpha(0.05)),
+                background: Some(CODE_BG.into()),
                 text_color: None,
                 border_color: None,
                 radius: 3.0,
@@ -264,8 +261,8 @@ pub fn compute_theme(
                 background: code_surface,
                 header_background: code_surface,
                 border_color: Color::TRANSPARENT.into(),
-                radius: 6.0.into(),
-                padding: px(SPACE_3),
+                radius: RadiusToken::Md.into(),
+                padding: sp(3.0),
                 font_size: code_size.into(),
                 show_header: true,
                 show_copy: false,

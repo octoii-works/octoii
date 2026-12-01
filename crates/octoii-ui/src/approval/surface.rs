@@ -14,8 +14,7 @@ use crate::{
     App,
     design::{
         keyed_by,
-        tokens::SPACE_4,
-        workbench::{ActionGlyph, Border, StatusGlyph},
+        workbench::{ActionGlyph, StatusGlyph},
     },
     theme::native_theme,
 };
@@ -300,23 +299,23 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
         .bg(ColorToken::Background)
         .align(AlignItems::Center)
         .pt(64.0)
-        .px(SPACE_4)
-        .pb(SPACE_4)
+        .px_4()
+        .pb(sp(4.0))
         .overflow_y(Overflow::Scroll)
         .child(
             col()
                 .w(rel(1.0))
                 .max_w(640.0)
-                .gap(SPACE_4)
+                .gap_4()
                 .child(
                     row()
                         .align(AlignItems::Center)
-                        .gap(8.0)
+                        .gap_2()
                         .child(icon(icons::SHIELD_LOCK.into()).size(20.0).a11y_hidden())
                         .child(
                             text("Octoii Security")
                                 .role(Role::Heading)
-                                .text_size(19.0)
+                                .text_lg()
                                 .text_weight(600)
                                 .grow(1.0),
                         )
@@ -362,12 +361,12 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
         },
         move |w, value| w.set(secret, Redacted::new(value)),
     );
-    Border::Hairline
-        .apply(col())
-        .gap(SPACE_4)
-        .rounded(6.0)
-        .p(SPACE_4)
-        .child(text("Save credential").text_size(15.0).text_weight(600))
+    col()
+        .bg(ColorToken::Surface)
+        .gap_4()
+        .rounded_lg()
+        .p_4()
+        .child(text("Save credential").text_base().text_weight(600))
         .child(
             text_field(name.into())
                 .test_id("credential-name")

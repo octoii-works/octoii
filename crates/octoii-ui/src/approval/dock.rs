@@ -19,13 +19,7 @@ use super::{
     surface::{ApprovalFold, escape_fold},
     tool_action,
 };
-use crate::{
-    App,
-    design::{
-        tokens::{SPACE_2, SPACE_4},
-        workbench::Border,
-    },
-};
+use crate::App;
 
 pub(crate) fn ask_dock(
     b: &mut BuildCx<'_>,
@@ -309,27 +303,23 @@ fn command(b: &mut BuildCx<'_>, approval: Approval, call: &ToolEffectInput) -> E
         .min_w(0.0)
         .gap(3.0)
         .child(
-            row()
-                .align(AlignItems::Center)
-                .gap(SPACE_2)
-                .min_w(0.0)
-                .child((
-                    icon(icons::TERMINAL.into())
-                        .size(14.0)
-                        .shrink(0.0)
-                        .text_color(ColorToken::Warning)
-                        .a11y_hidden(),
-                    text(&title)
-                        .test_id("ask-effect-0-command")
-                        .tooltip(cwd.map_or_else(|| title.clone(), |cwd| format!("{title}\n{cwd}")))
-                        .text_family(FontFamilyToken::Mono)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .text_size(12.0)
-                        .text_overflow(TextOverflow::Ellipsis),
-                    actions,
-                )),
+            row().align(AlignItems::Center).gap_2().min_w(0.0).child((
+                icon(icons::TERMINAL.into())
+                    .size(14.0)
+                    .shrink(0.0)
+                    .text_color(ColorToken::Warning)
+                    .a11y_hidden(),
+                text(&title)
+                    .test_id("ask-effect-0-command")
+                    .tooltip(cwd.map_or_else(|| title.clone(), |cwd| format!("{title}\n{cwd}")))
+                    .text_family(FontFamilyToken::Mono)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_size(12.0)
+                    .text_overflow(TextOverflow::Ellipsis),
+                actions,
+            )),
         )
         .child(approval.feedback())
 }
@@ -466,7 +456,7 @@ fn batch_permission(
     let submitting = approval.submitting;
     let count = calls.len();
     let mut rows = col()
-        .gap(SPACE_2)
+        .gap_2()
         .min_w(0.0)
         .max_h(320.0)
         .overflow_y(Overflow::Scroll);
@@ -634,7 +624,7 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
     let approval = approval.clone();
     let in_project = can_grant(calls, ApprovalDecision::Always);
     col()
-        .gap(SPACE_2)
+        .gap_2()
         .align(AlignItems::Start)
         .child(
             button("More approval options")
@@ -654,7 +644,7 @@ fn more(b: &mut BuildCx<'_>, approval: &Approval, calls: &[ToolEffectInput]) -> 
                 row()
                     .wrap(FlexWrap::Wrap)
                     .justify(JustifyContent::Start)
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(approval.action(
                         "Allow in this thread",
                         ButtonVariant::Secondary,
@@ -862,14 +852,14 @@ fn prompt(input: &ToolEffectInput) -> String {
 static CARD: CompiledStyle = CompiledStyle::new(
     [
         CompiledStyle::fingerprint("octoii approval layout"),
-        CompiledStyle::fingerprint("octoii approval hairline"),
+        CompiledStyle::fingerprint("octoii approval surface"),
         0,
     ],
     &[
-        StyleProp::PaddingTop(sp(SPACE_4)),
-        StyleProp::PaddingRight(sp(SPACE_4)),
-        StyleProp::PaddingBottom(sp(SPACE_4)),
-        StyleProp::PaddingLeft(sp(SPACE_4)),
+        StyleProp::PaddingTop(sp(4.0)),
+        StyleProp::PaddingRight(sp(4.0)),
+        StyleProp::PaddingBottom(sp(4.0)),
+        StyleProp::PaddingLeft(sp(4.0)),
     ],
     &[StyleProp::StaticColor(
         ColorTarget::Background,
@@ -882,18 +872,17 @@ static CARD: CompiledStyle = CompiledStyle::new(
 #[ui]
 fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
     let title = title.into();
-    Border::Hairline
-        .apply(col())
+    col()
         .compiled_style(&CARD)
-        .rounded(6.0)
+        .rounded_lg()
         .test_id("ask-dock")
         .role(Role::Group)
         .label(title.clone())
-        .gap(SPACE_2)
+        .gap_2()
         .child(
             row()
                 .align(AlignItems::Center)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     icon(glyph.into())
                         .size(15.0)
@@ -905,7 +894,7 @@ fn card(title: impl Into<String>, glyph: icons::LucideIcon) -> El {
                     text(title)
                         .min_w(0.0)
                         .text_wrap(TextWrap::Words)
-                        .text_size(13.5)
+                        .text_sm()
                         .text_weight(500),
                 ),
         )

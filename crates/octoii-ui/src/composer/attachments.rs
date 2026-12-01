@@ -15,7 +15,7 @@ use octoii_core::{
 use crate::{
     App,
     bridge::thread_title_text,
-    design::{keyed_by, tokens::SPACE_3},
+    design::{keyed_by, popups::style_popover_panel},
     panel::{PanelState, TabKey, open_tab},
     prose::{reply_excerpt, view_kind_glyph},
 };
@@ -109,10 +109,8 @@ pub(super) fn draft_chips(b: &mut BuildCx<'_>, app: App) -> El {
                                     .w(320.0)
                                     .max_h(180.0)
                                     .overflow_y(Overflow::Scroll)
-                                    .p(SPACE_3)
-                                    .child(
-                                        text(&excerpt).text_wrap(TextWrap::Words).text_size(12.0),
-                                    )
+                                    .p_3()
+                                    .child(text(&excerpt).text_wrap(TextWrap::Words).text_xs())
                             })
                             .build(b)
                     } else {
@@ -206,24 +204,17 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-attach")
         .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(crate::design::workbench::HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
+        .style_panel(style_popover_panel)
         .trigger(
             icon_button(icons::PLUS)
                 .label("Attach files")
                 .build()
                 .size(28.0)
-                .rounded(6.0)
+                .rounded_md()
                 .text_color(ColorToken::TextMuted)
                 .hover(|style| {
                     style
-                        .bg(ColorToken::Text.alpha(0.06))
+                        .bg(ColorToken::SurfaceHover)
                         .text_color(ColorToken::Text)
                 }),
         )

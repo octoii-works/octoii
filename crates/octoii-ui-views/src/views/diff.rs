@@ -16,10 +16,10 @@ use octoii_ui_core::{
     design::{
         code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
         controls::frameless_input,
-        popups::{ContextMenuAction, attach_context_menu, picker_option},
+        popups::{ContextMenuAction, attach_context_menu, picker_option, style_popover_panel},
         surface::ghost_trigger,
-        tokens::SUB_TOOLBAR_HEIGHT,
-        workbench::{HAIRLINE, diff_counts, telemetry},
+        tokens::{DIFF_ADD_BG, DIFF_DEL_BG, HAIRLINE, SUB_TOOLBAR_HEIGHT},
+        workbench::{diff_counts, telemetry},
     },
     theme::ThemeSettings,
 };
@@ -105,12 +105,10 @@ fn diff_comment_input(
         .test_id("panel-diff-comment-box")
         .min_h(32.0)
         .w(rel(1.0))
-        .px(8.0)
-        .py(4.0)
+        .px_4()
+        .py_1()
         .gap(6.0)
         .align(AlignItems::Center)
-        .border_b(1.0)
-        .border_color(HAIRLINE)
         .child(
             telemetry(bind(move |r| {
                 r.with(comment_target, |target| {
@@ -237,9 +235,7 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
         .shrink(0.)
         .align(AlignItems::Center)
         .gap(6)
-        .px(8)
-        .border_b(1.)
-        .border_color(HAIRLINE)
+        .px_4()
         .child(scope)
         .child(show(
             move |r| r.get(diff_stats).is_some(),
@@ -334,15 +330,7 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
             popover(PopoverState::new(b, more_open))
                 .test_id("panel-diff-more")
                 .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
-                .style_panel(|style| {
-                    style
-                        .bg(ColorToken::SurfaceElevated)
-                        .border(1.0)
-                        .border_color(HAIRLINE)
-                        .rounded(8.0)
-                        .p(4.0)
-                        .min_w(160.0)
-                })
+                .style_panel(|style| style_popover_panel(style).min_w(160.0))
                 .trigger(
                     icon_button(icons::ELLIPSIS)
                         .label("Diff actions")
@@ -644,14 +632,7 @@ fn scope_menu(b: &mut BuildCx<'_>, panel: PanelState, thread: &str) -> El {
                 .placement(Placement::BELOW.fit(true))
                 .min_width(160.0),
         )
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
+        .style_panel(style_popover_panel)
         .trigger(trigger)
         .content(move |_| {
             col().gap(2).children(
@@ -1320,7 +1301,7 @@ fn diff_line_frame() -> El {
     row()
         .align(AlignItems::Center)
         .gap(5)
-        .px(6)
+        .px_4()
         .min_h(CODE_ROW_HEIGHT)
 }
 
@@ -1380,11 +1361,11 @@ fn diff_cell(
     }
 }
 
-fn line_marker(kind: DiffLineKind) -> (&'static str, ColorToken) {
+fn line_marker(kind: DiffLineKind) -> &'static str {
     match kind {
-        DiffLineKind::Added => ("+", ColorToken::Success),
-        DiffLineKind::Removed => ("−", ColorToken::Danger),
-        _ => (" ", ColorToken::Text),
+        DiffLineKind::Added => "+",
+        DiffLineKind::Removed => "−",
+        _ => " ",
     }
 }
 
@@ -1395,7 +1376,7 @@ fn diff_line(
     painted: Rich,
     on_comment: Option<CommentHandler>,
 ) -> El {
-    let (sign, color) = line_marker(line.kind);
+    let sign = line_marker(line.kind);
     let numbers = match column {
         DiffColumn::Unified => [Some(line.old), Some(line.new)],
         DiffColumn::Old => [Some(line.old), None],
@@ -1437,7 +1418,8 @@ fn diff_line(
         ),
     );
     let body = match line.kind {
-        DiffLineKind::Added | DiffLineKind::Removed => body.bg(color.alpha(0.16)),
+        DiffLineKind::Added => body.bg(DIFF_ADD_BG),
+        DiffLineKind::Removed => body.bg(DIFF_DEL_BG),
         _ => body,
     };
     let source = source_code(painted, theme).text_color(ColorToken::Text);

@@ -26,9 +26,7 @@ use crate::{
     bridge::SharedThread,
     design::{
         keyed_by,
-        tokens::{
-            NEW_THREAD_MAX_WIDTH, RADIUS_SM, READING_MAX_WIDTH, SPACE_1, SPACE_2, SPACE_4, SPACE_6,
-        },
+        tokens::{COMPOSER_BG, COMPOSER_MIN_HEIGHT, READING_WIDTH},
     },
 };
 
@@ -37,7 +35,7 @@ use self::{
         attach_button, attach_dropped, attach_pasted, completion_editor, draft_chips,
         new_file_chips,
     },
-    controls::{mode_picker, project_picker},
+    controls::project_picker,
 };
 
 pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
@@ -46,15 +44,15 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
         .min_w(0.0)
         .align(AlignItems::Center)
         .shrink(0.0)
-        .px(SPACE_6)
-        .pt(SPACE_1)
-        .pb(SPACE_4)
+        .px(sp(6.0))
+        .pt(sp(1.0))
+        .pb(sp(4.0))
         .child(
             col()
                 .test_id("thread-dock")
                 .w(rel(1.0))
                 .min_w(0.0)
-                .max_w(READING_MAX_WIDTH)
+                .max_w(READING_WIDTH)
                 .child(keyed_by(
                     "approval-dock",
                     move |r| {
@@ -71,7 +69,7 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                     move |b, request| {
                         if let Some((thread, request_id)) = request {
                             return el()
-                                .pb(SPACE_1)
+                                .pb(sp(1.0))
                                 .child(review_request(b, app, thread, request_id));
                         }
                         el()
@@ -127,7 +125,6 @@ impl Draft {
 
 pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
     let projects = project_picker(b, app);
-    let mode = mode_picker(b, app.composer.new_thread.mode);
     col()
         .test_id("new-thread-page")
         .grow(1.0)
@@ -136,21 +133,21 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
         .overflow_y(Overflow::Scroll)
         .justify(JustifyContent::Center)
         .align(AlignItems::Center)
-        .px(SPACE_6)
-        .py(SPACE_6)
+        .px(sp(6.0))
+        .py(sp(6.0))
         .child(
             col()
                 .w(rel(1.0))
                 .pb(64.0)
-                .max_w(NEW_THREAD_MAX_WIDTH)
+                .max_w(READING_WIDTH)
                 .child(
                     col()
                         .align(AlignItems::Center)
-                        .gap(SPACE_2)
-                        .pb(SPACE_6)
+                        .gap_2()
+                        .pb(sp(6.0))
                         .child(
                             text("What should we work on?")
-                                .text_size(24.0)
+                                .text_size(FontSizeToken::Xl2)
                                 .text_weight(500)
                                 .text_align(TextAlign::Center),
                         )
@@ -158,12 +155,13 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
                 )
                 .child(
                     col()
-                        .gap(SPACE_1 + 2.0)
+                        .gap(sp(1.5))
                         .child(compose_box(b, app, Draft::New))
                         .child(
                             row()
                                 .align(AlignItems::Center)
-                                .px(0.0)
+                                .px_0()
+                                .gap(5.0)
                                 .h(utility::BELT_HEIGHT)
                                 .child(show(
                                     move |r| r.get(app.composer.new_thread.sending),
@@ -173,11 +171,17 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
                                             .role(Role::Status)
                                             .live(Live::Polite)
                                             .text_color(ColorToken::TextMuted)
-                                            .text_size(11.5)
+                                            .text_xs()
                                     },
                                 ))
                                 .child(spacer().grow(1.0))
-                                .child(mode),
+                                .child(utility::belt_settings(
+                                    b,
+                                    app,
+                                    app.composer.new_thread.model,
+                                    app.composer.new_thread.mode,
+                                    None,
+                                )),
                         ),
                 ),
         )
@@ -185,7 +189,7 @@ pub(crate) fn new_thread(b: &mut BuildCx<'_>, app: App) -> El {
 
 fn composer(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
     col()
-        .gap(SPACE_1 + 2.0)
+        .gap(sp(1.5))
         .child(queue::strip(b, app, projection))
         .child(compose_box(b, app, Draft::Selected { projection }))
         .child(utility::belt(b, app, projection))
@@ -283,12 +287,10 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
                 .w(rel(1.0))
                 .min_w(0.0)
                 .align(AlignItems::End)
-                .gap(SPACE_1)
+                .gap_1()
                 .child(attach_button(b, app, draft))
                 .child(editor)
-                .child(toolbar::inline_controls(
-                    b, app, draft, model, controls, panel,
-                )),
+                .child(toolbar::inline_controls(b, app, draft, controls, panel)),
         )
 }
 
@@ -296,13 +298,14 @@ fn compose_box(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
 fn editor_surface() -> El {
     col()
         .test_id("composer-card")
-        .rounded(RADIUS_SM)
-        .bg(ColorToken::Text.alpha(0.035))
-        .focus_within(|style| style.bg(ColorToken::Text.alpha(0.05)))
-        .min_h(36.0)
-        .px(SPACE_2)
-        .py(4.0)
-        .gap(SPACE_1)
+        .rounded_lg()
+        .border(0.0)
+        .bg(COMPOSER_BG)
+        .focus_within(|style| style.bg(ColorToken::SurfaceElevated))
+        .min_h(COMPOSER_MIN_HEIGHT)
+        .px_2()
+        .py(5.0)
+        .gap_1()
 }
 
 #[derive(Clone, Copy)]

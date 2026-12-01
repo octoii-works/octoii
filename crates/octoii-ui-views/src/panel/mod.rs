@@ -16,8 +16,8 @@ use octoii_ui_core::{
     App,
     design::{
         navigation::{HistoryDirection, history_button},
-        tokens::HEADER_HEIGHT,
-        workbench::HAIRLINE,
+        popups::style_popover_panel,
+        tokens::{HAIRLINE, HEADER_HEIGHT},
     },
     state::ChromePadding,
 };
@@ -287,8 +287,8 @@ fn thread_panel(
                 .style_with(move |r, style| {
                     let chrome = r.get(toolbar_edges);
                     style
-                        .pl(8.0 + chrome.left)
-                        .pr(8.0 + chrome.right)
+                        .pl(16.0 + chrome.left)
+                        .pr(16.0 + chrome.right)
                         .min_h(HEADER_HEIGHT.max(chrome.bottom))
                 })
                 .shrink(0.0)
@@ -302,7 +302,7 @@ fn thread_panel(
                                 .align(AlignItems::Center)
                                 .min_w(0)
                                 .overflow_x(Overflow::Scroll)
-                                .gap(4),
+                                .gap_3(),
                         )
                         .child(each(choices, move |b, key, tab| {
                             panel_tab(b, app, &strip_thread, control, sortable, key, tab)
@@ -313,6 +313,7 @@ fn thread_panel(
                     popover(popup)
                         .test_id("panel-new-tab")
                         .placement(Placement::BELOW.fit(true))
+                        .style_panel(style_popover_panel)
                         .trigger(icon_button(icons::PLUS).label("New tab").build())
                         .content(move |_| opening_menu(app, panel, &menu_thread, open)),
                 )
@@ -441,8 +442,8 @@ fn panel_tab(
         ))
         .label(bind(label))
         .build()
-        .px(6)
-        .py(0)
+        .px_0()
+        .py_0()
         .shrink(0.)
         .h(HEADER_HEIGHT)
         .min_h(HEADER_HEIGHT)

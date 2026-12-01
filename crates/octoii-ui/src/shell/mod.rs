@@ -11,7 +11,7 @@ use octara_kit::{
 };
 use octoii_client::RuntimeHandle;
 
-use crate::design::{tokens::SIDEBAR_WIDTH, workbench::HAIRLINE};
+use crate::design::tokens::{HAIRLINE, SIDEBAR_WIDTH};
 use crate::selection::Selection;
 use crate::{PlatformBridge, bridge::thread_title_text, panel, theme::ThemeSettings};
 

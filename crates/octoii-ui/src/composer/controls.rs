@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_icons as icons;
 use octara_kit::{
     ListboxState, PopupOptions, combobox,
     headless::{Choice, ComboboxState, SelectionModel},
-    icon_button, popover, select,
+    popover, select,
 };
 use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};
@@ -15,17 +14,15 @@ use crate::{
     design::{
         controls::nav_row,
         keyed_by,
-        popups::{choice_checked, choice_details, style_combobox_popover, style_select_popover},
+        popups::{
+            choice_checked, choice_details, style_combobox_popover, style_popover_panel,
+            style_select_popover,
+        },
         surface::ghost_trigger,
-        tokens::{RADIUS_SM, SPACE_2},
-        workbench::HAIRLINE,
     },
 };
 
-use super::{
-    toolbar::ControlSize,
-    utility::{BELT_HEIGHT, belt_control},
-};
+use super::utility::{BELT_HEIGHT, belt_control};
 
 pub(super) const MODEL_MAX_WIDTH: f32 = 180.0;
 
@@ -74,8 +71,7 @@ pub(super) fn model_picker(
     app: App,
     model: Signal<String>,
     label: ReadSignal<String>,
-    size: ControlSize,
-) -> View {
+) -> El {
     let choices = b.derive_list(move |r| {
         r.with(app.composer.models, |models| {
             models
@@ -112,23 +108,18 @@ pub(super) fn model_picker(
             .style_panel(|panel| panel.max_h(310.0))
             .virtualized(VirtualOptions::default())
             .trigger(move |_| {
-                match size {
-                    ControlSize::Label => ghost_trigger(label)
-                        .h(28.0)
-                        .min_h(0.0)
-                        .px(4.0)
-                        .text_size(11.5)
-                        .text_family(FontFamilyToken::Mono)
-                        .text_color(ColorToken::TextMuted)
-                        .max_w(MODEL_MAX_WIDTH),
-                    ControlSize::Icon => compact_trigger(icons::CPU),
-                }
-                .tooltip("Model for the next turn")
-                .a11y_value(label)
+                belt_control(ghost_trigger(label))
+                    .px_0()
+                    .text_xs()
+                    .text_family(FontFamilyToken::Mono)
+                    .text_color(ColorToken::TextMuted)
+                    .max_w(MODEL_MAX_WIDTH)
+                    .tooltip("Model for the next turn")
+                    .a11y_value(label)
             })
             .render(choice_details(selected)),
     )
-    .into_view()
+    .build(b)
 }
 
 pub(super) fn effort_selection(
@@ -157,7 +148,6 @@ pub(super) fn effort_picker(
     model: Signal<String>,
     effort: ReadSignal<Option<ReasoningEffort>>,
     label: ReadSignal<String>,
-    size: ControlSize,
 ) -> El {
     let hint = "Reasoning effort for the default model";
     let choices = b.list_from(
@@ -192,30 +182,17 @@ pub(super) fn effort_picker(
                 .placement(Placement::ABOVE.align(Align::End).fit(true)),
         )
         .trigger(move |_| {
-            let trigger = match size {
-                ControlSize::Label => ghost_trigger(label)
-                    .h(28.0)
-                    .min_h(0.0)
-                    .px(4.0)
-                    .text_size(11.5)
-                    .text_family(FontFamilyToken::Mono)
-                    .text_color(ColorToken::TextMuted),
-                ControlSize::Icon => compact_trigger(icons::BRAIN),
-            };
-            trigger.tooltip(hint).a11y_value(label)
+            belt_control(ghost_trigger(label))
+                .px_0()
+                .text_xs()
+                .text_family(FontFamilyToken::Mono)
+                .text_color(ColorToken::TextMuted)
+                .tooltip(hint)
+                .a11y_value(label)
         })
         .render(choice_checked(selected)),
     )
     .build(b)
-}
-
-fn compact_trigger(glyph: icons::LucideIcon) -> El {
-    icon_button(glyph)
-        .build()
-        .size(26.0)
-        .shrink(0.0)
-        .rounded(RADIUS_SM)
-        .text_color(ColorToken::TextMuted)
 }
 
 fn effort_key(effort: ReasoningEffort) -> &'static str {
@@ -296,8 +273,8 @@ pub(super) fn mode_picker(b: &mut BuildCx<'_>, mode: Signal<Mode>) -> El {
         )
         .trigger(move |_| {
             belt_control(ghost_trigger(label))
-                .px(2.0)
-                .text_size(11.0)
+                .px_0()
+                .text_xs()
                 .text_family(FontFamilyToken::Mono)
                 .text_color(move |r: &mut ReadCx<'_>| mode_tone(r.get(mode)))
                 .tooltip("Permission mode")
@@ -380,8 +357,8 @@ pub(super) fn project_picker(b: &mut BuildCx<'_>, app: App) -> View {
             .trigger(move |label| {
                 ghost_trigger(label)
                     .max_w(320.0)
-                    .px(SPACE_2)
-                    .text_size(12.5)
+                    .px_2()
+                    .text_xs()
                     .text_color(ColorToken::TextMuted)
             })
             .render(choice_details(selected)),
@@ -418,7 +395,7 @@ pub(super) fn branch_status(b: &mut BuildCx<'_>, app: App) -> El {
                 .h(BELT_HEIGHT)
                 .children(host.as_ref().map(|host| {
                     text(format!("{host} ·"))
-                        .text_size(11.0)
+                        .text_xs()
                         .text_family(FontFamilyToken::Mono)
                         .text_color(ColorToken::TextMuted)
                         .max_lines(1)
@@ -442,18 +419,11 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
     popover(octara_kit::PopoverState::controlled(open.into()))
         .test_id("composer-branches")
         .popup(toolbar_popup())
-        .style_panel(|style| {
-            style
-                .bg(ColorToken::SurfaceElevated)
-                .border(1.0)
-                .border_color(HAIRLINE)
-                .rounded(8.0)
-                .p(4.0)
-        })
+        .style_panel(style_popover_panel)
         .trigger(
             belt_control(ghost_trigger(branch.unwrap_or("branch").to_owned()))
-                .px(0.0)
-                .text_size(11.0)
+                .px_0()
+                .text_xs()
                 .text_family(FontFamilyToken::Mono)
                 .text_color(ColorToken::TextMuted)
                 .max_w(160.0)
@@ -497,7 +467,7 @@ fn branch_picker(b: &mut BuildCx<'_>, app: App, thread: &str, branch: Option<&st
                                 "No local branches"
                             }
                         })
-                        .p(SPACE_2)
+                        .p_2()
                         .text_color(ColorToken::TextMuted)
                     },
                 ))

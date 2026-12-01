@@ -13,7 +13,6 @@ use octoii_ui_core::{
         controls::frameless_input,
         popups::{ContextMenuAction, attach_context_menu},
         tokens::SUB_TOOLBAR_HEIGHT,
-        workbench::HAIRLINE,
     },
     theme::ThemeSettings,
 };
@@ -52,7 +51,6 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
     let filtering = b.signal(false);
     let controls = FileTreeControls {
         wide,
-        navigation,
         rail,
         tree,
         filter,
@@ -102,9 +100,19 @@ pub(super) fn files(b: &mut BuildCx<'_>, app: App, thread: &str) -> El {
                 if path.is_empty() {
                     return col()
                         .grow(1.)
+                        .min_h(0)
                         .min_w(0)
                         .child(files_bar(controls, None, None, None))
-                        .child(status("Select a file to preview."));
+                        .child(keyed(
+                            move |r| r.get(wide) && r.get(rail) && !r.get(navigation.jump),
+                            move |_, &rail_visible| {
+                                if rail_visible {
+                                    status("Select a file to preview.").into_view()
+                                } else {
+                                    file_tree()
+                                }
+                            },
+                        ));
                 }
                 let owner = ViewOwner::new(app, panel, &file_thread, TabKey::Files, file_id(path));
                 file_with_controls(b, owner, path.clone(), ViewAnchor::Whole, Some(controls))
@@ -169,11 +177,9 @@ fn files_bar(
         .min_w(0)
         .shrink(0.)
         .align(AlignItems::Center)
-        .gap(4)
-        .px(8)
-        .border_b(1.)
-        .border_color(HAIRLINE)
-        .child(controls.buttons())
+        .gap_1()
+        .px_4()
+        .child(controls.buttons(selection))
         .child(
             button("Files")
                 .sm()
@@ -185,11 +191,11 @@ fn files_bar(
                 })
                 .build()
                 .test_id("panel-files-root")
-                .px(4.0)
+                .px_1()
                 .min_h(22.0)
                 .h(22.0)
                 .text_family(FontFamilyToken::Mono)
-                .text_size(11.5)
+                .text_xs()
                 .text_color(ColorToken::TextMuted),
         )
         .children(path.map(|path| {
@@ -197,18 +203,18 @@ fn files_bar(
                 .min_w(0)
                 .grow(1.)
                 .align(AlignItems::Center)
-                .gap(4)
+                .gap_1()
                 .child(
                     text("/")
                         .text_family(FontFamilyToken::Mono)
-                        .text_size(11.5)
+                        .text_xs()
                         .text_color(ColorToken::TextMuted)
                         .a11y_hidden(),
                 )
                 .child(
                     text(path)
                         .text_family(FontFamilyToken::Mono)
-                        .text_size(11.5)
+                        .text_xs()
                         .text_color(ColorToken::Text)
                         .min_w(0)
                         .grow(1.)
@@ -225,7 +231,7 @@ fn files_bar(
                         .label("Filter files")
                         .placeholder("Filter…")
                         .text_family(FontFamilyToken::Mono)
-                        .text_size(11.5)
+                        .text_xs()
                         .w(120.0)
                         .h(22.0)
                         .configure_editor(move |editor| {
@@ -263,7 +269,6 @@ fn files_bar(
 #[derive(Clone, Copy)]
 struct FileTreeControls {
     wide: Memo<bool>,
-    navigation: TreeNavigation,
     rail: Signal<bool>,
     tree: Resource<Arc<Vec<String>>>,
     filter: Signal<String>,
@@ -271,34 +276,39 @@ struct FileTreeControls {
 }
 
 impl FileTreeControls {
-    fn buttons(self) -> El {
+    fn buttons(self, selection: Option<Binding<Option<String>>>) -> El {
         let Self {
-            wide,
-            navigation,
-            rail,
-            tree,
-            ..
+            wide, rail, tree, ..
         } = self;
         row()
             .align(AlignItems::Center)
             .shrink(0.)
             .child(keyed(
-                move |r| r.get(wide),
-                move |_, wide| {
-                    if *wide {
-                        icon_button(icons::FOLDER)
-                            .label("Toggle file tree")
-                            .test_id("panel-files-tree-toggle")
-                            .on_press(move |w| w.update(rail, |open| *open = !*open))
-                            .build()
+                move |r| {
+                    if r.get(wide) {
+                        "wide"
+                    } else if selection.is_some() {
+                        "back"
                     } else {
-                        button("Jump to File")
-                            .sm()
-                            .ghost()
-                            .test_id("panel-files-jump")
-                            .on_press(move |w| w.set(navigation.jump, true))
-                            .build()
+                        "none"
                     }
+                },
+                move |_, mode| match *mode {
+                    "wide" => icon_button(icons::FOLDER)
+                        .label("Toggle file tree")
+                        .test_id("panel-files-tree-toggle")
+                        .on_press(move |w| w.update(rail, |open| *open = !*open))
+                        .build(),
+                    "back" => icon_button(icons::CHEVRON_LEFT)
+                        .label("Back to files")
+                        .test_id("panel-files-back")
+                        .on_press(move |w| {
+                            if let Some(sel) = selection {
+                                w.set(sel, None);
+                            }
+                        })
+                        .build(),
+                    _ => el(),
                 },
             ))
             .child(
@@ -797,7 +807,8 @@ fn file_lines(
             move |visual, line| {
                 let owner = owner.clone();
                 source_line_action(visual)
-                    .py(0)
+                    .px_4()
+                    .py_0()
                     .justify(JustifyContent::Start)
                     .test_id(format!("panel-file-line-{line}"))
                     .style_with(move |r, style| {

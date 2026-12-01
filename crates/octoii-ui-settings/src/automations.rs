@@ -25,7 +25,6 @@ use octoii_ui_core::{
         keyed_by,
         popups::choice_details,
         surface::{feature_page, hairline_divider, section_heading},
-        tokens::{SPACE_2, SPACE_3, SPACE_4},
     },
 };
 
@@ -103,9 +102,9 @@ pub fn automations(b: &mut BuildCx<'_>, app: App) -> El {
             .w(rel(1.0))
             .max_w(740.0)
             .align_self(AlignItems::Center)
-            .px(SPACE_4)
-            .py(SPACE_4)
-            .gap(SPACE_3)
+            .px_4()
+            .py_4()
+            .gap_3()
             .child(show(
                 move |r| !r.get(creating),
                 move |_| {
@@ -176,7 +175,7 @@ fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
     let actions = row()
         .min_w(0.0)
         .wrap(FlexWrap::Wrap)
-        .gap(SPACE_2)
+        .gap_2()
         .child(action_button("Open thread", move |w| {
             app.select(w, &thread)
         }))
@@ -197,14 +196,10 @@ fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
         }));
 
     col()
-        .gap(SPACE_2)
-        .pb(SPACE_2)
+        .gap_2()
+        .pb(sp(2.0))
         .child(hairline_divider())
-        .child(
-            text(watch.name().to_owned())
-                .text_size(14.0)
-                .text_weight(550),
-        )
+        .child(text(watch.name().to_owned()).text_sm().text_weight(550))
         .child(muted(format!("{context}  ·  {kind}")))
         .child(
             text(bind(move |r| {
@@ -227,7 +222,7 @@ fn automation_row(app: App, entry: &AutomationRow, now: Signal<u64>) -> El {
                     }
                 }
             }))
-            .text_size(13.0)
+            .text_sm()
             .text_color(ColorToken::TextMuted),
         )
         .children(last.map(|run| {
@@ -386,7 +381,7 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
     );
 
     col()
-        .gap(SPACE_3)
+        .gap_3()
         .child(section_heading("New automation"))
         .child(thread_picker)
         .child(field(name, "automation-name", "Name", "Automation name"))
@@ -417,7 +412,7 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
                 ),
                 Preset::Daily => field(input, "automation-trigger-value", "Local time", "HH:MM"),
                 Preset::Webhook => col()
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(field(
                         input,
                         "automation-trigger-value",
@@ -435,7 +430,7 @@ fn creation_form(b: &mut BuildCx<'_>, app: App, creating: Signal<bool>) -> El {
         ))
         .child(
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     action_button("Create", move |w| {
                         let Some(thread) = w.get(target).filter(|id| {
@@ -511,9 +506,7 @@ fn field(
 }
 
 fn muted(value: impl IntoText) -> El {
-    text(value)
-        .text_size(13.0)
-        .text_color(ColorToken::TextMuted)
+    text(value).text_sm().text_color(ColorToken::TextMuted)
 }
 
 fn now_ms() -> u64 {

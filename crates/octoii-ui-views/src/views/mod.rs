@@ -27,7 +27,7 @@ use octoii_client::{RuntimeHandle, workspace::WorkspaceDiff};
 use octoii_core::view::{
     DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,
 };
-use octoii_ui_core::{App, design::workbench::HAIRLINE, theme::ThemeSettings};
+use octoii_ui_core::{App, theme::ThemeSettings};
 
 use crate::panel::{PanelState, TabKey};
 
@@ -402,10 +402,8 @@ pub(super) fn toolbar() -> El {
         .min_w(0)
         .shrink(0.)
         .align(AlignItems::Center)
-        .gap(4)
-        .px(8)
-        .border_b(1.)
-        .border_color(HAIRLINE)
+        .gap_1()
+        .px_4()
 }
 
 pub(super) fn quiet(label: impl IntoText) -> El {

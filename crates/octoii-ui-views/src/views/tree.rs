@@ -6,7 +6,7 @@ use octara_icons as icons;
 use octara_kit::{DrawerSide, DrawerState, drawer, tree_view};
 use octoii_ui_core::{
     App,
-    design::workbench::{HAIRLINE, telemetry},
+    design::{tokens::HAIRLINE, workbench::telemetry},
     state::WorkbenchPaneWidth,
 };
 
@@ -203,7 +203,9 @@ pub(super) fn file_tree<T>(
         .label(style.label)
         .grow(1.)
         .basis(0)
-        .p(4)
+        .p(0.0)
+        .px_2()
+        .py_1()
         .virtualized(
             VirtualOptions {
                 estimated_row_height: 26.0,
@@ -211,7 +213,7 @@ pub(super) fn file_tree<T>(
             }
             .extent_cache(nav.scroll.cache(b, ())),
         )
-        .style_row(|style| style.w(rel(1.0)).px(4).py(0).min_h(26))
+        .style_row(|style| style.w(rel(1.0)).px_2().py_0().min_h(26))
         .row(move |b, path, row_signal| {
             let Some(details) = b.read(|r| r.try_get(row_signal)) else {
                 return el();

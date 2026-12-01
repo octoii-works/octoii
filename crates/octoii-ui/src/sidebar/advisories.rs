@@ -145,12 +145,12 @@ pub(super) fn notices(b: &mut BuildCx<'_>, app: App) -> El {
                 col()
                     .test_id(format!("advisory-{server_id}"))
                     .role(Role::Status)
-                    .px(12.0)
+                    .px(sp(3.5))
                     .py(6.0)
                     .gap(2.0)
                     .child((
                         text(message)
-                            .text_size(12.0)
+                            .text_xs()
                             .max_lines(2)
                             .text_overflow(TextOverflow::Ellipsis),
                         row().align(AlignItems::Center).gap(2.0).child((

@@ -2,23 +2,33 @@ use std::time::Duration;
 
 use octara::prelude::*;
 use octara_kit::{PopupOptions, button, popover};
-use octoii_core::agent::AgentPhase;
+use octoii_core::{agent::AgentPhase, permissions::Mode};
 use octoii_ui_views::panel::{PanelState, open_changes};
 
 use crate::{
     App,
     bridge::{SharedThread, SpendingCache, token_count},
     design::{
-        surface::ghost_trigger,
-        tokens::SPACE_1,
-        workbench::{HAIRLINE, telemetry},
+        popups::style_popover_panel, surface::ghost_trigger, tokens::STATUSLINE_HEIGHT,
+        workbench::telemetry,
     },
 };
 
-use super::controls::{branch_status, mode_picker};
+use super::controls::{
+    branch_status, effort_caption, effort_picker, effort_selection, mode_picker, model_label,
+    model_picker,
+};
 
-pub(super) const BELT_HEIGHT: f32 = 22.0;
+pub(super) const BELT_HEIGHT: f32 = STATUSLINE_HEIGHT;
 const RING_DELAY: Duration = Duration::from_millis(150);
+
+fn context_percent(used: u64, limit: u64) -> Option<u64> {
+    if used == 0 || limit == 0 {
+        return None;
+    }
+    let pct = (used as f64 / limit as f64 * 100.0).round() as u64;
+    (pct > 0).then_some(pct)
+}
 
 pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
     let panel = PanelState::from_context(b);
@@ -46,27 +56,29 @@ pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
     let context_signals = context_stats(b, app, projection);
     let context = context_signals.ratio;
     let context_summary = context_signals.summary;
-    let show_context = move |r: &mut ReadCx<'_>| {
-        !r.get(app.layout.compact)
-            && r.get(context)
-                .is_some_and(|(used, limit)| used > 0 && limit > 0)
-    };
+    let context_slot = context_popover(b, app, projection, context, context_summary);
 
     row()
         .test_id("composer-utility-belt")
         .align(AlignItems::Center)
         .min_w(0.0)
         .h(BELT_HEIGHT)
-        .px(0.0)
+        .px_0()
         .gap(5.0)
-        .child(branch_status(b, app).shrink(1.0))
+        .text_xs()
+        .text_family(FontFamilyToken::Mono)
+        .text_color(ColorToken::TextMuted)
         .child(show(
-            move |r| has_branch(r) && has_diff(r),
+            move |r| !r.get(app.layout.compact) || !has_diff(r),
+            move |b| branch_status(b, app).shrink(1.0),
+        ))
+        .child(show(
+            move |r| !r.get(app.layout.compact) && has_branch(r) && has_diff(r),
             |_| separator_dot(),
         ))
         .child(diff_capsule(diff, app, panel))
         .child(show(
-            move |r| r.get(app.status.copied_notice),
+            move |r| !r.get(app.layout.compact) && r.get(app.status.copied_notice),
             move |_| {
                 row()
                     .align(AlignItems::Center)
@@ -78,19 +90,58 @@ pub(super) fn belt(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                     .child(
                         telemetry("Copied")
                             .test_id("utility-copied")
-                            .text_size(11.0)
+                            .text_xs()
                             .text_color(ColorToken::TextMuted),
                     )
             },
         ))
         .child(spacer().grow(1.0).min_w(0.0))
-        .child(show(show_context, move |b| {
-            context_popover(b, app, projection, context, context_summary)
-        }))
-        .child(show(show_context, |_| separator_dot()))
+        .child(belt_settings(
+            b,
+            app,
+            app.composer.model,
+            app.composer.mode,
+            Some(context_slot),
+        ))
+}
+
+pub(super) fn belt_settings(
+    b: &mut BuildCx<'_>,
+    app: App,
+    model: Signal<String>,
+    mode: Signal<Mode>,
+    context: Option<View>,
+) -> El {
+    let effort = effort_selection(b, app, model);
+    let model_caption = model_label(b, model);
+    let effort_caption = effort_caption(b, effort);
+    row()
+        .align(AlignItems::Center)
+        .gap(5.0)
+        .shrink(0.0)
+        .child(model_picker(b, app, model, model_caption))
         .child(show(
-            move |r| !r.get(app.layout.compact) || !has_diff(r),
-            move |b| mode_picker(b, app.composer.mode),
+            move |r| !r.get(app.layout.compact),
+            move |b| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(5.0)
+                    .shrink(0.0)
+                    .child(separator_dot())
+                    .child(effort_picker(b, app, model, effort, effort_caption))
+            },
+        ))
+        .children(context)
+        .child(show(
+            move |r| !r.get(app.layout.compact),
+            move |b| {
+                row()
+                    .align(AlignItems::Center)
+                    .gap(5.0)
+                    .shrink(0.0)
+                    .child(separator_dot())
+                    .child(mode_picker(b, mode))
+            },
         ))
 }
 
@@ -103,7 +154,7 @@ pub(super) fn belt_control(trigger: El) -> El {
 
 fn separator_dot() -> El {
     telemetry("·")
-        .text_size(11.0)
+        .text_xs()
         .text_color(ColorToken::TextMuted)
         .select_none()
         .a11y_hidden()
@@ -213,17 +264,22 @@ fn context_popover(
         },
     );
     show(
-        move |r| r.get(visible) && r.get(context).is_some(),
+        move |r| {
+            !r.get(app.layout.compact)
+                && r.get(visible)
+                && r.get(context)
+                    .and_then(|(used, limit)| context_percent(used, limit))
+                    .is_some()
+        },
         move |b| {
             let trigger = belt_control(ghost_trigger(move |r: &mut ReadCx<'_>| {
-                r.get(context).map_or_else(String::new, |(used, limit)| {
-                    let pct = (used as f64 / limit as f64 * 100.0).round() as u64;
-                    format!("{pct}%")
-                })
+                r.get(context)
+                    .and_then(|(used, limit)| context_percent(used, limit))
+                    .map_or_else(String::new, |pct| format!("{pct}%"))
             }))
             .test_id("composer-context-percent")
-            .px(2.0)
-            .text_size(11.0)
+            .px_0()
+            .text_xs()
             .text_family(FontFamilyToken::Mono)
             .text_color(move |r: &mut ReadCx<'_>| {
                 let high = r
@@ -240,21 +296,14 @@ fn context_popover(
             .tooltip(move |r: &mut ReadCx<'_>| context_label(r.get(context)))
             .preserve_focus_on_press();
 
-            popover(octara_kit::PopoverState::controlled(open.into()))
+            let pop = popover(octara_kit::PopoverState::controlled(open.into()))
                 .test_id("composer-context")
                 .popup(
                     PopupOptions::default()
                         .placement(Placement::ABOVE.align(Align::End).fit(true))
                         .width(236.0),
                 )
-                .style_panel(|style| {
-                    style
-                        .bg(ColorToken::SurfaceElevated)
-                        .border(1.0)
-                        .border_color(HAIRLINE)
-                        .rounded(8.0)
-                        .p(10.0)
-                })
+                .style_panel(|style| style_popover_panel(style).p(10.0))
                 .trigger(trigger)
                 .content(move |_| {
                     let can_compact = move |r: &mut ReadCx<'_>| {
@@ -320,7 +369,13 @@ fn context_popover(
                                 .align_self(AlignItems::Start),
                         )
                 })
-                .build(b)
+                .build(b);
+            row()
+                .align(AlignItems::Center)
+                .gap(5.0)
+                .shrink(0.0)
+                .child(separator_dot())
+                .child(pop)
         },
     )
 }
@@ -328,19 +383,15 @@ fn context_popover(
 fn stat_row(label: &'static str, value: impl Fn(&mut ReadCx<'_>) -> String + 'static) -> El {
     row()
         .align(AlignItems::Center)
-        .gap(SPACE_1)
+        .gap_1()
         .min_w(0.0)
         .child(
             text(label)
-                .text_size(11.5)
+                .text_xs()
                 .text_color(ColorToken::TextMuted)
                 .grow(1.0),
         )
-        .child(
-            telemetry(value)
-                .text_size(11.5)
-                .text_color(ColorToken::Text),
-        )
+        .child(telemetry(value).text_xs().text_color(ColorToken::Text))
 }
 
 fn context_label(context: Option<(u64, u64)>) -> String {
@@ -371,21 +422,21 @@ fn diff_capsule(diff: ReadSignal<Option<(u64, u64)>>, app: App, panel: PanelStat
                 format!("{added} additions, {removed} deletions")
             })
             .shrink(0.0)
-            .px(0.0)
-            .gap(4.0)
+            .px_0()
+            .gap_1()
             .align(AlignItems::Center)
             .child(
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("+{}", r.get(diff).unwrap_or_default().0)
                 })
-                .text_size(11.0)
+                .text_xs()
                 .text_color(ColorToken::Success),
             )
             .child(
                 telemetry(move |r: &mut ReadCx<'_>| {
                     format!("−{}", r.get(diff).unwrap_or_default().1)
                 })
-                .text_size(11.0)
+                .text_xs()
                 .text_color(ColorToken::Danger),
             )
         },

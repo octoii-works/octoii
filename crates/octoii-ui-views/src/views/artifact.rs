@@ -3,14 +3,11 @@
 use std::{fmt, sync::Arc};
 
 use octara::prelude::*;
-use octara_kit::{button, separator};
+use octara_kit::button;
 use octoii_core::view::{ArtifactEntry, ArtifactManifest, ViewAnchor, ViewEvidence, ViewKind};
 use octoii_ui_core::{
     App,
-    design::{
-        code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
-        workbench::HAIRLINE,
-    },
+    design::code::{SOURCE_PREVIEW_BYTES, paint_source, source_language},
 };
 
 use super::{
@@ -58,7 +55,7 @@ pub(super) fn artifact_inline(app: App, thread: &str, artifact: &str, path: Opti
     let fetch_thread = Arc::<str>::from(thread);
     preview_viewport()
         .test_id("inline-artifact")
-        .p(8)
+        .p_2()
         .child(artifact_manifest(
             app,
             thread,
@@ -197,7 +194,6 @@ fn artifact_files(
                 );
             },
         ))
-        .child(separator().bg(HAIRLINE))
         .child(keyed(
             move |r| r.get(selected).unwrap_or_default(),
             move |b, path| {
@@ -271,7 +267,7 @@ fn artifact_files(
                             .child(
                                 viewport()
                                     .test_id("panel-artifact-preview")
-                                    .p(12)
+                                    .p_3()
                                     .child(preview),
                             )
                     },

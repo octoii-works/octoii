@@ -7,8 +7,8 @@ use octara_kit::{ButtonVariant, Separator, button, separator, theme::parts::popu
 use crate::{
     App,
     design::navigation::history_controls,
-    design::tokens::{HEADER_HEIGHT, SPACE_2, SPACE_3, SPACE_6, SUB_TOOLBAR_HEIGHT},
-    design::workbench::{Border, HAIRLINE},
+    design::tokens::{HAIRLINE, HEADER_HEIGHT, SUB_TOOLBAR_HEIGHT},
+    design::workbench::Border,
 };
 
 pub fn hairline_divider() -> Separator {
@@ -63,18 +63,16 @@ pub fn toolbar_bar() -> El {
         .shrink(0.0)
         .min_h(SUB_TOOLBAR_HEIGHT)
         .min_w(0.0)
-        .gap(SPACE_2)
-        .px(SPACE_3)
-        .py(SPACE_1_HALF)
+        .gap_2()
+        .px_3()
+        .py(sp(1.5))
 }
-
-const SPACE_1_HALF: f32 = 6.0;
 
 pub fn section_heading(title: &'static str) -> El {
     text(title)
         .role(Role::Heading)
         .level(3)
-        .text_size(13.0)
+        .text_sm()
         .text_weight(600)
 }
 
@@ -95,18 +93,17 @@ pub fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
                 .window_drag_region(true)
                 .shrink(0.0)
                 .align(AlignItems::Center)
-                .gap(SPACE_3)
+                .gap_3()
                 .style_with(move |r, style| {
                     let chrome = r.get(app.layout.chrome_padding);
-                    let left = if r.get(app.layout.compact) || !r.get(app.layout.sidebar_open) {
-                        chrome.left
-                    } else {
-                        0.0
-                    };
+                    let docked_sidebar = !r.get(app.layout.compact)
+                        && r.get(app.layout.sidebar_open)
+                        && !r.get(app.layout.main_zoomed);
+                    let left = if docked_sidebar { 0.0 } else { chrome.left };
                     style
                         .min_h(HEADER_HEIGHT.max(chrome.bottom))
-                        .pl(SPACE_6 + left)
-                        .pr(SPACE_6 + chrome.right)
+                        .pl(24.0 + left)
+                        .pr(24.0 + chrome.right)
                 })
                 .child(history_controls(
                     "navigation",
@@ -120,7 +117,7 @@ pub fn feature_page(app: App, title: &'static str, id: &'static str) -> El {
                         .tab_index(-1)
                         .role(Role::Heading)
                         .level(1)
-                        .text_size(16.0)
+                        .text_base()
                         .text_weight(600),
                 ),
         )

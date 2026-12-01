@@ -4,10 +4,7 @@ use octara::prelude::*;
 use octara_kit::{button, number_field, switch, text_field};
 use octoii_ui_core::{
     App,
-    design::{
-        controls::{frameless_input, segmented_control, setting_row},
-        tokens::SPACE_2,
-    },
+    design::controls::{frameless_input, segmented_control, setting_row},
     theme::{
         AppearanceMode, MAX_FONT_SIZE, MIN_FONT_SIZE, ReduceMotion, ThemeSettings,
         TranscriptDensity,
@@ -124,7 +121,7 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
             .into_view()
         }
         Control::ResetAppearance => {
-            return col().pb(SPACE_2).child(
+            return col().pb(sp(2.0)).child(
                 button(setting.name)
                     .sm()
                     .ghost()
@@ -134,8 +131,8 @@ pub(super) fn control(b: &mut BuildCx<'_>, app: App, setting: &Setting) -> El {
                         w.set_if_changed(preferences, ThemeSettings::default());
                     })
                     .build()
-                    .bg(ColorToken::Text.alpha(0.04))
-                    .hover(|style| style.bg(ColorToken::Text.alpha(0.08))),
+                    .bg(ColorToken::Surface)
+                    .hover(|style| style.bg(ColorToken::SurfaceHover)),
             );
         }
         _ => unreachable!("appearance control is registered in General"),

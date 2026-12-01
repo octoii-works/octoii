@@ -11,11 +11,9 @@ use octara_markdown::{BuiltinHighlighter, CodeHighlighter};
 
 use crate::{
     App,
-    design::{
-        popups::{ContextMenuAction, attach_context_menu},
-        tokens::{RADIUS_SM, SPACE_1, SPACE_2},
-    },
+    design::popups::{ContextMenuAction, attach_context_menu},
     prose::{copy_to_clipboard, selection_context_actions},
+    theme::CODE_BG,
 };
 
 pub const SOURCE_PREVIEW_BYTES: usize = 64 * 1024;
@@ -117,17 +115,17 @@ pub fn tool_payload_card(
     let body = col()
         .w(rel(1.0))
         .min_w(0.0)
-        .rounded(RADIUS_SM)
+        .rounded_md()
         .bg(match tone {
-            CodeTone::Neutral => ColorToken::Background.mix(ColorToken::Surface, 0.72),
+            CodeTone::Neutral => CODE_BG.into(),
             CodeTone::Error => ColorToken::Background.mix(ColorToken::Danger, 0.10),
         })
         .scroll_policy(ScrollPolicy {
             axes: ScrollAxes::Y,
             ..ScrollPolicy::default()
         })
-        .px(10.0)
-        .py(SPACE_2)
+        .px_2()
+        .py_2()
         .selectable(true)
         .text_family(FontFamilyToken::Mono)
         .style_with(move |r, style| {
@@ -142,7 +140,7 @@ pub fn tool_payload_card(
         .test_id(test_id.clone())
         .w(rel(1.0))
         .min_w(0.0)
-        .gap(SPACE_1)
+        .gap_1()
         .child(header)
         .child(body);
 
@@ -205,19 +203,15 @@ fn line_ranges(source: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 }
 
 fn code_header(label: impl IntoText, tone: CodeTone) -> El {
-    row()
-        .select_none()
-        .align(AlignItems::Center)
-        .gap(SPACE_2)
-        .child(
-            text(label)
-                .text_size(11.0)
-                .text_weight(500)
-                .text_color(match tone {
-                    CodeTone::Neutral => ColorToken::TextMuted.alpha(0.85),
-                    CodeTone::Error => ColorToken::Danger.into(),
-                }),
-        )
+    row().select_none().align(AlignItems::Center).gap_2().child(
+        text(label)
+            .text_xs()
+            .text_weight(500)
+            .text_color(match tone {
+                CodeTone::Neutral => ColorToken::TextMuted,
+                CodeTone::Error => ColorToken::Danger,
+            }),
+    )
 }
 
 #[cfg(test)]

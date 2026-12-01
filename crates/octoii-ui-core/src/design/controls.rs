@@ -7,7 +7,7 @@ use octara_kit::{Segmented, button, headless::Choice, segmented};
 use crate::{
     App,
     design::{
-        tokens::{NAV_ROW_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5},
+        tokens::{NAV_ROW_HEIGHT, SEGMENT_ACTIVE_BG, SEGMENT_TRACK_BG},
         workbench::telemetry,
     },
 };
@@ -25,9 +25,7 @@ pub fn nav_row(content: El) -> El {
 
 /// Quiet secondary metadata caption.
 pub fn quiet_text(content: impl IntoText) -> El {
-    text(content)
-        .text_size(11.5)
-        .text_color(ColorToken::TextMuted)
+    text(content).text_xs().text_color(ColorToken::TextMuted)
 }
 
 pub fn thread_link(app: App, id: &str) -> El {
@@ -58,8 +56,8 @@ pub fn setting_row(label: &'static str, description: &'static str, control: impl
     row()
         .align(AlignItems::Center)
         .wrap(FlexWrap::Wrap)
-        .gap_x(SPACE_4)
-        .gap_y(SPACE_2)
+        .gap_x(sp(4.0))
+        .gap_y(sp(2.0))
         .min_w(0.0)
         .py(2.0)
         .child(
@@ -88,24 +86,24 @@ pub fn setting_row(label: &'static str, description: &'static str, control: impl
 pub fn compact_setting_row(label: impl IntoText, control: impl IntoView) -> El {
     row()
         .align(AlignItems::Center)
-        .gap(SPACE_3)
+        .gap_3()
         .min_w(0.0)
-        .py(4.0)
+        .py_1()
         .child(text(label).text_size(13.5).grow(1.0).min_w(0.0))
         .child(control)
 }
 
 /// Clean frameless vertical list separated solely by generous whitespace (zero horizontal dividers).
 pub fn setting_list(rows: impl IntoIterator<Item = impl IntoView>) -> El {
-    col().min_w(0.0).gap(SPACE_5).children(rows)
+    col().min_w(0.0).gap_5().children(rows)
 }
 
 /// Canonical `+added −removed` diff counter shared by header, sidebar, details, and panel.
 pub fn diff_badge(added: u64, removed: u64) -> El {
     row()
         .shrink(0.0)
-        .gap(SPACE_1)
-        .text_size(FontSizeToken::Xs)
+        .gap_1()
+        .text_xs()
         .children(
             (added > 0 || removed == 0)
                 .then(|| telemetry(format!("+{added}")).text_color(ColorToken::Success)),
@@ -120,14 +118,14 @@ pub fn status_pill(tone: ColorToken, glyph: icons::LucideIcon, label: &'static s
     row()
         .shrink(0.0)
         .h(22.0)
-        .px(SPACE_2)
-        .gap(SPACE_1)
+        .px_2()
+        .gap_1()
         .align(AlignItems::Center)
         .rounded(Radius::Full)
         .bg(tone.alpha(0.14))
         .text_color(tone)
         .child(icon(glyph.into()).size(12.0).a11y_hidden())
-        .child(text(label).text_size(11.5).text_weight(500).a11y_hidden())
+        .child(text(label).text_xs().text_weight(500).a11y_hidden())
 }
 
 /// Binds a typed product choice to a Kit segmented control.
@@ -160,30 +158,30 @@ pub fn segmented_control<T: Copy + Eq + 'static, const N: usize>(
         .style_track(|style| {
             style
                 .border(0.0)
-                .bg(ColorToken::Text.alpha(0.04))
-                .rounded(RadiusToken::Md)
+                .bg(SEGMENT_TRACK_BG)
+                .rounded_md()
                 .p(2.0)
                 .gap(2.0)
         })
         .style_indicator(|style| {
             style
-                .bg(ColorToken::Text.alpha(0.10))
+                .bg(SEGMENT_ACTIVE_BG)
                 .shadow(Shadows::None)
-                .rounded(RadiusToken::Sm)
+                .rounded_sm()
         })
 }
 
-/// Applies a soft frameless 4% fill to single-line editors in Settings and pickers,
+/// Applies a soft frameless fill to single-line editors in Settings and pickers,
 /// brightening subtly on focus with zero hard resting borders.
 pub fn frameless_input<C>(editor: El<C>) -> El<C> {
     editor
         .border(0.0)
-        .bg(ColorToken::Text.alpha(0.04))
-        .rounded(RadiusToken::Md)
+        .bg(ColorToken::Surface)
+        .rounded_md()
         .when(State::FOCUS_WITHIN, |style| {
             style
-                .bg(ColorToken::Text.alpha(0.06))
+                .bg(ColorToken::SurfaceSelected)
                 .ring(1.0)
-                .ring_color(ColorToken::Text.alpha(0.14))
+                .ring_color(ColorToken::BorderStrong)
         })
 }

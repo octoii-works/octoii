@@ -23,7 +23,7 @@ use crate::{
         disclosure::{disclosure_branch, disclosure_row},
         keyed_by,
         popups::{ContextMenuAction, attach_context_menu},
-        tokens::{SPACE_1, SPACE_2, SPACE_3, SPACE_4},
+        tokens::USER_BUBBLE_BG,
         workbench::telemetry,
     },
     prose::{copy_to_clipboard, selection_context_actions, strip_internal_directives},
@@ -61,7 +61,7 @@ pub(super) fn entry(
             let gap = if is_last(r) {
                 r.get(app.appearance.prose_theme).turn_gap
             } else {
-                SPACE_2
+                r.with(app.appearance.active_theme, |t| t.spacing_step() * 2.0)
             };
             style.pb(gap)
         });
@@ -119,7 +119,7 @@ pub(super) fn entry(
                 .test_id(format!("thread-row-{seq}"))
                 .w(rel(1.0))
                 .min_w(0.0)
-                .pb(SPACE_4)
+                .pb(sp(4.0))
                 .child(keyed_by(
                     "timeline-entry",
                     move |r| {
@@ -198,7 +198,7 @@ fn thought(b: &mut BuildCx<'_>, item: ReplyItem, source: RowSignal<TimelineRow>)
     col()
         .w(rel(1.0))
         .min_w(0.0)
-        .pb(SPACE_4)
+        .pb(sp(4.0))
         .test_id(move |r: &mut ReadCx<'_>| -> Arc<str> {
             r.try_with(source, |row| match row {
                 TimelineRow::Thought {
@@ -353,9 +353,9 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
         ThreadEvent::TurnFailed { summary } | ThreadEvent::InterruptNotice { summary, .. } => row()
             .w(rel(1.0))
             .min_w(0.0)
-            .gap(SPACE_2)
-            .pl(SPACE_3)
-            .py(SPACE_1)
+            .gap_2()
+            .pl(sp(3.0))
+            .py_1()
             .align(AlignItems::Start)
             .child(
                 el().w(2.0)
@@ -370,19 +370,19 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
                 text(summary)
                     .grow(1.0)
                     .min_w(0.0)
-                    .text_size(13.0)
+                    .text_sm()
                     .text_wrap(TextWrap::Words)
                     .text_color(ColorToken::Danger),
             ),
         ThreadEvent::TurnCancelled => row()
             .align(AlignItems::Center)
-            .gap(SPACE_2)
+            .gap_2()
             .text_color(ColorToken::TextMuted)
             .child(icon(icons::CIRCLE_MINUS.into()).size(13.0).a11y_hidden())
-            .child(text("Stopped").text_size(12.5)),
+            .child(text("Stopped").text_xs()),
         ThreadEvent::CheckpointReverted { turn_id, .. } => {
             text(format!("Restored checkpoint before turn {turn_id}"))
-                .text_size(12.5)
+                .text_xs()
                 .text_color(ColorToken::TextMuted)
         }
         ThreadEvent::CompactionRecap { summary, .. } => {
@@ -398,9 +398,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
         }
         ThreadEvent::ApprovalResolved(resolution) => {
             resolution.answer().map_or_else(el, |answer| {
-                text(answer)
-                    .text_size(13.0)
-                    .text_color(ColorToken::TextMuted)
+                text(answer).text_sm().text_color(ColorToken::TextMuted)
             })
         }
         _ => el(),
@@ -411,18 +409,17 @@ fn user_message(app: App) -> El {
     col()
         .min_w(0.0)
         .max_w(rel(0.72))
-        .gap(SPACE_1)
-        .rounded(8.0)
+        .gap_1()
+        .rounded_lg()
         .py(10.0)
         .px(14.0)
-        .border(1.0)
-        .border_color(ColorToken::Text.alpha(0.06))
+        .border(0.0)
         .style_with(move |r, style| {
             let prose = r.get(app.appearance.prose_theme);
             let bg: ColorValue = if r.get(app.appearance.theme.window_transparency()) {
-                ColorToken::Text.alpha(0.05)
+                USER_BUBBLE_BG.alpha(0.85)
             } else {
-                ColorToken::Surface.into()
+                USER_BUBBLE_BG.into()
             };
             style
                 .bg(bg)
@@ -475,7 +472,7 @@ fn provisional(
         .w(rel(1.0))
         .min_w(0.0)
         .align(AlignItems::End)
-        .pb(SPACE_4)
+        .pb(sp(4.0))
         .child(
             user_message(app)
                 .test_id(id)
@@ -502,7 +499,7 @@ fn provisional(
                         .align_self(AlignItems::Start)
                         .role(Role::Status)
                         .live(Live::Polite)
-                        .text_size(11.5)
+                        .text_xs()
                         .text_color(ColorToken::TextMuted),
                 ),
         )
@@ -584,7 +581,7 @@ pub(super) fn live_tools(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
     col()
         .test_id("thread-live-tools")
         .w(rel(1.0))
-        .pb(SPACE_4)
+        .pb(sp(4.0))
         .min_w(0.0)
         .child(disclosure_row(
             b,
@@ -609,7 +606,7 @@ pub(super) fn live_tools(b: &mut BuildCx<'_>, live: ThreadLiveHub) -> El {
                         .min_w(0.0)
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis)
-                        .text_size(12.5)
+                        .text_xs()
                         .text_color(ColorToken::TextMuted)
                 }))
             },

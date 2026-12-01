@@ -4,7 +4,9 @@ use octara::prelude::*;
 use octara_icons::{self as icons, LucideIcon};
 use octoii_core::catalog::WorkspaceColor;
 
-pub const HAIRLINE: ColorValue = ColorToken::Text.alpha(0.06);
+use crate::theme::HAIRLINE;
+
+const BORDER_INK: ColorValue = ColorValue::Token(HAIRLINE);
 
 pub const fn workspace_color(color: WorkspaceColor) -> Color {
     rgb(match color {
@@ -46,7 +48,7 @@ static BORDER_HAIRLINE: CompiledStyle = CompiledStyle::new(
         StyleProp::BorderBottom(ONE),
         StyleProp::BorderLeft(ONE),
     ],
-    &[StyleProp::StaticColor(ColorTarget::Border, &HAIRLINE)],
+    &[StyleProp::StaticColor(ColorTarget::Border, &BORDER_INK)],
     &[],
     &[],
 );
@@ -57,7 +59,7 @@ static BORDER_LEADING_RAIL: CompiledStyle = CompiledStyle::new(
         0,
     ],
     &[StyleProp::BorderStart(Length::Px(2.0))],
-    &[StyleProp::StaticColor(ColorTarget::Border, &HAIRLINE)],
+    &[StyleProp::StaticColor(ColorTarget::Border, &BORDER_INK)],
     &[],
     &[],
 );
@@ -99,9 +101,9 @@ pub fn telemetry(value: impl IntoText) -> El {
 #[ui]
 pub fn diff_counts(added: u64, removed: u64) -> El {
     row()
-        .gap(4.0)
+        .gap_1()
         .align(AlignItems::Center)
-        .text_size(11.5)
+        .text_xs()
         .child(telemetry(format!("+{added}")).text_color(ColorToken::Success))
         .child(telemetry(format!("−{removed}")).text_color(ColorToken::Danger))
 }

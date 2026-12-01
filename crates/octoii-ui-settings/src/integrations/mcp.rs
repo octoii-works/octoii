@@ -10,7 +10,6 @@ use octoii_ui_core::{
         disclosure::disclosure_row,
         keyed_by,
         surface::{hairline_divider, section_heading},
-        tokens::{SPACE_2, SPACE_3},
     },
 };
 
@@ -193,11 +192,11 @@ pub(crate) fn mcp(b: &mut BuildCx<'_>, app: App, guard: LeaveGuard) -> El {
     });
     col()
         .min_w(0.0)
-        .gap(SPACE_3)
+        .gap_3()
         .child(
             row()
                 .align(AlignItems::Center)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(section_heading("MCP servers").grow(1.0))
                 .child(
                     action_button("Add server", move |w| editor.open_new(w))
@@ -250,7 +249,7 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
     let refresh_name = name.to_owned();
     let remove_name = name.to_owned();
     col()
-        .gap(SPACE_2)
+        .gap_2()
         .child(hairline_divider())
         .child(disclosure_row(
             b,
@@ -258,7 +257,7 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
             open.into(),
             row()
                 .align(AlignItems::Center)
-                .gap(SPACE_2)
+                .gap_2()
                 .child(text(name.to_owned()).text_weight(550))
                 .child(muted(bind(move |r| {
                     r.with(health, |health| health.label())
@@ -266,7 +265,7 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
             move |_| {
                 col()
                     .min_w(0.0)
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(muted(details.clone()))
                     .child(keyed_by(
                         "mcp-health",
@@ -277,7 +276,7 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
                             }
                             Health::Healthy(tools) => col()
                                 .min_w(0.0)
-                                .gap(SPACE_2)
+                                .gap_2()
                                 .children(tools.iter().cloned().map(muted)),
                             Health::Error(error) => muted(error.clone()),
                             _ => col(),
@@ -286,7 +285,7 @@ fn server_row(b: &mut BuildCx<'_>, app: App, editor: Editor, name: &str, config:
                     .child(
                         row()
                             .wrap(FlexWrap::Wrap)
-                            .gap(SPACE_2)
+                            .gap_2()
                             .child(
                                 action_button("Refresh", {
                                     let name = refresh_name.clone();
@@ -356,7 +355,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
         ],
     );
     col()
-        .gap(SPACE_2)
+        .gap_2()
         .child(hairline_divider())
         .child(show(
             move |r| r.get(editor.target) == Some(Target::New),
@@ -368,7 +367,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
             move |r| r.get(editor.transport),
             move |_, transport| match transport {
                 Transport::Stdio => col()
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(field(
                         editor.address,
                         editor.saving,
@@ -384,7 +383,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
                             .placeholder(r#"["--stdio"]"#),
                     ),
                 Transport::Http => col()
-                    .gap(SPACE_2)
+                    .gap_2()
                     .child(field(
                         editor.address,
                         editor.saving,
@@ -410,7 +409,7 @@ fn editor_form(b: &mut BuildCx<'_>, app: App, editor: Editor) -> El {
         ))
         .child(
             row()
-                .gap(SPACE_2)
+                .gap_2()
                 .child(
                     action_button("Save server", move |w| save_server(w, app, editor))
                         .test_id("mcp-save-server")
@@ -479,7 +478,5 @@ fn field(
 }
 
 fn muted(value: impl IntoText) -> El {
-    text(value)
-        .text_size(13.0)
-        .text_color(ColorToken::TextMuted)
+    text(value).text_sm().text_color(ColorToken::TextMuted)
 }
