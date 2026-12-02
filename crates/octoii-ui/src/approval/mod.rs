@@ -77,7 +77,7 @@ fn routine(call: &ToolEffectInput) -> bool {
 impl RequestKey {
     fn is_presented(&self, r: &mut ReadCx<'_>, app: App) -> bool {
         r.with(app.security, |surface| {
-            matches!(surface, Some(SecurityRequest::Approval { thread, request })
+            matches!(surface, Some(SecurityRequest::Approval { thread, request, .. })
                 if *thread == self.thread && *request == self.request)
         })
     }
@@ -105,6 +105,7 @@ impl RequestKey {
         w: &mut WriteCx<'_>,
         app: App,
         intent: ApprovalIntent,
+        collected: Option<octoii_core::secrets::Redacted<String>>,
         on_failure: impl FnOnce(&mut WriteCx<'_>, Error) + 'static,
     ) {
         let runtime = app.runtime(w);
@@ -114,14 +115,17 @@ impl RequestKey {
                 self.with_current(r, app, |request| request.kind.requires_presence())
                     .unwrap_or(false)
             });
-        let owner = if runtime.uses_resident_daemon() && protected {
+        let owner = if collected.is_some() || (runtime.uses_resident_daemon() && protected) {
             w.scope()
         } else {
             app.scope
         };
         w.set(app.activity.resolved_approval, Some(thread.clone()));
         w.spawn_in(owner, "Resolve approval", move |task| async move {
-            let result = runtime.resolve_approval(&thread, intent).await;
+            let result = match collected {
+                Some(value) => runtime.collect_secret(&thread, intent, value).await,
+                None => runtime.resolve_approval(&thread, intent).await,
+            };
             task.write(move |w| match result {
                 Ok(_) => {
                     if protected {

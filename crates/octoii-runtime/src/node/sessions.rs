@@ -497,9 +497,15 @@ impl Node {
         else {
             return Ok(false);
         };
-        let item =
-            crate::approval::sign_approval(&self.profile, &scope, &snapshot, lease.epoch, approval)
-                .await?;
+        let item = crate::approval::sign_approval(
+            &self.profile,
+            &scope,
+            &snapshot,
+            lease.epoch,
+            approval,
+            self.hub_client(),
+        )
+        .await?;
         approval.require_current(scope.id())?;
         submit_inbox(&scope, self.profile.timestamp(), &item).await?;
         self.wake_after_turn(&summary);
@@ -700,10 +706,10 @@ impl Node {
         let summary = self.profile.thread(thread).await?;
         let scope = self.profile.scope(summary.scope_id)?;
         let snapshot = scope.reader().snapshot().await?;
-        let raw = scope
-            .reader()
-            .get(&snapshot, &octoii_core::schema::event_key(turn_id))
+        let (_, raw) = siphon_durable::ReadScopeCx::at(scope.reader(), &snapshot)
+            .read_events_range(turn_id..=turn_id)
             .await?
+            .pop()
             .ok_or(Error::InvalidService("turn event not found"))?;
         let event: octoii_core::agent::ThreadEvent = octoii_core::schema::decode(raw.as_ref())?;
         let octoii_core::agent::ThreadEvent::UserMessage {
@@ -747,7 +753,11 @@ impl Node {
         }
     }
 
-    pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
+    pub async fn set_secret(
+        &self,
+        name: &str,
+        value: octoii_core::secrets::Redacted<String>,
+    ) -> Result<()> {
         self.profile.set_secret(name, value).await?;
         self.sessions.invalidate(None);
         Ok(())

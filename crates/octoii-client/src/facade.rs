@@ -14,6 +14,7 @@ use octoii_core::{
     llm::{InputContent, ReasoningEffort},
     memory::MemoryEntry,
     permissions::Mode,
+    secrets::Redacted,
     stream::LiveSubscription,
     view::ViewEvidence,
 };
@@ -27,7 +28,7 @@ use crate::{
     DeviceGrant, DeviceId, DeviceRequest, Error, ModelInfo, NewThread, PeerTunnelConfig, Result,
     RuntimeEvent, RuntimeOp, RuntimeReply, TurnOutcome,
     connection::{Connection, Job, Startup},
-    ipc::{DaemonStatus, TurnOptions},
+    ipc::{DaemonStatus, TurnOptions, VaultOp},
     reactive::ReactiveStore,
     workspace::{
         ARTIFACT_LIMIT, AttachmentData, AttachmentReply, DiffScope, WorkspaceAction, WorkspaceDiff,
@@ -41,6 +42,12 @@ const COMMAND_CAPACITY: usize = 64;
 #[async_trait::async_trait(?Send)]
 pub trait Backend: 'static {
     async fn execute(&self, op: RuntimeOp) -> Result<RuntimeReply>;
+    async fn write_vault(&self, _op: VaultOp, _value: Redacted<String>) -> Result<RuntimeReply> {
+        Err(Error::InvalidService(
+            "this backend does not provide a credential vault",
+        ))
+    }
+
     async fn subscribe_live(&self, thread: &str) -> Result<LiveSubscription>;
 
     async fn drain(&self, mut requests: JoinSet<()>) {
@@ -162,6 +169,14 @@ impl RuntimeHandle {
         self
     }
 
+    /// Window-local selection over the same verified projections and resident writer.
+    pub fn for_window(&self) -> Self {
+        Self {
+            store: self.store.for_window(),
+            ..self.clone()
+        }
+    }
+
     pub fn reactive(&self) -> ReactiveStore {
         self.store.clone()
     }
@@ -212,16 +227,56 @@ impl RuntimeHandle {
     /// Loads a page before the projected history cursor for an open thread.
     pub async fn load_older_history(&self, thread: &str, before: u64) -> Result<()> {
         let thread = thread.to_owned();
+        let window = self.store.window_id();
         self.invoke(move |connection| async move {
-            connection.load_older_history(&thread, before).await
+            connection
+                .load_history(
+                    window,
+                    &thread,
+                    crate::connection::HistoryQuery::Before(before),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// Reads the bounded interval surrounding a saved durable event sequence.
+    pub async fn restore_history(&self, thread: &str, sequence: u64) -> Result<()> {
+        let thread = thread.to_owned();
+        let window = self.store.window_id();
+        self.invoke(move |connection| async move {
+            connection
+                .load_history(
+                    window,
+                    &thread,
+                    crate::connection::HistoryQuery::Around(sequence),
+                )
+                .await
+        })
+        .await
+    }
+
+    pub async fn load_newer_history(&self, thread: &str, after: u64) -> Result<()> {
+        let thread = thread.to_owned();
+        let window = self.store.window_id();
+        self.invoke(move |connection| async move {
+            connection
+                .load_history(
+                    window,
+                    &thread,
+                    crate::connection::HistoryQuery::After(after),
+                )
+                .await
         })
         .await
     }
 
     /// Releases older projected events after the reader returns to the live end.
     pub async fn trim_history(&self, thread: &str) -> Result<()> {
-        self.store.trim_history(thread);
-        Ok(())
+        let thread = thread.to_owned();
+        let window = self.store.window_id();
+        self.invoke(move |connection| async move { connection.trim_history(window, &thread).await })
+            .await
     }
 
     pub async fn delete_thread(&self, thread: &str) -> Result<()> {
@@ -559,6 +614,26 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn collect_secret(
+        &self,
+        thread: &str,
+        intent: ApprovalIntent,
+        value: Redacted<String>,
+    ) -> Result<TurnOutcome> {
+        let thread = thread.to_owned();
+        let op = VaultOp::Collect {
+            thread: thread.clone(),
+            intent,
+            options: self.turn_options.clone(),
+        };
+        self.invoke_cancellable(move |connection| async move {
+            let scope = connection.open_thread(&thread).await?.scope_id;
+            let reply = connection.backend.write_vault(op, value).await?;
+            connection.turn_outcome(scope, reply).await
+        })
+        .await
+    }
+
     pub async fn queue_approval(&self, thread: &str, intent: ApprovalIntent) -> Result<()> {
         let thread = thread.to_owned();
         let op = RuntimeOp::QueueApproval {
@@ -670,15 +745,17 @@ impl RuntimeHandle {
     }
 
     pub async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
-        self.invoke(move |connection| async move { connection.focus_thread(thread).await })
+        let window = self.store.clone();
+        self.invoke(move |connection| async move { connection.focus_thread(window, thread).await })
             .await
     }
 
     pub async fn focus_view(&self, thread: &str, view: String) -> Result<()> {
         let thread = thread.to_owned();
+        let window = self.store.clone();
         self.invoke(move |connection| async move {
             connection.open_thread(&thread).await?;
-            connection.store.focus_view(thread, view)
+            window.focus_view(thread, view)
         })
         .await
     }
@@ -718,10 +795,10 @@ impl RuntimeHandle {
             .ok_or(Error::NotDaemonRuntime)
     }
 
-    pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
-        self.ack(RuntimeOp::SetSecret {
-            name: name.into(),
-            value,
+    pub async fn set_secret(&self, name: &str, value: Redacted<String>) -> Result<()> {
+        let op = VaultOp::Set { name: name.into() };
+        self.invoke(move |connection| async move {
+            connection.backend.write_vault(op, value).await?.ack()
         })
         .await
     }

@@ -117,6 +117,15 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         let mut gated = Vec::new();
         let mut reviews = Vec::new();
         for mut call in calls {
+            // A direct native request is a host intent. Scripts cannot enter this lane.
+            let invocation = if matches!(invocation, Invocation::Direct)
+                && caller == ToolCaller::OctoiiNative
+                && call.name == "secret.request"
+            {
+                Invocation::Host
+            } else {
+                invocation
+            };
             let Some(policy) = policies.get(&call.name).filter(|policy| {
                 caller == ToolCaller::from(&self.meta.driver_binding)
                     && policy.permits(caller, invocation, self.meta.audience)
@@ -202,6 +211,18 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     input.writes = writes;
                     automatic.push(input);
                 }
+                Some(Verdict::Ask) if effect == Effect::RequestSecret => {
+                    let args: SecretRequestArgs =
+                        serde_json::from_value(input.call.arguments.clone())?;
+                    self.request_approval(ApprovalKind::SecretRequest {
+                        call: Box::new(input),
+                        label: args.label,
+                        purpose: args.purpose,
+                        consumer: args.consumer,
+                        mode: args.mode,
+                    })
+                    .await?;
+                }
                 Some(Verdict::Ask) => gated.push(input),
                 Some(Verdict::Review) => reviews.push(input),
                 None => {
@@ -231,40 +252,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             });
         }
         if !gated.is_empty() {
-            let kind = if gated.len() == 1 && gated[0].call.name == "secret.request" {
-                let call = gated.pop().expect("single secret request");
-                let label = call
-                    .call
-                    .arguments
-                    .get("label")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("secret")
-                    .to_owned();
-                let purpose = call
-                    .call
-                    .arguments
-                    .get("purpose")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let consumer = call
-                    .call
-                    .arguments
-                    .get("consumer")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                ApprovalKind::SecretRequest {
-                    call: Box::new(call),
-                    label,
-                    purpose,
-                    consumer,
-                    mode: SecretRequestMode::AuthorizeExisting,
-                }
-            } else {
-                ApprovalKind::ToolCalls(gated)
-            };
-            self.request_approval(kind).await?;
+            self.request_approval(ApprovalKind::ToolCalls(gated))
+                .await?;
         }
         self.schedule_tools(automatic).await?;
         self.advance_tools().await
@@ -741,17 +730,22 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 )));
             }
             let peer_id = hex::encode(dispatch.target.0);
-            if dispatch.notify_on_settle
-                && matches!(tool_name.as_str(), "thread.spawn" | "thread.send")
-            {
-                self.state.child_dispatches.insert(peer_id.clone());
-            }
+            let settlement_request =
+                if dispatch.notify_on_settle && dispatch.target != self.scope_id {
+                    let cursor = self.cx.event_cursor().await?;
+                    self.state
+                        .pending_dispatches
+                        .insert((peer_id.clone(), cursor));
+                    Some(cursor)
+                } else {
+                    None
+                };
             let outbound_direction = match dispatch.kind {
                 ThreadDispatchKind::Message if dispatch.action == ThreadDispatchAction::Message => {
                     Some(PeerExchangeDirection::Sent)
                 }
                 ThreadDispatchKind::Fork => Some(PeerExchangeDirection::Forked),
-                ThreadDispatchKind::MergeBack => Some(PeerExchangeDirection::MergedBack),
+                ThreadDispatchKind::MergeBack => Some(PeerExchangeDirection::Sent),
                 _ => None,
             };
             if let Some(direction) = outbound_direction {
@@ -770,6 +764,11 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     direction,
                     peer_thread: peer_id,
                     excerpt,
+                    message: (direction == PeerExchangeDirection::Sent).then(|| PeerMessage {
+                        sender: self.scope_id,
+                        merge_source: dispatch.merge_source,
+                        text: dispatch.text.clone(),
+                    }),
                     artifact_ids: dispatch.artifacts.clone(),
                     diff_stat: None,
                 })
@@ -786,6 +785,8 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     artifacts: dispatch.artifacts,
                     action: dispatch.action,
                     kind: dispatch.kind,
+                    merge_source: dispatch.merge_source,
+                    settlement_request,
                 })?,
             });
         }

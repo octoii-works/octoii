@@ -328,6 +328,7 @@ impl<'a> ThreadSession<'a> {
             &snapshot,
             lease.epoch,
             &approval,
+            node.hub_client(),
         )
         .await?;
         approval.require_current(scope.id())?;
@@ -664,7 +665,8 @@ pub(crate) async fn inspect_work<R: RefStore>(
             Ok::<_, DurableError>(u64::from_be_bytes(*at))
         })
         .transpose()?;
-    let ready_at = if has_pending_input(scope, &snapshot, &state).await?
+    let ready_at = if state.needs_settlement_rearm()
+        || has_pending_input(scope, &snapshot, &state).await?
         || has_rows(scope, &snapshot, KeyRange::prefix(OUTBOX)).await?
     {
         Some(now_ms)
@@ -779,6 +781,7 @@ mod tests {
                 NodeConfig {
                     lease: NonZeroU64::new(2_000).unwrap(),
                     reviewer_model: None,
+                    ..NodeConfig::default()
                 },
                 Rc::new(TestHost {
                     sandbox: Sandbox::Unconfined,

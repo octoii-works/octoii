@@ -4,10 +4,7 @@ mod linear;
 
 pub(super) use linear::{stretch_title, subagent_status_row, subagent_worker, work};
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
 use octoii_core::{
@@ -23,25 +20,8 @@ use crate::{
     bridge::{EventChanges, SharedEvents},
 };
 
-#[derive(Clone)]
-pub(super) struct EventRow(pub(super) Arc<ThreadEvent>);
-
-impl PartialEq for EventRow {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-/// Pointer-compared shared batch of tool calls so untouched historical work
-/// rows compare in O(1) without deep-comparing `Vec<Call>`.
-#[derive(Clone, Default)]
-pub(super) struct SharedCalls(pub(super) Arc<Vec<Call>>);
-
-impl PartialEq for SharedCalls {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
-    }
-}
+pub(super) use octoii_client::timeline::{Call, EventRow, SharedCalls};
+use octoii_client::timeline::{Timeline, TimelineItem};
 
 #[derive(Clone, PartialEq)]
 pub(super) enum TimelineRow {
@@ -95,76 +75,22 @@ impl EntryKey {
     }
 }
 
-#[derive(Clone, PartialEq)]
-pub(super) struct Call {
-    pub(super) key: u64,
-    source: EventRow,
-    result: Option<EventRow>,
-    progress: Option<EventRow>,
-    children: SharedCalls,
-}
-
-impl Call {
-    pub(super) fn call(&self) -> &ToolCall {
-        match self.source.0.as_ref() {
-            ThreadEvent::ToolCall(call) | ThreadEvent::ScriptToolCall { call, .. } => call,
-            _ => unreachable!("call source must be a tool call"),
-        }
-    }
-
-    pub(super) fn result_output(&self) -> Option<&serde_json::Value> {
-        match self.result.as_ref()?.0.as_ref() {
-            ThreadEvent::ToolResult { output, .. }
-            | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
-            _ => None,
-        }
-    }
-
-    pub(super) fn duration_ms(&self) -> Option<u64> {
-        match self.result.as_ref()?.0.as_ref() {
-            ThreadEvent::ToolResult { duration_ms, .. } => *duration_ms,
-            _ => None,
-        }
-    }
-
-    pub(super) fn file_diff(&self) -> Option<&octoii_core::agent::StepFileDiff> {
-        match self.result.as_ref()?.0.as_ref() {
-            ThreadEvent::ToolResult { file_diff, .. } => file_diff.as_ref(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn failed(&self) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|event| match event.0.as_ref() {
-                ThreadEvent::ToolResult {
-                    is_error: true,
-                    interrupted: false,
-                    ..
-                } => true,
-                ThreadEvent::ScriptToolResult {
-                    is_error, output, ..
-                } => {
-                    *is_error
-                        && output.get("status").and_then(serde_json::Value::as_str)
-                            != Some("cancelled")
-                }
-                _ => false,
-            })
-            || self.children.0.iter().any(Call::failed)
-    }
-}
-
-type Row = (u64, TimelineRow);
-
-/// Builds the work groups for the projected history. The watcher owns this state.
+/// Applies the client's incremental fold to the Octara list and preserves live row identity.
 #[derive(Default)]
 pub(super) struct History {
     source: Option<SharedEvents>,
-    stretch: Option<usize>,
-    positions: BTreeMap<String, (usize, usize, Option<usize>)>,
-    rows: Vec<Row>,
+    timeline: Timeline,
+}
+
+fn durable_row(seq: u64, item: &TimelineItem) -> TimelineRow {
+    match item {
+        TimelineItem::Event(event) => TimelineRow::Event(event.clone()),
+        TimelineItem::Assistant(event) => TimelineRow::Assistant {
+            sequence: seq,
+            event: event.clone(),
+        },
+        TimelineItem::Work(calls) => TimelineRow::Work(calls.clone()),
+    }
 }
 
 impl History {
@@ -192,10 +118,10 @@ impl History {
                 (range, true)
             }
         };
-        let old_len = self.rows.len();
+        let old_len = self.timeline.rows().len();
         let mut changed = BTreeSet::new();
         for (&seq, event) in range {
-            if let Some(index) = self.push_event(seq, event)
+            if let Some(index) = self.timeline.push_event(seq, event)
                 && index < old_len
             {
                 changed.insert(index);
@@ -204,11 +130,12 @@ impl History {
         self.source = Some(current.clone());
 
         if reset {
-            replace_history(w, list, thread, &self.rows);
+            replace_history(w, list, thread, self.timeline.rows());
             return;
         }
-        for (index, (seq, row)) in self.rows.iter().enumerate().skip(old_len) {
-            let key = history_key(thread, *seq, row);
+        for (index, (seq, item)) in self.timeline.rows().iter().enumerate().skip(old_len) {
+            let row = durable_row(*seq, item);
+            let key = history_key(thread, *seq, &row);
             if w.with_row(list, &key, |row| row.is_some()) {
                 w.move_row(list, &key, index);
                 w.update_row(list, &key, |current| *current = row.clone());
@@ -217,128 +144,12 @@ impl History {
             }
         }
         for index in changed {
-            let (seq, row) = &self.rows[index];
-            w.update_row(list, &history_key(thread, *seq, row), |current| {
+            let (seq, item) = &self.timeline.rows()[index];
+            let row = durable_row(*seq, item);
+            w.update_row(list, &history_key(thread, *seq, &row), |current| {
                 *current = row.clone();
             });
         }
-    }
-
-    fn add_row(&mut self, seq: u64, row: TimelineRow) -> usize {
-        let index = self.rows.len();
-        self.rows.push((seq, row));
-        index
-    }
-
-    /// Returns the row index only when an existing work batch changes.
-    fn push_event(&mut self, seq: u64, event: &Arc<ThreadEvent>) -> Option<usize> {
-        let row = || EventRow(Arc::clone(event));
-        let call_row = || Call {
-            key: seq,
-            source: row(),
-            result: None,
-            progress: None,
-            children: SharedCalls::default(),
-        };
-        match event.as_ref() {
-            ThreadEvent::ToolCall(call) => {
-                let row_index = match self.stretch {
-                    Some(index) => index,
-                    None => {
-                        let index = self.add_row(seq, TimelineRow::Work(SharedCalls::default()));
-                        self.stretch = Some(index);
-                        index
-                    }
-                };
-                let calls = self.calls_mut(row_index);
-                let index = calls.len();
-                calls.push(call_row());
-                self.positions
-                    .insert(call.id.clone(), (row_index, index, None));
-                Some(row_index)
-            }
-            ThreadEvent::ScriptToolCall {
-                outer_call_id,
-                call,
-            } => {
-                let &(row_index, index, _) = self.positions.get(outer_call_id.as_str())?;
-                let children = Arc::make_mut(&mut self.calls_mut(row_index)[index].children.0);
-                let child = children.len();
-                children.push(call_row());
-                self.positions
-                    .insert(call.id.clone(), (row_index, index, Some(child)));
-                Some(row_index)
-            }
-            ThreadEvent::ScriptProgress { outer_call_id, .. } => {
-                let &(row_index, index, None) = self.positions.get(outer_call_id.as_str())? else {
-                    return None;
-                };
-                self.calls_mut(row_index)[index].progress = Some(row());
-                Some(row_index)
-            }
-            ThreadEvent::ToolResult { call_id, .. }
-            | ThreadEvent::ScriptToolResult { call_id, .. } => {
-                let &(row_index, index, child) = self.positions.get(call_id.as_str())?;
-                let call = &mut self.calls_mut(row_index)[index];
-                let target = match child {
-                    Some(child) => &mut Arc::make_mut(&mut call.children.0)[child].result,
-                    None => &mut call.result,
-                };
-                *target = Some(row());
-                Some(row_index)
-            }
-            ThreadEvent::AssistantTurn(reply) => {
-                self.stretch = None;
-                if reply.generation.is_some()
-                    || !reply.text.is_empty()
-                    || reply
-                        .reasoning
-                        .as_ref()
-                        .is_some_and(|text| !text.is_empty())
-                {
-                    self.add_row(
-                        seq,
-                        TimelineRow::Assistant {
-                            sequence: seq,
-                            event: row(),
-                        },
-                    );
-                }
-                None
-            }
-            ThreadEvent::UserMessage { .. } => {
-                self.stretch = None;
-                self.add_row(seq, TimelineRow::Event(row()));
-                None
-            }
-            ThreadEvent::HarnessActivity(_)
-            | ThreadEvent::TurnCancelled
-            | ThreadEvent::TurnFailed { .. }
-            | ThreadEvent::InterruptNotice { .. }
-            | ThreadEvent::CompactionRecap { .. }
-            | ThreadEvent::CheckpointReverted { .. }
-            | ThreadEvent::PeerExchange { .. }
-            | ThreadEvent::ArtifactUpdated { .. }
-            | ThreadEvent::DriverHandoffCommitted { .. }
-            | ThreadEvent::WorkspaceMoved { .. } => {
-                self.stretch = None;
-                self.add_row(seq, TimelineRow::Event(row()));
-                None
-            }
-            ThreadEvent::ApprovalResolved(resolution) if resolution.answer().is_some() => {
-                self.stretch = None;
-                self.add_row(seq, TimelineRow::Event(row()));
-                None
-            }
-            _ => None,
-        }
-    }
-
-    fn calls_mut(&mut self, index: usize) -> &mut Vec<Call> {
-        let TimelineRow::Work(calls) = &mut self.rows[index].1 else {
-            unreachable!("indexed tool call belongs to a work row")
-        };
-        Arc::make_mut(&mut calls.0)
     }
 }
 
@@ -359,16 +170,17 @@ fn replace_history(
     w: &mut WriteCx<'_>,
     list: StateList<EntryKey, TimelineRow>,
     thread: &Arc<str>,
-    rows: &[Row],
+    rows: &[(u64, TimelineItem)],
 ) {
     let mut next = Vec::with_capacity(rows.len());
     let mut items = BTreeSet::new();
-    for (seq, row) in rows {
-        let key = history_key(thread, *seq, row);
+    for (seq, item) in rows {
+        let row = durable_row(*seq, item);
+        let key = history_key(thread, *seq, &row);
         if let Entry::Assistant(id) = &key.entry {
             items.insert(*id);
         }
-        next.push((key, row.clone()));
+        next.push((key, row));
     }
     let remaining = w.keys(list).into_iter().filter_map(|key| match key.entry {
         Entry::Footer | Entry::LiveTools => w.get_row(list, &key).map(|row| (key, row)),
@@ -416,14 +228,7 @@ pub(super) fn match_delegated_child(
     parent: &str,
     call: &Call,
 ) -> Option<ThreadSummary> {
-    let output = call
-        .result
-        .as_ref()
-        .and_then(|event| match event.0.as_ref() {
-            ThreadEvent::ToolResult { output, .. }
-            | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
-            _ => None,
-        });
+    let output = call.result_output();
     let thread_id = output
         .and_then(|v| v.get("thread_id").and_then(|s| s.as_str()))
         .map(str::to_owned);
@@ -473,6 +278,7 @@ mod tests {
     use octara_inspect::HeadlessDriver;
     use octoii_client::DeviceId;
     use octoii_core::llm::LlmResponse;
+    use std::collections::BTreeMap;
 
     use super::linear::call_failed;
     use super::*;
@@ -538,21 +344,25 @@ mod tests {
     fn script_results_update_the_original_collapsible_batch_without_topology_changes() {
         let mut history = History::default();
         let mut events = SharedEvents {
-            events: Arc::new(BTreeMap::from([
-                (
-                    3,
-                    Arc::new(ThreadEvent::ToolCall(tool("script", "execute"))),
-                ),
-                (
-                    4,
-                    Arc::new(ThreadEvent::ScriptToolCall {
-                        outer_call_id: "script".into(),
-                        call: tool("child", "read"),
-                    }),
-                ),
-                (5, Arc::new(ThreadEvent::ToolCall(tool("next", "read")))),
-            ])),
-            revision: 0,
+            events: Arc::new(
+                [
+                    (
+                        3,
+                        Arc::new(ThreadEvent::ToolCall(tool("script", "execute"))),
+                    ),
+                    (
+                        4,
+                        Arc::new(ThreadEvent::ScriptToolCall {
+                            outer_call_id: "script".into(),
+                            call: tool("child", "read"),
+                        }),
+                    ),
+                    (5, Arc::new(ThreadEvent::ToolCall(tool("next", "read")))),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            revision: Some(0),
         };
         let thread = Arc::from("thread");
         let batch = EntryKey::new(&thread, Entry::History(3));
@@ -614,11 +424,15 @@ mod tests {
     fn incremental_history_preserves_pointer_identity_for_earlier_work_batches() {
         let mut history = History::default();
         let mut events = SharedEvents {
-            events: Arc::new(BTreeMap::from([
-                (1, Arc::new(ThreadEvent::ToolCall(tool("t1", "read")))),
-                (2, Arc::new(ThreadEvent::TurnCancelled)),
-            ])),
-            revision: 0,
+            events: Arc::new(
+                [
+                    (1, Arc::new(ThreadEvent::ToolCall(tool("t1", "read")))),
+                    (2, Arc::new(ThreadEvent::TurnCancelled)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            revision: Some(0),
         };
         let thread = Arc::from("thread");
         let first = EntryKey::new(&thread, Entry::History(1));
@@ -649,8 +463,8 @@ mod tests {
     fn a_backfill_or_rewrite_reindexes_even_with_a_coalesced_append() {
         let mut history = History::default();
         let mut events = SharedEvents {
-            events: Arc::new(BTreeMap::from([(2, user()), (4, user())])),
-            revision: 0,
+            events: Arc::new([(2, user()), (4, user())].into_iter().collect()),
+            revision: Some(0),
         };
         let thread = Arc::from("thread");
         let key = |seq| EntryKey::new(&thread, Entry::History(seq));
@@ -666,7 +480,7 @@ mod tests {
         next.insert(1, Arc::new(ThreadEvent::TurnCancelled));
         next.insert(4, Arc::new(ThreadEvent::TurnCancelled));
         next.insert(5, user());
-        events.revision += 1;
+        events.revision = Some(1);
         history.sync(&mut world.write(scope, None), list, &thread, Some(&events));
         assert_eq!(
             world.read().keys(list),
@@ -710,8 +524,8 @@ mod tests {
             rows.insert(seq + 4, Arc::new(ThreadEvent::TurnCancelled));
         }
         let mut events = SharedEvents {
-            events: Arc::new(rows),
-            revision: 0,
+            events: Arc::new(rows.into_iter().collect()),
+            revision: Some(0),
         };
         let mut history = History::default();
         let thread = Arc::from("thread");
@@ -731,21 +545,5 @@ mod tests {
             Changes::Delta(changes)
                 if changes == [ListDelta::Insert(EntryKey::new(&thread, Entry::History(next_seq)))]
         ));
-    }
-
-    #[test]
-    fn a_user_boundary_closes_the_current_work_group() {
-        let mut history = History::default();
-        let failed = Arc::new(ThreadEvent::TurnFailed {
-            summary: "Failed".into(),
-        });
-        history.push_event(4, &failed);
-        let stopped = Arc::new(ThreadEvent::TurnCancelled);
-        history.push_event(5, &stopped);
-        assert_eq!(
-            history.rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-            [4, 5]
-        );
-        assert!(history.stretch.is_none());
     }
 }

@@ -9,6 +9,12 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) enum HistoryQuery {
+    Before(u64),
+    Around(u64),
+    After(u64),
+}
+
 use futures_util::StreamExt;
 use octoii_core::{
     agent::{AgentPhase, InboxItem},
@@ -24,7 +30,7 @@ use crate::{
     Backend, BackendConnection, Error, ReadProfile, Result, RuntimeEvent, RuntimeOp, RuntimeReply,
     TurnOutcome,
     ipc::{DaemonStatus, TurnReceipt},
-    reactive::{CatalogProjection, Projection, ReactiveStore, Source},
+    reactive::{CatalogProjection, Projection, ReactiveStore, Source, WindowId},
     reader::{CanonicalWatermark, ProjectedScope, ScopeNotice},
 };
 
@@ -129,6 +135,9 @@ pub(crate) async fn serve(
                 }
                 None => break,
             },
+            _ = connection.store.window_closed() => {
+                connection.state.lock().await.evict_cold_threads(&connection.store);
+            }
             Some(notice) = changes.recv() => {
                 if let Err(error) = connection.scope_notice(notice).await {
                     tracing::warn!(%error, "could not apply scope change");
@@ -193,13 +202,17 @@ impl Connection {
         Ok(summary)
     }
 
-    pub(crate) async fn focus_thread(&self, thread: Option<String>) -> Result<()> {
+    pub(crate) async fn focus_thread(
+        &self,
+        window: ReactiveStore,
+        thread: Option<String>,
+    ) -> Result<()> {
         let _focus = self.focus.lock().await;
         let mut state = match &thread {
             Some(id) => self.bind_thread(id).await?.0,
             None => self.state.lock().await,
         };
-        self.store.focus_thread(thread)?;
+        window.focus_thread(thread)?;
         state.evict_cold_threads(&self.store);
         Ok(())
     }
@@ -233,19 +246,20 @@ impl Connection {
         Ok((state, summary))
     }
 
-    pub(crate) async fn load_older_history(&self, thread: &str, before: u64) -> Result<()> {
+    pub(crate) async fn load_history(
+        &self,
+        window: WindowId,
+        thread: &str,
+        query: HistoryQuery,
+    ) -> Result<()> {
         let state = self.state.lock().await;
-        if self
-            .store
-            .snapshot()
-            .threads
-            .get(thread)
-            .and_then(|row| row.history_before)
-            != Some(before)
-        {
+        let projection = self.store.snapshot();
+        if !projection.window_reads_thread(window, thread) {
             return Ok(());
         }
-        let projection = self.store.snapshot();
+        let Some(row) = projection.threads.get(thread) else {
+            return Ok(());
+        };
         let Some(summary) = projection.catalog.threads.get(thread) else {
             return Ok(());
         };
@@ -257,11 +271,44 @@ impl Connection {
         else {
             return Ok(());
         };
-        let page = state
+        let anchor = match query {
+            HistoryQuery::Before(before) => {
+                if row.transcript_before(window) != Some(before) {
+                    return Ok(());
+                }
+                if row.can_prepend(window, before) {
+                    let page = state
+                        .profile
+                        .older_history(id, &bound.snapshot, before)
+                        .await?;
+                    self.store.prepend_history(window, thread, before, page);
+                    return Ok(());
+                }
+                before.saturating_sub(1)
+            }
+            HistoryQuery::After(after) => {
+                if row.transcript_after(window) != Some(after) {
+                    return Ok(());
+                }
+                after.saturating_add(1)
+            }
+            HistoryQuery::Around(seq) => seq,
+        };
+        let range = state
             .profile
-            .older_history(id, &bound.snapshot, before)
+            .bookmark_window(id, &bound.snapshot, anchor, row.transcript_events(window))
             .await?;
-        self.store.prepend_history(thread, before, page);
+        if range.first <= range.last {
+            let anchor = anchor.clamp(range.first, range.last);
+            self.store
+                .show_history_window(window, thread, anchor, range);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn trim_history(&self, window: WindowId, thread: &str) -> Result<()> {
+        let _state = self.state.lock().await;
+        self.store.trim_history(window, thread);
         Ok(())
     }
 
@@ -288,7 +335,16 @@ impl Connection {
 
     pub(crate) async fn turn(&self, thread: &str, op: RuntimeOp) -> Result<TurnOutcome> {
         let scope = self.open_thread(thread).await?.scope_id;
-        match self.backend.execute(op).await? {
+        let reply = self.backend.execute(op).await?;
+        self.turn_outcome(scope, reply).await
+    }
+
+    pub(crate) async fn turn_outcome(
+        &self,
+        scope: ScopeId,
+        reply: RuntimeReply,
+    ) -> Result<TurnOutcome> {
+        match reply {
             RuntimeReply::Turn(TurnReceipt::Queued) => {
                 self.refresh_committed_inbox(scope).await;
                 Ok(TurnOutcome::Queued)
@@ -619,7 +675,7 @@ impl ReadState {
 }
 
 fn thread_is_pinned(id: &str, projection: &Projection) -> bool {
-    projection.foreground.as_deref() == Some(id)
+    projection.is_visible(id)
         || projection.catalog.threads.get(id).is_some_and(catalog_pins)
         || projection.threads.get(id).is_some_and(|thread| {
             matches!(

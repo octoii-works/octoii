@@ -69,19 +69,40 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
         })
     }
 
-    pub(super) fn commit(self) -> Result<(), AgentError> {
+    pub(super) fn commit(mut self) -> Result<(), AgentError> {
         #[cfg(any(test, debug_assertions))]
         self.verify_pending_scripts()?;
+        if let Some(completed_turn) = self.state.settled_turn() {
+            for sub in std::mem::take(&mut self.state.settlement_subscribers) {
+                if completed_turn <= sub.after_turn.unwrap_or(0) {
+                    self.state.settlement_subscribers.push(sub);
+                    continue;
+                }
+                self.cx.directive(Directive::SendSignal {
+                    target: sub.subscriber,
+                    topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
+                    payload: encode(&ChildSettlement {
+                        child: self.scope_id,
+                        interest: sub.interest,
+                        completed_turn,
+                    })?,
+                });
+            }
+        }
         self.cx.put(STATE, encode(&self.state)?)?;
         Ok(())
     }
 
-    pub(super) async fn append(&mut self, event: ThreadEvent) -> Result<u64, AgentError> {
-        let excerpt = match &event {
-            ThreadEvent::AssistantTurn(response) => crate::catalog::bounded_excerpt(
-                &response.text,
-                crate::catalog::SUMMARY_EXCERPT_MAX_CHARS,
-            ),
+    pub(super) async fn append(&mut self, mut event: ThreadEvent) -> Result<u64, AgentError> {
+        let excerpt = match &mut event {
+            ThreadEvent::AssistantTurn(response) => {
+                response.turn_id = self.state.active_turn_id;
+                crate::catalog::bounded_excerpt(
+                    &response.text,
+                    crate::catalog::SUMMARY_EXCERPT_MAX_CHARS,
+                )
+            }
+
             ThreadEvent::UserMessage { parts, .. } => parts.iter().find_map(|part| match part {
                 MessagePart::Content(crate::llm::InputContent::InputText { text }) => {
                     crate::catalog::bounded_excerpt(text, crate::catalog::SUMMARY_EXCERPT_MAX_CHARS)
@@ -138,6 +159,13 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 if signal.action == ThreadDispatchAction::Cancel {
                     return self.cancel().await;
                 }
+                if let Some(cursor) = signal.settlement_request {
+                    self.subscribe_settlement(SettlementSubscription {
+                        subscriber: signal.sender,
+                        interest: SettlementInterest::Dispatch(cursor),
+                        after_turn: self.state.completed_turn,
+                    });
+                }
                 let sender_id = hex::encode(signal.sender.0);
                 let seq = match signal.kind {
                     ThreadDispatchKind::Message | ThreadDispatchKind::MergeBack => {
@@ -153,8 +181,15 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                         .unwrap_or_default();
                         self.append(ThreadEvent::PeerExchange {
                             direction,
-                            peer_thread: sender_id,
+                            peer_thread: signal
+                                .merge_source
+                                .map_or(sender_id, |id| hex::encode(id.0)),
                             excerpt,
+                            message: Some(PeerMessage {
+                                sender: signal.sender,
+                                merge_source: signal.merge_source,
+                                text: signal.text,
+                            }),
                             artifact_ids: signal.artifacts,
                             diff_stat: None,
                         })
@@ -172,22 +207,42 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
                 };
                 self.wake(seq).await?;
             }
-            THREAD_SETTLED_TOPIC => {
-                let Ok(settlement) = decode::<ChildSettlement>(&payload) else {
-                    return Ok(());
-                };
-                let child_id = hex::encode(settlement.child.0);
-                if self.state.child_dispatches.remove(&child_id) {
-                    let seq = self
-                        .append(ThreadEvent::ChildSettled {
-                            child_id,
-                            completed_turn: settlement.completed_turn,
-                        })
-                        .await?;
-                    self.wake(seq).await?;
+            super::SETTLEMENT_SUBSCRIPTION_TOPIC => match decode::<SettlementUpdate>(&payload)? {
+                SettlementUpdate::Subscribe(sub) => self.subscribe_settlement(sub),
+                SettlementUpdate::Unsubscribe {
+                    subscriber,
+                    interest,
+                } => {
+                    self.state
+                        .settlement_subscribers
+                        .retain(|sub| sub.subscriber != subscriber || sub.interest != interest);
                 }
-                self.trigger_thread_settled(settlement.child, settlement.completed_turn)
-                    .await?;
+            },
+            THREAD_SETTLED_TOPIC => {
+                let settlement = ChildSettlement::decode(&payload)?;
+                match settlement.interest {
+                    SettlementInterest::Dispatch(cursor) => {
+                        let key = (hex::encode(settlement.child.0), cursor);
+                        if let Some((child_id, _)) = self.state.pending_dispatches.take(&key) {
+                            let seq = self
+                                .append(ThreadEvent::ChildSettled {
+                                    child_id,
+                                    completed_turn: settlement.completed_turn,
+                                })
+                                .await?;
+                            self.wake(seq).await?;
+                        }
+                    }
+                    SettlementInterest::Watch { id, generation } => {
+                        self.trigger_thread_settled(
+                            &id,
+                            generation,
+                            settlement.child,
+                            settlement.completed_turn,
+                        )
+                        .await?
+                    }
+                }
             }
             _ => {}
         }
@@ -401,8 +456,9 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             return Ok(());
         }
         self.state.phase = AgentPhase::Idle;
-        self.state.active_turn_id = None;
         self.append(ThreadEvent::TurnCancelled).await?;
+        self.mark_turn_completed(AutomationRunOutcome::Stopped)
+            .await?;
         self.defer_pending_turn();
         Ok(())
     }
@@ -751,22 +807,6 @@ impl<'a, 'scope, S: DurableScope> Transition<'a, 'scope, S> {
             let completed_turn = self.cx.event_cursor().await?;
             self.state.completed_turn = Some(completed_turn);
             self.state.completed_turn_outcome = Some(outcome);
-            if self.meta.lineage.parent_thread().is_some()
-                && !self.state.parent_settlement_sent
-                && !self.state.has_pending_wakeup()
-                && let Some(subscription) =
-                    get::<ParentSettlement>(self.cx, crate::schema::HANDOFF_PARENT).await?
-            {
-                self.state.parent_settlement_sent = true;
-                self.cx.directive(Directive::SendSignal {
-                    target: subscription.parent,
-                    topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
-                    payload: encode(&ChildSettlement {
-                        child: self.scope_id,
-                        completed_turn,
-                    })?,
-                });
-            }
         }
         Ok(())
     }

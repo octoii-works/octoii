@@ -13,7 +13,7 @@ use std::{
 use octoii_ai::models::Models;
 use octoii_client::PeerTunnelConfig;
 use octoii_core::{
-    agent::{AgentMachine, AgentToolPolicy, TurnInterceptor},
+    agent::{AgentMachine, AgentToolPolicy, ContextReadMode, TurnInterceptor},
     catalog::{
         HarnessInstanceDescriptor, ThreadSummary, harness_instance_key, mcp_key, workspace_key,
     },
@@ -33,7 +33,7 @@ use tokio::sync::Mutex;
 use crate::{
     Error, ExecutorHandle, LocalProfile, Result,
     harness::{ExternalDriver, HarnessHost},
-    runner::{ThreadRunner, selector},
+    runner::ThreadRunner,
     secret_service::{ProfileSecrets, SecretGrants},
     session::{OpenThread, WorkInspection, inspect_work, state},
     spi::{
@@ -63,12 +63,15 @@ pub struct ScheduleChanges {
 pub struct NodeConfig {
     pub lease: NonZeroU64,
     pub reviewer_model: Option<String>,
+    /// Selects the history read strategy for the native model window.
+    pub context_read_mode: ContextReadMode,
 }
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
             lease: NonZeroU64::new(15_000).unwrap(),
             reviewer_model: None,
+            context_read_mode: ContextReadMode::default(),
         }
     }
 }
@@ -80,6 +83,11 @@ pub struct WorkspaceTools {
     pub remote_host: Option<DeviceId>,
     pub sandbox: Sandbox,
 }
+
+/// A host's blocking copy from one checkout into an empty staging directory.
+/// The runtime verifies the copied tree before publishing a relocation intent.
+pub type WorkspaceCopier = fn(&Path, &Path) -> Result<()>;
+
 /// An embedder supplies execution capabilities. The runtime has no OS sandbox host.
 pub trait ExecutionHost {
     fn workspace<'a>(
@@ -88,6 +96,11 @@ pub trait ExecutionHost {
         metadata: &'a ThreadMeta,
         prepared: Option<&'a Path>,
     ) -> LocalFuture<'a, WorkspaceTools>;
+
+    fn workspace_copier(&self) -> Option<WorkspaceCopier> {
+        None
+    }
+
     fn register<'a>(
         &'a self,
         _profile: Rc<LocalProfile>,
@@ -350,12 +363,14 @@ impl Node {
         .with_workspace_host(Rc::new(crate::workspace_tools::ProfileWorkspaces::new(
             Rc::clone(&self.profile),
             metadata.workspace_id.clone(),
+            self.host.workspace_copier(),
         )))
         .with_secret_host(Rc::new(ProfileSecrets::new(
             Rc::clone(&self.profile),
             Rc::clone(&self.secret_grants),
             thread.scope.id(),
             &metadata.driver_binding,
+            self.hub.clone(),
         )));
         let tools = if let Some(executor) = workspace.unrestricted_executor {
             tools.with_unrestricted_executor(executor)
@@ -376,7 +391,7 @@ impl Node {
             .map(|tool| {
                 let tool = Rc::clone(tool);
                 let declaration = tool.declaration();
-                let selector = selector(&declaration.name, metadata.workspace_id.as_deref());
+                let selector = tool.placement().selector(metadata.workspace_id.as_deref());
                 (
                     declaration.name.clone(),
                     AgentToolPolicy {
@@ -405,6 +420,7 @@ impl Node {
             models: self.models.clone(),
             openrouter_catalogue: Rc::default(),
             reviewer,
+            context_read_mode: self.config.context_read_mode,
             driver,
         };
         let approvals_profile = Rc::clone(&self.profile);
@@ -675,6 +691,10 @@ pub(crate) mod tests {
     }
 
     impl octoii_core::extension::Tool for ApprovalProbe {
+        fn placement(&self) -> octoii_core::extension::ToolPlacement {
+            octoii_core::extension::ToolPlacement::Local
+        }
+
         fn declaration(&self) -> octoii_core::declarations::ToolDeclaration {
             use octoii_core::declarations::{
                 ToolDeclaration, ToolExposure, ToolInvocation, ToolSource,
@@ -864,6 +884,7 @@ pub(crate) mod tests {
                     NodeConfig {
                         lease: NonZeroU64::new(10_000).unwrap(),
                         reviewer_model: None,
+                        ..NodeConfig::default()
                     },
                     Rc::new(ApprovalProbe),
                 )

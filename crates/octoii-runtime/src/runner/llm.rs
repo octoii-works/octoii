@@ -8,7 +8,7 @@ use octoii_ai::{
     transport::Network,
 };
 use octoii_core::{
-    agent::{LlmTurnInput, read_timeline},
+    agent::{LlmTurnInput, read_window_events},
     catalog::{ProviderConfig, ProviderProtocol, provider_key},
     compaction::{self, Window},
     extension::Context,
@@ -44,10 +44,10 @@ impl ModelSession {
             let previous = profile
                 .secret(secret)
                 .await?
-                .map(|record| decode_credential(&record.value));
+                .map(|record| record.value.with(|value| decode_credential(value)));
             if previous.as_ref() != Some(&credential) {
                 profile
-                    .set_secret(secret, serde_json::to_string(&credential)?)
+                    .set_secret(secret, serde_json::to_string(&credential)?.into())
                     .await?;
             }
         }
@@ -152,12 +152,16 @@ impl ThreadRunner {
             .map(|c| c.secret.clone())
             .unwrap_or_else(|| name.into());
         let record = self.profile.secret(&secret).await?;
-        if let Some(credential) = initial_credential(
-            record.as_ref().map(|record| record.value.as_str()),
-            &secret,
-            provider.driver.connection(),
-            |name| std::env::var(name).ok(),
-        )? {
+        let resolve = |stored: Option<&str>| {
+            initial_credential(stored, &secret, provider.driver.connection(), |name| {
+                std::env::var(name).ok()
+            })
+        };
+        let credential = match &record {
+            Some(record) => record.value.with(|value| resolve(Some(value)))?,
+            None => resolve(None)?,
+        };
+        if let Some(credential) = credential {
             credentials
                 .keep(name, &credential)
                 .map_err(|_| Error::InvalidService("credential unavailable"))?;
@@ -225,11 +229,13 @@ impl ThreadRunner {
             tracing::warn!(thread = %self.metadata.thread_id, %error, "workspace baseline unavailable");
         }
         let snapshot = self.scope.reader().snapshot().await?;
-        let timeline = read_timeline(self.scope.reader(), &snapshot)
-            .await?
-            .into_iter()
-            .filter(|(s, _)| *s <= input.through_seq)
-            .collect::<Vec<_>>();
+        let timeline = read_window_events(
+            self.scope.reader(),
+            &snapshot,
+            input.active_window_start..=input.through_seq,
+            self.context_read_mode,
+        )
+        .await?;
         let window =
             Window::new(&timeline, input.active_window_start).with_initiating_user(input.turn_id);
         let mut provider = self.provider(&input.model).await?;
@@ -243,13 +249,7 @@ impl ThreadRunner {
         {
             return Err(Error::Provider(LlmError::ContextOverflow));
         }
-        let mut messages = history(window.entries().map(|(_, e)| e));
-        if let Some(recap) = window.recap {
-            messages.insert(
-                0,
-                LlmMessage::User(format!("Previous context recap:\n{recap}")),
-            );
-        }
+        let mut messages = provider_messages(&window);
         let limits = provider
             .ai
             .model(&provider.model)
@@ -316,9 +316,262 @@ impl ThreadRunner {
     }
 }
 
+fn provider_messages(window: &Window<'_>) -> Vec<LlmMessage> {
+    let mut messages = history(window.entries().map(|(_, event)| event));
+    if let Some(recap) = window.recap {
+        messages.insert(
+            0,
+            LlmMessage::User(format!("Previous context recap:\n{recap}")),
+        );
+    }
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::{cell::Cell, collections::BTreeMap, num::NonZeroU64};
+
+    use crate::ContextReadMode;
+    use octoii_client::NewThread;
+    use octoii_core::{
+        agent::{MessagePart, ThreadEvent, UserMessage},
+        compaction::Cut,
+        llm::{InputContent, LlmResponse, ToolCall},
+        permissions::Mode,
+    };
+    use serde_json::json;
+    use siphon_db::{BlobLink, KeyRange, ScopeSnapshot};
+    use siphon_durable::{DurableReader, TurnCommit, archive_events, claim_and_commit_turn};
+    use siphon_store::ScopeId;
+
+    struct CountReads<'a> {
+        scope: &'a crate::LocalScope,
+        hot_rows: Cell<usize>,
+        archive_payload_bytes: Cell<usize>,
+    }
+
+    impl DurableReader for CountReads<'_> {
+        fn id(&self) -> ScopeId {
+            self.scope.id()
+        }
+
+        async fn get_at(
+            &self,
+            snapshot: &ScopeSnapshot,
+            key: &[u8],
+        ) -> siphon_db::Result<Option<siphon_db::Value>> {
+            self.scope.get_at(snapshot, key).await
+        }
+
+        async fn range_at(
+            &self,
+            snapshot: &ScopeSnapshot,
+            range: KeyRange,
+        ) -> siphon_db::Result<BTreeMap<Bytes, Bytes>> {
+            self.scope.range_at(snapshot, range).await
+        }
+
+        async fn scan_at(
+            &self,
+            snapshot: &ScopeSnapshot,
+            range: KeyRange,
+        ) -> siphon_db::Result<Vec<(Bytes, Bytes)>> {
+            let rows = self.scope.scan_at(snapshot, range).await?;
+            self.hot_rows.set(self.hot_rows.get() + rows.len());
+            Ok(rows)
+        }
+
+        async fn read_blob_at(
+            &self,
+            snapshot: &ScopeSnapshot,
+            link: &BlobLink,
+            offset: u64,
+            len: usize,
+        ) -> siphon_db::Result<Bytes> {
+            if offset > 0 {
+                self.archive_payload_bytes
+                    .set(self.archive_payload_bytes.get() + len);
+            }
+            self.scope
+                .reader()
+                .read_blob_at(snapshot, link, offset, len)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn compacted_window_reads_only_retained_input_and_suffix_for_each_checkpoint_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(root.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "bounded window".into(),
+                model: "openai/test".into(),
+                workspace: None,
+                mode: Mode::Default,
+            })
+            .await
+            .unwrap();
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let user = |text: &str| {
+            ThreadEvent::from(UserMessage {
+                parts: vec![MessagePart::Content(InputContent::text(text))],
+                active_view: None,
+                sender_device: profile.device_id(),
+            })
+        };
+        let start = 257;
+        let recap = |summary: &str, from, through, kept_user| ThreadEvent::CompactionRecap {
+            cut: Cut {
+                from,
+                through,
+                kept_user: Some(kept_user),
+            },
+            summary: summary.into(),
+        };
+        let call = ToolCall {
+            id: "one".into(),
+            name: "read".into(),
+            arguments: json!({}),
+        };
+        let original = encode(&user("original initiating input")).unwrap();
+        let boundary = encode(&ThreadEvent::AssistantTurn(LlmResponse {
+            text: "retained assistant call".into(),
+            tool_calls: vec![call.clone()],
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut events = vec![encode(&ThreadEvent::TurnCancelled).unwrap(); start as usize - 1];
+        events[0] = original.clone();
+        events.push(boundary.clone());
+        events.extend(
+            [
+                ThreadEvent::ToolResult {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    output: json!("retained tool result"),
+                    is_error: false,
+                    interrupted: false,
+                    view_id: None,
+                    duration_ms: None,
+                    file_diff: None,
+                },
+                recap("original recap", start, start - 1, 1),
+                user("alternate initiating input"),
+                ThreadEvent::AssistantTurn(LlmResponse {
+                    text: "alternate retained step".into(),
+                    ..Default::default()
+                }),
+                recap("alternate recap", start + 4, start + 1, start + 3),
+                user("abandoned turn on the alternate branch"),
+                ThreadEvent::CheckpointReverted {
+                    turn_id: start + 3,
+                    through: start + 2,
+                },
+                user("first restoration"),
+                ThreadEvent::CheckpointReverted {
+                    turn_id: start + 6,
+                    through: start + 5,
+                },
+                user("second restoration"),
+                user("later input outside dispatch"),
+            ]
+            .iter()
+            .map(|event| encode(event).unwrap()),
+        );
+        let now = profile.clock().now_ms();
+        let claim = claim_and_commit_turn(
+            &scope,
+            scope.begin().await.unwrap(),
+            now,
+            NonZeroU64::new(60_000).unwrap(),
+            TurnCommit {
+                event_appends: events,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let archived = archive_events(&scope, start + 1, claim.epoch, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.segment.end_seq, start);
+
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let content = |text| LlmMessage::Content(vec![InputContent::text(text)]);
+        for (window_start, through, hot_rows, archive_bytes, expected) in [
+            (
+                start,
+                start + 8,
+                8,
+                original.len() + boundary.len(),
+                vec![
+                    LlmMessage::User("Previous context recap:\noriginal recap".into()),
+                    content("original initiating input"),
+                    LlmMessage::Assistant {
+                        text: "retained assistant call".into(),
+                        tool_calls: vec![call.clone()],
+                    },
+                    LlmMessage::Tool {
+                        call_id: call.id.clone(),
+                        output: vec![InputContent::text(
+                            json!("retained tool result").to_string(),
+                        )],
+                        is_error: false,
+                    },
+                    content("first restoration"),
+                ],
+            ),
+            (
+                start + 4,
+                start + 10,
+                8,
+                0,
+                vec![
+                    LlmMessage::User("Previous context recap:\nalternate recap".into()),
+                    content("alternate initiating input"),
+                    LlmMessage::Assistant {
+                        text: "alternate retained step".into(),
+                        tool_calls: vec![],
+                    },
+                    content("second restoration"),
+                ],
+            ),
+        ] {
+            let counted = CountReads {
+                scope: &scope,
+                hot_rows: Cell::default(),
+                archive_payload_bytes: Cell::default(),
+            };
+            let range = window_start..=through;
+            let loaded =
+                read_window_events(&counted, &snapshot, range.clone(), ContextReadMode::Bounded)
+                    .await
+                    .unwrap();
+            assert_eq!(counted.hot_rows.get(), hot_rows);
+            assert_eq!(counted.archive_payload_bytes.get(), archive_bytes);
+
+            let window = Window::new(&loaded, window_start).with_initiating_user(through);
+            let full = read_window_events(&scope, &snapshot, range, ContextReadMode::FullHistory)
+                .await
+                .unwrap();
+            assert_eq!(full.len(), through as usize);
+            assert_eq!(full.last().unwrap().0, through);
+            let reference = Window::new(&full, window_start).with_initiating_user(through);
+            let messages = provider_messages(&window);
+            assert_eq!(messages, expected);
+            assert_eq!(messages, provider_messages(&reference));
+            assert_eq!(compaction::tokens(&window), compaction::tokens(&reference));
+            assert_eq!(compaction::cut(&window), compaction::cut(&reference));
+            assert_eq!(
+                compaction::requested_cut(&window),
+                compaction::requested_cut(&reference)
+            );
+        }
+    }
 
     #[test]
     fn every_builtin_driver_uses_its_canonical_id() {

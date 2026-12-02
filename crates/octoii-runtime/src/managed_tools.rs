@@ -26,7 +26,8 @@ use siphon_store::{DeviceId, Lease, ScopeId, SignedApproval};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::{
-    Error, LocalProfile, RemoteWorkspace, Result, remote_exec::ManagedTransport,
+    Error, LocalProfile, RemoteWorkspace, Result,
+    remote_exec::{ManagedTransport, checkout_action_digest},
     runner::ThreadRunner,
 };
 
@@ -106,12 +107,19 @@ pub(crate) async fn approvals(
             idempotency_key: managed_idempotency_key(target, effect_id),
             fencing_epoch: lease.epoch,
         };
+        let workspace = profile.workspace(project).await?;
+        let remote = profile.remote_workspace(scope, &workspace).await?;
+        remote.sync_scope(profile).await?;
+        let generation = remote.connect().await?.checkout_generation();
         let mut approval = SignedApproval {
             version: SignedApproval::VERSION,
             scope_id: scope,
             epoch: lease.epoch,
             effect_id,
-            action_digest: managed_action_digest(&key, &launch)?,
+            action_digest: checkout_action_digest(
+                generation,
+                managed_action_digest(&key, &launch)?,
+            ),
             expires_at: now_ms
                 .checked_add(5 * 60 * 1000)
                 .ok_or(octoii_core::agent::ApprovalError::InvalidExpiration)?,
@@ -175,7 +183,7 @@ pub(crate) async fn dispatch(
         || runner.remote_host != Some(target)
         || key.scope_id != runner.scope.id().0
         || key.idempotency_key != managed_idempotency_key(target, key.effect_id)
-        || signed_launch != launch
+        || matches!(dispatch, ManagedDispatch::Start) && signed_launch != launch
     {
         return Err(Error::UnsupportedTarget);
     }
@@ -220,10 +228,25 @@ pub(crate) async fn dispatch(
                     ..ToolEffectOutput::default()
                 });
             };
-            client
+            if let Err(error) = client
                 .subscribe_output(key, OutputStream::Terminal, 0, 1, OUTPUT_CREDIT)
                 .await
-                .map_err(managed_error)?;
+            {
+                if matches!(status.state, ManagedState::Exited { .. })
+                    && matches!(
+                        error,
+                        ManagedExecError::Remote(
+                            RemoteError::IdentityConflict | RemoteError::Fenced { .. }
+                        )
+                    )
+                {
+                    return Ok(ToolEffectOutput {
+                        result,
+                        ..ToolEffectOutput::default()
+                    });
+                }
+                return Err(managed_error(error));
+            }
             let view = terminal_view(&id);
             result["view_id"] = json!(view);
             result["pid"] = json!(process.pid);
@@ -486,6 +509,7 @@ async fn stream_terminal(
         if credit > 0 {
             live.publish(LiveEvent::TerminalChunk {
                 terminal: terminal.to_owned(),
+                offset: chunk.offset,
                 data: chunk.data.to_vec(),
             });
         }

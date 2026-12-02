@@ -46,6 +46,8 @@ struct Secret {
     label: String,
     purpose: String,
     consumer: String,
+    #[serde(default)]
+    mode: octoii_core::agent::SecretRequestMode,
     idempotency_key: Option<String>,
 }
 
@@ -221,6 +223,7 @@ fn operation(name: &str, arguments: Value) -> Result<(CodeModeOperation, Option<
                     label: args.label,
                     purpose: args.purpose,
                     consumer: args.consumer,
+                    mode: args.mode,
                 },
                 args.idempotency_key,
             ))
@@ -232,7 +235,7 @@ fn operation(name: &str, arguments: Value) -> Result<(CodeModeOperation, Option<
 fn schemas() -> Value {
     json!({"tools":[
         {"name":"octoii_execute","description":"Execute bounded CodeMode in the current conversation.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["code"],"additionalProperties":false}},
-        {"name":"octoii_request_secret","description":"Request a one-use reference to an existing vault credential. Use the exact consumer string from an eligible HTTPS tool description.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Existing vault key"},"purpose":{"type":"string","description":"Purpose approved for this use"},"consumer":{"type":"string","description":"Exact registered tool and HTTPS endpoint from its description"},"idempotency_key":{"type":"string"}},"required":["label","purpose","consumer"],"additionalProperties":false}}
+        {"name":"octoii_request_secret","description":"Request a one-use reference to a vault credential, or ask the user to enter a new credential securely. Use the exact consumer string from an eligible HTTPS tool description.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Vault key"},"purpose":{"type":"string","description":"Purpose approved for this use"},"consumer":{"type":"string","description":"Exact registered tool and HTTPS endpoint from its description"},"mode":{"type":"string","enum":["authorize_existing","collect_new"],"default":"authorize_existing"},"idempotency_key":{"type":"string"}},"required":["label","purpose","consumer"],"additionalProperties":false}}
     ]})
 }
 
@@ -281,6 +284,32 @@ mod tests {
             .is_err()
         );
         assert!(operation("undeclared_tool", Value::Null).is_err());
+    }
+
+    #[test]
+    fn collect_new_is_a_typed_external_intent() {
+        use octoii_core::agent::SecretRequestMode;
+        let arguments = |mode| {
+            json!({
+                "label": "new", "purpose": "Publish", "consumer": "fixture.publish @ https://example.test",
+                "mode": mode, "idempotency_key": "same-request",
+            })
+        };
+        let (request, key) = operation("octoii_request_secret", arguments("collect_new")).unwrap();
+        assert_eq!(key.as_deref(), Some("same-request"));
+        assert!(matches!(
+            request,
+            CodeModeOperation::RequestSecret {
+                mode: SecretRequestMode::CollectNew,
+                ..
+            }
+        ));
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["mode"], "collect_new");
+        assert!(operation("octoii_request_secret", arguments("send_plaintext")).is_err());
+        let mut with_value = arguments("collect_new");
+        with_value["value"] = json!("fixture-sentinel");
+        assert!(operation("octoii_request_secret", with_value).is_err());
     }
 
     #[test]

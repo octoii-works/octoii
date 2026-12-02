@@ -47,6 +47,10 @@ pub struct ApprovalIntent {
 }
 
 impl ApprovalIntent {
+    pub fn request_digest(&self) -> [u8; 32] {
+        self.request_digest
+    }
+
     pub fn respond(
         request: &ApprovalRequest,
         decision: ApprovalDecision,
@@ -65,7 +69,7 @@ impl ApprovalIntent {
         validate_resolution(request, &resolution)?;
         Ok(Self {
             resolution,
-            request_digest: request_digest(request)?,
+            request_digest: request.digest()?,
         })
     }
 
@@ -100,7 +104,7 @@ impl ApprovalIntent {
     }
 
     pub fn validate_request(&self, pending: &ApprovalRequest) -> Result<(), ApprovalError> {
-        if self.request_digest != request_digest(pending)? {
+        if self.request_digest != pending.digest()? {
             return Err(ApprovalError::RequestChanged);
         }
         validate_resolution(pending, &self.resolution)
@@ -165,6 +169,14 @@ pub struct ToolApproval {
 }
 
 impl ToolApproval {
+    pub fn request_digest(&self) -> [u8; 32] {
+        self.request_digest
+    }
+
+    pub fn signer(&self) -> Result<DeviceId, ApprovalError> {
+        Ok(SignedApproval::decode(&self.credential)?.writer)
+    }
+
     pub fn verify_for_dispatch(
         &self,
         input: &ToolEffectInput,
@@ -275,7 +287,7 @@ impl SignedApprovalResolution {
             return Err(ApprovalError::UnauthorizedSigner);
         }
         let authority = ApprovalAuthority::new(scope_id, epoch, approval.writer)?;
-        let digest = request_digest(pending)?;
+        let digest = pending.digest()?;
         let expected =
             authority.resolution_context(digest, &self.resolution, &self.managed_approvals)?;
         approval.verify(&expected, now_ms)?;
@@ -507,8 +519,10 @@ fn validate_managed_approvals(
     Ok(())
 }
 
-fn request_digest(request: &ApprovalRequest) -> Result<[u8; 32], serde_json::Error> {
-    canonical_digest("Octoii HITL request v2", request)
+impl ApprovalRequest {
+    pub fn digest(&self) -> Result<[u8; 32], serde_json::Error> {
+        canonical_digest("Octoii HITL request v2", self)
+    }
 }
 
 fn canonical_digest(domain: &str, value: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {

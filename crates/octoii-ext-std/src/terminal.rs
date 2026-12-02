@@ -31,6 +31,10 @@ impl<E> Tool for TerminalTool<E>
 where
     E: Executor<Process: Send, PtyControl: Send> + 'static,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "shell.terminal",

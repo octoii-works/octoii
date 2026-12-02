@@ -39,6 +39,8 @@ pub enum CodeModeOperation {
         label: String,
         purpose: String,
         consumer: String,
+        #[serde(default, skip_serializing_if = "super::SecretRequestMode::is_existing")]
+        mode: super::SecretRequestMode,
     },
 }
 
@@ -74,6 +76,7 @@ impl CodeModeIntent {
                 label,
                 purpose,
                 consumer,
+                ..
             } if (1..=128).contains(&label.len())
                 && (1..=512).contains(&purpose.len())
                 && (1..=256).contains(&consumer.len()) =>
@@ -160,9 +163,10 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                 label,
                 purpose,
                 consumer,
+                mode,
             } => (
                 "secret.request",
-                json!({"label":label,"purpose":purpose,"consumer":consumer}),
+                json!({"label":label,"purpose":purpose,"consumer":consumer,"mode":mode}),
                 Invocation::Host,
             ),
         };

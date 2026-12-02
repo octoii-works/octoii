@@ -562,6 +562,7 @@ impl<E: Executor + 'static> Processes<E> {
                         if !chunk.data.is_empty() {
                             live.publish(LiveEvent::TerminalChunk {
                                 terminal: terminal.clone(),
+                                offset: chunk.offset,
                                 data: chunk.data.to_vec(),
                             });
                         }
@@ -897,7 +898,7 @@ mod tests {
             timeout(Duration::from_secs(5), async {
                 let mut output = Vec::new();
                 while !output.ends_with(b"ready") {
-                    let LiveEvent::TerminalChunk { terminal: id, data } = events.recv().await.unwrap() else {
+                    let LiveEvent::TerminalChunk { terminal: id, data, .. } = events.recv().await.unwrap() else {
                         continue;
                     };
                     assert_eq!(id, terminal);

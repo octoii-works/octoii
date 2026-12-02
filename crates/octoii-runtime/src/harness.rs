@@ -650,14 +650,30 @@ impl ThreadRunner {
                         }
                     }
                 }
-                ThreadEvent::ThreadSignal(message) => {
-                    if let Some(text) = message.get("text").and_then(Value::as_str) {
-                        prompt.push_str(text);
+                event @ ThreadEvent::PeerExchange { .. } => {
+                    if let Some(text) = event.peer_input() {
+                        prompt.push_str(&text);
                         prompt.push('\n');
                     }
                 }
-                ThreadEvent::WatchTriggered { reason, .. } => {
+                ThreadEvent::ChildSettled {
+                    child_id,
+                    completed_turn,
+                } => {
+                    prompt.push_str(&format!(
+                        "Thread {child_id} settled at cursor {completed_turn}\n"
+                    ));
+                }
+                ThreadEvent::ThreadSignal(message) => {
+                    prompt.push_str(&format!("Message from another thread:\n{message}\n"));
+                }
+                ThreadEvent::WatchTriggered {
+                    reason, payload, ..
+                } => {
                     prompt.push_str(&reason);
+                    if let Some(payload) = payload {
+                        prompt.push_str(&format!("\nWatch event data: {payload}"));
+                    }
                     prompt.push('\n');
                 }
                 _ => {}
@@ -756,6 +772,7 @@ impl Projection {
             model_id: None,
             duration_ms: None,
             thinking_ms: None,
+            turn_id: None,
         });
         HarnessOutcome {
             response,
@@ -909,6 +926,7 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         starts: Vec<HarnessTurn>,
+        prompts: Vec<String>,
         opens: usize,
         next: VecDeque<HarnessEvent>,
         approvals: Vec<String>,
@@ -982,7 +1000,7 @@ mod tests {
         async fn start(
             &self,
             turn: &HarnessTurn,
-            _: String,
+            prompt: String,
         ) -> std::result::Result<(), HarnessDispatchError> {
             let written = receipts(&self.scope).await;
             let receipt = written
@@ -993,6 +1011,7 @@ mod tests {
                 turn.logical_turn_id
                     .ends_with(&format!(":{}", receipt.dispatch.turn_id))
             );
+            self.state.borrow_mut().prompts.push(prompt);
             self.state.borrow_mut().starts.push(turn.clone());
             self.correlation.replace(Some(turn.clone()));
             Ok(())
@@ -1118,6 +1137,69 @@ mod tests {
             )),
             thread,
         )
+    }
+
+    #[tokio::test]
+    async fn peer_merge_preserves_complete_input_for_native_and_harness_turns() {
+        use octoii_core::agent::{
+            InboxItem, InboxSignal, THREAD_SIGNAL_TOPIC, ThreadDispatchKind, ThreadSignal,
+        };
+        use siphon_store::ScopeId;
+
+        let state = Rc::new(RefCell::new(MockState::default()));
+        state.borrow_mut().next.push_back(HarnessEvent::Completed);
+        let (_directory, node, thread) = Box::pin(fixture(state.clone())).await;
+        let open = node.open_thread(&thread.id).await.unwrap();
+        let mut session = node.thread_session(&open).await.unwrap();
+        let body = format!("{}\ncomplete fork output", "é".repeat(6000));
+        let source = ScopeId([23; 16]);
+        let sender = ScopeId([30; 16]);
+        let signal = ThreadSignal {
+            sender,
+            text: body.clone(),
+            caller_mode: Mode::Default,
+            kind: ThreadDispatchKind::MergeBack,
+            merge_source: Some(source),
+            artifacts: vec!["report-data".into()],
+            handoff: None,
+            action: Default::default(),
+            settlement_request: None,
+        };
+        session
+            .submit(
+                &node,
+                InboxItem::Signal(InboxSignal {
+                    id: [10; 16],
+                    topic: std::str::from_utf8(THREAD_SIGNAL_TOPIC).unwrap().to_owned(),
+                    payload: serde_json::json!(signal),
+                }),
+            )
+            .await
+            .unwrap();
+        let events = node.profile().history(&thread.id).await.unwrap();
+        let prompts = &state.borrow().prompts;
+        assert_eq!(prompts.len(), 1);
+        let input = crate::history::history(events.iter().map(|(_, event)| event));
+        let native_text = match &input[0] {
+            octoii_core::llm::LlmMessage::Content(parts) => match &parts[..] {
+                [InputContent::InputText { text }] => text,
+                _ => panic!("expected peer text input"),
+            },
+            _ => panic!("expected inbound merge"),
+        };
+        assert!(prompts[0].contains(native_text));
+        for expected in [
+            &body,
+            &hex::encode(source.0),
+            &hex::encode(sender.0),
+            "report-data",
+        ] {
+            assert!(native_text.contains(expected));
+        }
+        assert!(
+            matches!(&events[0].1, ThreadEvent::PeerExchange {peer_thread, excerpt, ..}
+            if peer_thread == &hex::encode(source.0) && excerpt.len() < body.len())
+        );
     }
 
     #[tokio::test]

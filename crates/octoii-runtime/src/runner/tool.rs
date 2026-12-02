@@ -178,20 +178,9 @@ impl ThreadRunner {
             || input.mode != self.metadata.mode
             || !binding_matches
             || input.caller != ToolCaller::from(&metadata.driver_binding)
-            || input.selector != selector(&input.call.name, metadata.workspace_id.as_deref())
         {
             return Err(Error::UnsupportedTarget);
         }
         Ok(lease.epoch)
-    }
-}
-
-pub(crate) fn selector(name: &str, workspace: Option<&str>) -> DeviceSelector {
-    if name.starts_with("fs.") || name.starts_with("shell.") {
-        workspace.map_or(DeviceSelector::Local, |id| {
-            DeviceSelector::WorkspaceHost(id.into())
-        })
-    } else {
-        DeviceSelector::Local
     }
 }

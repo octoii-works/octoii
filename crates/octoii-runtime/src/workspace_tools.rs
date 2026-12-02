@@ -5,27 +5,34 @@ use std::{
 };
 
 use octoii_core::{
-    catalog::{DeviceCapability, WorkspaceSpec, workspace_key},
+    catalog::{DeviceCapability, WorkspaceSpec},
     driver::DriverBinding,
     permissions::Writes,
-    schema::{decode, encode},
 };
 use octoii_ext_std::{
     GitExtension, WorkspaceHost, WorkspacePatch, WorkspaceRequest, WorktreeAction,
 };
 use serde_json::{Value, json};
-use siphon_store::Durability;
 
-use crate::{Error, LocalProfile, Result};
+use crate::{Error, LocalProfile, Result, WorkspaceCopier};
 
 pub(crate) struct ProfileWorkspaces {
     profile: Rc<LocalProfile>,
     current: Option<String>,
+    copier: Option<WorkspaceCopier>,
 }
 
 impl ProfileWorkspaces {
-    pub(crate) fn new(profile: Rc<LocalProfile>, current: Option<String>) -> Self {
-        Self { profile, current }
+    pub(crate) fn new(
+        profile: Rc<LocalProfile>,
+        current: Option<String>,
+        copier: Option<WorkspaceCopier>,
+    ) -> Self {
+        Self {
+            profile,
+            current,
+            copier,
+        }
     }
 
     fn authorized(&self, id: &str, writes: Writes) -> Result<()> {
@@ -112,8 +119,10 @@ impl ProfileWorkspaces {
                 json!(workspace)
             }
             WorkspaceRequest::Delete { id } => {
-                self.root(&id, writes).await?;
-                profile.remove_catalog(workspace_key(&id)).await?;
+                self.authorized(&id, writes)?;
+                let lock = crate::workspace_change::begin_change(profile).await?;
+                crate::workspace_change::resume(profile, &lock, &id).await?;
+                crate::workspace_change::delete(profile, &lock, &id).await?;
                 json!({"id":id,"status":"unregistered"})
             }
             WorkspaceRequest::Clone { id, path } => {
@@ -186,6 +195,8 @@ impl ProfileWorkspaces {
         writes: Writes,
     ) -> Result<Value> {
         self.authorized(&id, writes)?;
+        let lock = crate::workspace_change::begin_change(&self.profile).await?;
+        crate::workspace_change::resume(&self.profile, &lock, &id).await?;
         let device = self.profile.device_id();
         let workspace = self.profile.workspace(&id).await?;
         let from = workspace
@@ -229,104 +240,30 @@ impl ProfileWorkspaces {
                 ));
             }
         }
-        let target_path = target.to_str().ok_or(Error::InvalidWorkspace)?;
-        let folder_identity = if move_files {
-            if target.exists() || !source.is_dir() || source.canonicalize()? != source {
-                return Err(Error::InvalidWorkspace);
-            }
-            let folder_identity = if from.git_common_id.is_some() {
-                let status = GitExtension::new(source.to_owned())
-                    .command(&["status", "--porcelain", "--untracked-files=all"])
-                    .await
-                    .map_err(Error::Extension)?;
-                if !status.is_empty() {
-                    return Ok(json!({
-                        "needs_choice":"dirty_worktree",
-                        "summary":status,
-                        "options":["keep_files_at_source"],
-                    }));
-                }
-                None
-            } else {
-                Some(directory_identity(&source.metadata()?)?)
-            };
-            tokio::fs::create_dir(&target).await?;
-            if let Err(error) = tokio::fs::rename(source, &target).await {
-                let _ = tokio::fs::remove_dir(&target).await;
-                return Err(error.into());
-            }
-            folder_identity
-        } else {
-            None
-        };
-        let result = self
-            .publish_relocation(&id, target_path, &from, folder_identity.as_deref())
-            .await;
-        if result.is_err() && move_files {
-            tokio::fs::rename(&target, source).await?;
-        }
-        Ok(json!(result?))
-    }
-
-    async fn publish_relocation(
-        &self,
-        id: &str,
-        target: &str,
-        from: &octoii_core::catalog::HostCheckout,
-        folder_identity: Option<&str>,
-    ) -> Result<WorkspaceSpec> {
-        let profile = &self.profile;
-        let device = profile.device_id();
-        let source = &from.root_path;
-        let target_dir = Path::new(target);
-        let correct_identity = if let Some(identity) = &from.git_common_id {
-            git_common_id(target_dir).await?.as_ref() == Some(identity)
-        } else if let Some(identity) = folder_identity {
-            target_dir.is_dir() && directory_identity(&target_dir.metadata()?)? == identity
-        } else {
-            false
-        };
-        if !correct_identity {
-            return Err(Error::InvalidService(
-                "destination does not contain the registered checkout",
-            ));
-        }
-        let key = workspace_key(id);
-        let catalog = profile.catalog();
-        loop {
-            let mut tx = catalog.begin().await?;
-            let record = catalog
-                .get_in(&tx, &key)
-                .await?
-                .ok_or_else(|| Error::UnknownWorkspace(id.into()))?;
-            let mut workspace: WorkspaceSpec = decode(record.as_ref())?;
-            let checkout = workspace
-                .host_bindings
-                .get_mut(&device)
-                .ok_or(Error::InvalidWorkspace)?;
-            if checkout != from {
-                return Err(Error::WorkspaceBindingChanged(id.into()));
-            }
-            checkout.root_path = target.into();
-            let at = profile.commit_time(tx.snapshot())?;
-            tx.put(key.clone(), encode(&workspace)?)?;
-            crate::workspace_registration::relocate(profile.directory(), id, source, target)?;
-            let status = catalog.commit(tx, at, Durability::FullSync).await;
-            match status {
-                Ok(_) => return Ok(workspace),
-                Err(error) => {
-                    crate::workspace_registration::relocate(
-                        profile.directory(),
-                        id,
-                        target,
-                        source,
-                    )?;
-                    if !matches!(error, siphon_db::DbError::Conflict(_)) {
-                        return Err(error.into());
-                    }
-                }
+        if move_files && from.git_common_id.is_some() {
+            let status = GitExtension::new(source.to_owned())
+                .command(&["status", "--porcelain", "--untracked-files=all"])
+                .await
+                .map_err(Error::Extension)?;
+            if !status.is_empty() {
+                return Ok(json!({
+                    "needs_choice":"dirty_worktree",
+                    "summary":status,
+                    "options":["keep_files_at_source"],
+                }));
             }
         }
+        crate::workspace_change::relocate(
+            &self.profile,
+            &lock,
+            &id,
+            from,
+            target,
+            move_files,
+            self.copier,
+        )
+        .await?;
+        Ok(json!(self.profile.workspace(&id).await?))
     }
 }
 
@@ -356,13 +293,13 @@ pub(crate) async fn git_common_id(root: &Path) -> Result<Option<String>> {
 }
 
 #[cfg(unix)]
-fn directory_identity(metadata: &std::fs::Metadata) -> Result<String> {
+pub(super) fn directory_identity(metadata: &std::fs::Metadata) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(unix))]
-fn directory_identity(_: &std::fs::Metadata) -> Result<String> {
+pub(super) fn directory_identity(_: &std::fs::Metadata) -> Result<String> {
     Err(Error::UnsupportedTarget)
 }
 
@@ -588,7 +525,7 @@ mod tests {
                 .unwrap(),
         );
         let source = profile.register_workspace(root.clone()).await.unwrap();
-        let host = ProfileWorkspaces::new(Rc::clone(&profile), Some(source.id.clone()));
+        let host = ProfileWorkspaces::new(Rc::clone(&profile), Some(source.id.clone()), None);
         let changed = host
             .apply(
                 WorkspaceRequest::Update {

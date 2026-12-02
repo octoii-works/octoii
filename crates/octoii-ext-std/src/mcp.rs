@@ -896,6 +896,10 @@ fn credential_pair(arguments: &Value) -> Result<Option<(&str, &str)>> {
 }
 
 impl Tool for McpToolBinding {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         self.declaration.clone()
     }

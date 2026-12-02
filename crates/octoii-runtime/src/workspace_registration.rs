@@ -1,13 +1,101 @@
-//! Device-local workspace roots. Catalog entries advertise these registrations to peers.
+//! Device-local workspace registrations and checkout generations.
 
-use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::ErrorKind,
+    path::Path,
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{Error, Result};
 
-const FILE: &str = "local-workspaces.json";
+const FILE: &str = "local-workspaces-v4.json";
+
+#[derive(Serialize, Deserialize)]
+struct Registration {
+    root: String,
+    generation: u64,
+}
+
+// Convert location-only registrations once under the profile's change lock.
+pub(super) fn migrate(directory: &Path) -> Result<()> {
+    let legacy = directory.join("local-workspaces.json");
+    if !directory.join(FILE).try_exists()?
+        && let Some(roots) = read_json::<BTreeMap<String, String>>(&legacy)?
+    {
+        let entries: BTreeMap<_, _> = roots
+            .into_iter()
+            .map(|(id, root)| {
+                (
+                    id,
+                    Registration {
+                        root,
+                        generation: 0,
+                    },
+                )
+            })
+            .collect();
+        write_json(directory, FILE, &entries)?;
+    }
+    match fs::remove_file(legacy) {
+        Ok(()) => File::open(directory)?.sync_all()?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn read(directory: &Path) -> Result<BTreeMap<String, Registration>> {
+    Ok(read_json(&directory.join(FILE))?.unwrap_or_default())
+}
+
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn write_json(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(name))
+        .map_err(|error| error.error)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) enum Access {
+    Read,
+    Change,
+}
+
+// An execution request holds a read lock through its effect boundary. Local changes
+// serialize with each other and with that boundary, including across profile opens.
+pub(super) async fn lock(directory: &Path, access: Access) -> Result<File> {
+    let path = directory.join("workspace-registrations.lock");
+    Ok(
+        tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            match access {
+                Access::Read => file.lock_shared()?,
+                Access::Change => file.lock()?,
+            }
+            Ok(file)
+        })
+        .await
+        .map_err(std::io::Error::other)??,
+    )
+}
 
 pub(crate) fn register(
     directory: &Path,
@@ -15,54 +103,82 @@ pub(crate) fn register(
     next_id: impl FnOnce() -> String,
 ) -> Result<String> {
     let mut roots = read(directory)?;
-    if let Some((id, _)) = roots.iter().find(|(_, path)| *path == root) {
+    if let Some((id, _)) = roots.iter().find(|(_, entry)| entry.root == root) {
         return Ok(id.clone());
     }
     let id = next_id();
     if roots.contains_key(&id) {
         return Err(siphon_store::StoreError::IntegrityMismatch.into());
     }
-    roots.insert(id.clone(), root.to_owned());
-
-    write(directory, &roots)?;
+    roots.insert(
+        id.clone(),
+        Registration {
+            root: root.into(),
+            generation: 0,
+        },
+    );
+    write_json(directory, FILE, &roots)?;
     Ok(id)
 }
 
-pub(crate) fn relocate(directory: &Path, id: &str, from: &str, to: &str) -> Result<()> {
-    let mut roots = read(directory)?;
-    if roots.get(id).is_none_or(|root| root != from)
-        || roots.iter().any(|(other, root)| other != id && root == to)
+pub(super) fn check_destination(directory: &Path, id: &str, target: &str) -> Result<()> {
+    if read(directory)?
+        .iter()
+        .any(|(other, entry)| other != id && entry.root == target)
     {
-        return Err(Error::UnknownWorkspace(id.to_owned()));
-    }
-    roots.insert(id.to_owned(), to.to_owned());
-    write(directory, &roots)
-}
-
-fn write(directory: &Path, roots: &BTreeMap<String, String>) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, roots)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(FILE))
-        .map_err(|error| error.error)?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn verify(directory: &Path, id: &str, root: &str) -> Result<()> {
-    if read(directory)?.get(id).is_none_or(|path| path != root) {
-        return Err(Error::UnknownWorkspace(id.to_owned()));
+        return Err(Error::InvalidWorkspace);
     }
     Ok(())
 }
 
-fn read(directory: &Path) -> Result<BTreeMap<String, String>> {
-    let wire = match fs::read(directory.join(FILE)) {
-        Ok(wire) => wire,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(serde_json::from_slice(&wire)?)
+pub(super) fn finish(
+    directory: &Path,
+    id: &str,
+    source: &str,
+    generation: u64,
+    target: Option<&str>,
+) -> Result<()> {
+    let mut roots = read(directory)?;
+    match target {
+        Some(root) => {
+            let next = generation.checked_add(1).ok_or(Error::InvalidWorkspace)?;
+            match roots.get(id) {
+                Some(entry) if entry.root == root && entry.generation == next => {
+                    File::open(directory)?.sync_all()?;
+                    return Ok(());
+                }
+                Some(entry) if entry.root == source && entry.generation == generation => {}
+                _ => return Err(Error::WorkspaceBindingChanged(id.into())),
+            }
+            roots.insert(
+                id.into(),
+                Registration {
+                    root: root.into(),
+                    generation: next,
+                },
+            );
+        }
+        None => {
+            match roots.get(id) {
+                None => {
+                    File::open(directory)?.sync_all()?;
+                    return Ok(());
+                }
+                Some(entry) if entry.root == source && entry.generation == generation => {}
+                _ => return Err(Error::WorkspaceBindingChanged(id.into())),
+            }
+            roots.remove(id);
+        }
+    }
+    write_json(directory, FILE, &roots)
+}
+
+pub(crate) fn verify(directory: &Path, id: &str, root: &str) -> Result<u64> {
+    read(directory)?
+        .get(id)
+        .filter(|entry| entry.root == root)
+        .map(|entry| entry.generation)
+        .ok_or_else(|| Error::UnknownWorkspace(id.to_owned()))
 }
 
 #[cfg(test)]
@@ -73,6 +189,20 @@ mod tests {
 
     use super::*;
     use crate::LocalProfile;
+
+    #[test]
+    fn path_only_registry_migrates_once_and_preserves_workspace_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = BTreeMap::from([("workspace", "/registered-checkout")]);
+        write_json(directory.path(), "local-workspaces.json", &original).unwrap();
+        migrate(directory.path()).unwrap();
+        migrate(directory.path()).unwrap();
+        assert_eq!(
+            verify(directory.path(), "workspace", "/registered-checkout").unwrap(),
+            0
+        );
+        assert!(!directory.path().join("local-workspaces.json").exists());
+    }
 
     #[tokio::test]
     async fn only_local_registrations_authorize_workspace_roots() {

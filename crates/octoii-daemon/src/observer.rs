@@ -77,7 +77,7 @@ impl GitHubObserver {
         };
         let state: AgentState = decode(value.as_ref())?;
         let token = profile.secret("github").await?;
-        let token = token.as_ref().map(|record| record.value.as_str());
+        let token = token.as_ref().map(|record| &record.value);
         let mut ready = Vec::new();
         for (id, watch) in state.active_watches {
             if !watch.is_armed() {
@@ -112,7 +112,7 @@ impl GitHubObserver {
     async fn observe(
         &self,
         watch: &GitHubWatch,
-        token: Option<&str>,
+        token: Option<&octoii_core::secrets::Redacted<String>>,
     ) -> reqwest::Result<Option<Value>> {
         let pull = watch.pull_request.to_string();
         let pull_url = github_url(watch, &["pulls", &pull]);
@@ -151,14 +151,14 @@ impl GitHubObserver {
     async fn get<T: serde::de::DeserializeOwned>(
         &self,
         url: Url,
-        token: Option<&str>,
+        token: Option<&octoii_core::secrets::Redacted<String>>,
     ) -> reqwest::Result<T> {
         let mut request = self
             .client
             .get(url)
             .header("accept", "application/vnd.github+json");
         if let Some(token) = token {
-            request = request.bearer_auth(token);
+            request = token.with(|value| request.bearer_auth(value));
         }
         request.send().await?.error_for_status()?.json().await
     }

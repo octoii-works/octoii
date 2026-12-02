@@ -1,265 +1,307 @@
-//! Pure read-side client projections for Octoii's Thread Stream:
-//! - [`action_dock_queue`]: unifies pending approvals and structured `Choice` / `SecretRequest`
-//!   interactions across the focused Thread and its active Subagents into one ordered dock queue.
-//! - [`project_timeline`]: deterministic Plan B chronological timeline fold over durable
-//!   [`ThreadEvent`]s + [`CatalogProjection`].
+//! Incremental read-side projections for the Thread Stream and Action Dock.
 
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::reactive::ThreadProjection;
 use octoii_core::{
-    agent::{ApprovalRequest, PeerExchangeDirection, StepFileDiff, ThreadEvent},
-    catalog::ThreadStatus,
-    schema::{ArtifactId, ThreadId},
+    agent::ThreadEvent,
+    catalog::{ThreadStatus, ThreadSummary},
+    llm::ToolCall,
+    schema::ThreadId,
 };
 
-use crate::reactive::{CatalogProjection, Projection, ThreadProjection};
-
-/// Origin of a pending item inside the unified bottom Action Dock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActionDockOrigin {
     CurrentThread,
-    Subagent {
-        thread_id: ThreadId,
-        title: String,
-        role: Option<String>,
-    },
+    Subagent { title: String, role: Option<String> },
 }
 
-/// One actionable approval, structured `Choice`, or `SecretRequest` waiting in the bottom dock.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestPosition {
+    Head,
+    Queued,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionDockItem {
     pub target_thread: ThreadId,
     pub origin: ActionDockOrigin,
-    pub request: ApprovalRequest,
+    pub request_id: String,
+    pub position: RequestPosition,
 }
 
-/// Aggregates pending requests from `focused_thread` (head + queued) and all active
-/// `ThreadLineage::Subagent` children of `focused_thread` into one deterministic queue.
-pub fn action_dock_queue(projection: &Projection, focused_thread: &str) -> Vec<ActionDockItem> {
+/// The focused thread's queue precedes active subagents, oldest update first.
+/// Resolve only the head of each owning thread's queue.
+pub fn action_dock_queue<'a>(
+    focused: &str,
+    summaries: impl Iterator<Item = &'a ThreadSummary>,
+    mut thread: impl FnMut(&str) -> Option<Arc<ThreadProjection>>,
+) -> Vec<ActionDockItem> {
     let mut items = Vec::new();
-    if let Some(thread) = projection.threads.get(focused_thread) {
-        for request in thread
-            .pending_approval
-            .iter()
-            .chain(thread.queued_approvals.iter())
-        {
-            items.push(ActionDockItem {
-                target_thread: focused_thread.to_owned(),
-                origin: ActionDockOrigin::CurrentThread,
-                request: request.clone(),
-            });
-        }
-    }
-
-    let mut subagents: Vec<_> = projection
-        .catalog
-        .threads
-        .values()
-        .filter(|summary| {
-            !summary.archived
-                && summary.lineage.subagent_parent() == Some(focused_thread)
+    let mut append = |id: &str, origin: ActionDockOrigin| {
+        let Some(state) = thread(id) else {
+            return;
+        };
+        items.extend(
+            state
+                .pending_approval
+                .iter()
+                .map(|r| (RequestPosition::Head, r))
+                .chain(
+                    state
+                        .queued_approvals
+                        .iter()
+                        .map(|r| (RequestPosition::Queued, r)),
+                )
+                .map(|(position, request)| ActionDockItem {
+                    target_thread: id.to_owned(),
+                    origin: origin.clone(),
+                    request_id: request.id.clone(),
+                    position,
+                }),
+        );
+    };
+    append(focused, ActionDockOrigin::CurrentThread);
+    let mut children: Vec<_> = summaries
+        .filter(|s| {
+            !s.archived
+                && s.lineage.subagent_parent() == Some(focused)
                 && matches!(
-                    summary.status,
+                    s.status,
                     ThreadStatus::WaitingApproval | ThreadStatus::Running
                 )
         })
         .collect();
-    subagents.sort_by_key(|left| left.updated_hlc);
-
-    for child in subagents {
-        let Some(child_thread) = projection.threads.get(&child.id) else {
-            continue;
-        };
-        let origin = ActionDockOrigin::Subagent {
-            thread_id: child.id.clone(),
-            title: child.title.clone(),
-            role: child.lineage.role().map(str::to_owned),
-        };
-        for request in child_thread
-            .pending_approval
-            .iter()
-            .chain(child_thread.queued_approvals.iter())
-        {
-            items.push(ActionDockItem {
-                target_thread: child.id.clone(),
-                origin: origin.clone(),
-                request: request.clone(),
-            });
-        }
+    children.sort_by_key(|s| (s.updated_hlc, &s.id));
+    for s in children {
+        append(
+            &s.id,
+            ActionDockOrigin::Subagent {
+                title: s.title.clone(),
+                role: s.lineage.role().map(str::to_owned),
+            },
+        );
     }
-
     items
 }
 
-/// Plan B chronological timeline item derived purely from durable thread events.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+pub struct EventRow(pub Arc<ThreadEvent>);
+
+impl PartialEq for EventRow {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Pointer-compared shared batch of tool calls so untouched historical work
+/// rows compare in O(1) without deep-comparing `Vec<Call>`.
+#[derive(Clone, Default)]
+pub struct SharedCalls(pub Arc<Vec<Call>>);
+
+impl PartialEq for SharedCalls {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Call {
+    pub key: u64,
+    source: EventRow,
+    result: Option<EventRow>,
+    pub progress: Option<EventRow>,
+    pub children: SharedCalls,
+}
+
+impl Call {
+    pub fn call(&self) -> &ToolCall {
+        match self.source.0.as_ref() {
+            ThreadEvent::ToolCall(call) | ThreadEvent::ScriptToolCall { call, .. } => call,
+            _ => unreachable!("call source must be a tool call"),
+        }
+    }
+
+    pub fn result_output(&self) -> Option<&serde_json::Value> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { output, .. }
+            | ThreadEvent::ScriptToolResult { output, .. } => Some(output),
+            _ => None,
+        }
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { duration_ms, .. } => *duration_ms,
+            _ => None,
+        }
+    }
+
+    pub fn file_diff(&self) -> Option<&octoii_core::agent::StepFileDiff> {
+        match self.result.as_ref()?.0.as_ref() {
+            ThreadEvent::ToolResult { file_diff, .. } => file_diff.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|event| match event.0.as_ref() {
+                ThreadEvent::ToolResult {
+                    is_error: true,
+                    interrupted: false,
+                    ..
+                } => true,
+                ThreadEvent::ScriptToolResult {
+                    is_error, output, ..
+                } => {
+                    *is_error
+                        && output.get("status").and_then(serde_json::Value::as_str)
+                            != Some("cancelled")
+                }
+                _ => false,
+            })
+            || self.children.0.iter().any(Call::failed)
+    }
+}
+
+/// One chronological durable row. Tool results and progress update their original call in place.
+#[derive(Clone, PartialEq)]
 pub enum TimelineItem {
-    ExploredBurst {
-        first_seq: u64,
-        last_seq: u64,
-        file_count: usize,
-        thinking_ms: u64,
-    },
-    FileEdit {
-        seq: u64,
-        call_id: String,
-        diff: StepFileDiff,
-        duration_ms: Option<u64>,
-    },
-    CommandRun {
-        seq: u64,
-        call_id: String,
-        tool_name: String,
-        is_error: bool,
-        duration_ms: Option<u64>,
-    },
-    PeerDispatch {
-        seq: u64,
-        direction: PeerExchangeDirection,
-        peer_thread: ThreadId,
-        peer_title: String,
-        peer_context: Option<String>,
-        excerpt: String,
-        artifact_ids: Vec<ArtifactId>,
-        diff_stat: Option<(u64, u64)>,
-    },
-    ArtifactChip {
-        seq: u64,
-        artifact_id: ArtifactId,
-        title: String,
-        revision: u64,
-    },
-    AssistantReply {
-        seq: u64,
-        text: String,
-        model_id: Option<String>,
-        duration_ms: Option<u64>,
-    },
+    Event(EventRow),
+    Assistant(EventRow),
+    Work(SharedCalls),
 }
 
-/// Projects raw thread events into Plan B chronological timeline items, collapsing
-/// consecutive read/search/thought bursts and joining live peer thread titles from `catalog`.
-pub fn project_timeline(
-    thread: &ThreadProjection,
-    catalog: &CatalogProjection,
-) -> Vec<TimelineItem> {
-    let mut items = Vec::new();
-    let mut burst: Option<(u64, u64, usize, u64)> = None;
+#[derive(Default)]
+pub struct Timeline {
+    stretch: Option<usize>,
+    positions: BTreeMap<String, (usize, usize, Option<usize>)>,
+    rows: Vec<(u64, TimelineItem)>,
+}
 
-    let flush_burst = |burst: &mut Option<(u64, u64, usize, u64)>, out: &mut Vec<TimelineItem>| {
-        if let Some((first_seq, last_seq, file_count, thinking_ms)) = burst.take() {
-            out.push(TimelineItem::ExploredBurst {
-                first_seq,
-                last_seq,
-                file_count,
-                thinking_ms,
-            });
-        }
-    };
+impl Timeline {
+    pub fn rows(&self) -> &[(u64, TimelineItem)] {
+        &self.rows
+    }
+    fn add_row(&mut self, seq: u64, row: TimelineItem) -> usize {
+        let index = self.rows.len();
+        self.rows.push((seq, row));
+        index
+    }
 
-    for (&seq, event) in thread.events.iter() {
+    /// Returns the index of the work batch affected by this event, if any.
+    pub fn push_event(&mut self, seq: u64, event: &Arc<ThreadEvent>) -> Option<usize> {
+        let row = || EventRow(Arc::clone(event));
+        let call_row = || Call {
+            key: seq,
+            source: row(),
+            result: None,
+            progress: None,
+            children: SharedCalls::default(),
+        };
         match event.as_ref() {
-            ThreadEvent::ToolResult {
-                call_id,
-                tool_name,
-                is_error,
-                duration_ms,
-                file_diff,
-                ..
-            } => {
-                if let Some(diff) = file_diff {
-                    flush_burst(&mut burst, &mut items);
-                    items.push(TimelineItem::FileEdit {
-                        seq,
-                        call_id: call_id.clone(),
-                        diff: diff.clone(),
-                        duration_ms: *duration_ms,
-                    });
-                } else if is_read_only_exploration(tool_name) {
-                    let entry = burst.get_or_insert((seq, seq, 0, 0));
-                    entry.1 = seq;
-                    entry.2 += 1;
-                } else {
-                    flush_burst(&mut burst, &mut items);
-                    items.push(TimelineItem::CommandRun {
-                        seq,
-                        call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        is_error: *is_error,
-                        duration_ms: *duration_ms,
-                    });
-                }
+            ThreadEvent::ToolCall(call) => {
+                let row_index = match self.stretch {
+                    Some(index) => index,
+                    None => {
+                        let index = self.add_row(seq, TimelineItem::Work(SharedCalls::default()));
+                        self.stretch = Some(index);
+                        index
+                    }
+                };
+                let calls = self.calls_mut(row_index);
+                let index = calls.len();
+                calls.push(call_row());
+                self.positions
+                    .insert(call.id.clone(), (row_index, index, None));
+                Some(row_index)
             }
-            ThreadEvent::PeerExchange {
-                direction,
-                peer_thread,
-                excerpt,
-                artifact_ids,
-                diff_stat,
+            ThreadEvent::ScriptToolCall {
+                outer_call_id,
+                call,
             } => {
-                flush_burst(&mut burst, &mut items);
-                let summary = catalog.threads.get(peer_thread);
-                items.push(TimelineItem::PeerDispatch {
-                    seq,
-                    direction: *direction,
-                    peer_thread: peer_thread.clone(),
-                    peer_title: summary.map_or_else(|| peer_thread.clone(), |s| s.title.clone()),
-                    peer_context: summary.and_then(|s| s.context_label.clone()),
-                    excerpt: excerpt.clone(),
-                    artifact_ids: artifact_ids.clone(),
-                    diff_stat: *diff_stat,
-                });
+                let &(row_index, index, None) = self.positions.get(outer_call_id.as_str())? else {
+                    return None;
+                };
+                let children = Arc::make_mut(&mut self.calls_mut(row_index)[index].children.0);
+                let child = children.len();
+                children.push(call_row());
+                self.positions
+                    .insert(call.id.clone(), (row_index, index, Some(child)));
+                Some(row_index)
             }
-            ThreadEvent::ArtifactUpdated {
-                artifact_id,
-                title,
-                revision,
-            } => {
-                flush_burst(&mut burst, &mut items);
-                items.push(TimelineItem::ArtifactChip {
-                    seq,
-                    artifact_id: artifact_id.clone(),
-                    title: title.clone(),
-                    revision: *revision,
-                });
+            ThreadEvent::ScriptProgress { outer_call_id, .. } => {
+                let &(row_index, index, None) = self.positions.get(outer_call_id.as_str())? else {
+                    return None;
+                };
+                self.calls_mut(row_index)[index].progress = Some(row());
+                Some(row_index)
             }
-            ThreadEvent::AssistantTurn(response) => {
-                if let Some(ms) = response.thinking_ms
-                    && ms > 0
+            ThreadEvent::ToolResult { call_id, .. }
+            | ThreadEvent::ScriptToolResult { call_id, .. } => {
+                let &(row_index, index, child) = self.positions.get(call_id.as_str())?;
+                let call = &mut self.calls_mut(row_index)[index];
+                let target = match child {
+                    Some(child) => &mut Arc::make_mut(&mut call.children.0)[child].result,
+                    None => &mut call.result,
+                };
+                *target = Some(row());
+                Some(row_index)
+            }
+            ThreadEvent::AssistantTurn(reply) => {
+                self.stretch = None;
+                if reply.generation.is_some()
+                    || !reply.text.is_empty()
+                    || reply
+                        .reasoning
+                        .as_ref()
+                        .is_some_and(|text| !text.is_empty())
                 {
-                    let entry = burst.get_or_insert((seq, seq, 0, 0));
-                    entry.1 = seq;
-                    entry.3 += ms;
+                    self.add_row(seq, TimelineItem::Assistant(row()));
                 }
-                if !response.text.trim().is_empty() {
-                    flush_burst(&mut burst, &mut items);
-                    items.push(TimelineItem::AssistantReply {
-                        seq,
-                        text: response.text.clone(),
-                        model_id: response.model_id.clone(),
-                        duration_ms: response.duration_ms,
-                    });
-                }
+                None
             }
-            _ => {}
+            ThreadEvent::UserMessage { .. }
+            | ThreadEvent::HarnessActivity(_)
+            | ThreadEvent::TurnCancelled
+            | ThreadEvent::TurnFailed { .. }
+            | ThreadEvent::InterruptNotice { .. }
+            | ThreadEvent::CompactionRecap { .. }
+            | ThreadEvent::CheckpointReverted { .. }
+            | ThreadEvent::PeerExchange { .. }
+            | ThreadEvent::ArtifactUpdated { .. }
+            | ThreadEvent::DriverHandoffCommitted { .. }
+            | ThreadEvent::WorkspaceMoved { .. } => {
+                self.stretch = None;
+                self.add_row(seq, TimelineItem::Event(row()));
+                None
+            }
+            ThreadEvent::ApprovalResolved(resolution) if resolution.answer().is_some() => {
+                self.stretch = None;
+                self.add_row(seq, TimelineItem::Event(row()));
+                None
+            }
+            _ => None,
         }
     }
-    flush_burst(&mut burst, &mut items);
-    items
-}
 
-fn is_read_only_exploration(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "fs.read" | "fs.glob" | "fs.grep" | "fs.list" | "memory.read" | "memory.search"
-    )
+    fn calls_mut(&mut self, index: usize) -> &mut Vec<Call> {
+        let TimelineItem::Work(calls) = &mut self.rows[index].1 else {
+            unreachable!("indexed tool call belongs to a work row")
+        };
+        Arc::make_mut(&mut calls.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
-
     use octoii_core::{
-        agent::{ApprovalKind, ApprovalRequest, StepFileDiff},
-        catalog::ThreadSummary,
+        agent::{
+            ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalResolution,
+            ScriptProgressEvent,
+        },
         llm::LlmResponse,
         schema::ThreadLineage,
     };
@@ -268,155 +310,184 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn action_dock_aggregates_parent_and_waiting_subagent_requests() {
-        let mut catalog = CatalogProjection::default();
-        catalog.threads.insert(
-            "child-1".into(),
-            ThreadSummary {
-                id: "child-1".into(),
-                scope_id: ScopeId([2; 16]),
-                title: "DB migration verification".into(),
-                pinned: false,
-                archived: false,
-                status: ThreadStatus::WaitingApproval,
-                workspace_id: None,
-                lineage: ThreadLineage::Subagent {
-                    parent: "parent".into(),
-                    parent_turn: 1,
-                    batch_id: Some("b1".into()),
-                    role: Some("verifier".into()),
-                },
-                latest_excerpt: None,
-                context_label: None,
-                active_watch_count: 0,
-                completed_turn: None,
-                active_view_id: None,
-                updated_hlc: HlcTimestamp::default(),
-            },
-        );
-        let mut threads = BTreeMap::new();
-        let mut parent = ThreadProjection::default();
-        parent.pending_approval = Some(ApprovalRequest {
-            id: "req-parent".into(),
-            kind: ApprovalKind::Question {
-                call_id: "c1".into(),
-                tool_name: "thread.ask".into(),
-                prompt: "Proceed?".into(),
-                options: Vec::new(),
-                multi_select: false,
-                allow_custom: true,
-            },
-            review_reason: None,
-        });
-        let mut child = ThreadProjection::default();
-        child.pending_approval = Some(ApprovalRequest {
-            id: "req-child".into(),
-            kind: ApprovalKind::Question {
-                call_id: "c2".into(),
-                tool_name: "thread.ask".into(),
-                prompt: "Run migration?".into(),
-                options: Vec::new(),
-                multi_select: false,
-                allow_custom: true,
-            },
-            review_reason: None,
-        });
-        threads.insert("parent".into(), Arc::new(parent));
-        threads.insert("child-1".into(), Arc::new(child));
+    fn summary(id: &str, lineage: ThreadLineage, status: ThreadStatus) -> ThreadSummary {
+        ThreadSummary {
+            id: id.into(),
+            scope_id: ScopeId([0; 16]),
+            title: id.into(),
+            pinned: false,
+            archived: false,
+            status,
+            workspace_id: None,
+            lineage,
+            latest_excerpt: None,
+            context_label: None,
+            active_watch_count: 0,
+            completed_turn: None,
+            active_view_id: None,
+            updated_hlc: HlcTimestamp::default(),
+        }
+    }
 
-        let projection = Projection {
-            catalog: Arc::new(catalog),
-            threads,
-            ..Default::default()
+    fn question(id: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.into(),
+            kind: ApprovalKind::Question {
+                call_id: id.into(),
+                tool_name: "thread.ask".into(),
+                prompt: "Continue?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
+            },
+            review_reason: None,
+        }
+    }
+
+    #[test]
+    fn action_dock_marks_each_owner_head_and_filters_unrelated_or_inactive_threads() {
+        use ThreadStatus::{Idle, Running, WaitingApproval};
+        let subagent = ThreadLineage::Subagent {
+            parent: "parent".into(),
+            parent_turn: 5,
+            batch_id: None,
+            role: Some("verifier".into()),
         };
-        let dock = action_dock_queue(&projection, "parent");
-        assert_eq!(dock.len(), 2);
-        assert_eq!(dock[0].target_thread, "parent");
-        assert_eq!(dock[0].origin, ActionDockOrigin::CurrentThread);
-        assert_eq!(dock[1].target_thread, "child-1");
+        let mut archived = summary("archived", subagent.clone(), WaitingApproval);
+        archived.archived = true;
+        let summaries = [
+            summary("worker-b", subagent.clone(), WaitingApproval),
+            summary("worker-a", subagent.clone(), Running),
+            summary("idle", subagent, Idle),
+            archived,
+            summary(
+                "fork",
+                ThreadLineage::Fork {
+                    source: "parent".into(),
+                    source_seq: 5,
+                },
+                WaitingApproval,
+            ),
+            summary(
+                "group",
+                ThreadLineage::GroupMember {
+                    group_id: "group".into(),
+                    coordinator: "parent".into(),
+                    role: "peer".into(),
+                },
+                WaitingApproval,
+            ),
+        ];
+        let dock = action_dock_queue("parent", summaries.iter(), |id| {
+            let mut thread = ThreadProjection::default();
+            thread.pending_approval = Some(question(id));
+            thread.queued_approvals = Arc::new(vec![question(&format!("{id}-queued"))]);
+            Some(Arc::new(thread))
+        });
+        let items = dock
+            .iter()
+            .map(|item| {
+                (
+                    item.target_thread.as_str(),
+                    item.request_id.as_str(),
+                    item.position,
+                )
+            })
+            .collect::<Vec<_>>();
+        use RequestPosition::{Head, Queued};
         assert_eq!(
-            dock[1].origin,
+            items,
+            [
+                ("parent", "parent", Head),
+                ("parent", "parent-queued", Queued),
+                ("worker-a", "worker-a", Head),
+                ("worker-a", "worker-a-queued", Queued),
+                ("worker-b", "worker-b", Head),
+                ("worker-b", "worker-b-queued", Queued),
+            ]
+        );
+        assert_eq!(dock[0].origin, ActionDockOrigin::CurrentThread);
+        assert_eq!(
+            dock[2].origin,
             ActionDockOrigin::Subagent {
-                thread_id: "child-1".into(),
-                title: "DB migration verification".into(),
+                title: "worker-a".into(),
                 role: Some("verifier".into()),
             }
         );
     }
 
     #[test]
-    fn timeline_folds_read_bursts_and_keeps_edits_chronological() {
-        let mut events = BTreeMap::new();
-        events.insert(
-            1,
-            Arc::new(ThreadEvent::ToolResult {
-                call_id: "r1".into(),
-                tool_name: "fs.read".into(),
-                output: json!({}),
-                is_error: false,
-                interrupted: false,
-                view_id: None,
-                duration_ms: Some(12),
-                file_diff: None,
-            }),
-        );
-        events.insert(
-            2,
-            Arc::new(ThreadEvent::ToolResult {
-                call_id: "r2".into(),
-                tool_name: "fs.grep".into(),
-                output: json!({}),
-                is_error: false,
-                interrupted: false,
-                view_id: None,
-                duration_ms: Some(18),
-                file_diff: None,
-            }),
-        );
-        events.insert(
-            3,
-            Arc::new(ThreadEvent::ToolResult {
-                call_id: "e1".into(),
-                tool_name: "fs.edit".into(),
-                output: json!({"path": "src/lib.rs"}),
-                is_error: false,
-                interrupted: false,
-                view_id: None,
-                duration_ms: Some(4),
-                file_diff: Some(StepFileDiff {
-                    path: "src/lib.rs".into(),
-                    added: 3,
-                    removed: 1,
-                    lines: Vec::new(),
-                    truncated_lines: 0,
-                }),
-            }),
-        );
-        events.insert(
-            4,
-            Arc::new(ThreadEvent::AssistantTurn(LlmResponse {
-                text: "Done.".into(),
-                model_id: Some("claude-opus-4".into()),
-                duration_ms: Some(1400),
+    fn canonical_timeline_routes_script_updates_and_keeps_visible_boundaries() {
+        let tool = |id: &str| ToolCall {
+            id: id.into(),
+            name: "execute".into(),
+            arguments: json!({}),
+        };
+        let empty = ThreadEvent::AssistantTurn(LlmResponse::default());
+        let events = [
+            ThreadEvent::ToolCall(tool("outer")),
+            ThreadEvent::ScriptToolCall {
+                outer_call_id: "outer".into(),
+                call: tool("child"),
+            },
+            ThreadEvent::ScriptProgress {
+                outer_call_id: "outer".into(),
+                generation: 0,
+                event: ScriptProgressEvent {
+                    id: 1,
+                    data: json!("working"),
+                },
+            },
+            ThreadEvent::ScriptToolResult {
+                outer_call_id: "outer".into(),
+                call_id: "child".into(),
+                output: json!({"status": "cancelled"}),
+                is_error: true,
+            },
+            empty,
+            ThreadEvent::ToolCall(tool("second")),
+            ThreadEvent::ApprovalResolved(ApprovalResolution::uniform(
+                &question("question"),
+                ApprovalDecision::Approve,
+                Some("Continue.".into()),
+            )),
+            ThreadEvent::ToolCall(tool("third")),
+            ThreadEvent::TurnFailed {
+                summary: "Failed".into(),
+            },
+            ThreadEvent::ToolCall(tool("fourth")),
+            ThreadEvent::AssistantTurn(LlmResponse {
+                generation: Some(10),
                 ..Default::default()
-            })),
-        );
-        let mut thread = ThreadProjection::default();
-        thread.events = Arc::new(events);
-        let items = project_timeline(&thread, &CatalogProjection::default());
-        assert_eq!(items.len(), 3);
-        assert!(matches!(
-            items[0],
-            TimelineItem::ExploredBurst { file_count: 2, .. }
-        ));
-        assert!(matches!(items[1], TimelineItem::FileEdit { .. }));
-        assert!(matches!(
-            items[2],
-            TimelineItem::AssistantReply {
-                duration_ms: Some(1400),
-                ..
+            }),
+        ];
+        let mut timeline = Timeline::default();
+        for (seq, event) in (1..).zip(events) {
+            let changed = timeline.push_event(seq, &Arc::new(event));
+            if (2..=4).contains(&seq) {
+                assert_eq!(changed, Some(0));
             }
-        ));
+        }
+        let rows = timeline.rows();
+        assert_eq!(
+            rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [1, 6, 7, 8, 9, 10, 11]
+        );
+        let TimelineItem::Work(calls) = &rows[0].1 else {
+            panic!("expected script work")
+        };
+        let [outer] = calls.0.as_slice() else {
+            panic!("expected one outer call")
+        };
+        assert!(outer.progress.is_some());
+        assert_eq!(
+            outer.children.0[0].result_output(),
+            Some(&json!({"status": "cancelled"}))
+        );
+        assert!(!outer.failed());
+        assert!(matches!(&rows[2].1, TimelineItem::Event(event)
+            if matches!(event.0.as_ref(), ThreadEvent::ApprovalResolved(resolution)
+                if resolution.answer() == Some("Continue."))));
+        assert!(matches!(rows[6].1, TimelineItem::Assistant(_)));
     }
 }

@@ -27,6 +27,10 @@ impl<E> Tool for ReadTool<E>
 where
     E: Executor,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "fs.read",
@@ -76,6 +80,10 @@ impl<E> Tool for WriteTool<E>
 where
     E: Executor,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "fs.write",
@@ -120,6 +128,10 @@ impl<E> Tool for EditTool<E>
 where
     E: Executor,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "fs.edit",
@@ -164,6 +176,10 @@ impl<E> Tool for GlobTool<E>
 where
     E: Executor,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "fs.glob",
@@ -203,6 +219,10 @@ impl<E> Tool for GrepTool<E>
 where
     E: Executor,
 {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Workspace
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "fs.grep",

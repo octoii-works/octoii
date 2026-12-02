@@ -6,9 +6,7 @@ use std::{cell::RefCell, collections::BTreeMap, fs, rc::Rc};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use octoii_core::agent::{
-    AgentPhase, AgentState, InboxItem, ParentSettlement, read_timeline, submit_inbox,
-};
+use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
 use octoii_core::catalog::{
     CheckoutState, DEVICES, DeviceCapability, DeviceProfile, HostCheckout, McpConfig, McpTransport,
     PREFS, Preferences, ProviderConfig, THREADS, ThreadStatus, ThreadSummary, WORKSPACES,
@@ -20,9 +18,11 @@ use octoii_core::extension::validate_extension_id;
 use octoii_core::handoff::Handoff;
 use octoii_core::llm::ReasoningEffort;
 use octoii_core::schema::{
-    Audience, HANDOFF, HANDOFF_PARENT, META, PROVIDER_HANDLE_CHAIN, ThreadMeta, decode, encode,
+    Audience, HANDOFF, META, PROVIDER_HANDLE_CHAIN, ThreadMeta, decode, encode,
 };
-use octoii_core::secrets::{SecretRecord, secret_key, secrets_scope_id};
+use octoii_core::secrets::{
+    Redacted, SECRETS, SecretRecord, secret_key, secret_name_key, secrets_scope_id,
+};
 use octoii_core::view::DurableView;
 use octoii_core::{
     agent::ThreadEvent,
@@ -53,6 +53,19 @@ use octoii_client::{
 pub type LocalScope =
     Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
+/// Verified host checkout held stable while the execution host dispatches a request.
+pub struct ExecutionCheckout {
+    pub root: PathBuf,
+    pub generation: [u8; 32],
+    _registration_lock: fs::File,
+}
+
+const SECRET_NAME_INDEX: &[u8] = b"schema/secret-name-index";
+
+fn collected_secret_key(collection: [u8; 32]) -> Bytes {
+    Bytes::from(format!("secret-collection/{}", hex::encode(collection)))
+}
+
 pub struct LocalProfile {
     directory: PathBuf,
     store: Arc<PackStore>,
@@ -71,6 +84,7 @@ impl LocalProfile {
         let identity = create_identity(path)?;
         Membership::create_owner(path, &identity)?;
         let profile = Self::from_store(path, store, identity)?;
+        profile.index_legacy_secrets().await?;
         if profile.roster(profile.catalog().id())?.devices[&profile.device_id()]
             .permissions
             .contains(&siphon_store::Permission::Admin)
@@ -83,7 +97,10 @@ impl LocalProfile {
     pub async fn open(path: &Path) -> Result<Self> {
         let identity = Identity::load(path)?;
         let store = open_pack(path.join("pack")).await?;
-        Self::from_store(path, store, identity)
+        let profile = Self::from_store(path, store, identity)?;
+        profile.index_legacy_secrets().await?;
+        crate::workspace_change::recover_on_open(&profile).await?;
+        Ok(profile)
     }
 
     fn from_store(path: &Path, store: Arc<PackStore>, identity: Identity) -> Result<Self> {
@@ -370,7 +387,7 @@ impl LocalProfile {
         metadata: ThreadMeta,
         handoff: Option<&Handoff>,
     ) -> Result<ThreadSummary> {
-        self.publish_thread_as(random_scope(), metadata, handoff, None)
+        self.publish_thread_as(random_scope(), metadata, handoff)
             .await
     }
 
@@ -379,7 +396,6 @@ impl LocalProfile {
         scope_id: ScopeId,
         mut metadata: ThreadMeta,
         handoff: Option<&Handoff>,
-        notification: Option<ParentSettlement>,
     ) -> Result<ThreadSummary> {
         let id = hex::encode(scope_id.0);
         let scope = self.scope(scope_id)?;
@@ -413,9 +429,6 @@ impl LocalProfile {
             )?;
             if let Some(handoff) = handoff {
                 tx.put(HANDOFF, encode(handoff)?)?;
-            }
-            if let Some(notification) = &notification {
-                tx.put(HANDOFF_PARENT, encode(notification)?)?;
             }
             match scope.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => break,
@@ -466,11 +479,13 @@ impl LocalProfile {
     }
 
     pub async fn register_workspace(&self, path: PathBuf) -> Result<WorkspaceSpec> {
+        let _lock = crate::workspace_change::begin_change(self).await?;
         let path = path.canonicalize()?;
         if !path.is_dir() || path.starts_with(&self.directory) || self.directory.starts_with(&path)
         {
             return Err(Error::InvalidWorkspace);
         }
+        crate::workspace_change::check_paths(self.directory(), &[&path])?;
         let root_path = path.to_str().ok_or(Error::InvalidWorkspace)?;
         let git_common_id = crate::workspace_tools::git_common_id(&path).await?;
         let id = crate::workspace_registration::register(&self.directory, root_path, || {
@@ -598,11 +613,39 @@ impl LocalProfile {
     }
 
     pub async fn workspace_root(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.verified_root(id).await?.0)
+    }
+
+    pub async fn execution_checkout(&self, id: &str) -> Result<ExecutionCheckout> {
+        let lock = crate::workspace_registration::lock(
+            &self.directory,
+            crate::workspace_registration::Access::Read,
+        )
+        .await?;
+        let (root, revision) = self.verified_root(id).await?;
+        let identity = crate::workspace_tools::directory_identity(&root.metadata()?)?;
+        let mut hash = blake3::Hasher::new_derive_key("octoii/exec/v1/local-checkout");
+        hash.update(
+            &postcard::to_stdvec(&(id, &root, identity, revision))
+                .map_err(std::io::Error::other)?,
+        );
+        Ok(ExecutionCheckout {
+            root,
+            generation: *hash.finalize().as_bytes(),
+            _registration_lock: lock,
+        })
+    }
+
+    async fn verified_root(&self, id: &str) -> Result<(PathBuf, u64)> {
+        if crate::workspace_change::pending_for(self.directory(), id)? {
+            return Err(Error::WorkspaceBindingChanged(id.into()));
+        }
         let (host, checkout) = self.workspace_checkout(id).await?;
         if host != self.device_id() {
             return Err(Error::RemoteWorkspace(hex::encode(host.0)));
         }
-        crate::workspace_registration::verify(&self.directory, id, &checkout.root_path)?;
+        let generation =
+            crate::workspace_registration::verify(&self.directory, id, &checkout.root_path)?;
         let registered = PathBuf::from(checkout.root_path);
         let path = registered.canonicalize()?;
         if path != registered
@@ -612,7 +655,7 @@ impl LocalProfile {
         {
             return Err(Error::InvalidWorkspace);
         }
-        Ok(path)
+        Ok((path, generation))
     }
 
     pub async fn history(&self, thread: &str) -> Result<Vec<(u64, ThreadEvent)>> {
@@ -760,16 +803,103 @@ impl LocalProfile {
         }
     }
 
-    pub async fn set_secret(&self, name: &str, value: String) -> Result<()> {
-        let key = secret_key(name);
-        let stored = encode(&SecretRecord {
+    /// Backfill legacy names at the privileged writer before serving readers.
+    async fn index_legacy_secrets(&self) -> Result<()> {
+        let scope = self.secrets()?;
+        loop {
+            let mut tx = scope.begin().await?;
+            if tx.snapshot().head().is_none()
+                || scope
+                    .reader()
+                    .get(tx.snapshot(), SECRET_NAME_INDEX)
+                    .await?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            for key in scope
+                .reader()
+                .range(tx.snapshot(), KeyRange::prefix(SECRETS))
+                .await?
+                .into_keys()
+            {
+                let name = std::str::from_utf8(&key[SECRETS.len()..])
+                    .map_err(|_| Error::InvalidService("invalid vault label"))?;
+                let key = secret_name_key(name);
+                if scope.reader().get(tx.snapshot(), &key).await?.is_none() {
+                    tx.put(key, Bytes::new())?;
+                }
+            }
+            tx.put(Bytes::from_static(SECRET_NAME_INDEX), Bytes::new())?;
+            let at = self.commit_time(tx.snapshot())?;
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub async fn set_secret(&self, name: &str, value: Redacted<String>) -> Result<()> {
+        let scope = self.secrets()?;
+        let record = SecretRecord {
             value,
+            collection: None,
+            updated_hlc: self.timestamp(),
+        };
+        let stored = encode(&record)?;
+        loop {
+            let mut tx = scope.begin().await?;
+            let at = self.commit_time(tx.snapshot())?;
+            if tx.snapshot().head().is_none() {
+                tx.put(SECRET_NAME_INDEX, Bytes::new())?;
+            }
+            tx.put(secret_name_key(name), Bytes::new())?;
+            tx.put(secret_key(name), stored.clone())?;
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Stage input under the approval identity until its durable effect runs.
+    pub(crate) async fn stage_collected_secret(
+        &self,
+        label: &str,
+        collection: [u8; 32],
+        value: Redacted<String>,
+    ) -> Result<()> {
+        let scope = self.secrets()?;
+        let reader = scope.reader();
+        let key = collected_secret_key(collection);
+        let label_key = secret_key(label);
+        let stored = encode(&SecretRecord {
+            value: value.clone(),
+            collection: Some(collection),
             updated_hlc: self.timestamp(),
         })?;
         loop {
-            let scope = self.secrets()?;
             let mut tx = scope.begin().await?;
+            if reader.get(tx.snapshot(), &label_key).await?.is_some() {
+                return Err(Error::SecretLabelTaken);
+            }
+            if let Some(previous) = reader.get(tx.snapshot(), &key).await? {
+                let previous: SecretRecord = decode(previous.as_ref())
+                    .map_err(|_| Error::InvalidService("invalid collected credential"))?;
+                return if previous.collection == Some(collection) && previous.value == value {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidService(
+                        "retry requires the same collected credential",
+                    ))
+                };
+            }
             let at = self.commit_time(tx.snapshot())?;
+            if tx.snapshot().head().is_none() {
+                tx.put(SECRET_NAME_INDEX, Bytes::new())?;
+            }
             tx.put(key.clone(), stored.clone())?;
             match scope.commit(tx, at, Durability::FullSync).await {
                 Ok(_) => return Ok(()),
@@ -777,6 +907,73 @@ impl LocalProfile {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Publish the credential and its label together, only for its approved request.
+    pub(crate) async fn finalize_collected_secret(
+        &self,
+        label: &str,
+        collection: [u8; 32],
+        hub: Option<&crate::HubClient>,
+    ) -> Result<()> {
+        let scope = self.secrets()?;
+        if let Some(hub) = hub {
+            self.sync_secrets(hub).await?;
+            let coordinated = self.execution_scope(scope.id(), Some(hub))?;
+            return self
+                .finalize_collection(&coordinated, label, collection)
+                .await;
+        }
+        self.finalize_collection(&scope, label, collection).await
+    }
+
+    async fn finalize_collection<R: RefStore>(
+        &self,
+        scope: &crate::ExecutionScope<R>,
+        label: &str,
+        collection: [u8; 32],
+    ) -> Result<()> {
+        let reader = scope.reader();
+        let pending = collected_secret_key(collection);
+        let key = secret_key(label);
+        let name = secret_name_key(label);
+        loop {
+            let mut tx = scope.begin().await?;
+            if let Some(metadata) = reader.get(tx.snapshot(), &name).await? {
+                return if metadata.as_ref() == collection {
+                    Ok(())
+                } else {
+                    Err(Error::SecretLabelTaken)
+                };
+            }
+            if reader.get(tx.snapshot(), &key).await?.is_some() {
+                return Err(Error::SecretLabelTaken);
+            }
+            let value = reader
+                .get(tx.snapshot(), &pending)
+                .await?
+                .ok_or(Error::InvalidService(
+                    "collected credential is unavailable on this device",
+                ))?;
+            let at = self.commit_time(tx.snapshot())?;
+            tx.put(name.clone(), Bytes::copy_from_slice(&collection))?;
+            tx.put(key.clone(), Bytes::copy_from_slice(value.as_ref()))?;
+            tx.delete(pending.clone())?;
+            match scope.commit(tx, at, Durability::FullSync).await {
+                Ok(_) => return Ok(()),
+                Err(siphon_db::DbError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub(crate) async fn has_credential(&self, label: &str) -> Result<bool> {
+        let scope = self.secrets()?;
+        let reader = scope.reader();
+        Ok(reader
+            .get(&reader.snapshot().await?, &secret_name_key(label))
+            .await?
+            .is_some())
     }
 
     pub async fn secret_names(&self) -> Result<Vec<String>> {
@@ -1140,7 +1337,10 @@ mod tests {
         let catalog = profile.catalog();
         let catalog_before = catalog.reader().snapshot().await.unwrap();
         let value = "credentials".repeat(512);
-        profile.set_secret("provider", value.clone()).await.unwrap();
+        profile
+            .set_secret("provider", value.clone().into())
+            .await
+            .unwrap();
 
         let catalog_after = catalog.reader().snapshot().await.unwrap();
         assert_eq!(catalog_before.ref_hash(), catalog_after.ref_hash());
@@ -1154,7 +1354,7 @@ mod tests {
         );
         assert_eq!(
             profile.secret("provider").await.unwrap().unwrap().value,
-            value
+            value.into()
         );
 
         let secrets = profile.secrets().unwrap();
@@ -1193,6 +1393,37 @@ mod tests {
 
         let reader = ReadProfile::open(directory.path()).await.unwrap();
         assert_eq!(reader.secret_names().await.unwrap(), ["provider"]);
+    }
+
+    #[tokio::test]
+    async fn secret_names_backfill_from_legacy_records_on_writer_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let scope = profile.secrets().unwrap();
+        let mut tx = scope.begin().await.unwrap();
+        let legacy = serde_json::json!({
+            "value": "legacy-vault-sentinel",
+            "updated_hlc": serde_json::to_value(SecretRecord {
+                value: "unused".into(),
+                collection: None,
+                updated_hlc: profile.timestamp(),
+            }).unwrap()["updated_hlc"].clone()
+        });
+        tx.put(secret_key("legacy"), encode(&legacy).unwrap())
+            .unwrap();
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        scope.commit(tx, at, Durability::FullSync).await.unwrap();
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        assert!(reader.secret_names().await.unwrap().is_empty());
+        drop((scope, profile, reader));
+
+        let profile = LocalProfile::open(directory.path()).await.unwrap();
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        assert_eq!(reader.secret_names().await.unwrap(), ["legacy"]);
+        assert_eq!(
+            profile.secret("legacy").await.unwrap().unwrap().value,
+            "legacy-vault-sentinel".into()
+        );
     }
 
     #[tokio::test]
@@ -1383,7 +1614,7 @@ mod tests {
         assert_eq!(snapshot.head().unwrap().key_epoch, 1);
         assert_eq!(
             owner.secret("provider").await.unwrap().unwrap().value,
-            "retained"
+            "retained".into()
         );
         assert!(
             phone

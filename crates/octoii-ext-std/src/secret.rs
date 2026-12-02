@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
+    agent::{SecretRequestArgs, SecretRequestMode, ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Registrar, Tool},
     permissions::Effect,
@@ -10,6 +10,7 @@ use octoii_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::EffectId;
+use siphon_store::DeviceId;
 use url::Url;
 
 use crate::{
@@ -72,6 +73,14 @@ pub struct IssuedSecretRef {
     pub expires_ms: u64,
 }
 
+pub enum SecretGrantSource {
+    Existing,
+    Collected {
+        request_digest: [u8; 32],
+        signer: DeviceId,
+    },
+}
+
 #[async_trait::async_trait(?Send)]
 pub trait SecretHost {
     /// Only metadata, opaque grants and settlement cross this boundary.
@@ -83,6 +92,7 @@ pub trait SecretHost {
         label: String,
         purpose: String,
         consumer: SecretConsumer,
+        source: SecretGrantSource,
     ) -> Result<IssuedSecretRef>;
 
     async fn call(
@@ -106,35 +116,24 @@ enum SecretTool {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    label: String,
-    purpose: String,
-    consumer: String,
-    #[serde(default)]
-    mode: octoii_core::agent::SecretRequestMode,
+fn checked_request(arguments: Value) -> Result<SecretRequestArgs> {
+    let request: SecretRequestArgs = args(arguments)?;
+    if !valid_text(&request.label, 128)
+        || !valid_text(&request.purpose, 512)
+        || !valid_text(&request.consumer, 256)
+    {
+        return Err(Error::invalid(
+            "secret requests require a vault key, purpose, and configured consumer",
+        ));
+    }
+    Ok(request)
 }
 
-impl Request {
-    fn checked(arguments: Value) -> Result<Self> {
-        let request: Self = args(arguments)?;
-        if !valid_text(&request.label, 128)
-            || !valid_text(&request.purpose, 512)
-            || !valid_text(&request.consumer, 256)
-        {
-            return Err(Error::invalid(
-                "secret requests require a vault key, purpose, and configured consumer",
-            ));
-        }
-        Ok(request)
-    }
-
-    fn consumer(&self, consumers: &BTreeMap<String, SecretConsumer>) -> Result<SecretConsumer> {
-        consumers.get(&self.consumer).cloned().ok_or_else(|| {
-            Error::invalid("consumer must be a configured HTTPS MCP tool destination")
-        })
-    }
+fn target(consumers: &BTreeMap<String, SecretConsumer>, name: &str) -> Result<SecretConsumer> {
+    consumers
+        .get(name)
+        .cloned()
+        .ok_or_else(|| Error::invalid("consumer must be a configured HTTPS MCP tool destination"))
 }
 
 pub(crate) fn valid_text(value: &str, max_bytes: usize) -> bool {
@@ -142,6 +141,10 @@ pub(crate) fn valid_text(value: &str, max_bytes: usize) -> bool {
 }
 
 impl Tool for SecretTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         match self {
             Self::List(_) => native(
@@ -161,7 +164,7 @@ impl Tool for SecretTool {
                         "label": text(),
                         "purpose": text(),
                         "consumer": text(),
-                        "mode": { "enum": ["authorize_existing", "collect_new"], "default": "authorize_existing" }
+                        "mode": { "type": "string", "enum": ["authorize_existing", "collect_new"], "default": "authorize_existing" }
                     }),
                     &["label", "purpose", "consumer"],
                 ),
@@ -172,8 +175,8 @@ impl Tool for SecretTool {
     fn effect(&self, arguments: &Value) -> std::result::Result<Effect, String> {
         match self {
             Self::List(_) => args::<Empty>(arguments.clone()).map(|_| Effect::Reads),
-            Self::Request { consumers, .. } => Request::checked(arguments.clone())
-                .and_then(|request| request.consumer(consumers))
+            Self::Request { consumers, .. } => checked_request(arguments.clone())
+                .and_then(|request| target(consumers, &request.consumer))
                 .map(|_| Effect::RequestSecret),
         }
         .map_err(|error| error.to_string())
@@ -189,16 +192,22 @@ impl Tool for SecretTool {
                 Self::List(host) => host.refs().await.map(|references| json!(references)),
                 Self::Request { host, consumers } => {
                     async {
-                        if input.approval.is_none() {
-                            return Err(Error::Denied(
-                                "secret requests require host-confirmed approval".into(),
-                            ));
-                        }
-                        let request = Request::checked(input.call.arguments)?;
-                        let _ = request.mode;
-                        let consumer = request.consumer(consumers)?;
+                        let approval = input.approval.ok_or_else(|| {
+                            Error::Denied("secret requests require host-confirmed approval".into())
+                        })?;
+                        let request = checked_request(input.call.arguments)?;
+                        let source = match request.mode {
+                            SecretRequestMode::AuthorizeExisting => SecretGrantSource::Existing,
+                            SecretRequestMode::CollectNew => SecretGrantSource::Collected {
+                                request_digest: approval.request_digest(),
+                                signer: approval.signer().map_err(|_| {
+                                    Error::Denied("invalid credential approval".into())
+                                })?,
+                            },
+                        };
+                        let consumer = target(consumers, &request.consumer)?;
                         let grant = host
-                            .issue(id, request.label, request.purpose, consumer)
+                            .issue(id, request.label, request.purpose, consumer, source)
                             .await?;
                         Ok(json!(grant))
                     }

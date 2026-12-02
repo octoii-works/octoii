@@ -6,8 +6,6 @@ mod llm;
 mod review;
 mod tool;
 
-pub(crate) use tool::selector;
-
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use bytes::Bytes;
@@ -49,6 +47,7 @@ pub(crate) struct ThreadRunner {
     pub(crate) models: Option<Arc<Models>>,
     pub(crate) openrouter_catalogue: Rc<tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>>,
     pub(crate) reviewer: Option<String>,
+    pub(crate) context_read_mode: crate::ContextReadMode,
     pub(crate) driver: Rc<dyn StepDriver>,
 }
 

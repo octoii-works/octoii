@@ -36,6 +36,7 @@ pub trait ThreadHost {
     async fn list(&self) -> Result<Value>;
     async fn read(&self, target: ScopeId, limit: usize) -> Result<Value>;
     async fn search(&self, target: Option<ScopeId>, query: &str, limit: usize) -> Result<Value>;
+    async fn authorize_wait(&self, target: ScopeId) -> Result<()>;
     async fn wait(
         &self,
         target: ScopeId,
@@ -100,7 +101,6 @@ pub struct ChildDispatch<'a> {
     pub audience: Audience,
     pub kind: ChildKind<'a>,
     pub handoff: &'a Handoff,
-    pub notify_on_settle: bool,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +238,10 @@ struct ThreadTool {
 }
 
 impl Tool for ThreadTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let thread_id = json!({"type":"string","pattern":"^[a-fA-F0-9]{32}$"});
         let (name, description, schema) = match self.operation {
@@ -478,6 +482,7 @@ impl ThreadTool {
                     artifacts: Vec::new(),
                     action: ThreadDispatchAction::Cancel,
                     kind: ThreadDispatchKind::Message,
+                    merge_source: None,
                     notify_on_settle: false,
                 });
                 Ok(json!({"id":hex::encode(id.0),"status":"queued"}))
@@ -534,7 +539,6 @@ impl ThreadTool {
                                 role: role.as_deref(),
                             },
                             handoff: &handoff,
-                            notify_on_settle,
                         },
                     )
                     .await?;
@@ -590,7 +594,6 @@ impl ThreadTool {
                                 role: &role,
                             },
                             handoff: &handoff,
-                            notify_on_settle,
                         },
                     )
                     .await?;
@@ -655,6 +658,7 @@ impl ThreadTool {
         signal_thread(output, id, text);
         if let Some(dispatch) = output.dispatch.as_mut() {
             dispatch.kind = kind;
+            dispatch.merge_source = include_output_from;
             dispatch.artifacts = artifact_ids;
             dispatch.notify_on_settle = notify_on_settle.unwrap_or(false);
         }
@@ -783,6 +787,7 @@ pub(crate) fn signal_thread(output: &mut ToolEffectOutput, target: ScopeId, text
         artifacts: Vec::new(),
         action: ThreadDispatchAction::Message,
         kind: ThreadDispatchKind::Message,
+        merge_source: None,
         notify_on_settle: false,
     });
 }

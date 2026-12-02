@@ -27,6 +27,11 @@ impl HostExecution {
 }
 
 impl ExecutionHost for HostExecution {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn workspace_copier(&self) -> Option<octoii_runtime::WorkspaceCopier> {
+        Some(copy_workspace)
+    }
+
     fn supports_external_harnesses(&self) -> bool {
         cfg!(all(
             feature = "harnesses",
@@ -148,10 +153,50 @@ impl ExecutionHost for HostExecution {
         })
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_workspace(source: &Path, target: &Path) -> octoii_runtime::Result<()> {
+    use octoii_runtime::Error;
+    use std::{
+        io,
+        process::{Command, Stdio},
+    };
+
+    // PAX archives carry hard links, symlinks, timestamps, ACLs and xattrs.
+    let mut archive = Command::new("/usr/bin/tar")
+        .env_clear()
+        .args(["--format=pax", "--acls", "--xattrs", "-cpf", "-", "-C"])
+        .arg(source)
+        .arg(".")
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::InvalidService("cross-filesystem relocation requires /usr/bin/tar")
+            } else {
+                error.into()
+            }
+        })?;
+    let extract = Command::new("/usr/bin/tar")
+        .env_clear()
+        .args(["--acls", "--xattrs", "-xpf", "-", "-C"])
+        .arg(target)
+        .stdin(archive.stdout.take().expect("archive stdout is piped"))
+        .status();
+    let archived = archive.wait()?;
+    if !extract?.success() || !archived.success() {
+        return Err(Error::InvalidService(
+            "copying checkout to destination filesystem failed",
+        ));
+    }
+    Ok(())
+}
+
 struct ProfileArtifacts {
     profile: Rc<LocalProfile>,
     thread: String,
 }
+
 impl ArtifactLoader for ProfileArtifacts {
     fn load<'a>(
         &'a self,
@@ -191,5 +236,49 @@ impl ArtifactLoader for ProfileArtifacts {
                 .map_err(|e| e.to_string())?;
             Ok((file.media_type.clone(), bytes))
         })
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use std::{
+        fs::{self, File, FileTimes},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn workspace_copier_preserves_links_permissions_and_mtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let stage = directory.path().join("stage");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let original = source.join("file");
+        fs::write(&original, "checkout data").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).unwrap();
+        File::open(&original)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(10_000)))
+            .unwrap();
+        fs::hard_link(&original, source.join("hardlink")).unwrap();
+        symlink("file", source.join("symlink")).unwrap();
+
+        let copy = HostExecution::default().workspace_copier().unwrap();
+        copy(&source, &stage).unwrap();
+        let original = original.metadata().unwrap();
+        let copied = stage.join("file").metadata().unwrap();
+        assert_eq!(
+            copied.ino(),
+            stage.join("hardlink").metadata().unwrap().ino()
+        );
+        assert_eq!(copied.mode(), original.mode());
+        assert_eq!(copied.mtime(), original.mtime());
+        assert_eq!(
+            fs::read_link(stage.join("symlink")).unwrap(),
+            Path::new("file")
+        );
+        assert_eq!(fs::read(stage.join("file")).unwrap(), b"checkout data");
     }
 }

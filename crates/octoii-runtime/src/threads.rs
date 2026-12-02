@@ -2,7 +2,7 @@ use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
 use octoii_core::{
     advisory::{ADVISORIES, Advisory},
-    agent::{AgentPhase, AgentState, ParentSettlement, ThreadEvent},
+    agent::{AgentState, ThreadEvent},
     catalog::{HARNESS_INSTANCES, HarnessInstanceDescriptor, ThreadSummary, harness_instance_key},
     driver::{DriverBinding, ExternalBindingState, HandoffReason},
     handoff::{Handoff, HandoffAnchor, ThreadCursor},
@@ -32,6 +32,16 @@ pub(crate) struct ProfileThreads {
     execution: Option<Rc<dyn ExecutionHost>>,
 }
 
+pub(crate) fn may_read_thread(caller: &ThreadMeta, thread: &ThreadSummary) -> bool {
+    caller.thread_id == thread.id
+        || caller
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| thread.workspace_id.as_ref() == Some(id))
+        || thread.lineage.parent_thread() == Some(caller.thread_id.as_str())
+        || caller.lineage.parent_thread() == Some(thread.id.as_str())
+}
+
 impl ProfileThreads {
     pub(crate) fn new(
         profile: Rc<LocalProfile>,
@@ -47,20 +57,13 @@ impl ProfileThreads {
         }
     }
 
-    fn may_read(&self, thread: &ThreadSummary) -> bool {
-        thread.scope_id == self.scope
-            || self
-                .metadata
-                .workspace_id
-                .as_ref()
-                .is_some_and(|id| thread.workspace_id.as_ref() == Some(id))
-            || thread.lineage.parent_thread() == Some(self.metadata.thread_id.as_str())
-            || self.metadata.lineage.parent_thread() == Some(thread.id.as_str())
-    }
-
     async fn authorized(&self, target: ScopeId) -> Result<ThreadSummary> {
         match self.profile.thread(&hex::encode(target.0)).await {
-            Ok(summary) if summary.scope_id == target && self.may_read(&summary) => Ok(summary),
+            Ok(summary)
+                if summary.scope_id == target && may_read_thread(&self.metadata, &summary) =>
+            {
+                Ok(summary)
+            }
             Ok(_) | Err(crate::Error::UnknownThread(_)) => Err(Error::Denied(
                 "thread is outside the caller's authorized scope".into(),
             )),
@@ -196,7 +199,10 @@ impl ThreadHost for ProfileThreads {
     async fn list(&self) -> Result<Value> {
         let threads = self.profile.threads().await.map_err(Error::external)?;
         let mut result = Vec::new();
-        for thread in threads.into_iter().filter(|thread| self.may_read(thread)) {
+        for thread in threads
+            .into_iter()
+            .filter(|thread| may_read_thread(&self.metadata, thread))
+        {
             let scope = self
                 .profile
                 .scope(thread.scope_id)
@@ -241,7 +247,7 @@ impl ThreadHost for ProfileThreads {
                 .await
                 .map_err(Error::external)?
                 .into_iter()
-                .filter(|thread| self.may_read(thread))
+                .filter(|thread| may_read_thread(&self.metadata, thread))
                 .collect()
         };
         threads.sort_by_key(|thread| std::cmp::Reverse(thread.updated_hlc));
@@ -280,16 +286,21 @@ impl ThreadHost for ProfileThreads {
         Ok(json!(matches))
     }
 
+    async fn authorize_wait(&self, target: ScopeId) -> Result<()> {
+        if target == self.scope {
+            return Err(Error::Denied("a thread cannot wait on itself".into()));
+        }
+        self.authorized(target).await?;
+        Ok(())
+    }
+
     async fn wait(
         &self,
         target: ScopeId,
         timeout: Duration,
         after_turn: Option<u64>,
     ) -> Result<ThreadWait> {
-        if target == self.scope {
-            return Err(Error::Denied("a thread cannot wait on itself".into()));
-        }
-        self.authorized(target).await?;
+        self.authorize_wait(target).await?;
         let scope = self.profile.scope(target).map_err(Error::external)?;
         let reader = scope.reader();
         let mut updates = reader.refs().watch_refs(WatchFilter::Scope(target));
@@ -302,10 +313,8 @@ impl ThreadHost for ProfileThreads {
                 .map(|wire| decode::<AgentState>(wire.as_ref()))
                 .transpose()?
                 .unwrap_or_default();
-            if let Some(completed_turn) = state.completed_turn
+            if let Some(completed_turn) = state.settled_turn()
                 && completed_turn > min_turn
-                && matches!(state.phase, AgentPhase::Idle | AgentPhase::Dormant)
-                && !state.has_pending_wakeup()
             {
                 return Result::Ok(Some(ThreadWait::Settled { completed_turn }));
             }
@@ -416,7 +425,6 @@ impl ThreadHost for ProfileThreads {
             audience,
             kind,
             handoff,
-            notify_on_settle,
         } = request;
         if parent != self.scope || audience == Audience::Root {
             return Err(Error::Denied(
@@ -456,12 +464,7 @@ impl ThreadHost for ProfileThreads {
         child.audience = audience;
         child.driver_binding = DriverBinding::OctoiiNative;
         self.profile
-            .publish_thread_as(
-                ScopeId(id),
-                child,
-                Some(handoff),
-                notify_on_settle.then_some(ParentSettlement { parent }),
-            )
+            .publish_thread_as(ScopeId(id), child, Some(handoff))
             .await
             .map(|summary| summary.scope_id)
             .map_err(Error::external)
@@ -501,7 +504,6 @@ impl ThreadHost for ProfileThreads {
                         source_seq: seq.map_or(0, NonZeroU64::get),
                     },
                     handoff: &handoff,
-                    notify_on_settle: true,
                 },
             )
             .await?;
@@ -591,7 +593,7 @@ mod tests {
     use octoii_client::NewThread;
     use octoii_core::{
         driver::ProviderHandleChain,
-        schema::{HANDOFF, HANDOFF_PARENT, PROVIDER_HANDLE_CHAIN, encode},
+        schema::{HANDOFF, PROVIDER_HANDLE_CHAIN, encode},
     };
 
     use super::*;
@@ -633,7 +635,6 @@ mod tests {
                     role: None,
                 },
                 handoff,
-                notify_on_settle: true,
             }
         }
         let effect = EffectId([13; 16]);
@@ -686,13 +687,6 @@ mod tests {
         let read = ReadScopeCx::at(reader, &snapshot);
         let handoff_wire = read.get(HANDOFF).await.unwrap().unwrap();
         assert_eq!(decode::<Handoff>(handoff_wire.as_ref()).unwrap(), handoff);
-        let subscription = read.get(HANDOFF_PARENT).await.unwrap().unwrap();
-        assert_eq!(
-            decode::<ParentSettlement>(subscription.as_ref())
-                .unwrap()
-                .parent,
-            parent.scope_id
-        );
         let chain = read.get(PROVIDER_HANDLE_CHAIN).await.unwrap().unwrap();
         assert_eq!(
             decode::<ProviderHandleChain>(chain.as_ref()).unwrap(),

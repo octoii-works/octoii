@@ -120,7 +120,7 @@ impl ProviderHost {
             let value = profile.secret(secret).await?.ok_or(Error::InvalidService(
                 "configured external account credential is unavailable",
             ))?;
-            environment.insert(OsString::from(name), Redacted::new(value.value));
+            environment.insert(OsString::from(name), value.value);
         }
         if config.credential_files.is_empty() && environment.is_empty() {
             return Err(Error::InvalidService(

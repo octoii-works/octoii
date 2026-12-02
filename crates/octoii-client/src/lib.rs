@@ -59,6 +59,8 @@ pub enum Error {
     UnknownArtifactFile(String),
     #[error("workspace {0} does not exist")]
     UnknownWorkspace(String),
+    #[error("This vault label is already in use.")]
+    SecretLabelTaken,
     #[error("invalid configured tool service: {0}")]
     InvalidService(&'static str),
     #[error("the local runtime worker has stopped")]
@@ -93,6 +95,7 @@ impl From<ipc::OperationError> for Error {
     fn from(error: ipc::OperationError) -> Self {
         match error {
             ipc::OperationError::UnknownThread(thread) => Self::UnknownThread(thread),
+            ipc::OperationError::SecretLabelTaken => Self::SecretLabelTaken,
             ipc::OperationError::Rejected(message) => Self::Rejected(message),
             ipc::OperationError::InvalidSyncEndpoint => Self::InvalidSyncEndpoint,
             ipc::OperationError::ApprovalPresence(error) => Self::ApprovalPresence(error),

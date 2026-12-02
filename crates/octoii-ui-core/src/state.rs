@@ -446,6 +446,7 @@ impl App {
         let launch_agent = platform.launch_agent_installed().ok().flatten();
         let breakpoint = b.breakpoint();
         let compact = b.memo(move |r| r.get(breakpoint) == Breakpoint::Compact);
+        let runtime = runtime.for_window();
         let data = Bridge::bind(b, runtime.clone());
         let model = runtime
             .reactive()

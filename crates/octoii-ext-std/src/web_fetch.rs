@@ -20,6 +20,10 @@ use crate::{Error, Result, args};
 
 pub(crate) struct WebFetchTool;
 impl Tool for WebFetchTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "web.fetch",

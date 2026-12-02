@@ -64,6 +64,14 @@ pub struct LlmRequest {
     pub max_output_tokens: u32,
 }
 
+fn provider_tool_name(name: String) -> String {
+    if name == "secret.request" {
+        "octoii_request_secret".into()
+    } else {
+        name
+    }
+}
+
 impl LlmRequest {
     pub fn vocabulary(self) -> Request {
         let instructions = if self
@@ -100,7 +108,7 @@ impl LlmRequest {
                         Item::FunctionCall(FunctionCall {
                             id: None,
                             call_id: call.id,
-                            name: call.name,
+                            name: provider_tool_name(call.name),
                             arguments: call.arguments.to_string(),
                             status: None,
                             origin: None,
@@ -125,9 +133,14 @@ impl LlmRequest {
             tools: self
                 .tools
                 .into_iter()
-                .filter(|tool| tool.invocation == ToolInvocation::Direct)
+                .filter(|tool| {
+                    matches!(
+                        tool.invocation,
+                        ToolInvocation::Direct | ToolInvocation::Host
+                    )
+                })
                 .map(|tool| Tool::Function {
-                    name: tool.name,
+                    name: provider_tool_name(tool.name),
                     description: tool.description,
                     parameters: tool.input_schema,
                 })
@@ -150,6 +163,9 @@ pub struct LlmResponse {
     pub context_tokens: Option<u64>,
     pub live_watermark: Option<u64>,
     pub generation: Option<u64>,
+    /// The kernel-owned initiating event, shared by every response in the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +246,11 @@ impl LlmProvider for AiProvider {
                             match item {
                                 Item::FunctionCall(call) => result.tool_calls.push(ToolCall {
                                     id: call.call_id,
-                                    name: call.name,
+                                    name: if call.name == "octoii_request_secret" {
+                                        "secret.request".into()
+                                    } else {
+                                        call.name
+                                    },
                                     arguments: serde_json::from_str(&call.arguments)?,
                                 }),
                                 Item::Reasoning(reasoning) => {

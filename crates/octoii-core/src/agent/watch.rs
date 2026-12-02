@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use siphon_durable::{AlarmId, Directive, DurableScope};
 use siphon_store::ScopeId;
 
-use super::{AgentError, ThreadEvent, transition::Transition};
+use super::{
+    AgentError, SETTLEMENT_SUBSCRIPTION_TOPIC, SettlementInterest, SettlementSubscription,
+    SettlementUpdate, ThreadEvent, transition::Transition,
+};
 use crate::schema::WatchId;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -30,6 +33,8 @@ pub enum WatchControl {
 pub struct WatchRecord {
     pub id: WatchId,
     pub trigger: WatchTrigger,
+    #[serde(default)]
+    subscription_generation: u64,
     pub reason: String,
     #[serde(default = "notify_default")]
     pub notify_on_settle: bool,
@@ -46,6 +51,7 @@ impl WatchRecord {
             trigger,
             reason,
             notify_on_settle: true,
+            subscription_generation: 0,
             state: AutomationState::Scheduled,
             automation: None,
         }
@@ -57,6 +63,7 @@ impl WatchRecord {
             trigger,
             reason,
             notify_on_settle: true,
+            subscription_generation: 0,
             state: AutomationState::Scheduled,
             automation: Some(Automation {
                 name,
@@ -65,8 +72,21 @@ impl WatchRecord {
         }
     }
 
+    fn settlement_interest(&self) -> SettlementInterest {
+        SettlementInterest::Watch {
+            id: self.id.clone(),
+            generation: self.subscription_generation,
+        }
+    }
+
     pub fn is_armed(&self) -> bool {
         self.state == AutomationState::Scheduled
+    }
+
+    pub(super) fn needs_settlement_rearm(&self) -> bool {
+        self.is_armed()
+            && self.subscription_generation == 0
+            && matches!(self.trigger, WatchTrigger::ThreadSettled { .. })
     }
 
     pub fn name(&self) -> &str {
@@ -206,33 +226,57 @@ fn next_daily(time: Time, time_zone: &str, after: u64) -> Option<u64> {
 }
 
 impl<S: DurableScope> Transition<'_, '_, S> {
+    /// Rearm anchored watches in the lease claim, with the outbox and generation
+    /// in the same commit. The saved cursor preserves the watch's turn boundary.
+    pub(super) fn rearm_settlement_watches(&mut self) -> Result<(), AgentError> {
+        let watches: Vec<_> = self
+            .state
+            .active_watches
+            .values()
+            .filter(|watch| watch.needs_settlement_rearm())
+            .cloned()
+            .collect();
+        if watches.is_empty() {
+            return Ok(());
+        }
+        for mut watch in watches {
+            if matches!(
+                watch.trigger,
+                WatchTrigger::ThreadSettled {
+                    after_turn: None,
+                    ..
+                }
+            ) {
+                return Err(AgentError::UnanchoredSettlementWatch(watch.id));
+            }
+            self.arm_watch(&mut watch)?;
+            self.state.active_watches.insert(watch.id.clone(), watch);
+        }
+        self.cx
+            .put(crate::schema::STATE, crate::schema::encode(&self.state)?)?;
+        Ok(())
+    }
+
     pub(super) async fn apply_watch(
         &mut self,
         directive: WatchDirective,
     ) -> Result<(), AgentError> {
         match directive {
-            WatchDirective::Register(watch) => {
-                self.arm_watch(&watch);
+            WatchDirective::Replace(watch)
+                if !self.state.active_watches.contains_key(&watch.id) => {}
+            WatchDirective::Register(mut watch) | WatchDirective::Replace(mut watch) => {
+                if let Some(old) = self.state.active_watches.remove(&watch.id) {
+                    self.disarm_watch(&old)?;
+                }
+                self.arm_watch(&mut watch)?;
                 self.state
                     .active_watches
                     .insert(watch.id.clone(), watch.clone());
                 self.append(ThreadEvent::WatchRegistered(watch)).await?;
             }
-            WatchDirective::Replace(watch) => {
-                if self.state.active_watches.contains_key(&watch.id) {
-                    self.cancel_alarm(&watch.id);
-                    if watch.is_armed() {
-                        self.arm_watch(&watch);
-                    }
-                    self.state
-                        .active_watches
-                        .insert(watch.id.clone(), watch.clone());
-                    self.append(ThreadEvent::WatchRegistered(watch)).await?;
-                }
-            }
             WatchDirective::Cancel(id) => {
-                if self.state.active_watches.remove(&id).is_some() {
-                    self.cancel_alarm(&id);
+                if let Some(watch) = self.state.active_watches.remove(&id) {
+                    self.disarm_watch(&watch)?;
                     self.append(ThreadEvent::WatchCancelled { id }).await?;
                 }
             }
@@ -245,18 +289,19 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             WatchControl::Update(directive) => self.apply_watch(directive).await,
             WatchControl::Trigger(id) => {
                 if let Some(watch) = self.state.active_watches.get(&id).cloned() {
-                    self.cancel_alarm(&id);
+                    self.disarm_watch(&watch)?;
                     self.trigger_watch(watch, self.watch_time(), Some(json!({"manual": true})))
                         .await?;
                 }
                 Ok(())
             }
             WatchControl::Pause(id) => {
-                if let Some(watch) = self.state.active_watches.get_mut(&id)
+                if let Some(mut watch) = self.state.active_watches.get(&id).cloned()
                     && watch.is_armed()
                 {
+                    self.disarm_watch(&watch)?;
                     watch.state = AutomationState::Paused;
-                    self.cancel_alarm(&id);
+                    self.state.active_watches.insert(id, watch);
                 }
                 Ok(())
             }
@@ -266,7 +311,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
                     && watch.trigger.advance(self.watch_time()).is_some()
                 {
                     watch.state = AutomationState::Scheduled;
-                    self.arm_watch(&watch);
+                    self.arm_watch(&mut watch)?;
                     self.state.active_watches.insert(id, watch);
                 }
                 Ok(())
@@ -274,16 +319,77 @@ impl<S: DurableScope> Transition<'_, '_, S> {
         }
     }
 
-    fn arm_watch(&mut self, watch: &WatchRecord) {
+    fn arm_watch(&mut self, watch: &mut WatchRecord) -> Result<(), AgentError> {
+        if !watch.is_armed() {
+            return Ok(());
+        }
+        if let WatchTrigger::ThreadSettled { target, after_turn } = watch.trigger {
+            if target == self.scope_id {
+                return Err(AgentError::Invalid(
+                    "a thread cannot watch its own settlement",
+                ));
+            }
+            self.state.next_subscription =
+                self.state
+                    .next_subscription
+                    .checked_add(1)
+                    .ok_or(AgentError::Invalid(
+                        "settlement subscription counter exhausted",
+                    ))?;
+            watch.subscription_generation = self.state.next_subscription;
+            self.send_subscription(
+                target,
+                SettlementUpdate::Subscribe(SettlementSubscription {
+                    subscriber: self.scope_id,
+                    interest: watch.settlement_interest(),
+                    after_turn,
+                }),
+            )?;
+        }
         let alarm = watch_alarm(&watch.id);
-        if let Some(at) = watch.trigger.deadline().filter(|_| watch.is_armed()) {
+        if let Some(at) = watch.trigger.deadline() {
             self.state
                 .active_alarms
                 .insert(hex::encode(alarm.0), watch.id.clone());
             self.cx.directive(Directive::SetAlarm { id: alarm, at });
-        } else {
-            self.cancel_alarm(&watch.id);
         }
+        Ok(())
+    }
+
+    fn disarm_watch(&mut self, watch: &WatchRecord) -> Result<(), AgentError> {
+        self.cancel_alarm(&watch.id);
+        if watch.is_armed()
+            && let WatchTrigger::ThreadSettled { target, .. } = watch.trigger
+        {
+            self.send_subscription(
+                target,
+                SettlementUpdate::Unsubscribe {
+                    subscriber: self.scope_id,
+                    interest: watch.settlement_interest(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_subscription(
+        &mut self,
+        target: ScopeId,
+        update: SettlementUpdate,
+    ) -> Result<(), AgentError> {
+        self.cx.directive(Directive::SendSignal {
+            target,
+            topic: bytes::Bytes::from_static(SETTLEMENT_SUBSCRIPTION_TOPIC),
+            payload: crate::schema::encode(&update)?,
+        });
+        Ok(())
+    }
+
+    pub(super) fn subscribe_settlement(&mut self, sub: SettlementSubscription) {
+        self.state
+            .settlement_subscribers
+            .retain(|prior| prior.subscriber != sub.subscriber || prior.interest != sub.interest);
+        self.state.settlement_subscribers.push(sub);
     }
 
     fn cancel_alarm(&mut self, id: &str) {
@@ -327,27 +433,24 @@ impl<S: DurableScope> Transition<'_, '_, S> {
 
     pub(super) async fn trigger_thread_settled(
         &mut self,
+        id: &str,
+        generation: u64,
         target: ScopeId,
         completed_turn: u64,
-    ) -> Result<bool, AgentError> {
-        let matching: Vec<WatchRecord> = self
-            .state
-            .active_watches
-            .values()
-            .filter(|watch| {
-                watch.is_armed()
-                    && matches!(
-                        watch.trigger,
-                        WatchTrigger::ThreadSettled {
-                            target: watch_target,
-                            after_turn,
-                        } if watch_target == target && completed_turn > after_turn.unwrap_or(0)
-                    )
-            })
-            .cloned()
-            .collect();
-        let fired = !matching.is_empty();
-        for watch in matching {
+    ) -> Result<(), AgentError> {
+        let watch = self.state.active_watches.get(id).filter(|watch| {
+            watch.is_armed()
+                && generation != 0
+                && watch.subscription_generation == generation
+                && matches!(watch.trigger, WatchTrigger::ThreadSettled {target: peer, after_turn}
+                if peer == target && completed_turn > after_turn.unwrap_or(0))
+        });
+        if let Some(mut watch) = watch.cloned() {
+            // A recurring automation must only re-arm for a later target turn.
+            watch.trigger = WatchTrigger::ThreadSettled {
+                target,
+                after_turn: Some(completed_turn),
+            };
             self.trigger_watch(
                 watch,
                 self.watch_time(),
@@ -358,7 +461,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             )
             .await?;
         }
-        Ok(fired)
+        Ok(())
     }
 
     async fn trigger_watch(
@@ -384,7 +487,7 @@ impl<S: DurableScope> Transition<'_, '_, S> {
             {
                 watch.state = AutomationState::Completed;
             }
-            self.arm_watch(&watch);
+            self.arm_watch(&mut watch)?;
             self.state.active_watches.insert(watch.id.clone(), watch);
         } else {
             self.state.active_watches.remove(&watch.id);
@@ -439,6 +542,33 @@ fn watch_alarm(id: &str) -> AlarmId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentState;
+
+    #[test]
+    fn recurring_settlement_watch_allows_the_caller_to_settle() {
+        let trigger = WatchTrigger::ThreadSettled {
+            target: ScopeId([1; 16]),
+            after_turn: Some(1),
+        };
+        let mut recurring = WatchRecord::automation(
+            "schedule".into(),
+            trigger.clone(),
+            "Peer reports".into(),
+            "Collect the settled peer's report".into(),
+        );
+        recurring.subscription_generation = 1;
+        let mut caller = AgentState::default();
+        caller
+            .active_watches
+            .insert(recurring.id.clone(), recurring);
+        caller.completed_turn = Some(2);
+        assert_eq!(caller.settled_turn(), Some(2));
+
+        let mut one_shot = WatchRecord::new("wait".into(), trigger, "Wait for peer".into());
+        one_shot.subscription_generation = 2;
+        caller.active_watches.insert(one_shot.id.clone(), one_shot);
+        assert_eq!(caller.settled_turn(), None);
+    }
 
     #[test]
     fn interval_skips_elapsed_occurrences_and_keeps_its_phase() {

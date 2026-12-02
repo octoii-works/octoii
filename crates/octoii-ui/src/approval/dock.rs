@@ -38,6 +38,14 @@ pub(crate) fn ask_dock(
         request: Rc::clone(&request),
         fold: inline.map(|(fold, _)| fold),
         text: b.signal(String::new()),
+        collected: matches!(
+            request.kind,
+            ApprovalKind::SecretRequest {
+                mode: SecretRequestMode::CollectNew,
+                ..
+            }
+        )
+        .then(|| b.signal(octara::Redacted::default())),
         submitting: b.signal(false),
         message: b.signal(match &request.kind {
             ApprovalKind::Harness(_) => request.review_reason.clone(),
@@ -79,13 +87,13 @@ pub(crate) fn ask_dock(
             consumer,
             mode,
         } => secret_request(
+            b,
             approval,
             std::slice::from_ref(call),
             label,
             purpose,
             consumer,
             *mode,
-            request.review_reason.clone(),
         ),
     }
 }
@@ -97,6 +105,7 @@ struct Approval {
     request: Rc<ApprovalRequest>,
     fold: Option<ApprovalFold>,
     text: Signal<String>,
+    collected: Option<Signal<octara::Redacted<String>>>,
     submitting: Signal<bool>,
     message: Signal<Option<String>>,
 }
@@ -118,6 +127,13 @@ impl Approval {
         w.try_get(self.submitting).is_some()
             && w.read(|r| {
                 self.key.is_current(r, self.app)
+                    && self.key.with_current(r, self.app, |current| {
+                        current
+                            .digest()
+                            .ok()
+                            .zip(self.request.digest().ok())
+                            .is_some_and(|(current, shown)| current == shown)
+                    }) == Some(true)
                     && match self.fold {
                         Some(fold) => {
                             r.with(self.app.security, Option::is_none) && fold.is_open(r, &self.key)
@@ -151,14 +167,20 @@ impl Approval {
 
     fn send(&self, w: &mut WriteCx<'_>, intent: ApprovalIntent) {
         let approval = self.clone();
-        self.key.dispatch(w, self.app, intent, move |w, error| {
-            let message = match error {
-                Error::ApprovalPresence(ApprovalPresenceError::Cancelled) => None,
-                Error::ApprovalPresence(error) => Some(error.to_string()),
-                _ => Some("Could not send the decision. Try again.".into()),
-            };
-            approval.end_submission(w, message);
-        });
+        let value = self
+            .collected
+            .filter(|_| intent.approves())
+            .map(|signal| super::surface::vault_input(w.update(signal, std::mem::take)));
+        self.key
+            .dispatch(w, self.app, intent, value, move |w, error| {
+                let message = match error {
+                    Error::ApprovalPresence(ApprovalPresenceError::Cancelled) => None,
+                    Error::ApprovalPresence(error) => Some(error.to_string()),
+                    Error::SecretLabelTaken => Some(error.to_string()),
+                    _ => Some("Could not send the decision. Try again.".into()),
+                };
+                approval.end_submission(w, message);
+            });
     }
 
     fn authenticate(&self, w: &mut WriteCx<'_>, intent: ApprovalIntent) {
@@ -237,6 +259,17 @@ impl Approval {
                 return false;
             }
         };
+        if intent.approves()
+            && self
+                .collected
+                .is_some_and(|signal| w.with(signal, super::surface::empty_secret))
+        {
+            w.set(
+                self.message,
+                Some("Enter the new credential to continue.".into()),
+            );
+            return false;
+        }
         w.set(self.submitting, true);
         w.set(self.message, None);
         if intent.approves() && self.request.kind.requires_presence() {
@@ -258,6 +291,7 @@ impl Approval {
         let keyboard = self.clone();
         let submitting = self.submitting;
         let answer = self.text;
+        let collected = self.collected;
         let id = match decision {
             ApprovalDecision::Approve => "ask-allow",
             ApprovalDecision::Deny => "ask-deny",
@@ -271,6 +305,9 @@ impl Approval {
             .shrink(0.0)
             .disabled(move |r: &mut ReadCx<'_>| {
                 r.get(submitting)
+                    || (decision.approves()
+                        && collected
+                            .is_some_and(|secret| r.with(secret, super::surface::empty_secret)))
                     || (matches!(content, Answer::Required)
                         && r.with(answer, |answer| answer.trim().is_empty()))
             })
@@ -567,14 +604,15 @@ fn permission(
 }
 
 fn secret_request(
+    b: &mut BuildCx<'_>,
     approval: Approval,
     calls: &[ToolEffectInput],
     label: &str,
     purpose: &str,
     consumer: &str,
     mode: SecretRequestMode,
-    review: Option<String>,
 ) -> El {
+    let review = approval.request.review_reason.clone();
     let submitting = approval.submitting;
     let title = match mode {
         SecretRequestMode::AuthorizeExisting => format!("Octoii Security · Use {label}"),
@@ -604,6 +642,13 @@ fn secret_request(
                 .text_size(12.0)
                 .text_color(ColorToken::TextMuted),
         )
+        .children(approval.collected.map(|signal| {
+            text_field(super::surface::secure_binding(b, signal))
+                .test_id("ask-secret-value")
+                .label("New secret value")
+                .secure(true)
+                .disabled(move |r: &mut ReadCx<'_>| r.get(submitting))
+        }))
         .child(approval.feedback())
         .child(
             row()

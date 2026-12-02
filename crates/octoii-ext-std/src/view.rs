@@ -41,6 +41,10 @@ pub(crate) struct ViewTool<E> {
 }
 
 impl<E: Executor> Tool for ViewTool<E> {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let (name, description) = match self.operation {
             ViewOperation::Open => (

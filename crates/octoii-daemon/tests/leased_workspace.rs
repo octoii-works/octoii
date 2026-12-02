@@ -238,6 +238,7 @@ async fn journal_re3_and_offline_gc_recovery_share_the_production_profile() {
                 NodeConfig {
                     lease: NonZeroU64::new(30_000).unwrap(),
                     reviewer_model: None,
+                    ..NodeConfig::default()
                 },
                 Rc::new(HostExecution::default()),
             )

@@ -167,6 +167,10 @@ struct ExecuteTool {
 }
 
 impl Tool for ExecuteTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "execute",

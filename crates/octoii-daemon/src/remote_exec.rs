@@ -40,7 +40,24 @@ pub(crate) trait WorkspaceResolver: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<AvailableWorkspace>>;
 }
 
+pub(crate) enum Checkout {
+    Registered(octoii_runtime::ExecutionCheckout),
+    #[cfg(test)]
+    Fixture([u8; 32]),
+}
+
+impl Checkout {
+    fn generation(&self) -> [u8; 32] {
+        match self {
+            Self::Registered(checkout) => checkout.generation,
+            #[cfg(test)]
+            Self::Fixture(generation) => *generation,
+        }
+    }
+}
+
 pub(crate) struct AvailableWorkspace {
+    pub(crate) checkout: Checkout,
     pub(crate) executor: LocalExecutor,
     pub(crate) mode: Mode,
     pub(crate) audience: Audience,
@@ -136,22 +153,25 @@ async fn serve_workspace(
 ) -> Result<()> {
     let admission = io_timeout(async {
         let target = receive_target(&mut recv).await?;
-        resolver.resolve(peer, &target).await?;
-        Ok(target)
+        let workspace = resolver.resolve(peer, &target).await?;
+        Ok((target, workspace.checkout.generation()))
     })
     .await;
     let mut stream = framed(send, recv)?;
     let mut challenge = [0; 32];
     OsRng.fill_bytes(&mut challenge);
-    let target = match admission {
-        Ok(target) => {
+    let (target, generation) = match admission {
+        Ok((target, generation)) => {
             send_response(
                 &mut stream,
                 HANDSHAKE_ID,
-                WorkspaceResponse::Ready(challenge),
+                WorkspaceResponse::Ready {
+                    challenge,
+                    generation,
+                },
             )
             .await?;
-            target
+            (target, generation)
         }
         Err(error) => {
             return send_response(
@@ -177,6 +197,9 @@ async fn serve_workspace(
                 std::task::Poll::Pending, |connection: &mut OutputConnection| connection.poll_output(cx)
             )) => {
                 let workspace = io_timeout(resolver.resolve(peer, &target)).await?;
+                if workspace.checkout.generation() != generation {
+                    return Err(SandboxError::Invalid("workspace checkout changed"));
+                }
                 let Some(lease) = workspace.lease.filter(|_| {
                     workspace.mode == target.mode()
                         && workspace.mode != Mode::Plan
@@ -188,6 +211,7 @@ async fn serve_workspace(
                 let checkpoint = managed.dispatch(
                     connection,
                     target.workspace(),
+                    generation,
                     workspace.executor,
                     lease,
                     RemoteFrame::Request { id: 0, request: RemoteRequest::Poll { key } },
@@ -197,6 +221,7 @@ async fn serve_workspace(
                 {
                     *event = RemoteOutputEvent::Error(error);
                 }
+                drop(workspace.checkout);
                 send_frame(&mut stream, ExecFrame::ManagedOutput(push.encode()?)).await?;
                 continue;
             }
@@ -225,7 +250,12 @@ async fn serve_workspace(
                 return Ok(());
             }
         };
-        if !authenticated || target.mode() != workspace.mode || !workspace.permits(&request) {
+        if workspace.checkout.generation() != generation
+            || !authenticated
+            || target.mode() != workspace.mode
+            || !workspace.permits(&request)
+        {
+            drop(workspace);
             send_response(
                 &mut stream,
                 id,
@@ -245,6 +275,7 @@ async fn serve_workspace(
                 .dispatch(
                     connection,
                     target.workspace(),
+                    generation,
                     workspace.executor,
                     lease,
                     RemoteFrame::decode(wire)?,
@@ -253,10 +284,10 @@ async fn serve_workspace(
                 .and_then(|frame| frame.encode())
                 .map(WorkspaceResponse::Managed)
                 .unwrap_or_else(|error| WorkspaceResponse::Error(RemoteError::from(&error)));
+            drop(workspace.checkout);
             send_response(&mut stream, id, response).await?;
             continue;
         }
-        let executor = Arc::new(workspace.executor);
         let (next, response) = tokio::select! {
             biased;
             incoming = stream.recv() => {
@@ -266,7 +297,7 @@ async fn serve_workspace(
                 }
                 return Ok(());
             }
-            result = processes.dispatch_on_worker(Arc::clone(&executor), request) => result?,
+            result = processes.dispatch_on_worker(workspace, request) => result?,
         };
         processes = next;
         send_response(&mut stream, id, response).await?;
@@ -338,7 +369,7 @@ impl PtySession {
 
     async fn dispatch_on_worker(
         mut self,
-        executor: Arc<LocalExecutor>,
+        workspace: AvailableWorkspace,
         request: WorkspaceRequest,
     ) -> Result<(Self, WorkspaceResponse)> {
         let runtime = self.runtime.clone();
@@ -349,8 +380,9 @@ impl PtySession {
                 return;
             }
             let response = runtime
-                .block_on(self.dispatch(&executor, request))
+                .block_on(self.dispatch(&workspace.executor, request))
                 .unwrap_or_else(|error| WorkspaceResponse::Error(RemoteError::from(&error)));
+            drop(workspace.checkout);
             let _ = send.send((self, response));
         });
         recv.await.map_err(|error| io::Error::other(error).into())
@@ -370,9 +402,13 @@ impl PtySession {
                     .insert(process_key(id), Pty { reader, control });
                 Ok(WorkspaceResponse::Started(id))
             }
-            WorkspaceRequest::ReadFile(path) => {
-                executor.read_file(&path).await.map(WorkspaceResponse::File)
-            }
+            WorkspaceRequest::ReadFile(path) => match executor.read_file(&path).await {
+                Ok(bytes) => Ok(WorkspaceResponse::File(bytes)),
+                Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(WorkspaceResponse::FileMissing)
+                }
+                Err(error) => Err(error),
+            },
             WorkspaceRequest::WriteFile { path, bytes } => {
                 executor.write_file(&path, &bytes).await?;
                 Ok(WorkspaceResponse::Ack)
@@ -496,7 +532,12 @@ mod tests {
         ExecTarget::new(SCOPE, "thread".into(), workspace.into(), Mode::FullAccess).unwrap()
     }
 
-    struct Workspace(PathBuf, DeviceId);
+    #[derive(Clone)]
+    struct Workspace {
+        checkout: Arc<std::sync::RwLock<(String, PathBuf, [u8; 32])>>,
+        approver: DeviceId,
+        journal: PathBuf,
+    }
 
     impl WorkspaceResolver for Workspace {
         fn resolve<'a>(
@@ -505,14 +546,16 @@ mod tests {
             target: &'a ExecTarget,
         ) -> BoxFuture<'a, Result<AvailableWorkspace>> {
             Box::pin(async move {
+                let (id, root, generation) = self.checkout.read().unwrap().clone();
                 if target.thread() != "thread"
-                    || target.workspace() != WORKSPACE
+                    || target.workspace() != id
                     || target.scope() != SCOPE
                 {
                     return Err(SandboxError::Invalid("workspace is not registered"));
                 }
-                let paths = PathPolicy::new([self.0.clone()])?;
+                let paths = PathPolicy::new([root])?;
                 Ok(AvailableWorkspace {
+                    checkout: Checkout::Fixture(generation),
                     executor: LocalExecutor::new(paths, PlatformSandbox::None),
                     mode: Mode::FullAccess,
                     audience: Audience::Root,
@@ -520,8 +563,8 @@ mod tests {
                         host: DeviceId(SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()),
                         epoch: 1,
                         now_ms: 1,
-                        approvers: [self.1].into(),
-                        journal: self.0.join("receipts"),
+                        approvers: [self.approver].into(),
+                        journal: self.journal.clone(),
                     }),
                 })
             })
@@ -531,6 +574,7 @@ mod tests {
     struct Fixture {
         _directory: TempDir,
         root: PathBuf,
+        resolver: Workspace,
         host: Tunnel,
         client: Tunnel,
         authority: SigningKey,
@@ -542,7 +586,9 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let directory = tempfile::tempdir().unwrap();
-            let root = directory.path().canonicalize().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let root = base.join("project");
+            std::fs::create_dir(&root).unwrap();
             let authority = SigningKey::from_bytes(&[9; 32]);
             let host_key = Keypair::from_bytes([3; 32]);
             let client_key = Keypair::from_bytes([4; 32]);
@@ -568,15 +614,18 @@ mod tests {
             let roster_history = vec![roster];
             let authorizer =
                 RosterAuthorizer::new(authority.verifying_key(), roster_history.clone()).unwrap();
+            let resolver = Workspace {
+                checkout: Arc::new(std::sync::RwLock::new((
+                    WORKSPACE.into(),
+                    root.clone(),
+                    [1; 32],
+                ))),
+                approver: DeviceId(authority.verifying_key().to_bytes()),
+                journal: base.join("receipts"),
+            };
             let router = Router::builder()
                 .admission_policy(authorizer.clone())
-                .route(
-                    EXEC_ALPN,
-                    RemoteExecHandler::new(Workspace(
-                        root.clone(),
-                        DeviceId(authority.verifying_key().to_bytes()),
-                    )),
-                )
+                .route(EXEC_ALPN, RemoteExecHandler::new(resolver.clone()))
                 .build();
             let host = Tunnel::builder(host_key)
                 .without_ice()
@@ -594,6 +643,7 @@ mod tests {
             Self {
                 _directory: directory,
                 root,
+                resolver,
                 host,
                 client,
                 authority,
@@ -641,13 +691,9 @@ mod tests {
         async fn restart(&mut self) {
             self.host.close().await;
             self.server.abort();
-            let authority = DeviceId(self.authority.verifying_key().to_bytes());
             let router = Router::builder()
                 .admission_policy(self.authorizer.clone())
-                .route(
-                    EXEC_ALPN,
-                    RemoteExecHandler::new(Workspace(self.root.clone(), authority)),
-                )
+                .route(EXEC_ALPN, RemoteExecHandler::new(self.resolver.clone()))
                 .build();
             self.host = Tunnel::builder(Keypair::from_bytes([3; 32]))
                 .without_ice()
@@ -681,6 +727,10 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        assert!(matches!(
+            executor.read_file(&fixture.root.join("AGENTS.md")).await,
+            Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
         let status = fixture.root.join("status.txt");
         executor.write_file(&status, b"ready\n").await.unwrap();
         assert_eq!(
@@ -768,7 +818,10 @@ mod tests {
             scope_id: SCOPE,
             epoch: key.fencing_epoch,
             effect_id: key.effect_id,
-            action_digest: managed_action_digest(&key, launch).unwrap(),
+            action_digest: octoii_runtime::remote_exec::checkout_action_digest(
+                fixture.resolver.checkout.read().unwrap().2,
+                managed_action_digest(&key, launch).unwrap(),
+            ),
             expires_at: 1_000,
             writer: DeviceId(fixture.authority.verifying_key().to_bytes()),
             signature: [0; 64],
@@ -905,6 +958,89 @@ mod tests {
             std::fs::read(fixture.root.join("managed.txt")).unwrap(),
             b"x"
         );
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn relocation_fences_the_old_stream_and_preserves_receipt_ownership_across_restart() {
+        use siphon_sandbox::remote::{ManagedExecutor, ManagedLaunch};
+
+        let mut fixture = Fixture::new().await;
+        let previous = fixture.root.clone();
+        let mut old = fixture.executor().await.managed().await.unwrap();
+        let first = managed_key(&fixture, 51);
+        let launch = ManagedLaunch::pipes(fixture.shell("printf x >> runs"));
+        let proof = sign_launch(&fixture, first, &launch);
+        old.start(first, launch.clone(), proof.clone())
+            .await
+            .unwrap();
+        let receipt = wait_for_exit(&mut old, first).await;
+        let unused = managed_key(&fixture, 54);
+        let unused_launch = ManagedLaunch::pipes(fixture.shell("printf stale >> runs"));
+        let stale_proof = sign_launch(&fixture, unused, &unused_launch);
+
+        // A replacement at the same path needs a new approval even on a fresh stream.
+        fixture.resolver.checkout.write().unwrap().2 = [2; 32];
+        let mut replacement = fixture.executor().await.managed().await.unwrap();
+        assert!(
+            replacement
+                .start(unused, unused_launch, stale_proof)
+                .await
+                .is_err()
+        );
+        assert_eq!(replacement.attach(first).await.unwrap(), receipt);
+
+        fixture.root = previous.with_file_name("moved");
+        std::fs::create_dir(&fixture.root).unwrap();
+        *fixture.resolver.checkout.write().unwrap() =
+            (WORKSPACE.into(), fixture.root.clone(), [3; 32]);
+        let second = managed_key(&fixture, 52);
+        let moved_launch = ManagedLaunch::pipes(fixture.shell("printf y >> runs"));
+        let moved_proof = sign_launch(&fixture, second, &moved_launch);
+        assert!(
+            old.start(second, moved_launch.clone(), moved_proof.clone())
+                .await
+                .is_err()
+        );
+        let mut moved = fixture.executor().await.managed().await.unwrap();
+        assert_eq!(moved.attach(first).await.unwrap(), receipt);
+        assert!(moved.start(first, launch, proof).await.is_err());
+        moved
+            .start(second, moved_launch, moved_proof)
+            .await
+            .unwrap();
+        wait_for_exit(&mut moved, second).await;
+        assert_eq!(std::fs::read(previous.join("runs")).unwrap(), b"x");
+        assert_eq!(std::fs::read(fixture.root.join("runs")).unwrap(), b"y");
+
+        fixture.restart().await;
+        let mut moved = fixture.executor().await.managed().await.unwrap();
+        assert_eq!(moved.attach(first).await.unwrap(), receipt);
+        let stdout = moved
+            .read_output(first, siphon_sandbox::remote::OutputStream::Stdout, 0, 16)
+            .await
+            .unwrap();
+        assert!(stdout.eof);
+        assert_eq!(stdout.total_bytes, receipt.output.stdout_bytes);
+
+        *fixture.resolver.checkout.write().unwrap() =
+            ("another".into(), fixture.root.clone(), [4; 32]);
+        let other = RemoteExecutor::connect_tunnel(
+            &fixture.client,
+            fixture.host.addr(),
+            target("another"),
+            SigningKey::from_bytes(&[4; 32]),
+        )
+        .await
+        .unwrap();
+        let mut other = other.managed().await.unwrap();
+        assert!(other.attach(first).await.is_err());
+        let third = managed_key(&fixture, 53);
+        let launch = ManagedLaunch::pipes(fixture.shell("printf z >> runs"));
+        let proof = sign_launch(&fixture, third, &launch);
+        other.start(third, launch, proof).await.unwrap();
+        wait_for_exit(&mut other, third).await;
+        assert_eq!(std::fs::read(fixture.root.join("runs")).unwrap(), b"yz");
         fixture.close().await;
     }
 
@@ -1168,7 +1304,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_response(&mut stream, HANDSHAKE_ID).await.unwrap(),
-            WorkspaceResponse::Ready(_)
+            WorkspaceResponse::Ready { .. }
         ));
         let request = ExecFrame::Request {
             origin_fence: None,

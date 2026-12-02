@@ -555,33 +555,50 @@ fn active_transcript(
 ) -> El {
     let thread = b.row_signal(app.data.threads, id.to_owned());
     let projection = b.memo(move |r| SharedThread(r.try_with(thread, Arc::clone)));
-    let bookmark = b.read(|r| memory.bookmark(r, id, projection));
+    let bookmark = b.read(|r| memory.bookmark(r, id));
     let restoring = b.signal(bookmark);
-    let loaded = b.memo(move |r| r.with(projection, |thread| thread.0.is_some()));
+    let selected = id.to_owned();
+    // A cached thread can be visible to the bridge before this window focuses it.
+    let loaded = b.memo(move |r| {
+        r.with(app.data.focused_thread, |focus| {
+            focus.as_deref() == Some(&selected)
+        }) && r.with(projection, |state| state.0.is_some())
+    });
+    let window = app.data.window_id();
     let missing_page = b.memo(move |r| {
         let saved = r.get(restoring)?;
         r.with(projection, |state| {
             let thread = state.0.as_ref()?;
-            (thread.events.first_key_value()?.0 > &saved)
-                .then_some(thread.history_before)
-                .flatten()
+            (thread
+                .transcript_before(window)
+                .is_some_and(|first| first > saved)
+                || thread
+                    .transcript_after(window)
+                    .is_some_and(|last| last < saved))
+            .then_some(saved)
         })
     });
     let loading_thread = id.to_owned();
     b.watch(
         move |r| (r.get(missing_page), r.get(loaded)),
-        move |w, &(before, ready), _| {
-            if let Some(before) = before {
+        move |w, &(missing, ready), _| {
+            if !ready {
+                return;
+            }
+            if let Some(seq) = missing {
                 let runtime = app.runtime(w);
                 let id = loading_thread.clone();
                 app.run(
                     w,
                     "Restore transcript anchor",
-                    async move { runtime.load_older_history(&id, before).await },
+                    async move { runtime.restore_history(&id, seq).await },
                     |_, ()| {},
                 );
-            } else if ready {
-                w.set_if_changed(restoring, None);
+            } else if let Some(seq) = w.get(restoring) {
+                app.runtime(w)
+                    .reactive()
+                    .browse_history(&loading_thread, seq);
+                w.set(restoring, None);
             }
         },
     );

@@ -7,7 +7,7 @@ use octoii_core::{
     extension::validate_extension_id,
     memory::{MEMORY_ENTRIES, MemoryEntry},
     schema::decode,
-    secrets::SECRETS,
+    secrets::SECRET_NAMES,
 };
 use siphon_db::{KeyRange, ScopeReader};
 use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
@@ -21,11 +21,11 @@ where
 {
     let snapshot = secrets.snapshot().await?;
     secrets
-        .range(&snapshot, KeyRange::prefix(SECRETS))
+        .range(&snapshot, KeyRange::prefix(SECRET_NAMES))
         .await?
         .into_keys()
         .map(|key| {
-            str::from_utf8(&key[SECRETS.len()..])
+            str::from_utf8(&key[SECRET_NAMES.len()..])
                 .map(str::to_owned)
                 .map_err(|_| Error::InvalidService("secret name is not UTF-8"))
         })

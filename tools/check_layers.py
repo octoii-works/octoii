@@ -218,6 +218,18 @@ def rust_code(source):
     return "".join(pieces)
 
 
+def check_harness_syscalls(errors):
+    tools = (ROOT / "docs/TOOLS.md").read_text(encoding="utf-8")
+    families = {
+        family: set(re.findall(r"`([a-z_]+)`", verbs))
+        for family, verbs in re.findall(r"^\| `([a-z]+)` \| ([^|]+) \|", tools, re.MULTILINE)
+    }
+    harness = (ROOT / "docs/HARNESS.md").read_text(encoding="utf-8")
+    for family, verb in re.findall(r"`([a-z]+)\.([a-z_]+)", harness):
+        if family in families and verb not in families[family]:
+            errors.append(f"HARNESS.md references an unknown syscall: {family}.{verb}")
+
+
 def check_core_clock(errors):
     for path in sorted((ROOT / "crates/octoii-core/src").rglob("*.rs")):
         source = path.read_text(encoding="utf-8")
@@ -284,6 +296,7 @@ def main():
         check_engine_pins(errors)
         check_workspace(errors)
         check_core_clock(errors)
+        check_harness_syscalls(errors)
         check_graphs(errors)
         check_feature_off_symbols(errors, args.feature_off_artifact)
     except (KeyError, OSError, RuntimeError, ValueError) as error:

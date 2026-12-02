@@ -37,6 +37,10 @@ enum Operation {
 }
 
 impl Tool for MemoryTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let scope = json!({ "enum": ["global", "project", "thread"] });
         let (name, description, schema) = match self.operation {

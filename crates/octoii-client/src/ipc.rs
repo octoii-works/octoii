@@ -14,6 +14,7 @@ use octoii_core::{
     catalog::{McpConfig, WorkspaceMarker},
     llm::ReasoningEffort,
     permissions::Mode,
+    secrets::Redacted,
     stream::{LiveEnvelope, LiveEvent, LiveSnapshot},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,7 +26,7 @@ use crate::{DeviceGrant, DeviceRequest, NewThread, PeerTunnelConfig, reactive::P
 
 pub const SOCKET_NAME: &str = "daemon.sock";
 /// Bump for wire-incompatible changes to daemon commands, replies, or events.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 12;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 13;
 const MAX_FRAME_LEN: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -59,10 +60,7 @@ pub enum RuntimeOp {
         device: DeviceId,
         config: PeerTunnelConfig,
     },
-    SetSecret {
-        name: String,
-        value: String,
-    },
+    Vault(VaultOp),
     SetMcp {
         name: String,
         #[serde(with = "value")]
@@ -152,6 +150,22 @@ pub enum RuntimeOp {
 }
 
 #[derive(Serialize, Deserialize)]
+pub enum VaultOp {
+    Set {
+        name: String,
+    },
+    Collect {
+        thread: String,
+        intent: ApprovalIntent,
+        options: TurnOptions,
+    },
+}
+
+/// A vault-only second frame, transmitted on the local socket after admission.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VaultInput(#[serde(with = "octoii_core::secrets::vault_value")] pub Redacted<String>);
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewHarnessThread {
     pub title: String,
@@ -193,6 +207,7 @@ pub enum RuntimeReply {
     Bytes(Vec<u8>),
     CodeMode(#[serde(with = "value")] CodeModeReceipt),
     CodeModeProgress(#[serde(with = "value")] CodeModeProgress),
+    VaultReady,
 }
 
 impl RuntimeReply {
@@ -206,6 +221,8 @@ impl RuntimeReply {
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum OperationError {
+    #[error("This vault label is already in use.")]
+    SecretLabelTaken,
     #[error("thread {0} does not exist")]
     UnknownThread(String),
     #[error("use an HTTP(S), WebSocket, or tcp://IP:PORT sync endpoint")]
@@ -335,6 +352,7 @@ enum WireLiveEvent {
     },
     TerminalChunk {
         terminal: String,
+        offset: u64,
         data: Vec<u8>,
     },
     ViewTouched {
@@ -413,6 +431,21 @@ mod tests {
         assert_eq!(thread, "thread");
         assert_eq!(to_value(&intent).unwrap(), expected);
         assert_eq!(options.reviewer_model.as_deref(), Some("test/reviewer"));
+    }
+
+    #[tokio::test]
+    async fn vault_value_roundtrips_only_in_the_private_input_frame() {
+        let raw = "vault-frame-sentinel";
+        let value: Redacted<String> = raw.into();
+        assert!(!format!("{value:?}").contains(raw));
+        assert!(!to_value(&value).unwrap().to_string().contains(raw));
+        let input = VaultInput(value);
+        assert!(!format!("{input:?}").contains(raw));
+        let op = RuntimeOp::Vault(VaultOp::Set {
+            name: "label".into(),
+        });
+        assert!(!to_value(&op).unwrap().to_string().contains(raw));
+        assert_eq!(roundtrip(input).await.0, raw.into());
     }
 
     #[tokio::test]
@@ -511,6 +544,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_reconnect_snapshot_fits_one_daemon_frame() {
+        use octoii_core::stream::{LiveEventBus, TERMINAL_BUFFER_LIMIT};
+        use std::num::NonZeroUsize;
+
+        let bus = LiveEventBus::new(NonZeroUsize::MIN);
+        for index in 0..65 {
+            bus.publish(LiveEvent::TerminalChunk {
+                terminal: format!("terminal-{index}"),
+                offset: 0,
+                data: vec![0xff; TERMINAL_BUFFER_LIMIT],
+            });
+        }
+        let event = RuntimeEvent::LiveSnapshot(bus.subscribe_with_snapshot().snapshot);
+        let wire = postcard::to_allocvec(&event).unwrap();
+        assert!(wire.len() <= MAX_FRAME_LEN as usize);
+    }
+
     #[tokio::test]
     async fn roundtrips_configuration_and_live_events() {
         for transport in [
@@ -546,6 +597,7 @@ mod tests {
             },
             LiveEvent::TerminalChunk {
                 terminal: "tty".into(),
+                offset: 10,
                 data: vec![0, 0xfe, 0xff],
             },
             LiveEvent::ViewTouched {
@@ -578,6 +630,7 @@ mod tests {
             terminals: [(
                 "tty".into(),
                 TerminalTail {
+                    last_sequence: 5,
                     offset: 3,
                     bytes: vec![0, 0xfe, 0xff],
                 },

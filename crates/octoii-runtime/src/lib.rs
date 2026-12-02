@@ -28,23 +28,25 @@ mod storage_gc;
 mod sync;
 mod threads;
 pub mod workspace;
+mod workspace_change;
 mod workspace_registration;
 mod workspace_tools;
 pub(crate) use coordination::ExecutionScope;
 pub use embedding::{RuntimeConfig, start};
 pub(crate) use node::Node;
-pub use node::{ExecutionHost, NodeConfig, WorkspaceTools};
+pub use node::{ExecutionHost, NodeConfig, WorkspaceCopier, WorkspaceTools};
+pub use octoii_core::agent::ContextReadMode;
 pub use siphon_store::DeviceId;
 pub use spi::{ProcessSupervisor, RuntimeObserver};
 pub mod hosting {
     //! Local execution controls for the headless host.
     pub use crate::approval::ResidentApproval;
     pub use crate::node::{Node, ScheduleChanges, ThreadInspection, ThreadWork};
-    pub use crate::operations::{execute_op, execute_resident_op};
+    pub use crate::operations::{execute_op, execute_resident_op, execute_resident_vault};
 }
 pub use hub::HubClient;
 pub use managed_tools::managed_idempotency_key;
-pub use profile::{LocalProfile, LocalScope};
+pub use profile::{ExecutionCheckout, LocalProfile, LocalScope};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
 pub use remote_exec::EXEC_ALPN;
 pub use sync::sync_client;
@@ -130,6 +132,8 @@ pub enum Error {
     Provider(#[from] octoii_core::llm::LlmError),
     #[error(transparent)]
     Route(#[from] octoii_core::routing::RoutingError),
+    #[error("This vault label is already in use.")]
+    SecretLabelTaken,
     #[error("invalid configured tool service: {0}")]
     InvalidService(&'static str),
     #[error(transparent)]

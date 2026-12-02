@@ -17,6 +17,10 @@ use crate::{Error, Result, args};
 
 pub(crate) struct WebSearchTool(pub(crate) Option<Rc<dyn WebSearchProvider>>);
 impl Tool for WebSearchTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         native(
             "web.search",

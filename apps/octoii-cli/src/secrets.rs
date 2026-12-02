@@ -3,10 +3,9 @@ use std::{
     path::Path,
 };
 
+use crate::{Result, connect};
 use clap::{Args, Subcommand};
 use octoii_client::ReadProfile;
-
-use crate::{Result, connect};
 
 #[derive(Args)]
 pub(crate) struct Secrets {
@@ -35,7 +34,10 @@ impl Secrets {
         match self.command {
             SecretCommand::Set { name } => {
                 let value = read()?;
-                connect(directory).await?.set_secret(&name, value).await?;
+                connect(directory)
+                    .await?
+                    .set_secret(&name, value.into())
+                    .await?;
             }
             SecretCommand::List => {
                 for name in ReadProfile::open(directory).await?.secret_names().await? {

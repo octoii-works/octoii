@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use octoii_core::{
-    agent::{AgentState, ReviewDecision, ReviewInput, read_timeline},
+    agent::{AgentState, ReviewDecision, ReviewInput, read_window_events},
     compaction::Window,
     llm::{LlmMessage, LlmProvider, LlmRequest},
     schema::{STATE, decode, encode},
@@ -35,7 +35,13 @@ impl ThreadRunner {
             .map(|value| decode(value.as_ref()))
             .transpose()?
             .unwrap_or_default();
-        let timeline = read_timeline(reader, &snapshot).await?;
+        let timeline = read_window_events(
+            reader,
+            &snapshot,
+            state.active_window_start..=u64::MAX,
+            self.context_read_mode,
+        )
+        .await?;
         let window = Window::new(&timeline, state.active_window_start);
         let proposed = serde_json::to_string(&input)?;
         let budget = provider
@@ -226,6 +232,7 @@ mod tests {
                 NodeConfig {
                     lease: NonZeroU64::new(2000).unwrap(),
                     reviewer_model: Some(references[1].clone()),
+                    ..NodeConfig::default()
                 },
                 Rc::new(TestHost {
                     sandbox: Sandbox::Unconfined,

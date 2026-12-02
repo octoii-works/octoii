@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,12 +59,33 @@ pub struct AgentState {
     pub(super) standalone_code_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) thread_change: Option<ThreadChange>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub(super) child_dispatches: std::collections::BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) parent_settlement_sent: bool,
+    // A peer-only dispatch cannot be matched to a particular request or turn.
+    #[serde(
+        default,
+        rename = "child_dispatches",
+        skip_serializing,
+        deserialize_with = "reject_uncorrelated_dispatches"
+    )]
+    _settlement_cutover_guard: (),
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) pending_dispatches: BTreeSet<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) settlement_subscribers: Vec<SettlementSubscription>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_excerpt: Option<String>,
+    #[serde(default)]
+    pub(super) next_subscription: u64,
+}
+
+fn reject_uncorrelated_dispatches<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    if Vec::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_empty() {
+        return Ok(());
+    }
+    Err(serde::de::Error::custom(
+        "pending legacy child dispatches lack request IDs. Resolve outstanding work on the previous version and cut over to a fresh profile",
+    ))
 }
 
 impl AgentState {
@@ -93,19 +114,29 @@ impl AgentState {
             .chain(self.queued_messages.iter().map(|entry| &entry.message))
     }
 
+    pub fn settled_turn(&self) -> Option<u64> {
+        self.completed_turn.filter(|_| {
+            matches!(self.phase, AgentPhase::Idle | AgentPhase::Dormant)
+                && !self.has_pending_wakeup()
+        })
+    }
+
+    pub fn needs_settlement_rearm(&self) -> bool {
+        self.active_watches
+            .values()
+            .any(WatchRecord::needs_settlement_rearm)
+    }
+
     pub fn has_pending_wakeup(&self) -> bool {
         self.pending_wake.is_some()
-            || !self.child_dispatches.is_empty()
+            || !self.pending_dispatches.is_empty()
             || self.pending_messages().next().is_some()
             || self.active_watches.values().any(|watch| {
-                watch.notify_on_settle
-                    && watch.is_armed()
-                    && (watch.automation.is_none()
-                        || matches!(
-                            watch.trigger,
-                            super::WatchTrigger::Timer { .. }
-                                | super::WatchTrigger::ThreadSettled { .. }
-                        ))
+                watch.needs_settlement_rearm()
+                    || (watch.notify_on_settle
+                        && watch.is_armed()
+                        && (watch.automation.is_none()
+                            || matches!(watch.trigger, super::WatchTrigger::Timer { .. })))
             })
     }
 }
@@ -332,6 +363,23 @@ pub enum SecretRequestMode {
     CollectNew,
 }
 
+impl SecretRequestMode {
+    pub(super) fn is_existing(&self) -> bool {
+        *self == Self::AuthorizeExisting
+    }
+}
+
+/// Public request metadata. Raw credential input belongs only to the vault command.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRequestArgs {
+    pub label: String,
+    pub purpose: String,
+    pub consumer: String,
+    #[serde(default)]
+    pub mode: SecretRequestMode,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApprovalRequest {
     pub id: String,
@@ -460,6 +508,19 @@ pub enum PeerExchangeDirection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PeerMessage {
+    #[serde(with = "crate::schema::scope_id")]
+    pub sender: ScopeId,
+    #[serde(
+        default,
+        with = "crate::schema::optional_scope_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_source: Option<ScopeId>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadEvent {
     UserMessage {
@@ -529,6 +590,8 @@ pub enum ThreadEvent {
         direction: PeerExchangeDirection,
         peer_thread: crate::schema::ThreadId,
         excerpt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<PeerMessage>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifact_ids: Vec<crate::schema::ArtifactId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,6 +644,47 @@ pub enum ThreadEvent {
 }
 
 impl ThreadEvent {
+    pub fn peer_input(&self) -> Option<String> {
+        let Self::PeerExchange {
+            direction,
+            peer_thread,
+            message,
+            excerpt,
+            artifact_ids,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let label = match direction {
+            PeerExchangeDirection::Received => "Message from peer thread",
+            PeerExchangeDirection::MergedBack => "Merged output from fork",
+            _ => return None,
+        };
+        let mut prompt = format!("{label} ({peer_thread})");
+        if let Some(message) = message {
+            let sender = hex::encode(message.sender.0);
+            if sender != *peer_thread {
+                prompt.push_str(&format!(" via {sender}"));
+            }
+        }
+        prompt.push_str(":\n");
+        match message {
+            Some(message) => prompt.push_str(&message.text),
+            None => {
+                prompt.push_str("Only the recorded excerpt is available:\n");
+                prompt.push_str(excerpt);
+            }
+        }
+        if !artifact_ids.is_empty() {
+            prompt.push_str(&format!(
+                "\nAttached artifact IDs: {}",
+                serde_json::json!(artifact_ids)
+            ));
+        }
+        Some(prompt)
+    }
+
     /// The live generation and sequence covered by a durable result.
     pub fn live_commit(&self, seq: u64) -> Option<(Option<u64>, u64)> {
         match self {
@@ -944,6 +1048,12 @@ pub struct ThreadDispatch {
     pub action: ThreadDispatchAction,
     #[serde(default)]
     pub kind: ThreadDispatchKind,
+    #[serde(
+        default,
+        with = "crate::schema::optional_scope_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_source: Option<ScopeId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_on_settle: bool,
 }
@@ -960,8 +1070,16 @@ pub struct ThreadSignal {
     pub artifacts: Vec<crate::schema::ArtifactId>,
     #[serde(default)]
     pub action: ThreadDispatchAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_request: Option<u64>,
     #[serde(default)]
     pub kind: ThreadDispatchKind,
+    #[serde(
+        default,
+        with = "crate::schema::optional_scope_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_source: Option<ScopeId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -990,16 +1108,52 @@ pub struct ThreadOutput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ParentSettlement {
+pub struct SettlementSubscription {
     #[serde(with = "crate::schema::scope_id")]
-    pub parent: ScopeId,
+    pub subscriber: ScopeId,
+    pub interest: SettlementInterest,
+    pub after_turn: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementInterest {
+    Dispatch(u64),
+    Watch { id: WatchId, generation: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementUpdate {
+    Subscribe(SettlementSubscription),
+    Unsubscribe {
+        #[serde(with = "crate::schema::scope_id")]
+        subscriber: ScopeId,
+        interest: SettlementInterest,
+    },
+}
+
+impl SettlementUpdate {
+    pub fn subscriber(&self) -> ScopeId {
+        match self {
+            Self::Subscribe(sub) => sub.subscriber,
+            Self::Unsubscribe { subscriber, .. } => *subscriber,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChildSettlement {
     #[serde(with = "crate::schema::scope_id")]
     pub child: ScopeId,
+    pub interest: SettlementInterest,
     pub completed_turn: u64,
+}
+
+impl ChildSettlement {
+    pub fn decode(payload: &[u8]) -> Result<Self, super::AgentError> {
+        crate::schema::decode(payload).map_err(super::AgentError::SettlementReply)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

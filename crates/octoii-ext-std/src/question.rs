@@ -14,6 +14,10 @@ use crate::{Error, Result, args, with_result};
 
 pub(crate) struct QuestionTool;
 impl Tool for QuestionTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let option = object(
             json!({

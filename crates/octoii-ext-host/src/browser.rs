@@ -186,6 +186,10 @@ impl octoii_core::extension::Extension for BrowserExtension {
     }
 }
 impl octoii_core::extension::Tool for BrowserExtension {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> octoii_core::declarations::ToolDeclaration {
         octoii_core::declarations::ToolDeclaration {
             name: "browser.open".into(),

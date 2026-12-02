@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,12 +9,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use octoii_runtime::remote_exec::{MAX_WORKSPACE_ID_LEN, checkout_action_digest};
 use siphon_sandbox::{
     LocalExecutor, PtySize, Result, SandboxError,
     remote::{
         AuthenticatedExecSession, LaunchMode, ManagedExecConfig, ManagedExecJournal,
-        ManagedExecRecord, ManagedExecServer, RemoteEffectKey, RemoteError, RemoteExecConnection,
-        RemoteFrame, RemoteOutputEvent, RemoteRequest, RemoteResponse, StartAuthorization,
+        ManagedExecRecord, ManagedExecServer, ManagedState, OutputChunk, OutputStream,
+        RemoteEffectKey, RemoteError, RemoteExecConnection, RemoteFrame, RemoteOutputEvent,
+        RemoteRequest, RemoteResponse, StartAuthorization,
     },
 };
 use siphon_store::{ApprovalContext, DeviceId, ScopeId, SignedApproval};
@@ -37,11 +39,21 @@ pub(super) struct ManagedExecutions {
     scopes: Mutex<HashMap<ScopeId, Arc<Mutex<Option<ManagedScope>>>>>,
 }
 
-struct ManagedScope {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Binding {
     workspace: String,
+    // Path-only journals from before checkout fencing have no trusted generation.
+    generation: Option<[u8; 32]>,
+}
+
+struct ManagedScope {
+    binding: Binding,
+    historical: History,
     server: Server,
     authorization: Arc<std::sync::RwLock<HashSet<DeviceId>>>,
 }
+
+type History = HashMap<[u8; 16], HistoricalReceipt>;
 
 pub(super) struct OutputConnection {
     session: AuthenticatedExecSession,
@@ -94,6 +106,7 @@ impl ManagedExecutions {
         &self,
         connection: &mut OutputConnection,
         workspace: &str,
+        generation: [u8; 32],
         executor: LocalExecutor,
         lease: LeaseGrant,
         frame: RemoteFrame,
@@ -130,6 +143,11 @@ impl ManagedExecutions {
         }) {
             return Ok(reject(RemoteError::Unauthorized));
         }
+        if effect.is_some_and(|key| key.fencing_epoch > lease.epoch) {
+            return Ok(reject(RemoteError::Fenced {
+                current_epoch: lease.epoch,
+            }));
+        }
         let (subscribe, unsubscribe, checkpoint) = match *request {
             RemoteRequest::SubscribeOutput {
                 key, subscription, ..
@@ -144,20 +162,34 @@ impl ManagedExecutions {
             Arc::clone(scopes.entry(scope).or_default())
         };
         let mut slot = entry.lock().await;
-        if slot.is_none() {
+        let binding = Binding {
+            workspace: workspace.into(),
+            generation: Some(generation),
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|current| current.binding != binding)
+        {
+            // Drop the original process handles before interpreting journaled
+            // running identities as orphans in the newly selected checkout.
+            slot.take();
             let authorization = Arc::new(std::sync::RwLock::new(HashSet::new()));
-            let journal = Journal::open(&lease.journal, scope, workspace)?;
-            let records = journal.load()?;
+            let journal = Journal::open(&lease.journal, scope, binding.clone())?;
+            let (records, historical) = journal.load()?;
             let config = ManagedExecConfig {
                 scope_id: scope.0,
                 fencing_epoch: lease.epoch,
-                max_records: MAX_RECORDS,
+                max_records: NonZeroUsize::new(MAX_RECORDS.get() - historical.len())
+                    .unwrap_or(NonZeroUsize::MIN),
                 output_capacity: OUTPUT_CAPACITY,
             };
             let server = match Server::restore(
                 config,
                 executor,
-                Approvers(Arc::clone(&authorization)),
+                Approvers {
+                    signers: Arc::clone(&authorization),
+                    generation,
+                },
                 journal,
                 records,
             ) {
@@ -165,21 +197,47 @@ impl ManagedExecutions {
                 Err(error) => return Ok(reject(error)),
             };
             *slot = Some(ManagedScope {
-                workspace: workspace.into(),
+                binding,
+                historical,
                 server,
                 authorization,
             });
         }
         let slot = slot.as_mut().unwrap();
-        if slot.workspace != workspace {
-            return Ok(reject(RemoteError::Unauthorized));
+        let advanced = slot.server.advance_epoch(lease.epoch);
+        if let Err(RemoteError::Fenced { current_epoch }) = advanced
+            && current_epoch > lease.epoch
+        {
+            return Ok(reject(RemoteError::Fenced { current_epoch }));
+        }
+        if let Some((key, receipt)) = effect.and_then(|key| {
+            slot.historical
+                .get(&key.effect_id)
+                .map(|receipt| (key, receipt))
+        }) {
+            return Ok(RemoteFrame::Response {
+                id,
+                response: receipt
+                    .dispatch(workspace, key, request)
+                    .unwrap_or_else(RemoteResponse::Error),
+            });
+        }
+        if slot.historical.len() == MAX_RECORDS.get()
+            && matches!(request, RemoteRequest::StartManaged { .. })
+        {
+            return Ok(reject(RemoteError::Capacity));
         }
         *slot
             .authorization
             .write()
             .map_err(|_| io::Error::other("managed approval policy lock poisoned"))? =
             lease.approvers;
-        if let Err(error) = slot.server.advance_epoch(lease.epoch) {
+        if let Err(error) = advanced
+            && !matches!(
+                request,
+                RemoteRequest::Attach { .. } | RemoteRequest::Poll { .. }
+            )
+        {
             return Ok(reject(error));
         }
         let reply = slot
@@ -226,7 +284,10 @@ impl ManagedExecutions {
     }
 }
 
-struct Approvers(Arc<std::sync::RwLock<HashSet<DeviceId>>>);
+struct Approvers {
+    signers: Arc<std::sync::RwLock<HashSet<DeviceId>>>,
+    generation: [u8; 32],
+}
 
 impl StartAuthorization for Approvers {
     fn authorize(
@@ -239,7 +300,7 @@ impl StartAuthorization for Approvers {
         let approval =
             SignedApproval::decode(encoded_approval).map_err(|_| RemoteError::Unauthorized)?;
         if !self
-            .0
+            .signers
             .read()
             .is_ok_and(|signers| signers.contains(&approval.writer))
         {
@@ -251,7 +312,7 @@ impl StartAuthorization for Approvers {
                     scope_id: ScopeId(key.scope_id),
                     epoch: key.fencing_epoch,
                     effect_id: key.effect_id,
-                    action_digest,
+                    action_digest: checkout_action_digest(self.generation, action_digest),
                     signer: approval.writer,
                 },
                 trusted_now_ms,
@@ -263,10 +324,61 @@ impl StartAuthorization for Approvers {
 struct Journal {
     directory: PathBuf,
     scope: ScopeId,
+    binding: Binding,
+}
+
+struct HistoricalReceipt {
+    workspace: String,
+    record: ManagedExecRecord,
+}
+
+impl HistoricalReceipt {
+    fn dispatch(
+        &self,
+        workspace: &str,
+        key: RemoteEffectKey,
+        request: &RemoteRequest,
+    ) -> std::result::Result<RemoteResponse, RemoteError> {
+        if self.workspace != workspace {
+            return Err(RemoteError::Unauthorized);
+        }
+        if self.record.key != key {
+            return Err(RemoteError::IdentityConflict);
+        }
+        let mut status = self.record.status;
+        if let ManagedState::Running(process) = status.state {
+            status.state = ManagedState::Orphaned(process);
+        }
+        match *request {
+            RemoteRequest::Attach { .. } | RemoteRequest::Poll { .. } => {
+                Ok(RemoteResponse::Managed(status))
+            }
+            RemoteRequest::ReadOutput { stream, offset, .. } => {
+                let total_bytes = match stream {
+                    OutputStream::Stdout => status.output.stdout_bytes,
+                    OutputStream::Stderr => status.output.stderr_bytes,
+                    OutputStream::Terminal => status.output.terminal_bytes,
+                };
+                if offset > total_bytes {
+                    return Err(RemoteError::Invalid("output offset is out of range".into()));
+                }
+                Ok(RemoteResponse::Output(OutputChunk {
+                    stream,
+                    offset: total_bytes,
+                    next_offset: total_bytes,
+                    base_offset: total_bytes,
+                    total_bytes,
+                    eof: true,
+                    data: Bytes::new(),
+                }))
+            }
+            _ => Err(RemoteError::IdentityConflict),
+        }
+    }
 }
 
 impl Journal {
-    fn open(root: &Path, scope: ScopeId, workspace: &str) -> Result<Self> {
+    fn open(root: &Path, scope: ScopeId, binding: Binding) -> Result<Self> {
         fs::create_dir_all(root)?;
         if let Some(parent) = root.parent() {
             File::open(parent)?.sync_all()?;
@@ -274,20 +386,17 @@ impl Journal {
         let directory = root.join(hex::encode(scope.0));
         fs::create_dir_all(&directory)?;
         File::open(root)?.sync_all()?;
-        let binding = directory.join("workspace");
-        match fs::read_to_string(&binding) {
-            Ok(current) if current == workspace => {}
-            Ok(_) => return Err(SandboxError::Invalid("managed scope workspace changed")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Self::write_atomic(&directory, &binding, workspace.as_bytes())?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        Ok(Self { directory, scope })
+        Ok(Self {
+            directory,
+            scope,
+            binding,
+        })
     }
 
-    fn load(&self) -> Result<Vec<ManagedExecRecord>> {
+    fn load(&self) -> Result<(Vec<ManagedExecRecord>, History)> {
+        let mut historical = HashMap::new();
         let mut records = Vec::new();
+        let mut legacy_workspace = None;
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let path = entry.path();
@@ -297,14 +406,14 @@ impl Journal {
             {
                 continue;
             }
-            if records.len() == MAX_RECORDS.get() {
+            if records.len() + historical.len() == MAX_RECORDS.get() {
                 return Err(SandboxError::Overflow);
             }
             let file = File::open(&path)?;
             let mut bytes = Vec::new();
-            use std::io::Read as _;
-            file.take(257).read_to_end(&mut bytes)?;
-            if bytes.len() > 256 || !bytes.starts_with(b"OXE3") || bytes.len() < 65 {
+            const LIMIT: usize = 256 + 34 + MAX_WORKSPACE_ID_LEN;
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > LIMIT || bytes.len() < 65 {
                 return Err(SandboxError::Invalid("invalid managed receipt"));
             }
             let mut effect_id = [0; 16];
@@ -325,7 +434,62 @@ impl Journal {
                 }),
                 _ => return Err(SandboxError::Invalid("invalid managed receipt launch mode")),
             };
-            let frame = RemoteFrame::decode(Bytes::from(bytes).slice(65..))?;
+            let (owner, status_offset) = match &bytes[..4] {
+                b"OXE3" => {
+                    if legacy_workspace.is_none() {
+                        let mut workspace = String::new();
+                        File::open(self.directory.join("workspace"))?
+                            .take(MAX_WORKSPACE_ID_LEN as u64 + 1)
+                            .read_to_string(&mut workspace)?;
+                        if workspace.is_empty() || workspace.len() > MAX_WORKSPACE_ID_LEN {
+                            return Err(SandboxError::Invalid("invalid receipt workspace"));
+                        }
+                        legacy_workspace = Some(workspace);
+                    }
+                    (
+                        Binding {
+                            workspace: legacy_workspace.as_ref().unwrap().clone(),
+                            generation: None,
+                        },
+                        65,
+                    )
+                }
+                b"OXE4" => {
+                    let length = *bytes
+                        .get(65)
+                        .ok_or(SandboxError::Invalid("missing receipt workspace"))?
+                        as usize;
+                    let end = 66 + length;
+                    let workspace = bytes
+                        .get(66..end)
+                        .and_then(|id| std::str::from_utf8(id).ok())
+                        .filter(|id| !id.is_empty() && id.len() <= MAX_WORKSPACE_ID_LEN)
+                        .ok_or(SandboxError::Invalid("invalid receipt workspace"))?;
+                    let (generation, end) = match bytes.get(end) {
+                        Some(0) => (None, end + 1),
+                        Some(1) => (
+                            Some(
+                                bytes
+                                    .get(end + 1..end + 33)
+                                    .ok_or(SandboxError::Invalid("missing receipt generation"))?
+                                    .try_into()
+                                    .unwrap(),
+                            ),
+                            end + 33,
+                        ),
+                        _ => return Err(SandboxError::Invalid("invalid receipt generation")),
+                    };
+                    (
+                        Binding {
+                            workspace: workspace.into(),
+                            generation,
+                        },
+                        end,
+                    )
+                }
+                _ => return Err(SandboxError::Invalid("invalid receipt version")),
+            };
+            let frame = RemoteFrame::decode(Bytes::from(bytes).slice(status_offset..))?;
             let RemoteFrame::Response {
                 id: 0,
                 response: RemoteResponse::Managed(status),
@@ -333,7 +497,7 @@ impl Journal {
             else {
                 return Err(SandboxError::Invalid("invalid managed receipt status"));
             };
-            records.push(ManagedExecRecord {
+            let record = ManagedExecRecord {
                 key: RemoteEffectKey {
                     scope_id: self.scope.0,
                     effect_id,
@@ -343,9 +507,20 @@ impl Journal {
                 action_digest,
                 mode,
                 status,
-            });
+            };
+            if owner == self.binding {
+                records.push(record);
+            } else {
+                historical.insert(
+                    effect_id,
+                    HistoricalReceipt {
+                        workspace: owner.workspace,
+                        record,
+                    },
+                );
+            }
         }
-        Ok(records)
+        Ok((records, historical))
     }
 
     fn write_atomic(directory: &Path, path: &Path, data: &[u8]) -> Result<()> {
@@ -366,7 +541,7 @@ impl ManagedExecJournal for Journal {
         }
         .encode()?;
         let mut data = Vec::with_capacity(65 + status.len());
-        data.extend_from_slice(b"OXE3");
+        data.extend_from_slice(b"OXE4");
         data.extend_from_slice(&record.key.idempotency_key);
         data.extend_from_slice(&record.key.fencing_epoch.to_le_bytes());
         data.extend_from_slice(&record.action_digest);
@@ -377,6 +552,22 @@ impl ManagedExecJournal for Journal {
                 data.extend_from_slice(&size.rows.to_le_bytes());
                 data.extend_from_slice(&size.cols.to_le_bytes());
             }
+        }
+        let owner = &self.binding;
+        data.push(
+            owner
+                .workspace
+                .len()
+                .try_into()
+                .map_err(|_| SandboxError::Overflow)?,
+        );
+        data.extend_from_slice(owner.workspace.as_bytes());
+        match owner.generation {
+            Some(generation) => {
+                data.push(1);
+                data.extend_from_slice(&generation);
+            }
+            None => data.push(0),
         }
         data.extend_from_slice(&status);
         let path = self

@@ -812,6 +812,7 @@ mod tests {
                     NodeConfig {
                         lease,
                         reviewer_model: None,
+                        ..NodeConfig::default()
                     },
                     host.clone(),
                 ));

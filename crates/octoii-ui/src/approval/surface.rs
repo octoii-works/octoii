@@ -42,26 +42,21 @@ pub(crate) fn provide_fold(b: &mut BuildCx<'_>) {
     b.provide(fold);
 }
 
-pub(crate) fn question_open(b: &mut BuildCx<'_>, app: App) -> ReadSignal<bool> {
+pub(crate) fn question_open(
+    b: &mut BuildCx<'_>,
+    app: App,
+    selected: impl Fn(&mut ReadCx<'_>) -> Option<(String, String)> + 'static,
+) -> ReadSignal<bool> {
     let fold = b.context::<ApprovalFold>().expect("approval fold");
     b.memo(move |r| {
-        let Some(thread) = r.get(app.layout.current) else {
+        let Some((thread, request)) = selected(r) else {
             return false;
         };
-        let Some(projected) = app.data.thread(r, &thread) else {
-            return false;
-        };
-        let Some(request) = projected.pending_approval.as_ref() else {
-            return false;
-        };
-        matches!(request.kind, ApprovalKind::Question { .. })
-            && fold.is_open(
-                r,
-                &RequestKey {
-                    thread,
-                    request: request.id.clone(),
-                },
-            )
+        let key = RequestKey { thread, request };
+        key.with_current(r, app, |request| {
+            matches!(request.kind, ApprovalKind::Question { .. })
+        }) == Some(true)
+            && fold.is_open(r, &key)
     })
 }
 
@@ -141,11 +136,18 @@ fn summary(
 }
 
 fn open_card(w: &mut WriteCx<'_>, app: App, key: &RequestKey) {
+    let Some(digest) = w.read(|r| {
+        key.with_current(r, app, |request| request.digest().ok())
+            .flatten()
+    }) else {
+        return;
+    };
     w.set(
         app.security,
         Some(SecurityRequest::Approval {
             thread: key.thread.clone(),
             request: key.request.clone(),
+            digest,
         }),
     );
 }
@@ -213,18 +215,32 @@ fn secure_theme(b: &mut BuildCx<'_>) -> Theme {
 
 pub(crate) fn mount_security_surface(b: &mut BuildCx<'_>, app: App, ordinary: El) -> View {
     b.watch(
-        move |r| match r.get(app.security) {
-            Some(SecurityRequest::Approval { thread, request }) => {
-                let key = RequestKey { thread, request };
-                (!key.is_current(r, app)).then_some(key)
+        move |r| {
+            let surface = r.get(app.security);
+            let Some(SecurityRequest::Approval {
+                thread,
+                request,
+                digest,
+            }) = &surface
+            else {
+                return None;
+            };
+            let key = RequestKey {
+                thread: thread.clone(),
+                request: request.clone(),
+            };
+            if key
+                .with_current(r, app, |request| request.digest().ok())
+                .flatten()
+                == Some(*digest)
+            {
+                None
+            } else {
+                surface
             }
-            _ => None,
         },
         move |w, resolved, _| {
-            if resolved
-                .as_ref()
-                .is_some_and(|key| w.read(|r| key.is_presented(r, app)))
-            {
+            if resolved.is_some() && w.with(app.security, |current| current == resolved) {
                 w.set(app.security, None);
                 w.request_command_after_commit("octoii.focus");
             }
@@ -262,21 +278,30 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
         SecurityRequest::SaveCredential => None,
     };
     let content = match request {
-        SecurityRequest::Approval { thread, request } => {
+        SecurityRequest::Approval {
+            thread,
+            request,
+            digest,
+        } => {
+            let digest = *digest;
             let key = RequestKey {
                 thread: thread.clone(),
                 request: request.clone(),
             };
-            let active = b.memo(move |r| key.is_current(r, app));
+            let active = b.memo(move |r| {
+                key.with_current(r, app, |request| request.digest().ok())
+                    .flatten()
+                    == Some(digest)
+            });
             let key = RequestKey {
                 thread: thread.clone(),
                 request: request.clone(),
             };
             col().child(keyed(
                 move |r| r.get(active),
-                move |b, _| match b.read(|r| key.with_current(r, app, Clone::clone)) {
-                    Some(request) => ask_dock(b, app, &key.thread, request, None),
-                    None => text("This request is no longer pending.").role(Role::Status),
+                move |b, active| match b.read(|r| key.with_current(r, app, Clone::clone)) {
+                    Some(request) if *active => ask_dock(b, app, &key.thread, request, None),
+                    _ => text("This request is no longer pending.").role(Role::Status),
                 },
             ))
         }
@@ -357,10 +382,46 @@ fn security_surface(b: &mut BuildCx<'_>, app: App, request: &SecurityRequest) ->
 }
 
 fn close_surface(w: &mut WriteCx<'_>, app: App, return_to: Option<&'static str>) {
+    if let Some(SecurityRequest::Approval { thread, .. }) = w.get(app.security)
+        && w.with(app.activity.resolved_approval, |pending| {
+            pending.as_ref() == Some(&thread)
+        })
+    {
+        w.set(app.activity.resolved_approval, None);
+    }
     w.set(app.security, None);
     if let Some(command) = return_to {
         w.request_command_after_commit(command);
     }
+}
+
+pub(super) fn secure_binding(
+    b: &mut BuildCx<'_>,
+    secret: Signal<Redacted<String>>,
+) -> Binding<String> {
+    b.binding(
+        move |r| {
+            r.with(secret, |value| {
+                SensitiveCx::with("populate Octara's secure editor", |cx| {
+                    cx.expose(value).clone()
+                })
+            })
+        },
+        move |w, value| w.set(secret, Redacted::new(value)),
+    )
+}
+
+pub(super) fn empty_secret(value: &Redacted<String>) -> bool {
+    SensitiveCx::with("validate the credential input", |cx| {
+        cx.expose(value).is_empty()
+    })
+}
+
+pub(super) fn vault_input(value: Redacted<String>) -> octoii_core::secrets::Redacted<String> {
+    SensitiveCx::with(
+        "transfer secure editor input into the authorized vault command",
+        |cx| cx.into_inner(value).into(),
+    )
 }
 
 fn credential(b: &mut BuildCx<'_>, app: App) -> El {
@@ -374,16 +435,7 @@ fn credential(b: &mut BuildCx<'_>, app: App) -> El {
         secret,
         status,
     } = form;
-    let value = b.binding(
-        move |r| {
-            r.with(secret, |value| {
-                SensitiveCx::with("populate Octara's secure editor", |cx| {
-                    cx.expose(value).clone()
-                })
-            })
-        },
-        move |w, value| w.set(secret, Redacted::new(value)),
-    );
+    let value = secure_binding(b, secret);
     col()
         .bg(ColorToken::Surface)
         .gap_4()
@@ -518,11 +570,7 @@ impl CredentialForm {
         let runtime = app.runtime(w);
         w.set(self.status, CredentialStatus::Saving);
         w.spawn_in(app.scope, "Save credential", move |task| async move {
-            let save = SensitiveCx::with(
-                "send the credential to the authorized runtime vault",
-                |cx| runtime.set_secret(&name, cx.into_inner(secret)),
-            );
-            let saved = save.await.is_ok();
+            let saved = runtime.set_secret(&name, vault_input(secret)).await.is_ok();
             task.write(move |w| {
                 if !self.active(w, app) {
                     return;

@@ -32,7 +32,26 @@ const SYSTEM_NAMESPACES: &[&str] = &[
     "execute",
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolPlacement {
+    Local,
+    /// Workspace I/O uses the executor supplied by the owning host. An unbound
+    /// thread uses its embedder's local permissions.
+    Workspace,
+}
+
+impl ToolPlacement {
+    pub fn selector(self, workspace: Option<&str>) -> crate::routing::DeviceSelector {
+        use crate::routing::DeviceSelector;
+        match (self, workspace) {
+            (Self::Workspace, Some(id)) => DeviceSelector::WorkspaceHost(id.into()),
+            _ => DeviceSelector::Local,
+        }
+    }
+}
+
 pub trait Tool {
+    fn placement(&self) -> ToolPlacement;
     fn declaration(&self) -> ToolDeclaration;
     fn effect(&self, arguments: &Value) -> Result<Effect, String>;
     fn access(&self) -> ToolAccess {
@@ -97,12 +116,17 @@ fn valid_segment(segment: &str) -> bool {
 pub struct RegisteredTool {
     declaration: ToolDeclaration,
     access: ToolAccess,
+    placement: ToolPlacement,
     tool: Rc<dyn Tool>,
 }
 
 impl RegisteredTool {
     pub fn declaration(&self) -> &ToolDeclaration {
         &self.declaration
+    }
+
+    pub fn placement(&self) -> ToolPlacement {
+        self.placement
     }
 
     pub fn access(&self) -> ToolAccess {
@@ -244,6 +268,7 @@ impl Registrar {
             Rc::new(RegisteredTool {
                 declaration,
                 access: tool.access(),
+                placement: tool.placement(),
                 tool,
             }),
         );
@@ -293,6 +318,11 @@ impl Registrar {
             .tools
             .get(name)
             .ok_or_else(|| format!("unknown tool {name}"))?;
+        if tool.placement.selector(input.workspace_id.as_deref()) != input.selector {
+            return Err(format!(
+                "{name} execution placement differs from its registration"
+            ));
+        }
         if !tool.access.admits(input.audience) {
             return Err(format!("{:?} cannot invoke {name}", input.audience));
         }
@@ -417,6 +447,10 @@ mod tests {
         effect: Effect,
     }
     impl Tool for Probe {
+        fn placement(&self) -> crate::extension::ToolPlacement {
+            crate::extension::ToolPlacement::Workspace
+        }
+
         fn declaration(&self) -> ToolDeclaration {
             ToolDeclaration {
                 name: self.path.into(),
@@ -586,6 +620,15 @@ mod tests {
         assert!(registrar.tool_for(&input).is_err());
         input.caller = ToolCaller::OctoiiNative;
         assert!(registrar.tool_for(&input).is_ok());
+        // A workspace tool keeps its declared route independently of its namespace.
+        let mut custom = Registrar::default();
+        custom.extension(Box::new(probe("probe.read"))).unwrap();
+        let mut routed = input.clone();
+        routed.call.name = "probe.read".into();
+        routed.workspace_id = Some("project".into());
+        assert!(custom.tool_for(&routed).is_err());
+        routed.selector = DeviceSelector::WorkspaceHost("project".into());
+        assert!(custom.tool_for(&routed).is_ok());
         input.mode = Mode::Plan;
         assert!(registrar.tool_for(&input).is_err());
     }

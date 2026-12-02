@@ -174,26 +174,11 @@ pub(crate) fn history<'a>(events: impl Iterator<Item = &'a ThreadEvent>) -> Vec<
             ThreadEvent::ThreadSignal(payload) => LlmMessage::Content(vec![InputContent::text(
                 format!("Message from another thread:\n{payload}"),
             )]),
-            ThreadEvent::PeerExchange {
-                direction,
-                peer_thread,
-                excerpt,
-                ..
-            } if matches!(
-                direction,
-                octoii_core::agent::PeerExchangeDirection::Received
-                    | octoii_core::agent::PeerExchangeDirection::MergedBack
-            ) =>
-            {
-                let label = match direction {
-                    octoii_core::agent::PeerExchangeDirection::MergedBack => {
-                        "Fork merged back output"
-                    }
-                    _ => "Message from peer thread",
+            ThreadEvent::PeerExchange { .. } => {
+                let Some(text) = event.peer_input() else {
+                    continue;
                 };
-                LlmMessage::Content(vec![InputContent::text(format!(
-                    "{label} ({peer_thread}):\n{excerpt}"
-                ))])
+                LlmMessage::Content(vec![InputContent::text(text)])
             }
             ThreadEvent::ChildSettled {
                 child_id,

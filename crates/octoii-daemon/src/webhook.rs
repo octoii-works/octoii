@@ -51,14 +51,14 @@ impl WebhookService {
         let secret = profile
             .secret("webhook")
             .await?
-            .filter(|record| record.value.len() >= 32)
+            .filter(|record| record.value.with(|value| value.len() >= 32))
             .ok_or(Error::InvalidService(
                 "set the webhook secret to at least 32 bytes",
             ))?;
         let listener = TcpListener::bind(address).await?;
         let (sender, receiver) = mpsc::channel(16);
         let state = WebhookState {
-            token: blake3::hash(secret.value.as_bytes()),
+            token: secret.value.with(|value| blake3::hash(value.as_bytes())),
             sender,
         };
         let router = Router::new()

@@ -23,10 +23,19 @@ use siphon_sandbox::{
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 pub use wire::{
-    ExecFrame, ExecTarget, MAX_PTY_DATA, MAX_TARGET_LEN, WorkspaceRequest, WorkspaceResponse,
+    ExecFrame, ExecTarget, MAX_PTY_DATA, MAX_TARGET_LEN, MAX_WORKSPACE_ID_LEN, WorkspaceRequest,
+    WorkspaceResponse,
 };
 
 pub const EXEC_ALPN: &[u8] = b"octoii/exec/v1";
+
+/// Bind the Siphon launch digest to the verified execution checkout.
+pub fn checkout_action_digest(generation: [u8; 32], action: [u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("octoii/exec/v1/checkout-action");
+    hash.update(&generation);
+    hash.update(&action);
+    *hash.finalize().as_bytes()
+}
 
 pub use crate::peer_sync::RosterAuthorizer;
 
@@ -120,6 +129,7 @@ struct Client {
     stream: FramedStream,
     id: u64,
     challenge: [u8; 32],
+    generation: [u8; 32],
 }
 
 /// An authenticated remote workspace that implements Siphon's Executor API.
@@ -132,6 +142,7 @@ pub struct RemoteExecutor {
     runtime: Handle,
     target: ExecTarget,
     signer: SigningKey,
+    generation: [u8; 32],
     client: Arc<Mutex<Option<Client>>>,
 }
 
@@ -166,10 +177,16 @@ impl RemoteExecutor {
                 runtime: Handle::current(),
                 target: identity,
                 signer,
+                generation: client.generation,
                 client: Arc::new(Mutex::new(Some(client))),
             })
         })
         .await
+    }
+
+    /// Host-attested checkout generation at admission of this executor.
+    pub fn checkout_generation(&self) -> [u8; 32] {
+        self.generation
     }
 
     async fn request(&self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
@@ -216,13 +233,18 @@ async fn open_stream(session: &Session, target: &ExecTarget) -> Result<Client> {
     let mut stream = framed(send, recv)?;
     stream.send(target.encode()?).await.map_err(frame_error)?;
     let response = into_response(read_response(&mut stream, HANDSHAKE_ID).await?)?;
-    let WorkspaceResponse::Ready(challenge) = response else {
+    let WorkspaceResponse::Ready {
+        challenge,
+        generation,
+    } = response
+    else {
         return expected(None);
     };
     Ok(Client {
         stream,
         id: HANDSHAKE_ID,
         challenge,
+        generation,
     })
 }
 
@@ -357,6 +379,7 @@ impl Executor for RemoteExecutor {
             .await?
         {
             WorkspaceResponse::File(bytes) => Ok(bytes),
+            WorkspaceResponse::FileMissing => Err(io::Error::from(io::ErrorKind::NotFound).into()),
             _ => expected(None),
         }
     }

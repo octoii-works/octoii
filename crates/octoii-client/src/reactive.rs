@@ -1,4 +1,7 @@
 //! Persistent scope projections and device-local UI focus.
+mod events;
+pub use events::{EventHistory, EventRange};
+
 use crate::{Error, Result};
 use bytes::Bytes;
 use octoii_core::index::{SearchIndex, SearchScope};
@@ -19,7 +22,7 @@ use octoii_core::{
         EVENTS, HANDOFF, INBOX, META, PROVIDER_HANDLE_CHAIN, STATE, ThreadMeta, WatchId,
         artifact_key, decode, view_key,
     },
-    secrets::{SECRETS, secret_key},
+    secrets::{SECRET_NAMES, secret_name_key},
     stream::AssistantItemId,
     view::{ArtifactManifest, DurableView},
 };
@@ -36,7 +39,22 @@ use tokio::sync::watch;
 pub(crate) const VIEWS: &[u8] = b"v/";
 pub(crate) const ARTIFACTS: &[u8] = b"a/";
 const RETAINED_HISTORY_TURNS: usize = 120;
-const RETAINED_HISTORY_EVENTS: usize = 768;
+const RETAINED_HISTORY_EVENTS: u64 = 768;
+pub(crate) const HISTORY_EVENT_BUDGET: u64 = 256;
+// Amortize list reconciliation by retiring a batch of rows at a time.
+pub(crate) const HISTORY_HIGH_WATER: u64 = RETAINED_HISTORY_EVENTS + HISTORY_EVENT_BUDGET;
+
+pub(crate) fn bookmark_bounds(anchor: u64, end: u64) -> (u64, u64) {
+    let first = anchor
+        .min(end)
+        .saturating_sub(HISTORY_EVENT_BUDGET / 2)
+        .min(end.saturating_sub(HISTORY_EVENT_BUDGET - 1))
+        .max(1);
+    (
+        first,
+        end.min(first.saturating_add(HISTORY_EVENT_BUDGET - 1)),
+    )
+}
 
 #[derive(Clone, Default)]
 pub struct CatalogProjection {
@@ -81,15 +99,17 @@ pub struct ThreadProjection {
     pub pending_inbox_messages: Arc<Vec<PendingInboxMessage>>,
     pub active_watches: Arc<BTreeMap<WatchId, WatchRecord>>,
     pub active_window_start: u64,
-    pub events: Arc<BTreeMap<u64, Arc<ThreadEvent>>>,
+    pub events: Arc<EventHistory>,
     /// Exclusive cursor for older history. None means the start of history is loaded.
     pub history_before: Option<u64>,
-    /// Advances when loaded events change anywhere other than their append-only tail.
+    /// Advances when the shared live tail changes outside its append-only end.
     pub history_revision: u64,
+    pub(crate) browsing: Arc<BTreeMap<WindowId, HistoryBrowse>>,
     pub views: Arc<BTreeMap<String, Arc<DurableView>>>,
     pub artifacts: Arc<BTreeMap<String, Arc<ArtifactManifest>>>,
     pub committed_watermark: u64,
     pub committed_generation: Option<u64>,
+    retained_turns: Arc<BTreeSet<u64>>,
     active_turn_id: Option<u64>,
     completed_turn: Option<u64>,
     message_inputs: Arc<MessageInputProjection>,
@@ -98,6 +118,30 @@ pub struct ThreadProjection {
 pub(crate) struct HistoryPage {
     pub(crate) before: Option<u64>,
     pub(crate) events: BTreeMap<u64, Arc<ThreadEvent>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HistoricalWindow {
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+    pub(crate) events: Arc<EventHistory>,
+}
+
+impl HistoricalWindow {
+    pub(crate) fn contains(&self, seq: u64) -> bool {
+        (self.first..=self.last).contains(&seq)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct HistoryBrowse {
+    pub(crate) anchor: u64,
+    pub(crate) range: Option<HistoricalWindow>,
+}
+
+pub(crate) struct HistoryReset {
+    pub(crate) tail: HistoryPage,
+    pub(crate) historical: BTreeMap<WindowId, HistoricalWindow>,
 }
 
 #[derive(Clone, Default)]
@@ -163,8 +207,61 @@ impl MessageInputProjection {
 pub struct Projection {
     pub catalog: Arc<CatalogProjection>,
     pub threads: BTreeMap<String, Arc<ThreadProjection>>,
-    pub foreground: Option<String>,
+    pub windows: BTreeMap<WindowId, WindowFocus>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct WindowId(u64);
+
+#[derive(Clone, Default)]
+pub struct WindowFocus {
+    pub thread: Option<String>,
     pub focused_views: BTreeMap<String, String>,
+}
+
+struct WindowSubscription {
+    closed: Arc<tokio::sync::Notify>,
+    id: WindowId,
+    updates: watch::Sender<Arc<Projection>>,
+}
+
+impl WindowSubscription {
+    fn new(
+        updates: &watch::Sender<Arc<Projection>>,
+        closed: Arc<tokio::sync::Notify>,
+    ) -> Arc<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            closed,
+            id: WindowId(NEXT.fetch_add(1, Ordering::Relaxed)),
+            updates: updates.clone(),
+        })
+    }
+}
+
+impl Drop for WindowSubscription {
+    fn drop(&mut self) {
+        let changed = self.updates.send_if_modified(|projection| {
+            let mut changed = projection.windows.contains_key(&self.id);
+            if changed {
+                Arc::make_mut(projection).windows.remove(&self.id);
+            }
+            let browsing: Vec<_> = projection
+                .threads
+                .iter()
+                .filter(|(_, thread)| thread.browsing.contains_key(&self.id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in browsing {
+                changed |= ReactiveStore::release_history(projection, self.id, &id);
+            }
+            changed
+        });
+        if changed {
+            self.closed.notify_one();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +273,7 @@ pub enum Source {
 
 #[derive(Clone)]
 pub struct ReactiveStore {
+    window: Arc<WindowSubscription>,
     catalog_index: Arc<Mutex<SearchIndex>>,
     updates: watch::Sender<Arc<Projection>>,
 }
@@ -184,6 +282,7 @@ impl Default for ReactiveStore {
     fn default() -> Self {
         let (updates, _) = watch::channel(Arc::default());
         Self {
+            window: WindowSubscription::new(&updates, Arc::default()),
             catalog_index: Arc::new(Mutex::new(catalog_index())),
             updates,
         }
@@ -191,6 +290,22 @@ impl Default for ReactiveStore {
 }
 
 impl ReactiveStore {
+    pub(crate) async fn window_closed(&self) {
+        self.window.closed.notified().await;
+    }
+
+    pub fn window_id(&self) -> WindowId {
+        self.window.id
+    }
+
+    pub(crate) fn for_window(&self) -> Self {
+        Self {
+            window: WindowSubscription::new(&self.updates, self.window.closed.clone()),
+            catalog_index: self.catalog_index.clone(),
+            updates: self.updates.clone(),
+        }
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<Arc<Projection>> {
         self.updates.subscribe()
     }
@@ -238,12 +353,16 @@ impl ReactiveStore {
 
     pub fn focus_thread(&self, thread: Option<String>) -> Result<()> {
         self.change(|projection| {
-            if projection.foreground == thread {
+            if projection.window(self.window.id).thread == thread {
                 return Ok(false);
             }
-            let previous = std::mem::replace(&mut Arc::make_mut(projection).foreground, thread);
+            let focus = Arc::make_mut(projection)
+                .windows
+                .entry(self.window.id)
+                .or_default();
+            let previous = std::mem::replace(&mut focus.thread, thread);
             if let Some(previous) = previous {
-                Self::trim_projected_history(projection, &previous);
+                Self::release_history(projection, self.window_id(), &previous);
             }
             Ok(true)
         })
@@ -251,10 +370,15 @@ impl ReactiveStore {
 
     pub fn focus_view(&self, thread: String, view: String) -> Result<()> {
         self.change(|projection| {
-            if projection.focused_views.get(&thread) == Some(&view) {
+            if projection.window(self.window.id).focused_views.get(&thread) == Some(&view) {
                 return Ok(false);
             }
-            Arc::make_mut(projection).focused_views.insert(thread, view);
+            Arc::make_mut(projection)
+                .windows
+                .entry(self.window.id)
+                .or_default()
+                .focused_views
+                .insert(thread, view);
             Ok(true)
         })
     }
@@ -262,10 +386,12 @@ impl ReactiveStore {
     /// Call after the facade has cancelled this thread's binding.
     pub(crate) fn remove_thread(&self, thread: &str) -> Result<()> {
         self.change(|projection| {
-            let foreground = projection.foreground.as_deref() == Some(thread);
-            if !foreground
+            if !projection.is_visible(thread)
                 && !projection.threads.contains_key(thread)
-                && !projection.focused_views.contains_key(thread)
+                && !projection
+                    .windows
+                    .values()
+                    .any(|focus| focus.focused_views.contains_key(thread))
             {
                 return Ok(false);
             }
@@ -286,7 +412,7 @@ impl ReactiveStore {
     }
 
     pub fn durable(&self, source: &Source, diffs: &[KeyDiff]) -> Result<()> {
-        self.project_durable(source, diffs, None, None)
+        self.project_durable(source, diffs, None, None, None)
     }
 
     pub(crate) fn reset_durable(
@@ -294,7 +420,8 @@ impl ReactiveStore {
         source: &Source,
         rows: BTreeMap<Bytes, Bytes>,
         proposals: Option<BTreeMap<Bytes, MessageInput>>,
-        history: Option<HistoryPage>,
+        history: Option<HistoryReset>,
+        retained_turns: Option<BTreeSet<u64>>,
     ) -> Result<()> {
         let projection = self.snapshot();
         let known_keys = match source {
@@ -303,7 +430,7 @@ impl ReactiveStore {
                 .catalog
                 .secret_names
                 .iter()
-                .map(|name| secret_key(name))
+                .map(|name| secret_name_key(name))
                 .collect(),
             Source::Thread(id) => projection
                 .threads
@@ -319,7 +446,7 @@ impl ReactiveStore {
             rows.into_iter()
                 .map(|(key, value)| KeyDiff::Put { key, value }),
         );
-        self.project_durable(source, &diffs, proposals, history)
+        self.project_durable(source, &diffs, proposals, history, retained_turns)
     }
 
     pub(crate) fn project_durable(
@@ -327,7 +454,8 @@ impl ReactiveStore {
         source: &Source,
         diffs: &[KeyDiff],
         proposals: Option<BTreeMap<Bytes, MessageInput>>,
-        history: Option<HistoryPage>,
+        history: Option<HistoryReset>,
+        retained_turns: Option<BTreeSet<u64>>,
     ) -> Result<()> {
         self.change(|projection| match source {
             Source::Catalog => {
@@ -365,7 +493,7 @@ impl ReactiveStore {
                 let mut names = projection.catalog.secret_names.clone();
                 for diff in diffs {
                     let (key, value) = split_diff(diff);
-                    let Some(name) = key.strip_prefix(SECRETS) else {
+                    let Some(name) = key.strip_prefix(SECRET_NAMES) else {
                         continue;
                     };
                     let name = str::from_utf8(name)
@@ -384,17 +512,18 @@ impl ReactiveStore {
             }
             Source::Thread(id) => {
                 let current = projection.threads.get(id);
-                let history_before = match &history {
-                    Some(page) => page.before,
-                    None => current.and_then(|thread| thread.history_before),
-                };
                 let mut records = thread_records(diffs)
                     .filter(|(key, _)| match key {
-                        ThreadKey::Event(seq) => history_before.is_none_or(|before| *seq >= before),
+                        ThreadKey::Event(seq) => {
+                            current.is_none_or(|thread| thread.projects_event(*seq))
+                        }
                         _ => true,
                     })
                     .peekable();
-                if history.is_none()
+                let retained_turns = retained_turns
+                    .filter(|turns| current.is_none_or(|t| *t.retained_turns != *turns));
+                if retained_turns.is_none()
+                    && history.is_none()
                     && records.peek().is_none()
                     && proposals.as_ref().is_none_or(|proposed| {
                         current.map_or(proposed.is_empty(), |thread| {
@@ -407,23 +536,41 @@ impl ReactiveStore {
 
                 let mut thread = current.cloned().unwrap_or_default();
                 let active = Arc::make_mut(&mut thread);
-                if let Some(page) = history {
-                    active.replace_history(page);
+                if let Some(turns) = retained_turns {
+                    active.retained_turns = Arc::new(turns);
+                }
+                if let Some(reset) = history {
+                    active.replace_history(reset.tail);
+                    if !active.browsing.is_empty() {
+                        let mut history = reset.historical;
+                        for (window, browse) in Arc::make_mut(&mut active.browsing) {
+                            browse.range = history.remove(window);
+                        }
+                    }
                 }
                 active.apply(records, proposals)?;
+                if active.tail_span() > HISTORY_HIGH_WATER {
+                    active.trim_tail();
+                }
                 Arc::make_mut(projection).threads.insert(id.clone(), thread);
                 Ok(true)
             }
         })
     }
 
-    pub(crate) fn prepend_history(&self, id: &str, before: u64, page: HistoryPage) {
+    pub(crate) fn prepend_history(
+        &self,
+        window: WindowId,
+        id: &str,
+        before: u64,
+        page: HistoryPage,
+    ) {
         self.updates.send_if_modified(|projection| {
-            if projection
-                .threads
-                .get(id)
-                .and_then(|thread| thread.history_before)
-                != Some(before)
+            if !projection.window_reads_thread(window, id)
+                || projection
+                    .threads
+                    .get(id)
+                    .is_none_or(|thread| !thread.can_prepend(window, before))
             {
                 return false;
             }
@@ -431,48 +578,102 @@ impl ReactiveStore {
                 Arc::make_mut(projection)
                     .threads
                     .get_mut(id)
-                    .expect("thread owns the history cursor"),
+                    .expect("loaded thread"),
             );
-            thread.history_before = page.before;
+            let last = thread.transcript_end(window);
+            let mut events = thread.transcript_events(window).clone();
             if !page.events.is_empty() {
-                for (&seq, event) in &page.events {
-                    thread.observe_live_commit(seq, event);
-                }
-                thread.history_revision += 1;
-                Arc::make_mut(&mut thread.events).extend(page.events);
+                Arc::make_mut(&mut events).extend(page.events);
             }
+            let browse =
+                Arc::make_mut(&mut thread.browsing)
+                    .entry(window)
+                    .or_insert(HistoryBrowse {
+                        anchor: before,
+                        range: None,
+                    });
+            browse.range = Some(HistoricalWindow {
+                first: page.before.unwrap_or(1),
+                last,
+                events,
+            });
             true
         });
     }
 
-    pub(crate) fn trim_history(&self, id: &str) {
-        self.updates
-            .send_if_modified(|projection| Self::trim_projected_history(projection, id));
+    pub(crate) fn show_history_window(
+        &self,
+        window: WindowId,
+        id: &str,
+        anchor: u64,
+        range: HistoricalWindow,
+    ) {
+        self.updates.send_if_modified(|projection| {
+            if !projection.window_reads_thread(window, id) {
+                return false;
+            }
+            let Some(thread) = Arc::make_mut(projection).threads.get_mut(id) else {
+                return false;
+            };
+            let thread = Arc::make_mut(thread);
+            let range = (range.first < thread.tail_start()).then_some(range);
+            Arc::make_mut(&mut thread.browsing).insert(window, HistoryBrowse { anchor, range });
+            true
+        });
     }
 
-    fn trim_projected_history(projection: &mut Arc<Projection>, id: &str) -> bool {
-        let Some(first) = projection
+    /// Keeps this window's reading position available if the hot tail rolls over.
+    pub fn browse_history(&self, id: &str, seq: u64) {
+        let window = self.window_id();
+        self.updates.send_if_modified(|projection| {
+            if !projection.window_reads_thread(window, id)
+                || projection.threads.get(id).is_none_or(|thread| {
+                    thread
+                        .browsing
+                        .get(&window)
+                        .is_some_and(|browse| browse.anchor == seq)
+                        || !thread.transcript_events(window).contains_key(&seq)
+                })
+            {
+                return false;
+            }
+            let thread = Arc::make_mut(
+                Arc::make_mut(projection)
+                    .threads
+                    .get_mut(id)
+                    .expect("loaded thread"),
+            );
+            Arc::make_mut(&mut thread.browsing)
+                .entry(window)
+                .or_insert(HistoryBrowse {
+                    anchor: seq,
+                    range: None,
+                })
+                .anchor = seq;
+            true
+        });
+    }
+
+    pub(crate) fn trim_history(&self, window: WindowId, id: &str) {
+        self.updates
+            .send_if_modified(|projection| Self::release_history(projection, window, id));
+    }
+
+    fn release_history(projection: &mut Arc<Projection>, window: WindowId, id: &str) -> bool {
+        if projection
             .threads
             .get(id)
-            .and_then(|thread| thread.history_trim_start())
-        else {
+            .is_none_or(|thread| !thread.browsing.contains_key(&window))
+        {
             return false;
-        };
+        }
         let thread = Arc::make_mut(
             Arc::make_mut(projection)
                 .threads
                 .get_mut(id)
-                .expect("thread owns the retained history"),
+                .expect("loaded thread"),
         );
-        thread.events = Arc::new(
-            thread
-                .events
-                .range(first..)
-                .map(|(&seq, event)| (seq, Arc::clone(event)))
-                .collect(),
-        );
-        thread.history_before = Some(first);
-        thread.history_revision += 1;
+        Arc::make_mut(&mut thread.browsing).remove(&window);
         true
     }
 
@@ -491,11 +692,34 @@ impl ReactiveStore {
 }
 
 impl Projection {
+    pub fn window(&self, id: WindowId) -> &WindowFocus {
+        static EMPTY: WindowFocus = WindowFocus {
+            thread: None,
+            focused_views: BTreeMap::new(),
+        };
+        self.windows.get(&id).unwrap_or(&EMPTY)
+    }
+
+    pub(crate) fn window_reads_thread(&self, window: WindowId, thread: &str) -> bool {
+        self.window(window)
+            .thread
+            .as_deref()
+            .is_none_or(|focused| focused == thread)
+    }
+
+    pub fn is_visible(&self, thread: &str) -> bool {
+        self.windows
+            .values()
+            .any(|focus| focus.thread.as_deref() == Some(thread))
+    }
+
     fn forget_thread(&mut self, thread: &str) {
         self.threads.remove(thread);
-        self.focused_views.remove(thread);
-        if self.foreground.as_deref() == Some(thread) {
-            self.foreground = None;
+        for focus in self.windows.values_mut() {
+            focus.focused_views.remove(thread);
+            if focus.thread.as_deref() == Some(thread) {
+                focus.thread = None;
+            }
         }
     }
 }
@@ -621,11 +845,18 @@ impl<'a> ThreadKey<'a> {
     }
 }
 
-pub(crate) fn thread_key_is_projected(key: &[u8], history_before: Option<u64>) -> bool {
+pub(crate) fn thread_key_is_projected(key: &[u8], thread: Option<&ThreadProjection>) -> bool {
     match ThreadKey::parse(key) {
-        Some(ThreadKey::Event(seq)) => seq >= history_before.unwrap_or(1),
+        Some(ThreadKey::Event(seq)) => thread.is_none_or(|thread| thread.projects_event(seq)),
         Some(_) => true,
         None => false,
+    }
+}
+
+pub(crate) fn event_sequence(key: &[u8]) -> Option<u64> {
+    match ThreadKey::parse(key)? {
+        ThreadKey::Event(seq) => Some(seq),
+        _ => None,
     }
 }
 
@@ -637,6 +868,108 @@ fn thread_records(diffs: &[KeyDiff]) -> impl Iterator<Item = (ThreadKey<'_>, Opt
 }
 
 impl ThreadProjection {
+    fn historical(&self, window: WindowId) -> Option<&HistoricalWindow> {
+        self.browsing.get(&window)?.range.as_ref()
+    }
+
+    /// Each reader displays its own bounded history range over the shared live tail.
+    pub fn transcript_events(&self, window: WindowId) -> &Arc<EventHistory> {
+        self.historical(window)
+            .map_or(&self.events, |range| &range.events)
+    }
+
+    pub fn transcript_before(&self, window: WindowId) -> Option<u64> {
+        match self.historical(window) {
+            Some(range) => (range.first > 1).then_some(range.first),
+            None => self.history_before,
+        }
+    }
+
+    pub fn transcript_after(&self, window: WindowId) -> Option<u64> {
+        let range = self.historical(window)?;
+        (range.last < self.tail_end()).then_some(range.last)
+    }
+
+    /// Historical ranges reconcile as snapshots. The shared tail supports append deltas.
+    pub fn transcript_append_revision(&self, window: WindowId) -> Option<u64> {
+        self.historical(window)
+            .is_none()
+            .then_some(self.history_revision)
+    }
+
+    pub(crate) fn can_prepend(&self, window: WindowId, before: u64) -> bool {
+        self.transcript_before(window) == Some(before)
+            && self.transcript_end(window).saturating_sub(before)
+                < HISTORY_HIGH_WATER - HISTORY_EVENT_BUDGET
+    }
+
+    fn transcript_end(&self, window: WindowId) -> u64 {
+        self.historical(window)
+            .map_or_else(|| self.tail_end(), |range| range.last)
+    }
+
+    fn projects_event(&self, seq: u64) -> bool {
+        self.history_before.is_none_or(|first| seq >= first)
+            || self
+                .browsing
+                .values()
+                .filter_map(|browse| browse.range.as_ref())
+                .any(|range| range.contains(seq))
+    }
+
+    fn tail_start(&self) -> u64 {
+        self.history_before.unwrap_or_else(|| {
+            self.events
+                .first_key_value()
+                .map_or(1, |(&seq, _)| seq.min(1))
+        })
+    }
+
+    fn tail_end(&self) -> u64 {
+        self.events.last_key_value().map_or(0, |(&seq, _)| seq)
+    }
+
+    fn tail_span(&self) -> u64 {
+        self.events.last_key_value().map_or(0, |(&last, _)| {
+            last.saturating_sub(self.tail_start()).saturating_add(1)
+        })
+    }
+
+    fn trim_tail(&mut self) {
+        let Some(first) = self.history_trim_start() else {
+            return;
+        };
+        let start = self.tail_start();
+        let end = self.tail_end();
+        if self
+            .browsing
+            .values()
+            .any(|browse| browse.range.is_none() && browse.anchor < first)
+        {
+            for browse in Arc::make_mut(&mut self.browsing)
+                .values_mut()
+                .filter(|browse| browse.range.is_none() && browse.anchor < first)
+            {
+                let (first, _) = bookmark_bounds(browse.anchor, end);
+                let first = first.max(start);
+                let last = end.min(first.saturating_add(HISTORY_EVENT_BUDGET - 1));
+                browse.range = Some(HistoricalWindow {
+                    first,
+                    last,
+                    events: Arc::new(
+                        self.events
+                            .range(first..=last)
+                            .map(|(&seq, event)| (seq, event.clone()))
+                            .collect(),
+                    ),
+                });
+            }
+        }
+        Arc::make_mut(&mut self.events).retain_from(first);
+        self.history_before = Some(first);
+        self.history_revision += 1;
+    }
+
     /// Identity of the active turn in the last verified thread state.
     pub fn active_turn_id(&self) -> Option<u64> {
         self.active_turn_id
@@ -647,6 +980,26 @@ impl ThreadProjection {
         // A Reason input can use the terminal event as the newest entry in its own history.
         let terminal = self.completed_turn.and_then(|seq| seq.checked_sub(1));
         self.committed_generation.max(terminal)
+    }
+
+    /// A turn checkpoint names its initiating event. Steers and subsequent tool steps
+    /// share the original checkpoint. The writer validates unloaded origins across archive tiers.
+    pub fn retry_turn_for_reply(&self, window: WindowId, sequence: u64) -> Option<u64> {
+        let events = self.transcript_events(window);
+        let ThreadEvent::AssistantTurn(reply) = events.get(&sequence)?.as_ref() else {
+            return None;
+        };
+        let origin = match reply.turn_id {
+            Some(id) if id < sequence && self.retained_turns.contains(&id) => id,
+            Some(_) => return None,
+            // Older responses omit the initiating ID. Every turn begins with a checkpoint.
+            None => *self.retained_turns.range(..sequence).next_back()?,
+        };
+        events
+            .get(&origin)
+            .or_else(|| self.events.get(&origin))
+            .is_none_or(|event| matches!(event.as_ref(), ThreadEvent::UserMessage { .. }))
+            .then_some(origin)
     }
 
     /// Resolves an assistant item to its event in the loaded history window.
@@ -693,18 +1046,16 @@ impl ThreadProjection {
             .map(identity)
             .ne(history.events.iter().map(identity))
         {
-            self.events = Arc::new(history.events);
+            self.events = Arc::new(history.events.into_iter().collect());
         }
     }
 
     fn history_trim_start(&self) -> Option<u64> {
+        let (&last, _) = self.events.last_key_value()?;
+        let floor = last.saturating_sub(RETAINED_HISTORY_EVENTS - 1);
         let mut turns = 0;
         let mut turn_start = None;
-        let mut previous = None;
-        for (index, (&seq, event)) in self.events.iter().rev().enumerate() {
-            if index == RETAINED_HISTORY_EVENTS {
-                return turn_start.or(previous);
-            }
+        for (&seq, event) in self.events.range(floor..).rev() {
             if matches!(event.as_ref(), ThreadEvent::UserMessage { .. }) {
                 turns += 1;
                 if turns == RETAINED_HISTORY_TURNS {
@@ -713,9 +1064,8 @@ impl ThreadProjection {
                     return turn_start;
                 }
             }
-            previous = Some(seq);
         }
-        None
+        (floor > self.tail_start()).then_some(turn_start.unwrap_or(floor))
     }
 
     fn observe_live_commit(&mut self, seq: u64, event: &ThreadEvent) {
@@ -802,11 +1152,37 @@ impl ThreadProjection {
                     }
                 }
                 ThreadKey::Event(seq) => {
-                    if let Some(value) = value {
-                        self.insert_event(seq, Arc::new(decode(value)?));
-                    } else if self.events.contains_key(&seq) {
-                        Arc::make_mut(&mut self.events).remove(&seq);
-                        self.history_revision += 1;
+                    let event = value.map(decode::<ThreadEvent>).transpose()?.map(Arc::new);
+                    let contains = |browse: &HistoryBrowse| {
+                        browse
+                            .range
+                            .as_ref()
+                            .is_some_and(|range| range.contains(seq))
+                    };
+                    if self.browsing.values().any(contains) {
+                        for browse in Arc::make_mut(&mut self.browsing)
+                            .values_mut()
+                            .filter(|browse| contains(browse))
+                        {
+                            let range = browse.range.as_mut().expect("loaded historical interval");
+                            match &event {
+                                Some(event) => {
+                                    Arc::make_mut(&mut range.events).insert(seq, event.clone())
+                                }
+                                None if range.events.contains_key(&seq) => {
+                                    Arc::make_mut(&mut range.events).remove(&seq)
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if self.history_before.is_none_or(|first| seq >= first) {
+                        if let Some(event) = event {
+                            self.insert_event(seq, event);
+                        } else if self.events.contains_key(&seq) {
+                            Arc::make_mut(&mut self.events).remove(&seq);
+                            self.history_revision += 1;
+                        }
                     }
                 }
                 ThreadKey::View(id) => {
@@ -876,10 +1252,10 @@ mod tests {
 
     #[test]
     fn secret_names_follow_the_secrets_scope() {
-        use octoii_core::secrets::secret_key;
+        use octoii_core::secrets::secret_name_key;
 
         let store = ReactiveStore::default();
-        let key = secret_key("provider");
+        let key = secret_name_key("provider");
         let diff = put(key.clone(), &"first value");
         store
             .durable(&Source::Catalog, std::slice::from_ref(&diff))
@@ -939,6 +1315,7 @@ mod tests {
                     .into(),
                 ),
                 None,
+                None,
             )
             .unwrap();
         let queued = Arc::clone(&store.snapshot().threads["thread"].queued_messages);
@@ -951,6 +1328,7 @@ mod tests {
                 &source,
                 &[KeyDiff::Delete { key: add }, put(STATE, &state)],
                 Some(BTreeMap::new()),
+                None,
                 None,
             )
             .unwrap();
@@ -990,19 +1368,19 @@ mod tests {
         assert_eq!(key.as_ref(), &[11; 16]);
         let proposals = BTreeMap::from([(key.clone(), input)]);
         store
-            .project_durable(&source, &[], Some(proposals.clone()), None)
+            .project_durable(&source, &[], Some(proposals.clone()), None, None)
             .unwrap();
         let pending = Arc::clone(&store.snapshot().threads["thread"].pending_inbox_messages);
         assert_eq!(pending.as_slice(), [PendingInboxMessage { key, message }]);
         store
-            .project_durable(&source, &[], Some(proposals), None)
+            .project_durable(&source, &[], Some(proposals), None, None)
             .unwrap();
         assert!(Arc::ptr_eq(
             &pending,
             &store.snapshot().threads["thread"].pending_inbox_messages
         ));
         store
-            .project_durable(&source, &[], Some(BTreeMap::new()), None)
+            .project_durable(&source, &[], Some(BTreeMap::new()), None, None)
             .unwrap();
         assert!(
             store.snapshot().threads["thread"]
@@ -1024,6 +1402,46 @@ mod tests {
             .durable(&source, &[KeyDiff::Delete { key: event_key(2) }, event(5)])
             .unwrap();
         assert_eq!(store.snapshot().threads["thread"].history_revision, 2);
+    }
+
+    #[test]
+    fn retry_uses_the_retained_turn_and_rejects_known_automation_origins() {
+        let user = || {
+            Arc::new(ThreadEvent::UserMessage {
+                parts: vec![],
+                active_view: None,
+                sender_device: DeviceId([0; 32]),
+            })
+        };
+        let reply = |turn_id| {
+            Arc::new(ThreadEvent::AssistantTurn(LlmResponse {
+                turn_id,
+                ..Default::default()
+            }))
+        };
+        let projection = ThreadProjection {
+            retained_turns: Arc::new(BTreeSet::from([1, 8])),
+            events: Arc::new(
+                [
+                    (4, user()), // A steer in the turn whose initiating event was evicted.
+                    (5, reply(Some(1))),
+                    (6, reply(None)),
+                    (7, reply(Some(4))), // No retained checkpoint.
+                    (8, Arc::new(ThreadEvent::ThreadSignal(false.into()))),
+                    (9, reply(Some(8))),
+                    (10, reply(None)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let window = ReactiveStore::default().window_id();
+        assert_eq!(projection.retry_turn_for_reply(window, 5), Some(1));
+        assert_eq!(projection.retry_turn_for_reply(window, 6), Some(1));
+        assert_eq!(projection.retry_turn_for_reply(window, 7), None);
+        assert_eq!(projection.retry_turn_for_reply(window, 9), None);
+        assert_eq!(projection.retry_turn_for_reply(window, 10), None);
     }
 
     #[test]
@@ -1053,10 +1471,14 @@ mod tests {
                 &source,
                 rows.into(),
                 None,
-                Some(HistoryPage {
-                    before: Some(5),
-                    events: [(5, Arc::clone(&event))].into(),
+                Some(HistoryReset {
+                    historical: BTreeMap::new(),
+                    tail: HistoryPage {
+                        before: Some(5),
+                        events: [(5, Arc::clone(&event))].into(),
+                    },
                 }),
+                None,
             )
             .unwrap();
         store.focus_thread(Some("thread".into())).unwrap();
@@ -1067,10 +1489,14 @@ mod tests {
                 &source,
                 BTreeMap::new(),
                 None,
-                Some(HistoryPage {
-                    before: Some(5),
-                    events: [(5, Arc::clone(&event))].into(),
+                Some(HistoryReset {
+                    historical: BTreeMap::new(),
+                    tail: HistoryPage {
+                        before: Some(5),
+                        events: [(5, Arc::clone(&event))].into(),
+                    },
                 }),
+                None,
             )
             .unwrap();
         let projection = store.snapshot();
@@ -1079,8 +1505,14 @@ mod tests {
         assert!(thread.views.is_empty());
         assert!(Arc::ptr_eq(&thread.events[&5], &event));
         assert_eq!(thread.history_revision, 0);
-        assert_eq!(projection.foreground.as_deref(), Some("thread"));
-        assert_eq!(projection.focused_views["thread"], "plan");
+        assert_eq!(
+            projection.window(store.window_id()).thread.as_deref(),
+            Some("thread")
+        );
+        assert_eq!(
+            projection.window(store.window_id()).focused_views["thread"],
+            "plan"
+        );
     }
 
     #[test]
@@ -1093,8 +1525,19 @@ mod tests {
             events: [(4, event(4.into()))].into(),
         };
         store
-            .project_durable(&source, &[], None, Some(start))
+            .project_durable(
+                &source,
+                &[],
+                None,
+                Some(HistoryReset {
+                    tail: start,
+                    historical: BTreeMap::new(),
+                }),
+                None,
+            )
             .unwrap();
+        store.focus_thread(Some("thread".into())).unwrap();
+        let window = store.window_id();
         let initial = store.snapshot();
         store
             .durable(
@@ -1111,6 +1554,7 @@ mod tests {
         assert!(Arc::ptr_eq(&initial, &store.snapshot()));
 
         store.prepend_history(
+            window,
             "thread",
             4,
             HistoryPage {
@@ -1119,19 +1563,27 @@ mod tests {
             },
         );
         let loaded = store.snapshot();
-        assert_eq!(loaded.threads["thread"].history_before, Some(2));
-        assert_eq!(loaded.threads["thread"].history_revision, 1);
+        assert_eq!(loaded.threads["thread"].transcript_before(window), Some(2));
+        assert_eq!(
+            loaded.threads["thread"].transcript_append_revision(window),
+            None
+        );
         assert!(Arc::ptr_eq(
             &initial.threads["thread"].events[&4],
-            &loaded.threads["thread"].events[&4]
+            &loaded.threads["thread"].transcript_events(window)[&4]
         ));
         store
             .durable(&source, &[KeyDiff::Delete { key: event_key(3) }])
             .unwrap();
-        assert_eq!(store.snapshot().threads["thread"].history_revision, 2);
+        assert!(
+            !store.snapshot().threads["thread"]
+                .transcript_events(window)
+                .contains_key(&3)
+        );
 
         store.remove_thread("thread").unwrap();
         store.prepend_history(
+            window,
             "thread",
             2,
             HistoryPage {
@@ -1146,23 +1598,213 @@ mod tests {
     fn trim_caps_tool_heavy_history_and_keeps_existing_event_identity() {
         let store = ReactiveStore::default();
         let source = Source::Thread("thread".into());
-        let entries = (0..1_000)
-            .map(|seq| put(event_key(seq), &ThreadEvent::ThreadSignal(seq.into())))
-            .collect::<Vec<_>>();
-        store.durable(&source, &entries).unwrap();
+        let event = |seq| put(event_key(seq), &ThreadEvent::ThreadSignal(seq.into()));
+        store
+            .durable(
+                &source,
+                &(1..=HISTORY_HIGH_WATER).map(event).collect::<Vec<_>>(),
+            )
+            .unwrap();
         let full = store.snapshot();
-        store.trim_history("thread");
+        store
+            .durable(&source, &[event(HISTORY_HIGH_WATER + 1)])
+            .unwrap();
         let trimmed = store.snapshot();
         let thread = &trimmed.threads["thread"];
-        assert_eq!(thread.events.len(), RETAINED_HISTORY_EVENTS);
-        assert_eq!(thread.history_before, Some(232));
+        assert_eq!(thread.events.len() as u64, RETAINED_HISTORY_EVENTS);
+        assert_eq!(
+            thread.history_before,
+            Some(HISTORY_HIGH_WATER + 2 - RETAINED_HISTORY_EVENTS)
+        );
         assert_eq!(thread.history_revision, 1);
         assert!(Arc::ptr_eq(
             &full.threads["thread"].events[&999],
             &thread.events[&999]
         ));
-        store.trim_history("thread");
-        assert!(Arc::ptr_eq(&trimmed, &store.snapshot()));
+    }
+
+    #[test]
+    fn repeated_appends_bound_the_tail_and_leave_the_reading_window_unchanged() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        store.focus_thread(Some("thread".into())).unwrap();
+        let window = store.window_id();
+        let event = |seq| put(event_key(seq), &ThreadEvent::ThreadSignal(seq.into()));
+        store
+            .durable(&source, &(1..=900).map(event).collect::<Vec<_>>())
+            .unwrap();
+        store.browse_history("thread", 145);
+        let initial = store.snapshot();
+        for seq in 901..=HISTORY_HIGH_WATER + 1 {
+            store.durable(&source, &[event(seq)]).unwrap();
+        }
+        let reading = store.snapshot();
+        let thread = &reading.threads["thread"];
+        assert_eq!(thread.events.len() as u64, RETAINED_HISTORY_EVENTS);
+        assert_eq!(thread.transcript_before(window), Some(17));
+        assert_eq!(thread.transcript_after(window), Some(272));
+        assert!(Arc::ptr_eq(
+            &thread.transcript_events(window)[&145],
+            &initial.threads["thread"].events[&145]
+        ));
+
+        let revision = thread.transcript_append_revision(window);
+        for seq in HISTORY_HIGH_WATER + 2..=4 * HISTORY_HIGH_WATER {
+            store.durable(&source, &[event(seq)]).unwrap();
+            let next = store.snapshot();
+            let thread = &next.threads["thread"];
+            assert_eq!(thread.events.last_key_value().unwrap().0, &seq);
+            assert!(thread.tail_span() <= HISTORY_HIGH_WATER);
+            assert!(Arc::ptr_eq(
+                thread.transcript_events(window),
+                reading.threads["thread"].transcript_events(window)
+            ));
+            assert_eq!(thread.transcript_append_revision(window), revision);
+        }
+        assert_eq!(initial.threads["thread"].events.len(), 900);
+
+        let before = store.snapshot();
+        let original = &before.threads["thread"];
+        store
+            .durable(
+                &source,
+                &[
+                    put(event_key(145), &ThreadEvent::ThreadSignal("updated".into())),
+                    KeyDiff::Delete {
+                        key: event_key(146),
+                    },
+                    event(500),
+                ],
+            )
+            .unwrap();
+        let after = store.snapshot();
+        let thread = &after.threads["thread"];
+        assert_eq!(thread.history_revision, original.history_revision);
+        assert!(Arc::ptr_eq(&thread.events, &original.events));
+        assert!(
+            matches!(thread.transcript_events(window)[&145].as_ref(), ThreadEvent::ThreadSignal(value) if value == "updated")
+        );
+        assert!(!thread.transcript_events(window).contains_key(&146));
+
+        store.trim_history(window, "thread");
+        let latest = store.snapshot();
+        let thread = &latest.threads["thread"];
+        assert_eq!(thread.transcript_after(window), None);
+        assert!(thread.tail_span() <= HISTORY_HIGH_WATER);
+        assert!(Arc::ptr_eq(
+            thread.transcript_events(window),
+            &thread.events
+        ));
+    }
+
+    #[test]
+    fn seeking_shifts_the_reading_window_and_rejoins_the_tail_without_duplication() {
+        let store = ReactiveStore::default();
+        let source = Source::Thread("thread".into());
+        store.focus_thread(Some("thread".into())).unwrap();
+        let window = store.window_id();
+        let event = |seq: u64| Arc::new(ThreadEvent::ThreadSignal(seq.into()));
+        let page = |first, last| (first..=last).map(|seq| (seq, event(seq)));
+        store
+            .project_durable(
+                &source,
+                &[],
+                None,
+                Some(HistoryReset {
+                    tail: HistoryPage {
+                        before: Some(1025),
+                        events: page(1025, 2048).collect(),
+                    },
+                    historical: BTreeMap::new(),
+                }),
+                None,
+            )
+            .unwrap();
+        let initial = store.snapshot();
+        let shift = |anchor, range: (u64, u64)| {
+            let (first, last) = bookmark_bounds(anchor, 2048);
+            assert_eq!((first, last), range);
+            let previous = store.snapshot();
+            let old = previous.threads["thread"].transcript_events(window);
+            store.show_history_window(
+                window,
+                "thread",
+                anchor,
+                HistoricalWindow {
+                    first,
+                    last,
+                    events: Arc::new(
+                        page(first, last)
+                            .map(|(seq, fresh)| (seq, old.get(&seq).cloned().unwrap_or(fresh)))
+                            .collect(),
+                    ),
+                },
+            );
+            store.snapshot()
+        };
+
+        let second = store.for_window();
+        second.focus_thread(Some("thread".into())).unwrap();
+        let second_window = second.window_id();
+        store.show_history_window(
+            second_window,
+            "thread",
+            800,
+            HistoricalWindow {
+                first: 672,
+                last: 927,
+                events: Arc::new(page(672, 927).collect()),
+            },
+        );
+        let independent = second.snapshot().threads["thread"]
+            .transcript_events(second_window)
+            .clone();
+
+        let deep = shift(500, (372, 627));
+        let earlier = shift(371, (243, 498));
+        let revised = &earlier.threads["thread"];
+        assert_eq!(revised.transcript_before(window), Some(243));
+        assert_eq!(revised.transcript_after(window), Some(498));
+        assert!(Arc::ptr_eq(
+            &revised.transcript_events(window)[&372],
+            &deep.threads["thread"].transcript_events(window)[&372]
+        ));
+        assert!(Arc::ptr_eq(
+            &revised.events,
+            &initial.threads["thread"].events
+        ));
+
+        assert_eq!(
+            shift(499, (371, 626)).threads["thread"].transcript_after(window),
+            Some(626)
+        );
+        // The overlap alone does not justify expanding a full tail past its limit.
+        assert_eq!(
+            shift(1100, (972, 1227)).threads["thread"].transcript_after(window),
+            Some(1227)
+        );
+        let rejoined = shift(1228, (1100, 1355));
+        let thread = &rejoined.threads["thread"];
+        assert_eq!(thread.transcript_after(window), None);
+        assert_eq!(thread.transcript_before(window), Some(1025));
+        assert!(Arc::ptr_eq(
+            &thread.events,
+            &initial.threads["thread"].events
+        ));
+        store.trim_history(window, "thread");
+        store.focus_thread(Some("other".into())).unwrap();
+        let still_reading = store.snapshot();
+        let thread = &still_reading.threads["thread"];
+        assert!(Arc::ptr_eq(
+            thread.transcript_events(second_window),
+            &independent
+        ));
+        assert!(Arc::ptr_eq(
+            thread.transcript_events(window),
+            &thread.events
+        ));
+        drop(second);
+        assert!(store.snapshot().threads["thread"].browsing.is_empty());
     }
 
     #[test]
@@ -1360,11 +2002,38 @@ mod tests {
         mac.durable(&Source::Thread("b".into()), &diffs).unwrap();
         phone.durable(&Source::Thread("b".into()), &diffs).unwrap();
         let state = mac.snapshot();
-        assert_eq!(state.foreground.as_deref(), Some("a"));
-        assert_eq!(state.focused_views["a"], "local");
+        assert_eq!(state.window(mac.window_id()).thread.as_deref(), Some("a"));
+        assert_eq!(state.window(mac.window_id()).focused_views["a"], "local");
         assert_eq!(state.threads["b"].events.len(), 1);
-        assert_eq!(phone.snapshot().foreground.as_deref(), Some("b"));
+        assert_eq!(
+            phone.snapshot().window(phone.window_id()).thread.as_deref(),
+            Some("b")
+        );
     }
+    #[test]
+    fn independent_windows_pin_threads_until_the_last_viewer_leaves() {
+        let first = ReactiveStore::default();
+        let second = first.for_window();
+        first.focus_thread(Some("a".into())).unwrap();
+        second.focus_thread(Some("a".into())).unwrap();
+        first.focus_view("a".into(), "files".into()).unwrap();
+        second.focus_view("a".into(), "changes".into()).unwrap();
+        first.focus_thread(Some("b".into())).unwrap();
+        let snapshot = first.snapshot();
+        assert!(snapshot.is_visible("a") && snapshot.is_visible("b"));
+        assert_eq!(
+            snapshot.window(first.window_id()).focused_views["a"],
+            "files"
+        );
+        assert_eq!(
+            snapshot.window(second.window_id()).focused_views["a"],
+            "changes"
+        );
+        drop(second);
+        assert!(!first.snapshot().is_visible("a"));
+        assert!(first.snapshot().is_visible("b"));
+    }
+
     #[test]
     fn catalog_search_tracks_diffs() {
         use octoii_core::catalog::{ThreadStatus, ThreadSummary, thread_key};

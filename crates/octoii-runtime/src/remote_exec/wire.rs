@@ -14,7 +14,7 @@ pub const MAX_PTY_DATA: usize = 64 * 1024;
 pub const MAX_WORKSPACE_ID_LEN: usize = 128;
 const MAX_THREAD_ID_LEN: usize = 128;
 pub const MAX_TARGET_LEN: usize = 1 + 16 + 2 + MAX_WORKSPACE_ID_LEN + 2 + MAX_THREAD_ID_LEN + 1;
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecTarget {
@@ -225,7 +225,10 @@ pub enum WorkspaceRequest {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceResponse {
-    Ready([u8; 32]),
+    Ready {
+        challenge: [u8; 32],
+        generation: [u8; 32],
+    },
     Ack,
     File(Bytes),
     Paths(#[serde(with = "paths")] Vec<PathBuf>),
@@ -237,6 +240,7 @@ pub enum WorkspaceResponse {
     Exit(#[serde(with = "Exit")] ProcessExit),
     Managed(Bytes),
     Error(#[serde(with = "WireError")] RemoteError),
+    FileMissing,
 }
 
 #[derive(Serialize, Deserialize)]

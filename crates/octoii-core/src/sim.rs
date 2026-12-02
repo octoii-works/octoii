@@ -22,7 +22,8 @@ mod tests {
     use siphon_db::{BlobStore, InlineWorkPool, KeyRange, Scope, ScopeConfig, ScopeSnapshot};
     use siphon_durable::{
         Clock, DurableEngine, DurableError, DurableLimits, EffectId, EffectRunner, EffectTicket,
-        ReadScopeCx, Step, TurnCx, commit_turn, drain_detached_inbox,
+        ReadScopeCx, RoutedSignal, SignalId, SignalRouter, Step, TurnCx, commit_turn,
+        drain_detached_inbox,
     };
     use siphon_store::{
         AuthorizedRefStore, ChunkPin, ChunkStore, CipherSuite, Codec, DeviceId, DeviceRoster,
@@ -75,6 +76,16 @@ mod tests {
     type Authority = Arc<AuthorizedRefStore<Storage, Verifier>>;
     type Session = SyncSession<Verifier, Membership>;
 
+    #[derive(Default)]
+    struct Outbox(RefCell<Vec<RoutedSignal>>);
+
+    impl SignalRouter for Outbox {
+        async fn send(&self, signal: RoutedSignal) -> siphon_durable::Result<()> {
+            self.0.borrow_mut().push(signal);
+            Ok(())
+        }
+    }
+
     #[derive(Clone)]
     struct SimClock(Rc<Cell<u64>>);
 
@@ -104,9 +115,13 @@ mod tests {
 
     impl SimCluster {
         fn new() -> Self {
+            Self::for_scope(SCOPE)
+        }
+
+        fn for_scope(scope_id: ScopeId) -> Self {
             let authority = SigningKey::from_bytes(&[1; 32]);
             let signers = [MAC_SIGNER, IPHONE_SIGNER, VPS_SIGNER].map(signing_key);
-            let mut roster = DeviceRoster::new(SCOPE, 0, 0, ScopeKeyMode::Derived);
+            let mut roster = DeviceRoster::new(scope_id, 0, 0, ScopeKeyMode::Derived);
             for (index, signer) in signers.iter().enumerate() {
                 let mut permissions =
                     std::collections::BTreeSet::from([Permission::Read, Permission::Write]);
@@ -131,7 +146,7 @@ mod tests {
             membership.install_roster(roster).unwrap();
             let verifier = Arc::new(verifier);
             let membership = Arc::new(membership);
-            let mut config = ScopeConfig::new(SCOPE);
+            let mut config = ScopeConfig::new(scope_id);
             config.auth_ref = Some(roster_id);
 
             let relay = Self::store();
@@ -443,6 +458,7 @@ mod tests {
     }
 
     struct ScriptedRunner {
+        scope: ScopeId,
         provider: MockLlmProvider,
         output: ToolEffectOutput,
         trace: Rc<RefCell<Vec<String>>>,
@@ -456,6 +472,7 @@ mod tests {
             trace: &Rc<RefCell<Vec<String>>>,
         ) -> Self {
             Self {
+                scope: SCOPE,
                 provider: MockLlmProvider::new([Ok(reply)]),
                 output,
                 trace: trace.clone(),
@@ -472,7 +489,7 @@ mod tests {
             kind: Bytes,
             payload: Bytes,
         ) -> Result<Bytes, Bytes> {
-            assert_eq!(scope, SCOPE);
+            assert_eq!(scope, self.scope);
             self.trace
                 .borrow_mut()
                 .push(String::from_utf8(kind.to_vec()).unwrap());
@@ -497,7 +514,7 @@ mod tests {
                     Ok(encode(&reply).unwrap())
                 }
                 b"tool.write" => pending().await,
-                b"tool.publish" | b"tool.watch" => {
+                b"tool.publish" | b"tool.watch" | b"tool.thread.send" => {
                     let effect: ToolEffectInput = decode(&payload).unwrap();
                     assert_eq!(effect.selector, DeviceSelector::Local);
                     Ok(encode(&self.output).unwrap())
@@ -577,6 +594,34 @@ mod tests {
         decode(value.as_ref()).unwrap()
     }
 
+    async fn seed_settlement_state(cluster: &SimCluster, state: &serde_json::Value) {
+        let scope = &cluster.mac_executor;
+        let mut tx = scope.begin().await.unwrap();
+        tx.put(STATE, encode(state).unwrap()).unwrap();
+        scope
+            .commit(tx, cluster.at(1001), Durability::FullSync)
+            .await
+            .unwrap();
+    }
+
+    fn legacy_settlement_watch(target: ScopeId, after_turn: Option<u64>) -> serde_json::Value {
+        let mut state = serde_json::to_value(AgentState::default()).unwrap();
+        let mut watch = serde_json::to_value(WatchRecord::automation(
+            "legacy".into(),
+            WatchTrigger::ThreadSettled { target, after_turn },
+            "Peer reports".into(),
+            "Collect the peer's output".into(),
+        ))
+        .unwrap();
+        watch
+            .as_object_mut()
+            .unwrap()
+            .remove("subscription_generation");
+        state["active_watches"]["legacy"] = watch;
+        state.as_object_mut().unwrap().remove("next_subscription");
+        state
+    }
+
     async fn event_cursor(scope: &Replica<Authority>) -> u64 {
         let base = scope.begin().await.unwrap();
         ReadScopeCx::new(scope, &base).event_cursor().await.unwrap()
@@ -598,7 +643,6 @@ mod tests {
     #[tokio::test]
     async fn queued_thread_dispatch_rechecks_live_target_mode_under_the_lease() {
         use crate::agent::{THREAD_SIGNAL_TOPIC, ThreadSignal};
-        use siphon_durable::{RoutedSignal, SignalId};
 
         let cluster = SimCluster::new();
         cluster.initialize(Mode::Default).await;
@@ -628,6 +672,8 @@ mod tests {
                 artifacts: Vec::new(),
                 action: Default::default(),
                 kind: Default::default(),
+                merge_source: None,
+                settlement_request: None,
             })
             .unwrap(),
         };
@@ -664,6 +710,459 @@ mod tests {
                 ..
             } if excerpt == "queued before a mode change"
         ));
+    }
+
+    #[tokio::test]
+    async fn settlement_rechecks_late_subscriptions_and_survives_target_lease_handoff() {
+        use crate::agent::{
+            ChildSettlement, SettlementInterest, THREAD_SIGNAL_TOPIC, ThreadSignal,
+        };
+        let caller_id = ScopeId([26; 16]);
+        let caller = SimCluster::for_scope(caller_id);
+        let target = SimCluster::new();
+        caller.initialize(Mode::Default).await;
+        target.initialize(Mode::Default).await;
+        let trace = Rc::default();
+        let response =
+            || ScriptedRunner::new(LlmResponse::default(), ToolEffectOutput::default(), &trace);
+        let caller_runner = ScriptedRunner {
+            scope: caller_id,
+            ..response()
+        };
+        let target_runner = response();
+        let caller_scope = &caller.mac_executor;
+        let target_scope = &target.mac_executor;
+        let mut subscriber = DurableEngine::new(
+            caller_scope,
+            AgentMachine::new(caller_id, caller.clock.clone(), BTreeMap::new()),
+            caller.clock.clone(),
+            &caller_runner,
+            LEASE_MS,
+        );
+        let mut worker = DurableEngine::new(
+            target_scope,
+            machine(target.clock.clone()),
+            target.clock.clone(),
+            &target_runner,
+            LEASE_MS,
+        );
+        subscriber.acquire().await.unwrap();
+        worker.acquire().await.unwrap();
+
+        let watch = |id: &str, after_turn| {
+            InboxItem::Watch(WatchControl::Update(WatchDirective::Register(
+                WatchRecord::new(
+                    id.into(),
+                    WatchTrigger::ThreadSettled {
+                        target: SCOPE,
+                        after_turn,
+                    },
+                    "Resume on settlement".into(),
+                ),
+            )))
+        };
+        // The zero-timeout watch is committed while its subscription remains in flight.
+        submit_inbox(caller_scope, caller.at(1001), &watch("late", None))
+            .await
+            .unwrap();
+        drain_inbox(caller_scope, &mut subscriber, &caller.clock)
+            .await
+            .unwrap();
+        assert_eq!(subscriber.step().await.unwrap(), Step::Signal);
+        let signals = Outbox::default();
+        assert_eq!(subscriber.flush_signals(&signals).await.unwrap(), 1);
+        let delayed = signals.0.borrow_mut().pop().unwrap();
+
+        let message = |id, settlement_request| RoutedSignal {
+            id: SignalId([id; 16]),
+            target: SCOPE,
+            topic: Bytes::from_static(THREAD_SIGNAL_TOPIC),
+            payload: encode(&ThreadSignal {
+                sender: caller_id,
+                caller_mode: Mode::Default,
+                text: "work".into(),
+                handoff: None,
+                artifacts: Vec::new(),
+                action: Default::default(),
+                kind: Default::default(),
+                merge_source: None,
+                settlement_request,
+            })
+            .unwrap(),
+        };
+        worker.accept_signal(message(20, None)).await.unwrap();
+        assert_eq!(worker.step().await.unwrap(), Step::Signal);
+        assert_eq!(worker.step().await.unwrap(), Step::Effect);
+        let first = read_record::<AgentState>(target_scope, STATE)
+            .await
+            .settled_turn()
+            .unwrap();
+        assert_eq!(worker.flush_signals(&signals).await.unwrap(), 0);
+        worker.accept_signal(delayed).await.unwrap();
+        assert_eq!(worker.step().await.unwrap(), Step::Signal);
+        assert_eq!(worker.flush_signals(&signals).await.unwrap(), 1);
+        let reply = signals.0.borrow_mut().pop().unwrap();
+        let done: ChildSettlement = decode(&reply.payload).unwrap();
+        assert_eq!(done.completed_turn, first);
+        // Siphon's durable receipt and the local one-shot watch each suppress replay.
+        subscriber.accept_signal(reply.clone()).await.unwrap();
+        assert_eq!(subscriber.step().await.unwrap(), Step::Signal);
+        subscriber.accept_signal(reply).await.unwrap();
+        assert_eq!(subscriber.step().await.unwrap(), Step::Effect);
+        assert_eq!(subscriber.step().await.unwrap(), Step::Idle);
+        assert!(
+            !read_record::<AgentState>(caller_scope, STATE)
+                .await
+                .active_watches
+                .contains_key("late")
+        );
+
+        submit_inbox(caller_scope, caller.at(1002), &watch("next", Some(first)))
+            .await
+            .unwrap();
+        drain_inbox(caller_scope, &mut subscriber, &caller.clock)
+            .await
+            .unwrap();
+        assert_eq!(subscriber.step().await.unwrap(), Step::Signal);
+        subscriber.flush_signals(&signals).await.unwrap();
+        let next = signals.0.borrow_mut().pop().unwrap();
+        worker.accept_signal(next).await.unwrap();
+        assert_eq!(worker.step().await.unwrap(), Step::Signal);
+        assert_eq!(worker.flush_signals(&signals).await.unwrap(), 0);
+        drop(worker);
+
+        target.at(1100);
+        let next_runner = response();
+        let mut resumed = DurableEngine::new(
+            &target.vps_executor,
+            machine(target.clock.clone()),
+            target.clock.clone(),
+            &next_runner,
+            LEASE_MS,
+        );
+        resumed.acquire().await.unwrap();
+        resumed.accept_signal(message(21, Some(51))).await.unwrap();
+        assert_eq!(resumed.step().await.unwrap(), Step::Signal);
+        assert_eq!(resumed.step().await.unwrap(), Step::Effect);
+        assert_eq!(resumed.flush_signals(&signals).await.unwrap(), 2);
+        let replies = signals
+            .0
+            .take()
+            .into_iter()
+            .map(|r| decode::<ChildSettlement>(&r.payload).unwrap())
+            .collect::<Vec<_>>();
+        assert!(replies.iter().all(|r| r.completed_turn > first));
+        assert!(
+            replies
+                .iter()
+                .any(|r| matches!(&r.interest, SettlementInterest::Watch {id, ..} if id == "next"))
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|r| r.interest == SettlementInterest::Dispatch(51))
+        );
+    }
+
+    #[tokio::test]
+    async fn settlement_cutover_rearms_an_anchored_watch_once_across_restart() {
+        use crate::agent::{
+            ChildSettlement, SettlementInterest, SettlementUpdate, THREAD_SETTLED_TOPIC,
+        };
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        let scope = &cluster.mac_executor;
+        let target = ScopeId([26; 16]);
+        let mut legacy = legacy_settlement_watch(target, Some(41));
+        legacy["completed_turn"] = json!(7);
+        legacy["child_dispatches"] = json!([]);
+        legacy["parent_settlement_sent"] = json!(true);
+        seed_settlement_state(&cluster, &legacy).await;
+        let state: AgentState = read_record(scope, STATE).await;
+        assert!(state.needs_settlement_rearm());
+        assert_eq!(state.settled_turn(), None);
+
+        let runner = ScriptedRunner::new(
+            LlmResponse::default(),
+            ToolEffectOutput::default(),
+            &Rc::default(),
+        );
+        let new_engine = || {
+            DurableEngine::new(
+                scope,
+                machine(cluster.clock.clone()),
+                cluster.clock.clone(),
+                &runner,
+                LEASE_MS,
+            )
+        };
+        let mut first = new_engine();
+        first.acquire().await.unwrap();
+        submit_inbox(
+            scope,
+            cluster.at(1002),
+            &InboxItem::SubmitMessage(user_message(scope.writer(), "Queued before restart")),
+        )
+        .await
+        .unwrap();
+        drop(first);
+        cluster.at(1100);
+        let mut restarted = new_engine();
+        restarted.acquire().await.unwrap();
+        let signals = Outbox::default();
+        assert_eq!(restarted.flush_signals(&signals).await.unwrap(), 1);
+        let signal = signals.0.borrow_mut().pop().unwrap();
+        assert_eq!(signal.target, target);
+        let SettlementUpdate::Subscribe(subscription) = decode(&signal.payload).unwrap() else {
+            panic!("expected a settlement subscription");
+        };
+        assert_eq!(subscription.subscriber, SCOPE);
+        assert_eq!(subscription.after_turn, Some(41));
+        assert_eq!(
+            subscription.interest,
+            SettlementInterest::Watch {
+                id: "legacy".into(),
+                generation: 1
+            }
+        );
+        assert!(
+            !read_record::<AgentState>(scope, STATE)
+                .await
+                .needs_settlement_rearm()
+        );
+
+        for (id, child, completed_turn) in [(1, SCOPE, 42), (2, target, 41), (3, target, 42)] {
+            restarted
+                .accept_signal(RoutedSignal {
+                    id: SignalId([id; 16]),
+                    target: SCOPE,
+                    topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
+                    payload: encode(&ChildSettlement {
+                        child,
+                        interest: subscription.interest.clone(),
+                        completed_turn,
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(restarted.step().await.unwrap(), Step::Signal);
+            assert_eq!(event_cursor(scope).await, u64::from(id == 3));
+        }
+        assert!(
+            matches!(read_event(scope, 1).await, ThreadEvent::WatchTriggered { id, .. } if id == "legacy")
+        );
+        assert_eq!(
+            drain_inbox(scope, &mut restarted, &cluster.clock)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(restarted.step().await.unwrap(), Step::Signal);
+        let state: AgentState = read_record(scope, STATE).await;
+        assert!(state.pending_messages().next().is_some());
+    }
+
+    #[tokio::test]
+    async fn settlement_cutover_fences_ambiguous_state_without_mutating_it() {
+        let target = ScopeId([26; 16]);
+        let mut dispatches = serde_json::to_value(AgentState::default()).unwrap();
+        dispatches["child_dispatches"] = json!([hex::encode(target.0)]);
+        for (legacy, diagnostic) in [
+            (
+                dispatches,
+                "pending legacy child dispatches lack request IDs",
+            ),
+            (
+                legacy_settlement_watch(target, None),
+                "settlement watch legacy lacks a saved target turn cursor",
+            ),
+            (
+                legacy_settlement_watch(SCOPE, Some(41)),
+                "a thread cannot watch its own settlement",
+            ),
+        ] {
+            let cluster = SimCluster::new();
+            cluster.initialize(Mode::Default).await;
+            seed_settlement_state(&cluster, &legacy).await;
+            let scope = &cluster.mac_executor;
+            let before = scope.reader().snapshot().await.unwrap().ref_hash();
+            let runner = ScriptedRunner::new(
+                LlmResponse::default(),
+                ToolEffectOutput::default(),
+                &Rc::default(),
+            );
+            let mut engine = DurableEngine::new(
+                scope,
+                machine(cluster.clock.clone()),
+                cluster.clock.clone(),
+                &runner,
+                LEASE_MS,
+            );
+            let error = engine.acquire().await.unwrap_err().to_string();
+            assert!(error.contains(diagnostic), "{error}");
+            assert_eq!(scope.reader().snapshot().await.unwrap().ref_hash(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_cutover_rejects_an_unchanged_legacy_reply_on_retry() {
+        use crate::agent::THREAD_SETTLED_TOPIC;
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::Default).await;
+        seed_settlement_state(
+            &cluster,
+            &legacy_settlement_watch(ScopeId([26; 16]), Some(41)),
+        )
+        .await;
+        let scope = &cluster.mac_executor;
+        let runner = ScriptedRunner::new(
+            LlmResponse::default(),
+            ToolEffectOutput::default(),
+            &Rc::default(),
+        );
+        let mut engine = DurableEngine::new(
+            scope,
+            machine(cluster.clock.clone()),
+            cluster.clock.clone(),
+            &runner,
+            LEASE_MS,
+        );
+        engine.acquire().await.unwrap();
+        engine
+            .accept_signal(RoutedSignal {
+                id: SignalId([26; 16]),
+                target: SCOPE,
+                topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
+                payload: encode(&json!({"child": hex::encode([26; 16]), "completed_turn": 42}))
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+        let before = scope.reader().snapshot().await.unwrap().ref_hash();
+        for _ in 0..2 {
+            let error = engine.step().await.unwrap_err().to_string();
+            assert!(error.contains("Drain legacy replies"), "{error}");
+            assert_eq!(scope.reader().snapshot().await.unwrap().ref_hash(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_dispatches_to_one_peer_each_keep_their_settlement() {
+        use crate::agent::{
+            ChildSettlement, SettlementInterest, THREAD_SETTLED_TOPIC, ThreadDispatch, ThreadSignal,
+        };
+
+        let cluster = SimCluster::new();
+        cluster.initialize(Mode::FullAccess).await;
+        let scope = &cluster.mac_executor;
+        let target = ScopeId([26; 16]);
+        let runner = ScriptedRunner {
+            provider: MockLlmProvider::new([
+                Ok(LlmResponse {
+                    tool_calls: ["first", "second"]
+                        .map(|id| ToolCall {
+                            id: id.into(),
+                            name: "thread.send".into(),
+                            arguments: json!({}),
+                        })
+                        .to_vec(),
+                    ..LlmResponse::default()
+                }),
+                Ok(LlmResponse::default()),
+            ]),
+            ..ScriptedRunner::new(
+                LlmResponse::default(),
+                ToolEffectOutput {
+                    dispatch: Some(ThreadDispatch {
+                        target,
+                        text: "Report when done".into(),
+                        handoff: None,
+                        artifacts: Vec::new(),
+                        action: Default::default(),
+                        kind: Default::default(),
+                        merge_source: None,
+                        notify_on_settle: true,
+                    }),
+                    ..ToolEffectOutput::default()
+                },
+                &Rc::default(),
+            )
+        };
+        let new_engine = || {
+            DurableEngine::new(
+                scope,
+                AgentMachine::new(
+                    SCOPE,
+                    cluster.clock.clone(),
+                    BTreeMap::from([("thread.send".into(), policy(Effect::External))]),
+                ),
+                cluster.clock.clone(),
+                &runner,
+                LEASE_MS,
+            )
+        };
+        let mut caller = new_engine();
+        caller.acquire().await.unwrap();
+        submit_inbox(
+            scope,
+            cluster.at(1001),
+            &InboxItem::SubmitMessage(user_message(scope.writer(), "Send both requests")),
+        )
+        .await
+        .unwrap();
+        drain_inbox(scope, &mut caller, &cluster.clock)
+            .await
+            .unwrap();
+        assert_eq!(caller.step().await.unwrap(), Step::Signal);
+        for _ in 0..4 {
+            assert_eq!(caller.step().await.unwrap(), Step::Effect);
+        }
+        drop(caller);
+        cluster.at(1100);
+        let mut caller = new_engine();
+        caller.acquire().await.unwrap();
+        let signals = Outbox::default();
+        assert_eq!(caller.flush_signals(&signals).await.unwrap(), 2);
+        let mut requests: Vec<_> = signals
+            .0
+            .take()
+            .into_iter()
+            .map(|signal| {
+                assert_eq!(signal.target, target);
+                let request: ThreadSignal = decode(&signal.payload).unwrap();
+                request.settlement_request.unwrap()
+            })
+            .collect();
+        requests.sort_unstable();
+        assert!(requests[0] < requests[1]);
+
+        let before = event_cursor(scope).await;
+        for (turn, request) in (1_u8..).zip(requests) {
+            let completed_turn = u64::from(turn);
+            caller
+                .accept_signal(RoutedSignal {
+                    id: SignalId([turn; 16]),
+                    target: SCOPE,
+                    topic: Bytes::from_static(THREAD_SETTLED_TOPIC),
+                    payload: encode(&ChildSettlement {
+                        child: target,
+                        interest: SettlementInterest::Dispatch(request),
+                        completed_turn,
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(caller.step().await.unwrap(), Step::Signal);
+            assert!(matches!(
+                read_event(scope, before + completed_turn).await,
+                ThreadEvent::ChildSettled { child_id, completed_turn: cursor }
+                    if child_id == hex::encode(target.0) && cursor == completed_turn
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1748,6 +2247,17 @@ mod tests {
             .finish_effect(steer, Ok(outcome.clone()))
             .await
             .unwrap();
+        let snapshot = scope.reader().snapshot().await.unwrap();
+        let replies = read_timeline(scope.reader(), &snapshot)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                ThreadEvent::AssistantTurn(reply) => Some(reply.turn_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replies, [Some(first_input.turn_id); 2]);
 
         for expected in ["wait first", "wait second"] {
             assert_eq!(engine.step().await.unwrap(), Step::Signal);

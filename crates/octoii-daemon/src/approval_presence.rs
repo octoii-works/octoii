@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use octoii_client::ipc::{ApprovalPresenceError, OperationError};
-use octoii_core::agent::{ApprovalDecision, ApprovalError, ApprovalIntent};
+use octoii_core::agent::{
+    ApprovalDecision, ApprovalError, ApprovalIntent, ApprovalKind, SecretRequestMode,
+};
 use octoii_runtime::hosting::{Node, ResidentApproval};
 use tokio::{
     sync::{Semaphore, watch},
@@ -66,12 +68,19 @@ impl ApprovalPresence {
         })
         .collect();
         let reason = match &request.kind {
-            octoii_core::agent::ApprovalKind::SecretRequest {
+            ApprovalKind::SecretRequest {
                 label,
                 purpose,
                 consumer,
+                mode,
                 ..
-            } => format!("Authorize secret '{label}' for {consumer}: {purpose}"),
+            } => {
+                let action = match mode {
+                    SecretRequestMode::AuthorizeExisting => "Authorize",
+                    SecretRequestMode::CollectNew => "Save and authorize",
+                };
+                format!("{action} secret '{label}' for {consumer}: {purpose}")
+            }
             _ => format!(
                 "{} for Octoii tool request {}",
                 choices.join(", "),

@@ -158,7 +158,7 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
             self.clock.clone(),
             self.live.clone(),
         ));
-        registrar.extension(Box::new(BaseExtension))?;
+        registrar.extension(Box::new(BaseExtension(workspace.confined.clone())))?;
         registrar.system_tool(Rc::new(ReadTool {
             workspace: workspace.clone(),
             blobs: self.blobs.clone(),
@@ -208,7 +208,12 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> ToolServices<E> {
         }
         registrar.system_tool(Rc::new(WebFetchTool))?;
         registrar.system_tool(Rc::new(WebSearchTool(self.web_search.clone())))?;
-        crate::watch::register(registrar, self.clock.clone(), self.storage.clone())?;
+        crate::watch::register(
+            registrar,
+            self.clock.clone(),
+            self.storage.clone(),
+            self.thread_host.clone(),
+        )?;
         crate::thread::register(registrar, self.storage.clone(), self.thread_host.clone())?;
         registrar.system_tool(Rc::new(QuestionTool))?;
         TerminalTool {

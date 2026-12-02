@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use bytes::Bytes;
 use siphon_db::{KeyRange, Scope, ScopeSnapshot, ScopeTx, WorkPool};
 use siphon_durable::{
@@ -9,6 +11,7 @@ use siphon_store::{
 };
 
 use super::{AgentError, AgentMachine, INBOX_TOPIC, InboxItem, LOCAL_INBOX_TOPIC, ThreadEvent};
+use crate::compaction::Window;
 use crate::schema::{INBOX, decode, encode, inbox_key};
 
 /// Publish an offline proposal even when the canonical head has another device's lease.
@@ -242,8 +245,59 @@ pub async fn read_timeline(
     scope: &impl DurableReader,
     snapshot: &ScopeSnapshot,
 ) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
-    ReadScopeCx::at(scope, snapshot)
-        .read_events_since(0)
+    read_timeline_range(&ReadScopeCx::at(scope, snapshot), 1..=u64::MAX).await
+}
+
+/// Storage reads used to build a model context window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ContextReadMode {
+    /// Read the active suffix and its retained input.
+    #[default]
+    Bounded,
+    /// Read from the first event through the same cursor before applying the window.
+    FullHistory,
+}
+
+/// Read the events needed for a model window at one verified snapshot.
+/// Both modes stop at the inclusive end of the range.
+///
+/// Compaction appends its recap after the cut and can retain one earlier input
+/// that was visible when the recap was written. Any subsequent revert that
+/// affects the recap or its retained input is in the active suffix.
+pub async fn read_window_events(
+    scope: &impl DurableReader,
+    snapshot: &ScopeSnapshot,
+    range: RangeInclusive<u64>,
+    mode: ContextReadMode,
+) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read = ReadScopeCx::at(scope, snapshot);
+    if mode == ContextReadMode::FullHistory {
+        return read_timeline_range(&read, 1..=*range.end()).await;
+    }
+    let start = *range.start();
+    let mut events = read_timeline_range(&read, range).await?;
+    if start > 1
+        && let Some(seq) = Window::new(&events, start)
+            .carried_user
+            .filter(|seq| *seq < start)
+    {
+        let retained = read_timeline_range(&read, seq..=seq)
+            .await?
+            .pop()
+            .ok_or(AgentError::Invalid("compaction retained input is missing"))?;
+        events.insert(0, retained);
+    }
+    Ok(events)
+}
+
+async fn read_timeline_range(
+    read: &ReadScopeCx<'_, impl DurableReader>,
+    range: RangeInclusive<u64>,
+) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
+    read.read_events_range(range)
         .await
         .map_err(|error| match error {
             DurableError::Db(error) => AgentError::Db(error),

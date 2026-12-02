@@ -35,9 +35,14 @@ struct ScheduleTool {
     operation: Operation,
     clock: Rc<dyn Fn() -> u64>,
     storage: Rc<dyn Storage>,
+    thread_host: Option<Rc<dyn crate::ThreadHost>>,
 }
 
 impl Tool for ScheduleTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let (name, description, schema) = match self.operation {
             Operation::List => (
@@ -113,6 +118,18 @@ impl Tool for ScheduleTool {
 }
 
 impl ScheduleTool {
+    async fn resolve_trigger(&self, trigger: Trigger, now: u64) -> Result<WatchTrigger> {
+        let trigger = trigger.resolve(now)?;
+        if let WatchTrigger::ThreadSettled { target, .. } = trigger {
+            self.thread_host
+                .as_ref()
+                .ok_or(Error::Missing("thread host"))?
+                .authorize_wait(target)
+                .await?;
+        }
+        Ok(trigger)
+    }
+
     async fn run(
         &self,
         id: EffectId,
@@ -144,7 +161,7 @@ impl ScheduleTool {
                 validate_label(&reason)?;
                 let mut record = WatchRecord::automation(
                     effect_resource_id("schedule", id),
-                    trigger.resolve(now)?,
+                    self.resolve_trigger(trigger, now).await?,
                     name,
                     reason,
                 );
@@ -178,7 +195,7 @@ impl ScheduleTool {
                     record.reason = reason;
                 }
                 if let Some(trigger) = trigger {
-                    record.trigger = trigger.resolve(now)?;
+                    record.trigger = self.resolve_trigger(trigger, now).await?;
                     if record.state == octoii_core::agent::AutomationState::Completed {
                         record.state = octoii_core::agent::AutomationState::Scheduled;
                     }
@@ -206,6 +223,7 @@ pub(crate) fn register(
     registrar: &mut Registrar,
     clock: Rc<dyn Fn() -> u64>,
     storage: Rc<dyn Storage>,
+    thread_host: Option<Rc<dyn crate::ThreadHost>>,
 ) -> std::result::Result<(), String> {
     for operation in [
         Operation::List,
@@ -218,6 +236,7 @@ pub(crate) fn register(
             operation,
             clock: clock.clone(),
             storage: storage.clone(),
+            thread_host: thread_host.clone(),
         }))?;
     }
     Ok(())

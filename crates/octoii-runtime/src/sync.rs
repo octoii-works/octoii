@@ -50,6 +50,11 @@ impl LocalProfile {
         Ok(())
     }
 
+    pub(crate) async fn sync_secrets(&self, client: &HubClient) -> Result<()> {
+        self.sync_scope(client, &self.secrets()?, &secrets_policies())
+            .await
+    }
+
     /// Advance provisioned hubs with each signed extension from the installed roster.
     pub async fn publish_hub_rosters(&self, client: &HubClient) -> Result<()> {
         for roster in self.current_rosters()? {
@@ -110,7 +115,29 @@ impl LocalProfile {
         hub: Option<&HubClient>,
     ) -> Result<()> {
         let target = signal.target;
-        self.thread(&hex::encode(target.0)).await?;
+        let target_summary = self.thread(&hex::encode(target.0)).await?;
+        // Settlement is cross-thread read access. Recheck the live relationship
+        // when the durable outbox delivers the subscription or its result.
+        match signal.topic.as_ref() {
+            octoii_core::agent::SETTLEMENT_SUBSCRIPTION_TOPIC => {
+                let update: octoii_core::agent::SettlementUpdate = decode(&signal.payload)?;
+                let subscriber = self.thread_metadata(update.subscriber()).await?;
+                if update.subscriber() == target
+                    || !crate::threads::may_read_thread(&subscriber, &target_summary)
+                {
+                    return Ok(());
+                }
+            }
+            octoii_core::agent::THREAD_SETTLED_TOPIC => {
+                let reply = octoii_core::agent::ChildSettlement::decode(&signal.payload)?;
+                let subscriber = self.thread_metadata(target).await?;
+                let observed = self.thread(&hex::encode(reply.child.0)).await?;
+                if !crate::threads::may_read_thread(&subscriber, &observed) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
         let item = octoii_core::agent::InboxItem::Signal(
             octoii_core::agent::InboxSignal::from_routed(&signal)?,
         );
@@ -941,6 +968,8 @@ mod tests {
                     artifacts: Vec::new(),
                     action: Default::default(),
                     kind: Default::default(),
+                    merge_source: None,
+                    settlement_request: None,
                 })
                 .unwrap(),
             };

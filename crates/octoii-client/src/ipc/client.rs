@@ -11,7 +11,10 @@ use std::{
 };
 
 use futures_util::stream;
-use octoii_core::stream::{LiveEventBus, LiveSubscription};
+use octoii_core::{
+    secrets::Redacted,
+    stream::{LiveEventBus, LiveSubscription},
+};
 use tokio::{
     net::UnixStream,
     time::{Instant, sleep, timeout},
@@ -19,7 +22,7 @@ use tokio::{
 
 use super::{
     DAEMON_PROTOCOL_VERSION, DaemonStatus, RuntimeEvent, RuntimeOp, RuntimeReply, SOCKET_NAME,
-    WireReply, read_frame, write_frame,
+    VaultInput, VaultOp, WireReply, read_frame, write_frame,
 };
 use crate::{Backend, BackendConnection, Error, Result, profile::Identity};
 
@@ -101,6 +104,17 @@ struct SocketBackend(PathBuf);
 impl Backend for SocketBackend {
     async fn execute(&self, op: RuntimeOp) -> Result<RuntimeReply> {
         exchange(connect_socket(&self.0).await?, op).await
+    }
+
+    async fn write_vault(&self, op: VaultOp, value: Redacted<String>) -> Result<RuntimeReply> {
+        let mut stream = connect_socket(&self.0).await?;
+        write_frame(&mut stream, &RuntimeOp::Vault(op)).await?;
+        let reply = read_frame::<WireReply>(&mut stream).await??;
+        if !matches!(reply, RuntimeReply::VaultReady) {
+            return Err(Error::DaemonProtocol("expected vault admission"));
+        }
+        write_frame(&mut stream, &VaultInput(value)).await?;
+        Ok(read_frame::<WireReply>(&mut stream).await??)
     }
 
     async fn subscribe_live(&self, thread: &str) -> Result<LiveSubscription> {

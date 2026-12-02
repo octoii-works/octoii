@@ -248,6 +248,10 @@ impl WorkspaceTool {
 }
 
 impl Tool for WorkspaceTool {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let id = || object(json!({"id":text()}), &["id"]);
         let empty = || object(json!({}), &[]);

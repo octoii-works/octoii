@@ -22,6 +22,154 @@ fn is_finished_reply(event: &ThreadEvent) -> bool {
 }
 
 #[tokio::test]
+async fn action_dock_pages_between_owner_heads_and_a_read_only_queued_question() {
+    use octoii_core::{
+        agent::{AgentPhase, AgentState, ApprovalKind, ApprovalRequest},
+        catalog::{ThreadStatus, thread_key},
+        schema::{STATE, ThreadLineage},
+    };
+
+    let (models, model) = fixture_models(Arc::new(MockTransport::default()));
+    with_daemon(models, move |profile| async move {
+        let runtime = connect(&profile).await;
+        let parent = create_thread(&runtime, &model, "Review the report", None).await;
+        let worker = create_thread(&runtime, &model, "Verifier", None).await;
+        let fork = create_thread(&runtime, &model, "Fork", None).await;
+        let group = create_thread(&runtime, &model, "Group member", None).await;
+        for id in [&parent, &worker, &fork, &group] {
+            runtime.open_thread(id).await.unwrap();
+        }
+        let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
+        ui.press(&sidebar_id(&parent));
+        ui.wait_for_title("Review the report").await;
+
+        let store = runtime.reactive();
+        let catalog = store.snapshot().catalog.clone();
+        let summary = |id: &str, lineage| {
+            let mut summary = catalog.threads[id].clone();
+            summary.status = ThreadStatus::WaitingApproval;
+            summary.lineage = lineage;
+            KeyDiff::Put {
+                key: thread_key(id),
+                value: encode(&summary).unwrap(),
+            }
+        };
+        store
+            .durable(
+                &Source::Catalog,
+                &[
+                    summary(
+                        &worker,
+                        ThreadLineage::Subagent {
+                            parent: parent.clone(),
+                            parent_turn: 1,
+                            batch_id: None,
+                            role: Some("verifier".into()),
+                        },
+                    ),
+                    summary(
+                        &fork,
+                        ThreadLineage::Fork {
+                            source: parent.clone(),
+                            source_seq: 1,
+                        },
+                    ),
+                    summary(
+                        &group,
+                        ThreadLineage::GroupMember {
+                            group_id: "report".into(),
+                            coordinator: parent.clone(),
+                            role: "reviewer".into(),
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        let question = |id: &str, prompt: &str| ApprovalRequest {
+            id: id.into(),
+            kind: ApprovalKind::Question {
+                call_id: id.into(),
+                tool_name: "thread.ask".into(),
+                prompt: prompt.into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_custom: true,
+            },
+            review_reason: None,
+        };
+        let project = |thread: &str, pending, queued: &[ApprovalRequest]| {
+            let mut state = AgentState::default();
+            state.phase = AgentPhase::WaitingApproval;
+            state.pending_approval = Some(pending);
+            // Seed the serialized kernel record to exercise the standard client fold.
+            let mut value = serde_json::to_value(state).unwrap();
+            value["queued_approvals"] = json!(queued);
+            store
+                .durable(
+                    &Source::Thread(thread.into()),
+                    &[KeyDiff::Put {
+                        key: Bytes::from_static(STATE),
+                        value: encode(&value).unwrap(),
+                    }],
+                )
+                .unwrap();
+        };
+        let queued = question("approval-1", "Include the appendix?");
+        project(
+            &parent,
+            question("approval-0", "Review the first section?"),
+            std::slice::from_ref(&queued),
+        );
+        project(&worker, question("approval-0", "Check the sources?"), &[]);
+        project(&fork, question("approval-0", "Fork question?"), &[]);
+        project(&group, question("approval-0", "Group question?"), &[]);
+
+        ui.wait_for("the parent owns the first of three dock entries", |tree| {
+            has_text(tree, "1 / 3") && has_text(tree, "Review the first section?")
+        })
+        .await;
+        assert!(ui.has("ask-allow"));
+        assert!(!ui.has("composer"));
+
+        ui.press("action-dock-next");
+        ui.wait_for_node("action-dock-queued").await;
+        assert!(has_text(&ui.snapshot(), "2 / 3"));
+        assert!(has_text(&ui.snapshot(), "Include the appendix?"));
+        assert!(!ui.has("ask-allow"));
+        assert!(!ui.has("ask-deny"));
+        assert!(!ui.has("ask-answer"));
+        assert!(!ui.has("approval-open-security"));
+        assert!(ui.has("composer"));
+
+        ui.press("action-dock-next");
+        ui.wait_for_node("action-dock-origin").await;
+        assert!(has_text(&ui.snapshot(), "3 / 3"));
+        assert!(has_text(&ui.snapshot(), "Check the sources?"));
+        assert_eq!(
+            text_of(&ui.snapshot(), "action-dock-origin"),
+            Some("↳ Verifier")
+        );
+        assert!(ui.has("ask-allow"));
+        assert!(!ui.has("composer"));
+
+        ui.press("action-dock-prev");
+        ui.wait_for_node("action-dock-queued").await;
+        project(&parent, queued, &[]);
+        ui.wait_for("the selected question becomes actionable", |tree| {
+            has_text(tree, "1 / 2")
+                && has_text(tree, "Include the appendix?")
+                && node(tree, "ask-allow").is_some()
+        })
+        .await;
+        assert!(!ui.has("action-dock-queued"));
+        assert!(!ui.has("composer"));
+        ui.close();
+        runtime.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn approvals_and_streaming_survive_desktop_reconnect() {
     let (release, gate) = oneshot::channel();
     let transport = Arc::new(GatedTransport {

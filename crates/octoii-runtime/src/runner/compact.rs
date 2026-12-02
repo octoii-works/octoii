@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use octoii_core::{
-    agent::read_timeline,
+    agent::read_window_events,
     compaction::{self, Compaction, CompactionInput, Retention, Window},
     llm::{LlmMessage, LlmProvider, LlmRequest},
     schema::{decode, encode},
@@ -17,7 +17,13 @@ impl ThreadRunner {
     pub(super) async fn compact(&self, payload: &[u8]) -> Result<Bytes> {
         let input: CompactionInput = decode(payload)?;
         let snapshot = self.scope.reader().snapshot().await?;
-        let timeline = read_timeline(self.scope.reader(), &snapshot).await?;
+        let timeline = read_window_events(
+            self.scope.reader(),
+            &snapshot,
+            input.window_start..=u64::MAX,
+            self.context_read_mode,
+        )
+        .await?;
         let mut window = Window::new(&timeline, input.window_start);
         let cut = match input.retention {
             Retention::TokenBudget { initiating_user } => {
@@ -99,7 +105,10 @@ mod tests {
         let node = Rc::new(
             Node::new(
                 profile,
-                NodeConfig::default(),
+                NodeConfig {
+                    context_read_mode: crate::ContextReadMode::FullHistory,
+                    ..NodeConfig::default()
+                },
                 Rc::new(TestHost {
                     sandbox: Sandbox::Confined,
                 }),
@@ -173,6 +182,7 @@ mod tests {
                 NodeConfig {
                     lease: NonZeroU64::new(2000).unwrap(),
                     reviewer_model: None,
+                    ..NodeConfig::default()
                 },
                 Rc::new(TestHost {
                     sandbox: Sandbox::Confined,

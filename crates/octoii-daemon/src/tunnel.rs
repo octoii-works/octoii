@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Error, LocalProfile, Result,
-    remote_exec::{AvailableWorkspace, LeaseGrant, RemoteExecHandler, WorkspaceResolver},
+    remote_exec::{AvailableWorkspace, Checkout, LeaseGrant, RemoteExecHandler, WorkspaceResolver},
     sandbox,
 };
 
@@ -163,8 +163,8 @@ async fn workspace_executor(
     {
         return Err(denied());
     }
-    let root = profile
-        .workspace_root(target.workspace())
+    let checkout = profile
+        .execution_checkout(target.workspace())
         .await
         .map_err(|error| match error {
             Error::UnknownWorkspace(_) | Error::RemoteWorkspace(_) => {
@@ -172,7 +172,7 @@ async fn workspace_executor(
             }
             error => SandboxError::Io(io::Error::other(error)),
         })?;
-    let executor = sandbox::executor(Some(&root)).map_err(|error| match error {
+    let executor = sandbox::executor(Some(&checkout.root)).map_err(|error| match error {
         Error::Sandbox(error) => error,
         error => SandboxError::Io(io::Error::other(error)),
     })?;
@@ -202,6 +202,7 @@ async fn workspace_executor(
             journal: profile.directory().join("exec-receipts"),
         });
     Ok(AvailableWorkspace {
+        checkout: Checkout::Registered(checkout),
         executor,
         mode: meta.mode,
         audience: meta.audience,

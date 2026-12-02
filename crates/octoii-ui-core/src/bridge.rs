@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map},
+    collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
     path::PathBuf,
     sync::Arc,
@@ -9,7 +9,7 @@ use octara::prelude::*;
 use octoii_client::{
     RuntimeHandle,
     ipc::DaemonStatus,
-    reactive::{CatalogProjection, Projection, ThreadProjection},
+    reactive::{CatalogProjection, EventHistory, EventRange, Projection, ThreadProjection},
     workspace::WorkspaceDiff,
 };
 use octoii_core::{
@@ -30,7 +30,7 @@ impl PartialEq for SharedWatches {
     }
 }
 
-pub type Events = Arc<BTreeMap<u64, Arc<ThreadEvent>>>;
+pub type Events = Arc<EventHistory>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Attention {
@@ -61,7 +61,11 @@ impl Attention {
         } else if status == Some(ThreadStatus::Failed)
             || projected.is_some_and(|thread| {
                 matches!(
-                    thread.events.values().last().map(|event| event.as_ref()),
+                    thread
+                        .events
+                        .values()
+                        .next_back()
+                        .map(|event| event.as_ref()),
                     Some(octoii_core::agent::ThreadEvent::TurnFailed { .. })
                 )
             })
@@ -104,22 +108,25 @@ impl PartialEq for SharedThread {
 #[derive(Clone)]
 pub struct SharedEvents {
     pub events: Events,
-    pub revision: u64,
+    /// The shared tail supports append deltas. Historical ranges reconcile by snapshot.
+    pub revision: Option<u64>,
 }
 
 pub enum EventChanges<'a> {
-    Append(btree_map::Range<'a, u64, Arc<ThreadEvent>>),
-    Reset(btree_map::Range<'a, u64, Arc<ThreadEvent>>),
+    Append(EventRange<'a>),
+    Reset(EventRange<'a>),
 }
 
 impl SharedEvents {
     pub fn changes_since(&self, previous: Option<&Self>) -> Option<EventChanges<'_>> {
-        let Some(previous) = previous.filter(|previous| self.revision == previous.revision) else {
-            return Some(EventChanges::Reset(self.events.range(..)));
-        };
-        if self == previous {
+        if previous == Some(self) {
             return None;
         }
+        let Some(previous) = previous
+            .filter(|previous| self.revision.is_some() && self.revision == previous.revision)
+        else {
+            return Some(EventChanges::Reset(self.events.range(..)));
+        };
         if self.events.len() < previous.events.len() {
             return Some(EventChanges::Reset(self.events.range(..)));
         }
@@ -144,7 +151,7 @@ impl From<&ThreadProjection> for SharedEvents {
     fn from(thread: &ThreadProjection) -> Self {
         Self {
             events: thread.events.clone(),
-            revision: thread.history_revision,
+            revision: Some(thread.history_revision),
         }
     }
 }
@@ -158,11 +165,13 @@ impl PartialEq for SharedEvents {
 /// Stable rows let listeners subscribe to one thread without invalidating other rows.
 #[derive(Clone, Copy)]
 pub struct Bridge {
+    window: octoii_client::reactive::WindowId,
     pub catalog: Signal<Arc<CatalogProjection>>,
     pub summaries: StateList<String, ThreadSummary>,
     pub child_counts: StateList<String, usize>,
     pub threads: StateList<String, Arc<ThreadProjection>>,
     pub daemon: Signal<Option<DaemonStatus>>,
+    pub focused_thread: Signal<Option<String>>,
     pub focused_views: Signal<BTreeMap<String, String>>,
     approvals: Signal<Vec<WaitingApproval>>,
 }
@@ -174,10 +183,19 @@ pub(crate) struct WaitingApproval {
 }
 
 impl Bridge {
+    pub fn window_id(self) -> octoii_client::reactive::WindowId {
+        self.window
+    }
+
     pub fn bind(b: &mut BuildCx<'_>, runtime: RuntimeHandle) -> Self {
         let mut updates = runtime.reactive().subscribe();
         let initial = updates.borrow_and_update().clone();
-        let bridge = Self::new(b, &initial, runtime.daemon_status().ok());
+        let bridge = Self::new(
+            b,
+            &initial,
+            runtime.daemon_status().ok(),
+            runtime.reactive().window_id(),
+        );
         b.spawn("Runtime projection", move |task| async move {
             let mut previous = initial;
             while updates.changed().await.is_ok() {
@@ -212,12 +230,18 @@ impl Bridge {
         bridge
     }
 
-    fn new(b: &mut BuildCx<'_>, initial: &Projection, daemon: Option<DaemonStatus>) -> Self {
+    fn new(
+        b: &mut BuildCx<'_>,
+        initial: &Projection,
+        daemon: Option<DaemonStatus>,
+        window: octoii_client::reactive::WindowId,
+    ) -> Self {
         let mut child_counts = BTreeMap::new();
         for parent in initial.catalog.threads.values().filter_map(counted_parent) {
             *child_counts.entry(parent.clone()).or_insert(0) += 1;
         }
         Self {
+            window,
             catalog: b.signal(initial.catalog.clone()),
             summaries: b.list_from(
                 initial
@@ -234,7 +258,8 @@ impl Bridge {
                     .map(|(id, thread)| (id.clone(), thread.clone())),
             ),
             daemon: b.signal(daemon),
-            focused_views: b.signal(initial.focused_views.clone()),
+            focused_thread: b.signal(initial.window(window).thread.clone()),
+            focused_views: b.signal(initial.window(window).focused_views.clone()),
             approvals: b.signal(approvals(initial)),
         }
     }
@@ -263,8 +288,13 @@ impl Bridge {
                 }
             }
         }
-        if old.focused_views != next.focused_views {
-            w.set(self.focused_views, next.focused_views.clone());
+        let old_focus = old.window(self.window);
+        let next_focus = next.window(self.window);
+        if old_focus.thread != next_focus.thread {
+            w.set(self.focused_thread, next_focus.thread.clone());
+        }
+        if old_focus.focused_views != next_focus.focused_views {
+            w.set(self.focused_views, next_focus.focused_views.clone());
         }
         let approval_id = |projection: &Arc<ThreadProjection>| {
             projection
@@ -517,8 +547,8 @@ impl SpendingCache {
                     .zip(usage.cost_nanodollars)
                     .map(|(left, right)| left.saturating_add(right));
             }
-            self.source = Some(events);
         }
+        self.source = Some(events);
         Some(Spending {
             context: self
                 .latest_context

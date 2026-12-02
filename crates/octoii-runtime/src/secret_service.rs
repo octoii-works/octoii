@@ -3,10 +3,11 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use octoii_core::{
     catalog::McpTransport,
     driver::{DriverBinding, HarnessInstanceRef},
-    secrets::{Redacted, SecretRefDescriptor, secrets_scope_id},
+    secrets::{SecretRefDescriptor, collection_id, secrets_scope_id},
 };
 use octoii_ext_std::{
-    Error, IssuedSecretRef, Result, SecretConsumer, SecretHost, mcp::HttpMcpClient,
+    Error, IssuedSecretRef, Result, SecretConsumer, SecretGrantSource, SecretHost,
+    mcp::HttpMcpClient,
 };
 use serde_json::Value;
 use siphon_durable::{Clock, EffectId};
@@ -30,6 +31,7 @@ struct Grant {
     effect: EffectId,
     origin: Origin,
     label: Option<String>,
+    collection: Option<[u8; 32]>,
     purpose: String,
     consumer: SecretConsumer,
     expires_ms: u64,
@@ -49,6 +51,7 @@ impl SecretGrants {
         {
             if old.label.is_none()
                 || old.label != grant.label
+                || old.collection != grant.collection
                 || old.purpose != grant.purpose
                 || old.consumer != grant.consumer
             {
@@ -78,7 +81,7 @@ impl SecretGrants {
         purpose: &str,
         consumer: &SecretConsumer,
         now_ms: u64,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<[u8; 32]>)> {
         let mut grants = self.0.borrow_mut();
         let grant = grants
             .get_mut(secret_ref)
@@ -89,7 +92,10 @@ impl SecretGrants {
                     && grant.consumer == *consumer
             })
             .ok_or_else(invalid_grant)?;
-        grant.label.take().ok_or_else(invalid_grant)
+        Ok((
+            grant.label.take().ok_or_else(invalid_grant)?,
+            grant.collection,
+        ))
     }
 }
 
@@ -100,6 +106,7 @@ fn invalid_grant() -> Error {
 pub(crate) struct ProfileSecrets {
     profile: Rc<LocalProfile>,
     grants: Rc<SecretGrants>,
+    hub: Option<crate::HubClient>,
     origin: Origin,
 }
 
@@ -109,6 +116,7 @@ impl ProfileSecrets {
         grants: Rc<SecretGrants>,
         thread: ScopeId,
         binding: &DriverBinding,
+        hub: Option<crate::HubClient>,
     ) -> Self {
         let instance = match binding {
             DriverBinding::OctoiiNative => None,
@@ -117,6 +125,7 @@ impl ProfileSecrets {
         Self {
             profile,
             grants,
+            hub,
             origin: Origin { thread, instance },
         }
     }
@@ -184,9 +193,32 @@ impl SecretHost for ProfileSecrets {
         label: String,
         purpose: String,
         consumer: SecretConsumer,
+        source: SecretGrantSource,
     ) -> Result<IssuedSecretRef> {
         self.check_consumer(&consumer).await?;
-        if !self.names().await?.contains(&label) {
+        let collection = match source {
+            SecretGrantSource::Existing => None,
+            SecretGrantSource::Collected {
+                request_digest,
+                signer,
+            } => Some(collection_id(self.origin.thread, request_digest, signer)),
+        };
+        if let Some(collection) = collection {
+            self.profile
+                .finalize_collected_secret(&label, collection, self.hub.as_ref())
+                .await
+                .map_err(|error| match error {
+                    crate::Error::SecretLabelTaken => {
+                        Error::Denied("this vault label is already in use".into())
+                    }
+                    _ => Error::Denied("the collected credential is unavailable".into()),
+                })?;
+        } else if !self
+            .profile
+            .has_credential(&label)
+            .await
+            .map_err(|_| invalid_grant())?
+        {
             return Err(Error::Missing("requested vault key"));
         }
         let now_ms = self.profile.clock().now_ms();
@@ -195,6 +227,7 @@ impl SecretHost for ProfileSecrets {
                 effect,
                 origin: self.origin.clone(),
                 label: Some(label),
+                collection,
                 purpose,
                 consumer,
                 expires_ms: now_ms.saturating_add(GRANT_LIFETIME_MS),
@@ -211,7 +244,7 @@ impl SecretHost for ProfileSecrets {
         arguments: Value,
     ) -> Result<()> {
         self.check_consumer(consumer).await?;
-        let label = self.grants.consume(
+        let (label, collection) = self.grants.consume(
             secret_ref,
             &self.origin,
             purpose,
@@ -223,8 +256,9 @@ impl SecretHost for ProfileSecrets {
             .secret(&label)
             .await
             .map_err(|_| Error::Denied("the local credential vault is unavailable".into()))?
+            .filter(|record| collection.is_none() || record.collection == collection)
             .ok_or(Error::Missing("approved vault key"))?;
-        let headers = bearer_header(&Redacted::new(value.value)).map_err(|_| {
+        let headers = bearer_header(&value.value).map_err(|_| {
             Error::Denied("the approved key is not a valid bearer credential".into())
         })?;
         HttpMcpClient::new(consumer.endpoint().clone(), headers)
@@ -266,6 +300,7 @@ mod tests {
             Rc::default(),
             ScopeId([1; 16]),
             &DriverBinding::OctoiiNative,
+            None,
         );
         let consumer =
             SecretConsumer::new("fixture", "publish", Url::parse(endpoint).unwrap()).unwrap();
@@ -276,7 +311,8 @@ mod tests {
                 EffectId([1; 16]),
                 "missing".into(),
                 "fixture purpose".into(),
-                consumer.clone()
+                consumer.clone(),
+                SecretGrantSource::Existing,
             )
             .await
             .is_err()
@@ -287,6 +323,7 @@ mod tests {
                 "fixture".into(),
                 "fixture purpose".into(),
                 consumer.clone(),
+                SecretGrantSource::Existing,
             )
             .await
             .unwrap();
@@ -311,6 +348,108 @@ mod tests {
         assert!(error.to_string().contains("consumer changed"));
     }
 
+    #[tokio::test]
+    async fn collect_new_requires_the_exact_request_and_commits_only_one_label() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Rc::new(LocalProfile::init(directory.path()).await.unwrap());
+        let endpoint = "https://service.example/mcp";
+        profile
+            .set_mcp(
+                "fixture",
+                &McpConfig {
+                    transport: McpTransport::Http {
+                        endpoint: endpoint.into(),
+                        bearer_secret: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let thread = ScopeId([5; 16]);
+        let grants = Rc::new(SecretGrants::default());
+        let host = ProfileSecrets::new(
+            profile.clone(),
+            grants.clone(),
+            thread,
+            &DriverBinding::OctoiiNative,
+            None,
+        );
+        let consumer =
+            SecretConsumer::new("fixture", "publish", Url::parse(endpoint).unwrap()).unwrap();
+        let request = [10; 32];
+        let cancelled = collection_id(thread, request, DeviceId([9; 32]));
+        let collection = collection_id(thread, request, profile.device_id());
+        let value = "fixture-collected-sentinel";
+        profile
+            .stage_collected_secret("new", cancelled, "abandoned".into())
+            .await
+            .unwrap();
+        profile
+            .stage_collected_secret("new", collection, value.into())
+            .await
+            .unwrap();
+        profile
+            .stage_collected_secret("new", collection, value.into())
+            .await
+            .unwrap();
+        assert!(
+            profile
+                .stage_collected_secret("new", collection, "changed".into())
+                .await
+                .is_err()
+        );
+        assert!(host.refs().await.unwrap().is_empty());
+        assert!(profile.secret("new").await.unwrap().is_none());
+        let issue = |effect, digest, signer| {
+            host.issue(
+                EffectId([effect; 16]),
+                "new".into(),
+                "publish once".into(),
+                consumer.clone(),
+                SecretGrantSource::Collected {
+                    request_digest: digest,
+                    signer,
+                },
+            )
+        };
+        assert!(issue(4, [99; 32], profile.device_id()).await.is_err());
+        let first = issue(4, request, profile.device_id()).await.unwrap();
+        assert_eq!(
+            issue(4, request, profile.device_id())
+                .await
+                .unwrap()
+                .secret_ref,
+            first.secret_ref
+        );
+        assert!(issue(5, request, DeviceId([9; 32])).await.is_err());
+        assert!(matches!(
+            profile
+                .stage_collected_secret("new", [8; 32], "replacement".into())
+                .await,
+            Err(crate::Error::SecretLabelTaken)
+        ));
+        assert_eq!(
+            profile.secret("new").await.unwrap().unwrap().value,
+            value.into()
+        );
+        assert_eq!(host.refs().await.unwrap()[0].label, "new");
+        assert!(!serde_json::to_string(&first).unwrap().contains(value));
+        let now = profile.clock().now_ms();
+        assert_eq!(
+            grants
+                .consume(
+                    &first.secret_ref,
+                    &host.origin,
+                    "publish once",
+                    &consumer,
+                    now
+                )
+                .unwrap(),
+            ("new".into(), Some(collection))
+        );
+        assert!(issue(4, request, profile.device_id()).await.is_err());
+    }
+
     #[test]
     fn secret_grants_bind_thread_instance_host_consumer_and_purpose_and_consume_once() {
         let host = SecretGrants::default();
@@ -333,6 +472,7 @@ mod tests {
             effect: EffectId([3; 16]),
             origin: origin.clone(),
             label: Some("fixture vault key".into()),
+            collection: None,
             purpose: "Publish one fixture".into(),
             consumer: consumer.clone(),
             expires_ms,
@@ -394,7 +534,7 @@ mod tests {
         assert_eq!(
             host.consume(secret_ref, &origin, purpose, &consumer, 19)
                 .unwrap(),
-            "fixture vault key"
+            ("fixture vault key".into(), None)
         );
         assert!(
             host.consume(secret_ref, &origin, purpose, &consumer, 19)

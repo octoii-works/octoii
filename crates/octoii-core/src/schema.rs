@@ -20,7 +20,6 @@ pub const ARTIFACT_INDEX: &[u8] = b"artifacts/index";
 pub const INBOX: &[u8] = b"inbox/";
 pub const PROVIDER_HANDLE_CHAIN: &[u8] = b"provider_handles";
 pub const HANDOFF: &[u8] = b"handoff";
-pub const HANDOFF_PARENT: &[u8] = b"handoff/parent";
 pub const THREAD_OUTPUT: &[u8] = b"thread-output";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

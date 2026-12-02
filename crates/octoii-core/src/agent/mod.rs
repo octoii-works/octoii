@@ -29,7 +29,8 @@ pub use codemode::{
 };
 pub use interceptor::{ActDecision, TurnInterceptor};
 pub use io::{
-    drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline, submit_inbox,
+    ContextReadMode, drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline,
+    read_window_events, submit_inbox,
 };
 pub use script::{script_call_id, script_key};
 pub use state::*;
@@ -49,6 +50,7 @@ pub const USER_STEER_TOPIC: &[u8] = b"octoii.user.steer";
 pub const USER_CANCEL_TOPIC: &[u8] = b"octoii.user.cancel";
 pub const WATCH_TOPIC: &[u8] = b"octoii.watch.trigger";
 pub const THREAD_SIGNAL_TOPIC: &[u8] = b"octoii.thread.signal";
+pub const SETTLEMENT_SUBSCRIPTION_TOPIC: &[u8] = b"octoii.thread.subscribe";
 pub const THREAD_SETTLED_TOPIC: &[u8] = b"octoii.thread.settled";
 pub const REVIEW_EFFECT_KIND: &[u8] = b"llm.review";
 pub const GRANT_EFFECT_KIND: &[u8] = b"catalog.grant";
@@ -68,6 +70,14 @@ pub enum AgentError {
     Codec(#[from] serde_json::Error),
     #[error("invalid agent transition: {0}")]
     Invalid(&'static str),
+    #[error(
+        "settlement watch {0} lacks a saved target turn cursor. Resolve it on the previous version before cutting over to a fresh profile"
+    )]
+    UnanchoredSettlementWatch(crate::schema::WatchId),
+    #[error(
+        "invalid settlement reply: {0}. Drain legacy replies on the previous version before cutting over to a fresh profile"
+    )]
+    SettlementReply(#[source] serde_json::Error),
     #[error("finish the current turn and any pending wake before restoring a checkpoint")]
     RevertRequiresIdle,
     #[error("turn {0} has no retained checkpoint")]
@@ -140,7 +150,6 @@ impl AgentMachine {
         match event {
             DurableEvent::LeaseAcquired { epoch } => {
                 self.approval_epoch = Some(epoch);
-                return Ok(());
             }
             DurableEvent::LeaseLost => {
                 self.approval_epoch = None;
@@ -169,7 +178,8 @@ impl AgentMachine {
                     .finish_effect(id, outcome, &self.policies, &self.bounds, &mut self.grants)
                     .await?;
             }
-            DurableEvent::LeaseAcquired { .. } | DurableEvent::LeaseLost => unreachable!(),
+            DurableEvent::LeaseAcquired { .. } => return transition.rearm_settlement_watches(),
+            DurableEvent::LeaseLost => unreachable!(),
         }
         transition.commit()
     }

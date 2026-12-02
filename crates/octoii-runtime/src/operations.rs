@@ -4,10 +4,13 @@ use std::rc::Rc;
 
 use octoii_client::{
     RuntimeOp, RuntimeReply, TurnOutcome,
-    ipc::{OperationError, TurnReceipt, WireReply},
+    ipc::{OperationError, TurnReceipt, VaultOp, WireReply},
     workspace::ARTIFACT_LIMIT,
 };
-use octoii_core::agent::{ApprovalIntent, INBOX_TOPIC, InboxItem};
+use octoii_core::{
+    agent::{ApprovalIntent, INBOX_TOPIC, InboxItem},
+    secrets::Redacted,
+};
 
 use crate::{
     Error, Node, Result,
@@ -18,6 +21,7 @@ use crate::{
 impl From<Error> for OperationError {
     fn from(error: Error) -> Self {
         match error {
+            Error::SecretLabelTaken => Self::SecretLabelTaken,
             Error::UnknownThread(thread) => Self::UnknownThread(thread),
             Error::InvalidSyncEndpoint => Self::InvalidSyncEndpoint,
             Error::ApprovalPresence(error) => Self::ApprovalPresence(error),
@@ -45,8 +49,61 @@ pub async fn execute_resident_op(
         .map_err(OperationError::from)
 }
 
+pub async fn execute_resident_vault(
+    node: &Rc<Node>,
+    op: VaultOp,
+    value: Redacted<String>,
+    approval: Option<ResidentApproval>,
+) -> WireReply {
+    write_vault(node, op, value, Origin::Resident(approval))
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn write_embedded_vault(
+    node: &Rc<Node>,
+    op: VaultOp,
+    value: Redacted<String>,
+) -> WireReply {
+    let (connected, connection) = tokio::sync::watch::channel(());
+    let result = write_vault(node, op, value, Origin::EmbeddedVault(connection)).await;
+    drop(connected);
+    result.map_err(Into::into)
+}
+
+async fn write_vault(
+    node: &Rc<Node>,
+    op: VaultOp,
+    value: Redacted<String>,
+    origin: Origin,
+) -> Result<RuntimeReply> {
+    match op {
+        VaultOp::Set { name } => {
+            node.set_secret(&name, value).await?;
+            Ok(RuntimeReply::Ack)
+        }
+        VaultOp::Collect {
+            thread,
+            intent,
+            options,
+        } => {
+            let approval = origin.approval(intent)?.collect(value)?;
+            let outcome = node
+                .resolve_approval_submission(
+                    &thread,
+                    approval,
+                    options.hub.as_deref(),
+                    options.reviewer_model,
+                )
+                .await?;
+            Ok(turn_reply(outcome))
+        }
+    }
+}
+
 enum Origin {
     Embedded,
+    EmbeddedVault(tokio::sync::watch::Receiver<()>),
     Resident(Option<ResidentApproval>),
 }
 
@@ -54,6 +111,9 @@ impl Origin {
     fn approval(self, intent: ApprovalIntent) -> Result<ApprovalSubmission> {
         match self {
             Self::Embedded => Ok(intent.into()),
+            Self::EmbeddedVault(connection) => Ok(ApprovalSubmission::for_embedded_collection(
+                intent, connection,
+            )),
             Self::Resident(approval) => {
                 ApprovalSubmission::for_resident_operation(intent, approval)
             }
@@ -215,7 +275,6 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
         } => node.sync_with(&sync_client(&endpoint)?).await?,
         RuntimeOp::SyncNow { endpoint: None } => node.sync_now().await?,
         RuntimeOp::SyncPeer { device, config } => node.sync_peer(device, config).await?,
-        RuntimeOp::SetSecret { name, value } => node.set_secret(&name, value).await?,
         RuntimeOp::SetModelDefaults { model, reasoning } => {
             profile.set_model_defaults(model, reasoning).await?;
         }
@@ -264,6 +323,7 @@ async fn dispatch(node: &Rc<Node>, op: RuntimeOp, origin: Origin) -> Result<Runt
         }
         RuntimeOp::Status
         | RuntimeOp::WatchChanges
+        | RuntimeOp::Vault(_)
         | RuntimeOp::WatchThread(_)
         | RuntimeOp::CodeMode(_) => {
             return Err(Error::InvalidService(

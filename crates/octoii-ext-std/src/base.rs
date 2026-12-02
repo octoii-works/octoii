@@ -1,10 +1,16 @@
 use octoii_core::extension::{
     Context, ContextContributor, Extension, ExtensionRegistrar, LocalFuture, Section,
 };
+use siphon_sandbox::{Executor, SandboxError};
 use std::rc::Rc;
-#[derive(Default)]
-pub struct BaseExtension;
-impl Extension for BaseExtension {
+
+use crate::workspace::ConfinedWorkspace;
+
+const MAX_INSTRUCTION_BYTES: usize = 128 * 1024;
+
+pub(crate) struct BaseExtension<E>(pub(crate) Rc<ConfinedWorkspace<E>>);
+
+impl<E: Executor + 'static> Extension for BaseExtension<E> {
     fn name(&self) -> &str {
         "base"
     }
@@ -19,33 +25,74 @@ impl Extension for BaseExtension {
         Ok(())
     }
 }
-impl ContextContributor for BaseExtension {
+impl<E: Executor> ContextContributor for BaseExtension<E> {
     fn contribute<'a>(&'a self, context: &'a Context<'a>) -> LocalFuture<'a, Vec<Section>> {
         Box::pin(async move {
             let mut sections = vec![Section {
                 order: 0,
                 name: "environment".into(),
                 text: format!(
-                    "OS: {}\nThread: {}\nWorkspace: {}",
+                    "Runtime OS: {}\nThread: {}\nWorkspace: {}",
                     std::env::consts::OS,
                     context.thread_id,
-                    context
-                        .workspace
+                    self.0
+                        .root
+                        .as_deref()
                         .map_or_else(|| "none".into(), |p| p.display().to_string())
                 ),
             }];
-            if let Some(root) = context.workspace {
-                match tokio::fs::read_to_string(root.join("AGENTS.md")).await {
-                    Ok(text) => sections.push(Section {
-                        order: 10,
-                        name: "workspace_instructions".into(),
-                        text,
-                    }),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            if let Some(root) = &self.0.root {
+                match self.0.executor.read_file(&root.join("AGENTS.md")).await {
+                    Ok(bytes) => {
+                        if bytes.len() > MAX_INSTRUCTION_BYTES {
+                            return Err("workspace instructions exceed 128 KiB".into());
+                        }
+                        sections.push(Section {
+                            order: 10,
+                            name: "workspace_instructions".into(),
+                            text: String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?,
+                        });
+                    }
+                    Err(SandboxError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.to_string()),
                 }
             }
             Ok(sections)
         })
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+
+    #[tokio::test]
+    async fn instructions_follow_the_bound_directory_capability() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("project");
+        std::fs::create_dir(&root).unwrap();
+        let executor = LocalExecutor::new(
+            PathPolicy::new([root.clone()]).unwrap(),
+            PlatformSandbox::None,
+        );
+        let extension = BaseExtension(Rc::new(ConfinedWorkspace {
+            executor,
+            root: Some(root.clone()),
+        }));
+        let context = Context {
+            thread_id: "fixture",
+            workspace: Some(&root),
+        };
+        assert_eq!(extension.contribute(&context).await.unwrap().len(), 1);
+        std::fs::write(root.join("AGENTS.md"), "owning checkout").unwrap();
+        std::fs::rename(&root, base.join("bound")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "other checkout").unwrap();
+        assert_eq!(
+            extension.contribute(&context).await.unwrap()[1].text,
+            "owning checkout"
+        );
     }
 }

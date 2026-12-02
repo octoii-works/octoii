@@ -1,9 +1,6 @@
 //! One active transcript over bounded history and scoped document/extent data.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use octara::{
     model::identity::LogicalGroupKey,
@@ -30,7 +27,8 @@ use octoii_ui_core::live::ThreadLiveHub;
 use super::{
     TRANSCRIPT, bottom_pill, inbox, message,
     work::{
-        Entry, EntryKey, History, ProvisionalReply, SubagentRow, TimelineRow, subagent_status_row,
+        Entry, EntryKey, EventRow, History, ProvisionalReply, SubagentRow, TimelineRow,
+        subagent_status_row,
     },
 };
 use crate::{
@@ -57,6 +55,7 @@ pub(super) fn build(
     header_scroll_y: Signal<f32>,
 ) -> El {
     let thread: Arc<str> = Arc::from(id);
+    let window = app.data.window_id();
     let live = b.context::<ThreadLiveHub>().expect("thread live hub");
     let selection = b
         .context::<crate::selection::Selection>()
@@ -66,16 +65,31 @@ pub(super) fn build(
     let viewport_end = b.signal(None::<LayoutBox>);
     let tail = b.signal(None::<LayoutBox>);
     let trim_enabled = b.signal(false);
-    let anchor = b.signal(ViewportAnchor::FollowScroll);
+    // Keep the saved row in place while the restored list measures its content.
+    let initial_anchor = if b.read(|r| memory.bookmark(r, id).is_some()) {
+        ViewportAnchor::HoldRow
+    } else {
+        ViewportAnchor::FollowScroll
+    };
+    let anchor = b.signal(initial_anchor);
     b.provide(AnchorMode(anchor));
     let following = b.memo(move |r| match (r.get(viewport_end), r.get(tail)) {
         (Some(port), Some(end)) => end.rect.y <= port.rect.y + FOLLOW_THRESHOLD,
         _ => false,
     });
+    let after = b.memo(move |r| {
+        r.with(projection, |state| {
+            state.0.as_ref()?.transcript_after(window)
+        })
+    });
     b.watch(
-        move |r| (r.get(scroll).offset.y, r.get(following)),
-        move |w, &(offset, at_end), previous| {
-            if at_end && previous.is_some_and(|(old, _)| *old < offset) {
+        move |r| (r.get(scroll), r.get(following), r.get(after)),
+        move |w, &(state, at_end, after), previous| {
+            if at_end
+                && after.is_none()
+                && is_user_scrolling(state.activity)
+                && previous.is_some_and(|(old, _, _)| old.offset.y < state.offset.y)
+            {
                 w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
             }
         },
@@ -84,7 +98,9 @@ pub(super) fn build(
         (Some(port), Some(end)) => end.rect.y <= port.rect.y + JUMP_HIDE_THRESHOLD,
         _ => r.get(anchor) == ViewportAnchor::FollowScroll,
     });
-    let away = b.memo(move |r| r.get(viewport).is_some() && !r.get(near_bottom));
+    let away = b.memo(move |r| {
+        r.get(viewport).is_some() && (!r.get(near_bottom) || r.get(after).is_some())
+    });
     selection.clear_on_scroll(b, id, scroll);
     b.watch(
         move |r| r.get(scroll).offset.y > 0.5,
@@ -93,20 +109,48 @@ pub(super) fn build(
         },
     );
     paginate(b, app, &thread, projection, scroll);
-    trim_on_tail(b, app, thread.clone(), following, scroll, trim_enabled);
+    let at_tail = b.memo(move |r| r.get(following) && r.get(after).is_none());
+    trim_on_tail(
+        b,
+        app,
+        thread.clone(),
+        at_tail,
+        scroll,
+        trim_enabled,
+        anchor,
+    );
 
-    let cache = memory.mount(b, thread.clone());
     let theme = b.sample(app.appearance.prose_theme).theme;
     let documents = DocumentPrefetch::for_build(b, theme, crate::prose::parse_options());
     let announcement = b.signal(String::new());
     let entries = sync_transcript(
         b,
         live,
-        app.appearance.reduce_motion,
+        app,
         thread.clone(),
         projection,
         &documents,
         announcement,
+    );
+    let cache = memory.mount(b, thread.clone(), entries);
+    let reading_thread = thread.clone();
+    b.watch(
+        move |r| {
+            let state = r.get(scroll);
+            if !r.get(away) || !is_user_scrolling(state.activity) {
+                return None;
+            }
+            let position = cache.position(r)?;
+            memory::sequence(r, entries, &position)
+        },
+        move |w, sequence, _| {
+            if let Some(seq) = sequence {
+                w.set_if_changed(anchor, ViewportAnchor::HoldRow);
+                app.runtime(w)
+                    .reactive()
+                    .browse_history(&reading_thread, *seq);
+            }
+        },
     );
     let rows = entries
         .read_only()
@@ -184,7 +228,31 @@ pub(super) fn build(
             options,
             move |b, key, row| {
                 let body = match key.0.entry {
-                    Entry::Footer => render_footer(b, app, &row_thread, projection),
+                    Entry::Footer => {
+                        let thread = row_thread.clone();
+                        el().child(keyed_by(
+                            "transcript-footer-window",
+                            move |r| r.get(after),
+                            move |b, after| {
+                                let Some(after) = *after else {
+                                    return render_footer(b, app, &thread, projection);
+                                };
+                                let id = thread.clone();
+                                octara_kit::button("Load newer messages")
+                                    .test_id("thread-load-newer")
+                                    .on_press(move |w| {
+                                        w.set_if_changed(anchor, ViewportAnchor::HoldRow);
+                                        let runtime = app.runtime(w);
+                                        let id = id.clone();
+                                        let load = async move {
+                                            runtime.load_newer_history(&id, after).await
+                                        };
+                                        app.run(w, "Load newer messages", load, |_, ()| {});
+                                    })
+                                    .build()
+                            },
+                        ))
+                    }
                     Entry::LiveTools => message::live_tools(b, app, live),
                     _ => message::entry(b, app, &row_thread, key, row),
                 };
@@ -200,10 +268,37 @@ pub(super) fn build(
             },
             |_, row| message::copy_text(row),
         ));
+    let jump_requested = b.signal(false);
+    b.watch(
+        move |r| {
+            r.get(jump_requested)
+                && r.with(projection, |state| {
+                    state
+                        .0
+                        .as_ref()
+                        .is_some_and(|thread| thread.transcript_append_revision(window).is_some())
+                })
+        },
+        move |w, &at_recent_projection, _| {
+            if at_recent_projection {
+                w.set(jump_requested, false);
+                w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
+                w.scroll_to_end(TRANSCRIPT);
+            }
+        },
+    );
+    let jump_thread = thread.clone();
     let jump = move |w: &mut WriteCx<'_>| {
-        w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
-        w.set_if_changed(trim_enabled, true);
-        w.scroll_to_end(TRANSCRIPT);
+        w.set_if_changed(trim_enabled, false);
+        w.set_if_changed(jump_requested, true);
+        let runtime = app.runtime(w);
+        let id = jump_thread.clone();
+        app.run(
+            w,
+            "Return to latest messages",
+            async move { runtime.trim_history(&id).await },
+            |_, ()| {},
+        );
     };
     col()
         .position(Position::Relative)
@@ -226,7 +321,7 @@ pub(super) fn build(
                 .pointer_events_none()
                 .child(show(
                     move |r| r.get(away),
-                    move |_| bottom_pill(app, streaming, jump),
+                    move |_| bottom_pill(app, streaming, jump.clone()),
                 )),
         )
 }
@@ -255,13 +350,24 @@ pub(super) struct MarkdownBlock {
 #[derive(Clone)]
 enum MarkdownSource {
     Streaming(Arc<CachedBlock>),
-    Finished(Arc<FinishedBlock>),
+    Finished {
+        reply: Arc<FinishedReply>,
+        index: usize,
+    },
 }
 
-struct FinishedBlock {
-    document: Arc<CachedDocument>,
-    index: usize,
-    cached: OnceLock<Box<CachedBlock>>,
+struct FinishedReply {
+    event: EventRow,
+    profile: DocumentPrefetch,
+}
+
+impl FinishedReply {
+    fn document(&self) -> CachedDocument {
+        let ThreadEvent::AssistantTurn(reply) = self.event.0.as_ref() else {
+            unreachable!("finished reply owns an assistant event");
+        };
+        self.profile.document(&reply.text)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -286,17 +392,6 @@ impl MarkdownExtent {
 }
 
 impl MarkdownBlock {
-    fn finished(document: &Arc<CachedDocument>, index: usize) -> Self {
-        Self {
-            extent: MarkdownExtent::new(&document.blocks()[index].kind),
-            source: MarkdownSource::Finished(Arc::new(FinishedBlock {
-                document: Arc::clone(document),
-                index,
-                cached: OnceLock::new(),
-            })),
-        }
-    }
-
     fn streaming(block: CachedBlock) -> Self {
         Self {
             extent: MarkdownExtent::new(&block.ast().kind),
@@ -305,18 +400,13 @@ impl MarkdownBlock {
         }
     }
 
-    pub(super) fn resolve(&self) -> &CachedBlock {
+    pub(super) fn resolve(&self) -> CachedBlock {
         match &self.source {
-            MarkdownSource::Streaming(block) => block,
-            MarkdownSource::Finished(block) => block.cached.get_or_init(|| {
-                // Defer materializing source slices and overlays until a block is needed.
-                Box::new(
-                    block
-                        .document
-                        .block(block.index)
-                        .expect("projected Markdown block"),
-                )
-            }),
+            MarkdownSource::Streaming(block) => block.as_ref().clone(),
+            MarkdownSource::Finished { reply, index } => reply
+                .document()
+                .block(*index)
+                .expect("block indexed from the same immutable reply"),
         }
     }
 
@@ -337,7 +427,13 @@ impl PartialEq for MarkdownBlock {
             (MarkdownSource::Streaming(a), MarkdownSource::Streaming(b)) if Arc::ptr_eq(a, b) => {
                 true
             }
-            (MarkdownSource::Finished(a), MarkdownSource::Finished(b)) if Arc::ptr_eq(a, b) => true,
+            (
+                MarkdownSource::Finished { reply: a, index },
+                MarkdownSource::Finished {
+                    reply: b,
+                    index: other,
+                },
+            ) => index == other && a.event == b.event,
             _ => self.resolve() == other.resolve(),
         }
     }
@@ -349,7 +445,11 @@ fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, Timelin
             let ThreadEvent::AssistantTurn(reply) = event.0.as_ref() else {
                 unreachable!("assistant row has an assistant event");
             };
-            let document = Arc::new(profile.document(&reply.text));
+            let source = Arc::new(FinishedReply {
+                event: event.clone(),
+                profile: profile.clone(),
+            });
+            let document = source.document();
             let reasoning = reply
                 .reasoning
                 .as_deref()
@@ -358,7 +458,17 @@ fn project(row: &TimelineRow, profile: &DocumentPrefetch) -> Vec<(usize, Timelin
             reply_rows(
                 Some(*sequence),
                 reasoning,
-                (0..document.blocks().len()).map(|index| MarkdownBlock::finished(&document, index)),
+                document
+                    .blocks()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| MarkdownBlock {
+                        extent: MarkdownExtent::new(&block.kind),
+                        source: MarkdownSource::Finished {
+                            reply: source.clone(),
+                            index,
+                        },
+                    }),
             )
         }
         TimelineRow::Provisional(reply) => {
@@ -426,7 +536,7 @@ fn live_text(
 fn sync_transcript(
     b: &mut BuildCx<'_>,
     live: ThreadLiveHub,
-    reduce_motion: ReadSignal<bool>,
+    app: App,
     thread: Arc<str>,
     projection: ReadSignal<SharedThread>,
     profile: &DocumentPrefetch,
@@ -434,22 +544,24 @@ fn sync_transcript(
 ) -> Entries {
     let footer = EntryKey::new(&thread, Entry::Footer);
     let entries = b.list_from([(footer, TimelineRow::Footer)]);
-    let text = live_text(b, live.text_buffer, reduce_motion);
+    let text = live_text(b, live.text_buffer, app.appearance.reduce_motion);
+    let window = app.data.window_id();
     let mut history = History::default();
     let mut held = BTreeSet::new();
     let mut blocks = StreamingBlocks::new(profile);
+    let profile = profile.clone();
     let source_thread = thread.clone();
     b.watch(
         move |r| {
-            let (events, committed) = r.with(projection, |state| match &state.0 {
+            let (events, committed, historical) = r.with(projection, |state| match &state.0 {
                 Some(thread) => (
-                    Some(SharedEvents::from(thread.as_ref())),
-                    thread.live_covered_generation(),
+                    Some(SharedEvents { events: thread.transcript_events(window).clone(), revision: thread.transcript_append_revision(window) }),
+                    thread.live_covered_generation(), thread.transcript_after(window).is_some(),
                 ),
-                None => (None, None),
+                None => (None, None, false),
             });
-            let active = live.assistant_item(r, &source_thread).filter(|id| committed.is_none_or(|seq| id.0 > seq));
-            let tools = live.owns(r, &source_thread) && r.len(live.tools) > 0;
+            let active = live.assistant_item(r, &source_thread).filter(|id| !historical && committed.is_none_or(|seq| id.0 > seq));
+            let tools = !historical && live.owns(r, &source_thread) && r.len(live.tools) > 0;
             let activity = active.map(|item| {
                 let buffer = r.get(text);
                 LiveReply {
@@ -459,15 +571,17 @@ fn sync_transcript(
                     reasoning: r.text_cursor(live.reasoning_buffer),
                 }
             });
-            (events, committed, activity, tools)
+            (events, committed, activity, tools, historical)
         },
-        move |w, (events, committed, activity, tools), previous| {
+        move |w, (events, committed, activity, tools, historical), previous| {
             history.sync(w, entries, &thread, events.as_ref());
-            retire_unsettled(w, entries, &thread, &mut held, *committed);
+            retire_unsettled(w, entries, &thread, &mut held, |id| {
+                *historical || committed.is_some_and(|seq| id.0 <= seq)
+            });
 
             if let Some(LiveReply { item: id, buffer, text, reasoning }) = *activity {
                 let prior = previous
-                    .and_then(|(_, _, prior, _)| *prior)
+                    .and_then(|(_, _, prior, _, _)| *prior)
                     .filter(|prior| prior.item == id);
                 let key = EntryKey::new(&thread, Entry::Assistant(id));
                 let previous_count = w.with_row(entries, &key, |row| match row {
@@ -529,6 +643,9 @@ fn sync_transcript(
                     }
                 }
             } else {
+                if held.is_empty() && blocks.rendered.is_some() {
+                    blocks = StreamingBlocks::new(&profile);
+                }
                 w.set_if_changed(announcement, String::new());
             }
 
@@ -551,19 +668,15 @@ fn sync_transcript(
 }
 
 /// The live buffers may disappear or advance before verified history catches up.
-/// Their provisional rows stay mounted until that history covers their item IDs.
+/// Keep provisional rows until their durable events arrive or the reader leaves the tail.
 fn retire_unsettled(
     w: &mut WriteCx<'_>,
     entries: Entries,
     thread: &Arc<str>,
     held: &mut BTreeSet<AssistantItemId>,
-    committed: Option<u64>,
+    covered: impl Fn(AssistantItemId) -> bool,
 ) {
-    while let Some(id) = held
-        .first()
-        .copied()
-        .filter(|id| committed.is_some_and(|seq| id.0 <= seq))
-    {
+    while let Some(id) = held.first().copied().filter(|&id| covered(id)) {
         held.pop_first();
         let key = EntryKey::new(thread, Entry::Assistant(id));
         if w.with_row(entries, &key, |row| {
@@ -664,22 +777,29 @@ fn paginate(
 ) {
     let near_top = b.signal(false);
     b.watch(
-        move |r| r.get(scroll).offset.y,
-        move |w, offset, previous| {
-            if *offset > HISTORY_LEAD {
+        move |r| {
+            let state = r.get(scroll);
+            (state.offset.y, state.activity)
+        },
+        move |w, &(offset, activity), previous| {
+            if offset > HISTORY_LEAD {
                 w.set_if_changed(near_top, false);
-            } else if previous.is_some_and(|old| old > offset) {
+            } else if is_user_scrolling(activity) && previous.is_some_and(|(old, _)| *old > offset)
+            {
                 w.set_if_changed(near_top, true);
             }
         },
     );
+    let window = app.data.window_id();
     let page_thread = id.clone();
     b.watch(
         move |r| {
             if !r.get(near_top) {
                 return None;
             }
-            r.with(projection, |state| state.0.as_ref()?.history_before)
+            r.with(projection, |state| {
+                state.0.as_ref()?.transcript_before(window)
+            })
         },
         move |w, before, _| {
             if let Some(before) = *before {
@@ -697,17 +817,27 @@ fn paginate(
                                 .snapshot()
                                 .threads
                                 .get(thread.as_ref())
-                                .and_then(|row| row.events.first_key_value().map(|(seq, _)| *seq));
+                                .and_then(|row| {
+                                    row.transcript_events(window)
+                                        .first_key_value()
+                                        .map(|(seq, _)| *seq)
+                                });
                             runtime.load_older_history(&thread, cursor).await?;
                             let snapshot = runtime.reactive().snapshot();
                             let Some(row) = snapshot.threads.get(thread.as_ref()) else {
                                 return Ok(());
                             };
-                            let Some(next) = row.history_before.filter(|next| *next < cursor)
+                            let Some(next) =
+                                row.transcript_before(window).filter(|next| *next < cursor)
                             else {
                                 return Ok(());
                             };
-                            if row.events.first_key_value().map(|(seq, _)| *seq) != old_first {
+                            if row
+                                .transcript_events(window)
+                                .first_key_value()
+                                .map(|(seq, _)| *seq)
+                                != old_first
+                            {
                                 return Ok(());
                             }
                             cursor = next;
@@ -720,6 +850,13 @@ fn paginate(
     );
 }
 
+fn is_user_scrolling(activity: ScrollActivity) -> bool {
+    matches!(
+        activity,
+        ScrollActivity::DirectDrag | ScrollActivity::ThumbDrag { .. } | ScrollActivity::Momentum
+    )
+}
+
 fn trim_on_tail(
     b: &mut BuildCx<'_>,
     app: App,
@@ -727,24 +864,20 @@ fn trim_on_tail(
     following: ReadSignal<bool>,
     scroll: Signal<ScrollState>,
     trim_enabled: Signal<bool>,
+    anchor: Signal<ViewportAnchor>,
 ) {
     b.watch(
         move |r| (r.get(following), r.get(scroll).activity),
         move |w, &(tail, activity), previous| {
             // The virtual list can briefly mount its footer before a saved anchor settles.
-            let scrolling = matches!(
-                activity,
-                ScrollActivity::DirectDrag
-                    | ScrollActivity::ThumbDrag { .. }
-                    | ScrollActivity::Momentum
-            );
-            if scrolling {
+            if is_user_scrolling(activity) {
                 w.set_if_changed(trim_enabled, true);
             }
             if !tail || !previous.is_some_and(|(was_tail, _)| !was_tail) || !w.get(trim_enabled) {
                 return;
             }
             w.set(trim_enabled, false);
+            w.set_if_changed(anchor, ViewportAnchor::FollowScroll);
             let runtime = app.runtime(w);
             let thread = thread.clone();
             app.run(
@@ -1000,7 +1133,7 @@ fn prefetch(
         b.spawn("Prefetch transcript text", move |task| async move {
             task.background(move || {
                 for block in blocks {
-                    let block = block.resolve().clone().with_theme(&markdown_theme);
+                    let block = block.resolve().with_theme(&markdown_theme);
                     block.warm_highlights();
                     for text in block.text_descriptions() {
                         shaper.pre_shape(&text.request(base, &theme, width));
@@ -1024,14 +1157,13 @@ fn prefetch(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use octara::{HostCommand, HostReply, Input};
     use octara_inspect::HeadlessDriver;
     use octara_markdown::{MarkdownTheme, markdown_block};
     use octoii_core::llm::LlmResponse;
 
-    use super::{super::work::EventRow, *};
+    use super::*;
     use crate::selection::ReplyItem;
 
     fn tree(driver: &HeadlessDriver, window: WindowId) -> &octara::Tree {
@@ -1115,8 +1247,9 @@ mod tests {
 
     #[test]
     fn history_estimates_do_not_materialize_markdown_rows() {
+        let cache = octara_markdown::DocumentCache::new(1, 1);
         let profile = DocumentPrefetch::new(
-            octara_markdown::DocumentCache::default(),
+            cache.clone(),
             MarkdownTheme::default(),
             crate::prose::parse_options(),
         );
@@ -1124,13 +1257,12 @@ mod tests {
             text: "見👋β\n\n```text\none\ntwo\n```\n".into(),
             ..Default::default()
         };
-        let rows = project(
-            &TimelineRow::Assistant {
-                sequence: 1,
-                event: EventRow(Arc::new(ThreadEvent::AssistantTurn(reply))),
-            },
-            &profile,
-        );
+        let row = TimelineRow::Assistant {
+            sequence: 1,
+            event: EventRow(Arc::new(ThreadEvent::AssistantTurn(reply))),
+        };
+        let rows = project(&row, &profile);
+        let rebuilt_rows = project(&row, &profile);
         let [
             (_, TimelineRow::Markdown { block: first, .. }),
             (_, TimelineRow::Markdown { block: second, .. }),
@@ -1141,14 +1273,20 @@ mod tests {
         assert_eq!(first.height(16.0), 48.0);
         assert_eq!(first.height(24.0), 28.0);
         assert_eq!(second.height(16.0), 79.0);
-        for block in [first, second] {
-            let MarkdownSource::Finished(block) = &block.source else {
-                panic!("expected a finished block");
-            };
-            assert!(block.cached.get().is_none());
-        }
+        let MarkdownSource::Finished { reply, .. } = &first.source else {
+            panic!("expected a finished reply");
+        };
+        let ast = Arc::downgrade(&reply.document().blocks()[0]);
+        profile.document("Evict the reply from the one-document cache");
+        assert!(ast.upgrade().is_none());
+        let parses = cache.stats().parses;
+        assert!(rows == rebuilt_rows);
+        assert_eq!(cache.stats().parses, parses);
         assert_eq!(first.resolve().source_segment(), "見👋β\n\n");
-        assert!(std::ptr::eq(first.resolve(), first.clone().resolve()));
+        assert_eq!(
+            second.resolve().source_segment(),
+            "```text\none\ntwo\n```\n"
+        );
     }
 
     #[test]
@@ -1236,14 +1374,14 @@ mod tests {
             )
         };
         let mut events = SharedEvents {
-            events: Arc::new(BTreeMap::new()),
-            revision: 0,
+            events: Arc::default(),
+            revision: Some(0),
         };
         driver
             .app_mut()
             .update(|w| {
                 history.sync(w, entries, &thread, Some(&events));
-                retire_unsettled(w, entries, &thread, &mut held, None);
+                retire_unsettled(w, entries, &thread, &mut held, |_| false);
             })
             .unwrap();
         assert_eq!(tree(&driver, window).test_ids("live-text"), &[first]);
@@ -1261,7 +1399,7 @@ mod tests {
             .app_mut()
             .update(|w| {
                 history.sync(w, entries, &thread, Some(&events));
-                retire_unsettled(w, entries, &thread, &mut held, Some(item.0));
+                retire_unsettled(w, entries, &thread, &mut held, |id| id.0 <= item.0);
             })
             .unwrap();
         let tree = tree(&driver, window);
@@ -1292,7 +1430,7 @@ mod tests {
             entries,
             &thread,
             &mut held,
-            Some(6),
+            |id| id.0 <= 6,
         );
         assert_eq!(held, BTreeSet::from([AssistantItemId(8)]));
         assert_eq!(world.read().keys(entries), [key(AssistantItemId(8))]);
@@ -1356,9 +1494,7 @@ mod tests {
                         options,
                         |b, (entry, part), row| {
                             markdown_block(b, move |r| match r.try_get(row) {
-                                Some(TimelineRow::Markdown { block, .. }) => {
-                                    Some(block.resolve().clone())
-                                }
+                                Some(TimelineRow::Markdown { block, .. }) => Some(block.resolve()),
                                 _ => None,
                             })
                             .h(25.0)

@@ -11,11 +11,17 @@ use std::{
 use nix::unistd::geteuid;
 use octoii_client::{
     RuntimeEvent, RuntimeOp, RuntimeReply,
-    ipc::{DAEMON_PROTOCOL_VERSION, DaemonStatus, SOCKET_NAME, WireReply, read_frame, write_frame},
+    ipc::{
+        ApprovalPresenceError, DAEMON_PROTOCOL_VERSION, DaemonStatus, SOCKET_NAME, VaultInput,
+        VaultOp, WireReply, read_frame, write_frame,
+    },
     reactive::ReactiveStore,
 };
-use octoii_core::stream::{LiveRecvError, LiveSubscription};
-use octoii_runtime::hosting::{Node, execute_resident_op};
+use octoii_core::{
+    agent::{ApprovalKind, SecretRequestMode},
+    stream::{LiveRecvError, LiveSubscription},
+};
+use octoii_runtime::hosting::{Node, execute_resident_op, execute_resident_vault};
 use siphon_store::{RefWatch, RefWatchUpdate};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite},
@@ -209,6 +215,9 @@ async fn connection(
         frame = timeout(IO_TIMEOUT, read_frame(&mut stream)) => frame??,
     };
     let request = match request {
+        RuntimeOp::Vault(op) => {
+            return serve_vault(&mut stream, &node, &approval_presence, op, &mut closing).await;
+        }
         RuntimeOp::CodeMode(request) => {
             let (send_progress, mut progress) = tokio::sync::mpsc::channel(32);
             let task = code_mode.execute(&node, request, Some(send_progress));
@@ -286,6 +295,65 @@ async fn connection(
         },
         result = watch.serve(&node, writer) => result,
     }
+}
+
+async fn serve_vault(
+    stream: &mut UnixStream,
+    node: &Rc<Node>,
+    presence: &ApprovalPresence,
+    op: VaultOp,
+    closing: &mut watch::Receiver<()>,
+) -> io::Result<()> {
+    let (connected, connection) = watch::channel(());
+    let approval = if let VaultOp::Collect { thread, intent, .. } = &op {
+        let authorize = async {
+            let (_, request) = node.current_approval(thread, intent).await?;
+            if !intent.approves()
+                || !matches!(
+                    request.kind,
+                    ApprovalKind::SecretRequest {
+                        mode: SecretRequestMode::CollectNew,
+                        ..
+                    }
+                )
+            {
+                return Err(ApprovalPresenceError::Rejected.into());
+            }
+            presence
+                .authorize(node, thread, intent, connection)
+                .await?
+                .ok_or_else(|| ApprovalPresenceError::Rejected.into())
+        };
+        let result = tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            done = wait_for_approval_disconnect(stream) => return done,
+            result = authorize => result,
+        };
+        match result {
+            Ok(approval) => Some(approval),
+            Err(error) => return send(stream, &WireReply::Err(error)).await,
+        }
+    } else {
+        None
+    };
+    send(stream, &WireReply::Ok(RuntimeReply::VaultReady)).await?;
+    let VaultInput(value) = tokio::select! {
+        biased;
+        _ = closing.changed() => return Ok(()),
+        frame = timeout(IO_TIMEOUT, read_frame(stream)) => {
+            // A decoder error could contain material supplied in the vault frame.
+            frame?.map_err(|error| io::Error::new(error.kind(), "invalid vault input"))?
+        }
+    };
+    let reply = tokio::select! {
+        biased;
+        _ = closing.changed() => return Ok(()),
+        done = wait_for_approval_disconnect(stream) => return done,
+        reply = execute_resident_vault(node, op, value, approval) => reply,
+    };
+    drop(connected);
+    send(stream, &reply).await
 }
 
 async fn wait_for_approval_disconnect(stream: &mut UnixStream) -> io::Result<()> {
@@ -600,8 +668,13 @@ mod tests {
                 .await
                 .unwrap();
             let snapshot = store.snapshot();
-            assert!(snapshot.foreground.is_none());
-            assert!(!snapshot.focused_views.contains_key(id));
+            assert!(snapshot.window(store.window_id()).thread.is_none());
+            assert!(
+                !snapshot
+                    .window(store.window_id())
+                    .focused_views
+                    .contains_key(id)
+            );
             assert_eq!(snapshot.catalog.peer_paths["test-peer"], path);
             assert!(client.search("Cached thread").await.unwrap().is_empty());
             client.shutdown().await.unwrap();
@@ -847,6 +920,78 @@ mod tests {
             write_frame(&mut client, &operation).await.unwrap();
             (client, task)
         }
+    }
+
+    #[tokio::test]
+    async fn collect_new_socket_admits_values_only_after_exact_presence() {
+        LocalSet::new().run_until(async {
+            let (fixture, mut prompts) = ApprovalFixture::new().await;
+            let ApprovalKind::ToolCalls(calls) = &fixture.request.kind else { unreachable!() };
+            let mut call = calls[0].clone();
+            call.call.name = "secret.request".into();
+            call.call.arguments = json!({
+                "label": "new", "purpose": "Publish", "consumer": "fixture.publish @ https://example.test/mcp",
+                "mode": "collect_new"
+            });
+            call.approval_requirement = Some(
+                octoii_core::agent::ToolApprovalRequirement::new(
+                    &octoii_core::permissions::Effect::RequestSecret, None,
+                ).unwrap()
+            );
+            let request = ApprovalRequest {
+                id: fixture.request.id.clone(),
+                kind: ApprovalKind::SecretRequest {
+                    call: Box::new(call), label: "new".into(), purpose: "Publish".into(),
+                    consumer: "fixture.publish @ https://example.test/mcp".into(),
+                    mode: SecretRequestMode::CollectNew,
+                },
+                review_reason: None,
+            };
+            let operation = |request: &ApprovalRequest| RuntimeOp::Vault(VaultOp::Collect {
+                thread: fixture.thread.id.clone(),
+                intent: ApprovalIntent::respond(request, ApprovalDecision::Approve, None).unwrap(),
+                options: Default::default(),
+            });
+            let profile = fixture.node.profile();
+            fixture.set_pending(&request).await;
+            let (mut stale, task) = fixture.open(operation(&fixture.request)).await;
+            assert!(matches!(read_frame::<WireReply>(&mut stale).await.unwrap(), Err(OperationError::Rejected(_))));
+            task.await.unwrap().unwrap();
+            assert!(prompts.try_recv().is_err());
+
+            let (mut unauthenticated, task) = fixture.open(operation(&request)).await;
+            let (_, decide) = prompts.recv().await.unwrap();
+            write_frame(&mut unauthenticated, &VaultInput("premature-sentinel".into())).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap_err().kind(), ErrorKind::InvalidData);
+            assert!(decide.send(Ok(())).is_err());
+
+            let (mut rejected, task) = fixture.open(operation(&request)).await;
+            let (reason, decide) = prompts.recv().await.unwrap();
+            assert!(reason.contains("new") && reason.contains("Publish") && reason.contains("https://example.test/mcp"));
+            decide.send(Err(ApprovalPresenceError::Cancelled)).unwrap();
+            assert!(matches!(read_frame::<WireReply>(&mut rejected).await.unwrap(),
+                Err(OperationError::ApprovalPresence(ApprovalPresenceError::Cancelled))));
+            task.await.unwrap().unwrap();
+
+            let (mut abandoned, task) = fixture.open(operation(&request)).await;
+            let (_, decide) = prompts.recv().await.unwrap();
+            decide.send(Ok(())).unwrap();
+            assert!(matches!(read_frame::<WireReply>(&mut abandoned).await.unwrap(), Ok(RuntimeReply::VaultReady)));
+            drop(abandoned);
+            assert_eq!(task.await.unwrap().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            assert!(profile.secret_names().await.unwrap().is_empty());
+            assert!(profile.secret("new").await.unwrap().is_none());
+
+            profile.set_secret("new", "existing-sentinel".into()).await.unwrap();
+            let (mut collision, task) = fixture.open(operation(&request)).await;
+            let (_, decide) = prompts.recv().await.unwrap();
+            decide.send(Ok(())).unwrap();
+            assert!(matches!(read_frame::<WireReply>(&mut collision).await.unwrap(), Ok(RuntimeReply::VaultReady)));
+            write_frame(&mut collision, &VaultInput("collision-sentinel".into())).await.unwrap();
+            assert!(matches!(read_frame::<WireReply>(&mut collision).await.unwrap(), Err(OperationError::SecretLabelTaken)));
+            task.await.unwrap().unwrap();
+            assert_eq!(profile.secret("new").await.unwrap().unwrap().value, "existing-sentinel".into());
+        }).await;
     }
 
     #[tokio::test]

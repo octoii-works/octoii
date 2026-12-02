@@ -2,8 +2,9 @@
 #[cfg(unix)]
 use crate::profile::MEMBERSHIP_FILE;
 use crate::reactive::{
-    ARTIFACTS, HistoryPage, MessageInput, ReactiveStore, Source, VIEWS, catalog_key,
-    thread_key_is_projected,
+    ARTIFACTS, EventHistory, HISTORY_EVENT_BUDGET, HISTORY_HIGH_WATER, HistoricalWindow,
+    HistoryPage, HistoryReset, MessageInput, ReactiveStore, Source, ThreadProjection, VIEWS,
+    bookmark_bounds, catalog_key, event_sequence, thread_key_is_projected,
 };
 use crate::{
     Error, Result,
@@ -21,7 +22,7 @@ use octoii_core::{
     index::{SearchIndex, SearchScope},
     memory::{MemoryEntry, SKILL_SCOPE_TAG, memory_scope_id},
     schema::{HANDOFF, INBOX, META, PROVIDER_HANDLE_CHAIN, STATE, decode},
-    secrets::{SECRETS, secrets_scope_id},
+    secrets::{SECRET_NAMES, secrets_scope_id},
     view::DurableView,
 };
 use serde::de::DeserializeOwned;
@@ -57,7 +58,6 @@ pub type LocalReader =
     ScopeReader<TokioPackReader, TokioPackReader, ScopeVerifier, PersonalMembership>;
 
 const HISTORY_TURNS: usize = 48;
-const HISTORY_EVENT_BUDGET: u64 = 256;
 const HISTORY_READ_BATCH: u64 = 64;
 
 // Readers can be replaced on roster rotation and evicted for cold threads.
@@ -511,7 +511,7 @@ impl ReadProfile {
         projected.invalidate();
         let scope = self.scope(id)?;
         let prefix = match source {
-            Source::Secrets => SECRETS,
+            Source::Secrets => SECRET_NAMES,
             Source::Catalog | Source::Thread(_) => b"",
         };
         let subscription = Rc::new(());
@@ -564,10 +564,15 @@ impl ReadProfile {
             previous.check_next(revision)?;
         }
         let position = revision.map(|revision| revision.position);
-        // Archiving removes hot rows and publishes their immutable archive
-        // index together. Reconcile logical history across both tiers.
+        let projection = store.snapshot();
+        let thread = match source {
+            Source::Thread(id) => projection.threads.get(id).map(AsRef::as_ref),
+            _ => None,
+        };
+        // Archive publication changes physical keys. Large cursor advances also
+        // use bounded range reads so the client never loads the intervening events.
         let changes = changes.filter(|changes| {
-            !matches!(source, Source::Thread(_)) || !archive_rows_changed(changes)
+            !matches!(source, Source::Thread(_)) || !history_needs_reset(changes, thread)
         });
         let mut integrated = projected.integrated_inbox_proposal;
         let proposals = match source {
@@ -578,14 +583,25 @@ impl ReadProfile {
             ),
         };
 
+        let retained_turns = (matches!(source, Source::Thread(_))
+            && projected
+                .snapshot
+                .as_ref()
+                .is_none_or(|previous| previous.retained_roots() != next.retained_roots()))
+        .then(|| {
+            ReadScopeCx::at(&scope, &next)
+                .checkpoints()
+                .filter_map(octoii_core::agent::retained_turn_id)
+                .collect()
+        });
+
         if projected
             .snapshot
             .as_ref()
             .is_some_and(|current| current.ref_hash() == next.ref_hash())
         {
-            store.project_durable(source, &[], proposals, None)?;
+            store.project_durable(source, &[], proposals, None, retained_turns)?;
         } else if let Some(changes) = changes {
-            let projection = store.snapshot();
             let relevant = |key: &[u8]| match source {
                 Source::Catalog => {
                     catalog_key(key)
@@ -594,21 +610,30 @@ impl ReadProfile {
                             .get(key)
                             .is_none_or(|receipt| position >= Some(receipt.position))
                 }
-                Source::Secrets => key.starts_with(SECRETS),
-                Source::Thread(thread) => thread_key_is_projected(
-                    key,
-                    projection
-                        .threads
-                        .get(thread)
-                        .and_then(|thread| thread.history_before),
-                ),
+                Source::Secrets => key.starts_with(SECRET_NAMES),
+                Source::Thread(thread) => {
+                    thread_key_is_projected(key, projection.threads.get(thread).map(AsRef::as_ref))
+                }
             };
-            let diffs = stream::iter(changes.into_iter().filter(|change| relevant(change.key())))
-                .map(|change| changed_value(&scope, &next, change))
-                .buffered(8)
-                .try_collect::<Vec<_>>()
-                .await?;
-            store.project_durable(source, &diffs, proposals, None)?;
+            let changes = changes.into_iter().filter(|change| relevant(change.key()));
+            let diffs = if matches!(source, Source::Secrets) {
+                changes
+                    .map(|change| match change {
+                        KeyChange::Put(key) => KeyDiff::Put {
+                            key,
+                            value: Bytes::new(),
+                        },
+                        KeyChange::Delete(key) => KeyDiff::Delete { key },
+                    })
+                    .collect()
+            } else {
+                stream::iter(changes)
+                    .map(|change| changed_value(&scope, &next, change))
+                    .buffered(8)
+                    .try_collect::<Vec<_>>()
+                    .await?
+            };
+            store.project_durable(source, &diffs, proposals, None, retained_turns)?;
         } else {
             let mut history = None;
             let rows = match source {
@@ -625,15 +650,14 @@ impl ReadProfile {
                     );
                     rows
                 }
-                Source::Secrets => scope.range(&next, KeyRange::prefix(SECRETS)).await?,
-                Source::Thread(thread) => {
+                Source::Secrets => scope.range(&next, KeyRange::prefix(SECRET_NAMES)).await?,
+                Source::Thread(_) => {
                     let read = ReadScopeCx::at(&scope, &next);
-                    let projection = store.snapshot();
-                    history = Some(reset_history(&read, projection.threads.get(thread)).await?);
+                    history = Some(reset_history(&read, thread).await?);
                     thread_rows(&read).await?
                 }
             };
-            store.reset_durable(source, rows, proposals, history)?;
+            store.reset_durable(source, rows, proposals, history, retained_turns)?;
         }
         if let Some(revision) = revision {
             watermarks.insert(id, revision);
@@ -658,7 +682,13 @@ impl ReadProfile {
         let proposals = self
             .proposed_message_inputs(&scope, &mut integrated)
             .await?;
-        store.project_durable(&Source::Thread(thread.into()), &[], Some(proposals), None)?;
+        store.project_durable(
+            &Source::Thread(thread.into()),
+            &[],
+            Some(proposals),
+            None,
+            None,
+        )?;
         projected.integrated_inbox_proposal = integrated;
         Ok(())
     }
@@ -675,7 +705,31 @@ impl ReadProfile {
             .filter(|_| projected.is_verified())
             .ok_or(Error::Projection("thread snapshot is unavailable"))?;
         let scope = self.scope(id)?;
-        history_page(&ReadScopeCx::at(&scope, snapshot), before.saturating_sub(1)).await
+        history_page(
+            &ReadScopeCx::at(&scope, snapshot),
+            before.saturating_sub(1),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn bookmark_window(
+        &self,
+        id: ScopeId,
+        projected: &ProjectedScope,
+        anchor: u64,
+        previous: &Arc<EventHistory>,
+    ) -> Result<HistoricalWindow> {
+        let snapshot = projected
+            .snapshot
+            .as_ref()
+            .filter(|_| projected.is_verified())
+            .ok_or(Error::Projection("thread snapshot is unavailable"))?;
+        let scope = self.scope(id)?;
+        let read = ReadScopeCx::at(&scope, snapshot);
+        let end = read.event_cursor().await?;
+        let (first, last) = bookmark_bounds(anchor, end);
+        read_window(&read, first, last, previous).await
     }
 
     async fn proposed_message_inputs(
@@ -925,10 +979,14 @@ async fn watch_snapshot(
     Ok(None)
 }
 
-fn archive_rows_changed(changes: &[KeyChange]) -> bool {
-    changes
-        .iter()
-        .any(|change| change.key().starts_with(EVENT_ARCHIVE_PREFIX))
+fn history_needs_reset(changes: &[KeyChange], thread: Option<&ThreadProjection>) -> bool {
+    let last = thread
+        .and_then(|thread| thread.events.last_key_value())
+        .map_or(0, |(&seq, _)| seq);
+    changes.iter().any(|change| {
+        change.key().starts_with(EVENT_ARCHIVE_PREFIX) || matches!(change, KeyChange::Put(key)
+            if event_sequence(key).is_some_and(|seq| seq.saturating_sub(last) > HISTORY_EVENT_BUDGET))
+    })
 }
 
 async fn changed_value(
@@ -976,44 +1034,109 @@ async fn catalog_rows(
 
 async fn reset_history(
     read: &ReadScopeCx<'_, impl DurableReader>,
-    previous: Option<&Arc<crate::reactive::ThreadProjection>>,
-) -> Result<HistoryPage> {
+    previous: Option<&ThreadProjection>,
+) -> Result<HistoryReset> {
     let end = read.event_cursor().await?;
-    let Some(previous) = previous else {
-        return history_page(read, end).await;
+    let tail = match previous {
+        Some(previous) => {
+            let first = previous.history_before.unwrap_or(1);
+            let last = previous.events.last_key_value().map_or(0, |(&seq, _)| seq);
+            if first <= end
+                && end - first < HISTORY_HIGH_WATER
+                && end.saturating_sub(last) <= HISTORY_EVENT_BUDGET
+            {
+                let events = read_history_range(read, first, end, &previous.events).await?;
+                HistoryPage {
+                    before: previous.history_before,
+                    events,
+                }
+            } else {
+                history_page(read, end, Some(&previous.events)).await?
+            }
+        }
+        None => history_page(read, end, None).await?,
     };
-    let last_loaded = previous.events.last_key_value().map_or(0, |(&seq, _)| seq);
-    let first = previous.history_before.unwrap_or(1);
-    if end.saturating_sub(last_loaded) > HISTORY_EVENT_BUDGET || (first > 1 && end < first) {
-        return history_page(read, end).await;
+    let mut historical = BTreeMap::new();
+    if let Some(previous) = previous
+        && end > 0
+    {
+        for (&id, browse) in previous.browsing.iter() {
+            let range = if let Some(range) = &browse.range
+                && range.first <= end
+            {
+                Some(read_window(read, range.first, range.last.min(end), &range.events).await?)
+            } else if browse.anchor < tail.before.unwrap_or(1) {
+                let (first, last) = bookmark_bounds(browse.anchor, end);
+                Some(read_window(read, first, last, &previous.events).await?)
+            } else {
+                None
+            };
+            if let Some(range) = range {
+                historical.insert(id, range);
+            }
+        }
     }
+    Ok(HistoryReset { tail, historical })
+}
+
+async fn read_window(
+    read: &ReadScopeCx<'_, impl DurableReader>,
+    first: u64,
+    last: u64,
+    previous: &Arc<EventHistory>,
+) -> Result<HistoricalWindow> {
+    let rows = read_history_range(read, first, last, previous).await?;
+    let same = rows.len() == previous.len()
+        && rows
+            .iter()
+            .zip(previous.iter())
+            .all(|((seq, a), (old, b))| seq == old && Arc::ptr_eq(a, b));
+    let events = if same {
+        previous.clone()
+    } else {
+        Arc::new(rows.into_iter().collect())
+    };
+    Ok(HistoricalWindow {
+        first,
+        last,
+        events,
+    })
+}
+
+async fn read_history_range(
+    read: &ReadScopeCx<'_, impl DurableReader>,
+    first: u64,
+    end: u64,
+    previous: &EventHistory,
+) -> Result<BTreeMap<u64, Arc<ThreadEvent>>> {
     let mut events = BTreeMap::new();
     let mut batch_start = first;
     while batch_start <= end {
         let batch_end = end.min(batch_start.saturating_add(HISTORY_READ_BATCH - 1));
         for (seq, value) in read.read_events_range(batch_start..=batch_end).await? {
-            let event = match previous.events.get(&seq) {
-                Some(previous) if octoii_core::schema::encode(previous.as_ref())? == value => {
-                    Arc::clone(previous)
-                }
-                _ => Arc::new(decode(&value)?),
-            };
-            events.insert(seq, event);
+            events.insert(seq, projected_event(&value, previous.get(&seq))?);
         }
         if batch_end == end {
             break;
         }
         batch_start = batch_end + 1;
     }
-    Ok(HistoryPage {
-        before: previous.history_before,
-        events,
-    })
+    Ok(events)
+}
+
+fn projected_event(value: &Bytes, previous: Option<&Arc<ThreadEvent>>) -> Result<Arc<ThreadEvent>> {
+    if let Some(previous) = previous
+        && octoii_core::schema::encode(previous.as_ref())? == *value
+    {
+        return Ok(previous.clone());
+    }
+    Ok(Arc::new(decode(value)?))
 }
 
 async fn history_page(
     read: &ReadScopeCx<'_, impl DurableReader>,
     mut end: u64,
+    previous: Option<&EventHistory>,
 ) -> Result<HistoryPage> {
     // Durable cursors start at one. Every page seeks into an inclusive bounded span.
     let mut first = end.saturating_sub(HISTORY_EVENT_BUDGET - 1).max(1);
@@ -1024,11 +1147,11 @@ async fn history_page(
         let rows = read.read_events_range(batch_start..=end).await?;
         end = batch_start - 1;
         for (seq, value) in rows.into_iter().rev() {
-            let event = decode(&value)?;
-            if matches!(event, ThreadEvent::UserMessage { .. }) {
+            let event = projected_event(&value, previous.and_then(|events| events.get(&seq)))?;
+            if matches!(event.as_ref(), ThreadEvent::UserMessage { .. }) {
                 turns += 1;
             }
-            events.insert(seq, Arc::new(event));
+            events.insert(seq, event);
             if turns == HISTORY_TURNS {
                 first = seq;
                 break 'page;
@@ -1312,7 +1435,10 @@ mod tests {
                         break;
                     }
                 }
-                assert_eq!(store.snapshot().foreground.as_deref(), Some("thread"));
+                assert_eq!(
+                    store.snapshot().window(store.window_id()).thread.as_deref(),
+                    Some("thread")
+                );
                 let durable = store.snapshot();
                 let thread = &durable.threads["thread"];
                 assert_eq!(thread.history_before, Some(before));
@@ -1331,6 +1457,135 @@ mod tests {
                 assert_eq!(
                     cold.events.keys().copied().collect::<Vec<_>>(),
                     (1..before).collect::<Vec<_>>()
+                );
+
+                // A coalesced append jumps beyond the tail while the reader is near
+                // the old archive boundary. The reset keeps that logical anchor.
+                let window = store.window_id();
+                let second = store.for_window();
+                let second_window = second.window_id();
+                second.focus_thread(Some("thread".into())).unwrap();
+                store.browse_history("thread", 180);
+                second.browse_history("thread", 320);
+                let bulk = commit_turn(
+                    &writer,
+                    writer.begin().await.unwrap(),
+                    first.epoch,
+                    73,
+                    TurnCommit {
+                        event_appends: vec![event.clone(); 2048],
+                        ..TurnCommit::default()
+                    },
+                )
+                .await
+                .unwrap();
+                profile.refresh().await.unwrap();
+                let update = recv(&mut receiver).await;
+                assert_eq!(update.snapshot().ref_hash(), Some(bulk.ref_hash));
+                profile
+                    .project_scope(
+                        THREAD_SCOPE,
+                        &source,
+                        &mut projected,
+                        update,
+                        &mut watermarks,
+                        &store,
+                    )
+                    .await
+                    .unwrap();
+                let reading = store.snapshot();
+                let thread = &reading.threads["thread"];
+                assert_eq!(thread.history_before, Some(2163));
+                assert_eq!(thread.events.len() as u64, HISTORY_EVENT_BUDGET);
+                assert_eq!(
+                    (
+                        thread.transcript_before(window),
+                        thread.transcript_after(window)
+                    ),
+                    (Some(52), Some(307))
+                );
+                assert!(Arc::ptr_eq(
+                    &thread.transcript_events(window)[&180],
+                    &durable.threads["thread"].events[&180]
+                ));
+
+                let sought = profile
+                    .bookmark_window(
+                        THREAD_SCOPE,
+                        &projected,
+                        25,
+                        thread.transcript_events(window),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!((sought.first, sought.last), (1, 256));
+                assert_eq!(sought.events.len(), 256);
+                assert!(Arc::ptr_eq(
+                    &sought.events[&180],
+                    &thread.transcript_events(window)[&180]
+                ));
+
+                let delta = append(&writer, 74).await;
+                profile.refresh().await.unwrap();
+                let update = recv(&mut receiver).await;
+                assert_eq!(update.snapshot().ref_hash(), Some(delta.ref_hash));
+                profile
+                    .project_scope(
+                        THREAD_SCOPE,
+                        &source,
+                        &mut projected,
+                        update,
+                        &mut watermarks,
+                        &store,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store.snapshot().threads["thread"]
+                        .events
+                        .last_key_value()
+                        .unwrap()
+                        .0,
+                    &2419
+                );
+
+                archive_events(&writer, 309, first.epoch, 75)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                profile.refresh().await.unwrap();
+                let update = recv(&mut receiver).await;
+                profile
+                    .project_scope(
+                        THREAD_SCOPE,
+                        &source,
+                        &mut projected,
+                        update,
+                        &mut watermarks,
+                        &store,
+                    )
+                    .await
+                    .unwrap();
+                let durable = store.snapshot();
+                let archived = &durable.threads["thread"];
+                assert!(Arc::ptr_eq(
+                    archived.transcript_events(window),
+                    thread.transcript_events(window)
+                ));
+                assert!(Arc::ptr_eq(
+                    archived.transcript_events(second_window),
+                    thread.transcript_events(second_window)
+                ));
+                assert_eq!(archived.transcript_before(second_window), Some(192));
+                assert_eq!(archived.transcript_after(second_window), Some(447));
+                assert_eq!(archived.transcript_append_revision(window), None);
+                assert_eq!(
+                    archived
+                        .transcript_events(window)
+                        .keys()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    (52..=307).collect::<Vec<_>>()
                 );
 
                 let mut fork = projected.snapshot.as_ref().unwrap().head().unwrap().clone();
@@ -1418,14 +1673,14 @@ mod tests {
         let snapshot = scope.reader().snapshot().await.unwrap();
         let read = ReadScopeCx::at(scope.reader(), &snapshot);
         assert_eq!(read.event_cursor().await.unwrap(), end);
-        let page = history_page(&read, end).await.unwrap();
+        let page = history_page(&read, end, None).await.unwrap();
         let before = page.before.unwrap();
         assert_eq!(before, HISTORY_TURNS as u64 + 1);
         assert_eq!(page.events.len(), HISTORY_EVENT_BUDGET as usize);
         assert_eq!(page.events.first_key_value().unwrap().0, &before);
         assert_eq!(page.events.last_key_value().unwrap().0, &end);
 
-        let oldest = history_page(&read, before - 1).await.unwrap();
+        let oldest = history_page(&read, before - 1, None).await.unwrap();
         assert_eq!(oldest.before, None);
         assert_eq!(oldest.events.len(), HISTORY_TURNS);
         assert_eq!(oldest.events.first_key_value().unwrap().0, &1);

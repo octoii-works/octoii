@@ -30,6 +30,7 @@ struct WorkspaceBinding {
     workspace: String,
     #[serde(with = "octoii_core::schema::device_id")]
     host: DeviceId,
+    /// Checkout location when this peer's endpoint override was recorded.
     root: PathBuf,
     endpoint: PeerTunnelConfig,
 }
@@ -223,14 +224,12 @@ impl LocalProfile {
         workspace: &WorkspaceSpec,
     ) -> Result<RemoteWorkspace> {
         let (host, checkout) = self.require_workspace_host(workspace)?;
+        remote_workspace_root(checkout)?;
         let file = binding_path(&self.directory().join("remote"), &workspace.id);
         let overrides = match fs::File::open(file) {
             Ok(file) => {
                 let binding: WorkspaceBinding = serde_json::from_reader(BufReader::new(file))?;
-                if binding.workspace != workspace.id
-                    || binding.host != host
-                    || binding.root != Path::new(&checkout.root_path)
-                {
+                if binding.workspace != workspace.id || binding.host != host {
                     return Err(Error::WorkspaceBindingChanged(workspace.id.clone()));
                 }
                 binding.endpoint

@@ -57,7 +57,7 @@ async fn mcp_client(profile: &LocalProfile, transport: McpTransport) -> Result<R
                         .secret(&name)
                         .await?
                         .ok_or(Error::InvalidService("missing MCP credential"))?;
-                    bearer_header(&Redacted::new(secret.value))?
+                    bearer_header(&secret.value)?
                 }
                 None => HeaderMap::new(),
             };

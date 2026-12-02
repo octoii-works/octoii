@@ -691,7 +691,8 @@ mod tests {
                 (7, user_event(sender, "different")),
                 (8, user_event(sender, "same")),
             ]
-            .into(),
+            .into_iter()
+            .collect(),
         );
 
         assert!(reconcile(&mut entries, &events));
@@ -722,7 +723,11 @@ mod tests {
             pending(3, None, "third", Delivery::Preparing),
             pending(4, Some(2), "fourth", Delivery::Sending(sender)),
         ];
-        let events = Arc::new([(2, Arc::new(ThreadEvent::TurnCancelled))].into());
+        let events = Arc::new(
+            [(2, Arc::new(ThreadEvent::TurnCancelled))]
+                .into_iter()
+                .collect(),
+        );
         assert!(reconcile(&mut entries, &events));
         assert_eq!(
             entries

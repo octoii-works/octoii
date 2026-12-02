@@ -71,11 +71,16 @@ pub(super) fn entry(
         let hover_slot = show(is_last, move |b| {
             let copy_thread = copy_thread.clone();
             let retry_thread = retry_thread.clone();
+            let retry_action_thread = retry_thread.clone();
             let fork_thread = fork_thread.clone();
             let meta_label = b.read(|r| {
                 let seq = sequence(r)?;
                 let t = app.data.thread(r, &meta_thread)?;
-                let ThreadEvent::AssistantTurn(reply) = t.events.get(&seq)?.as_ref() else {
+                let ThreadEvent::AssistantTurn(reply) = t
+                    .transcript_events(app.data.window_id())
+                    .get(&seq)?
+                    .as_ref()
+                else {
                     return None;
                 };
                 let mut parts = Vec::new();
@@ -106,8 +111,10 @@ pub(super) fn entry(
                                 if let Some(text) = w.read(|r| {
                                     let seq = sequence(r)?;
                                     let t = app.data.thread(r, &copy_thread)?;
-                                    let ThreadEvent::AssistantTurn(reply) =
-                                        t.events.get(&seq)?.as_ref()
+                                    let ThreadEvent::AssistantTurn(reply) = t
+                                        .transcript_events(app.data.window_id())
+                                        .get(&seq)?
+                                        .as_ref()
                                     else {
                                         return None;
                                     };
@@ -117,17 +124,29 @@ pub(super) fn entry(
                                 }
                             }),
                     )
-                    .child(
-                        IconAction::ghost(icons::ARROW_CLOCKWISE, "Retry turn")
-                            .size(22.0)
-                            .icon_size(13.0)
-                            .test_id("assistant-hover-retry")
-                            .on_press(move |w| {
-                                if let Some(seq) = w.read(sequence) {
-                                    app.retry_turn(w, &retry_thread, seq);
-                                }
-                            }),
-                    )
+                    .child(keyed_by(
+                        "retry-turn",
+                        move |r| {
+                            app.data
+                                .thread(r, &retry_thread)?
+                                .retry_turn_for_reply(app.data.window_id(), sequence(r)?)
+                        },
+                        {
+                            let thread = retry_action_thread;
+                            move |_, target| {
+                                let Some(turn_id) = *target else {
+                                    return el();
+                                };
+                                let thread = thread.clone();
+                                IconAction::ghost(icons::ARROW_CLOCKWISE, "Retry turn")
+                                    .size(22.0)
+                                    .icon_size(13.0)
+                                    .test_id("assistant-hover-retry")
+                                    .on_press(move |w| app.retry_turn(w, &thread, turn_id))
+                                    .build()
+                            }
+                        },
+                    ))
                     .child(
                         IconAction::ghost(icons::GIT_BRANCH, "Fork thread")
                             .size(22.0)
@@ -257,7 +276,7 @@ pub(super) fn reply_block(
     };
     let mut block = markdown_block(b, move |r| {
         r.try_with(source, |row| match row {
-            TimelineRow::Markdown { block, .. } => Some(block.resolve().clone()),
+            TimelineRow::Markdown { block, .. } => Some(block.resolve()),
             _ => None,
         })
         .flatten()
@@ -574,6 +593,7 @@ fn event_view(b: &mut BuildCx<'_>, app: App, thread: &Arc<str>, seq: u64, event:
             excerpt,
             artifact_ids,
             diff_stat,
+            ..
         } => {
             let relation = match direction {
                 PeerExchangeDirection::Sent => PeerThreadRelation::SentTo,

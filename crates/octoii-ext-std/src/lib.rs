@@ -1,6 +1,6 @@
 //! Standard tools and their per-thread capability composition.
 mod artifact;
-pub mod base;
+mod base;
 mod coding;
 mod delegate;
 pub mod git;
@@ -24,7 +24,7 @@ pub mod web_search;
 mod workspace;
 mod workspace_tools;
 
-pub use base::BaseExtension;
+use base::BaseExtension;
 pub use delegate::HandoffProfile;
 pub use git::GitExtension;
 pub use image_input::prepare_image;
@@ -34,7 +34,7 @@ pub use process::{
     managed_shell_output, managed_status_json, managed_terminal_launch, write_terminal_input,
 };
 pub use script::{ScriptResidency, ScriptStepping};
-pub use secret::{IssuedSecretRef, SecretConsumer, SecretHost};
+pub use secret::{IssuedSecretRef, SecretConsumer, SecretGrantSource, SecretHost};
 pub use services::ToolServices;
 pub use storage::{BlobLoader, BlobStager};
 pub use thread::{ChildDispatch, ChildKind, ThreadHost, ThreadWait};
@@ -495,6 +495,10 @@ mod tests {
     }
 
     impl Tool for HostProbe {
+        fn placement(&self) -> octoii_core::extension::ToolPlacement {
+            octoii_core::extension::ToolPlacement::Local
+        }
+
         fn declaration(&self) -> ToolDeclaration {
             tool_schema::native(
                 "host_probe.read",

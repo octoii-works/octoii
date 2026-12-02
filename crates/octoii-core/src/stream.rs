@@ -16,6 +16,25 @@ use serde::{Deserialize, Serialize};
 use crate::schema::ViewId;
 
 pub const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
+/// The reconnect preview keeps at most 4 MiB of output per thread.
+pub const RECENT_TERMINALS: usize = 16;
+pub const MAX_TERMINAL_ID_BYTES: usize = 256;
+
+pub fn append_terminal_bytes(bytes: &mut VecDeque<u8>, end: &mut u64, offset: u64, data: &[u8]) {
+    let next = offset.saturating_add(data.len() as u64);
+    if next <= *end {
+        return;
+    }
+    if offset > *end {
+        bytes.clear();
+    }
+    let unseen = &data[end.saturating_sub(offset) as usize..];
+    let tail = &unseen[unseen.len().saturating_sub(TERMINAL_BUFFER_LIMIT)..];
+    let discard = (bytes.len() + tail.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
+    bytes.drain(..discard);
+    bytes.extend(tail);
+    *end = next;
+}
 
 /// The `through_seq` shared by a Reason effect's live stream and durable reply.
 /// Item IDs are scoped to a thread.
@@ -33,6 +52,7 @@ pub enum LiveEvent {
     },
     TerminalChunk {
         terminal: String,
+        offset: u64,
         data: Vec<u8>,
     },
     ViewTouched {
@@ -51,6 +71,8 @@ pub enum LiveEvent {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalTail {
+    /// Last live sequence that touched this tail, used to restore eviction order.
+    pub last_sequence: u64,
     /// Total bytes received, including the prefix discarded from the tail.
     pub offset: u64,
     pub bytes: Vec<u8>,
@@ -101,6 +123,7 @@ struct LiveState {
 
 #[derive(Default)]
 struct TerminalBuffer {
+    last_sequence: u64,
     offset: u64,
     bytes: VecDeque<u8>,
 }
@@ -278,11 +301,26 @@ impl LiveState {
             LiveEvent::ToolProgress { call_id, message } => {
                 self.tools.insert(call_id.clone(), message.clone());
             }
-            LiveEvent::TerminalChunk { terminal, data } => {
-                self.terminals
-                    .entry(terminal.clone())
-                    .or_default()
-                    .append(data);
+            LiveEvent::TerminalChunk {
+                terminal,
+                offset,
+                data,
+            } => {
+                if terminal.len() > MAX_TERMINAL_ID_BYTES || data.is_empty() {
+                    return;
+                }
+                if self.terminals.len() == RECENT_TERMINALS
+                    && !self.terminals.contains_key(terminal)
+                    && let Some((oldest, _)) = self
+                        .terminals
+                        .iter()
+                        .min_by_key(|(_, tail)| tail.last_sequence)
+                {
+                    self.terminals.remove(&oldest.clone());
+                }
+                let tail = self.terminals.entry(terminal.clone()).or_default();
+                tail.last_sequence = envelope.sequence;
+                append_terminal_bytes(&mut tail.bytes, &mut tail.offset, *offset, data);
             }
             LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
                 self.active_generation = envelope.generation;
@@ -311,6 +349,7 @@ impl LiveState {
                     (
                         terminal.clone(),
                         TerminalTail {
+                            last_sequence: buffer.last_sequence,
                             offset: buffer.offset,
                             bytes: buffer.bytes.iter().copied().collect(),
                         },
@@ -318,16 +357,6 @@ impl LiveState {
                 })
                 .collect(),
         }
-    }
-}
-
-impl TerminalBuffer {
-    fn append(&mut self, data: &[u8]) {
-        self.offset = self.offset.saturating_add(data.len() as u64);
-        let tail = &data[data.len().saturating_sub(TERMINAL_BUFFER_LIMIT)..];
-        let discard = (self.bytes.len() + tail.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
-        self.bytes.drain(..discard);
-        self.bytes.extend(tail);
     }
 }
 
@@ -497,15 +526,16 @@ mod tests {
     #[test]
     fn late_join_keeps_only_the_latest_terminal_bytes_with_their_end_offset() {
         let bus = LiveEventBus::new(NonZeroUsize::MIN);
-        let publish = |terminal: &str, data: Vec<u8>| {
+        let publish = |terminal: &str, offset, data: Vec<u8>| {
             bus.publish(LiveEvent::TerminalChunk {
                 terminal: terminal.into(),
+                offset,
                 data,
             });
         };
-        publish("first", vec![1; TERMINAL_BUFFER_LIMIT + 11]);
-        publish("second", vec![3]);
-        publish("first", vec![2; 42]);
+        publish("first", 0, vec![1; TERMINAL_BUFFER_LIMIT + 11]);
+        publish("second", 0, vec![3]);
+        publish("first", (TERMINAL_BUFFER_LIMIT + 11) as u64, vec![2; 42]);
 
         let LiveSubscription {
             snapshot,
@@ -522,7 +552,7 @@ mod tests {
         assert_eq!(first.bytes[TERMINAL_BUFFER_LIMIT - 42..], [2; 42]);
         assert_eq!(snapshot.terminals["second"].bytes, [3]);
         assert_eq!(receiver.try_recv(), Err(LiveRecvError::Empty));
-        publish("first", vec![4]);
+        publish("first", first.offset, vec![4]);
         assert_eq!(
             receiver.try_recv_envelope().unwrap(),
             LiveEnvelope {
@@ -530,10 +560,36 @@ mod tests {
                 generation: None,
                 event: LiveEvent::TerminalChunk {
                     terminal: "first".into(),
+                    offset: first.offset,
                     data: vec![4]
                 },
             }
         );
+    }
+
+    #[test]
+    fn reconnect_preview_evicts_old_terminals_and_preserves_absolute_offsets() {
+        let bus = LiveEventBus::new(NonZeroUsize::MIN);
+        for i in 0..70 {
+            bus.publish(LiveEvent::TerminalChunk {
+                terminal: i.to_string(),
+                offset: 0,
+                data: vec![0; TERMINAL_BUFFER_LIMIT],
+            });
+        }
+        let preview = bus.subscribe_with_snapshot().snapshot;
+        assert_eq!(preview.terminals.len(), RECENT_TERMINALS);
+        assert!(!preview.terminals.contains_key("0"));
+        let retained: usize = preview.terminals.values().map(|t| t.bytes.len()).sum();
+        assert_eq!(retained, RECENT_TERMINALS * TERMINAL_BUFFER_LIMIT);
+        bus.publish(LiveEvent::TerminalChunk {
+            terminal: "0".into(),
+            offset: 1_000_000,
+            data: b"resumed".to_vec(),
+        });
+        let tail = &bus.subscribe_with_snapshot().snapshot.terminals["0"];
+        assert_eq!(tail.offset, 1_000_007);
+        assert_eq!(tail.bytes, b"resumed");
     }
 
     #[test]
@@ -561,6 +617,7 @@ mod tests {
         });
         bus.publish(LiveEvent::TerminalChunk {
             terminal: "pty".into(),
+            offset: 0,
             data: vec![1],
         });
 

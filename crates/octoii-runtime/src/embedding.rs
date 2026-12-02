@@ -7,13 +7,16 @@ use futures_util::stream;
 use octoii_ai::models::Models;
 use octoii_client::{
     Backend, BackendConnection, Result, RuntimeEvent, RuntimeHandle, RuntimeOp, RuntimeReply,
-    ipc::OperationError,
+    ipc::{OperationError, VaultOp},
 };
-use octoii_core::stream::LiveSubscription;
+use octoii_core::{secrets::Redacted, stream::LiveSubscription};
 use siphon_store::RefWatchUpdate;
 use tokio::task::JoinSet;
 
-use crate::{ExecutionHost, LocalProfile, Node, NodeConfig, operations::execute_op};
+use crate::{
+    ExecutionHost, LocalProfile, Node, NodeConfig,
+    operations::{execute_op, write_embedded_vault},
+};
 
 pub struct RuntimeConfig {
     pub directory: PathBuf,
@@ -93,6 +96,10 @@ impl Backend for EmbeddedBackend {
         Ok(execute_op(&self.node, op).await?)
     }
 
+    async fn write_vault(&self, op: VaultOp, value: Redacted<String>) -> Result<RuntimeReply> {
+        Ok(write_embedded_vault(&self.node, op, value).await?)
+    }
+
     async fn subscribe_live(&self, thread: &str) -> Result<LiveSubscription> {
         self.node
             .profile()
@@ -126,6 +133,177 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn embedded_collect_new_binds_input_to_the_pending_request() {
+        use octoii_core::{
+            agent::{
+                AgentState, ApprovalKind, ApprovalRequest, Invocation, SecretRequestMode,
+                ToolApprovalRequirement, ToolEffectInput,
+            },
+            declarations::ToolCaller,
+            llm::ToolCall,
+            permissions::{Effect, Writes},
+            routing::DeviceSelector,
+            schema::{Audience, STATE, encode},
+        };
+        let transport = Arc::new(MockTransport::default());
+        transport
+            .responses
+            .lock()
+            .unwrap()
+            .push_back(vec![response(words("settled"))]);
+        let (models, references) = model_fixture(transport);
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Collect credential".into(),
+                model: references[0].clone(),
+                mode: Mode::Default,
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        let label = "embedded-credential";
+        let purpose = "Publish a fixture";
+        let consumer = "fixture.publish @ https://example.test/mcp";
+        let request = ApprovalRequest {
+            id: "approval-embedded".into(),
+            kind: ApprovalKind::SecretRequest {
+                call: Box::new(ToolEffectInput {
+                    call: ToolCall {
+                        id: "request-embedded".into(),
+                        name: "secret.request".into(),
+                        arguments: json!({"label":label,"purpose":purpose,"consumer":consumer,"mode":"collect_new"}),
+                    },
+                    caller: ToolCaller::OctoiiNative,
+                    invocation: Invocation::Host,
+                    selector: DeviceSelector::Local,
+                    writes: Writes::Workspace,
+                    mode: Mode::Default,
+                    approval_requirement: Some(
+                        ToolApprovalRequirement::new(&Effect::RequestSecret, None).unwrap(),
+                    ),
+                    managed_approval: None,
+                    approval: None,
+                    idempotency: None,
+                    audience: Audience::Root,
+                    workspace_id: None,
+                }),
+                label: label.into(),
+                purpose: purpose.into(),
+                consumer: consumer.into(),
+                mode: SecretRequestMode::CollectNew,
+            },
+            review_reason: None,
+        };
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let tx = scope.begin().await.unwrap();
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        let mut state = AgentState::default();
+        state.phase = AgentPhase::WaitingApproval;
+        state.active_turn_id = Some(1);
+        state.pending_approval = Some(request.clone());
+        let input = ThreadEvent::from(user_message(profile.device_id(), "Collect a credential"));
+        siphon_durable::claim_and_commit_turn(
+            &scope,
+            tx,
+            at.physical_ms,
+            std::num::NonZeroU64::new(1).unwrap(),
+            siphon_durable::TurnCommit {
+                kv_ops: vec![siphon_durable::KvOp::Put {
+                    key: Bytes::from_static(STATE),
+                    value: encode(&state).unwrap(),
+                }],
+                event_appends: vec![
+                    encode(&input).unwrap(),
+                    encode(&ThreadEvent::ApprovalRequested(request.clone())).unwrap(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        profile
+            .set_secret("existing", "metadata-sentinel".into())
+            .await
+            .unwrap();
+        drop((scope, profile));
+
+        let mut config = RuntimeConfig::new(directory.path().to_owned());
+        config.models = Some(models);
+        let runtime = start(config, || {
+            Box::new(TestHost {
+                sandbox: Sandbox::Confined,
+            })
+        })
+        .await
+        .unwrap();
+        let store = runtime.reactive();
+        assert_eq!(
+            store
+                .snapshot()
+                .catalog
+                .secret_names
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["existing"]
+        );
+        runtime
+            .set_secret("after-start", "delta-sentinel".into())
+            .await
+            .unwrap();
+        let mut projection = store.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            projection.wait_for(|snapshot| snapshot.catalog.secret_names.contains("after-start")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let intent = ApprovalIntent::respond(&request, ApprovalDecision::Approve, None).unwrap();
+        assert!(
+            runtime
+                .resolve_approval(&thread.id, intent.clone())
+                .await
+                .is_err()
+        );
+        let mut stale = request.clone();
+        stale.review_reason = Some("Different request with the same ID".into());
+        assert!(
+            runtime
+                .collect_secret(
+                    &thread.id,
+                    ApprovalIntent::respond(&stale, ApprovalDecision::Approve, None).unwrap(),
+                    "stale-sentinel".into()
+                )
+                .await
+                .is_err()
+        );
+
+        let outcome = runtime
+            .collect_secret(&thread.id, intent, "embedded-vault-sentinel".into())
+            .await
+            .unwrap();
+        let TurnOutcome::Complete(events) = outcome else {
+            panic!("expected a local turn")
+        };
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, ThreadEvent::ApprovalResolved(..)))
+        );
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("embedded-vault-sentinel")
+        );
+        // The fixture has no configured consumer. A failed dispatch must never publish the staged label.
+        assert!(!store.snapshot().catalog.secret_names.contains(label));
+        runtime.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn embedded_queue_starts_a_follow_up_without_an_active_request() {
@@ -405,8 +583,14 @@ mod tests {
         runtime.focus_view(&thread.id, "main".into()).await.unwrap();
         let store = runtime.reactive();
         let initial = store.snapshot();
-        assert_eq!(initial.foreground.as_deref(), Some(thread.id.as_str()));
-        assert_eq!(initial.focused_views[&thread.id], "main");
+        assert_eq!(
+            initial.window(store.window_id()).thread.as_deref(),
+            Some(thread.id.as_str())
+        );
+        assert_eq!(
+            initial.window(store.window_id()).focused_views[&thread.id],
+            "main"
+        );
         assert_eq!(
             initial.threads[&thread.id].meta.as_ref().unwrap().title,
             thread.title
@@ -501,8 +685,14 @@ mod tests {
         assert!(events.iter().any(|(_, event)| matches!(event, ThreadEvent::AssistantTurn(reply) if reply.text == "streamed result")));
         runtime.delete_thread(&thread.id).await.unwrap();
         assert!(!store.snapshot().threads.contains_key(&thread.id));
-        assert!(store.snapshot().foreground.is_none());
-        assert!(!store.snapshot().focused_views.contains_key(&thread.id));
+        assert!(store.snapshot().window(store.window_id()).thread.is_none());
+        assert!(
+            !store
+                .snapshot()
+                .window(store.window_id())
+                .focused_views
+                .contains_key(&thread.id)
+        );
         runtime.shutdown().await.unwrap();
         assert!(matches!(
             runtime.open_thread(&thread.id).await,
@@ -756,8 +946,13 @@ mod tests {
         runtime.delete_thread(&thread.id).await.unwrap();
         let removed = store.snapshot();
         assert!(!removed.threads.contains_key(&thread.id));
-        assert!(!removed.focused_views.contains_key(&thread.id));
-        assert!(removed.foreground.is_none());
+        assert!(
+            !removed
+                .window(store.window_id())
+                .focused_views
+                .contains_key(&thread.id)
+        );
+        assert!(removed.window(store.window_id()).thread.is_none());
         runtime.shutdown().await.unwrap();
     }
 
@@ -857,11 +1052,13 @@ mod tests {
         first.unwrap();
         duplicate.unwrap();
         let loaded = Arc::clone(&store.snapshot().threads[&thread.id]);
-        assert_eq!(loaded.history_before, Some(end - 191));
-        assert_eq!(loaded.events.len(), 192);
+        let window = store.window_id();
+        assert_eq!(loaded.transcript_before(window), Some(end - 191));
+        assert_eq!(loaded.transcript_events(window).len(), 192);
+        assert!(Arc::ptr_eq(&recent.events, &loaded.events));
         assert!(Arc::ptr_eq(
             &recent.events[&before],
-            &loaded.events[&before]
+            &loaded.transcript_events(window)[&before]
         ));
 
         let mut updates = store.subscribe();
@@ -885,8 +1082,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            store.snapshot().threads[&thread.id].history_before,
-            loaded.history_before
+            store.snapshot().threads[&thread.id].transcript_before(window),
+            loaded.transcript_before(window)
         );
         assert!(Arc::ptr_eq(
             &loaded.events[&before],
@@ -894,14 +1091,20 @@ mod tests {
         ));
 
         runtime
-            .load_older_history(&thread.id, loaded.history_before.unwrap())
+            .load_older_history(&thread.id, loaded.transcript_before(window).unwrap())
             .await
             .unwrap();
         let before_trim = Arc::clone(&store.snapshot().threads[&thread.id]);
-        assert_eq!(before_trim.events.len(), 290);
+        assert_eq!(before_trim.transcript_events(window).len(), 288);
+        assert_eq!(before_trim.transcript_after(window), Some(end));
+        assert_eq!(before_trim.events.len(), 98);
         runtime.focus_thread(None).await.unwrap();
         let trimmed = Arc::clone(&store.snapshot().threads[&thread.id]);
-        assert_eq!(trimmed.events.len(), 240);
+        assert!(Arc::ptr_eq(
+            trimmed.transcript_events(window),
+            &trimmed.events
+        ));
+        assert_eq!(trimmed.events.len(), 98);
         assert!(Arc::ptr_eq(
             &before_trim.events[&(end + 1)],
             &trimmed.events[&(end + 1)]
@@ -963,7 +1166,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.snapshot().threads[&thread.id].history_before,
+            store.snapshot().threads[&thread.id].transcript_before(store.window_id()),
             Some(end - 189)
         );
         runtime.shutdown().await.unwrap();
@@ -1014,11 +1217,25 @@ mod tests {
             .focus_thread(Some(foreground.clone()))
             .await
             .unwrap();
+        let other_window = runtime.for_window();
+        other_window.focus_thread(Some(cold.clone())).await.unwrap();
         runtime.focus_view(cold, "saved".into()).await.unwrap();
         for thread in &threads[1..] {
             runtime.open_thread(&thread.id).await.unwrap();
         }
         let store = runtime.reactive();
+        let both = store.snapshot();
+        assert_eq!(both.threads.len(), 14);
+        assert!(both.is_visible(cold) && both.is_visible(foreground));
+        let mut changes = store.subscribe();
+        drop(other_window);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            changes.wait_for(|p| !p.threads.contains_key(cold)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let projection = store.snapshot();
         assert_eq!(projection.catalog.threads.len(), 14);
         assert_eq!(projection.threads.len(), 13);
@@ -1028,7 +1245,10 @@ mod tests {
                 .all(|thread| projection.threads.contains_key(&thread.id))
         );
         assert!(!projection.threads.contains_key(cold));
-        assert_eq!(projection.focused_views[cold], "saved");
+        assert_eq!(
+            projection.window(store.window_id()).focused_views[cold],
+            "saved"
+        );
 
         runtime
             .configure_thread(cold, "fixture/second".into(), Mode::Default)
@@ -1042,8 +1262,14 @@ mod tests {
             "fixture/second"
         );
         assert!(!reopened.threads.contains_key(&threads[4].id));
-        assert_eq!(reopened.foreground.as_ref(), Some(foreground));
-        assert_eq!(reopened.focused_views[cold], "saved");
+        assert_eq!(
+            reopened.window(store.window_id()).thread.as_ref(),
+            Some(foreground)
+        );
+        assert_eq!(
+            reopened.window(store.window_id()).focused_views[cold],
+            "saved"
+        );
         runtime.shutdown().await.unwrap();
     }
 }

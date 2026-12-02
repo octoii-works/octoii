@@ -9,7 +9,7 @@ use octara::{
 use octoii_client::{Error, RuntimeHandle};
 use octoii_core::stream::{
     AssistantItemId, LiveEnvelope, LiveEvent, LiveRecvError, LiveSnapshot, LiveSubscription,
-    TERMINAL_BUFFER_LIMIT, TerminalTail,
+    MAX_TERMINAL_ID_BYTES, RECENT_TERMINALS, TerminalTail, append_terminal_bytes,
 };
 
 use crate::App;
@@ -49,13 +49,13 @@ pub struct TerminalStreamState {
 }
 
 impl TerminalStreamState {
-    fn append(&mut self, data: &[u8]) {
-        self.offset = self.offset.saturating_add(data.len() as u64);
-        let bytes = Arc::make_mut(&mut self.bytes);
-        let tail = &data[data.len().saturating_sub(TERMINAL_BUFFER_LIMIT)..];
-        let discard = (bytes.len() + tail.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
-        bytes.drain(..discard);
-        bytes.extend(tail);
+    fn append(&mut self, offset: u64, data: &[u8]) {
+        append_terminal_bytes(
+            Arc::make_mut(&mut self.bytes),
+            &mut self.offset,
+            offset,
+            data,
+        );
     }
 }
 
@@ -266,10 +266,11 @@ impl ThreadLiveHub {
         snapshot: LiveSnapshot,
         durable: Position,
     ) -> Result<(), TextStreamError> {
+        let mut tails: Vec<_> = snapshot.terminals.into_iter().collect();
+        tails.sort_unstable_by_key(|(_, tail)| tail.last_sequence);
         w.reconcile_list(
             self.terminals,
-            snapshot
-                .terminals
+            tails
                 .into_iter()
                 .map(|(id, tail)| (id, tail.into()))
                 .collect(),
@@ -308,12 +309,27 @@ impl ThreadLiveHub {
     ) -> Result<(), TextStreamError> {
         self.reconcile_turn(w, durable);
         let event = match envelope.event {
-            LiveEvent::TerminalChunk { terminal, data } => {
+            LiveEvent::TerminalChunk {
+                terminal,
+                offset,
+                data,
+            } => {
+                if terminal.len() > MAX_TERMINAL_ID_BYTES || data.is_empty() {
+                    return Ok(());
+                }
                 if w.with_row(self.terminals, &terminal, |row| row.is_some()) {
-                    w.update_row(self.terminals, &terminal, |row| row.append(&data));
+                    w.update_row(self.terminals, &terminal, |row| row.append(offset, &data));
+                    let last = w.len(self.terminals) - 1;
+                    w.move_row(self.terminals, &terminal, last);
                 } else {
                     let mut row = TerminalStreamState::default();
-                    row.append(&data);
+                    row.append(offset, &data);
+                    if w.len(self.terminals) == RECENT_TERMINALS {
+                        let oldest = w.read(|r| r.keys(self.terminals).into_iter().next());
+                        if let Some(oldest) = oldest {
+                            w.remove_row(self.terminals, &oldest);
+                        }
+                    }
                     w.push_row(self.terminals, terminal, row);
                 }
                 return Ok(());
@@ -432,6 +448,45 @@ fn apply_text_op(w: &mut WriteCx<'_>, buffer: TextBuffer, op: TextStreamOp) {
 mod tests {
     use super::*;
     use octara::AppRuntime;
+
+    #[test]
+    fn reconnect_restores_the_same_terminal_eviction_order_as_the_bus() {
+        use octoii_core::stream::LiveEventBus;
+        use std::num::NonZeroUsize;
+
+        let bus = LiveEventBus::new(NonZeroUsize::MIN);
+        let chunk = |n| LiveEvent::TerminalChunk {
+            terminal: format!("pty-{n:02}"),
+            offset: 0,
+            data: vec![1],
+        };
+        for n in (0..RECENT_TERMINALS).rev() {
+            bus.publish(chunk(n));
+        }
+        let LiveSubscription {
+            snapshot,
+            mut receiver,
+        } = bus.subscribe_with_snapshot();
+        bus.publish(chunk(RECENT_TERMINALS));
+        let expected = bus.subscribe_with_snapshot().snapshot.terminals;
+        let mut app = AppRuntime::new(|_, _| unreachable!());
+        let hub = app.build(|b| ThreadLiveHub::new(b, 8)).unwrap();
+        app.update(None, |w| {
+            hub.seed(w, snapshot, Position::default()).unwrap();
+            hub.apply(
+                w,
+                receiver.try_recv_envelope().unwrap(),
+                Position::default(),
+                Position::default(),
+            )
+            .unwrap();
+            assert_eq!(w.len(hub.terminals), expected.len());
+            for key in expected.keys() {
+                assert!(w.with_row(hub.terminals, key, |row| row.is_some()));
+            }
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_full_text_stream_applies_each_operation_once_in_order() {

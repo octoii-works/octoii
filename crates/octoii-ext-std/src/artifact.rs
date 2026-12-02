@@ -51,6 +51,10 @@ pub(crate) struct ArtifactTool<E> {
 }
 
 impl<E: Executor> Tool for ArtifactTool<E> {
+    fn placement(&self) -> octoii_core::extension::ToolPlacement {
+        octoii_core::extension::ToolPlacement::Local
+    }
+
     fn declaration(&self) -> ToolDeclaration {
         let edit_op = object(
             json!({ "path": text(), "operation": text_edit_schema() }),

@@ -13,8 +13,11 @@ use std::sync::Arc;
 
 use octara::prelude::*;
 use octara_markdown::{MarkdownComposer, TriggerConfig};
+use octoii_client::timeline::{
+    ActionDockItem, ActionDockOrigin, RequestPosition, action_dock_queue,
+};
 use octoii_core::{
-    agent::{AgentPhase, MessagePart, ThreadEvent},
+    agent::{AgentPhase, ApprovalKind, MessagePart, ThreadEvent},
     llm::InputContent,
 };
 
@@ -39,8 +42,42 @@ use self::{
 };
 
 pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedThread>) -> El {
-    let active_index = b.signal(0_usize);
-    let asking = question_open(b, app);
+    let selection = b.signal(None::<(String, String)>);
+    let page = b.memo(move |r| {
+        let focused = r.get(app.layout.current)?;
+        let catalog = r.get(app.data.catalog);
+        let queue = action_dock_queue(&focused, catalog.threads.values(), |id| {
+            app.data.thread(r, id)
+        });
+        let index = r
+            .with(selection, |selected| {
+                let (thread, request) = selected.as_ref()?;
+                queue
+                    .iter()
+                    .position(|item| item.target_thread == *thread && item.request_id == *request)
+            })
+            .unwrap_or(0);
+        let item = queue.get(index)?.clone();
+        let total = queue.len();
+        let key = |position: usize| {
+            let item = &queue[position];
+            (item.target_thread.clone(), item.request_id.clone())
+        };
+        let pager = (total > 1).then(|| DockPager {
+            index,
+            total,
+            previous: key((index + total - 1) % total),
+            next: key((index + 1) % total),
+        });
+        Some(DockPage { item, pager })
+    });
+    let asking = question_open(b, app, move |r| {
+        r.with(page, |page| {
+            let item = &page.as_ref()?.item;
+            (item.position == RequestPosition::Head)
+                .then(|| (item.target_thread.clone(), item.request_id.clone()))
+        })
+    });
     col()
         .w(rel(1.0))
         .min_w(0.0)
@@ -56,98 +93,40 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                 .min_w(0.0)
                 .max_w(READING_WIDTH)
                 .child(keyed_by(
-                    "approval-dock",
+                    "approval-dock-pager",
                     move |r| {
-                        let focused = r.get(app.layout.current)?;
-                        let mut queue: Vec<(String, String, String)> = Vec::new();
-                        if let Some(req) = r.with(projection, |p| {
-                            p.0.as_ref().and_then(|t| t.pending_approval.clone())
-                        }) {
-                            let title = r
-                                .with_row(app.data.summaries, &focused, |row| {
-                                    row.map(|s| s.title.clone())
-                                })
-                                .unwrap_or_default();
-                            queue.push((focused.clone(), req.id, title));
-                        }
-                        let mut children: Vec<_> = r.with(app.data.catalog, |catalog| {
-                            catalog
-                                .threads
-                                .values()
-                                .filter(|s| s.lineage.parent_thread() == Some(focused.as_str()))
-                                .cloned()
-                                .collect()
-                        });
-                        children.sort_by_key(|s| s.updated_hlc);
-                        for child in children {
-                            if let Some(req) = app
-                                .data
-                                .thread(r, &child.id)
-                                .and_then(|t| t.pending_approval.clone())
-                            {
-                                queue.push((child.id, req.id, child.title));
-                            }
-                        }
-                        if queue.is_empty() {
-                            return None;
-                        }
-                        let total = queue.len();
-                        let index = r.get(active_index).min(total - 1);
-                        let (thread, request_id, owner_title) = queue.swap_remove(index);
-                        Some((thread, request_id, owner_title, index, total))
+                        r.with(page, |page| {
+                            page.as_ref().and_then(|page| page.pager.clone())
+                        })
                     },
+                    move |_, page| {
+                        page.as_ref()
+                            .map_or_else(el, |page| dock_pager(page, selection))
+                    },
+                ))
+                .child(keyed_by(
+                    "approval-dock-request",
+                    move |r| r.with(page, |page| page.as_ref().map(|page| page.item.clone())),
                     move |b, item| {
-                        let Some((thread, request_id, owner_title, index, total)) = item.clone()
-                        else {
+                        let Some(item) = item else {
                             return el();
                         };
-                        let pager = (total > 1).then(|| {
-                            let prev_idx = if index == 0 { total - 1 } else { index - 1 };
-                            let next_idx = (index + 1) % total;
-                            row()
-                                .test_id("action-dock-pager")
-                                .align(AlignItems::Center)
-                                .justify(JustifyContent::SpaceBetween)
-                                .pb(sp(1.0))
-                                .child(
-                                    text(format!(
-                                        "{} / {} · {}",
-                                        index + 1,
-                                        total,
-                                        if owner_title.is_empty() {
-                                            "Thread"
-                                        } else {
-                                            owner_title.as_str()
-                                        }
-                                    ))
+                        let origin = match &item.origin {
+                            ActionDockOrigin::CurrentThread => None,
+                            ActionDockOrigin::Subagent { title, .. } => Some(
+                                text(format!("↳ {title}"))
+                                    .test_id("action-dock-origin")
                                     .text_xs()
                                     .text_color(ColorToken::TextMuted),
-                                )
-                                .child(
-                                    row()
-                                        .gap(4.0)
-                                        .child(
-                                            octara_kit::button("Prev")
-                                                .sm()
-                                                .variant(octara_kit::ButtonVariant::Ghost)
-                                                .test_id("action-dock-prev")
-                                                .on_press(move |w| w.set(active_index, prev_idx)),
-                                        )
-                                        .child(
-                                            octara_kit::button("Next")
-                                                .sm()
-                                                .variant(octara_kit::ButtonVariant::Ghost)
-                                                .test_id("action-dock-next")
-                                                .on_press(move |w| w.set(active_index, next_idx)),
-                                        ),
-                                )
-                        });
-                        col().pb(sp(1.0)).children(pager).child(review_request(
-                            b,
-                            app,
-                            &thread,
-                            &request_id,
-                        ))
+                            ),
+                        };
+                        let content = match item.position {
+                            RequestPosition::Head => {
+                                review_request(b, app, &item.target_thread, &item.request_id)
+                            }
+                            RequestPosition::Queued => queued_preview(b, app, item),
+                        };
+                        col().pb(sp(1.0)).children(origin).child(content)
                     },
                 ))
                 .child(show(
@@ -155,6 +134,67 @@ pub(crate) fn dock(b: &mut BuildCx<'_>, app: App, projection: ReadSignal<SharedT
                     move |b| composer(b, app, projection),
                 )),
         )
+}
+
+#[derive(Clone, PartialEq)]
+struct DockPage {
+    item: ActionDockItem,
+    pager: Option<DockPager>,
+}
+
+#[derive(Clone, PartialEq)]
+struct DockPager {
+    index: usize,
+    total: usize,
+    previous: (String, String),
+    next: (String, String),
+}
+
+fn dock_pager(pager: &DockPager, selection: Signal<Option<(String, String)>>) -> El {
+    let button = |label, id, key: (String, String)| {
+        octara_kit::button(label)
+            .sm()
+            .ghost()
+            .test_id(id)
+            .on_press(move |w| w.set(selection, Some(key.clone())))
+    };
+    row()
+        .test_id("action-dock-pager")
+        .align(AlignItems::Center)
+        .justify(JustifyContent::SpaceBetween)
+        .pb(sp(1.0))
+        .child((
+            text(format!("{} / {}", pager.index + 1, pager.total))
+                .text_xs()
+                .text_color(ColorToken::TextMuted),
+            row().gap(4.0).child((
+                button("Prev", "action-dock-prev", pager.previous.clone()),
+                button("Next", "action-dock-next", pager.next.clone()),
+            )),
+        ))
+}
+
+fn queued_preview(b: &mut BuildCx<'_>, app: App, item: &ActionDockItem) -> El {
+    let prompt = b.read(|r| {
+        let thread = app.data.thread(r, &item.target_thread)?;
+        let request = thread
+            .queued_approvals
+            .iter()
+            .find(|req| req.id == item.request_id)?;
+        match &request.kind {
+            ApprovalKind::Question { prompt, .. } => Some(prompt.clone()),
+            _ => None,
+        }
+    });
+    col()
+        .test_id("action-dock-queued")
+        .role(Role::Status)
+        .child(
+            text("Queued · waiting for the preceding request")
+                .text_xs()
+                .text_color(ColorToken::TextMuted),
+        )
+        .children(prompt.map(|prompt| text(prompt).text_sm().max_lines(2)))
 }
 
 #[derive(Clone)]
@@ -400,7 +440,6 @@ fn editor(
         MarkdownComposer::bind_with_triggers(b, draft, ['@', '/'].map(TriggerConfig::new));
     let panel = PanelState::from_context(b);
     let composing = b.signal(false);
-    let inline_question = projection.map(|_| question_open(b, app));
     let editor_target = target.clone();
     let key_target = target.clone();
     let paste_target = target.clone();
@@ -422,13 +461,6 @@ fn editor(
         .text_size(13.5)
         .line_height(LineHeight::Len(px(20.0)))
         .rows(1, 6)
-        .style_with(move |r, style| {
-            if inline_question.is_some_and(|open| r.get(open)) {
-                style.max_h(3.0 * 20.0 + 8.0)
-            } else {
-                style
-            }
-        })
         .observe_composition(composing)
         .disabled(move |r: &mut ReadCx<'_>| {
             projection.is_none() && r.get(app.composer.new_thread.sending)
