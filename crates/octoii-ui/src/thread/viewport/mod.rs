@@ -39,7 +39,8 @@ use crate::{
     design::{keyed_by, stream::LinearEntry, tokens::READING_WIDTH},
 };
 
-const PREFETCH_BLOCKS: usize = 12;
+const PREFETCH_BLOCKS: usize = 20;
+const FAST_FLING_THRESHOLD_PX_PER_SEC: f32 = 3_500.0;
 const HISTORY_LEAD: f32 = 480.0;
 const FOLLOW_THRESHOLD: f32 = 4.0;
 const JUMP_HIDE_THRESHOLD: f32 = 4.0;
@@ -86,9 +87,9 @@ pub(super) fn build(
     let away = b.memo(move |r| r.get(viewport).is_some() && !r.get(near_bottom));
     selection.clear_on_scroll(b, id, scroll);
     b.watch(
-        move |r| r.get(scroll).offset.y,
-        move |w, &y, _| {
-            w.set_if_changed(header_scroll_y, y);
+        move |r| r.get(scroll).offset.y > 0.5,
+        move |w, &scrolled, _| {
+            w.set_if_changed(header_scroll_y, if scrolled { 1.0 } else { 0.0 });
         },
     );
     paginate(b, app, &thread, projection, scroll);
@@ -128,11 +129,19 @@ pub(super) fn build(
     // Virtualization already bounds visible work to individual blocks. Mount
     // those blocks immediately and let Octara budget only offscreen prefetch.
     let options = VirtualOptions {
-        estimated_row_height: 44.0,
+        estimated_row_height: 96.0,
+        prefetch_viewports: 0.6,
+        park_capacity: 32,
+        fast_fling_threshold: FAST_FLING_THRESHOLD_PX_PER_SEC,
         ..VirtualOptions::default()
     }
     .extent_cache(cache)
     .measure_height(move |_, row, width| estimate(row, width))
+    .placeholder(move |b, _, row| {
+        let width = b.read(|r| r.get(viewport).map_or(768.0, |port| port.rect.w));
+        let height = b.read(|r| r.with(row, |item| estimate(item, width)));
+        placeholder_row(height, gutter)
+    })
     .row_label(|(source, part)| format!("{:?}/{part}", source.entry))
     .logical_group(|(source, _)| {
         LogicalGroupKey(match source.entry {
@@ -903,6 +912,24 @@ fn live_subagents(app: App, id: &Arc<str>, projection: ReadSignal<SharedThread>)
             }
         },
     )
+}
+
+fn placeholder_row(height: f32, gutter: Memo<f32>) -> El {
+    let mut slot = col()
+        .w(rel(1.0))
+        .h(height.max(12.0))
+        .contain_content()
+        .justify(JustifyContent::Center)
+        .style_with(move |r, style| style.px(r.get(gutter)));
+    if height >= 36.0 {
+        slot = slot.child(
+            el().w(rel(0.62))
+                .h(12.0)
+                .rounded(RadiusToken::Sm)
+                .bg(ColorToken::SurfaceElevated),
+        );
+    }
+    slot
 }
 
 fn estimate(row: &TimelineRow, viewport_width: f32) -> f32 {

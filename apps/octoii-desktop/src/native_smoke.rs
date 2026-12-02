@@ -43,8 +43,14 @@ mod tests {
         assert!(first.position.is_some());
         assert_eq!(state.normal_window_geometry[MAIN], first);
         assert_sidebar_chrome(&frame, first.scale);
-        assert_eq!(frame.get_pixel(4, 40)[3], 255);
-        assert_eq!(frame.get_pixel(frame.width() - 4, 40)[3], 255);
+        // Default macOS Glass shell leaves the L0 vibrancy gutter transparent while
+        // painting the inset L1 workspace surface opaque.
+        assert_eq!(frame.get_pixel(4, 40)[3], 0);
+        assert_eq!(frame.get_pixel(frame.width() - 4, 40)[3], 0);
+        assert_eq!(
+            frame.get_pixel(frame.width() * 3 / 4, frame.height() / 2)[3],
+            255
+        );
         let position = Point::new(112.0, 96.0);
         let size = Size::new(936.0, 648.0);
         let requested = octara::WindowGeometry {
@@ -87,9 +93,13 @@ mod tests {
                 (size.height * restored.scale).round() as u32
             )
         );
-        assert_eq!(restored_frame.get_pixel(4, 40)[3], 255);
+        assert_eq!(restored_frame.get_pixel(4, 40)[3], 0);
         assert_eq!(
             restored_frame.get_pixel(restored_frame.width() - 4, 40)[3],
+            0
+        );
+        assert_eq!(
+            restored_frame.get_pixel(restored_frame.width() / 2, restored_frame.height() / 2)[3],
             255
         );
         assert_eq!(fixture.daemon_pid(), daemon);

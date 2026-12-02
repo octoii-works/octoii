@@ -233,7 +233,14 @@ mod macos {
         let view_card = CardRef::BlockView("CAPTURE_VIEW_ID".into());
         let linked_reply = format!("{reply_md}\n\n{inline_view} and $E=mc^2$.\n\n{view_card}");
 
-        let transport = Arc::new(DemoTransport(Mutex::new(VecDeque::from([
+        let bench_messages: Option<usize> = std::env::var("OCTOII_BENCH_MESSAGES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .or_else(|| std::env::var_os("OCTOII_BENCH").map(|_| 100));
+        let extra_turns = bench_messages
+            .map(|msgs| (msgs / 2).saturating_sub(5))
+            .unwrap_or(0);
+        let mut responses = VecDeque::from(vec![
             // 1. main_id: 5-turn long conversation so scrolling, spacing, and virtualized transcript can be felt live
             capture_response(vec![
                 tool_call("execute", "write-1", json!({"code": write_code})),
@@ -333,7 +340,15 @@ mod macos {
                     json!({"code": "return await tools.shell.terminal({action:'close', id:'cargo-test'})"}),
                 ),
             ]),
-        ]))));
+        ]);
+        if extra_turns > 0 {
+            for i in 0..extra_turns {
+                responses.push_back(capture_response(vec![assistant_item(
+                    &bench::complex_turn_markdown(i),
+                )]));
+            }
+        }
+        let transport = Arc::new(DemoTransport(Mutex::new(responses)));
 
         let catalogue = octoii_ai::catalogue::bundled();
         let model_id = catalogue
@@ -396,7 +411,7 @@ mod macos {
             .enable_all()
             .build()?;
 
-        let (runtime, _main_id) = rt.block_on(async {
+        let (runtime, thread_ids) = rt.block_on(async {
             // Wait briefly for daemon.sock to bind.
             let runtime = loop {
                 match RuntimeHandle::connect_daemon(&profile).await {
@@ -538,7 +553,30 @@ mod macos {
             });
             wait_for_status(&runtime, &ask_id, ThreadStatus::WaitingApproval).await;
 
-            (runtime, main_id)
+            // 7. In benchmark mode, populate main_id to the target message tier (e.g. 100 / 500 / 1000 messages)
+            //    to stress-test long-thread cold switch, smooth scroll, and high-velocity inertial fling.
+            if extra_turns > 0 {
+                for i in 0..extra_turns {
+                    runtime
+                        .submit(
+                            &main_id,
+                            user_msg(
+                                &format!(
+                                    "Turn {}: Profile Siphon pack compaction, Metal atlas residency, and virtual slot recycling under heavy markdown + code + math + table load.",
+                                    i + 6
+                                ),
+                                device_id,
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            (
+                runtime,
+                vec![main_id, ask_id, sync_id, infra_id, samples_id, personal_id],
+            )
         });
 
         let application = octoii_ui::app(runtime.clone(), Arc::new(DemoPlatform))
@@ -551,7 +589,18 @@ mod macos {
             .with_module(module_with_macos_keychain(MacOsKeychain::default()))
             .with_module(octara_webview::module());
 
-        let result = octara_host_native::run_app(application);
+        let result = if let Some(target_msgs) = bench_messages {
+            let application = application.startup(|app| {
+                app.runtime_mut().enable_frame_telemetry();
+                Ok(())
+            });
+            octara_host_native::run_app_with_hook(
+                application,
+                bench::BenchHook::new(thread_ids, target_msgs),
+            )
+        } else {
+            octara_host_native::run_app(application)
+        };
         let _ = stop_tx.send(());
         let _ = rt.block_on(runtime.shutdown());
         result?;
@@ -575,6 +624,626 @@ mod macos {
                 return;
             }
             let _ = tokio::time::timeout(Duration::from_millis(200), sub.changed()).await;
+        }
+    }
+
+    mod bench {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+
+        use octara::{
+            App, CaptureSource, FrameReceipt, HostReply, WindowRuntime,
+            model::{
+                geometry::{Point, Size, Vec2},
+                input::{InteractionEvent, Modifiers, WheelPhase, WheelStage},
+                telemetry::{FrameSample, VirtualSlotResidency},
+            },
+            prelude::WindowViewport,
+            runtime::{Input, WindowId},
+        };
+        use octara_host_native::{ShellError, ShellHook};
+        use octara_inspect::{
+            AgentAction, AgentCommand, AgentRequest, InspectHost, Inspector, protocol::Capture,
+        };
+
+        pub fn complex_turn_markdown(idx: usize) -> String {
+            let turn = idx + 6;
+            match idx % 4 {
+                0 => format!(
+                    "### Turn {turn} — Siphon Pack Compaction & Metal Atlas Residency\n\n\
+                     When the transcript exceeds 50 rich turns, Octara keeps only the visible window + pre-mount margin resident in the virtual slot pool while reusing `CompiledStyle` and Parley glyph shapes.\n\n\
+                     ```rust\n\
+                     pub fn advance_virtual_window(viewport_y: f32, extent: &[f32], margin: f32) -> std::ops::Range<usize> {{\n\
+                         let start = extent.partition_point(|&offset| offset + margin < viewport_y);\n\
+                         let end = extent.partition_point(|&offset| offset < viewport_y + 960.0 + margin);\n\
+                         start.saturating_sub(2)..end.min(extent.len())\n\
+                     }}\n\
+                     ```\n\n\
+                     | Stage | Budget | Observed | Allocation |\n\
+                     | --- | ---: | ---: | --- |\n\
+                     | `project` | `2.0 ms` | `0.54 ms` | zero-copy |\n\
+                     | `layout` | `1.0 ms` | `0.13 ms` | Taffy cached |\n\
+                     | `paint` | `1.5 ms` | `0.38 ms` | retained span |\n\
+                     | `gpu` | `4.0 ms` | `1.80 ms` | direct Metal |\n\n\
+                     $$\\text{{p95}}(L_{{{turn}}}) = \\inf\\{{x \\in \\mathbb{{R}} : \\hat{{F}}_n(x) \\ge 0.95\\}}$$"
+                ),
+                1 => format!(
+                    "### Turn {turn} — Multi-Host `octoii/exec/v1` Lease & Replay Verification\n\n\
+                     :::callout{{tone=\"info\" title=\"Deterministic replay invariant #{turn}\"}}\n\
+                     Every tool receipt, approval signature, and durable advisory is committed to the Siphon pack journal before the UI projection advances.\n\
+                     :::\n\n\
+                     ```typescript\n\
+                     export async function executeSignedLease(scopeId: string, leaseSeq: number) {{\n\
+                       const receipt = await host.exec({{ scopeId, leaseSeq, cmd: ['cargo', 'test', '--workspace'] }});\n\
+                       if (!receipt.verified) throw new Error(`Lease mismatch at seq=${{leaseSeq}}`);\n\
+                       return {{ ok: true, digest: receipt.blake3Hex, durationMs: receipt.elapsedMs }};\n\
+                     }}\n\
+                     ```\n\n\
+                     :::details{{summary=\"Inspect turn {turn} checkpoint verification steps\"}}\n\
+                     1. Verify Ed25519 signature over canonical postcard payload.\n\
+                     2. Confirm workspace lease TTL > 0 on the target execution host.\n\
+                     3. Persist durable receipt and emit `KeyDiff` to subscribed `ReactiveStore` readers.\n\
+                     :::"
+                ),
+                2 => format!(
+                    "### Turn {turn} — Inertial Scroll & Virtual Slot Recycling\n\n\
+                     During high-velocity trackpad flings ($v_0 > 900\\text{{ px/frame}}$), scroll-offset updates must rewrite only the retained scroll wrapper without rebuilding child paint subtrees.\n\n\
+                     ```sql\n\
+                     SELECT scope_id, COUNT(*) AS events, SUM(payload_bytes) AS bytes\n\
+                     FROM siphon_pack_journal\n\
+                     WHERE seq > {seq} AND sensitivity = 'standard'\n\
+                     GROUP BY scope_id\n\
+                     ORDER BY bytes DESC\n\
+                     LIMIT 16;\n\
+                     ```\n\n\
+                     :::artifact{{title=\"Frame Telemetry Trace #{turn}\" subtitle=\"12.4 KB · JSON\"}}\n\
+                     Captured Retina 2560x1600 Metal presentation timestamps, atlas upload bytes, and virtual slot residency.\n\
+                     :::\n\n\
+                     > Note: parked virtual slots remain warm in the pool so reversing fling direction avoids cold Parley shaping.",
+                    seq = turn * 128
+                ),
+                _ => format!(
+                    "### Turn {turn} — Zero-Line Glass Surface & Concentric Radius Audit\n\n\
+                     - [x] Verify `Radius::Concentric` nesting across L0/L1/L2 surfaces\n\
+                     - [x] Confirm `ExternalTextSource` borrows diff/file lines without cloning\n\
+                     - [x] Validate `HapticToken` feedback on approval dock actions\n\
+                     - [x] Keep `octoii-ui` free of `wgpu`, `naga`, and `winit` on Apple targets\n\n\
+                     ```diff\n\
+                     - let copy = lines[start..end].to_vec();\n\
+                     + let window = external_extent_window(source, viewport);\n\
+                     + frame.draw_borrowed_lines(window, &COMPILED_DIFF_ROW_STYLE);\n\
+                     ```\n\n\
+                     Inline math check: $\\Delta y_k = v_0 \\cdot \\alpha^k$ where $\\alpha = 0.94$ for macOS trackpad inertia."
+                ),
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Phase {
+            WaitFirstFrame,
+            SelectMain,
+            RightPanel,
+            Sidebar,
+            ThreadSwitch,
+            SmoothScroll,
+            InertialFling,
+            SoftwareResize,
+            Done,
+        }
+
+        pub struct BenchHook {
+            thread_ids: Vec<String>,
+            target_messages: usize,
+            inspector: Inspector,
+            phase: Phase,
+            step: usize,
+            waiting_rev: Option<(u64, Instant)>,
+            last_presented_ns: Option<u64>,
+            right_panel_ms: Vec<f64>,
+            sidebar_ms: Vec<f64>,
+            thread_switch_ms: Vec<f64>,
+            smooth_scroll_ms: Vec<f64>,
+            fling_ms: Vec<f64>,
+            fling_gaps_ms: Vec<f64>,
+            resize_ms: Vec<f64>,
+            resize_positive_ts: usize,
+            samples: BTreeMap<u64, (Phase, FrameSample)>,
+            done: bool,
+        }
+
+        impl BenchHook {
+            pub fn new(thread_ids: Vec<String>, target_messages: usize) -> Self {
+                Self {
+                    thread_ids,
+                    target_messages,
+                    inspector: Inspector::default(),
+                    phase: Phase::WaitFirstFrame,
+                    step: 0,
+                    waiting_rev: None,
+                    last_presented_ns: None,
+                    right_panel_ms: Vec::new(),
+                    sidebar_ms: Vec::new(),
+                    thread_switch_ms: Vec::new(),
+                    smooth_scroll_ms: Vec::new(),
+                    fling_ms: Vec::new(),
+                    fling_gaps_ms: Vec::new(),
+                    resize_ms: Vec::new(),
+                    resize_positive_ts: 0,
+                    samples: BTreeMap::new(),
+                    done: false,
+                }
+            }
+
+            fn harvest_telemetry(&mut self, app: &App, win: WindowId) {
+                let Some(window) = app.window(win) else {
+                    return;
+                };
+                let Some(telemetry) = window.runtime().frame_telemetry() else {
+                    return;
+                };
+                let snap = telemetry.snapshot();
+                for sample in snap.frames {
+                    self.samples
+                        .entry(sample.revision)
+                        .and_modify(|(_, existing)| *existing = sample)
+                        .or_insert((self.phase, sample));
+                }
+            }
+
+            fn press_test_id(
+                &mut self,
+                app: &mut App,
+                win: WindowId,
+                presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+                test_id: &str,
+            ) -> Option<Instant> {
+                let mut host = NoopHost { presented };
+                let obs = self.inspector.execute(
+                    app,
+                    &mut host,
+                    AgentRequest::new(Some(win), AgentCommand::Observe),
+                );
+                let tree = obs.snapshot?;
+                let node = tree
+                    .nodes
+                    .into_iter()
+                    .find(|n| n.shown && n.test_id.as_deref() == Some(test_id))?;
+                // Start timing AFTER Observe so dispatch->present excludes snapshot serialization.
+                let started = Instant::now();
+                let act = self.inspector.execute(
+                    app,
+                    &mut host,
+                    AgentRequest::new(
+                        Some(win),
+                        AgentCommand::Act {
+                            target: node.target,
+                            action: AgentAction::Accessibility {
+                                action: octara::prelude::A11yAction::Press,
+                            },
+                        },
+                    ),
+                );
+                act.ok.then_some(started)
+            }
+
+            fn phase_samples(&self, phase: Phase) -> Vec<FrameSample> {
+                self.samples
+                    .values()
+                    .filter(|(p, _)| *p == phase)
+                    .map(|(_, s)| *s)
+                    .collect()
+            }
+
+            fn print_report(&self) {
+                let all: Vec<FrameSample> = self.samples.values().map(|(_, s)| *s).collect();
+                let collect_stage = |samples: &[FrameSample],
+                                     f: fn(&FrameSample) -> Option<Duration>|
+                 -> Vec<f64> {
+                    samples
+                        .iter()
+                        .filter_map(|s| f(s).map(|d| d.as_secs_f64() * 1000.0))
+                        .collect()
+                };
+
+                println!(
+                    "\n=== M4B Apple Silicon Release FrameTelemetry Report ({}-msg Rich Thread) ===",
+                    self.target_messages
+                );
+                println!("Total telemetry frame samples: {}", all.len());
+                report_metric(
+                    "Right panel open/close (target p95 < 20ms)",
+                    &self.right_panel_ms,
+                );
+                report_metric("Sidebar open/close", &self.sidebar_ms);
+                report_metric(
+                    "Cold thread switch (target p95 < 25ms)",
+                    &self.thread_switch_ms,
+                );
+                report_metric(
+                    "Smooth scroll (60 Direct steps) dispatch->present",
+                    &self.smooth_scroll_ms,
+                );
+                report_metric(
+                    "Fast inertial fling (80 Momentum steps) dispatch->present",
+                    &self.fling_ms,
+                );
+                report_metric("Fast inertial fling presentation gaps", &self.fling_gaps_ms);
+
+                for (label, phase) in [
+                    ("Smooth scroll", Phase::SmoothScroll),
+                    ("Fast inertial fling", Phase::InertialFling),
+                    ("Cold thread switch", Phase::ThreadSwitch),
+                ] {
+                    let ps = self.phase_samples(phase);
+                    let wrappers: u64 = ps
+                        .iter()
+                        .filter_map(|s| s.work.paint.map(|p| p.scroll_wrappers_updated))
+                        .sum();
+                    let subtrees: u64 = ps
+                        .iter()
+                        .filter_map(|s| s.work.paint.map(|p| p.subtrees_rebuilt))
+                        .sum();
+                    let slots: Vec<VirtualSlotResidency> =
+                        ps.iter().filter_map(|s| s.work.virtual_slots).collect();
+                    let active_min = slots.iter().map(|v| v.active).min().unwrap_or(0);
+                    let active_max = slots.iter().map(|v| v.active).max().unwrap_or(0);
+                    let parked_max = slots.iter().map(|v| v.parked).max().unwrap_or(0);
+                    println!(
+                        "  [{label}] frames={}, scroll_wrappers_updated={wrappers}, subtrees_rebuilt={subtrees}, virtual_slots(active={active_min}..={active_max}, parked_max={parked_max})",
+                        ps.len()
+                    );
+                    report_metric(
+                        &format!("  [{label}] CPU project"),
+                        &collect_stage(&ps, |s| s.stages.project),
+                    );
+                    report_metric(
+                        &format!("  [{label}] GPU"),
+                        &collect_stage(&ps, |s| s.stages.gpu),
+                    );
+                }
+
+                report_metric("Software resize (121 updates)", &self.resize_ms);
+                println!(
+                    "Software resize positive presented_at_ns: {}/{}",
+                    self.resize_positive_ts,
+                    self.resize_ms.len()
+                );
+                report_metric(
+                    "All frames — Whole-frame GPU",
+                    &collect_stage(&all, |s| s.stages.gpu),
+                );
+                report_metric(
+                    "All frames — CPU project",
+                    &collect_stage(&all, |s| s.stages.project),
+                );
+                report_metric(
+                    "All frames — CPU layout",
+                    &collect_stage(&all, |s| s.stages.layout),
+                );
+                report_metric(
+                    "All frames — CPU text",
+                    &collect_stage(&all, |s| s.stages.text),
+                );
+                report_metric(
+                    "All frames — CPU paint",
+                    &collect_stage(&all, |s| s.stages.paint),
+                );
+                report_metric(
+                    "All frames — CPU encode",
+                    &collect_stage(&all, |s| s.stages.encode),
+                );
+                let renders: Vec<_> = all.iter().filter_map(|s| s.work.render).collect();
+                if !renders.is_empty() {
+                    let retained = renders.iter().filter(|r| r.retained_prepare).count();
+                    let reused_chunks: u64 = renders
+                        .iter()
+                        .map(|r| u64::from(r.scheduled_chunks_reused))
+                        .sum();
+                    let built_chunks: u64 = renders
+                        .iter()
+                        .map(|r| u64::from(r.scheduled_chunks_built))
+                        .sum();
+                    let total_chunks = reused_chunks + built_chunks;
+                    let reuse_pct = if total_chunks > 0 {
+                        (reused_chunks as f64 / total_chunks as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let max_batches = renders.iter().map(|r| r.draw_batches).max().unwrap_or(0);
+                    let max_passes = renders.iter().map(|r| r.render_passes).max().unwrap_or(0);
+                    let max_atlas = renders
+                        .iter()
+                        .map(|r| r.atlas_upload_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    println!(
+                        "RenderWork (n={}): retained_prepare={retained}/{}, chunks_reused={reused_chunks}/{total_chunks} ({reuse_pct:.1}%), max_draw_batches={max_batches}, max_render_passes={max_passes}, max_atlas_upload={} KiB",
+                        renders.len(),
+                        renders.len(),
+                        max_atlas / 1024
+                    );
+                }
+                println!(
+                    "============================================================================\n"
+                );
+            }
+            fn advance_step(&mut self, app: &App, win: WindowId, receipt: Option<FrameReceipt>) {
+                match self.phase {
+                    Phase::SelectMain => {
+                        self.phase = Phase::RightPanel;
+                        self.step = 0;
+                    }
+                    Phase::RightPanel => {
+                        self.step += 1;
+                        if self.step >= 40 {
+                            self.phase = Phase::Sidebar;
+                            self.step = 0;
+                        }
+                    }
+                    Phase::Sidebar => {
+                        self.step += 1;
+                        if self.step >= 40 {
+                            self.phase = Phase::ThreadSwitch;
+                            self.step = 0;
+                        }
+                    }
+                    Phase::ThreadSwitch => {
+                        self.step += 1;
+                        if self.step >= 24 {
+                            self.phase = Phase::SmoothScroll;
+                            self.step = 0;
+                        }
+                    }
+                    Phase::SmoothScroll => {
+                        self.step += 1;
+                        if self.step >= 60 {
+                            self.phase = Phase::InertialFling;
+                            self.step = 0;
+                            self.last_presented_ns = receipt.and_then(|r| r.presented_at_ns);
+                        }
+                    }
+                    Phase::InertialFling => {
+                        self.step += 1;
+                        if self.step >= 80 {
+                            self.phase = Phase::SoftwareResize;
+                            self.step = 0;
+                        }
+                    }
+                    Phase::SoftwareResize => {
+                        self.step += 1;
+                        if self.step >= 121 {
+                            self.phase = Phase::Done;
+                            self.harvest_telemetry(app, win);
+                            self.print_report();
+                            self.done = true;
+                        }
+                    }
+                    Phase::WaitFirstFrame | Phase::Done => {}
+                }
+            }
+        }
+
+        fn percentile(sorted: &[f64], p: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        }
+
+        fn report_metric(name: &str, values: &[f64]) {
+            if values.is_empty() {
+                println!("{name}: n=0");
+                return;
+            }
+            let mut sorted = values.to_vec();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let p50 = percentile(&sorted, 0.50);
+            let p95 = percentile(&sorted, 0.95);
+            let max = *sorted.last().unwrap_or(&0.0);
+            println!(
+                "{name}: n={} | p50={p50:.2}ms | p95={p95:.2}ms | max={max:.2}ms",
+                sorted.len()
+            );
+        }
+
+        impl ShellHook for BenchHook {
+            fn tick(
+                &mut self,
+                app: &mut App,
+                presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+            ) -> Result<Option<Duration>, ShellError> {
+                let Some((&win, _)) = app.runtime().windows().next() else {
+                    return Ok(Some(Duration::from_millis(16)));
+                };
+                self.harvest_telemetry(app, win);
+                let receipt = presented(win);
+
+                if let Some((prev_rev, started)) = self.waiting_rev {
+                    let Some(r) = receipt else {
+                        return Ok(Some(Duration::from_millis(2)));
+                    };
+                    if r.stamp.native_rev > prev_rev && r.gpu_complete {
+                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        self.waiting_rev = None;
+                        match self.phase {
+                            Phase::RightPanel => self.right_panel_ms.push(elapsed),
+                            Phase::Sidebar => self.sidebar_ms.push(elapsed),
+                            Phase::ThreadSwitch => self.thread_switch_ms.push(elapsed),
+                            Phase::SmoothScroll => self.smooth_scroll_ms.push(elapsed),
+                            Phase::InertialFling => {
+                                self.fling_ms.push(elapsed);
+                                if let (Some(prev_ns), Some(cur_ns)) =
+                                    (self.last_presented_ns, r.presented_at_ns)
+                                    && cur_ns > prev_ns
+                                {
+                                    self.fling_gaps_ms
+                                        .push((cur_ns - prev_ns) as f64 / 1_000_000.0);
+                                }
+                                self.last_presented_ns = r.presented_at_ns;
+                            }
+                            Phase::SoftwareResize => {
+                                self.resize_ms.push(elapsed);
+                                if r.presented_at_ns.is_some_and(|ns| ns > 0) {
+                                    self.resize_positive_ts += 1;
+                                }
+                            }
+                            Phase::WaitFirstFrame | Phase::SelectMain | Phase::Done => {}
+                        }
+                        self.advance_step(app, win, Some(r));
+                        if self.done {
+                            return Ok(None);
+                        }
+                    } else if started.elapsed() > Duration::from_millis(120) {
+                        self.waiting_rev = None;
+                        self.advance_step(app, win, receipt);
+                        if self.done {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Ok(Some(Duration::from_millis(1)));
+                    }
+                }
+
+                let cur_rev = receipt.map_or(0, |r| r.stamp.native_rev);
+                match self.phase {
+                    Phase::WaitFirstFrame => {
+                        if receipt.is_some_and(|r| r.gpu_complete) {
+                            self.phase = Phase::SelectMain;
+                        }
+                        Ok(Some(Duration::from_millis(16)))
+                    }
+                    Phase::SelectMain => {
+                        let main_id = self.thread_ids[0].clone();
+                        if let Some(started) = self.press_test_id(
+                            app,
+                            win,
+                            presented,
+                            &format!("sidebar-thread-{main_id}"),
+                        ) {
+                            self.waiting_rev = Some((cur_rev, started));
+                        } else {
+                            self.phase = Phase::RightPanel;
+                        }
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::RightPanel => {
+                        let started = Instant::now();
+                        let _ = app.dispatch(
+                            win,
+                            Input::Host(HostReply::MenuCommand {
+                                name: "octoii.panel".into(),
+                                chord: None,
+                            }),
+                        );
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::Sidebar => {
+                        let started = Instant::now();
+                        let _ = app.dispatch(
+                            win,
+                            Input::Host(HostReply::MenuCommand {
+                                name: "octoii.sidebar".into(),
+                                chord: None,
+                            }),
+                        );
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::ThreadSwitch => {
+                        // Ends on index 0 (main_id, the heavy thread) at step 23!
+                        let idx = (self.step + 1) % self.thread_ids.len();
+                        let tid = self.thread_ids[idx].clone();
+                        let started = self
+                            .press_test_id(app, win, presented, &format!("sidebar-thread-{tid}"))
+                            .unwrap_or_else(Instant::now);
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::SmoothScroll => {
+                        let dy = if self.step < 30 { 140.0 } else { -140.0 };
+                        let started = Instant::now();
+                        for (stage, delta_y) in [(WheelStage::Start, dy), (WheelStage::End, 0.0)] {
+                            let _ = app.dispatch(
+                                win,
+                                Input::Interaction(InteractionEvent::Wheel {
+                                    pos: Point::new(680.0, 420.0),
+                                    delta: Vec2::new(0.0, delta_y),
+                                    phase: WheelPhase::Direct(stage),
+                                    mods: Modifiers::empty(),
+                                }),
+                            );
+                        }
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::InertialFling => {
+                        // Two 40-step high-velocity momentum flings: scroll UP from bottom through 80 messages, then fling back DOWN.
+                        let local = self.step % 40;
+                        let sign = if self.step < 40 { 1.0_f32 } else { -1.0_f32 };
+                        let dy = sign * 960.0 * 0.94_f32.powi(local as i32);
+                        let stage = match local {
+                            0 => WheelStage::Start,
+                            39 => WheelStage::End,
+                            _ => WheelStage::Move,
+                        };
+                        let started = Instant::now();
+                        let _ = app.dispatch(
+                            win,
+                            Input::Interaction(InteractionEvent::Wheel {
+                                pos: Point::new(680.0, 420.0),
+                                delta: Vec2::new(
+                                    0.0,
+                                    if stage == WheelStage::End { 0.0 } else { dy },
+                                ),
+                                phase: WheelPhase::Momentum(stage),
+                                mods: Modifiers::empty(),
+                            }),
+                        );
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::SoftwareResize => {
+                        let width = 1280.0 - (self.step as f32);
+                        let started = Instant::now();
+                        let _ = app.dispatch(
+                            win,
+                            Input::Host(HostReply::ViewportChanged(WindowViewport {
+                                size: Size::new(width, 800.0),
+                                scale: 2.0,
+                                ..Default::default()
+                            })),
+                        );
+                        self.waiting_rev = Some((cur_rev, started));
+                        Ok(Some(Duration::from_millis(1)))
+                    }
+                    Phase::Done => Ok(None),
+                }
+            }
+
+            fn shutdown_requested(&self) -> bool {
+                self.done
+            }
+        }
+
+        struct NoopHost<'a> {
+            presented: &'a dyn Fn(WindowId) -> Option<FrameReceipt>,
+        }
+
+        impl InspectHost for NoopHost<'_> {
+            fn presented_frame(&self, window: WindowId) -> Option<u64> {
+                (self.presented)(window).map(|f| f.stamp.native_rev)
+            }
+
+            fn capture(
+                &mut self,
+                _window: &WindowRuntime,
+                _source: CaptureSource,
+                _now: Duration,
+            ) -> Result<Capture, String> {
+                Err("capture unused in bench".into())
+            }
         }
     }
 }

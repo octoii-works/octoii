@@ -417,9 +417,7 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                     "sidebar-thread-diff",
                     move |r| r.with(metadata, |meta| meta.diff),
                     |_, diff| match diff {
-                        Some((added, removed)) => {
-                            DiffStat::new(*added, *removed).build().opacity(0.76)
-                        }
+                        Some((added, removed)) => DiffStat::new(*added, *removed).build(),
                         None => el(),
                     },
                 ))

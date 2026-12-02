@@ -175,7 +175,7 @@ impl SubagentWorker {
             );
 
         if let Some((added, removed)) = self.diff_stat {
-            top = top.child(DiffStat::new(added, removed).build().opacity(0.72));
+            top = top.child(DiffStat::new(added, removed).build());
         }
 
         let meta_color = if matches!(self.state, SubagentWorkerState::NeedsYou { .. }) {
@@ -537,7 +537,7 @@ impl PeerThreadCard {
             .child(mono_meta(self.context).text_color(ColorToken::TextSubtle));
 
         if let Some((added, removed)) = self.diff_stat {
-            header = header.child(DiffStat::new(added, removed).build().opacity(0.72));
+            header = header.child(DiffStat::new(added, removed).build());
         }
 
         header = header.child(el().grow(1.0)).child(split_btn);

@@ -679,7 +679,7 @@ impl SidebarThreadRow {
                 meta = meta.child(badge);
             }
             if let Some((added, removed)) = self.diff_stat {
-                meta = meta.child(DiffStat::new(added, removed).build().opacity(0.76));
+                meta = meta.child(DiffStat::new(added, removed).build());
             }
             if let Some((count, running)) = self.subagents {
                 let label = if count == 1 {

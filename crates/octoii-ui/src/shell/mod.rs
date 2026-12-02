@@ -46,10 +46,12 @@ pub(crate) fn root(
     platform: Arc<dyn PlatformBridge>,
     theme: ThemeSettings,
 ) -> View {
+    // Keep parsed Markdown ASTs and syntax-highlighted fence caches strictly bounded
+    // across long 1,000–10,000-message sessions (LRU).
     let (documents, highlights) = if cfg!(target_os = "ios") {
-        (144, 384)
+        (128, 256)
     } else {
-        (512, 1536)
+        (256, 768)
     };
     b.provide(octara_markdown::DocumentCache::new(documents, highlights));
     let app = App::new(b, runtime.clone(), platform, theme);

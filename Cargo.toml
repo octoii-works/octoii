@@ -53,22 +53,22 @@ octoii-e2ee = { version = "0.0.1", default-features = false }
 octoii-durable = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
-octara = "0.1.11"
-octara-kit = "0.1.11"
-octara-icons = "0.1.11"
-octara-host-native = "0.1.11"
-octara-inspect = "0.1.11"
-octara-headless = "0.1.11"
-octara-markdown = { version = "0.1.11", features = ["highlight", "math", "media", "composer"] }
-octara-picker = { version = "0.1.11", default-features = false }
-octara-webview = { version = "0.1.11", default-features = false }
-octara-notifications = { version = "0.1.11", default-features = false }
-octara-desktop-shell = { version = "0.1.11", default-features = false }
-octara-network = { version = "0.1.11", default-features = false }
-octara-secure-store = { version = "0.1.11", default-features = false }
-octara-biometrics = { version = "0.1.11", default-features = false }
-octara-haptics = { version = "0.1.11", default-features = false }
-octara-devtools = { version = "0.1.11", default-features = false }
+octara = "0.1.12"
+octara-kit = "0.1.12"
+octara-icons = "0.1.12"
+octara-host-native = "0.1.12"
+octara-inspect = "0.1.12"
+octara-headless = "0.1.12"
+octara-markdown = { version = "0.1.12", features = ["highlight", "math", "media", "composer"] }
+octara-picker = { version = "0.1.12", default-features = false }
+octara-webview = { version = "0.1.12", default-features = false }
+octara-notifications = { version = "0.1.12", default-features = false }
+octara-desktop-shell = { version = "0.1.12", default-features = false }
+octara-network = { version = "0.1.12", default-features = false }
+octara-secure-store = { version = "0.1.12", default-features = false }
+octara-biometrics = { version = "0.1.12", default-features = false }
+octara-haptics = { version = "0.1.12", default-features = false }
+octara-devtools = { version = "0.1.12", default-features = false }
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }

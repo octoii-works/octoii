@@ -332,8 +332,7 @@ impl StepInlineDiff {
                             .text_family(FontFamilyToken::Mono)
                             .text_size(11.5)
                             .line_height(LineHeight::Relative(1.45))
-                            .text_color(ColorToken::Text)
-                            .opacity(0.84),
+                            .text_color(ColorToken::Text.alpha(0.84)),
                     )
                     .child(mid_el)
                     .child(
@@ -341,8 +340,7 @@ impl StepInlineDiff {
                             .text_family(FontFamilyToken::Mono)
                             .text_size(11.5)
                             .line_height(LineHeight::Relative(1.45))
-                            .text_color(ColorToken::Text)
-                            .opacity(0.84),
+                            .text_color(ColorToken::Text.alpha(0.84)),
                     )
             } else {
                 let code_rich = highlighted
@@ -375,8 +373,7 @@ impl StepInlineDiff {
                             .text_family(FontFamilyToken::Mono)
                             .tabular_nums(true)
                             .text_size(11.0)
-                            .text_color(ColorToken::TextSubtle)
-                            .opacity(0.72)
+                            .text_color(ColorToken::TextSubtle.alpha(0.72))
                             .select_none(),
                     )
                     .child(
@@ -385,8 +382,7 @@ impl StepInlineDiff {
                             .shrink(0.0)
                             .text_family(FontFamilyToken::Mono)
                             .text_size(11.5)
-                            .text_color(marker_color)
-                            .opacity(0.75)
+                            .text_color(marker_color.alpha(0.75))
                             .select_none(),
                     )
                     .child(code_el),
@@ -617,7 +613,7 @@ impl TimelineMilestone {
         }
 
         if let Some((added, removed)) = self.diff_stat {
-            header = header.child(DiffStat::new(added, removed).build().opacity(0.70));
+            header = header.child(DiffStat::new(added, removed).build());
         }
 
         if let Some(detail) = self.detail {
@@ -940,34 +936,35 @@ pub fn liquid_glass_selection_bar(
     .child(copy)
 }
 
-/// Floating Liquid Glass `↓ Jump to latest` pill anchored above the composer when scrolled up.
+/// Floating `↓ Jump to latest` pill anchored above the composer when scrolled up.
+/// Uses a lightweight elevated surface (no `BackdropFilter`) so scrolling underneath stays 60 Hz.
 #[ui]
 pub fn jump_to_latest_pill(on_press: Option<PressHandler>) -> El {
-    let mut pill = apply_liquid_glass_pill(
-        row()
-            .h(30.0)
-            .px(12.0)
-            .gap(6.0)
-            .align(AlignItems::Center)
-            .rounded(Radius::Full)
-            .border(0.0)
-            .shadow_md()
-            .select_none()
-            .cursor(CursorStyle::PointingHand)
-            .motion_snappy(),
-    )
-    .child(
-        icon(icons::ARROW_DOWN.into())
-            .size(12.0)
-            .text_color(ColorToken::TextMuted)
-            .a11y_hidden(),
-    )
-    .child(
-        text("Jump to latest")
-            .text_xs()
-            .text_weight(500)
-            .text_color(ColorToken::Text),
-    );
+    let mut pill = row()
+        .h(30.0)
+        .px(12.0)
+        .gap(6.0)
+        .align(AlignItems::Center)
+        .rounded(Radius::Full)
+        .bg(ColorToken::SurfaceElevated)
+        .border(1.0)
+        .border_color(ColorToken::BorderSubtle)
+        .shadow_md()
+        .select_none()
+        .cursor(CursorStyle::PointingHand)
+        .motion_snappy()
+        .child(
+            icon(icons::ARROW_DOWN.into())
+                .size(12.0)
+                .text_color(ColorToken::TextMuted)
+                .a11y_hidden(),
+        )
+        .child(
+            text("Jump to latest")
+                .text_xs()
+                .text_weight(500)
+                .text_color(ColorToken::Text),
+        );
     if let Some(handler) = on_press {
         pill = pill
             .role(Role::Button)
