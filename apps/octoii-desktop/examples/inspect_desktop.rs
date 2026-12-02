@@ -6,14 +6,13 @@ mod debug {
         time::Duration,
     };
 
-    use octara::{
-        App, CaptureSource, CycleReceipt, FrameReceipt, WindowRuntime, prelude::WindowId,
-    };
+    use octara::{App, CaptureSource, CycleReceipt, WindowRuntime, prelude::WindowId};
     use octara_devtools::DevtoolsExt;
-    use octara_host_native::{ShellError, ShellHook, ShellTraceEvent, ShellTraceStartup};
+    use octara_host_native::{
+        ShellError, ShellFrames, ShellHook, ShellTraceEvent, ShellTraceStartup,
+    };
     use octara_inspect::{
-        AgentRequest, InspectHost, Inspector, driver::PaintedCapture, protocol::Capture,
-        transport::unix::UnixTransport,
+        AgentRequest, InspectHost, Inspector, protocol::Capture, transport::unix::UnixTransport,
     };
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -24,7 +23,6 @@ mod debug {
         let inspector = DebugInspector {
             transport: UnixTransport::bind(&socket)?,
             inspector: Inspector::default().with_repro_app("octoii_desktop::startup"),
-            painted: PaintedCapture::default(),
         };
         let output = socket
             .parent()
@@ -38,7 +36,6 @@ mod debug {
     struct DebugInspector {
         transport: UnixTransport,
         inspector: Inspector,
-        painted: PaintedCapture,
     }
 
     impl ShellHook for DebugInspector {
@@ -72,12 +69,9 @@ mod debug {
         fn tick(
             &mut self,
             app: &mut App,
-            presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+            frames: &ShellFrames<'_>,
         ) -> Result<Option<Duration>, ShellError> {
-            let mut host = Observation {
-                presented,
-                painted: &mut self.painted,
-            };
+            let mut host = Observation { frames };
             self.inspector.check_repro_triggers(app, &mut host);
             self.inspector.sample_live_events(app, &host);
             self.transport
@@ -88,8 +82,7 @@ mod debug {
     }
 
     struct Observation<'a> {
-        presented: &'a dyn Fn(WindowId) -> Option<FrameReceipt>,
-        painted: &'a mut PaintedCapture,
+        frames: &'a ShellFrames<'a>,
     }
 
     impl InspectHost for Observation<'_> {
@@ -98,16 +91,18 @@ mod debug {
         }
 
         fn presented_frame(&self, window: WindowId) -> Option<u64> {
-            (self.presented)(window).map(|frame| frame.stamp.native_rev)
+            self.frames
+                .presented(window)
+                .map(|frame| frame.stamp.native_rev)
         }
 
         fn capture(
             &mut self,
-            window: &WindowRuntime,
-            source: CaptureSource,
-            now: Duration,
+            _window: &WindowRuntime,
+            _source: CaptureSource,
+            _now: Duration,
         ) -> Result<Capture, String> {
-            self.painted.capture(window, source, now)
+            Err("use OCTARA_CAPTURE for GPU offscreen capture on Octara 0.1.13".into())
         }
     }
 }

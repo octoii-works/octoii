@@ -641,7 +641,7 @@ mod macos {
             prelude::WindowViewport,
             runtime::{Input, WindowId},
         };
-        use octara_host_native::{ShellError, ShellHook};
+        use octara_host_native::{ShellError, ShellFrames, ShellHook};
         use octara_inspect::{
             AgentAction, AgentCommand, AgentRequest, InspectHost, Inspector, protocol::Capture,
         };
@@ -794,10 +794,10 @@ mod macos {
                 &mut self,
                 app: &mut App,
                 win: WindowId,
-                presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+                frames: &ShellFrames<'_>,
                 test_id: &str,
             ) -> Option<Instant> {
-                let mut host = NoopHost { presented };
+                let mut host = NoopHost { frames };
                 let obs = self.inspector.execute(
                     app,
                     &mut host,
@@ -1051,13 +1051,13 @@ mod macos {
             fn tick(
                 &mut self,
                 app: &mut App,
-                presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+                frames: &ShellFrames<'_>,
             ) -> Result<Option<Duration>, ShellError> {
                 let Some((&win, _)) = app.runtime().windows().next() else {
                     return Ok(Some(Duration::from_millis(16)));
                 };
                 self.harvest_telemetry(app, win);
-                let receipt = presented(win);
+                let receipt = frames.presented(win);
 
                 if let Some((prev_rev, started)) = self.waiting_rev {
                     let Some(r) = receipt else {
@@ -1118,7 +1118,7 @@ mod macos {
                         if let Some(started) = self.press_test_id(
                             app,
                             win,
-                            presented,
+                            frames,
                             &format!("sidebar-thread-{main_id}"),
                         ) {
                             self.waiting_rev = Some((cur_rev, started));
@@ -1156,7 +1156,7 @@ mod macos {
                         let idx = (self.step + 1) % self.thread_ids.len();
                         let tid = self.thread_ids[idx].clone();
                         let started = self
-                            .press_test_id(app, win, presented, &format!("sidebar-thread-{tid}"))
+                            .press_test_id(app, win, frames, &format!("sidebar-thread-{tid}"))
                             .unwrap_or_else(Instant::now);
                         self.waiting_rev = Some((cur_rev, started));
                         Ok(Some(Duration::from_millis(1)))
@@ -1228,12 +1228,12 @@ mod macos {
         }
 
         struct NoopHost<'a> {
-            presented: &'a dyn Fn(WindowId) -> Option<FrameReceipt>,
+            frames: &'a ShellFrames<'a>,
         }
 
         impl InspectHost for NoopHost<'_> {
             fn presented_frame(&self, window: WindowId) -> Option<u64> {
-                (self.presented)(window).map(|f| f.stamp.native_rev)
+                self.frames.presented(window).map(|f| f.stamp.native_rev)
             }
 
             fn capture(

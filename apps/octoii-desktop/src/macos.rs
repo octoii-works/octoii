@@ -8,12 +8,12 @@ use std::{
 
 use clap::Parser;
 use octara::{
-    App, AppDefinition, FrameReceipt, HostReply, WindowGeometry,
+    App, AppDefinition, HostReply, WindowGeometry,
     model::input::InteractionEvent,
     module::OctaraModule,
     runtime::{Input, RestartState, WindowId},
 };
-use octara_host_native::{ShellError, ShellHook};
+use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_secure_store::{MacOsKeychain, module_with_macos_keychain};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
@@ -315,7 +315,7 @@ impl ShellHook for WindowHooks {
     fn tick(
         &mut self,
         app: &mut App,
-        presented: &dyn Fn(WindowId) -> Option<FrameReceipt>,
+        frames: &ShellFrames<'_>,
     ) -> Result<Option<Duration>, ShellError> {
         if let Some(window) = self.selection.take() {
             octoii_ui::sync_reply_selection(app, window)
@@ -328,7 +328,9 @@ impl ShellHook for WindowHooks {
                 .map_err(|error| ShellError(error.to_string()))?;
         }
         if let Some(memory) = &mut self.memory {
-            let frame = window.and_then(presented).map(|frame| frame.stamp.frame);
+            let frame = window
+                .and_then(|id| frames.presented(id))
+                .map(|frame| frame.stamp.frame);
             memory.observe(app, self.save_after_input, frame)?;
         }
         self.save_after_input = false;
