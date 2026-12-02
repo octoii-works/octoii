@@ -105,6 +105,15 @@ async fn capture_workbench_screens() {
         "- **Direct local reads:** Catalog, thread events, views, and artifacts stream directly through lock-free `TokioPackReader` into the O(1) `ReactiveStore`.\n",
         "- **Detached lifecycle:** Closing the desktop window frees 100% of GPU/AppKit resources while active turns and `octoii-tunnel` peers stay alive.\n\n",
         "```rust\nlet handle = RuntimeHandle::connect_or_spawn_daemon(&data_dir, &daemon_bin).await?;\n```\n\n",
+        ":::callout{tone=\"tip\" title=\"Zero-copy native hot path\"}\n",
+        "Local desktop and mobile reads bypass JSON-RPC and map Siphon frames straight into Octara.\n",
+        ":::\n\n",
+        ":::details{summary=\"Inspect LaunchAgent recovery checklist\"}\n",
+        "Probe `<data_dir>/daemon.sock`, verify peer UID, and spawn detached `octoii-daemon` if stale.\n",
+        ":::\n\n",
+        ":::artifact{title=\"IPC Protocol Spec\" subtitle=\"4.2 KB · Markdown\"}\n",
+        "Canonical frame layout for `daemon.sock` and `octoii/exec/v1`.\n",
+        ":::\n\n",
         "The daemon keeps active turns alive after the desktop window closes."
     );
     let before = "use tokio::net::UnixStream;\n\nasync fn connect(path: &Path) -> Result<UnixStream> {\n    Ok(UnixStream::connect(path).await?)\n}\n";
