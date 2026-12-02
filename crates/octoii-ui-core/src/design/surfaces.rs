@@ -351,8 +351,7 @@ impl ScrollFadeHeader {
             .bg(ColorToken::Surface)
             .border(0.0)
             .shadow(Shadows::None)
-            .select_none()
-            .motion_color();
+            .select_none();
 
         if self.drag_region {
             bar = bar.window_drag_region(true);

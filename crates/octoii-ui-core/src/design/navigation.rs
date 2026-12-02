@@ -2,7 +2,6 @@
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::icon_button;
 
 #[derive(Clone, Copy)]
 pub enum HistoryDirection {
@@ -53,8 +52,8 @@ pub fn history_button<R: Clone + 'static>(
         HistoryDirection::Back => (icons::CARET_LEFT, "Back"),
         HistoryDirection::Forward => (icons::CARET_RIGHT, "Forward"),
     };
-    icon_button(glyph)
-        .label(label)
+    crate::design::primitives::IconAction::ghost(glyph, label)
+        .size(26.0)
         .build()
         .disabled(move |r: &mut ReadCx<'_>| !direction.available(nav, r))
         .preserve_focus_on_press()

@@ -7,12 +7,12 @@ use std::sync::{
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{icon_button, text_field};
+use octara_kit::text_field;
 use octara_webview::{
     NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProfile,
     WebViewProps, WebViewSandboxPolicy,
 };
-use octoii_ui_core::App;
+use octoii_ui_core::{App, design::primitives::IconAction};
 
 use super::{ViewOwner, quiet, status};
 use crate::panel::{PanelState, TabKey, close_tab};
@@ -297,15 +297,16 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                             .ring(1.0)
                             .ring_color(ColorToken::Focus.alpha(0.45))
                     }),
-                icon_button(icons::ARROW_SQUARE_OUT)
-                    .label("Open in system browser")
+                IconAction::ghost(icons::ARROW_SQUARE_OUT, "Open in system browser")
+                    .size(24.0)
                     .test_id("panel-browser-external")
-                    .disabled(bind(move |r| r.with(external, |url| !is_web_url(url))))
                     .on_press(move |w| {
                         if let Err(error) = platform.open_url(&w.get(external)) {
                             app.report(w, error);
                         }
-                    }),
+                    })
+                    .build()
+                    .disabled(bind(move |r| r.with(external, |url| !is_web_url(url)))),
             )),
         )
         .child(browser_error(validation, "panel-browser-error"))
@@ -364,8 +365,8 @@ fn navigation_row() -> El {
 
 fn close_button(owner: &ViewOwner) -> El {
     let owner = owner.clone();
-    icon_button(icons::X)
-        .label("Close browser tab")
+    IconAction::ghost(icons::X, "Close browser tab")
+        .size(24.0)
         .test_id("panel-browser-close")
         .on_press(move |w| close_tab(w, owner.app, owner.panel, &owner.thread, &owner.key))
         .build()
@@ -453,14 +454,14 @@ fn control(page: Signal<NavigationState>, action: BrowserAction, loading: bool) 
         BrowserAction::Reload if loading => (icons::X, "Stop loading", "panel-browser-stop"),
         BrowserAction::Reload => (icons::ARROW_CLOCKWISE, "Reload", "panel-browser-reload"),
     };
-    icon_button(glyph)
-        .label(label)
+    IconAction::ghost(glyph, label)
+        .size(24.0)
         .test_id(id)
+        .on_press(move |w| navigate(w, page, action))
+        .build()
         .disabled(bind(move |r| {
             r.with(page, |page| action.command(page).is_none())
         }))
-        .on_press(move |w| navigate(w, page, action))
-        .build()
 }
 
 fn normalize_address(input: &str) -> Option<String> {

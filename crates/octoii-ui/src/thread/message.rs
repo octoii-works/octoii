@@ -142,6 +142,7 @@ pub(super) fn entry(
             )
             .align(HoverSlotAlign::Start)
             .build()
+            .pt(8.0)
         });
 
         let reply = col()

@@ -2,7 +2,7 @@ use std::{cmp::Reverse, future::Future, sync::Arc};
 
 use octara::{module::ModuleError, prelude::*};
 use octara_icons as icons;
-use octara_kit::{PopupOptions, chip, file_dropzone, icon_button, popover};
+use octara_kit::{PopupOptions, chip, file_dropzone, popover};
 use octara_markdown::{Completion, MarkdownComposer};
 use octara_picker::{PickFiles, PickedFile};
 use octoii_client::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
@@ -206,17 +206,9 @@ pub(super) fn attach_button(b: &mut BuildCx<'_>, app: App, draft: Draft) -> El {
         .popup(PopupOptions::default().placement(Placement::ABOVE.fit(true)))
         .style_panel(style_overlay_panel)
         .trigger(
-            icon_button(icons::PLUS)
-                .label("Attach files")
-                .build()
+            crate::design::primitives::IconAction::ghost(icons::PLUS, "Attach files")
                 .size(28.0)
-                .rounded_md()
-                .text_color(ColorToken::TextMuted)
-                .hover(|style| {
-                    style
-                        .bg(ColorToken::SurfaceHover)
-                        .text_color(ColorToken::Text)
-                }),
+                .build(),
         )
         .content(move |_| {
             file_dropzone("Choose or drop files")

@@ -264,6 +264,24 @@ pub fn compute_theme(
                 padding_y: 2.0,
                 font_size: Some(code_size),
             },
+            math: octara_markdown::MathStyle {
+                background: Color::TRANSPARENT.into(),
+                padding: sp(1.5),
+                ..octara_markdown::MathStyle::default()
+            },
+            quote: octara_markdown::QuoteStyle {
+                bar_width: px(2.0),
+                bar_color: ColorToken::TextSubtle.alpha(0.45),
+                text_color: ColorToken::TextMuted.into(),
+                ..octara_markdown::QuoteStyle::default()
+            },
+            table: octara_markdown::TableStyle {
+                border_color: ColorToken::Text.alpha(0.08),
+                header_background: Color::TRANSPARENT.into(),
+                row_background: Color::TRANSPARENT.into(),
+                striped_background: None,
+                ..octara_markdown::TableStyle::default()
+            },
             code_block: CodeBlockStyle {
                 background: code_surface,
                 header_background: Color::TRANSPARENT.into(),
@@ -444,25 +462,145 @@ impl<F: Fn(&mut WriteCx<'_>, &LinkEvent) -> bool + 'static> MarkdownRenderer for
         let thread = Arc::clone(&self.thread);
         let reference = block.clone();
         let fallback = block.clone();
-        col().min_w(0).child(keyed_by(
+        col().w(rel(1.0)).min_w(0).child(keyed_by(
             "view-directive",
-            move |r| directive_ref(r, &reference),
-            move |b, card| match card {
-                Some(directive) => render_view(b, app, &thread, directive),
+            move |r| parse_directive(r, &reference),
+            move |b, parsed| match parsed {
+                Some(ParsedDirective::Card(directive)) => render_view(b, app, &thread, directive),
+                Some(ParsedDirective::Callout { tone, title, body }) => {
+                    let mut callout =
+                        crate::design::transcript::InlineCallout::new(*tone, body.clone());
+                    if let Some(title) = title {
+                        callout = callout.title(title.clone());
+                    }
+                    callout.build()
+                }
+                Some(ParsedDirective::Details { title, body }) => {
+                    let open = b.signal(false);
+                    let title = title.clone();
+                    let body = body.clone();
+                    col().w(rel(1.0)).min_w(0.0).child(keyed_by(
+                        "inline-details-open",
+                        move |r| r.get(open),
+                        move |_, &expanded| {
+                            crate::design::transcript::InlineDetails::new(title.clone())
+                                .expanded(expanded)
+                                .on_press(move |w| w.update(open, |v| *v = !*v))
+                                .body(
+                                    text(body.clone())
+                                        .text_size(12.5)
+                                        .line_height(LineHeight::Relative(1.50))
+                                        .text_color(ColorToken::TextMuted),
+                                )
+                                .build()
+                        },
+                    ))
+                }
+                Some(ParsedDirective::InlineArtifact { title, subtitle }) => {
+                    crate::design::transcript::artifact_document_chip(
+                        title.clone(),
+                        subtitle.clone(),
+                        None,
+                        None,
+                    )
+                }
                 None => default_directive(&fallback),
             },
         ))
     }
 }
 
-fn directive_ref(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<DirectiveRef> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ParsedDirective {
+    Card(DirectiveRef),
+    Callout {
+        tone: crate::design::transcript::CalloutTone,
+        title: Option<String>,
+        body: String,
+    },
+    Details {
+        title: String,
+        body: String,
+    },
+    InlineArtifact {
+        title: String,
+        subtitle: String,
+    },
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|wanted| {
+        attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(wanted))
+            .map(|(_, v)| v.as_str())
+    })
+}
+
+fn parse_directive(r: &mut ReadCx<'_>, block: &RenderBlock) -> Option<ParsedDirective> {
     let ast = block.read(r)?;
-    let Kind::Directive { name, attrs, .. } = &ast.kind else {
+    let Kind::Directive {
+        name,
+        attrs,
+        body,
+        is_complete,
+    } = &ast.kind
+    else {
         return None;
     };
-    match CardRef::from_directive(name, attrs) {
-        Some(CardRef::BlockView(id)) => Some(DirectiveRef::View(id)),
-        Some(CardRef::BlockArtifact(id)) => Some(DirectiveRef::Artifact(id)),
+    if let Some(card) = CardRef::from_directive(name, attrs) {
+        return match card {
+            CardRef::BlockView(id) => Some(ParsedDirective::Card(DirectiveRef::View(id))),
+            CardRef::BlockArtifact(id) => Some(ParsedDirective::Card(DirectiveRef::Artifact(id))),
+            _ => None,
+        };
+    }
+    let trimmed = body.trim().to_owned();
+    match name.as_str() {
+        "callout" => {
+            let tone = match attr_value(attrs, &["tone", "kind", "type"]) {
+                Some("warning" | "warn" | "caution") => {
+                    crate::design::transcript::CalloutTone::Warning
+                }
+                Some("tip" | "success") => crate::design::transcript::CalloutTone::Tip,
+                _ => crate::design::transcript::CalloutTone::Note,
+            };
+            let title = attr_value(attrs, &["title", "label"])
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some(ParsedDirective::Callout {
+                tone,
+                title,
+                body: trimmed,
+            })
+        }
+        "details" => {
+            let title = attr_value(attrs, &["summary", "title", "label"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Details")
+                .to_owned();
+            Some(ParsedDirective::Details {
+                title,
+                body: trimmed,
+            })
+        }
+        "artifact" => {
+            let title = attr_value(attrs, &["title", "name"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Artifact")
+                .to_owned();
+            let subtitle = attr_value(attrs, &["subtitle", "kind", "meta"])
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if *is_complete {
+                        "Markdown".into()
+                    } else {
+                        "Writing…".into()
+                    }
+                });
+            Some(ParsedDirective::InlineArtifact { title, subtitle })
+        }
         _ => None,
     }
 }

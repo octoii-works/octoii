@@ -356,8 +356,9 @@ fn diff_split_row(old: El, new: El) -> El {
 fn diff_line_frame() -> El {
     row()
         .align(AlignItems::Center)
-        .gap(5)
-        .px_4()
+        .gap(4)
+        .pl(0.0)
+        .pr(10.0)
         .min_h(CODE_ROW_HEIGHT)
 }
 
@@ -367,7 +368,8 @@ fn diff_gutter() -> El {
         .min_h(CODE_ROW_HEIGHT)
         .shrink(0.)
         .align(AlignItems::Center)
-        .gap(5)
+        .pl(2.0)
+        .gap(3)
 }
 
 fn diff_cell(
@@ -440,7 +442,7 @@ fn diff_line(
     };
     let numbers = numbers.into_iter().flatten().map(|number| {
         let label = source_code(number.map(|n| n.to_string()).unwrap_or_default(), theme)
-            .w(28)
+            .w(20)
             .tabular_nums(true)
             .shrink(0.)
             .text_align(TextAlign::End)
@@ -489,8 +491,9 @@ fn diff_line(
     let body = diff_line_frame().child(leading_bar).child(
         diff_gutter().children(numbers).child(
             source_code(sign, theme)
-                .w(12)
+                .w(10)
                 .shrink(0.)
+                .text_align(TextAlign::Center)
                 .text_color(sign_color)
                 .select_none()
                 .a11y_hidden(),

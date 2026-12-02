@@ -7,24 +7,38 @@ use std::{
 };
 
 use octara::{model::input::Key, prelude::*};
+use octara_icons as icons;
 use octara_kit::headless::Sortable;
-use octoii_core::{agent::ThreadEvent, driver::DriverBinding};
+use octoii_core::{
+    agent::ThreadEvent,
+    catalog::{WorkspaceColor, WorkspaceMarker},
+    driver::DriverBinding,
+};
 use octoii_ui_core::bridge::Attention;
 
 use crate::{
     App,
-    design::{stream::mono_meta, tokens::SIDEBAR_INSET},
+    design::{
+        keyed_by,
+        menus::{ContextMenuAction, attach_context_menu},
+        primitives::IconAction,
+        stream::mono_meta,
+        tokens::SIDEBAR_INSET,
+        workbench::workspace_color,
+    },
 };
 
 use self::projection::{
-    Activity, Projection, RowKey, RunStatus, Section, SidebarRow, SidebarSummary, project_sidebar,
+    Activity, Projection, RowKey, RunStatus, Section, SidebarRow, SidebarSummary, ThreadSignals,
+    project_sidebar,
 };
 use super::{SidebarState, filters::Projects};
 
 const VIEWPORT: &str = "sidebar-threads";
-const THREAD_ROW_HEIGHT: f32 = 32.0;
-const SECONDARY_HEIGHT: f32 = 14.0;
+const THREAD_ROW_HEIGHT: f32 = 30.0;
+const SECONDARY_HEIGHT: f32 = 16.0;
 const SECTION_HEIGHT: f32 = 28.0;
+const WORKSPACE_GROUP_GAP: f32 = 12.0;
 const PREVIEW_DELAY: Duration = Duration::from_millis(90);
 
 static VIEWPORT_STYLE: CompiledStyle = CompiledStyle::new(
@@ -280,15 +294,16 @@ pub(super) fn threads(
                 .filter(|(_, diff)| !diff.files.is_empty())
                 .map(|(id, diff)| {
                     let (_, added, removed) = crate::bridge::change_counts(diff);
-                    (id.clone(), format!("+{added} −{removed}"))
+                    (id.clone(), (added, removed))
                 })
                 .collect::<std::collections::BTreeMap<_, _>>()
         })
     });
     let rows = b.derive_list(move |r| {
         let selected = r.get(app.layout.current);
-        let filter = r.get(state.filter);
         let active = r.get(state.active);
+        let grouped = r.get(state.grouped);
+        let host_filter = r.get(state.host_filter);
         let query = r.get(state.query);
         let pins = r.get(state.pins);
         let stats = r.get(stats);
@@ -299,14 +314,19 @@ pub(super) fn threads(
             .filter_map(|id| Some((r.get_row(threads, &id)?, r.get_row(observed, &id))))
             .collect::<Vec<_>>();
         let threads = r.with(app.data.catalog, |catalog| {
+            let local_key = catalog
+                .devices
+                .iter()
+                .find(|(_, d)| d.id == local)
+                .map(|(k, _)| k.clone());
             threads
                 .into_iter()
                 .map(|(summary, observed)| {
-                    let mut metadata = stats
-                        .get(&summary.id)
-                        .cloned()
-                        .into_iter()
-                        .collect::<Vec<_>>();
+                    let mut signals = ThreadSignals {
+                        diff: stats.get(&summary.id).copied(),
+                        host_key: local_key.clone(),
+                        ..Default::default()
+                    };
                     let driver = observed.as_ref().and_then(|entry| entry.driver.as_ref());
                     let host = if let Some(DriverBinding::External { instance, .. }) = driver {
                         let label = catalog
@@ -317,7 +337,7 @@ pub(super) fn threads(
                                 || instance.driver.as_str().into(),
                                 |adapter| adapter.name.clone(),
                             );
-                        metadata.push(label);
+                        signals.external_harness = Some(label);
                         Some(instance.host)
                     } else {
                         summary
@@ -326,14 +346,16 @@ pub(super) fn threads(
                             .and_then(|id| catalog.workspaces.get(id)?.select_checkout(local))
                             .map(|(host, _)| host)
                     };
-                    if let Some(name) = host
-                        .filter(|host| *host != local)
-                        .and_then(|host| catalog.devices.values().find(|device| device.id == host))
-                        .map(|device| device.name.clone())
+                    if let Some((key, device)) =
+                        host.and_then(|host| catalog.devices.iter().find(|(_, d)| d.id == host))
                     {
-                        metadata.push(name);
+                        signals.host_key = Some(key.clone());
+                        if device.id != local {
+                            let online = catalog.peer_paths.contains_key(key);
+                            signals.remote_host = Some((device.name.clone(), online));
+                        }
                     }
-                    (summary, observed.map(|entry| entry.status), metadata)
+                    (summary, observed.map(|entry| entry.status), signals)
                 })
                 .collect::<Vec<_>>()
         });
@@ -341,11 +363,12 @@ pub(super) fn threads(
             project_sidebar(
                 threads
                     .iter()
-                    .map(|(summary, status, stats)| (summary, *status, stats.as_slice())),
+                    .map(|(summary, status, signals)| (summary, *status, signals)),
                 &Projection {
                     query: &query,
-                    filter: &filter,
                     active,
+                    grouped,
+                    host_filter: host_filter.as_deref(),
                     selected: selected.as_deref(),
                     pins: &pins,
                     workspaces,
@@ -401,13 +424,16 @@ pub(super) fn threads(
         keyboard: Keyboard::new(b),
     };
 
-    let list = thread_viewport(rows, state.extent, move |_, key, projected| match key {
+    let list = thread_viewport(rows, state.extent, move |b, key, projected| match key {
         RowKey::Thread(id) => row::thread_row(id, now, projected, navigation, projects, sortable),
         RowKey::Section(section) => section_heading(*section),
+        RowKey::Workspace(workspace_id) => {
+            workspace_heading(b, app, workspace_id.clone(), projected, projects)
+        }
         RowKey::Empty => mono_meta(move |r: &mut ReadCx<'_>| {
             if r.with(state.query, |query| !query.trim().is_empty())
-                || r.get(state.filter) != super::ProjectFilter::All
                 || r.get(state.active)
+                || r.with(state.host_filter, Option::is_some)
             {
                 "No threads found"
             } else {
@@ -432,7 +458,10 @@ fn thread_viewport(
                 THREAD_ROW_HEIGHT + SECONDARY_HEIGHT
             }
             SidebarRow::Thread { .. } => THREAD_ROW_HEIGHT,
-            SidebarRow::Section | SidebarRow::Empty => SECTION_HEIGHT,
+            SidebarRow::Workspace { first: false, .. } => SECTION_HEIGHT + WORKSPACE_GROUP_GAP,
+            SidebarRow::Workspace { first: true, .. } | SidebarRow::Section | SidebarRow::Empty => {
+                SECTION_HEIGHT
+            }
         })
         .extent_cache(extent)
         .row_label(|key| key.test_id());
@@ -446,6 +475,204 @@ fn thread_viewport(
             ..Default::default()
         })
         .child(virtual_each(rows, options, render))
+}
+
+fn workspace_heading(
+    b: &mut BuildCx<'_>,
+    app: App,
+    workspace_id: Option<String>,
+    projected: RowSignal<SidebarRow>,
+    projects: ReadSignal<Projects>,
+) -> El {
+    const GROUP: &str = "sidebar-workspace-header";
+    let test_id = RowKey::Workspace(workspace_id.clone()).test_id();
+    let icon_ws = workspace_id.clone();
+    let label_ws = workspace_id.clone();
+    let new_ws = workspace_id.clone();
+
+    let leading = keyed_by(
+        "sidebar-ws-icon",
+        move |r| {
+            icon_ws.as_ref().map(|id| {
+                r.with(projects, |p| {
+                    p.get(id)
+                        .map(|proj| (proj.emoji.clone(), proj.color))
+                        .unwrap_or_default()
+                })
+            })
+        },
+        |_, marker| {
+            row()
+                .w(14.0)
+                .h(14.0)
+                .shrink(0.0)
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .a11y_hidden()
+                .child(match marker {
+                    None => icon(icons::USER_CIRCLE.into())
+                        .size(13.0)
+                        .text_color(ColorToken::TextSubtle),
+                    Some((Some(emoji), _)) => text(emoji.clone()).text_size(12.0),
+                    Some((None, Some(color))) => icon(icons::FOLDER.into())
+                        .size(13.0)
+                        .text_color(workspace_color(*color)),
+                    Some((None, None)) => icon(icons::FOLDER.into())
+                        .size(13.0)
+                        .text_color(ColorToken::TextMuted),
+                })
+        },
+    );
+
+    let host_badge = keyed_by(
+        "sidebar-ws-host",
+        move |r| {
+            r.try_with(projected, |row| match row {
+                SidebarRow::Workspace { host_tag, .. } => host_tag.clone(),
+                _ => None,
+            })
+            .flatten()
+        },
+        |_, tag| {
+            let Some(tag) = tag else {
+                return el();
+            };
+            row()
+                .h(16.0)
+                .px(5.0)
+                .shrink(0.0)
+                .align(AlignItems::Center)
+                .rounded(4.0)
+                .bg(ColorToken::SurfaceHover.alpha(0.6))
+                .child(mono_meta(tag.clone()).text_color(ColorToken::TextSubtle))
+        },
+    );
+
+    let plus_test_id = match &workspace_id {
+        Some(id) => format!("sidebar-workspace-new-{id}"),
+        None => "sidebar-workspace-new-personal".into(),
+    };
+    let plus = IconAction::ghost(icons::PLUS, "New thread in workspace")
+        .size(20.0)
+        .icon_size(11.5)
+        .test_id(plus_test_id)
+        .on_press(move |w| match &new_ws {
+            Some(id) => app.begin_new_in(w, id.clone()),
+            None => {
+                app.begin_new(w);
+                w.set(app.composer.workspace, None);
+            }
+        })
+        .build()
+        .opacity(0.0)
+        .when(When::GroupHover(GROUP), |s| s.opacity(1.0));
+
+    let header = row()
+        .group(GROUP)
+        .test_id(test_id)
+        .w(rel(1.0))
+        .min_w(0.0)
+        .px(SIDEBAR_INSET)
+        .gap(6.0)
+        .align(AlignItems::Center)
+        .role(Role::Heading)
+        .style_with(move |r, style| {
+            let first = r
+                .try_with(projected, |row| {
+                    matches!(row, SidebarRow::Workspace { first: true, .. })
+                })
+                .unwrap_or(true);
+            if first {
+                style.h(SECTION_HEIGHT).pt(4.0)
+            } else {
+                style
+                    .h(SECTION_HEIGHT + WORKSPACE_GROUP_GAP)
+                    .pt(WORKSPACE_GROUP_GAP + 4.0)
+            }
+        })
+        .child(leading)
+        .child(
+            text(move |r: &mut ReadCx<'_>| match &label_ws {
+                None => "Personal".to_owned(),
+                Some(id) => r.with(projects, |p| {
+                    p.get(id)
+                        .map_or_else(|| id.clone(), |proj| proj.name.clone())
+                }),
+            })
+            .text_size(11.5)
+            .text_weight(600)
+            .text_color(ColorToken::TextMuted)
+            .grow(1.0)
+            .min_w(0.0)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .select_none(),
+        )
+        .child(host_badge)
+        .child(plus);
+
+    let Some(ws_id) = workspace_id else {
+        return header;
+    };
+    let menu_id = format!("sidebar-workspace-menu-{ws_id}");
+    attach_context_menu(b, menu_id, "Workspace appearance", header, move |w, _| {
+        let current = w.read(|r| r.with(projects, |p| p.get(&ws_id).cloned()));
+        let current_color = current.as_ref().and_then(|p| p.color);
+        let current_emoji = current
+            .as_ref()
+            .and_then(|p| p.emoji.clone())
+            .unwrap_or_default();
+        let mut actions = Vec::new();
+        for (action_id, emoji, label) in [
+            ("ws-emoji-octo", "🐙", "Icon: 🐙"),
+            ("ws-emoji-rocket", "🚀", "Icon: 🚀"),
+            ("ws-emoji-lab", "🧪", "Icon: 🧪"),
+            ("ws-emoji-pkg", "📦", "Icon: 📦"),
+            ("ws-emoji-gear", "⚙️", "Icon: ⚙️"),
+            ("ws-emoji-lock", "🔒", "Icon: 🔒"),
+            ("ws-emoji-clear", "", "Folder icon (no emoji)"),
+        ] {
+            let id = ws_id.clone();
+            actions.push(ContextMenuAction::new(action_id, label, move |w| {
+                if let Ok(marker) = WorkspaceMarker::new(emoji, current_color) {
+                    let runtime = app.runtime(w);
+                    let id = id.clone();
+                    app.run(
+                        w,
+                        "Update workspace icon",
+                        async move { runtime.set_workspace_marker(&id, marker).await },
+                        |_, ()| {},
+                    );
+                }
+            }));
+        }
+        for (action_id, label, color) in [
+            ("ws-color-rose", "Color: Rose", WorkspaceColor::Rose),
+            ("ws-color-amber", "Color: Amber", WorkspaceColor::Amber),
+            ("ws-color-olive", "Color: Olive", WorkspaceColor::Olive),
+            ("ws-color-sage", "Color: Sage", WorkspaceColor::Sage),
+            ("ws-color-teal", "Color: Teal", WorkspaceColor::Teal),
+            ("ws-color-blue", "Color: Blue", WorkspaceColor::Blue),
+            ("ws-color-violet", "Color: Violet", WorkspaceColor::Violet),
+            ("ws-color-slate", "Color: Slate", WorkspaceColor::Slate),
+        ] {
+            let id = ws_id.clone();
+            let emoji_str = current_emoji.clone();
+            actions.push(ContextMenuAction::new(action_id, label, move |w| {
+                if let Ok(marker) = WorkspaceMarker::new(&emoji_str, Some(color)) {
+                    let runtime = app.runtime(w);
+                    let id = id.clone();
+                    app.run(
+                        w,
+                        "Update workspace color",
+                        async move { runtime.set_workspace_marker(&id, marker).await },
+                        |_, ()| {},
+                    );
+                }
+            }));
+        }
+        actions
+    })
 }
 
 fn section_heading(section: Section) -> El {
@@ -521,6 +748,7 @@ mod tests {
                         SidebarRow::Thread {
                             status: RunStatus::Quiet,
                             section: Section::Recent,
+                            is_fork: false,
                             metadata: Default::default(),
                         },
                     )

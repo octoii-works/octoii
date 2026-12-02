@@ -19,22 +19,17 @@ pub fn chrome_cursor<C>(element: El<C>, cursor: CursorStyle) -> El<C> {
     element.select_none().cursor(cursor)
 }
 
-/// Applies `CursorStyle::PointingHand` + `.select_none()` + `MotionToken::Color`
-/// for borderless ghost triggers, inline links, and clickable stream entries.
+/// Applies `CursorStyle::PointingHand` + `.select_none()` for borderless ghost
+/// triggers, inline links, and clickable stream entries (crisp single-step hover,
+/// no color-spring overshoot).
 pub fn interactive_hand<C>(element: El<C>) -> El<C> {
-    element
-        .select_none()
-        .cursor(CursorStyle::PointingHand)
-        .motion_color()
+    element.select_none().cursor(CursorStyle::PointingHand)
 }
 
-/// Applies `CursorStyle::Arrow` + `.select_none()` + `MotionToken::Color`
-/// for standard macOS chrome controls (icon buttons, sidebar rows, popover items, segments).
+/// Applies `CursorStyle::PointingHand` + `.select_none()` for standard interactive
+/// chrome controls (icon buttons, sidebar rows, popover items, segments).
 pub fn interactive_chrome<C>(element: El<C>) -> El<C> {
-    element
-        .select_none()
-        .cursor(CursorStyle::Arrow)
-        .motion_color()
+    element.select_none().cursor(CursorStyle::PointingHand)
 }
 
 /// Applies `CursorStyle::IBeam` for selectable prose, code, and text inputs.

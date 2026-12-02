@@ -216,7 +216,6 @@ fn header_leading_slot(
                         ColorValue::Color(Color::TRANSPARENT)
                     })
                     .select_none()
-                    .motion_color()
                     .child(title_node)
                     .children(ws_suffix);
 

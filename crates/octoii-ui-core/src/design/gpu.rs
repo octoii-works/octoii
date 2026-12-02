@@ -29,7 +29,7 @@ impl TactileSheen {
         match self {
             Self::PrimaryButton => [0.10, 0.24, 0.12, 0.006],
             Self::Squircle => [0.12, 0.26, 0.14, 0.006],
-            Self::SelectedPill => [0.025, 0.065, 0.04, 0.003],
+            Self::SelectedPill => [0.012, 0.024, 0.0, 0.002],
         }
     }
 }
@@ -122,6 +122,62 @@ pub fn tactile_sheen_overlay(radius: Radius, preset: TactileSheen) -> El {
         .paint(tactile_sheen_program(), PaintInput::from(preset.params()))
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const BREATHING_PULSE_METAL: &str = r#"
+float4 octara_material(float2 uv, float4 params, float time) {
+    float2 centered = uv - float2(0.5f, 0.5f);
+    float dist = length(centered) * 2.0f;
+    float phase = params.w >= 0.0f ? params.w : fract(time * 0.55f);
+    float core = 1.0f - smoothstep(0.32f, 0.44f, dist);
+    float ring_radius = 0.36f + phase * 0.58f;
+    float ring = exp(-pow((dist - ring_radius) * 6.5f, 2.0f)) * (1.0f - phase) * 0.55f;
+    float glow = exp(-dist * dist * 4.2f) * (0.24f + 0.12f * sin(phase * 6.28318f));
+    float alpha = clamp(core + ring + glow, 0.0f, 1.0f);
+    return float4(params.x, params.y, params.z, alpha);
+}
+"#;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const BREATHING_PULSE_WGSL: &str = r#"
+fn octara_material(uv: vec2f, params: vec4f, time: f32) -> vec4f {
+    let centered = uv - vec2f(0.5, 0.5);
+    let dist = length(centered) * 2.0;
+    let phase = select(fract(time * 0.55), params.w, params.w >= 0.0);
+    let core = 1.0 - smoothstep(0.32, 0.44, dist);
+    let ring_radius = 0.36 + phase * 0.58;
+    let ring = exp(-pow((dist - ring_radius) * 6.5, 2.0)) * (1.0 - phase) * 0.55;
+    let glow = exp(-dist * dist * 4.2) * (0.24 + 0.12 * sin(phase * 6.28318));
+    let alpha = clamp(core + ring + glow, 0.0, 1.0);
+    return vec4f(params.x, params.y, params.z, alpha);
+}
+"#;
+
+/// Shared compiled 120 Hz GPU breathing pulse shader for running agents & syncing peers.
+pub fn breathing_pulse_program() -> PaintProgram {
+    static PROGRAM: OnceLock<PaintProgram> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let artifact = ShaderArtifact::Metal(BREATHING_PULSE_METAL);
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let artifact = ShaderArtifact::Wgsl(BREATHING_PULSE_WGSL);
+            PaintProgram::from(ShaderMaterial::new(artifact))
+        })
+        .clone()
+}
+
+/// Pure GPU 120 Hz breathing status dot (core + smooth radial ripple, zero CPU timers).
+#[ui]
+pub fn breathing_pulse_dot(color: Color, size: f32, static_phase: Option<f32>) -> El {
+    let [r, g, b, _] = color.components;
+    let params = [r, g, b, static_phase.unwrap_or(-1.0)];
+    el().size(size)
+        .shrink(0.0)
+        .pointer_events_none()
+        .a11y_hidden()
+        .paint(breathing_pulse_program(), PaintInput::from(params))
+}
+
 /// Calibrated macOS Tahoe Liquid Glass backdrop lens for floating overlays
 /// (`FloatingSurface::overlay`, `ActionMenu`, `CommandPaletteFrame`, context menus).
 ///
@@ -140,6 +196,31 @@ pub const fn liquid_glass_overlay_filter() -> BackdropFilter {
         highlight: 0.62,
         chromatic: 0.35,
     }
+}
+
+/// Lighter Liquid Glass lens calibrated for docked Sidebar panes and calm sheets
+/// (softer specular rim so dark mode never draws a harsh white outline).
+pub const fn liquid_glass_sidebar_filter() -> BackdropFilter {
+    BackdropFilter {
+        radius: 26.0,
+        saturation: 1.24,
+        contrast: 1.0,
+        vibrancy: 0.012,
+        tint: Color::TRANSPARENT,
+        blend_mode: BackdropBlendMode::Normal,
+        grain: 0.004,
+        highlight: 0.07,
+        chromatic: 0.0,
+    }
+}
+
+/// Applies calibrated docked-pane Liquid Glass (soft specular rim, zero harsh border in Dark mode).
+#[ui]
+pub fn apply_liquid_glass_sidebar(el: El) -> El {
+    el.light(|s| s.bg(ColorToken::Surface.alpha(0.72)))
+        .dark(|s| s.bg(ColorToken::Surface.alpha(0.68)))
+        .backdrop_filter(liquid_glass_sidebar_filter())
+        .shadow(ShadowToken::Md)
 }
 
 /// Lighter Liquid Glass pill lens for compact floating controls (`ToastBanner`,

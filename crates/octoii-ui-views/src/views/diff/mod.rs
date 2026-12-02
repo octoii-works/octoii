@@ -8,8 +8,8 @@ use std::{collections::HashMap, fmt, sync::Arc};
 use octara::prelude::*;
 use octara_icons as icons;
 use octara_kit::{
-    DialogState, PopoverState, PopupOptions, button, dialog, headless::DisclosureState,
-    icon_button, popover, text_field,
+    DialogState, PopoverState, PopupOptions, button, dialog, headless::DisclosureState, popover,
+    text_field,
 };
 use octoii_client::workspace::{DiffFile, DiffScope, WorkspaceDiff};
 #[cfg(test)]
@@ -20,7 +20,7 @@ use octoii_ui_core::{
     bridge::change_counts,
     design::{
         menus::style_overlay_panel,
-        primitives::{GhostTrigger, PillRow},
+        primitives::{GhostTrigger, IconAction, PillRow},
         stream::{DiffStat, mono_meta},
     },
 };
@@ -233,11 +233,10 @@ pub(super) fn changes(b: &mut BuildCx<'_>, app: App, thread: &str, source: DiffS
                 .popup(PopupOptions::default().placement(Placement::BELOW.fit(true)))
                 .style_panel(|style| style_overlay_panel(style).min_w(160.0))
                 .trigger(
-                    icon_button(icons::DOTS_THREE)
-                        .label("Diff actions")
-                        .size(22)
-                        .build()
-                        .test_id("panel-diff-more-trigger"),
+                    IconAction::ghost(icons::DOTS_THREE, "Diff actions")
+                        .size(22.0)
+                        .test_id("panel-diff-more-trigger")
+                        .build(),
                 )
                 .content(move |_| {
                     let commit_thread = more_thread.clone();

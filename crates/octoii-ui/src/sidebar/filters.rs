@@ -1,56 +1,13 @@
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 use octara::prelude::*;
 use octara_icons as icons;
-use octara_kit::{PopupOptions, button, popover};
 use octoii_core::catalog::WorkspaceColor;
 
 use crate::{
     App,
-    design::{
-        keyed_by,
-        menus::style_overlay_panel,
-        primitives::{IconAction, PillRow},
-        stream::mono_meta,
-        tokens::SIDEBAR_INSET,
-        workbench::workspace_color,
-    },
+    design::{keyed_by, stream::mono_meta, workbench::workspace_color},
 };
-
-use super::{SidebarState, list::projection::Activity};
-
-const STRIP_HEIGHT: f32 = 24.0;
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) enum ProjectFilter {
-    All,
-    Personal,
-    Workspace(String),
-}
-
-impl fmt::Display for ProjectFilter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::All => f.write_str("all"),
-            Self::Personal => f.write_str("personal"),
-            Self::Workspace(id) => write!(f, "workspace-{id}"),
-        }
-    }
-}
-
-impl ProjectFilter {
-    pub fn matches(&self, workspace: Option<&str>) -> bool {
-        match self {
-            Self::All => true,
-            Self::Personal => workspace.is_none(),
-            Self::Workspace(id) => workspace == Some(id),
-        }
-    }
-
-    fn test_id(&self) -> String {
-        format!("sidebar-filter-{self}")
-    }
-}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Project {
@@ -82,167 +39,6 @@ pub(super) fn projects(b: &mut BuildCx<'_>, app: App) -> ReadSignal<Projects> {
     })
 }
 
-pub(super) fn strip(
-    b: &mut BuildCx<'_>,
-    state: SidebarState,
-    projects: ReadSignal<Projects>,
-    _activity: ReadSignal<Activity>,
-) -> View {
-    b.watch(
-        move |r| {
-            let ProjectFilter::Workspace(id) = r.get(state.filter) else {
-                return true;
-            };
-            r.with(projects, |projects| projects.contains_key(&id))
-        },
-        move |w, valid, _| {
-            if !valid {
-                w.set(state.filter, ProjectFilter::All);
-            }
-        },
-    );
-    let any_projects = move |r: &mut ReadCx<'_>| r.with(projects, |projects| !projects.is_empty());
-
-    show(any_projects, move |b| {
-        row()
-            .test_id("sidebar-filters")
-            .h(STRIP_HEIGHT)
-            .shrink(0.0)
-            .min_w(0.0)
-            .px(SIDEBAR_INSET)
-            .gap(2.0)
-            .align(AlignItems::Center)
-            .child(project_picker(b, state, projects))
-    })
-}
-
-fn project_picker(b: &mut BuildCx<'_>, state: SidebarState, projects: ReadSignal<Projects>) -> El {
-    let open = b.signal(false);
-    let choices = b.derive_list(move |r| {
-        let mut items = r.with(projects, |projects| {
-            projects
-                .iter()
-                .map(|(id, project)| (ProjectFilter::Workspace(id.clone()), project.clone()))
-                .collect::<Vec<_>>()
-        });
-        items.sort_by(|(_, left), (_, right)| left.name.cmp(&right.name));
-        items.insert(
-            0,
-            (
-                ProjectFilter::Personal,
-                Project {
-                    name: "Personal".into(),
-                    ..Default::default()
-                },
-            ),
-        );
-        items.insert(
-            0,
-            (
-                ProjectFilter::All,
-                Project {
-                    name: "All".into(),
-                    ..Default::default()
-                },
-            ),
-        );
-        items
-    });
-    let picker = popover(octara_kit::PopoverState::controlled(open.into()))
-        .test_id("sidebar-project-filter")
-        .popup(
-            PopupOptions::default()
-                .placement(Placement::BELOW.align(Align::Start).fit(true))
-                .width(196.0)
-                .max_height(260.0),
-        )
-        .style_panel(style_overlay_panel)
-        .trigger(
-            button("")
-                .sm()
-                .ghost()
-                .build()
-                .h(STRIP_HEIGHT)
-                .min_h(0.0)
-                .px(0.0)
-                .min_w(0.0)
-                .border(0.0)
-                .bg(Color::TRANSPARENT)
-                .text_color(ColorToken::TextMuted)
-                .cursor(CursorStyle::PointingHand)
-                .select_none()
-                .motion_color()
-                .hover(|style| style.bg(Color::TRANSPARENT).text_color(ColorToken::Text))
-                .label(move |r: &mut ReadCx<'_>| {
-                    format!(
-                        "Filter threads: {}",
-                        selected_project(r, state, projects).name
-                    )
-                })
-                .child(project_caption(
-                    move |r| selected_project(r, state, projects),
-                    false,
-                )),
-        )
-        .content(move |_| {
-            col().min_h(0.0).overflow_y(Overflow::Scroll).child(each(
-                choices,
-                move |_, key, entry| {
-                    let select = key.clone();
-                    let selected = key.clone();
-                    PillRow::new(project_caption(
-                        move |r| r.try_get(entry).unwrap_or_default(),
-                        false,
-                    ))
-                    .inset_plumb(false)
-                    .test_id(key.test_id())
-                    .on_press(move |w| {
-                        w.set(state.filter, select.clone());
-                        w.set(open, false);
-                    })
-                    .build()
-                    .selected(move |r: &mut ReadCx<'_>| {
-                        r.with(state.filter, |value| *value == selected)
-                    })
-                },
-            ))
-        })
-        .build(b);
-    row().align(AlignItems::Center).min_w(0.0).gap(2.0).child((
-        picker,
-        show(
-            move |r| r.get(state.filter) != ProjectFilter::All,
-            move |_| {
-                IconAction::ghost(icons::X, "Clear project filter")
-                    .size(20.0)
-                    .icon_size(12.0)
-                    .test_id("sidebar-project-clear")
-                    .on_press(move |w| w.set(state.filter, ProjectFilter::All))
-            },
-        ),
-    ))
-}
-
-fn selected_project(
-    r: &mut ReadCx<'_>,
-    state: SidebarState,
-    projects: ReadSignal<Projects>,
-) -> Project {
-    let name = match r.get(state.filter) {
-        ProjectFilter::All => "All",
-        ProjectFilter::Personal => "Personal",
-        ProjectFilter::Workspace(id) => {
-            return r.with(projects, |projects| {
-                projects.get(&id).cloned().unwrap_or_default()
-            });
-        }
-    };
-    Project {
-        name: name.into(),
-        ..Default::default()
-    }
-}
-
 pub(super) fn project_caption(
     project: impl Fn(&mut ReadCx<'_>) -> Project + Copy + 'static,
     mono: bool,
@@ -266,20 +62,18 @@ pub(super) fn project_caption(
                     .shrink(0.0)
                     .a11y_hidden();
                 if let Some(emoji) = emoji {
-                    let glyph = marker_icon(emoji);
-                    let color = color.map(workspace_color);
-                    badge =
-                        badge.child(icon(glyph.into()).size(11.0).style_with(move |_, style| {
-                            match color {
-                                Some(tint) => style.text_color(tint),
-                                None => style.text_color(ColorToken::TextMuted),
-                            }
-                        }));
+                    badge = badge.child(text(emoji.clone()).text_size(11.0));
                 } else if let Some(color) = color {
                     badge = badge.child(
-                        el().size(6.0)
-                            .rounded(Radius::Full)
-                            .bg(workspace_color(*color)),
+                        icon(icons::FOLDER.into())
+                            .size(11.0)
+                            .text_color(workspace_color(*color)),
+                    );
+                } else {
+                    badge = badge.child(
+                        icon(icons::FOLDER.into())
+                            .size(11.0)
+                            .text_color(ColorToken::TextMuted),
                     );
                 }
                 badge
@@ -291,17 +85,4 @@ pub(super) fn project_caption(
                 .max_lines(1)
                 .text_overflow(TextOverflow::Ellipsis),
         )
-}
-
-fn marker_icon(emoji: &str) -> icons::PhosphorIcon {
-    match emoji {
-        "🧪" => icons::FLASK,
-        "🦊" | "🐙" => icons::ROBOT,
-        "🚀" => icons::ROCKET_LAUNCH,
-        "📦" | "📁" => icons::FOLDER_SIMPLE,
-        "⚙️" | "🔧" => icons::WRENCH,
-        "🔒" => icons::LOCK_SIMPLE,
-        "🌿" => icons::GIT_BRANCH,
-        _ => icons::FOLDER,
-    }
 }

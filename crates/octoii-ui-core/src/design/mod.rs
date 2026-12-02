@@ -11,6 +11,7 @@ pub mod motion;
 pub mod navigation;
 pub mod primitives;
 pub mod scaffolds;
+pub mod sidebar;
 pub mod stream;
 pub mod surfaces;
 pub mod tokens;

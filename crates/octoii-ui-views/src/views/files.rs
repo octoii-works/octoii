@@ -4,7 +4,6 @@ use std::{ops::Range, sync::Arc};
 
 use octara::{prelude::*, view::Rich};
 use octara_icons as icons;
-use octara_kit::icon_button;
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,
@@ -12,6 +11,7 @@ use octoii_ui_core::{
         code::{SOURCE_PREVIEW_BYTES, source_language, source_lines},
         inputs::FramelessInput,
         menus::{ContextMenuAction, attach_context_menu},
+        primitives::IconAction,
     },
     theme::ThemeSettings,
 };
@@ -214,9 +214,8 @@ fn files_bar(
             },
         ))
         .child(
-            icon_button(icons::MAGNIFYING_GLASS)
-                .label("Filter files")
-                .size(22)
+            IconAction::ghost(icons::MAGNIFYING_GLASS, "Filter files")
+                .size(22.0)
                 .test_id("panel-files-filter-toggle")
                 .on_press(move |w| {
                     let next = !w.get(filtering);
@@ -259,13 +258,13 @@ impl FileTreeControls {
                     }
                 },
                 move |_, mode| match *mode {
-                    "wide" => icon_button(icons::FOLDER)
-                        .label("Toggle file tree")
+                    "wide" => IconAction::ghost(icons::FOLDER, "Toggle file tree")
+                        .size(24.0)
                         .test_id("panel-files-tree-toggle")
                         .on_press(move |w| w.update(rail, |open| *open = !*open))
                         .build(),
-                    "back" => icon_button(icons::CARET_LEFT)
-                        .label("Back to files")
+                    "back" => IconAction::ghost(icons::CARET_LEFT, "Back to files")
+                        .size(24.0)
                         .test_id("panel-files-back")
                         .on_press(move |w| {
                             if let Some(sel) = selection {
@@ -277,8 +276,8 @@ impl FileTreeControls {
                 },
             ))
             .child(
-                icon_button(icons::ARROW_CLOCKWISE)
-                    .label("Refresh files")
+                IconAction::ghost(icons::ARROW_CLOCKWISE, "Refresh files")
+                    .size(24.0)
                     .test_id("panel-files-refresh")
                     .on_press(move |w| tree.refresh(w)),
             )
@@ -366,10 +365,9 @@ fn file_with_controls(
                         .test_id("panel-file-selection"),
                     )
                     .child(
-                        icon_button(icons::PAPERCLIP)
-                            .label("Add reference")
+                        IconAction::ghost(icons::PAPERCLIP, "Add reference")
+                            .size(24.0)
                             .test_id("panel-file-reference")
-                            .disabled(bind(move |r| r.get(range).is_none()))
                             .on_press(move |w| {
                                 let Some((start, end)) = w.get(range) else {
                                     return;
@@ -388,11 +386,13 @@ fn file_with_controls(
                                         None,
                                     );
                                 }
-                            }),
+                            })
+                            .build()
+                            .disabled(bind(move |r| r.get(range).is_none())),
                     )
                     .child(
-                        icon_button(icons::ARROW_CLOCKWISE)
-                            .label("Reload file")
+                        IconAction::ghost(icons::ARROW_CLOCKWISE, "Reload file")
+                            .size(24.0)
                             .test_id("panel-file-refresh")
                             .on_press(move |w| bytes.refresh(w)),
                     ),
@@ -417,10 +417,9 @@ fn file_with_controls(
                 .test_id("panel-file-selection"),
             )
             .child(
-                icon_button(icons::PAPERCLIP)
-                    .label("Add reference")
+                IconAction::ghost(icons::PAPERCLIP, "Add reference")
+                    .size(24.0)
                     .test_id("panel-file-reference")
-                    .disabled(bind(move |r| r.get(range).is_none()))
                     .on_press(move |w| {
                         let Some((start, end)) = w.get(range) else {
                             return;
@@ -439,11 +438,13 @@ fn file_with_controls(
                                 None,
                             );
                         }
-                    }),
+                    })
+                    .build()
+                    .disabled(bind(move |r| r.get(range).is_none())),
             )
             .child(
-                icon_button(icons::ARROW_CLOCKWISE)
-                    .label("Reload file")
+                IconAction::ghost(icons::ARROW_CLOCKWISE, "Reload file")
+                    .size(24.0)
                     .test_id("panel-file-refresh")
                     .on_press(move |w| bytes.refresh(w)),
             ),

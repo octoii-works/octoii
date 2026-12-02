@@ -11,20 +11,25 @@ use octara_kit::search_field;
 use octoii_core::catalog::ThreadSummary;
 use serde::{Deserialize, Serialize};
 
-use self::filters::ProjectFilter;
-
 use crate::{
-    App,
+    App, WorkspaceRoute,
     bridge::thread_title_text,
-    design::{primitives::IconAction, scaffolds::SidebarShell, tokens::SIDEBAR_TOP_HEIGHT},
+    design::{
+        keyed_by,
+        primitives::IconAction,
+        scaffolds::SidebarShell,
+        sidebar::SidebarNavRow,
+        tokens::{PILL_ROW_MARGIN_X, SIDEBAR_TOP_HEIGHT},
+    },
 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct SidebarState {
     pub(crate) query: Signal<String>,
     pub(crate) filter_open: Signal<bool>,
-    filter: Signal<ProjectFilter>,
     active: Signal<bool>,
+    grouped: Signal<bool>,
+    host_filter: Signal<Option<String>>,
     pins: Binding<Pins>,
     extent: ExtentCache<list::projection::RowKey>,
 }
@@ -73,11 +78,13 @@ impl SidebarState {
                 });
             },
         );
+        let grouped = b.persisted("octoii.sidebar-grouped", || true);
         Self {
             query: b.signal(String::new()),
             filter_open: b.signal(false),
-            filter: b.signal(ProjectFilter::All),
             active: app.layout.sidebar_active,
+            grouped,
+            host_filter: b.signal(None),
             pins,
             extent: ExtentCache::new(b),
         }
@@ -132,15 +139,15 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     );
     let projects = filters::projects(b, app);
     let (threads, activity) = list::threads(b, app, state, projects);
-    let filter_strip = filters::strip(b, state, projects, activity);
     let advisories = advisories::notices(b, app);
+    let nav = top_nav(app, state, activity);
 
     let list_body = col()
         .w(rel(1.0))
         .min_w(0.0)
         .grow(1.0)
         .min_h(0.0)
-        .child(filter_strip)
+        .child(nav)
         .child(threads)
         .child(advisories);
 
@@ -148,7 +155,7 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
     SidebarShell::new(list_body)
         .top(show(
             move |r| !r.get(compact),
-            move |_| titlebar(app, state.filter),
+            move |_| titlebar(app, state),
         ))
         .filter(transient_filter_bar(b, state))
         .bottom(show(
@@ -164,7 +171,44 @@ pub(crate) fn sidebar(b: &mut BuildCx<'_>, app: App) -> El {
 }
 
 #[ui]
-fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
+fn top_nav(app: App, state: SidebarState, activity: ReadSignal<list::projection::Activity>) -> El {
+    col()
+        .w(rel(1.0))
+        .min_w(0.0)
+        .shrink(0.0)
+        .px(PILL_ROW_MARGIN_X)
+        .pt(2.0)
+        .pb(6.0)
+        .gap(2.0)
+        .child(keyed_by(
+            "sidebar-nav-needs-you",
+            move |r| (r.get(activity).waiting, r.get(state.active)),
+            move |_, (waiting, active)| {
+                if *waiting == 0 && !*active {
+                    return el();
+                }
+                SidebarNavRow::needs_you(waiting.to_string())
+                    .selected(*active)
+                    .on_press(move |w| w.update(state.active, |value| *value = !*value))
+                    .build()
+                    .test_id("sidebar-nav-needs-you")
+            },
+        ))
+        .child(keyed_by(
+            "sidebar-nav-automations",
+            move |r| r.get(app.layout.section) == WorkspaceRoute::Automations,
+            move |_, is_automations| {
+                SidebarNavRow::automations("")
+                    .selected(*is_automations)
+                    .on_press(move |w| app.navigate(w, WorkspaceRoute::Automations))
+                    .build()
+                    .test_id("sidebar-nav-automations")
+            },
+        ))
+}
+
+#[ui]
+fn titlebar(app: App, state: SidebarState) -> El {
     row()
         .test_id("sidebar-header")
         .window_drag_region(true)
@@ -185,25 +229,31 @@ fn titlebar(app: App, filter: Signal<ProjectFilter>) -> El {
         })
         .align(AlignItems::Center)
         .justify(JustifyContent::End)
-        .gap_1()
+        .gap(2.0)
         .child(
             IconAction::ghost(icons::SIDEBAR_SIMPLE, "Hide sidebar")
-                .size(28.0)
+                .size(26.0)
                 .test_id("sidebar-collapse")
                 .on_press(move |w| w.set(app.layout.sidebar_open, false)),
         )
         .child(
-            IconAction::ghost(icons::PLUS, "New thread")
-                .size(28.0)
-                .test_id("sidebar-new-thread")
-                .on_press(move |w| match w.get(filter) {
-                    ProjectFilter::Workspace(id) => app.begin_new_in(w, id),
-                    ProjectFilter::Personal => {
-                        app.begin_new(w);
-                        w.set(app.composer.workspace, None);
+            IconAction::ghost(icons::MAGNIFYING_GLASS, "Filter sidebar")
+                .size(26.0)
+                .icon_size(13.5)
+                .test_id("sidebar-filter-toggle")
+                .on_press(move |w| {
+                    if w.get(state.filter_open) {
+                        state.close_filter(w);
+                    } else {
+                        state.open_filter(w);
                     }
-                    ProjectFilter::All => w.request_command("octoii.new"),
                 }),
+        )
+        .child(
+            IconAction::ghost(icons::PLUS, "New thread")
+                .size(26.0)
+                .test_id("sidebar-new-thread")
+                .on_press(|w| w.request_command("octoii.new")),
         )
 }
 

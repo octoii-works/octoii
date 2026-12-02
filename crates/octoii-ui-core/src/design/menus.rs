@@ -527,7 +527,7 @@ impl CommandPaletteFrame {
                     .px(12.0)
                     .py(8.0)
             })
-            .style_row(|s| s.rounded_lg().border(0.0).motion_color())
+            .style_row(|s| s.rounded_lg().border(0.0))
             .build()
     }
 }

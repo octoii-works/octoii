@@ -96,7 +96,7 @@ def check_engine_pins(errors):
         dict(re.findall(r'^(name|source|version) = "([^"\n]+)"$', entry, re.MULTILINE))
         for entry in entries
     ]
-    for engine in ("siphon", "octara"):
+    for engine in ("siphon",):
         url = f"ssh://git@github.com/devxiyang/{engine}.git"
         coordinate = re.search(
             rf"`{engine}\*? (v?\d+\.\d+\.\d+)` at `([0-9a-f]{{40}})` from `{re.escape(url)}`",
@@ -122,6 +122,25 @@ def check_engine_pins(errors):
             errors.append(
                 f"Cargo.lock must resolve all {engine} packages from {expected}\n"
                 f"  Found {', '.join(sorted(mismatches))}"
+            )
+    octara_coord = re.search(r"`octara\* (\d+\.\d+\.\d+)` from `crates\.io`", architecture)
+    if octara_coord is None:
+        errors.append("docs/ARCHITECTURE.md is missing the canonical octara crates.io coordinate")
+    else:
+        octara_version = octara_coord.group(1)
+        crates_io = "registry+https://github.com/rust-lang/crates.io-index"
+        octara_entries = [entry for entry in packages if in_family(entry["name"], {"octara"})]
+        if not any(entry["name"] == "octara" for entry in octara_entries):
+            errors.append("Cargo.lock is missing the octara package")
+        octara_mismatches = [
+            f"{entry['name']} {entry.get('version', '?')} ({entry.get('source', 'local path')})"
+            for entry in octara_entries
+            if entry.get("version") != octara_version or entry.get("source") != crates_io
+        ]
+        if octara_mismatches:
+            errors.append(
+                f"Cargo.lock must resolve all octara packages at {octara_version} from crates.io\n"
+                f"  Found {', '.join(sorted(octara_mismatches))}"
             )
     for adapter in sorted(HARNESS_CRATES):
         matches = [package for package in packages if package["name"] == adapter]

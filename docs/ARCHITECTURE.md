@@ -11,7 +11,7 @@ Cut over with fresh profiles and one contract per schema, storage format and wir
 | Layer | v4 coordinate | Ownership |
 | --- | --- | --- |
 | Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
-| UI and platform | `octara* 0.1.10` at `203daa1a08cf405206e017b1917f26e362f800e9` from `ssh://git@github.com/devxiyang/octara.git` | Reactive UI, layout, text, unified `FrameScene`, native drawing, Inspect and platform modules |
+| UI and platform | `octara* 0.1.11` from `crates.io` | Reactive UI, layout, text, unified `FrameScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |

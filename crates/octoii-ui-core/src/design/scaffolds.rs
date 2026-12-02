@@ -107,7 +107,7 @@ impl SidebarShell {
             .h(rel(1.0))
             .shrink(0.0)
             .min_h(0.0)
-            .bg(ColorToken::Background)
+            .bg(Color::TRANSPARENT)
             .border(0.0)
             .contain_content();
 

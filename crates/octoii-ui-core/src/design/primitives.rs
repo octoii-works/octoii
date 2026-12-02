@@ -2,7 +2,6 @@
 
 use octara::{model::style::Shadows, prelude::*};
 use octara_icons::{IconWeight, PhosphorIcon};
-use octara_kit::{ButtonVariant, button, icon_button};
 
 use crate::design::{
     PressHandler,
@@ -78,8 +77,7 @@ impl<T: IntoText> Pill<T> {
             .align(AlignItems::Center)
             .gap_1()
             .border(0.0)
-            .select_none()
-            .motion_color();
+            .select_none();
 
         pill = match self.variant {
             PillVariant::Chrome => pill
@@ -89,7 +87,7 @@ impl<T: IntoText> Pill<T> {
                 .bg(ColorToken::SurfaceElevated)
                 .text_color(ColorToken::Text)
                 .text_xs()
-                .cursor(CursorStyle::Arrow)
+                .cursor(CursorStyle::PointingHand)
                 .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover)),
             PillVariant::InlineLink => pill
                 .px(6.0)
@@ -162,6 +160,7 @@ pub struct IconAction {
     glyph: PhosphorIcon,
     weight: IconWeight,
     label: String,
+    tooltip: Option<String>,
     style: IconActionStyle,
     size: f32,
     icon_size: f32,
@@ -176,10 +175,11 @@ impl IconAction {
             glyph,
             weight: IconWeight::Regular,
             label: label.into(),
+            tooltip: None,
             style: IconActionStyle::Ghost,
             size: 28.0,
             icon_size: 14.0,
-            cursor: CursorStyle::Arrow,
+            cursor: CursorStyle::PointingHand,
             test_id: None,
             on_press: None,
         }
@@ -190,10 +190,11 @@ impl IconAction {
             glyph,
             weight: IconWeight::Regular,
             label: label.into(),
+            tooltip: None,
             style: IconActionStyle::Circle,
             size: 28.0,
             icon_size: 14.0,
-            cursor: CursorStyle::Arrow,
+            cursor: CursorStyle::PointingHand,
             test_id: None,
             on_press: None,
         }
@@ -204,13 +205,20 @@ impl IconAction {
             glyph,
             weight: IconWeight::Regular,
             label: label.into(),
+            tooltip: None,
             style: IconActionStyle::FloatingCircle,
             size: 28.0,
             icon_size: 14.0,
-            cursor: CursorStyle::Arrow,
+            cursor: CursorStyle::PointingHand,
             test_id: None,
             on_press: None,
         }
+    }
+
+    /// Opt-in hover tooltip (off by default so obvious chrome icons stay calm).
+    pub fn tooltip(mut self, text: impl Into<String>) -> Self {
+        self.tooltip = Some(text.into());
+        self
     }
 
     pub fn weight(mut self, weight: IconWeight) -> Self {
@@ -254,16 +262,25 @@ impl IconAction {
 
     #[ui]
     pub fn build(self) -> El {
-        let mut btn = icon_button(self.glyph.weight(self.weight))
-            .icon_size(self.icon_size)
+        let mut btn = row()
+            .role(Role::Button)
+            .focusable()
             .label(self.label)
-            .build()
             .size(self.size)
+            .shrink(0.0)
+            .align(AlignItems::Center)
+            .justify(JustifyContent::Center)
             .border(0.0)
             .shadow(Shadows::None)
             .select_none()
             .cursor(self.cursor)
-            .motion_color();
+            .focus_visible(|s| s.ring(1.0).ring_color(ColorToken::Focus))
+            .disabled_style(|s| s.opacity(0.45))
+            .child(
+                icon(self.glyph.weight(self.weight))
+                    .size(self.icon_size)
+                    .a11y_hidden(),
+            );
 
         btn = match self.style {
             IconActionStyle::Ghost => btn
@@ -271,7 +288,11 @@ impl IconAction {
                 .bg(Color::TRANSPARENT)
                 .text_color(ColorToken::TextMuted)
                 .when(State::HOVER, |s| {
-                    s.bg(ColorToken::SurfaceHover).text_color(ColorToken::Text)
+                    s.bg(ColorToken::SurfaceHover.alpha(0.45))
+                        .text_color(ColorToken::Text)
+                })
+                .when(State::PRESSED, |s| {
+                    s.bg(ColorToken::SurfacePressed.alpha(0.65))
                 }),
             IconActionStyle::Circle => btn
                 .rounded(Radius::Full)
@@ -279,7 +300,8 @@ impl IconAction {
                 .text_color(ColorToken::TextMuted)
                 .when(State::HOVER, |s| {
                     s.bg(ColorToken::SurfaceHover).text_color(ColorToken::Text)
-                }),
+                })
+                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed)),
             IconActionStyle::FloatingCircle => btn
                 .rounded(Radius::Full)
                 .border(0.0)
@@ -289,9 +311,13 @@ impl IconAction {
                 .text_color(ColorToken::TextMuted)
                 .when(State::HOVER, |s| {
                     s.bg(ColorToken::SurfaceHover).text_color(ColorToken::Text)
-                }),
+                })
+                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed)),
         };
 
+        if let Some(tip) = self.tooltip {
+            btn = btn.tooltip(tip);
+        }
         if let Some(id) = self.test_id {
             btn = btn.test_id(id);
         }
@@ -344,12 +370,24 @@ impl<T: IntoText> GhostTrigger<T> {
 
     #[ui]
     pub fn build(self) -> El {
+        let mut label = text(self.label)
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+            .select_none();
+        if self.mono {
+            label = label
+                .text_family(FontFamilyToken::Mono)
+                .tabular_nums(true)
+                .text_xs();
+        } else {
+            label = label.text_xs();
+        }
         let mut trigger = interactive_hand(
-            button(self.label)
-                .sm()
-                .ghost()
-                .style_label(|style| style.max_lines(1).text_overflow(TextOverflow::Ellipsis))
-                .build()
+            row()
+                .role(Role::Button)
+                .focusable()
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
                 .border(0.0)
                 .px_1()
                 .py_0()
@@ -359,14 +397,9 @@ impl<T: IntoText> GhostTrigger<T> {
                 .when(State::HOVER, |s| {
                     s.bg(Color::TRANSPARENT).text_color(ColorToken::Text)
                 })
-                .when(State::PRESSED, |s| s.bg(Color::TRANSPARENT)),
+                .when(State::PRESSED, |s| s.bg(Color::TRANSPARENT))
+                .child(label),
         );
-        if self.mono {
-            trigger = trigger
-                .text_family(FontFamilyToken::Mono)
-                .tabular_nums(true)
-                .text_xs();
-        }
         if let Some(id) = self.test_id {
             trigger = trigger.test_id(id);
         }
@@ -472,7 +505,7 @@ impl PillRow {
             item.border(0.0)
                 .bg(Color::TRANSPARENT)
                 .shadow(Shadows::None)
-                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover))
+                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover.alpha(0.48)))
                 .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed))
         };
         let mut item = interactive_chrome(item);
@@ -560,24 +593,26 @@ impl ActionButton {
 
     #[ui]
     pub fn build(self) -> El {
-        let (variant, feedback) = match self.tone {
-            ActionTone::Primary => (ButtonVariant::Primary, HapticToken::ImpactLight),
-            ActionTone::Subtle => (ButtonVariant::Ghost, HapticToken::ImpactLight),
-            ActionTone::Danger => (ButtonVariant::Destructive, HapticToken::Warning),
+        let feedback = match self.tone {
+            ActionTone::Primary | ActionTone::Subtle => HapticToken::ImpactLight,
+            ActionTone::Danger => HapticToken::Warning,
         };
-        let mut btn = button(self.label)
-            .sm()
-            .variant(variant)
-            .haptic(feedback)
-            .build()
+        let mut btn = row()
+            .role(Role::Button)
+            .focusable()
             .h(28.0)
             .px(12.0)
+            .shrink(0.0)
+            .align(AlignItems::Center)
+            .justify(JustifyContent::Center)
             .border(0.0)
             .rounded(Radius::Full)
             .shadow(Shadows::None)
             .select_none()
-            .cursor(CursorStyle::Arrow)
-            .motion_tactile();
+            .cursor(CursorStyle::PointingHand)
+            .focus_visible(|s| s.ring(1.0).ring_color(ColorToken::Focus))
+            .disabled_style(|s| s.opacity(0.45))
+            .child(text(self.label).text_xs().text_weight(500).select_none());
 
         btn = match self.tone {
             ActionTone::Primary => btn
@@ -585,6 +620,8 @@ impl ActionButton {
                 .bg(ColorToken::Accent)
                 .shadow_sm()
                 .text_color(ColorToken::AccentText)
+                .when(State::HOVER, |s| s.bg(ColorToken::AccentHover))
+                .when(State::PRESSED, |s| s.bg(ColorToken::AccentPressed))
                 .child(tactile_sheen_overlay(
                     Radius::Full,
                     TactileSheen::PrimaryButton,
@@ -592,18 +629,23 @@ impl ActionButton {
             ActionTone::Subtle => btn
                 .bg(ColorToken::SurfaceHover)
                 .text_color(ColorToken::Text)
-                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceSelected)),
+                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceSelected))
+                .when(State::PRESSED, |s| s.bg(ColorToken::SurfacePressed)),
             ActionTone::Danger => btn
                 .bg(ColorToken::Danger.alpha(0.08))
                 .text_color(ColorToken::Danger)
-                .when(State::HOVER, |s| s.bg(ColorToken::Danger.alpha(0.14))),
+                .when(State::HOVER, |s| s.bg(ColorToken::Danger.alpha(0.14)))
+                .when(State::PRESSED, |s| s.bg(ColorToken::Danger.alpha(0.20))),
         };
 
         if let Some(id) = self.test_id {
             btn = btn.test_id(id);
         }
         if let Some(on_press) = self.on_press {
-            btn = btn.on_press(move |w| on_press(w));
+            btn = btn.on_press(move |w| {
+                haptic(w, feedback);
+                on_press(w);
+            });
         }
         btn
     }

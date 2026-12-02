@@ -575,13 +575,11 @@ impl TimelineMilestone {
             .w(rel(1.0))
             .min_w(0.0)
             .h(24.0)
-            .px(4.0)
             .gap(6.0)
             .align(AlignItems::Center)
-            .rounded_md()
             .select_none()
-            .motion_color()
-            .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover.alpha(0.55)))
+            .text_color(ColorToken::TextMuted)
+            .when(State::HOVER, |s| s.text_color(ColorToken::Text))
             .child(
                 row()
                     .w(12.0)
@@ -1113,6 +1111,7 @@ pub struct InlineDetails {
     title: String,
     expanded: bool,
     body: Option<View>,
+    on_press: Option<PressHandler>,
 }
 
 impl InlineDetails {
@@ -1121,6 +1120,7 @@ impl InlineDetails {
             title: title.into(),
             expanded: false,
             body: None,
+            on_press: None,
         }
     }
 
@@ -1134,6 +1134,11 @@ impl InlineDetails {
         self
     }
 
+    pub fn on_press(mut self, handler: impl Fn(&mut WriteCx<'_>) + 'static) -> Self {
+        self.on_press = Some(Box::new(handler));
+        self
+    }
+
     #[ui]
     pub fn build(self) -> El {
         let caret = if self.expanded {
@@ -1141,34 +1146,34 @@ impl InlineDetails {
         } else {
             icons::CARET_RIGHT
         };
-        let header = interactive_hand(
+        let mut header = interactive_hand(
             row()
                 .w(rel(1.0))
                 .h(24.0)
-                .px(4.0)
                 .gap(6.0)
                 .align(AlignItems::Center)
-                .rounded_md()
                 .select_none()
-                .when(State::HOVER, |s| s.bg(ColorToken::SurfaceHover.alpha(0.55)))
+                .text_color(ColorToken::TextMuted)
+                .when(State::HOVER, |s| s.text_color(ColorToken::Text))
                 .child(
                     icon(caret.into())
                         .size(12.0)
                         .text_color(ColorToken::TextSubtle)
                         .a11y_hidden(),
                 )
-                .child(
-                    text(self.title)
-                        .text_size(12.5)
-                        .text_weight(500)
-                        .text_color(ColorToken::TextMuted),
-                ),
+                .child(text(self.title).text_size(12.5).text_weight(500)),
         );
+        if let Some(on_press) = self.on_press {
+            header = header
+                .role(Role::Button)
+                .focusable()
+                .on_press(move |w| on_press(w));
+        }
         let mut stack = col().w(rel(1.0)).min_w(0.0).child(header);
         if self.expanded
             && let Some(body) = self.body
         {
-            stack = stack.child(col().w(rel(1.0)).min_w(0.0).pl(22.0).pt(4.0).child(body));
+            stack = stack.child(col().w(rel(1.0)).min_w(0.0).pl(18.0).pt(4.0).child(body));
         }
         stack
     }

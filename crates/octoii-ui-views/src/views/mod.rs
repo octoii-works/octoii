@@ -327,8 +327,9 @@ fn source_row_text(plain: impl Into<String>) -> VirtualRowText {
 fn source_line_action(content: El) -> El {
     focus_outline(interactive::button(content))
         .border_color(Color::TRANSPARENT)
+        .cursor(CursorStyle::PointingHand)
         .when(When::Touch, |style| style.min_h(44).min_w(44))
-        .hover(|style| style.bg(ColorToken::SurfaceHover))
+        .hover(|style| style.bg(ColorToken::SurfaceHover.alpha(0.45)))
         .pressed(|style| style.bg(ColorToken::SurfacePressed))
 }
 

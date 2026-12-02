@@ -256,14 +256,12 @@ async fn sidebar_filter_seeds_add_and_pins_selected_threads() {
         let project = create_thread(&runtime, &model, "Project follow-up", Some(checkout)).await;
         let personal = create_thread(&runtime, &model, "Personal follow-up", None).await;
         let mut ui = Ui::launch(runtime.clone(), SCREEN_WIDE);
-        ui.wait_for_node("sidebar-thread-project").await;
-
-        ui.press("sidebar-project-filter");
-        ui.press(&format!("sidebar-filter-workspace-{}", workspace.id));
-        assert!(!ui.has(&sidebar_id(&personal)));
+        ui.wait_for_node(&format!("sidebar-workspace-{}", workspace.id))
+            .await;
+        assert!(ui.has(&sidebar_id(&personal)));
         assert!(!ui.has("sidebar-thread-project"));
-        ui.press("sidebar-new-thread");
-        ui.wait_for("Add preselects the filtered project", |tree| {
+        ui.press(&format!("sidebar-workspace-new-{}", workspace.id));
+        ui.wait_for("Workspace add preselects the workspace", |tree| {
             let Some(picker) = node(tree, "new-thread-workspace") else {
                 return false;
             };
@@ -289,7 +287,8 @@ async fn sidebar_filter_seeds_add_and_pins_selected_threads() {
             })
         })
         .await;
-        ui.press("sidebar-project-clear");
+        ui.press("sidebar-group-toggle");
+        ui.wait_for_node("sidebar-thread-project").await;
         ui.press(&sidebar_id(&project));
         ui.wait_for_title("Project follow-up").await;
         ui.key(Key::Char('p'), Modifiers::META | Modifiers::SHIFT);

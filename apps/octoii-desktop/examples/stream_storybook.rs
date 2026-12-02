@@ -44,6 +44,11 @@ mod macos {
             },
             gpu::sparkline_area_chart,
             primitives::ActionButton,
+            sidebar::{
+                DeviceKind, HostEntry, HostHealth, HostsPopoverCard, SidebarFooterBar,
+                SidebarHeader, SidebarNavRow, SidebarThreadRow, SidebarThreadState,
+                SidebarWorkspaceHeader, WorkspaceIcon,
+            },
             stream::mono_meta,
             surfaces::PaneFrame,
             transcript::{
@@ -75,6 +80,7 @@ mod macos {
         };
         let theme = native_theme(scheme);
         let surface_color = theme.get(ColorToken::Surface);
+        let hover_color = theme.get(ColorToken::SurfaceHover);
         let elevated_color = theme.get(ColorToken::SurfaceElevated);
         let accent_color = theme.get(ColorToken::Accent);
 
@@ -84,6 +90,7 @@ mod macos {
             "dock" => 920.0,
             "security" => 920.0,
             "directives" => 840.0,
+            "sidebar" => 820.0,
             _ => 860.0,
         };
         let mut window = WindowOptions {
@@ -104,6 +111,7 @@ mod macos {
                 "threads" => page_subagents_and_threads(surface_color),
                 "dock" => page_action_dock(),
                 "security" => page_batch_and_security(),
+                "sidebar" => page_sidebar(hover_color, accent_color),
                 _ => page_chronological_timeline(),
             };
             shell_frame(&page_name, scheme, content)
@@ -129,6 +137,9 @@ mod macos {
             "threads" => "04 / Ghost-Card Subagents & Editorial Peer Threads (Zero Box at Rest)",
             "dock" => "05 / Unified Action Dock (Approval above Composer + Ask Replacing Composer)",
             "security" => "06 / Batch Approval & Host-Owned Octoii Security (Liquid Glass)",
+            "sidebar" => {
+                "07 / Multi-Host Sidebar (Workspace Grouping, Zero Idle Clutter, Liquid Glass Hosts)"
+            }
             _ => "01 / Plan B Quiet Timeline, Balanced Word-Diff & Compact Prose",
         };
         let badge = match scheme {
@@ -1116,6 +1127,189 @@ mod macos {
                     } else {
                         ColorToken::Text
                     }),
+            )
+    }
+
+    fn page_sidebar(surface_color: Color, accent_color: Color) -> El {
+        let multi_host_sidebar = octoii_ui::design::gpu::apply_liquid_glass_sidebar(
+            col()
+                .w(260.0)
+                .h(680.0)
+                .rounded(14.0)
+                .border(0.0)
+                .overflow_x(Overflow::Hidden)
+                .overflow_y(Overflow::Hidden)
+                .child(SidebarHeader::new())
+                .child(
+                    col()
+                        .w(rel(1.0))
+                        .grow(1.0)
+                        .px(6.0)
+                        .gap(2.0)
+                        .child(SidebarNavRow::needs_you("2"))
+                        .child(SidebarNavRow::automations("3"))
+                        .child(el().h(12.0))
+                        .child(
+                            SidebarWorkspaceHeader::emoji("octoii", "🐙")
+                                .host_tag("2 hosts")
+                                .preview_hovered(true),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Resident daemon UDS + TokioPackReader", "now")
+                                .state(SidebarThreadState::Running)
+                                .pulse_color(accent_color)
+                                .selected(true)
+                                .diff_stat(24, 6)
+                                .subagents(2, true, surface_color)
+                                .static_shimmer_phase(0.35),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Approve LaunchAgent migration", "4m")
+                                .state(SidebarThreadState::NeedsYou)
+                                .remote_host("vps-sg-01", HostHealth::Online),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Explore compact diff gutter", "18m")
+                                .state(SidebarThreadState::Fork)
+                                .diff_stat(8, 2),
+                        )
+                        .child(SidebarThreadRow::new("Wire octoii-tunnel peer sync", "2h"))
+                        .child(el().h(12.0))
+                        .child(
+                            SidebarWorkspaceHeader::new("infra-deploy", ColorToken::Success)
+                                .host_tag("vps-sg-01"),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Rotate edge TLS certificates", "12m")
+                                .state(SidebarThreadState::Unread)
+                                .remote_host("vps-sg-01", HostHealth::Online)
+                                .external_harness("Claude"),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Nightly postgres backup check", "1d")
+                                .remote_host("home-linux", HostHealth::Offline),
+                        )
+                        .child(el().h(12.0))
+                        .child(SidebarWorkspaceHeader::personal())
+                        .child(SidebarThreadRow::new("Q3 architecture notes", "3d")),
+                )
+                .child(
+                    SidebarFooterBar::new("3 hosts · 1 offline", HostHealth::Offline)
+                        .grouped(true)
+                        .filter_active(false),
+                ),
+        );
+
+        let hosts_popover = HostsPopoverCard::new(vec![
+            HostEntry::new(
+                "This Mac",
+                "Local",
+                "Apple Silicon · native Metal",
+                HostHealth::Online,
+                2,
+            )
+            .kind(DeviceKind::Desktop)
+            .filtered(true),
+            HostEntry::new(
+                "vps-sg-01",
+                "Tunnel",
+                "14ms · Ubuntu 24.04 · 2 workspaces",
+                HostHealth::Online,
+                1,
+            )
+            .kind(DeviceKind::Server),
+            HostEntry::new(
+                "home-linux",
+                "SSH",
+                "offline · last seen 18m ago",
+                HostHealth::Offline,
+                0,
+            )
+            .kind(DeviceKind::Server),
+        ])
+        .paired_devices(vec![
+            HostEntry::new(
+                "iPhone 16 Pro",
+                "iOS",
+                "E2EE · 2s ago · Face ID signer",
+                HostHealth::Online,
+                0,
+            )
+            .kind(DeviceKind::Phone),
+            HostEntry::new(
+                "iPad Pro",
+                "iPadOS",
+                "E2EE · syncing checkpoints",
+                HostHealth::Syncing,
+                0,
+            )
+            .kind(DeviceKind::Tablet),
+        ]);
+
+        let flat_sidebar_preview = octoii_ui::design::gpu::apply_liquid_glass_sidebar(
+            col()
+                .w(292.0)
+                .rounded(14.0)
+                .border(0.0)
+                .overflow_x(Overflow::Hidden)
+                .overflow_y(Overflow::Hidden)
+                .child(SidebarHeader::new().title_clearance(12.0).search_open(""))
+                .child(
+                    col()
+                        .w(rel(1.0))
+                        .px(6.0)
+                        .pb(6.0)
+                        .gap(2.0)
+                        .child(
+                            SidebarThreadRow::new("Polish Action Dock glass", "6m")
+                                .pinned(true)
+                                .preview_hovered(true)
+                                .workspace_badge(WorkspaceIcon::Emoji("🐙".into()), "octoii")
+                                .diff_stat(14, 3),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Rotate edge TLS certificates", "12m")
+                                .state(SidebarThreadState::Unread)
+                                .workspace_badge(
+                                    WorkspaceIcon::Folder(ColorToken::Success),
+                                    "infra-deploy",
+                                )
+                                .remote_host("vps-sg-01", HostHealth::Online),
+                        )
+                        .child(
+                            SidebarThreadRow::new("Q3 architecture notes", "3d")
+                                .workspace_badge(WorkspaceIcon::Personal, "Personal"),
+                        ),
+                )
+                .child(SidebarFooterBar::new("This Mac", HostHealth::Online).grouped(false)),
+        );
+
+        row()
+            .w(rel(1.0))
+            .gap(24.0)
+            .align(AlignItems::Start)
+            .justify(JustifyContent::Center)
+            .child(
+                col()
+                    .gap(8.0)
+                    .child(mono_meta("MULTI-HOST GROUPED (260px)"))
+                    .child(multi_host_sidebar),
+            )
+            .child(
+                col()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .gap(8.0)
+                            .child(mono_meta("HOSTS POPOVER (Z2 LIQUID GLASS)"))
+                            .child(hosts_popover),
+                    )
+                    .child(
+                        col()
+                            .gap(8.0)
+                            .child(mono_meta("FLAT LIST + WORKSPACE META + SEARCH"))
+                            .child(flat_sidebar_preview),
+                    ),
             )
     }
 }

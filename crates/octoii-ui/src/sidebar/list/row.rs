@@ -14,10 +14,11 @@ use octoii_core::catalog::ThreadSummary;
 use crate::{
     App,
     design::{
+        gpu::breathing_pulse_dot,
         keyed_by,
         menus::style_overlay_panel,
         primitives::PillRow,
-        stream::{CardDeckIcon, mono_meta},
+        stream::{DiffStat, mono_meta},
         tokens::{PILL_ROW_MARGIN_X, PILL_ROW_PADDING_X},
     },
     sidebar::{
@@ -83,7 +84,6 @@ fn thread_content(
     let summary = b.row_signal(app.data.summaries, id.to_owned());
     let key = RowKey::Thread(id.to_owned());
     let press = id.to_owned();
-    let selected = id.to_owned();
     let unread_id = id.to_owned();
     let unread = b.memo(move |r| app.is_unread(r, &unread_id));
     let status = b.memo(move |r| {
@@ -100,15 +100,20 @@ fn thread_content(
         })
         .unwrap_or_default()
     });
+    let is_fork = b.memo(move |r| {
+        r.try_with(projected, |row| match row {
+            SidebarRow::Thread { is_fork, .. } => *is_fork,
+            _ => false,
+        })
+        .unwrap_or(false)
+    });
     let anchor = b.signal(None);
-    let thread_proj = b.row_signal(app.data.threads, id.to_owned());
-    let pane_count = b.memo(move |r| {
-        let views = r
-            .try_with(thread_proj, |t| t.views.values().filter(|v| v.open).count())
-            .unwrap_or(0);
-        1 + views
+    let preferences = b.system_preferences();
+    let accent_color = b.memo(move |r| {
+        crate::theme::native_theme(r.get(preferences).color_scheme).get(ColorToken::Accent)
     });
     let trigger = col()
+        .position(Position::Relative)
         .role(Role::Button)
         .focusable()
         .group(ROW_HOVER)
@@ -119,11 +124,18 @@ fn thread_content(
         .rounded_lg()
         .border(0.0)
         .select_none()
-        .cursor(CursorStyle::Arrow)
-        .motion_color()
+        .cursor(CursorStyle::PointingHand)
         .focus_visible(|style| style.ring(1.0).ring_color(ColorToken::Focus))
-        .when(State::HOVER, |style| style.bg(ColorToken::SurfaceHover))
-        .when(State::PRESSED, |style| style.bg(ColorToken::SurfacePressed))
+        .bg(Color::TRANSPARENT)
+        .when(State::HOVER, |style| {
+            style.bg(ColorToken::SurfaceHover.alpha(0.38))
+        })
+        .when(State::PRESSED, |style| {
+            style.bg(ColorToken::SurfacePressed.alpha(0.55))
+        })
+        .when(State::SELECTED, |style| {
+            style.bg(ColorToken::SurfaceSelected.alpha(0.82))
+        })
         .label(move |r: &mut ReadCx<'_>| {
             let phase = r.get(status);
             let unread = r.get(unread);
@@ -142,13 +154,6 @@ fn thread_content(
             })
             .unwrap_or_else(|| thread_title(None))
         })
-        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
-            if selected_thread(r, app, &selected) {
-                ColorToken::SurfaceSelected.into()
-            } else {
-                Color::TRANSPARENT.into()
-            }
-        })
         .selected({
             let selected = id.to_owned();
             move |r: &mut ReadCx<'_>| selected_thread(r, app, &selected)
@@ -159,51 +164,51 @@ fn thread_content(
         })
         .child(
             row()
-                .h(THREAD_ROW_HEIGHT)
                 .shrink(0.0)
                 .min_w(0.0)
                 .px(PILL_ROW_PADDING_X)
-                .gap_2()
+                .gap(6.0)
                 .align(AlignItems::Center)
-                .child(keyed_by(
-                    "sidebar-card-deck",
-                    move |r| (r.get(pane_count), r.get(status)),
-                    |_, &(count, st)| {
-                        let tint = match st {
-                            RunStatus::Waiting => ColorToken::Warning,
-                            RunStatus::Running => ColorToken::Accent,
-                            RunStatus::Failed => ColorToken::Danger,
-                            RunStatus::Quiet => ColorToken::TextMuted,
-                        };
-                        CardDeckIcon::new(icons::CHAT_CIRCLE, count)
-                            .tint(tint)
-                            .build()
-                    },
-                ))
+                .style_with(move |r, style| {
+                    if r.with(metadata, Metadata::visible) {
+                        style.h(26.0).pt(4.0)
+                    } else {
+                        style.h(THREAD_ROW_HEIGHT)
+                    }
+                })
+                .child(leading_status_slot(status, unread, is_fork, accent_color))
                 .child(
-                    row()
-                        .grow(1.0)
-                        .basis(0.0)
-                        .min_w(0.0)
-                        .align(AlignItems::Center)
-                        .child(attention_mark(status, unread))
-                        .child(
-                            text(move |r: &mut ReadCx<'_>| {
-                                r.try_with(summary, |thread| thread_title(Some(thread)))
-                                    .unwrap_or_else(|| thread_title(None))
-                            })
-                            .test_id(format!("sidebar-thread-title-{id}"))
-                            .grow(1.0)
-                            .basis(0.0)
-                            .min_w(0.0)
-                            .max_lines(1)
-                            .text_sm()
-                            .style_with(move |r, style| {
-                                style.text_weight(if r.get(unread) { 600 } else { 450 })
-                            })
-                            .text_color(ColorToken::Text)
-                            .text_overflow(TextOverflow::Ellipsis),
-                        ),
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.try_with(summary, |thread| thread_title(Some(thread)))
+                            .unwrap_or_else(|| thread_title(None))
+                    })
+                    .test_id(format!("sidebar-thread-title-{id}"))
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .text_size(12.5)
+                    .style_with({
+                        let selected = id.to_owned();
+                        move |r, style| {
+                            let is_selected = selected_thread(r, app, &selected);
+                            let is_unread = r.get(unread);
+                            let weight = if is_unread {
+                                600
+                            } else if is_selected {
+                                500
+                            } else {
+                                400
+                            };
+                            let color = if is_selected || is_unread {
+                                ColorToken::Text.alpha(1.0)
+                            } else {
+                                ColorToken::Text.alpha(0.86)
+                            };
+                            style.text_weight(weight).text_color(color)
+                        }
+                    })
+                    .text_overflow(TextOverflow::Ellipsis),
                 )
                 .child(age_slot(id, summary, status, now, anchor)),
         )
@@ -212,30 +217,49 @@ fn thread_content(
     thread_actions(b, navigation, id, summary, status, anchor, trigger)
 }
 
-fn attention_mark(status: ReadSignal<RunStatus>, unread: Memo<bool>) -> View {
-    keyed_by(
-        "sidebar-thread-status",
-        move |r| (r.get(status), r.get(unread)),
-        |_, (status, unread)| {
-            let (glyph, ink, id) = match status {
-                RunStatus::Waiting => ("●", ColorToken::Warning.into(), "sidebar-thread-needs-you"),
-                RunStatus::Running => ("◐", ColorToken::Accent.into(), "sidebar-thread-running"),
-                RunStatus::Failed => ("×", ColorToken::Danger.into(), "sidebar-thread-failed"),
-                RunStatus::Quiet if *unread => {
-                    ("•", ColorToken::Accent.alpha(0.55), "sidebar-thread-unread")
+fn leading_status_slot(
+    status: ReadSignal<RunStatus>,
+    unread: Memo<bool>,
+    is_fork: Memo<bool>,
+    accent_color: Memo<Color>,
+) -> El {
+    row()
+        .w(14.0)
+        .h(14.0)
+        .shrink(0.0)
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .a11y_hidden()
+        .child(keyed_by(
+            "sidebar-thread-status",
+            move |r| (r.get(status), r.get(unread), r.get(is_fork)),
+            move |b, (status, unread, is_fork)| match status {
+                RunStatus::Waiting => el()
+                    .size(6.5)
+                    .rounded(Radius::Full)
+                    .bg(ColorToken::Warning)
+                    .test_id("sidebar-thread-needs-you"),
+                RunStatus::Running => {
+                    let accent = b.read(|r| r.get(accent_color));
+                    breathing_pulse_dot(accent, 13.0, None).test_id("sidebar-thread-running")
                 }
-                RunStatus::Quiet => return el(),
-            };
-            row()
-                .w(10.0)
-                .mr(sp(1.5))
-                .shrink(0.0)
-                .align(AlignItems::Center)
-                .justify(JustifyContent::Start)
-                .a11y_hidden()
-                .child(text(glyph).text_sm().text_color(ink).test_id(id))
-        },
-    )
+                RunStatus::Failed => el()
+                    .size(6.5)
+                    .rounded(Radius::Full)
+                    .bg(ColorToken::Danger)
+                    .test_id("sidebar-thread-failed"),
+                RunStatus::Quiet if *unread => el()
+                    .size(5.5)
+                    .rounded(Radius::Full)
+                    .bg(ColorToken::Accent.alpha(0.72))
+                    .test_id("sidebar-thread-unread"),
+                RunStatus::Quiet if *is_fork => icon(icons::GIT_FORK.into())
+                    .size(11.5)
+                    .text_color(ColorToken::TextSubtle)
+                    .test_id("sidebar-thread-fork"),
+                RunStatus::Quiet => el().size(0.0),
+            },
+        ))
 }
 
 fn age_slot(
@@ -312,21 +336,18 @@ fn age_slot(
 fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> View {
     show(
         move |r| r.with(metadata, Metadata::visible),
-        move |b| {
-            let stats = b.derive_list(move |r| {
-                r.with(metadata, |meta| {
-                    meta.stats.iter().cloned().enumerate().collect()
-                })
-            });
+        move |_| {
             row()
                 .test_id("sidebar-thread-metadata")
-                .h(SECONDARY_HEIGHT)
+                .h(SECONDARY_HEIGHT + 4.0)
+                .pb(4.0)
                 .shrink(0.0)
                 .min_w(0.0)
-                .pl(PILL_ROW_PADDING_X + 24.0)
+                .pl(PILL_ROW_PADDING_X + 20.0)
                 .pr(PILL_ROW_PADDING_X)
-                .gap(sp(1.5))
-                .align(AlignItems::Start)
+                .gap(7.0)
+                .align(AlignItems::Center)
+                .overflow_x(Overflow::Hidden)
                 .text_color(ColorToken::TextMuted)
                 .child(show(
                     move |r| r.with(metadata, |meta| meta.parent_title.is_some()),
@@ -375,13 +396,64 @@ fn metadata_row(metadata: Memo<Metadata>, projects: ReadSignal<Projects>) -> Vie
                         .test_id("sidebar-thread-project")
                     },
                 ))
-                .child(each(stats, |_, _, stat| {
-                    mono_meta(move |r: &mut ReadCx<'_>| r.try_get(stat).unwrap_or_default())
-                        .text_size(11.0)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                }))
+                .child(show(
+                    move |r| r.with(metadata, |meta| meta.personal_badge),
+                    |_| {
+                        row()
+                            .shrink(0.0)
+                            .gap(4.0)
+                            .align(AlignItems::Center)
+                            .test_id("sidebar-thread-personal")
+                            .child(
+                                icon(icons::USER_CIRCLE.into())
+                                    .size(10.5)
+                                    .text_color(ColorToken::TextSubtle)
+                                    .a11y_hidden(),
+                            )
+                            .child(mono_meta("Personal").text_color(ColorToken::TextSubtle))
+                    },
+                ))
+                .child(keyed_by(
+                    "sidebar-thread-diff",
+                    move |r| r.with(metadata, |meta| meta.diff),
+                    |_, diff| match diff {
+                        Some((added, removed)) => {
+                            DiffStat::new(*added, *removed).build().opacity(0.76)
+                        }
+                        None => el(),
+                    },
+                ))
+                .child(keyed_by(
+                    "sidebar-thread-host",
+                    move |r| r.with(metadata, |meta| meta.remote_host.clone()),
+                    |_, host| match host {
+                        Some((name, online)) => {
+                            let label = if *online {
+                                format!("@{name}")
+                            } else {
+                                format!("@{name} · off")
+                            };
+                            mono_meta(label)
+                                .text_color(if *online {
+                                    ColorToken::TextSubtle
+                                } else {
+                                    ColorToken::Warning
+                                })
+                                .shrink(0.0)
+                        }
+                        None => el(),
+                    },
+                ))
+                .child(keyed_by(
+                    "sidebar-thread-harness",
+                    move |r| r.with(metadata, |meta| meta.external_harness.clone()),
+                    |_, harness| match harness {
+                        Some(name) => mono_meta(name.clone())
+                            .text_color(ColorToken::TextSubtle)
+                            .shrink(0.0),
+                        None => el(),
+                    },
+                ))
         },
     )
 }

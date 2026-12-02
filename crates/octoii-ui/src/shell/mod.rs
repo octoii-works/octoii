@@ -82,7 +82,12 @@ pub(crate) fn root(
     let root = col()
         .test_id("octoii")
         .size(FILL)
-        .bg(ColorToken::Background);
+        .bg(move |r: &mut ReadCx<'_>| -> ColorValue {
+            match r.get(app.appearance.theme.interface_style()) {
+                crate::theme::InterfaceStyle::Glass => Color::TRANSPARENT.into(),
+                crate::theme::InterfaceStyle::Classic => ColorToken::Background.into(),
+            }
+        });
     let ordinary = actions::register_commands(b, app, panel, root.child(selection.toolbar(app)))
         .child(workspace(b, app, selection, panel))
         .child(show(
@@ -555,7 +560,7 @@ fn desktop_workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El 
                         SidebarPlacement::Hidden => style.display(Display::None),
                         SidebarPlacement::Docked => style.bg(Color::TRANSPARENT).w(width),
                         SidebarPlacement::Drawer => style
-                            .bg(ColorToken::Background)
+                            .bg(Color::TRANSPARENT)
                             .position(Position::Absolute)
                             .left(0.0)
                             .top(0.0)
@@ -564,6 +569,14 @@ fn desktop_workspace(b: &mut BuildCx<'_>, app: App, selection: Selection) -> El 
                             .w(width.min(r.get(viewport_width)).max(0.0)),
                     }
                 })
+                .child(show(
+                    move |r| r.get(sidebar_placement) == SidebarPlacement::Drawer,
+                    |_| {
+                        crate::design::gpu::apply_liquid_glass_sidebar(
+                            el().absolute().inset(0.0).a11y_hidden(),
+                        )
+                    },
+                ))
                 .child(sidebar),
             show(
                 move |r| {

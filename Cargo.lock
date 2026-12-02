@@ -4949,8 +4949,9 @@ dependencies = [
 
 [[package]]
 name = "octara"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0734c7e8e8568344bacd48f6883495336a270cda08100b49f3159e0bb8999450"
 dependencies = [
  "octara-kernel",
  "octara-macros",
@@ -4965,8 +4966,9 @@ dependencies = [
 
 [[package]]
 name = "octara-biometrics"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a69bef9355b1c2ac4ed4a31f9fc7ddcd78a049ed0816cc46dde0650b5c1c815"
 dependencies = [
  "block2 0.6.2",
  "futures-lite",
@@ -4982,8 +4984,9 @@ dependencies = [
 
 [[package]]
 name = "octara-desktop-shell"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f8aa911d25ba8bd5e7aaecd0e9f327ef83bd99598ac0d13002feef6c629e58b"
 dependencies = [
  "async-lock",
  "futures-lite",
@@ -4999,8 +5002,9 @@ dependencies = [
 
 [[package]]
 name = "octara-devtools"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97c0529c1fe98707318e285eaa6653a05300e2412b6607290ef4f37693be5370"
 dependencies = [
  "octara",
  "octara-inspect",
@@ -5011,8 +5015,9 @@ dependencies = [
 
 [[package]]
 name = "octara-gpu"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56242dd3f0941a23e127b2384a0e77714f244f49b6604d8dca8e58d10fb7085"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -5031,8 +5036,9 @@ dependencies = [
 
 [[package]]
 name = "octara-haptics"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dedbba82add4e27e7fdaafad52ae4a0fc826926d20bb906df3da12bbcc1eef6c"
 dependencies = [
  "js-sys",
  "objc2 0.6.5",
@@ -5045,16 +5051,18 @@ dependencies = [
 
 [[package]]
 name = "octara-headless"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56e1eaebedc7d56b962c2259cee8f85bebeba27bf433b1803d569a847ea30322"
 dependencies = [
  "octara",
 ]
 
 [[package]]
 name = "octara-host-native"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59b1d4ff944c947629fa5ffbccc5295a5487c9202f6d3feb3f3a69aa4d2247f9"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -5098,8 +5106,9 @@ dependencies = [
 
 [[package]]
 name = "octara-icons"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99a712071549d3c239cc981136d57caaa17e5315ea3e645e26963c2a7e0831e5"
 dependencies = [
  "octara-kernel",
  "octara-model",
@@ -5107,8 +5116,9 @@ dependencies = [
 
 [[package]]
 name = "octara-inspect"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb12191bf409af2069574496b4dbe0b72bb5305b9cbae8b2416774c4b3a1ff51"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -5127,13 +5137,15 @@ dependencies = [
 
 [[package]]
 name = "octara-kernel"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a2c3f98b90a350a3bf204c938950d8bee0d81ccef2d382692fa7ed21bf9191b"
 
 [[package]]
 name = "octara-kit"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e72d3810fb2c2196f03c8b457d51b910b73046180583af9935d2935c740c8799"
 dependencies = [
  "octara",
  "octara-headless",
@@ -5142,8 +5154,9 @@ dependencies = [
 
 [[package]]
 name = "octara-macros"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "229a5b65bed98a7d8591cbe8656249899c873ee9cfceb03c49f496ae916cf5e0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5152,8 +5165,9 @@ dependencies = [
 
 [[package]]
 name = "octara-markdown"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "447a621d9974062782e1c0556fa8a102f9579101ccbd951f9d09876f83abf7a9"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -5166,8 +5180,9 @@ dependencies = [
 
 [[package]]
 name = "octara-model"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b616ed71ba84f572f70519d5b54c096131a37ac3fced61164a3ef0946cf9d6d"
 dependencies = [
  "bitflags",
  "color",
@@ -5183,8 +5198,9 @@ dependencies = [
 
 [[package]]
 name = "octara-network"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19bae409d06a94585788a2bb4068b7ec645f766e362c6b67ce6e56c032166384"
 dependencies = [
  "async-io",
  "block2 0.6.2",
@@ -5200,8 +5216,9 @@ dependencies = [
 
 [[package]]
 name = "octara-notifications"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18e2191b1f3e8925a4c3729a7528435c733a5892a65c373ca0dc6edc91228cbd"
 dependencies = [
  "block2 0.6.2",
  "futures-lite",
@@ -5222,8 +5239,9 @@ dependencies = [
 
 [[package]]
 name = "octara-picker"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c1a7ad9d49c33969926cab84ccfe26ba26424e80ccd9b3155c68ae4ad3afcc"
 dependencies = [
  "block2 0.6.2",
  "js-sys",
@@ -5245,8 +5263,9 @@ dependencies = [
 
 [[package]]
 name = "octara-pipeline"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ab4afc9fd1fe62a028eb4a1f184fd351ddb05c9f0f5e1c97a114fc453161fa3"
 dependencies = [
  "accesskit",
  "bitflags",
@@ -5267,8 +5286,9 @@ dependencies = [
 
 [[package]]
 name = "octara-render"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a24e6a1672ee6234701ccfde80669dfa1101cca0e1878c4d056652f4518a106"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -5287,8 +5307,9 @@ dependencies = [
 
 [[package]]
 name = "octara-render-metal"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f580f25de591ac883593a98b6b017b5f19535a0bfad8f603dcc6d5377cc84a40"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -5307,8 +5328,9 @@ dependencies = [
 
 [[package]]
 name = "octara-render-vulkan"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfe084cb98355788601dce8117cf48dac0a3948ecc5f9d3f944a95ccde4a395"
 dependencies = [
  "ash",
  "octara-kernel",
@@ -5319,8 +5341,9 @@ dependencies = [
 
 [[package]]
 name = "octara-runtime"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51e9ec52176e8cfa7902981fd6df9f9184ae497483c32cceb45ed520320e4424"
 dependencies = [
  "octara-kernel",
  "octara-model",
@@ -5334,8 +5357,9 @@ dependencies = [
 
 [[package]]
 name = "octara-secure-store"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87d283043722407da5d5ffaa58632503e10595a2fbb7c389d0f3841492f4dc95"
 dependencies = [
  "futures-lite",
  "js-sys",
@@ -5350,8 +5374,9 @@ dependencies = [
 
 [[package]]
 name = "octara-tree"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56b7f6685f4dd90c52c70b6b4834a92e621fdd7ed81ef28c52441299eecb8ea8"
 dependencies = [
  "bitflags",
  "octara-kernel",
@@ -5364,8 +5389,9 @@ dependencies = [
 
 [[package]]
 name = "octara-webview"
-version = "0.1.10"
-source = "git+ssh://git@github.com/devxiyang/octara.git?tag=0.1.10#203daa1a08cf405206e017b1917f26e362f800e9"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd4682b848ec8ca33c6c04c9db54dce42ff76d2a0e9b713baaa1f19b3427d796"
 dependencies = [
  "block2 0.6.2",
  "gdkx11",
