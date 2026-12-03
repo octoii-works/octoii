@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use octara::prelude::*;
-use octara_headless::{SelectionModel, TreeViewState, data::tree_view::TreeItem};
-use octara_icons as icons;
+use octara_kit::headless::{SelectionModel, TreeViewState, data::tree_view::TreeItem};
+use octara_kit::icons;
 use octara_kit::{DrawerSide, DrawerState, drawer, tree_view};
 use octoii_ui_core::{App, design::stream::mono_meta, state::WorkbenchPaneWidth};
 

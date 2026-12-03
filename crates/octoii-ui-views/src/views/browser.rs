@@ -6,9 +6,9 @@ use std::sync::{
 };
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::text_field;
-use octara_webview::{
+use octara_modules::webview::{
     NavigationDecision, NavigationState, WebViewCommand, WebViewEvent, WebViewProfile,
     WebViewProps, WebViewSandboxPolicy,
 };
@@ -42,7 +42,7 @@ pub(super) fn html_preview(b: &mut BuildCx<'_>, app: App, document: &str) -> El 
     let document = format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">{document}"
     );
-    octara_webview::view(
+    octara_modules::webview::view(
         WebViewProps::html(document)
             .profile(WebViewProfile::Ephemeral)
             .sandbox(restrictions),
@@ -107,7 +107,7 @@ impl BrowserState {
         }
         if w.read(|r| owner.app.platform(r).native_browser()) {
             if w.with(self.page, |page| page.url.as_deref() == Some(url.as_str())) {
-                octara_webview::send(w, BROWSER_NATIVE, WebViewCommand::Reload);
+                octara_modules::webview::send(w, BROWSER_NATIVE, WebViewCommand::Reload);
             } else {
                 // A new instance loads the submitted source when history has moved
                 // away from it. The module only navigates on a source change.
@@ -326,16 +326,20 @@ pub(super) fn browser(b: &mut BuildCx<'_>, owner: ViewOwner, url: &str) -> El {
                     move |r| r.get(state.mount),
                     move |_, _| {
                         let owner = owner.clone();
-                        octara_webview::view(bind(move |r| browser_props(r.get(state.requested))))
-                            .role(Role::WebView)
-                            .label("Web page")
-                            .test_id(BROWSER_NATIVE)
-                            .grow(1.)
-                            .min_h(0)
-                            .min_w(0)
-                            .on_typed_native::<WebViewEvent>(move |w, _, event| {
+                        octara_modules::webview::view(bind(move |r| {
+                            browser_props(r.get(state.requested))
+                        }))
+                        .role(Role::WebView)
+                        .label("Web page")
+                        .test_id(BROWSER_NATIVE)
+                        .grow(1.)
+                        .min_h(0)
+                        .min_w(0)
+                        .on_typed_native::<WebViewEvent>(
+                            move |w, _, event| {
                                 state.on_event(w, &owner, address, event);
-                            })
+                            },
+                        )
                     },
                 )
             },
@@ -439,7 +443,7 @@ impl BrowserAction {
 
 fn navigate(w: &mut WriteCx<'_>, page: Signal<NavigationState>, action: BrowserAction) {
     if let Some(command) = w.with(page, |page| action.command(page)) {
-        octara_webview::send(w, BROWSER_NATIVE, command);
+        octara_modules::webview::send(w, BROWSER_NATIVE, command);
     }
 }
 

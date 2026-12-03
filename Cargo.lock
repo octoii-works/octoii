@@ -4838,15 +4838,12 @@ dependencies = [
 
 [[package]]
 name = "octara"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2b02e0a198d6a5146c6ade4d6b27bb0d83f2911c83430359048a7c9accf5b50"
+checksum = "fa17a1d2b3b10348f766d997dbc71a7f017f0c62bd7b24543d94af5c6b2a0dbe"
 dependencies = [
- "octara-kernel",
+ "octara-core",
  "octara-macros",
- "octara-model",
- "octara-runtime",
- "octara-tree",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -4854,83 +4851,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "octara-biometrics"
-version = "0.1.15"
+name = "octara-core"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d955f24bc70a1e08a21500cda0334904936d07cdf310d05f77576fe4fe047ff"
+checksum = "f471f98f4a1366d7c78819ce20f1f789c189838b5afd2b4538a5279a3342960a"
 dependencies = [
- "block2 0.6.2",
- "futures-lite",
- "js-sys",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "octara",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "zbus",
-]
-
-[[package]]
-name = "octara-desktop-shell"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "088c3d76629417b01b730e67e054b5ae600bc58b144f0e3c42a149f2c0354d11"
-dependencies = [
- "async-lock",
- "futures-lite",
+ "bitflags",
+ "color",
  "getrandom 0.4.3",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "octara",
- "png",
- "tempfile",
- "zbus",
-]
-
-[[package]]
-name = "octara-devtools"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1849379de0fd788adecd2fafe737ce0d5f21af56c2c95fe9c44ed0923e0227ae"
-dependencies = [
- "octara",
- "octara-inspect",
- "octara-kit",
+ "kurbo",
+ "rustc-hash",
+ "serde",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "octara-haptics"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48fb22df56e169a76ac6519f4a3a763a1db12b5a8c31d476abe264693b027466"
-dependencies = [
- "js-sys",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-ui-kit",
- "octara",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "octara-headless"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f372f3d65061717908d97124596a7524c68588c521ee3c11b44790b18654755a"
-dependencies = [
- "octara",
+ "slotmap",
+ "smallvec",
+ "unicode-segmentation",
+ "web-time",
 ]
 
 [[package]]
 name = "octara-host-native"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b08d92d6b0a539522ee27f974669853fbc90f66570d6d833206026dda1cb74e4"
+checksum = "35dd9b1ff12e49e1db62d37d7ff89e842362c769c1e91fccf569e7d6890d0cb9"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -4952,7 +4895,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
  "octara",
- "octara-model",
+ "octara-core",
  "octara-pipeline",
  "octara-render",
  "octara-render-metal",
@@ -4976,27 +4919,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "octara-icons"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0403b7245a98445a6fea0af9b1a5a2e8c0cbf5a7c9e33423f059f2551e160f61"
-dependencies = [
- "octara-kernel",
- "octara-model",
-]
-
-[[package]]
 name = "octara-inspect"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f0406738ad51d2c0279abe9e7e7ab793b5a3b141a1d9f08c3e2294266f8d5a"
+checksum = "cdedbb8f7e89298182fac05a19ddf889e163af71ca71b03d8d6d0fd0f6e2b6c9"
 dependencies = [
  "base64 0.22.1",
  "flate2",
  "js-sys",
  "octara",
- "octara-kernel",
- "octara-model",
+ "octara-core",
  "octara-pipeline",
  "octara-render",
  "serde",
@@ -5007,27 +4939,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "octara-kernel"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1082123c288b04d1fce1cca3fe44c3e6c7538ef9ec478a7ac7513ca411a22bb8"
-
-[[package]]
 name = "octara-kit"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de59c8faf1454c795a0ace2b33011c609afa0bcccd7720da094d4216c83972aa"
+checksum = "3f14d76eb9ee5b05c97460e4a0ed83df37d6a1d38d3943d2f264a1847a446614"
 dependencies = [
  "octara",
- "octara-headless",
- "octara-icons",
+ "octara-core",
+ "octara-inspect",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "octara-macros"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "763e545f5e8a6e34525e3b0280bdab624ee5a8224db48bdd0660ab7ac7d58a1e"
+checksum = "211373cc6d75fe8657cefe2c28cecfa37b9bafb826ad7ee14bc0b361a961c936"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5036,107 +4964,72 @@ dependencies = [
 
 [[package]]
 name = "octara-markdown"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30f70f6fb0861cab80e213ab1e04a0ecaa64df75e88ae173ad6b7c76c7a9f96c"
+checksum = "05a496c1254f7feeb99cf4154b62da3f40f7242795a6a3c23877ce64a106128c"
 dependencies = [
  "aho-corasick",
  "memchr",
  "octara",
- "octara-headless",
- "octara-icons",
+ "octara-kit",
  "pulldown-cmark",
  "skrifa",
 ]
 
 [[package]]
-name = "octara-model"
-version = "0.1.15"
+name = "octara-modules"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4edec713e3390555ee9ae002848e3b3656f09948995ecd017999e69d7618bf16"
-dependencies = [
- "bitflags",
- "color",
- "getrandom 0.4.3",
- "kurbo",
- "octara-kernel",
- "serde",
- "serde_json",
- "slotmap",
- "smallvec",
- "web-time",
-]
-
-[[package]]
-name = "octara-network"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94315b4b1c9d8445dc1abd95eb19b03b5fd93afe970ddea90889cb5663418041"
+checksum = "58288b8fc182ab0dbe99347561875c99a0830068deb653972f24ad2e2b106b08"
 dependencies = [
  "async-io",
+ "async-lock",
  "block2 0.6.2",
  "dispatch2",
+ "futures-lite",
+ "gdkx11",
+ "getrandom 0.4.3",
+ "gtk",
+ "javascriptcore-rs",
  "js-sys",
  "libc",
- "octara",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "octara-notifications"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc583014886b07911e25c2e6c63163c5c313d4b9615e5a0581e28765cb162353"
-dependencies = [
- "block2 0.6.2",
- "futures-lite",
- "js-sys",
+ "libloading",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-photos-ui",
+ "objc2-quartz-core 0.3.2",
+ "objc2-security",
  "objc2-ui-kit",
+ "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
+ "objc2-web-kit",
  "octara",
+ "png",
+ "raw-window-handle",
+ "rfd",
+ "rustix 1.1.6",
+ "secret-service",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "soup3",
+ "tempfile",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webkit2gtk",
  "zbus",
 ]
 
 [[package]]
-name = "octara-picker"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7021bbb6673a54b7258a5f728002446a801ee705d62e5608907566901af1217"
-dependencies = [
- "block2 0.6.2",
- "js-sys",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-photos-ui",
- "objc2-ui-kit",
- "objc2-uniform-type-identifiers",
- "octara",
- "raw-window-handle",
- "rfd",
- "rustix 1.1.6",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "octara-pipeline"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49ec8c9f00dd77b02c32ffc52f9f7c00f79978ada0c120fc8ae82d4db1d09ef9"
+checksum = "c1a93676c2bad525ad83ac741bb85c14a3d4c6cfabf0fa5c7646e9e811486368"
 dependencies = [
  "accesskit",
  "bitflags",
@@ -5144,11 +5037,8 @@ dependencies = [
  "icu_segmenter",
  "linebender_resource_handle",
  "memmap2",
- "octara-kernel",
- "octara-model",
+ "octara-core",
  "octara-render",
- "octara-runtime",
- "octara-tree",
  "parley",
  "rustc-hash",
  "smallvec",
@@ -5158,23 +5048,23 @@ dependencies = [
 
 [[package]]
 name = "octara-render"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "769a22d05d5acedaad0827065d9067200405ee956088242ae9407473b1e12c29"
+checksum = "5ce8ebaa24bfd12822b7e01e8f68630cea18970d1f890c1b34b689f93205cc3d"
 dependencies = [
  "bytemuck",
  "half",
  "kurbo",
- "octara-model",
+ "octara-core",
  "png",
  "skrifa",
 ]
 
 [[package]]
 name = "octara-render-metal"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4581dedf49f460b1bd7f53ffebdaef3006375332b5044bbc98ff349754b7fa98"
+checksum = "2d8983ed3ae70ac32d38f271ad126670d16d7bd64c0a00ab3cb50eca6957b494"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -5187,100 +5077,22 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "octara-model",
+ "octara-core",
  "octara-render",
  "raw-window-handle",
 ]
 
 [[package]]
 name = "octara-render-vulkan"
-version = "0.1.15"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad39242749e042c3fae39bc5fe1a29e5897372af38bd47bd326e53de1c9d093"
+checksum = "2e847228fe07556f742d8ff22f9195e569d0ff95615e90b0e7437698256bcd20"
 dependencies = [
  "ash",
  "bytemuck",
- "octara-model",
+ "octara-core",
  "octara-render",
  "raw-window-handle",
-]
-
-[[package]]
-name = "octara-runtime"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6606f0379feafc5cfb1d8d6f65e747833680886c40617633210ea77d46230acd"
-dependencies = [
- "octara-kernel",
- "octara-model",
- "octara-tree",
- "rustc-hash",
- "serde",
- "serde_json",
- "slotmap",
- "smallvec",
-]
-
-[[package]]
-name = "octara-secure-store"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68157beb28123b7f616a2de05c4d97b20330cf38b94fb850fdf36bd8a89aaf95"
-dependencies = [
- "futures-lite",
- "js-sys",
- "objc2-core-foundation",
- "objc2-security",
- "octara",
- "secret-service",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "zbus",
-]
-
-[[package]]
-name = "octara-tree"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05b5c23e6bb8e79c213027526f4ab17a1c3b11269d09f88beadc2858019da785"
-dependencies = [
- "bitflags",
- "octara-kernel",
- "octara-model",
- "rustc-hash",
- "serde_json",
- "smallvec",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "octara-webview"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0392a31d4c2f486022ef2a51738bd330fd66ad9cfd4209c87d17cfdb91d4ddcc"
-dependencies = [
- "block2 0.6.2",
- "gdkx11",
- "getrandom 0.4.3",
- "gtk",
- "javascriptcore-rs",
- "libloading",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-ui-kit",
- "objc2-web-kit",
- "octara",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "soup3",
- "url",
- "wasm-bindgen",
- "web-sys",
- "webkit2gtk",
 ]
 
 [[package]]
@@ -5457,25 +5269,20 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "octara",
- "octara-biometrics",
- "octara-desktop-shell",
- "octara-devtools",
- "octara-haptics",
  "octara-host-native",
  "octara-inspect",
- "octara-network",
- "octara-notifications",
- "octara-picker",
+ "octara-kit",
+ "octara-modules",
  "octara-render-metal",
- "octara-secure-store",
- "octara-webview",
  "octoii-ai",
  "octoii-client",
  "octoii-core",
  "octoii-daemon",
  "octoii-runtime",
  "octoii-ui",
+ "octoii-ui-core",
  "serde_json",
  "siphon-db",
  "siphon-durable",
@@ -5819,12 +5626,10 @@ name = "octoii-ui"
 version = "0.0.1"
 dependencies = [
  "octara",
- "octara-biometrics",
- "octara-icons",
  "octara-inspect",
  "octara-kit",
  "octara-markdown",
- "octara-picker",
+ "octara-modules",
  "octoii-client",
  "octoii-core",
  "octoii-ui-core",
@@ -5839,12 +5644,11 @@ name = "octoii-ui-core"
 version = "0.0.1"
 dependencies = [
  "octara",
- "octara-desktop-shell",
- "octara-icons",
  "octara-inspect",
  "octara-kit",
  "octara-markdown",
- "octara-picker",
+ "octara-modules",
+ "octara-render-metal",
  "octoii-client",
  "octoii-core",
  "serde",
@@ -5859,9 +5663,8 @@ version = "0.0.1"
 dependencies = [
  "jiff 0.2.42",
  "octara",
- "octara-icons",
  "octara-kit",
- "octara-picker",
+ "octara-modules",
  "octoii-client",
  "octoii-core",
  "octoii-ui-core",
@@ -5873,12 +5676,10 @@ name = "octoii-ui-views"
 version = "0.0.1"
 dependencies = [
  "octara",
- "octara-headless",
- "octara-icons",
  "octara-inspect",
  "octara-kit",
  "octara-markdown",
- "octara-webview",
+ "octara-modules",
  "octoii-client",
  "octoii-core",
  "octoii-ui-core",

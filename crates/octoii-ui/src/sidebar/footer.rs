@@ -1,5 +1,5 @@
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{PopupOptions, popover};
 use octoii_client::reactive::{PeerPath, PeerRoute};
 use octoii_core::catalog::DeviceProfile;

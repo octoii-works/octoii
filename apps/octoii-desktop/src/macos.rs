@@ -14,10 +14,11 @@ use octara::{
     runtime::{Input, RestartState, WindowId},
 };
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
-use octara_secure_store::{MacOsKeychain, module_with_macos_keychain};
+use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
 pub(crate) mod desktop_services;
+pub(crate) mod gpu_passes;
 mod modifiers;
 mod platform;
 
@@ -96,6 +97,7 @@ fn restore_window_state(
 }
 
 fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
+    gpu_passes::register();
     let data_dir = options
         .data_dir
         .or_else(|| env::var_os("OCTOII_DATA_DIR").map(PathBuf::from))
@@ -125,14 +127,14 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         })?;
     let platform = Arc::new(Desktop::new(directory.clone(), daemon));
     let application = octoii_ui::app(runtime.clone(), platform)
-        .with_module(octara_biometrics::module())
-        .with_module(octara_desktop_shell::module())
-        .with_module(octara_haptics::module())
-        .with_module(octara_network::module())
-        .with_module(octara_notifications::module())
-        .with_module(octara_picker::module())
+        .with_module(octara_modules::biometrics::module())
+        .with_module(octara_modules::desktop_shell::module())
+        .with_module(octara_modules::haptics::module())
+        .with_module(octara_modules::network::module())
+        .with_module(octara_modules::notifications::module())
+        .with_module(octara_modules::picker::module())
         .with_module(desktop_secure_store())
-        .with_module(octara_webview::module());
+        .with_module(octara_modules::webview::module());
     Ok(ConnectedDesktop {
         application,
         directory,
@@ -429,7 +431,7 @@ mod tests {
         prelude::{WindowOptions, el, point},
     };
     use octara_inspect::driver::HeadlessDriver;
-    use octara_secure_store::{AccessPolicy, SecureDelete, SecureGet, SecureSet};
+    use octara_modules::secure_store::{AccessPolicy, SecureDelete, SecureGet, SecureSet};
 
     #[test]
     #[ignore = "requires an unlocked macOS login keychain"]

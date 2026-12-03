@@ -8,9 +8,8 @@ license.workspace = true
 [dependencies]
 jiff = "0.2"
 octara.workspace = true
-octara-icons.workspace = true
 octara-kit.workspace = true
-octara-picker.workspace = true
+octara-modules = { workspace = true, features = ["picker"] }
 octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-ui-core.workspace = true

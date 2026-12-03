@@ -1,5 +1,5 @@
 use octara::model::native::{NativeSlot, TypedNativeEvent};
-use octara_webview::{NavigationState, WebViewCommand, WebViewEvent};
+use octara_modules::webview::{NavigationState, WebViewCommand, WebViewEvent};
 
 use super::*;
 

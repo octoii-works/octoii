@@ -11,7 +11,7 @@ pub(crate) use viewport::ViewportMemory;
 use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{PopoverState, PopupOptions, popover};
 use octoii_core::catalog::ThreadStatus;
 

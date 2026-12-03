@@ -1,11 +1,11 @@
 //! Owns the only workbench entry points for protected UI.
 
 use octara::{Redacted, SensitiveCx, model::overlay::LayerPolicy, module::ModuleError, prelude::*};
-use octara_biometrics::{
+use octara_kit::icons;
+use octara_kit::{button, icon_button, text_field};
+use octara_modules::biometrics::{
     Authenticate, Authentication, BiometricCapability, GetBiometricCapability,
 };
-use octara_icons as icons;
-use octara_kit::{button, icon_button, text_field};
 use octoii_core::agent::{ApprovalKind, ApprovalRequest};
 use octoii_ui_core::security::SecurityRequest;
 

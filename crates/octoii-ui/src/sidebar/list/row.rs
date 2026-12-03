@@ -4,7 +4,7 @@ use octara::{
     model::input::{GestureEvent, GesturePhase},
     prelude::*,
 };
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{
     headless::{Choice, MenuState, Sortable},
     theme::parts::popup_surface,

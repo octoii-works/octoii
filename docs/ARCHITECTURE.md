@@ -13,7 +13,7 @@ Before cutting over the settlement protocol, drain outstanding peer dispatches a
 | Layer | v4 coordinate | Ownership |
 | --- | --- | --- |
 | Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
-| UI and platform | `octara* 0.1.15` from `crates.io` | Reactive UI, layout, text, GPU-driven `GpuScene`, native drawing, Inspect and platform modules |
+| UI and platform | `octara* 0.3.0` from `crates.io` | Reactive UI, layout, text, GPU-driven `GpuScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |
@@ -117,7 +117,7 @@ Keep Zone A Siphon scopes minimal and normalized—store only irreducible canoni
 - **Typed cross-thread exchanges:** Persist full inbound peer messages and their origin in `ThreadEvent::PeerExchange` for both native and external turns. The timeline displays the bounded excerpt and resolves the peer title and status from `CatalogProjection`. Keep live subagent step progress strictly on the Transient Live Bus (`LiveEvent`) to avoid Siphon write amplification.
 - **Unified interaction algebra:** `ApprovalKind` models four orthogonal variants—`ToolCalls` (single or batch), `Choice` (structured prompt with optional `options`, `multi_select`, and `allow_custom` unifying `thread.ask`, Harness questions, and dirty-worktree choices), `SecretRequest` (first-class `HighSensitivity` label/purpose/consumer/mode for `Octoii Security` and exact biometric prompts), and `Harness`. `octoii-client` aggregates the focused thread's and its active subagents' pending requests into one reactive `ActionDockQueue` and dispatches resolutions directly to the owning thread scope.
 - **Irreducible execution receipts & turn operations:** Persist `model_id`, `duration_ms`, and `thinking_ms` on `LlmResponse`; persist `duration_ms` and bounded `StepFileDiff { path, added, removed, hunks }` (spilling large payloads to `BlobCap`) on `ToolResult`; record `ThreadEvent::ArtifactUpdated` when manifests change; use first-class `MessagePart::Quote`; and expose `ForkThread`, `RetryTurn`, and `rewindable_turns` on `RuntimeOp` / `ThreadProjection`.
-- **Pre-release protocol baseline:** Standardize all Octoii-owned internal domain tags and wire identifiers on `octoii/v1/*` (`octoii/exec/v1`, effect/control/webhook derivation domains) before public launch; upstream engine formats (`octara.scene/2`, `siphon/sync/v1`, `siphon/sync-bulk/v1`, `SIPHMNF3`) track their pinned engine crates.
+- **Pre-release protocol baseline:** Standardize all Octoii-owned internal domain tags and wire identifiers on `octoii/v1/*` (`octoii/exec/v1`, effect/control/webhook derivation domains) before public launch; upstream engine formats (`octara.scene/1`, `siphon/sync/v1`, `siphon/sync-bulk/v1`, `SIPHMNF3`) track their pinned engine crates.
 
 ### Durable advisories
 
@@ -198,7 +198,7 @@ Mount one transcript viewport per window. Render block-keyed Markdown with Octar
 
 Octara `0.1.10` renders through a single `FrameScene` to Metal. Use `octara-markdown::MarkdownComposer` with replaceable block slots for the workbench editor. Pair `octara-kernel` Myers/Bitap for in-view search with authorized Trigram/GCS predicate pushdown in `siphon-db` for persisted corpus search.
 
-Prefer `octara::declarative::ScenePacket` (`octara.scene/2`) for Agent and L0/L1 extension views. The host lowers `view.open` (`kind: "scene"`) to the native presentation path designed for 120 Hz. Use `octara-webview` for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
+Prefer `octara::declarative::ScenePacket` (`octara.scene/1`) for Agent and L0/L1 extension views. The host lowers `view.open` (`kind: "scene"`) to the native presentation path designed for 120 Hz. Use `octara-modules` (`webview`) for real browsing, `preview` and heavy JavaScript charts. See [scene view contracts](TOOLS.md#declarative-scene-views).
 
 Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 

@@ -1,5 +1,5 @@
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{button, icon_button};
 use octoii_ui_views::panel::PanelState;
 

@@ -46,8 +46,8 @@ pub fn keyed_by<K: PartialEq + 'static>(
 #[cfg(test)]
 mod tests {
     use octara::prelude::*;
-    use octara_icons as icons;
     use octara_inspect::HeadlessDriver;
+    use octara_kit::icons;
     use octara_kit::{Command, CommandPaletteState, DialogState};
 
     use super::{

@@ -34,6 +34,7 @@ mod macos {
     };
 
     pub fn run() {
+        octoii_desktop::register_native_gpu_passes();
         let mut args = env::args().skip(1);
         let mode = args.next().unwrap_or_else(|| "dark".into());
         let out_path = PathBuf::from(

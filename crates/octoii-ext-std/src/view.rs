@@ -302,8 +302,8 @@ fn validate_scene(packet: &str) -> Result<()> {
     let nodes = packet
         .get("nodes")
         .and_then(Value::as_array)
-        .filter(|nodes| !nodes.is_empty() && packet["format"] == "octara.scene/2")
-        .ok_or_else(|| Error::invalid("scene requires octara.scene/2 and at least one node"))?;
+        .filter(|nodes| !nodes.is_empty() && packet["format"] == "octara.scene/1")
+        .ok_or_else(|| Error::invalid("scene requires octara.scene/1 and at least one node"))?;
     let mut count = 0;
     let mut pending = nodes.iter().map(|node| (node, 0)).collect::<Vec<_>>();
     while let Some((node, depth)) = pending.pop() {
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn scene_views_accept_static_nodes_and_reject_host_bindings() {
         let mut packet = json!({
-            "format":"octara.scene/2",
+            "format":"octara.scene/1",
             "nodes":[{"content":{"kind":"text","value":"Hello"}}],
         });
         assert!(validate_scene(&packet.to_string()).is_ok());

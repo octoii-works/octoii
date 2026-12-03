@@ -118,7 +118,7 @@ async fn background_completion_marks_a_thread_unread_and_notification_routes_bac
         let runtime = connect(&profile).await;
         let thread = create_thread(&runtime, &model, "Background job", None).await;
         let other = create_thread(&runtime, &model, "Other view", None).await;
-        let notifications = octara_notifications::mock();
+        let notifications = octara_modules::notifications::mock();
         let notification_profile: Arc<str> = "fixture-profile".into();
         let platform = Arc::new(FixturePlatform {
             notification_profile: Some(notification_profile.clone()),

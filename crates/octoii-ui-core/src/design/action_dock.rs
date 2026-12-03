@@ -13,7 +13,7 @@
 //!   masked input, physically separated from routine dialogue.
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 
 use crate::design::{
     gpu::apply_liquid_glass_overlay, motion::interactive_hand, primitives::ActionButton,

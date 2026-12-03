@@ -7,11 +7,9 @@ license.workspace = true
 
 [dependencies]
 octara.workspace = true
-octara-headless.workspace = true
-octara-icons.workspace = true
 octara-kit.workspace = true
 octara-markdown.workspace = true
-octara-webview.workspace = true
+octara-modules = { workspace = true, features = ["webview"] }
 octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-ui-core.workspace = true

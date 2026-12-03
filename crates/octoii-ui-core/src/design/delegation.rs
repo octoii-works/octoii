@@ -13,7 +13,7 @@
 //!   Liquid Glass hover preview for inline `thread://` pills.
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 
 use crate::design::{
     PressHandler,

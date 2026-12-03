@@ -13,7 +13,7 @@ use octara::{
     prelude::*,
     view::Rich,
 };
-use octara_icons as icons;
+use octara_kit::icons;
 
 use crate::design::{
     PressHandler,
@@ -1182,7 +1182,7 @@ impl IntoView for InlineDetails {
     }
 }
 
-/// Inline Generative UI `:::view{id="..."}` container (`octara.scene/2` `ScenePacket`):
+/// Inline Generative UI `:::view{id="..."}` container (`octara.scene/1` `ScenePacket`):
 /// borderless `SurfaceElevated` with whisper Metal top-rim sheen and hover-revealed top-right
 /// pop-out control (zero static arrow chrome at rest).
 pub struct GenerativeViewCard {

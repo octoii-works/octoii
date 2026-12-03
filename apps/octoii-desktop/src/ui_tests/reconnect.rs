@@ -257,12 +257,12 @@ async fn approvals_and_streaming_survive_desktop_reconnect() {
         assert!(ui.has("ask-dock"));
         assert!(!ui.has("triage"));
         let mut attempts = 0;
-        ui.driver.app_mut().runtime_mut().stub_module_call::<octara_biometrics::GetBiometricCapability>(move |_| {
+        ui.driver.app_mut().runtime_mut().stub_module_call::<octara_modules::biometrics::GetBiometricCapability>(move |_| {
             attempts += 1;
             Ok(if attempts == 1 {
-                octara_biometrics::BiometricCapability::Unavailable
+                octara_modules::biometrics::BiometricCapability::Unavailable
             } else {
-                octara_biometrics::BiometricCapability::Available(octara_biometrics::BiometricKind::Fingerprint)
+                octara_modules::biometrics::BiometricCapability::Available(octara_modules::biometrics::BiometricKind::Fingerprint)
             })
         });
         ui.press("ask-allow");
@@ -377,9 +377,9 @@ async fn security_surface_submits_individual_batch_decisions() {
         ui.driver
             .app_mut()
             .runtime_mut()
-            .stub_module_call::<octara_biometrics::GetBiometricCapability>(|_| {
-                Ok(octara_biometrics::BiometricCapability::Available(
-                    octara_biometrics::BiometricKind::Fingerprint,
+            .stub_module_call::<octara_modules::biometrics::GetBiometricCapability>(|_| {
+                Ok(octara_modules::biometrics::BiometricCapability::Available(
+                    octara_modules::biometrics::BiometricKind::Fingerprint,
                 ))
             });
         ui.press(&sidebar_id(&thread));

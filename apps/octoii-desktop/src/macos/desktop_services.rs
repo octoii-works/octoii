@@ -7,12 +7,12 @@ use octara::{
     module::{ModuleError, PermissionStatus},
     prelude::{BuildCx, Chord, Key, Modifiers, WindowId, WriteCx},
 };
-use octara_desktop_shell::{
+use octara_modules::desktop_shell::{
     GetLaunchAtLogin, GlobalHotkeyPressed, RegisterGlobalHotkey, TrayClicked, TrayConfig,
     TrayMenuSelected, UpsertTray,
 };
-use octara_network::NetworkHandle;
-use octara_notifications::{
+use octara_modules::network::NetworkHandle;
+use octara_modules::notifications::{
     DEEP_LINK_DATA_KEY, GetNotificationPermission, LocalNotification, NotificationSound,
     NotificationTapped, RequestNotificationPermission, ScheduleNotification,
 };

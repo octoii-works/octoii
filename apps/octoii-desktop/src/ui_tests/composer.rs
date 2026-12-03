@@ -1,5 +1,5 @@
 use octara::{ClipboardItem, PasteEvent};
-use octara_picker::{PickFiles, PickedFile};
+use octara_modules::picker::{PickFiles, PickedFile};
 use octoii_core::llm::ReasoningEffort;
 
 use super::*;

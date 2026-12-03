@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{disclosure, icon_button, text_field};
 use octoii_core::{
     agent::{MessagePart, QueuedMessage, QueuedMessageId},

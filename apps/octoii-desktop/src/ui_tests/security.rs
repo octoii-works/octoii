@@ -90,25 +90,25 @@ async fn credential_entry_keeps_secret_text_out_of_inspect_captures_and_repros()
         ui.driver
             .app_mut()
             .runtime_mut()
-            .stub_module_call::<octara_biometrics::GetBiometricCapability>(move |_| {
+            .stub_module_call::<octara_modules::biometrics::GetBiometricCapability>(move |_| {
                 attempts += 1;
                 Ok(if attempts == 1 {
-                    octara_biometrics::BiometricCapability::Unavailable
+                    octara_modules::biometrics::BiometricCapability::Unavailable
                 } else {
-                    octara_biometrics::BiometricCapability::Available(
-                        octara_biometrics::BiometricKind::Fingerprint,
+                    octara_modules::biometrics::BiometricCapability::Available(
+                        octara_modules::biometrics::BiometricKind::Fingerprint,
                     )
                 })
             });
         ui.driver
             .app_mut()
             .runtime_mut()
-            .stub_module_call::<octara_biometrics::Authenticate>(|request| {
+            .stub_module_call::<octara_modules::biometrics::Authenticate>(|request| {
                 assert!(matches!(
                     request,
-                    octara_biometrics::Authenticate::Native { .. }
+                    octara_modules::biometrics::Authenticate::Native { .. }
                 ));
-                Ok(octara_biometrics::Authentication::NativeVerified)
+                Ok(octara_modules::biometrics::Authentication::NativeVerified)
             });
         ui.press("credential-save");
         ui.wait_for_node("credential-feedback").await;

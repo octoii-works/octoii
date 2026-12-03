@@ -1,7 +1,7 @@
 //! Domain 2: Interactive Primitives (`Pill`, `IconAction`, `GhostTrigger`, `PillRow`, `ActionButton`).
 
 use octara::{model::style::Shadows, prelude::*};
-use octara_icons::{IconWeight, PhosphorIcon};
+use octara_kit::icons::{IconWeight, PhosphorIcon};
 
 use crate::design::{
     PressHandler,

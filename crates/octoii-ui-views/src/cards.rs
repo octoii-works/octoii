@@ -1,7 +1,7 @@
 //! Inline view blocks, page chips, and quick previews in the conversation.
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{PopoverState, button, popover};
 use octoii_core::view::{
     DurableView, ViewAnchor, ViewEvidence, ViewKind, ViewPayload, ViewRef, ViewTarget,

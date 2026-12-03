@@ -1,7 +1,7 @@
 //! Shared presentation for the native workbench and a terminal backend.
 
 use octara::prelude::*;
-use octara_icons::{self as icons, PhosphorIcon};
+use octara_kit::icons::{self as icons, PhosphorIcon};
 use octoii_core::catalog::WorkspaceColor;
 
 const BORDER_INK: ColorValue = ColorValue::Token(ColorToken::BorderSubtle);

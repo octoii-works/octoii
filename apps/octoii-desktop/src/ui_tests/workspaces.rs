@@ -1,4 +1,4 @@
-use octara_picker::{PickFolder, PickedFolder};
+use octara_modules::picker::{PickFolder, PickedFolder};
 use octoii_core::catalog::{WorkspaceColor, WorkspaceMarker};
 
 use super::*;

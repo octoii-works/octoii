@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 
 use octara::module::ModuleError;
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{
     FormDefinition, FormField, FormState, ListboxState, PopupOptions, button, combobox, form_field,
     form_submit,
     headless::{Choice, ComboboxState, SelectionModel},
     select, text_area, text_field,
 };
-use octara_picker::{PickFolder, PickedFolder};
+use octara_modules::picker::{PickFolder, PickedFolder};
 use octoii_client::{DeviceRequest, PeerTunnelConfig};
 use octoii_core::catalog::{DeviceProfile, WorkspaceColor, WorkspaceMarker};
 use octoii_ui_core::{App, design::workbench::workspace_color};

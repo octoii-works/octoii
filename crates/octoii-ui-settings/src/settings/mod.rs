@@ -7,7 +7,7 @@ pub(crate) mod sections;
 use std::collections::BTreeSet;
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{DialogState, list, list_header, list_item, search_field};
 use octoii_ui_core::{
     App, SettingsPage, SettingsRoute,

@@ -10,7 +10,7 @@ mod workspaces;
 use std::{fmt::Display, hash::Hash};
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{Combobox, Select, choice_row, headless::Choice};
 use octoii_ui_core::design::{menus::style_overlay_panel, primitives::ActionButton};
 

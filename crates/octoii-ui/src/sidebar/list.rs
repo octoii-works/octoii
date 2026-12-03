@@ -7,8 +7,8 @@ use std::{
 };
 
 use octara::{model::input::Key, prelude::*};
-use octara_icons as icons;
 use octara_kit::headless::Sortable;
+use octara_kit::icons;
 use octoii_core::{
     agent::ThreadEvent,
     catalog::{WorkspaceColor, WorkspaceMarker},

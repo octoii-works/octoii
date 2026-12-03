@@ -1,7 +1,7 @@
 //! Shared navigation controls for workbench and Settings pages.
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 
 #[derive(Clone, Copy)]
 pub enum HistoryDirection {

@@ -7,7 +7,7 @@ use octara::{
     model::input::{ContextMenuItem, CopyFormat},
     prelude::*,
 };
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_markdown::{
     CodeBlockStyle, HeadingStyle, InlineCodeStyle, Kind, LinkHandler, LinkPillContent,
     LinkVariantRule, LinkVariantRules, MarkdownRenderer, MarkdownTheme, ParseOptions, RenderBlock,

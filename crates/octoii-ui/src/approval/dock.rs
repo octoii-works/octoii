@@ -2,11 +2,11 @@ use std::{collections::BTreeMap, path::Path, rc::Rc};
 
 use octara::module::ModuleError;
 use octara::prelude::*;
-use octara_biometrics::{
+use octara_kit::icons;
+use octara_kit::{ButtonVariant, button, disclosure, text_area, text_field};
+use octara_modules::biometrics::{
     Authenticate, Authentication, BiometricCapability, GetBiometricCapability,
 };
-use octara_icons as icons;
-use octara_kit::{ButtonVariant, button, disclosure, text_area, text_field};
 use octoii_client::{Error, ipc::ApprovalPresenceError};
 use octoii_core::agent::{
     ApprovalDecision, ApprovalIntent, ApprovalKind, ApprovalOutcome, ApprovalRequest,

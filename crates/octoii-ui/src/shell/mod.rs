@@ -5,8 +5,8 @@ mod actions;
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_icons as icons;
 use octara_kit::headless::{Resizable, SwipeDirection, Swipeable};
+use octara_kit::icons;
 use octoii_client::RuntimeHandle;
 
 use crate::design::{

@@ -1,10 +1,10 @@
 use std::{cmp::Reverse, future::Future, sync::Arc};
 
 use octara::{module::ModuleError, prelude::*};
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{PopupOptions, chip, file_dropzone, popover};
 use octara_markdown::{Completion, MarkdownComposer};
-use octara_picker::{PickFiles, PickedFile};
+use octara_modules::picker::{PickFiles, PickedFile};
 use octoii_client::{RuntimeHandle, workspace::ATTACHMENT_LIMIT};
 use octoii_core::{
     catalog::ThreadStatus,

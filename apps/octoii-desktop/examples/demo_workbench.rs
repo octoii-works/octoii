@@ -25,7 +25,7 @@ mod macos {
 
     use bytes::Bytes;
     use futures_util::future::BoxFuture;
-    use octara_secure_store::{MacOsKeychain, module_with_macos_keychain};
+    use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
     use octoii_ai::{
         drivers,
         models::{Host, Models, Provider},
@@ -579,15 +579,16 @@ mod macos {
             )
         });
 
+        octoii_desktop::register_native_gpu_passes();
         let application = octoii_ui::app(runtime.clone(), Arc::new(DemoPlatform))
-            .with_module(octara_biometrics::module())
-            .with_module(octara_desktop_shell::module())
-            .with_module(octara_haptics::module())
-            .with_module(octara_network::module())
-            .with_module(octara_notifications::module())
-            .with_module(octara_picker::module())
+            .with_module(octara_modules::biometrics::module())
+            .with_module(octara_modules::desktop_shell::module())
+            .with_module(octara_modules::haptics::module())
+            .with_module(octara_modules::network::module())
+            .with_module(octara_modules::notifications::module())
+            .with_module(octara_modules::picker::module())
             .with_module(module_with_macos_keychain(MacOsKeychain::default()))
-            .with_module(octara_webview::module());
+            .with_module(octara_modules::webview::module());
 
         let result = if let Some(target_msgs) = bench_messages {
             let application = application.startup(|app| {

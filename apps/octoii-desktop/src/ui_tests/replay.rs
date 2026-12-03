@@ -15,7 +15,7 @@ fn definition(runtime: &RuntimeHandle) -> AppDefinition {
     fixture_app(
         runtime.clone(),
         Arc::new(FixturePlatform::default()),
-        octara_notifications::mock(),
+        octara_modules::notifications::mock(),
     )
 }
 

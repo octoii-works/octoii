@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use octara::prelude::*;
 use octara::runtime::task::WorkPriority;
 #[cfg(test)]
-use octara_headless::Sortable;
-use octara_icons as icons;
+use octara_kit::headless::Sortable;
+use octara_kit::icons;
 use octoii_client::{reactive::ThreadProjection, workspace::DiffScope};
 use octoii_core::view::{DurableView, ViewAnchor, ViewTarget};
 use octoii_ui_core::{

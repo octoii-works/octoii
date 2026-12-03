@@ -7,13 +7,13 @@ mod debug {
     };
 
     use octara::{App, CaptureSource, CycleReceipt, WindowRuntime, prelude::WindowId};
-    use octara_devtools::DevtoolsExt;
     use octara_host_native::{
         ShellError, ShellFrames, ShellHook, ShellTraceEvent, ShellTraceStartup,
     };
     use octara_inspect::{
         AgentRequest, InspectHost, Inspector, protocol::Capture, transport::unix::UnixTransport,
     };
+    use octara_kit::devtools::DevtoolsExt;
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         env::var_os("OCTOII_DATA_DIR").ok_or("set OCTOII_DATA_DIR to a development profile")?;

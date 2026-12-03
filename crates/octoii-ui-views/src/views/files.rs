@@ -3,7 +3,7 @@
 use std::{ops::Range, sync::Arc};
 
 use octara::{prelude::*, view::Rich};
-use octara_icons as icons;
+use octara_kit::icons;
 use octoii_core::view::{ViewAnchor, ViewKind};
 use octoii_ui_core::{
     App,

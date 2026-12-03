@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{PopupOptions, popover};
 use octoii_client::workspace::DiffScope;
 use octoii_core::{llm::ReasoningEffort, permissions::Mode};

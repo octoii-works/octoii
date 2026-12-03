@@ -7,11 +7,9 @@ license.workspace = true
 
 [dependencies]
 octara.workspace = true
-octara-biometrics.workspace = true
-octara-icons.workspace = true
 octara-kit.workspace = true
 octara-markdown.workspace = true
-octara-picker.workspace = true
+octara-modules = { workspace = true, features = ["biometrics", "picker"] }
 octoii-core.workspace = true
 octoii-client.workspace = true
 octoii-ui-core.workspace = true

@@ -20,7 +20,7 @@ use std::{
 };
 
 use octara::{prelude::*, runtime::ScopedState};
-use octara_headless::action::interactive;
+use octara_kit::headless::action::interactive;
 use octara_kit::{button, theme::parts::focus_outline};
 use octara_markdown::{MarkdownConfig, markdown_with};
 use octoii_client::{RuntimeHandle, workspace::WorkspaceDiff};

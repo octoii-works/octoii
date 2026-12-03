@@ -121,16 +121,17 @@ impl octoii_ui::PlatformBridge for FixturePlatform {
 fn fixture_app(
     runtime: RuntimeHandle,
     platform: Arc<dyn octoii_ui::PlatformBridge>,
-    notifications: octara_notifications::MockNotifications,
+    notifications: octara_modules::notifications::MockNotifications,
 ) -> octara::AppDefinition {
+    crate::macos::gpu_passes::register();
     octoii_ui::app(runtime, platform)
-        .with_module(octara_biometrics::mock())
-        .with_module(octara_desktop_shell::mock())
-        .with_module(octara_haptics::mock())
-        .with_module(octara_network::mock())
+        .with_module(octara_modules::biometrics::mock())
+        .with_module(octara_modules::desktop_shell::mock())
+        .with_module(octara_modules::haptics::mock())
+        .with_module(octara_modules::network::mock())
         .with_module(notifications)
-        .with_module(octara_picker::mock())
-        .with_module(octara_webview::mock())
+        .with_module(octara_modules::picker::mock())
+        .with_module(octara_modules::webview::mock())
 }
 
 struct Ui {
@@ -172,18 +173,31 @@ impl Ui {
         size: Size,
         platform: Arc<dyn octoii_ui::PlatformBridge>,
     ) -> Self {
-        Self::launch_with_notifications(runtime, size, platform, octara_notifications::mock())
+        Self::launch_with_notifications(
+            runtime,
+            size,
+            platform,
+            octara_modules::notifications::mock(),
+        )
     }
 
     fn launch_with_notifications(
         runtime: RuntimeHandle,
         size: Size,
         platform: Arc<dyn octoii_ui::PlatformBridge>,
-        notifications: octara_notifications::MockNotifications,
+        notifications: octara_modules::notifications::MockNotifications,
     ) -> Self {
+        let context = octara_render_metal::GpuContext::system_default_frame()
+            .expect("open direct Metal context");
+        let capture = std::rc::Rc::new(std::cell::RefCell::new(
+            octara_render_metal::MetalFrameSession::new(context)
+                .expect("create offscreen Metal capture session"),
+        ));
         let mut driver = HeadlessDriver::default().with_capture(
-            octara_inspect::driver::PaintedCapture::new(|scene, width, height, scale, time_s| {
-                octara_render_metal::capture_picture(scene, width, height, scale, time_s)
+            octara_inspect::driver::PaintedCapture::new(move |frame, assets| {
+                capture
+                    .borrow_mut()
+                    .capture(frame, assets)
                     .map_err(|error| error.to_string())
             }),
         );

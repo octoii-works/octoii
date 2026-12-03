@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use octara::{model::style::Shadows, prelude::*};
-use octara_icons::PhosphorIcon;
+use octara_kit::icons::PhosphorIcon;
 use octara_kit::{DialogState, alert_dialog, empty_state, kbd, tooltip};
 
 use crate::design::{

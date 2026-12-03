@@ -6,7 +6,7 @@ mod source;
 use std::{collections::HashMap, fmt, sync::Arc};
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{
     DialogState, PopoverState, PopupOptions, button, dialog, headless::DisclosureState, popover,
     text_field,

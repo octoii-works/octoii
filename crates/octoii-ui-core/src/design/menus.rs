@@ -6,7 +6,7 @@ use octara::{
     model::{input::ContextMenuItem, style::Shadows},
     prelude::*,
 };
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{
     CommandPaletteState, DialogState, PopoverState, PopupOptions, command_palette, dialog,
     headless::{Choice, MenuState, SelectionModel},

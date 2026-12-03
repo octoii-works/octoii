@@ -3,7 +3,7 @@ mod draft;
 use std::future::Future;
 
 use octara::prelude::*;
-use octara_desktop_shell::{GetLaunchAtLogin, SetLaunchAtLogin};
+use octara_modules::desktop_shell::{GetLaunchAtLogin, SetLaunchAtLogin};
 use octoii_client::TurnOutcome;
 use octoii_core::{agent::AgentPhase, llm::ReasoningEffort, permissions::Mode};
 

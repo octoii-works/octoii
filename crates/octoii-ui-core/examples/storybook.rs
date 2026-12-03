@@ -14,8 +14,8 @@ use std::{
 };
 
 use octara::{model::capture::CaptureSource, prelude::*};
-use octara_icons as icons;
 use octara_inspect::{AgentCommand, AgentRequest, driver::HeadlessDriver};
+use octara_kit::icons;
 use octoii_ui_core::{
     design::{
         feedback::{FeedbackTone, InlineBanner, QuietEmptyState, ToastBanner, keycap},
@@ -94,6 +94,23 @@ fn render_board(
 
     let app = AppDefinition::new().window(WindowDefinition::new(window, build));
     let mut driver = HeadlessDriver::default();
+    #[cfg(target_os = "macos")]
+    {
+        let context = octara_render_metal::GpuContext::system_default_frame()
+            .expect("open the direct Metal context");
+        let capture = std::rc::Rc::new(std::cell::RefCell::new(
+            octara_render_metal::MetalFrameSession::new(context)
+                .expect("create offscreen Metal capture"),
+        ));
+        driver = driver.with_capture(octara_inspect::driver::PaintedCapture::new(
+            move |frame, assets| {
+                capture
+                    .borrow_mut()
+                    .capture(frame, assets)
+                    .map_err(|error| error.to_string())
+            },
+        ));
+    }
     let win = driver.launch(app).expect("launch headless storybook")[0];
 
     let settled = driver.app().runtime().now() + Duration::from_millis(200);

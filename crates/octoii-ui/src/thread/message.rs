@@ -5,8 +5,8 @@ use std::sync::Arc;
 use octoii_ui_core::{MessagePreview, live::ThreadLiveHub};
 
 use octara::prelude::*;
-use octara_icons as icons;
 use octara_kit::chip;
+use octara_kit::icons;
 use octara_markdown::{DocumentStore, ParseOptions, markdown, markdown_block};
 use octoii_core::{
     agent::{AgentPhase, MessagePart, PeerExchangeDirection, ThreadEvent},

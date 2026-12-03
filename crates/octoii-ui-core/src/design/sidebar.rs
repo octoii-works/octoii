@@ -11,7 +11,7 @@ use octara::{
     model::theme::{linear_color_stop, linear_gradient},
     prelude::*,
 };
-use octara_icons as icons;
+use octara_kit::icons;
 
 use crate::design::{
     PressHandler,

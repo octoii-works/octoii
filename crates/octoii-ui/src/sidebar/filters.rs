@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octoii_core::catalog::WorkspaceColor;
 
 use crate::{

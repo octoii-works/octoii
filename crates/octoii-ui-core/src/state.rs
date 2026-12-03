@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use octara::prelude::*;
-use octara_picker::PickedFile;
+use octara_modules::picker::PickedFile;
 use octoii_client::{
     DeviceId, ModelInfo, RuntimeHandle,
     workspace::{DiffScope, WorkspaceDiff},

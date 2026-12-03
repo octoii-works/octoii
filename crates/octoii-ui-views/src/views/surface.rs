@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{
     data_table,
     headless::{

@@ -1,6 +1,6 @@
 //! The settings shown by the workbench and the terms that locate them.
 
-use octara_icons as icons;
+use octara_kit::icons;
 use octoii_ui_core::SettingsPage;
 
 pub(super) fn spec(page: SettingsPage) -> &'static SectionSpec {

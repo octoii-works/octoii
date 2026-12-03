@@ -1,7 +1,7 @@
 //! Domain 3 (Forms): `ToggleSwitch`, `SegmentedPill`, `FramelessInput`, `InlineStepper`, `FormRow`, `FormSection`.
 
 use octara::{model::style::Shadows, prelude::*};
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::{headless::Choice, segmented, switch};
 
 use crate::design::{

@@ -6,7 +6,7 @@ mod list;
 use std::collections::{BTreeMap, BTreeSet};
 
 use octara::prelude::*;
-use octara_icons as icons;
+use octara_kit::icons;
 use octara_kit::search_field;
 use octoii_core::catalog::ThreadSummary;
 use serde::{Deserialize, Serialize};

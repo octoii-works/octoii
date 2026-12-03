@@ -18,6 +18,7 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    octoii_desktop::register_native_gpu_passes();
     macos::run();
 }
 
@@ -335,7 +336,7 @@ mod macos {
                                         .text_weight(600)
                                         .text_color(ColorToken::Text),
                                 )
-                                .child(mono_meta("octara.scene/2 · 2,400 frames · 0 empty")),
+                                .child(mono_meta("octara.scene/1 · 2,400 frames · 0 empty")),
                         )
                         .child(
                             row()

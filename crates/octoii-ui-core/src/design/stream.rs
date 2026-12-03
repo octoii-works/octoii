@@ -1,7 +1,7 @@
 //! Domain 6 (Content & Stream): `CardDeckIcon`, `LinearEntry`, `HoverActionSlot`, `DiffStat`, `MonoMeta`.
 
 use octara::prelude::*;
-use octara_icons::{self as icons, IconWeight, PhosphorIcon};
+use octara_kit::icons::{self as icons, IconWeight, PhosphorIcon};
 
 use crate::design::{
     PressHandler, ViewBuilder,

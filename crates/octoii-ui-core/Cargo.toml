@@ -7,11 +7,9 @@ license.workspace = true
 
 [dependencies]
 octara.workspace = true
-octara-desktop-shell.workspace = true
-octara-icons.workspace = true
 octara-kit.workspace = true
 octara-markdown.workspace = true
-octara-picker.workspace = true
+octara-modules = { workspace = true, features = ["desktop-shell", "picker"] }
 octoii-client.workspace = true
 octoii-core.workspace = true
 serde.workspace = true
@@ -21,6 +19,9 @@ tokio.workspace = true
 
 [dev-dependencies]
 octara-inspect.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+octara-render-metal.workspace = true
 
 [lints]
 workspace = true
