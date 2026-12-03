@@ -38,6 +38,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "libc"] }
 octara-devtools.workspace = true
 octara-inspect.workspace = true
+octara-render-metal.workspace = true
 octoii-ai.workspace = true
 octoii-core.workspace = true
 octoii-daemon = { workspace = true, features = ["test-support"] }

@@ -102,7 +102,7 @@ mod debug {
             _source: CaptureSource,
             _now: Duration,
         ) -> Result<Capture, String> {
-            Err("use OCTARA_CAPTURE for GPU offscreen capture on Octara 0.1.13".into())
+            Err("use OCTARA_CAPTURE for GPU offscreen capture on Octara 0.1.15".into())
         }
     }
 }

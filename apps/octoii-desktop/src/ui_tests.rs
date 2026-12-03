@@ -181,7 +181,12 @@ impl Ui {
         platform: Arc<dyn octoii_ui::PlatformBridge>,
         notifications: octara_notifications::MockNotifications,
     ) -> Self {
-        let mut driver = HeadlessDriver::default();
+        let mut driver = HeadlessDriver::default().with_capture(
+            octara_inspect::driver::PaintedCapture::new(|scene, width, height, scale, time_s| {
+                octara_render_metal::capture_picture(scene, width, height, scale, time_s)
+                    .map_err(|error| error.to_string())
+            }),
+        );
         let app = fixture_app(runtime, platform, notifications);
         let windows = app
             .launch_with_window_options(driver.app_mut(), None, |options| {

@@ -86,7 +86,7 @@ mod tests {
         let vibrant = window_options(&settings);
         assert_eq!(
             vibrant.presentation.material,
-            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
     }
 }

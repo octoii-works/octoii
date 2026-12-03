@@ -280,7 +280,7 @@ mod macos {
                 "- [x] `python3 tools/check_layers.py` passes cleanly\n",
                 "- [x] `cargo clippy --workspace --all-targets -- -D warnings` is 0-warning green\n",
                 "- [x] 115/115 UI & Desktop tests pass, including pixel-identical `workbench.octara-repro` replay\n",
-                "- [x] Real macOS `UnderWindowBackground` vibrancy shines through the transparent Sidebar\n\n",
+                "- [x] Real macOS `Sidebar` vibrancy shines through the transparent Sidebar\n\n",
                 ":::callout{tone=\"tip\" title=\"Zero-copy native hot path\"}\n",
                 "Local desktop and mobile reads bypass JSON-RPC entirely and stream Siphon frames straight into Octara's virtualized viewport.\n",
                 ":::\n\n",

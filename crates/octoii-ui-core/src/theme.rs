@@ -70,7 +70,7 @@ impl InterfaceStyle {
 
     pub const fn window_material(self) -> WindowMaterial {
         match self {
-            Self::Glass => WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground),
+            Self::Glass => WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar),
             Self::Classic => WindowMaterial::Opaque,
         }
     }
@@ -584,7 +584,7 @@ mod tests {
             assert_eq!(defaults.interface_style, InterfaceStyle::Glass);
             assert_eq!(
                 defaults.interface_style.window_material(),
-                WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+                WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
             );
         } else {
             assert_eq!(defaults.interface_style, InterfaceStyle::Classic);
@@ -595,7 +595,7 @@ mod tests {
         }
         assert_eq!(
             InterfaceStyle::Glass.window_material(),
-            WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
+            WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar)
         );
         assert_eq!(
             InterfaceStyle::Classic.window_material(),
