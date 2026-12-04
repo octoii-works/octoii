@@ -47,9 +47,15 @@
   1. **子进程存活**：上层 daemon 重启或崩溃期间，只要 `octoii-term-holder` 存活，受管子进程 PID 与运行态保持存活；**若 holder 自身崩溃，上层必须独立识别并记录 `Lost` / `Unknown`**。
   2. **字节流连续**：holder 为每个终端维护单调 `raw_offset: u64` 与最近 **`1 MiB` 原始字节尾环**；daemon 重连时，若断连期间总输出未超过尾环上限，可无损补齐字节；若超出尾环上限，**显式返回 `ReplayGap { missed_from, resumed_at }`**，绝不假装连续。此外，macOS 的 `release_pty_exit` 在强制退出时本质上通过 `tcflush(TCOFLUSH)` **显式丢弃未排空输出**以防 XNU 死锁，此时尾部输出不保证完整。
   3. **VT 画面连续**：仅有可见单元格与偏移量不足以重建处于转义序列中间态的 VT；画面连续恢复必须以**完整 VT 解析器 checkpoint + 连续字节区间**为准，一旦出现 `ReplayGap` 或解析器状态缺失，返回 `ScreenGap` 并仅在权威引擎仍保有完整状态时提供重新快照。
-- **单接管者热升级（Draining 模式）**：
+- **协议兼容原位认领与单接管者热升级（Draining 模式）**：
   - 每个 holder 实例带唯一单调 **`holder_gen: u64`** 与版本化 socket 路径；
-  - 热升级通过唯一锁文件选举**单一接管者（Single Takeover Coordinator）**，避免并发拉起双新 holder；旧 holder 收到 `EnterDrain` 后拒绝新 `spawn`，保持旧 socket 稳定路由直至其托管终端全部退出后自动销毁清理。
+  - **协议兼容优先原位认领**：`octoii-term/holder/v1` 冻结极简核心原语（`spawn / write / resize / signal / replay / drain / health`），只要握手时的 `holder_protocol_version` 兼容，上层 daemon 升级或重启**直接凭 `HolderAuthToken` 原位重连老 holder 认领，不触发 `Draining`**；
+  - 仅在需要升级不兼容协议大版本或显式替换 holder 实例时，通过唯一锁文件选举**单一接管者（Single Takeover Coordinator）**，避免并发拉起双新 holder；旧 holder 收到 `EnterDrain` 后拒绝新 `spawn`，保持旧 socket 稳定路由直至其托管终端全部退出后自动销毁清理。
+- **自带零存在感保活、单二进制多入口与轻量自检**：
+  - **脱离子树与防僵尸 socket**：holder 启动时自带脱离逻辑（`setsid()` + 重定向 stdio 至 `/dev/null` + 忽略 `SIGHUP`/`SIGPIPE`），确保上层 daemon 崩溃或重启不连坐 holder（不依赖外部 `launchd`/`systemd` 对 holder 做无脑 `KeepAlive`；Linux `systemd --user` 托管上层 daemon 时须配 `KillMode=process` 避免 cgroup 连坐）；连接探测采用 `flock` 锁文件 + `connect()` 实探，自动清理异常断电残留的死 socket；
+  - **空载静默退场**：当托管 PTY 归零且无活跃控制连接超过可配置宽限期（默认 `60s`）时，holder 自动优雅退出并清理 socket，空载零内存占用，下次 `spawn` 由 `connect_or_spawn_holder` 毫秒级透明拉起；
+  - **单二进制多入口**：`octoii-term` 既独立交付 `octoii-term-holder` 可执行文件，也导出库入口 **`run_holder_main(...)`**，支持宿主（如 `octoii-daemon __term-holder`）通过 `current_exe()` 单二进制内嵌拉起，彻底消除打包签名、权限组与外部二进制路径/版本漂移；
+  - **只读健康自检**：提供轻量 `Health / Stats` 帧（当前托管 PTY 数、各 PTY 尾环水位、`control_epoch`、`holder_gen`、运行时长），供上层 `doctor` 与诊断视图零侵入观测。
 - **Unix / Windows 内核防护、原子 `pre_exec` 与诚实进程组终止边界**：
   - **安全 PTY 开盘**：macOS 用 `TIOCPTYGNAME` + `O_NOCTTY | O_CLOEXEC | O_NOFOLLOW`，Linux 用 `TIOCGPTPEER`，杜绝 `ptsname` 竞争与符号链接攻击。
   - **fork 后全量 `CLOEXEC` 清理**：macOS 经 `PROC_PIDLISTFDS`、Linux 经 `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` 清理父进程继承 FD（含 holder 控制密钥与 UDS）。
@@ -127,10 +133,13 @@ pub struct ScreenSnapshot {
 ## 6. 核心公共 Rust API 概览（`octoii-term` Crate）
 
 ```rust
+/// 导出给独立 `octoii-term-holder` 二进制或宿主内嵌子命令（如 `octoii-daemon __term-holder`）共用的 holder 入口
+pub fn run_holder_main(config: HolderLaunchConfig) -> Result<(), TermError>;
+
 pub struct TermManager { /* 持有 holder 能力密钥 + 管理所有权威 TermState */ }
 
 impl TermManager {
-    /// 启动或重连受能力令牌保护的 holder（单接管者热升级安全）
+    /// 启动或重连受能力令牌保护的 holder（协议兼容优先原位认领；需替换时走单接管者热升级）
     pub async fn connect_or_spawn_holder(
         socket: PathBuf,
         auth_token: HolderAuthToken,
@@ -139,6 +148,7 @@ impl TermManager {
     pub async fn spawn(&self, spec: TermSpawnSpec) -> Result<TermId, TermError>;
     pub async fn list(&self) -> Vec<TermSummary>;
     pub async fn get(&self, id: TermId) -> Option<TermHandle>;
+    pub async fn holder_stats(&self) -> Result<HolderStats, TermError>;
 }
 
 impl TermHandle {
