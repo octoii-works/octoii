@@ -35,14 +35,13 @@ use crate::{Result, approval_presence::ApprovalPresence, codemode::CodemodeToken
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) struct IpcServer {
+pub(crate) struct LocalListener {
     listener: UnixListener,
     socket: SocketFile,
 }
 
-impl IpcServer {
-    pub(crate) async fn bind(directory: &Path) -> io::Result<Self> {
-        let path = directory.join(SOCKET_NAME);
+impl LocalListener {
+    pub(crate) async fn bind(path: PathBuf) -> io::Result<Self> {
         let uid = geteuid().as_raw();
         remove_stale_socket(&path, uid).await?;
         let listener = UnixListener::bind(&path)?;
@@ -52,6 +51,26 @@ impl IpcServer {
         };
         fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
         Ok(Self { listener, socket })
+    }
+
+    pub(crate) async fn accept(&self) -> io::Result<UnixStream> {
+        loop {
+            let (stream, _) = self.listener.accept().await?;
+            match verify_peer(&stream, self.socket.identity.uid) {
+                Ok(()) => return Ok(stream),
+                Err(error) => tracing::debug!(%error, "rejected IPC peer"),
+            }
+        }
+    }
+}
+
+pub(crate) struct IpcServer(LocalListener);
+
+impl IpcServer {
+    pub(crate) async fn bind(directory: &Path) -> io::Result<Self> {
+        Ok(Self(
+            LocalListener::bind(directory.join(SOCKET_NAME)).await?,
+        ))
     }
 
     pub(crate) async fn serve(
@@ -67,15 +86,11 @@ impl IpcServer {
         let result = loop {
             tokio::select! {
                 _ = shutdown.changed() => break Ok(()),
-                accepted = self.listener.accept() => {
-                    let (stream, _) = match accepted {
+                accepted = self.0.accept() => {
+                    let stream = match accepted {
                         Ok(accepted) => accepted,
                         Err(error) => break Err(error),
                     };
-                    if let Err(error) = verify_peer(&stream, self.socket.identity.uid) {
-                        tracing::debug!(%error, "rejected IPC peer");
-                        continue;
-                    }
                     peers.spawn_local(connection(
                         stream,
                         Rc::clone(&node),

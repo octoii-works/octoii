@@ -1,0 +1,236 @@
+//! Authenticated client contract for the resident Agent-OS process service.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use octoii_core::proc_kernel::{GateError, ProcToken, Syscall, SyscallReply, TerminalFrame};
+use octoii_storage::StoreError;
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixStream;
+use tokio::time::timeout;
+
+use crate::ipc::{read_frame, write_frame};
+use crate::profile::{load_host_secret, persist_host_secret};
+
+pub const SOCKET_NAME: &str = "proc.sock";
+pub const PROTOCOL_VERSION: u32 = 1;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialKey {
+    Host,
+    Holder(u64),
+}
+
+impl CredentialKey {
+    fn filename(self) -> String {
+        match self {
+            Self::Host => "proc-host.v1".into(),
+            Self::Holder(generation) => format!("term-holder.{generation}.v1"),
+        }
+    }
+}
+
+/// The profile's host-installed credential store opens this private record.
+pub fn load_credential(directory: &Path, key: CredentialKey) -> io::Result<[u8; 32]> {
+    load_host_secret(directory, &key.filename())?
+        .try_into()
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Agent-OS credential length",
+            )
+        })
+}
+
+/// Publishes a profile reference atomically. The installed store keeps the secret.
+pub fn persist_credential(
+    directory: &Path,
+    key: CredentialKey,
+    material: &[u8; 32],
+) -> io::Result<()> {
+    persist_host_secret(directory, &key.filename(), material)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum ProcCredential {
+    Host([u8; 32]),
+    Proc(#[serde(with = "proc_bearer")] ProcToken),
+}
+
+mod proc_bearer {
+    use octoii_core::proc_kernel::ProcToken;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        token: &ProcToken,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        token.with_secret(|bytes| bytes.serialize(serializer))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ProcToken, D::Error> {
+        <[u8; 32]>::deserialize(deserializer).map(ProcToken::from_bytes)
+    }
+}
+
+impl fmt::Debug for ProcCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(_) => f.write_str("Host([REDACTED])"),
+            Self::Proc(_) => f.write_str("Proc([REDACTED])"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Request {
+    pub protocol_version: u32,
+    pub credential: ProcCredential,
+    pub syscall: Syscall,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Frame {
+    Reply(Box<Result<SyscallReply, ProcRpcError>>),
+    Terminal(TerminalFrame),
+}
+
+impl Frame {
+    pub fn reply(result: Result<SyscallReply, ProcRpcError>) -> Self {
+        Self::Reply(Box::new(result))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum ProcRpcError {
+    #[error("Agent-OS authentication failed")]
+    Unauthorized,
+    #[error("Agent-OS protocol version is unsupported")]
+    UnsupportedProtocol,
+    #[error(transparent)]
+    Gate(#[from] GateError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("{message}")]
+    Host { message: String },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProcClientError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Remote(Box<ProcRpcError>),
+    #[error("unexpected response from the Agent-OS daemon")]
+    InvalidReply,
+    #[error("timed out opening the Agent-OS daemon connection")]
+    Timeout,
+}
+
+#[derive(Clone)]
+pub struct ProcClient {
+    socket: PathBuf,
+    credential: ProcCredential,
+}
+
+impl ProcClient {
+    pub fn new(socket: PathBuf, credential: ProcCredential) -> Self {
+        Self { socket, credential }
+    }
+
+    pub async fn call(&self, syscall: Syscall) -> Result<SyscallReply, ProcClientError> {
+        let (reply, _) = self.subscribe(syscall).await?;
+        Ok(reply)
+    }
+
+    /// Starts the reply stream on the same authorized attachment connection.
+    /// Commands such as `Wait` define their own duration after admission.
+    pub async fn subscribe(
+        &self,
+        syscall: Syscall,
+    ) -> Result<(SyscallReply, ProcFrames), ProcClientError> {
+        let initial = async {
+            let mut stream = UnixStream::connect(&self.socket).await?;
+            write_frame(
+                &mut stream,
+                &Request {
+                    protocol_version: PROTOCOL_VERSION,
+                    credential: self.credential.clone(),
+                    syscall,
+                },
+            )
+            .await?;
+            Ok::<_, io::Error>(stream)
+        };
+        let mut stream = timeout(CONNECT_TIMEOUT, initial)
+            .await
+            .map_err(|_| ProcClientError::Timeout)??;
+        match read_frame(&mut stream).await? {
+            Frame::Reply(reply) => match *reply {
+                Ok(reply) => Ok((reply, ProcFrames { stream })),
+                Err(error) => Err(ProcClientError::Remote(Box::new(error))),
+            },
+            Frame::Terminal(_) => Err(ProcClientError::InvalidReply),
+        }
+    }
+}
+
+pub struct ProcFrames {
+    stream: UnixStream,
+}
+
+impl ProcFrames {
+    pub async fn next_frame(&mut self) -> Result<Option<TerminalFrame>, ProcClientError> {
+        match read_frame::<Frame>(&mut self.stream).await {
+            Ok(Frame::Terminal(frame)) => Ok(Some(frame)),
+            Ok(Frame::Reply(reply)) => match *reply {
+                Err(error) => Err(ProcClientError::Remote(Box::new(error))),
+                Ok(_) => Err(ProcClientError::InvalidReply),
+            },
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_storage::FenceState;
+
+    #[test]
+    fn credential_diagnostics_are_redacted_and_store_errors_stay_structured() {
+        let host = ProcCredential::Host([0x7f; 32]);
+        assert_eq!(format!("{host:?}"), "Host([REDACTED])");
+        let scoped = ProcCredential::Proc(ProcToken::from_bytes([0x62; 32]));
+        assert_eq!(format!("{scoped:?}"), "Proc([REDACTED])");
+        let encoded = postcard::to_allocvec(&scoped).unwrap();
+        let decoded: ProcCredential = postcard::from_bytes(&encoded).unwrap();
+        assert!(
+            matches!(decoded, ProcCredential::Proc(token) if token == ProcToken::from_bytes([0x62;32]))
+        );
+        let source = Frame::reply(Err(ProcRpcError::Store(StoreError::EpochFenced(
+            FenceState::NoLease {
+                observed_epoch: Some(42),
+            },
+        ))));
+        let encoded = postcard::to_allocvec(&source).unwrap();
+        let decoded: Frame = postcard::from_bytes(&encoded).unwrap();
+        let Frame::Reply(decoded) = decoded else {
+            panic!("expected protocol reply")
+        };
+        assert!(matches!(
+            *decoded,
+            Err(ProcRpcError::Store(StoreError::EpochFenced(
+                FenceState::NoLease {
+                    observed_epoch: Some(42)
+                }
+            )))
+        ));
+    }
+}

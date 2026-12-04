@@ -7,6 +7,10 @@ mod harness;
 mod host;
 mod ipc;
 mod observer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod proc_os;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use proc_os::run_term_holder_entry;
 mod remote_exec;
 mod sandbox;
 mod service;

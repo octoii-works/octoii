@@ -26,6 +26,8 @@ use crate::{Error, Result};
 
 mod keys;
 pub use keys::{ProfileRootStore, install_profile_root_store, persist_profile_key};
+#[cfg(unix)]
+pub(crate) use keys::{load_host_secret, persist_host_secret};
 
 pub const IDENTITY_FILE: &str = "identity";
 pub const AUTHORITY_FILE: &str = "authority";

@@ -13,6 +13,7 @@ pub mod index;
 pub mod llm;
 pub mod memory;
 pub mod permissions;
+pub mod proc_kernel;
 pub mod routing;
 pub mod schema;
 pub mod secrets;

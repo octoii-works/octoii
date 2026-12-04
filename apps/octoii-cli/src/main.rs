@@ -6,6 +6,8 @@ mod devices;
 mod exec;
 mod init;
 mod mcp;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod proc_os;
 #[cfg(target_os = "macos")]
 mod profile_keychain;
 mod secrets;
@@ -26,6 +28,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
 #[command(version, about = "Local-first personal assistant")]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "linux"),
+    command(after_help = "Run octoii --skill for the Agent-OS command guide.")
+)]
 struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     data_dir: Option<PathBuf>,
@@ -68,27 +74,60 @@ enum Command {
     Sync(sync::Sync),
     /// Run the local daemon or manage its resident service.
     Daemon(daemon::DaemonArgs),
+    /// Run and inspect Agent-OS processes.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Proc(proc_os::ProcArgs),
+    /// Create and inspect Agent-OS sessions.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Session(proc_os::SessionArgs),
+    /// Read the Display Server command guide.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Ui(proc_os::UiArgs),
+}
+
+fn main() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let Some(first) = args.next() {
+            if first == "__term-holder" {
+                if let Err(error) = octoii_daemon::run_term_holder_entry(args) {
+                    exit_with_error(error);
+                }
+                return;
+            }
+            if first == "--skill" && args.next().is_none() {
+                proc_os::print_skill();
+                return;
+            }
+        }
+    }
+    if let Err(error) = run_cli() {
+        exit_with_error(error);
+    }
+}
+
+fn exit_with_error(error: impl std::fmt::Display) -> ! {
+    eprintln!("{error}");
+    std::process::exit(1);
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn run_cli() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
         .init();
-    let result = async {
-        #[cfg(target_os = "macos")]
-        profile_keychain::install()?;
-        run(Cli::parse()).await
-    }
-    .await;
-    if let Err(error) = result {
-        eprintln!("{error}");
-        std::process::exit(1);
-    }
+    #[cfg(target_os = "macos")]
+    profile_keychain::install()?;
+    run(Cli::parse()).await
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Command::Ui(args) = cli.command {
+        return args.run();
+    }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
         Command::Init => init::run(&directory).await,
@@ -114,6 +153,12 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Devices(args) => args.run(&directory).await,
         Command::Sync(args) => args.run(&directory).await,
         Command::Daemon(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Proc(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Session(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Ui(_) => unreachable!("Display Server guide handled before loading the profile"),
     }
 }
 

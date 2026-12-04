@@ -283,8 +283,15 @@ impl Daemon {
         let tunnel = tunnel.bind(self.profile()).await?;
         let (stop, stopping) = watch::channel(());
         let (sync_updates, synced) = mpsc::channel(1);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let proc_os = crate::proc_os::ProcServer::open(self.profile()).await?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let proc_os = proc_os.serve(stopping.clone());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let proc_os = async { Ok(()) };
         let local = async {
             tokio::try_join!(
+                proc_os,
                 ipc.serve(
                     Rc::clone(&self.node),
                     self.peer_paths.clone(),

@@ -68,6 +68,7 @@ octoii-shell = { path = "crates/octoii-shell" }
 octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-storage = { path = "crates/octoii-storage" }
+octoii-term = { path = "../octoii-term", version = "0.0.1", features = ["ghostty-vt"] }
 octoii-ext-std = { path = "crates/octoii-ext-std" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }

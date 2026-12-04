@@ -7,6 +7,8 @@ pub mod ipc;
 #[cfg(target_os = "macos")]
 pub mod launchd;
 mod models;
+#[cfg(unix)]
+pub mod proc_os;
 pub mod profile;
 pub mod reactive;
 mod reader;

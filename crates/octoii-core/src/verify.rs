@@ -26,6 +26,12 @@ pub enum VerificationError {
 }
 
 impl StateVerifier {
+    pub fn proc_kernel(
+        kernel: &crate::proc_kernel::Kernel,
+    ) -> Result<(), crate::proc_kernel::GateError> {
+        kernel.verify()
+    }
+
     pub fn script_pending(
         pending: impl IntoIterator<Item = u32>,
         settled: impl IntoIterator<Item = u32>,

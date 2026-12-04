@@ -1,0 +1,364 @@
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use octoii_client::proc_os::ProcRpcError;
+use octoii_core::proc_kernel::{
+    HostId, Kernel, KernelSnapshot, LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy,
+    ProcRecord, SessionId, SessionRecord, WorkspaceRegistration,
+};
+use octoii_storage::{
+    HostId as StoreHostId, LocalVolumeStore, OctoiiStore, ReadView, ScanOrder, SessionKey,
+    StoreError, Volume, WriteOp,
+};
+use octoii_term::TermCheckpoint;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::files;
+
+const SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
+const ADMISSION_KEY: &[u8] = b"native-admission";
+const WORKSPACES_FILE: &str = "workspace-registrations.json";
+const LEASE_MS: u64 = Duration::from_secs(30).as_millis() as u64;
+const WORKSPACE_RECORD_LIMIT: usize = 8 * 1024 * 1024;
+const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
+const PAGE: usize = 256;
+
+type Result<T> = std::result::Result<T, ProcRpcError>;
+
+pub(super) struct ProcStore {
+    volumes: OctoiiStore<LocalVolumeStore>,
+    private: PathBuf,
+    bindings: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct ProcCredentialRecord {
+    pub(super) digest: [u8; 32],
+    pub(super) claims: ProcClaims,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct LocalBinding {
+    pub(super) state: LocalProcState,
+    pub(super) pgid: i32,
+    pub(super) credential: Option<ProcCredentialRecord>,
+    pub(super) parser: Option<TermCheckpoint>,
+}
+
+impl ProcStore {
+    pub(super) async fn open(profile: &Path, host: HostId, authority: HostId) -> Result<Self> {
+        let private = profile.join("proc.v1");
+        files::private_directory(&private).map_err(host_error)?;
+        let bindings = private.join("pty");
+        files::private_directory(&bindings).map_err(host_error)?;
+        let backend = LocalVolumeStore::open(private.join("volumes"), StoreHostId(host.0))
+            .map_err(ProcRpcError::Store)?;
+        let volumes = OctoiiStore::daemon_writer(backend, StoreHostId(authority.0));
+        volumes
+            .open_volume(Volume::Catalog)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        Ok(Self {
+            volumes,
+            private,
+            bindings,
+        })
+    }
+
+    pub(super) fn load_workspaces(&self) -> Result<Vec<WorkspaceRegistration>> {
+        files::read(&self.private.join(WORKSPACES_FILE), WORKSPACE_RECORD_LIMIT)
+            .map_err(host_error)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(host_error))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(super) fn write_workspaces(&self, workspaces: &[WorkspaceRegistration]) -> Result<()> {
+        let bytes = serde_json::to_vec(workspaces).map_err(host_error)?;
+        files::publish(&self.private.join(WORKSPACES_FILE), &bytes).map_err(host_error)
+    }
+
+    pub(super) async fn load_session_index(&self) -> Result<Vec<SessionId>> {
+        let catalog = self
+            .volumes
+            .open_view(Volume::Catalog)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        catalog
+            .get(SESSION_INDEX)
+            .await
+            .map_err(ProcRpcError::Store)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(super) async fn load_sessions(&self) -> Result<Vec<SessionRecord>> {
+        let mut sessions = Vec::new();
+        for id in self.load_session_index().await? {
+            let view = self
+                .volumes
+                .open_view(Volume::Session(id.0))
+                .await
+                .map_err(ProcRpcError::Store)?;
+            let bytes = view
+                .get(&SessionKey::Meta.encode())
+                .await
+                .map_err(ProcRpcError::Store)?
+                .ok_or_else(|| invalid_store("catalog points to a missing Session record"))?;
+            let session: SessionRecord = decode(&bytes)?;
+            if session.id != id {
+                return Err(invalid_store("Session record is in the wrong volume"));
+            }
+            sessions.push(session);
+        }
+        Ok(sessions)
+    }
+
+    pub(super) async fn load_kernel(&self, host: HostId) -> Result<Kernel> {
+        let workspaces = self.load_workspaces()?;
+        let sessions = self.load_sessions().await?;
+        let mut processes = Vec::new();
+        let mut policies = Vec::new();
+        let mut stopping = Vec::new();
+        let mut next_display = 1;
+        for session in &sessions {
+            let view = self
+                .volumes
+                .open_view(Volume::Session(session.id.0))
+                .await
+                .map_err(ProcRpcError::Store)?;
+            let mut after = None;
+            loop {
+                let page = view
+                    .scan_prefix(b"procs/", ScanOrder::Asc, after.as_deref(), PAGE)
+                    .await
+                    .map_err(ProcRpcError::Store)?;
+                for (key, payload) in page.entries {
+                    let proc: ProcRecord = decode(&payload)?;
+                    if proc.session_id != session.id || key != SessionKey::Proc(proc.id.0).encode()
+                    {
+                        return Err(invalid_store("Proc record is in the wrong row or volume"));
+                    }
+                    let key = SessionKey::Driver {
+                        proc: proc.id.0,
+                        key: ADMISSION_KEY,
+                    }
+                    .encode();
+                    let payload = view
+                        .get(&key)
+                        .await
+                        .map_err(ProcRpcError::Store)?
+                        .ok_or_else(|| invalid_store("missing Proc driver admission record"))?;
+                    let admission: StoredAdmission = decode(&payload)?;
+                    if admission.policy.instance != proc.instance() {
+                        return Err(invalid_store(
+                            "Proc admission record is for a different instance",
+                        ));
+                    }
+                    if admission.stopping {
+                        stopping.push(proc.instance());
+                    }
+                    if let Some(ordinal) = proc
+                        .display_ref
+                        .strip_prefix('p')
+                        .and_then(|value| value.parse::<u64>().ok())
+                    {
+                        next_display = next_display.max(
+                            ordinal
+                                .checked_add(1)
+                                .ok_or_else(|| invalid_store("Proc ordinal is exhausted"))?,
+                        );
+                    }
+                    policies.push(admission.policy);
+                    processes.push(proc);
+                }
+                after = page.next_cursor;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Kernel::rehydrate(KernelSnapshot {
+            host,
+            next_display,
+            workspaces,
+            sessions,
+            processes,
+            policies,
+            stopping,
+        })
+        .map_err(ProcRpcError::Gate)
+    }
+
+    pub(super) async fn write_session(&self, session: &SessionRecord) -> Result<()> {
+        let volume = Volume::Session(session.id.0);
+        self.volumes
+            .open_volume(volume)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        self.commit(volume, vec![put(SessionKey::Meta.encode(), session)?])
+            .await?;
+        let mut ids = self.load_session_index().await?;
+        if !ids.contains(&session.id) {
+            ids.push(session.id);
+            self.commit(
+                Volume::Catalog,
+                vec![put(Bytes::from_static(SESSION_INDEX), &ids)?],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_procs(
+        &self,
+        old: &KernelSnapshot,
+        new: &KernelSnapshot,
+    ) -> Result<()> {
+        let before: BTreeMap<_, _> = old
+            .processes
+            .iter()
+            .map(|record| (record.instance(), record))
+            .collect();
+        let before_policies = policies(old);
+        let current_policies = policies(new);
+        let mut writes = BTreeMap::<SessionId, Vec<WriteOp>>::new();
+        // Persist a cascade's spawner fence first. No stop effects start until all writes complete.
+        let first = new
+            .processes
+            .iter()
+            .filter(|record| {
+                let instance = record.instance();
+                new.stopping.contains(&instance) && !old.stopping.contains(&instance)
+            })
+            .min_by_key(|record| record.depth())
+            .map(ProcRecord::instance);
+        let mut first_session = None;
+        for record in &new.processes {
+            let instance = record.instance();
+            let policy = current_policies
+                .get(&instance)
+                .ok_or_else(|| invalid_store("missing Proc admission policy"))?;
+            let stopping = new.stopping.contains(&instance);
+            let unchanged = before.get(&instance) == Some(&record)
+                && before_policies.get(&instance) == Some(policy)
+                && old.stopping.contains(&instance) == stopping;
+            if unchanged {
+                continue;
+            }
+            if Some(instance) == first {
+                first_session = Some(record.session_id);
+            }
+            let rows = writes.entry(record.session_id).or_default();
+            rows.push(put(SessionKey::Proc(record.id.0).encode(), record)?);
+            rows.push(put(
+                SessionKey::Driver {
+                    proc: record.id.0,
+                    key: ADMISSION_KEY,
+                }
+                .encode(),
+                &StoredAdmission {
+                    policy: (*policy).clone(),
+                    stopping,
+                },
+            )?);
+        }
+        if let Some(session) = first_session
+            && let Some(rows) = writes.remove(&session)
+        {
+            self.commit(Volume::Session(session.0), rows).await?;
+        }
+        for (session, ops) in writes {
+            self.commit(Volume::Session(session.0), ops).await?;
+        }
+        Ok(())
+    }
+
+    async fn commit(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<()> {
+        let lease = self
+            .volumes
+            .acquire_lease(volume, LEASE_MS)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        let view = self
+            .volumes
+            .open_view(volume)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        self.volumes
+            .commit(volume, &lease, Some(view.cursor()), writes)
+            .await
+            .map_err(ProcRpcError::Store)?;
+        Ok(())
+    }
+
+    fn binding_path(&self, proc: ProcId) -> PathBuf {
+        self.bindings.join(proc.to_string())
+    }
+
+    pub(super) fn load_binding(&self, proc: ProcId) -> Result<Option<LocalBinding>> {
+        files::read(&self.binding_path(proc), BINDING_RECORD_LIMIT)
+            .map_err(host_error)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    pub(super) fn write_binding(&self, binding: &LocalBinding) -> Result<()> {
+        let bytes = postcard::to_stdvec(binding).map_err(host_error)?;
+        files::publish(&self.binding_path(binding.state.instance.proc_id), &bytes)
+            .map_err(host_error)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredAdmission {
+    policy: ProcPolicy,
+    stopping: bool,
+}
+
+fn policies(snapshot: &KernelSnapshot) -> BTreeMap<ProcInstance, &ProcPolicy> {
+    snapshot
+        .policies
+        .iter()
+        .map(|policy| (policy.instance, policy))
+        .collect()
+}
+
+fn put(key: Bytes, value: &impl Serialize) -> Result<WriteOp> {
+    let value = postcard::to_stdvec(value).map_err(host_error)?;
+    Ok(WriteOp::Put {
+        key,
+        value: Bytes::from(value),
+        blobs: Vec::new(),
+    })
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let (value, remaining) = postcard::take_from_bytes(bytes).map_err(host_error)?;
+    if !remaining.is_empty() {
+        return Err(invalid_store("unexpected trailing Proc data"));
+    }
+    Ok(value)
+}
+
+fn invalid_store(reason: &str) -> ProcRpcError {
+    ProcRpcError::Store(StoreError::InvalidOperation {
+        reason: reason.into(),
+    })
+}
+
+pub(super) fn host_error(error: impl std::fmt::Display) -> ProcRpcError {
+    ProcRpcError::Host {
+        message: error.to_string(),
+    }
+}
+
+pub(super) fn service_error(error: ProcRpcError) -> io::Error {
+    io::Error::other(error.to_string())
+}

@@ -14,6 +14,7 @@ futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
 octoii-core.workspace = true
+octoii-storage.workspace = true
 postcard.workspace = true
 rand.workspace = true
 serde.workspace = true

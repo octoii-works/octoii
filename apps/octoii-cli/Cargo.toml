@@ -26,6 +26,9 @@ tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+nix = { version = "0.31", features = ["term"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 

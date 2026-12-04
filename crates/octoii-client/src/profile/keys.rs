@@ -53,12 +53,24 @@ pub fn install_profile_root_store(store: impl ProfileRootStore + 'static) -> io:
     })
 }
 
+fn host_store() -> &'static dyn ProfileRootStore {
+    HOST_ROOT_STORE
+        .get_or_init(|| Box::new(PortableRootStore))
+        .as_ref()
+}
+
 fn root_store(name: &str) -> Option<&'static dyn ProfileRootStore> {
-    (name == AUTHORITY_FILE).then(|| {
-        HOST_ROOT_STORE
-            .get_or_init(|| Box::new(PortableRootStore))
-            .as_ref()
-    })
+    (name == AUTHORITY_FILE).then(host_store)
+}
+
+#[cfg(unix)]
+pub(crate) fn load_host_secret(directory: &Path, name: &str) -> io::Result<Vec<u8>> {
+    host_store().get(&fs::read(directory.join(name))?)
+}
+
+#[cfg(unix)]
+pub(crate) fn persist_host_secret(directory: &Path, name: &str, material: &[u8]) -> io::Result<()> {
+    persist_record(directory, name, material, Some(host_store()))
 }
 
 pub(super) fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> {
@@ -74,12 +86,20 @@ pub(super) fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> 
 }
 
 pub fn persist_profile_key(directory: &Path, name: &str, material: &[u8]) -> Result<()> {
+    Ok(persist_record(directory, name, material, root_store(name))?)
+}
+
+fn persist_record(
+    directory: &Path,
+    name: &str,
+    material: &[u8],
+    store: Option<&dyn ProfileRootStore>,
+) -> io::Result<()> {
     let path = directory.join(name);
     if path.try_exists()? {
         return Ok(());
     }
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    let store = root_store(name);
     let record = store.map(|store| store.put(material)).transpose()?;
     let published = (|| {
         file.write_all(record.as_deref().unwrap_or(material))?;
@@ -93,7 +113,7 @@ pub fn persist_profile_key(directory: &Path, name: &str, material: &[u8]) -> Res
                 store.remove(&record)?;
             }
             if error.kind() != ErrorKind::AlreadyExists {
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
