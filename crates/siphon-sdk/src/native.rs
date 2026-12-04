@@ -29,6 +29,23 @@ use zeroize::Zeroize;
 
 use crate::volume::{BlobRef, Cursor, VolumeId};
 
+#[path = "native_admin.rs"]
+mod admin;
+#[path = "native_sync.rs"]
+mod sync;
+pub use sync::SyncTransport;
+#[path = "native_inbox.rs"]
+mod inbox;
+#[path = "native_ops.rs"]
+mod ops;
+#[path = "native_store.rs"]
+mod store;
+pub use store::{NativeReadSnapshot, NativeVolumeStore};
+#[path = "native_scan.rs"]
+mod scan;
+#[path = "native_watch.rs"]
+mod volume_watch;
+pub use volume_watch::NativeVolumeWatch;
 #[path = "native_writer.rs"]
 mod writer;
 pub use writer::NativeVolumeWriter;
@@ -191,6 +208,12 @@ struct Abi {
     view_free: Free,
     volume_read: Option<VolumeReadApi>,
     volume_write: Option<writer::WriteApi>,
+    volume_scan: Option<scan::ScanApi>,
+    volume_watch: Option<volume_watch::WatchApi>,
+    inbox: Option<inbox::InboxApi>,
+    admin: Option<admin::AdminApi>,
+    sync: Option<sync::SyncApi>,
+    operations: Option<ops::OperationsApi>,
     _library: Library,
     _directory: tempfile::TempDir,
 }
@@ -255,6 +278,12 @@ impl NativeSiphon {
                 None
             };
             let volume_write = writer::WriteApi::load(&library, capabilities)?;
+            let volume_scan = scan::ScanApi::load(&library, capabilities)?;
+            let volume_watch = volume_watch::WatchApi::load(&library, capabilities)?;
+            let inbox = inbox::InboxApi::load(&library, capabilities)?;
+            let admin = admin::AdminApi::load(&library, capabilities)?;
+            let sync = sync::SyncApi::load(&library, capabilities)?;
+            let operations = ops::OperationsApi::load(&library, capabilities)?;
             Ok(Self(Arc::new(Abi {
                 open: *library.get(b"siphon_engine_open")?,
                 open_read_only,
@@ -270,6 +299,12 @@ impl NativeSiphon {
                 view_free: *library.get(b"siphon_head_view_free")?,
                 volume_read,
                 volume_write,
+                volume_scan,
+                volume_watch,
+                inbox,
+                admin,
+                sync,
+                operations,
                 _library: library,
                 _directory: directory,
             })))
@@ -292,16 +327,7 @@ impl NativeSiphon {
         let path = CString::new(directory.as_os_str().as_bytes()).map_err(|_| Error::Path)?;
         // SAFETY: The C string remains valid through the synchronous call.
         let handle = NonNull::new(unsafe { open(path.as_ptr()) }).ok_or(Error::Open)?;
-        Ok(Engine {
-            handle,
-            abi: self.0.clone(),
-            callbacks: Box::new(CallbackRegistry {
-                abi: self.0.clone(),
-                requests: Mutex::default(),
-            }),
-            id: Cell::new(0),
-            _local: PhantomData,
-        })
+        Ok(Engine::from_open_handle(handle, self.0.clone()))
     }
 }
 
@@ -314,6 +340,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    fn from_open_handle(handle: NonNull<c_void>, abi: Arc<Abi>) -> Self {
+        Self {
+            handle,
+            callbacks: Box::new(CallbackRegistry {
+                abi: abi.clone(),
+                requests: Mutex::default(),
+            }),
+            abi,
+            id: Cell::new(0),
+            _local: PhantomData,
+        }
+    }
+
     pub fn open_volume_view(
         self: &Rc<Self>,
         access: VolumeReadAccess<'_>,
@@ -324,8 +363,17 @@ impl Engine {
         // SAFETY: Engine, credentials and the output pointer stay live for open.
         let status = unsafe { (api.open)(self.handle.as_ptr(), &access, &mut handle) };
         if status != OK {
-            return Err(Error::Status(status));
+            return Err(writer::decode_error(status, None));
         }
+        self.finish_volume_view(api, handle, VolumeId(access.scope))
+    }
+
+    fn finish_volume_view(
+        self: &Rc<Self>,
+        api: VolumeReadApi,
+        handle: *mut c_void,
+        expected: VolumeId,
+    ) -> Result<NativeVolumeView, Error> {
         let handle = NonNull::new(handle).ok_or(Error::Disconnected)?;
         let view = NativeVolumeView {
             handle,
@@ -334,7 +382,7 @@ impl Engine {
             _abi: self.abi.clone(),
         };
         let cursor = view.cursor()?;
-        if cursor.volume().0 != access.scope {
+        if cursor.volume() != expected {
             return Err(Error::Disconnected);
         }
         Ok(view)
@@ -377,6 +425,25 @@ impl Engine {
     }
 
     pub fn watch(&self, scope: [u8; 16]) -> Result<Watch<'_>, Error> {
+        let data = self.register_watch(|id, context| {
+            // SAFETY: An accepted watch owns this Arc reference until WATCH_CLOSED.
+            unsafe {
+                (self.abi.watch)(
+                    self.handle.as_ptr(),
+                    &scope,
+                    id,
+                    Some(watch_update),
+                    context,
+                )
+            }
+        })?;
+        Ok(Watch { engine: self, data })
+    }
+
+    fn register_watch(
+        &self,
+        open: impl FnOnce(u64, *mut c_void) -> u32,
+    ) -> Result<WatchData, Error> {
         let id = self.next_id()?;
         let (sender, receiver) = mpsc::channel(64);
         let slot = Arc::new(WatchSlot {
@@ -385,24 +452,14 @@ impl Engine {
             lagged: AtomicBool::new(false),
         });
         let context = Arc::into_raw(slot.clone()).cast_mut().cast();
-        // SAFETY: An accepted watch owns this Arc reference until WATCH_CLOSED.
-        let status = unsafe {
-            (self.abi.watch)(
-                self.handle.as_ptr(),
-                &scope,
-                id,
-                Some(watch_update),
-                context,
-            )
-        };
+        let status = open(id, context);
         if status != OK {
             // SAFETY: A rejected submission does not invoke callbacks.
             unsafe { drop(Arc::from_raw(context.cast::<WatchSlot>())) };
             return Err(Error::Status(status));
         }
-        Ok(Watch {
+        Ok(WatchData {
             id,
-            engine: self,
             receiver,
             slot,
             ended: false,
@@ -468,12 +525,7 @@ impl NativeVolumeView {
             let mut wire = bytes.as_slice();
             let mut blobs = Vec::new();
             while !wire.is_empty() {
-                blobs.push(BlobRef::new(
-                    writer::take(&mut wire).ok_or(Error::Disconnected)?,
-                    writer::take(&mut wire).ok_or(Error::Disconnected)?,
-                    u32::from_le_bytes(writer::take(&mut wire).ok_or(Error::Disconnected)?),
-                    u64::from_le_bytes(writer::take(&mut wire).ok_or(Error::Disconnected)?),
-                ));
+                blobs.push(scan::decode_blob(&mut wire).ok_or(Error::Disconnected)?);
             }
             Ok(blobs)
         }))
@@ -569,7 +621,11 @@ impl Drop for HeadView {
     }
 }
 
-type Completion = (u32, Option<NativeBytes>);
+enum Completion {
+    Bytes(u32, Option<NativeBytes>),
+    Stage(u32, Option<writer::NativePin>),
+    View(u32, Option<scan::OwnedView>),
+}
 
 struct CallbackRegistry {
     abi: Arc<Abi>,
@@ -608,10 +664,23 @@ impl CallbackRegistry {
         self.remove(id);
         Err(Error::Status(status))
     }
+
+    fn finish(&self, id: u64, completion: Completion) {
+        let Some(slot) = self.remove(id) else {
+            return;
+        };
+        if let Ok(mut guard) = slot.sender.lock()
+            && let Some(sender) = guard.take()
+        {
+            let _ = sender.send(completion);
+        }
+    }
 }
 
 async fn receive(receiver: oneshot::Receiver<Completion>) -> Result<Option<OwnedBytes>, Error> {
-    let (status, bytes) = receiver.await.map_err(|_| Error::Disconnected)?;
+    let Completion::Bytes(status, bytes) = receiver.await.map_err(|_| Error::Disconnected)? else {
+        return Err(Error::Disconnected);
+    };
     let bytes = bytes.map(OwnedBytes);
     if status == OK {
         return Ok(bytes);
@@ -626,17 +695,16 @@ unsafe extern "C" fn complete(context: *mut c_void, id: u64, status: u32, bytes:
     // SAFETY: The registry stays live until after engine_free joins this callback.
     let registry = unsafe { &*context.cast::<CallbackRegistry>() };
     let result = NativeBytes::take(bytes, registry.abi.clone());
-    let Some(slot) = registry.remove(id) else {
-        return;
-    };
-    if let Ok(mut guard) = slot.sender.lock()
-        && let Some(sender) = guard.take()
-    {
-        let _ = sender.send((status, result));
-    }
+    registry.finish(id, Completion::Bytes(status, result));
 }
 
 pub struct OwnedBytes(NativeBytes);
+
+impl AsRef<[u8]> for OwnedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 impl OwnedBytes {
     pub fn as_slice(&self) -> &[u8] {
@@ -693,20 +761,24 @@ enum NativeWatchEvent {
 }
 
 pub struct Watch<'a> {
-    id: u64,
     engine: &'a Engine,
+    data: WatchData,
+}
+
+struct WatchData {
+    id: u64,
     receiver: mpsc::Receiver<Result<NativeWatchEvent, Error>>,
     slot: Arc<WatchSlot>,
     ended: bool,
 }
 
-impl Watch<'_> {
-    pub async fn next(&mut self) -> Option<Result<WatchEvent, Error>> {
+impl WatchData {
+    async fn next(&mut self, engine: &Engine) -> Option<Result<WatchEvent, Error>> {
         if self.ended {
             return None;
         }
         if self.slot.lagged.load(Ordering::Acquire) {
-            self.close();
+            self.close(engine);
             return Some(Err(Error::WatchLagged));
         }
         match self.receiver.next().await {
@@ -721,13 +793,22 @@ impl Watch<'_> {
         }
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self, engine: &Engine) {
         if !std::mem::replace(&mut self.ended, true) {
             self.receiver.close();
             // SAFETY: The borrowed engine remains live. Its native watch owns
             // the callback context until the final WATCH_CLOSED callback.
-            unsafe { (self.engine.abi.watch_close)(self.engine.handle.as_ptr(), self.id) };
+            unsafe { (engine.abi.watch_close)(engine.handle.as_ptr(), self.id) };
         }
+    }
+}
+
+impl Watch<'_> {
+    pub async fn next(&mut self) -> Option<Result<WatchEvent, Error>> {
+        self.data.next(self.engine).await
+    }
+    pub fn close(&mut self) {
+        self.data.close(self.engine);
     }
 }
 

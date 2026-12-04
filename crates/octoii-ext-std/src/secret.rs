@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, rc::Rc};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{SecretRequestArgs, SecretRequestMode, ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -9,7 +10,6 @@ use octoii_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_store::DeviceId;
 use url::Url;
 
@@ -88,7 +88,7 @@ pub trait SecretHost {
 
     async fn issue(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         label: String,
         purpose: String,
         consumer: SecretConsumer,
@@ -184,7 +184,7 @@ impl Tool for SecretTool {
 
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

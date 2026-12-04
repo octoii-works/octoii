@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -11,7 +12,6 @@ use reqwest::header::{CONTENT_TYPE, LOCATION};
 use scraper::{Html, Node};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use url::{Host, Url};
 
 use crate::tool_result;
@@ -41,7 +41,7 @@ impl Tool for WebFetchTool {
     }
     fn exec<'a>(
         &'a self,
-        _: EffectId,
+        _: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move { Ok(tool_result(fetch(input.call.arguments).await)) })

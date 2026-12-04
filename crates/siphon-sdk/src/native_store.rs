@@ -1,0 +1,549 @@
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    path::PathBuf,
+    rc::Rc,
+};
+
+use bytes::Bytes;
+use zeroize::Zeroizing;
+
+use crate::{
+    IntegrityKind, StoreError, UnsupportedOperation,
+    volume::{
+        AdvanceOutcome, BackupManifest, BackupOptions, BlobAttach, BlobRef, BlobStaging, Cursor,
+        GcReport, HlcTimestamp, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard, LocalFuture,
+        ReadView, RestoreOptions, ScanOrder, ScanPage, StagedBlob, StorageMetrics, SyncConfig,
+        SyncStatus, VolumeAdmin, VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter,
+        WatchStream, WriteOp,
+    },
+};
+
+use super::{Engine, Error, NativeVolumeView, NativeVolumeWriter, VolumeReadAccess};
+
+/// VolumeStore backed by the verified native library. Enrollment takes trusted
+/// roster hashes and sealed credentials from the host's identity store.
+pub struct NativeVolumeStore {
+    engine: Rc<Engine>,
+    volumes: BTreeMap<VolumeId, Volume>,
+    admin: Option<VolumeId>,
+    backup_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+struct Volume {
+    spec: VolumeSpec,
+    authority: [u8; 32],
+    trusted_roster: [u8; 32],
+    device: [u8; 32],
+    recipient_secret: Zeroizing<[u8; 32]>,
+    roster: Bytes,
+    envelope: Bytes,
+    writer: Option<NativeVolumeWriter>,
+}
+
+impl Volume {
+    fn access(&self) -> VolumeReadAccess<'_> {
+        VolumeReadAccess {
+            volume: self.spec.id,
+            authority: self.authority,
+            trusted_roster: self.trusted_roster,
+            device: self.device,
+            recipient_secret: &self.recipient_secret,
+            roster: &self.roster,
+            envelope: &self.envelope,
+            strict: self.spec.privacy == VolumePrivacy::Strict,
+        }
+    }
+}
+
+impl NativeVolumeStore {
+    pub fn new(engine: Rc<Engine>) -> Result<Self, Error> {
+        let abi = &engine.abi;
+        if abi.volume_read.is_none()
+            || abi.volume_write.is_none()
+            || abi.volume_scan.and_then(|scan| scan.open_async).is_none()
+            || abi.volume_watch.is_none()
+            || abi.inbox.is_none()
+            || abi.admin.is_none()
+            || abi.sync.is_none()
+            || abi.operations.is_none()
+        {
+            return Err(Error::MissingCapabilities);
+        }
+        Ok(Self {
+            engine,
+            volumes: BTreeMap::new(),
+            admin: None,
+            backup_key: None,
+        })
+    }
+
+    pub fn enroll(
+        &mut self,
+        spec: VolumeSpec,
+        access: VolumeReadAccess<'_>,
+        signer: Option<&[u8; 32]>,
+    ) -> Result<(), StoreError> {
+        if spec.id != access.volume || access.strict != (spec.privacy == VolumePrivacy::Strict) {
+            return Err(StoreError::IntegrityViolation(
+                IntegrityKind::CursorVolumeMismatch,
+            ));
+        }
+        let Entry::Vacant(slot) = self.volumes.entry(spec.id) else {
+            return Err(StoreError::InvalidOperation {
+                reason: "volume is already enrolled".into(),
+            });
+        };
+        self.engine
+            .open_volume_view_with_archive(
+                VolumeReadAccess {
+                    volume: access.volume,
+                    authority: access.authority,
+                    trusted_roster: access.trusted_roster,
+                    device: access.device,
+                    recipient_secret: access.recipient_secret,
+                    roster: access.roster,
+                    envelope: access.envelope,
+                    strict: access.strict,
+                },
+                &spec.archive_policies,
+            )
+            .map_err(storage_error)?;
+        let mut volume = Volume {
+            spec,
+            authority: access.authority,
+            trusted_roster: access.trusted_roster,
+            device: access.device,
+            recipient_secret: Zeroizing::new(*access.recipient_secret),
+            roster: Bytes::copy_from_slice(access.roster),
+            envelope: Bytes::copy_from_slice(access.envelope),
+            writer: None,
+        };
+        if let Some(signer) = signer {
+            volume.writer = Some(
+                self.engine
+                    .open_volume_writer(volume.access(), signer, &volume.spec.archive_policies)
+                    .map_err(storage_error)?,
+            );
+        }
+        slot.insert(volume);
+        Ok(())
+    }
+
+    /// Select the writer whose current Admin membership authorizes pack-wide
+    /// operations. The native engine checks membership again on every call.
+    pub fn configure_admin(
+        &mut self,
+        volume: VolumeId,
+        backup_key: Option<&[u8; 32]>,
+    ) -> Result<(), StoreError> {
+        self.writer(volume)?;
+        self.admin = Some(volume);
+        self.backup_key = backup_key.map(|key| Zeroizing::new(*key));
+        Ok(())
+    }
+
+    fn volume(&self, id: VolumeId) -> Result<&Volume, StoreError> {
+        self.volumes.get(&id).ok_or(StoreError::Unauthorized)
+    }
+
+    fn writer(&self, id: VolumeId) -> Result<&NativeVolumeWriter, StoreError> {
+        self.volume(id)?
+            .writer
+            .as_ref()
+            .ok_or(StoreError::Unauthorized)
+    }
+
+    fn administrator(&self) -> Result<&NativeVolumeWriter, StoreError> {
+        self.writer(self.admin.ok_or(StoreError::Unauthorized)?)
+    }
+}
+
+/// A volume snapshot with its verified cursor cached before close. Any
+/// operation that reads from the backend is still rejected after close.
+pub struct NativeReadSnapshot {
+    native: NativeVolumeView,
+    cursor: Cursor,
+}
+
+impl NativeReadSnapshot {
+    fn new(native: NativeVolumeView) -> Result<Self, StoreError> {
+        let cursor = native.cursor().map_err(storage_error)?;
+        Ok(Self { native, cursor })
+    }
+}
+
+impl VolumeReader for NativeVolumeStore {
+    type View = NativeReadSnapshot;
+
+    fn open_view(&self, volume: VolumeId) -> LocalFuture<'_, Result<Self::View, StoreError>> {
+        Box::pin(async move {
+            let volume = self.volume(volume)?;
+            let native = self
+                .engine
+                .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)?;
+            NativeReadSnapshot::new(native)
+        })
+    }
+
+    fn advance<'a>(
+        &'a self,
+        volume: VolumeId,
+        from: &'a Cursor,
+    ) -> LocalFuture<'a, Result<AdvanceOutcome<Self::View>, StoreError>> {
+        Box::pin(async move {
+            let volume = self.volume(volume)?;
+            let view = self
+                .engine
+                .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)?;
+            let outcome = self
+                .engine
+                .advance_view(from, view)
+                .map_err(storage_error)?;
+            Ok(match outcome {
+                AdvanceOutcome::UpToDate => AdvanceOutcome::UpToDate,
+                AdvanceOutcome::Advanced(view) => {
+                    AdvanceOutcome::Advanced(NativeReadSnapshot::new(view)?)
+                }
+                AdvanceOutcome::ResyncRequired { current } => AdvanceOutcome::ResyncRequired {
+                    current: NativeReadSnapshot::new(current)?,
+                },
+            })
+        })
+    }
+
+    fn watch_prefixes(
+        &self,
+        volume: VolumeId,
+        from: Option<Cursor>,
+        prefixes: Vec<Bytes>,
+    ) -> LocalFuture<'_, Result<(Self::View, WatchStream), StoreError>> {
+        Box::pin(async move {
+            let volume = self.volume(volume)?;
+            let (view, watch) = self
+                .engine
+                .watch_volume(
+                    volume.access(),
+                    &volume.spec.archive_policies,
+                    from.as_ref(),
+                    &prefixes,
+                )
+                .map_err(storage_error)?;
+            let view = NativeReadSnapshot::new(view)?;
+            let stream = futures_util::stream::unfold(watch, |mut watch| async move {
+                watch
+                    .next()
+                    .await
+                    .map(|result| (result.map_err(storage_error), watch))
+            });
+            Ok((view, Box::pin(stream) as WatchStream))
+        })
+    }
+}
+
+impl ReadView for NativeReadSnapshot {
+    fn cursor(&self) -> &Cursor {
+        &self.cursor
+    }
+
+    fn get<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Option<Bytes>, StoreError>> {
+        Box::pin(async move {
+            let value = self
+                .native
+                .get(key)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)?;
+            Ok(value.map(Bytes::from_owner))
+        })
+    }
+
+    fn row_blobs<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Vec<BlobRef>, StoreError>> {
+        Box::pin(async move {
+            self.native
+                .row_blobs(key)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn scan_prefix<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        order: ScanOrder,
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalFuture<'a, Result<ScanPage, StoreError>> {
+        Box::pin(async move {
+            self.native
+                .scan_prefix(prefix, order, cursor, limit)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn scan_range<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: &'a [u8],
+        order: ScanOrder,
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalFuture<'a, Result<ScanPage, StoreError>> {
+        Box::pin(async move {
+            self.native
+                .scan_range(start, end, order, cursor, limit)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn get_blob<'a>(&'a self, blob: &'a BlobRef) -> LocalFuture<'a, Result<Bytes, StoreError>> {
+        Box::pin(async move {
+            self.native
+                .get_blob(blob)
+                .map_err(storage_error)?
+                .await
+                .map(Bytes::from_owner)
+                .map_err(storage_error)
+        })
+    }
+
+    fn read_inbox_pending(
+        &self,
+        limit: usize,
+    ) -> LocalFuture<'_, Result<Vec<InboxHeadBatch>, StoreError>> {
+        Box::pin(async move {
+            self.native
+                .read_inbox_pending(limit)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+impl VolumeWriter for NativeVolumeStore {
+    fn lease_time<'a>(
+        &'a self,
+        guard: &'a LeaseGuard,
+    ) -> LocalFuture<'a, Result<HlcTimestamp, StoreError>> {
+        Box::pin(async move {
+            self.writer(guard.volume)?
+                .lease_time(guard)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn acquire_lease(
+        &self,
+        volume: VolumeId,
+        ttl_ms: u64,
+    ) -> LocalFuture<'_, Result<LeaseGuard, StoreError>> {
+        Box::pin(async move {
+            self.writer(volume)?
+                .lease(None, ttl_ms)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn renew_lease<'a>(
+        &'a self,
+        guard: &'a LeaseGuard,
+        ttl_ms: u64,
+    ) -> LocalFuture<'a, Result<LeaseGuard, StoreError>> {
+        Box::pin(async move {
+            self.writer(guard.volume)?
+                .lease(Some(guard), ttl_ms)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        guard: &'a LeaseGuard,
+        expected: Option<&'a Cursor>,
+        ops: Vec<WriteOp>,
+    ) -> LocalFuture<'a, Result<Cursor, StoreError>> {
+        Box::pin(async move {
+            if expected.is_some_and(|cursor| cursor.volume() != guard.volume) {
+                return Err(StoreError::IntegrityViolation(
+                    IntegrityKind::CursorVolumeMismatch,
+                ));
+            }
+            self.writer(guard.volume)?
+                .commit_optional(guard, expected, ops)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+impl InboxStore for NativeVolumeStore {
+    fn enqueue(
+        &self,
+        volume: VolumeId,
+        entry: InboxEntry,
+        blobs: Vec<BlobAttach>,
+    ) -> LocalFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.writer(volume)?
+                .enqueue_inbox(entry, blobs)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+    fn peek_heads<'a>(
+        &'a self,
+        lease: &'a LeaseGuard,
+        max_heads: usize,
+    ) -> LocalFuture<'a, Result<Vec<InboxHeadBatch>, StoreError>> {
+        Box::pin(async move {
+            self.writer(lease.volume)?
+                .peek_inbox_heads(lease, max_heads)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+impl BlobStaging for NativeVolumeStore {
+    fn stage_blob(
+        &self,
+        volume: VolumeId,
+        data: Bytes,
+    ) -> LocalFuture<'_, Result<StagedBlob, StoreError>> {
+        Box::pin(async move {
+            self.writer(volume)?
+                .stage_blob_async(&data)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+impl VolumeAdmin for NativeVolumeStore {
+    fn open_volume(&self, spec: VolumeSpec) -> LocalFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            if self.volume(spec.id)?.spec != spec {
+                return Err(StoreError::InvalidOperation {
+                    reason: "volume spec differs from its authorized binding".into(),
+                });
+            }
+            self.open_view(spec.id).await.map(drop)
+        })
+    }
+
+    fn tombstone_volume(&self, volume: VolumeId) -> LocalFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.writer(volume)?
+                .tombstone()
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn configure_sync(&self, config: SyncConfig) -> LocalFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.administrator()?
+                .configure_sync(config)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn sync_status(&self) -> LocalFuture<'_, Result<SyncStatus, StoreError>> {
+        Box::pin(async move {
+            self.administrator()?
+                .sync_status()
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn run_gc(&self, volume: Option<VolumeId>) -> LocalFuture<'_, Result<GcReport, StoreError>> {
+        Box::pin(async move {
+            self.administrator()?
+                .run_gc(volume)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn export_backup(
+        &self,
+        path: PathBuf,
+        options: BackupOptions,
+    ) -> LocalFuture<'_, Result<BackupManifest, StoreError>> {
+        Box::pin(async move {
+            let key = self.backup_key.as_ref().ok_or(StoreError::Unsupported {
+                operation: UnsupportedOperation::Backup,
+            })?;
+            self.administrator()?
+                .export_backup(&path, key, options)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn restore_backup(
+        &self,
+        path: PathBuf,
+        options: RestoreOptions,
+    ) -> LocalFuture<'_, Result<BackupManifest, StoreError>> {
+        Box::pin(async move {
+            let key = self.backup_key.as_ref().ok_or(StoreError::Unsupported {
+                operation: UnsupportedOperation::Restore,
+            })?;
+            self.administrator()?
+                .restore_backup(&path, key, options)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+
+    fn metrics_snapshot(&self) -> LocalFuture<'_, Result<StorageMetrics, StoreError>> {
+        Box::pin(async move {
+            self.administrator()?
+                .metrics_snapshot()
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+fn storage_error(error: Error) -> StoreError {
+    match error {
+        Error::Store(error) => error,
+        Error::Status(super::ENGINE_CLOSED) => StoreError::EngineClosed,
+        error => StoreError::Persistence {
+            operation: "access native Siphon volume".into(),
+            detail: error.to_string(),
+        },
+    }
+}

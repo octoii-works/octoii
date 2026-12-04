@@ -77,6 +77,8 @@ pub enum StoreError {
     Expired,
     #[error("injected storage fault")]
     InjectedFault,
+    #[error("the storage engine is closed")]
+    EngineClosed,
 }
 
 #[cfg(test)]

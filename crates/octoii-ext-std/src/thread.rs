@@ -1,5 +1,6 @@
 use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{
         ThreadChange, ThreadDispatch, ThreadDispatchAction, ThreadDispatchKind, ThreadOutput,
@@ -15,7 +16,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_store::ScopeId;
 
 use crate::{
@@ -54,14 +54,14 @@ pub trait ThreadHost {
     async fn create_child(
         &self,
         parent: ScopeId,
-        effect: EffectId,
+        effect: DispatchId,
         mode: Mode,
         request: ChildDispatch<'_>,
     ) -> Result<ScopeId>;
 
     async fn fork(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         mode: Mode,
         from_seq: Option<NonZeroU64>,
     ) -> Result<(ScopeId, Handoff)>;
@@ -413,7 +413,7 @@ impl Tool for ThreadTool {
 
     fn exec<'a>(
         &'a self,
-        effect: EffectId,
+        effect: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
@@ -431,7 +431,7 @@ impl ThreadTool {
 
     async fn run(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         input: ToolEffectInput,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {
@@ -505,7 +505,7 @@ impl ThreadTool {
 
     async fn spawn(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         scope: ScopeId,
         mode: Mode,
         arguments: Value,
@@ -671,7 +671,7 @@ impl ThreadTool {
 
     async fn wait(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         arguments: Value,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {

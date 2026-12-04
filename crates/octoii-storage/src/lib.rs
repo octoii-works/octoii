@@ -23,3 +23,10 @@ pub use siphon_sdk::error::{
 };
 pub use siphon_sdk::volume;
 pub use volume::*;
+
+#[cfg(unix)]
+pub mod native {
+    pub use siphon_sdk::{
+        Engine, NativeReadSnapshot, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
+    };
+}

@@ -1,4 +1,5 @@
 use octoii_core::agent::{ChoiceOption, ToolWait};
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -7,7 +8,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 
 use crate::tool_schema::{array, native, object, text};
 use crate::{Error, Result, args, with_result};
@@ -48,7 +48,7 @@ impl Tool for QuestionTool {
     }
     fn exec<'a>(
         &'a self,
-        _: EffectId,
+        _: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

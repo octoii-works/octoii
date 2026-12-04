@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::ViewMutation,
     extension::{Registrar, SessionCleanup, ThreadCleanup},
@@ -12,7 +13,6 @@ use octoii_core::{
     permissions::Effect,
 };
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_sandbox::{Executor, PtySize};
 
 use crate::tool_schema::{action, integer, native, text, variants};
@@ -80,7 +80,7 @@ where
     }
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
@@ -103,7 +103,7 @@ impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
 impl<E: Executor<Process: Send, PtyControl: Send> + 'static> TerminalTool<E> {
     async fn run(
         &self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {

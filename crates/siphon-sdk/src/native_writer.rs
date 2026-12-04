@@ -25,7 +25,7 @@ use super::{
 const CAP_FENCED_WRITE: u64 = 32;
 
 #[repr(C)]
-struct PolicyWire {
+pub(super) struct PolicyWire {
     prefix: *const u8,
     prefix_len: usize,
     stream_prefix_len: usize,
@@ -34,8 +34,21 @@ struct PolicyWire {
     segment_max_bytes: u32,
 }
 
+impl From<&ArchivePolicy> for PolicyWire {
+    fn from(policy: &ArchivePolicy) -> Self {
+        Self {
+            prefix: policy.prefix.as_ptr(),
+            prefix_len: policy.prefix.len(),
+            stream_prefix_len: policy.stream_prefix_len,
+            hot_tail_keys: policy.hot_tail_keys,
+            segment_keys: policy.segment_keys,
+            segment_max_bytes: policy.segment_max_bytes,
+        }
+    }
+}
+
 #[repr(C)]
-struct LeaseWire {
+pub(super) struct LeaseWire {
     volume: [u8; 16],
     holder: [u8; 32],
     epoch: u64,
@@ -72,7 +85,7 @@ impl Drop for BlobWire {
 }
 
 #[repr(C)]
-struct OpWire {
+pub(super) struct OpWire {
     tag: u32,
     key: *const u8,
     key_len: usize,
@@ -127,7 +140,7 @@ pub(super) struct WriteApi {
     tombstone: Tombstone,
     stage: Stage,
     reference: Reference,
-    free_blob: Free,
+    pub(super) free_blob: Free,
 }
 
 impl WriteApi {
@@ -152,11 +165,11 @@ impl WriteApi {
 }
 
 pub struct NativeVolumeWriter {
-    handle: NonNull<c_void>,
+    pub(super) handle: NonNull<c_void>,
     abi: Arc<Abi>,
     api: WriteApi,
-    volume: VolumeId,
-    origin: Weak<Engine>,
+    pub(super) volume: VolumeId,
+    pub(super) origin: Weak<Engine>,
 }
 
 impl Engine {
@@ -168,17 +181,7 @@ impl Engine {
     ) -> Result<NativeVolumeWriter, Error> {
         let api = self.abi.volume_write.ok_or(Error::MissingCapabilities)?;
         let wire = VolumeReadAccessWire::from(&access);
-        let policies: Vec<_> = archive
-            .iter()
-            .map(|policy| PolicyWire {
-                prefix: policy.prefix.as_ptr(),
-                prefix_len: policy.prefix.len(),
-                stream_prefix_len: policy.stream_prefix_len,
-                hot_tail_keys: policy.hot_tail_keys,
-                segment_keys: policy.segment_keys,
-                segment_max_bytes: policy.segment_max_bytes,
-            })
-            .collect();
+        let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
         let mut handle = ptr::null_mut();
         // SAFETY: All input buffers live through the synchronous open call.
         let status = unsafe {
@@ -242,15 +245,40 @@ impl NativeVolumeWriter {
         expected: &Cursor,
         ops: Vec<WriteOp>,
     ) -> Result<LocalFuture<Result<Cursor, Error>>, Error> {
+        self.commit_optional(lease, Some(expected), ops)
+    }
+
+    pub(super) fn commit_optional(
+        &self,
+        lease: &LeaseGuard,
+        expected: Option<&Cursor>,
+        ops: Vec<WriteOp>,
+    ) -> Result<LocalFuture<Result<Cursor, Error>>, Error> {
         let engine = self.origin.upgrade().ok_or(Error::Status(ENGINE_CLOSED))?;
+        if expected.is_none() && engine.abi.operations.is_none() {
+            return Err(Error::MissingCapabilities);
+        }
+        let expected = expected.map(VolumeCursorWire::from);
         let attachments: Vec<_> = ops
             .iter()
             .map(Attachments::for_op)
             .collect::<Result<_, _>>()?;
+        let ack_values: Vec<_> = ops
+            .iter()
+            .map(|op| match op {
+                WriteOp::AckInboxHead {
+                    head_hash,
+                    batch_digest,
+                    ..
+                } => [head_hash.as_slice(), batch_digest.as_slice()].concat(),
+                _ => Vec::new(),
+            })
+            .collect();
         let wire: Vec<_> = ops
             .iter()
             .zip(&attachments)
-            .map(|(op, blobs)| encode_op(op, blobs))
+            .zip(&ack_values)
+            .map(|((op, blobs), ack)| encode_op(op, blobs, ack))
             .collect::<Result<_, _>>()?;
         let id = engine.next_id()?;
         let receiver = engine.callbacks.register(id)?;
@@ -261,7 +289,7 @@ impl NativeVolumeWriter {
                 engine.handle.as_ptr(),
                 self.handle.as_ptr(),
                 &LeaseWire::from(lease),
-                &VolumeCursorWire::from(expected),
+                expected.as_ref().map_or(ptr::null(), ptr::from_ref),
                 wire.as_ptr(),
                 wire.len(),
                 id,
@@ -294,6 +322,24 @@ impl NativeVolumeWriter {
         Ok(Box::pin(async move { receive(receiver).await.map(drop) }))
     }
 
+    pub(super) fn request(
+        &self,
+        submit: impl FnOnce(&Engine, *const c_void, u64) -> Result<u32, Error>,
+    ) -> Result<LocalFuture<Result<Option<super::OwnedBytes>, Error>>, Error> {
+        let engine = self.origin.upgrade().ok_or(Error::Status(ENGINE_CLOSED))?;
+        let id = engine.next_id()?;
+        let receiver = engine.callbacks.register(id)?;
+        let status = match submit(&engine, self.handle.as_ptr(), id) {
+            Ok(status) => status,
+            Err(error) => {
+                engine.callbacks.remove(id);
+                return Err(error);
+            }
+        };
+        engine.callbacks.finish_submission(id, status)?;
+        Ok(Box::pin(receive(receiver)))
+    }
+
     pub fn stage_blob(&self, data: &[u8]) -> Result<StagedBlob, Error> {
         let mut handle = ptr::null_mut();
         // SAFETY: The writer, borrowed input and output remain live through staging.
@@ -303,12 +349,11 @@ impl NativeVolumeWriter {
         if status != OK {
             return Err(decode_error(status, None));
         }
-        let raw = NonNull::new(handle).ok_or(Error::Disconnected)?;
-        let pin = NativePin {
-            address: raw.as_ptr().expose_provenance(),
-            free: self.api.free_blob,
-            _abi: self.abi.clone(),
-        };
+        let pin = NativePin::take(handle, self.abi.clone()).ok_or(Error::Disconnected)?;
+        self.staged_reference(pin)
+    }
+
+    pub(super) fn staged_reference(&self, pin: NativePin) -> Result<StagedBlob, Error> {
         let mut wire = BlobWire::default();
         // SAFETY: The SDK holds the native pin and writable output for this call.
         let status = unsafe { (self.api.reference)(pin.as_ptr(), &mut wire) };
@@ -327,13 +372,24 @@ impl Drop for NativeVolumeWriter {
     }
 }
 
-struct NativePin {
+pub(super) struct NativePin {
     address: usize,
     free: Free,
     _abi: Arc<Abi>,
 }
 
 impl NativePin {
+    pub(super) fn take(raw: *mut c_void, abi: Arc<Abi>) -> Option<Self> {
+        NonNull::new(raw).map(|handle| Self {
+            address: handle.as_ptr().expose_provenance(),
+            free: abi
+                .volume_write
+                .expect("staging uses volume write API")
+                .free_blob,
+            _abi: abi,
+        })
+    }
+
     fn as_ptr(&self) -> *mut c_void {
         ptr::with_exposed_provenance_mut(self.address)
     }
@@ -347,13 +403,13 @@ impl Drop for NativePin {
 }
 
 #[derive(Default)]
-struct Attachments {
+pub(super) struct Attachments {
     staged: Vec<*const c_void>,
     existing: Vec<BlobWire>,
 }
 
 impl Attachments {
-    fn for_op(op: &WriteOp) -> Result<Self, Error> {
+    pub(super) fn for_op(op: &WriteOp) -> Result<Self, Error> {
         let mut handles = Self::default();
         if let WriteOp::Put { blobs, .. } = op {
             for blob in blobs {
@@ -378,18 +434,17 @@ impl Attachments {
     }
 }
 
-fn encode_op(op: &WriteOp, attachments: &Attachments) -> Result<OpWire, Error> {
+pub(super) fn encode_op(
+    op: &WriteOp,
+    attachments: &Attachments,
+    ack: &[u8],
+) -> Result<OpWire, Error> {
     let (tag, key, value, expected_hash) = match op {
         WriteOp::Put { key, value, .. } => (0, key.as_ref(), value.as_ref(), [0; 32]),
         WriteOp::Delete { key } => (1, key.as_ref(), &[][..], [0; 32]),
         WriteOp::ExpectAbsent { key } => (2, key.as_ref(), &[][..], [0; 32]),
         WriteOp::ExpectHash { key, blake3 } => (3, key.as_ref(), &[][..], *blake3),
-        WriteOp::AckInboxHead { .. } => {
-            return Err(StoreError::InvalidOperation {
-                reason: "native writer does not support Inbox acknowledgement".into(),
-            }
-            .into());
-        }
+        WriteOp::AckInboxHead { writer, .. } => (4, writer.0.as_slice(), ack, [0; 32]),
     };
     Ok(OpWire {
         tag,
@@ -447,7 +502,7 @@ fn decode_lease(mut wire: &[u8]) -> Option<LeaseGuard> {
     })
 }
 
-fn decode_cursor(mut wire: &[u8]) -> Option<Cursor> {
+pub(super) fn decode_cursor(mut wire: &[u8]) -> Option<Cursor> {
     let cursor = Cursor::new(
         VolumeId(take(&mut wire)?),
         u64::from_le_bytes(take(&mut wire)?),
@@ -507,6 +562,7 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
             let kind = match kind {
                 0 => PreconditionKind::AlreadyExists,
                 1 => PreconditionKind::HashMismatch,
+                2 => PreconditionKind::InboxHeadChanged,
                 3 => PreconditionKind::ArchiveSequenceMismatch,
                 _ => return Error::Disconnected,
             };
@@ -516,6 +572,28 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
             }
         }
         12 => StoreError::ArchivedKeyImmutable,
+        13 => {
+            let mut wire = wire;
+            let Some(blob) = super::scan::decode_blob(&mut wire).filter(|_| wire.is_empty()) else {
+                return Error::Disconnected;
+            };
+            StoreError::ColdSegmentUnavailable { blob }
+        }
+        14 => StoreError::Expired,
+        15 => {
+            let Ok(bytes) = wire.try_into() else {
+                return Error::Disconnected;
+            };
+            StoreError::GcPublicationFenced {
+                cutoff_ms: u64::from_le_bytes(bytes),
+            }
+        }
+        16 => StoreError::InvalidOperation {
+            reason: "GC roots changed while marking".into(),
+        },
+        17 => StoreError::Unsupported {
+            operation: crate::UnsupportedOperation::Sync,
+        },
         _ => return Error::Status(status),
     };
     error.into()
@@ -532,7 +610,27 @@ mod tests {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     use super::*;
-    use crate::NativeSiphon;
+    use crate::{
+        NativeSiphon, NativeVolumeStore, SyncTransport,
+        volume::{
+            BackupOptions, ColdSegmentPolicy, InboxEntry, MergeRule, ReadView, RestoreOptions,
+            SyncConfig, SyncStatus, VolumeAdmin, VolumePrivacy, VolumeReader, VolumeSpec,
+        },
+    };
+
+    #[derive(Default)]
+    struct FixtureTransport(std::sync::Mutex<Vec<HostId>>);
+    impl SyncTransport for FixtureTransport {
+        fn configure(&self, config: SyncConfig) -> Result<(), StoreError> {
+            *self.0.lock().unwrap() = config.peers;
+            Ok(())
+        }
+        fn status(&self) -> Result<SyncStatus, StoreError> {
+            Ok(SyncStatus {
+                connected: self.0.lock().unwrap().clone(),
+            })
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires a built siphon-ffi shared library"]
@@ -546,6 +644,14 @@ mod tests {
         let signer_seed = [18; 32];
         let signer = SigningKey::from_bytes(&signer_seed);
         let device = DeviceId(signer.verifying_key().to_bytes());
+        let peer_seed = [19; 32];
+        let peer_device = DeviceId(
+            SigningKey::from_bytes(&peer_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let peer_recipient_secret = [33; 32];
+        let peer_recipient = PublicKey::from(&StaticSecret::from(peer_recipient_secret));
         let scope = ScopeId([91; 16]);
         let recipient_secret = [32; 32];
         let recipient = PublicKey::from(&StaticSecret::from(recipient_secret));
@@ -564,11 +670,29 @@ mod tests {
             },
         );
         roster.sign(&authority).unwrap();
+        roster.devices.insert(
+            peer_device,
+            RosterDevice {
+                agreement_key: peer_recipient.to_bytes(),
+                permissions: [Permission::Read, Permission::Write].into(),
+            },
+        );
+        roster.sign(&authority).unwrap();
         let envelope = KeyEnvelope::seal(
             scope,
             0,
             &ScopeKey([27; 32]),
             &recipient,
+            &authority,
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap()
+        .encode();
+        let peer_envelope = KeyEnvelope::seal(
+            scope,
+            0,
+            &ScopeKey([27; 32]),
+            &peer_recipient,
             &authority,
             &mut rand::rngs::OsRng,
         )
@@ -590,7 +714,15 @@ mod tests {
             .open_volume_writer(access(), &signer_seed, &[])
             .unwrap();
         let lease = writer.lease(None, 30_000).unwrap().await.unwrap();
-        let initial = engine.open_volume_view(access()).unwrap();
+        drop(engine.open_volume_view_async(access(), &[]).unwrap());
+        drop(
+            writer
+                .stage_blob_async(b"pin whose future was dropped")
+                .unwrap(),
+        );
+        let (initial, mut watch) = engine
+            .watch_volume(access(), &[], None, &[Bytes::from_static(b"stored")])
+            .unwrap();
         let key = Bytes::from_static(b"stored\0key");
         let attachment = writer.stage_blob(b"attachment from C ABI").unwrap();
         let retained = writer.stage_blob(b"held through engine close").unwrap();
@@ -611,6 +743,12 @@ mod tests {
         );
         // A head request queued behind the dropped completion is a worker barrier.
         assert!(engine.head(scope.0).unwrap().await.unwrap().is_some());
+        let change = tokio::time::timeout(std::time::Duration::from_secs(3), watch.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(change, Some(Ok(crate::volume::WatchEvent::Changed { keys, .. })) if keys == vec![key.clone()])
+        );
         assert!(initial.get(&key).unwrap().await.unwrap().is_none());
         let latest = engine.open_volume_view(access()).unwrap();
         assert_eq!(
@@ -619,6 +757,16 @@ mod tests {
         );
         let refs = latest.row_blobs(&key).unwrap().await.unwrap();
         assert_eq!(refs, vec![staged_ref.clone()]);
+        let page = latest
+            .scan_prefix(b"sto", crate::volume::ScanOrder::Asc, None, 1)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries,
+            [(key.clone(), Bytes::from_static(b"persisted"))]
+        );
+        assert!(page.cold_gap.is_none());
         assert_eq!(
             latest.get_blob(&refs[0]).unwrap().await.unwrap().as_slice(),
             b"attachment from C ABI"
@@ -671,8 +819,145 @@ mod tests {
             .unwrap()
             .await
             .unwrap();
+        let payload = InboxEntry {
+            id: [42; 16],
+            sender: HostId(peer_device.0),
+            hlc_ms: 1,
+            base_cursor: Some(expected),
+            expires_ms: None,
+            payload: Bytes::from_static(b"detached through ABI"),
+            blobs: vec![],
+        };
+        let peer = engine
+            .open_volume_writer(
+                VolumeReadAccess {
+                    device: peer_device.0,
+                    recipient_secret: &peer_recipient_secret,
+                    envelope: &peer_envelope,
+                    ..access()
+                },
+                &peer_seed,
+                &[],
+            )
+            .unwrap();
+        peer.enqueue_inbox(payload.clone(), Vec::new())
+            .unwrap()
+            .await
+            .unwrap();
+        drop(peer);
+        let batches = writer.peek_inbox_heads(&lease, 1).unwrap().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].entries, [payload]);
+        let pending = engine.open_volume_view(access()).unwrap();
+        assert_eq!(
+            pending.read_inbox_pending(1).unwrap().await.unwrap(),
+            batches
+        );
+        let ack = &batches[0];
+        let ack_cursor = writer
+            .commit(
+                &lease,
+                &pending.cursor().unwrap(),
+                vec![WriteOp::AckInboxHead {
+                    writer: ack.writer,
+                    head_hash: ack.head_hash,
+                    batch_digest: ack.batch_digest,
+                }],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        drop(pending);
+        let head = engine.open_volume_view(access()).unwrap();
+        assert!(
+            head.read_inbox_pending(1)
+                .unwrap()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(head);
+
+        engine
+            .bind_sync_transport(FixtureTransport::default())
+            .unwrap();
+        let mut store = NativeVolumeStore::new(engine.clone()).unwrap();
+        let spec = VolumeSpec {
+            id: VolumeId(scope.0),
+            privacy: VolumePrivacy::Strict,
+            merge_rule: MergeRule::Fenced,
+            archive_policies: Vec::new(),
+        };
+        store
+            .enroll(spec.clone(), access(), Some(&signer_seed))
+            .unwrap();
+        store.configure_admin(spec.id, Some(&[7; 32])).unwrap();
+        store.open_volume(spec.clone()).await.unwrap();
+        store
+            .configure_sync(SyncConfig {
+                peers: vec![HostId(device.0)],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.sync_status().await.unwrap().connected,
+            [HostId(device.0)]
+        );
+        assert_eq!(store.metrics_snapshot().await.unwrap().rows, 1);
+        let backup = dir.path().join("recovery.siphon");
+        let exported = store
+            .export_backup(
+                backup.clone(),
+                BackupOptions {
+                    cold_segments: ColdSegmentPolicy::RequireComplete,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.heads, std::slice::from_ref(&ack_cursor));
+        let imported = store
+            .restore_backup(
+                backup,
+                RestoreOptions {
+                    trusted_heads: vec![ack_cursor.clone()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported, exported);
+        let isolated = Rc::new(engine.open_restored().unwrap());
+        assert!(
+            isolated
+                .open_volume_writer(access(), &signer_seed, &[])
+                .is_err()
+        );
+        let recovered_view = isolated.open_volume_view(access()).unwrap();
+        assert_eq!(recovered_view.cursor().unwrap(), ack_cursor);
+        store.run_gc(Some(spec.id)).await.unwrap();
+        let fresh = store.open_view(spec.id).await.unwrap();
+        assert_eq!(fresh.cursor(), &ack_cursor);
+        assert_eq!(
+            fresh.get(b"stored\0key").await.unwrap().unwrap(),
+            b"updated".as_slice()
+        );
+        drop(fresh);
+        drop(store);
+        watch.close();
+        drop(watch);
         engine.close().unwrap().await.unwrap();
         drop(engine);
+        assert_eq!(
+            recovered_view
+                .get(b"stored\0key")
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"updated"
+        );
+        drop(recovered_view);
+        isolated.close().unwrap().await.unwrap();
         assert!(matches!(latest.cursor(), Err(Error::Status(ENGINE_CLOSED))));
         drop(writer);
         drop(initial);

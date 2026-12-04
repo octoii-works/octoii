@@ -2,6 +2,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use octoii_core::agent::ViewMutation;
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::schema::{VIEW_INDEX, view_key};
 use octoii_core::view::{DurableView, ViewIndex, ViewPayload, ViewTarget};
 use octoii_core::{
@@ -12,7 +13,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_sandbox::Executor;
 
 use crate::{Error, Result, args};
@@ -88,7 +88,7 @@ impl<E: Executor> Tool for ViewTool<E> {
     }
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
@@ -127,7 +127,7 @@ struct Empty {}
 impl<E: Executor> ViewTool<E> {
     async fn run(
         &self,
-        effect_id: EffectId,
+        effect_id: DispatchId,
         arguments: Value,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {

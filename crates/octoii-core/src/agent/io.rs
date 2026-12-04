@@ -248,6 +248,32 @@ pub async fn read_timeline(
     read_timeline_range(&ReadScopeCx::at(scope, snapshot), 1..=u64::MAX).await
 }
 
+pub async fn read_timeline_entry(
+    scope: &impl DurableReader,
+    snapshot: &ScopeSnapshot,
+    seq: u64,
+) -> Result<Option<ThreadEvent>, AgentError> {
+    Ok(
+        read_timeline_range(&ReadScopeCx::at(scope, snapshot), seq..=seq)
+            .await?
+            .into_iter()
+            .next()
+            .map(|(_, event)| event),
+    )
+}
+
+pub async fn read_timeline_tail(
+    scope: &impl DurableReader,
+    snapshot: &ScopeSnapshot,
+    limit: usize,
+) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
+    decode_timeline(
+        ReadScopeCx::at(scope, snapshot)
+            .read_latest_events(limit)
+            .await,
+    )
+}
+
 /// Storage reads used to build a model context window.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ContextReadMode {
@@ -297,8 +323,13 @@ async fn read_timeline_range(
     read: &ReadScopeCx<'_, impl DurableReader>,
     range: RangeInclusive<u64>,
 ) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
-    read.read_events_range(range)
-        .await
+    decode_timeline(read.read_events_range(range).await)
+}
+
+fn decode_timeline(
+    events: Result<Vec<(u64, Bytes)>, DurableError>,
+) -> Result<Vec<(u64, ThreadEvent)>, AgentError> {
+    events
         .map_err(|error| match error {
             DurableError::Db(error) => AgentError::Db(error),
             error => AgentError::Durable(error),

@@ -30,7 +30,7 @@ pub use codemode::{
 pub use interceptor::{ActDecision, TurnInterceptor};
 pub use io::{
     ContextReadMode, drain_inbox, forward_inbox, inbox_signal, propose_inbox, read_timeline,
-    read_window_events, submit_inbox,
+    read_timeline_entry, read_timeline_tail, read_window_events, submit_inbox,
 };
 pub use script::{script_call_id, script_key};
 pub use state::*;

@@ -10,13 +10,13 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     permissions::Writes,
     stream::{LiveEvent, LiveEventBus},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_sandbox::{
     CommandSpec, Executor, GrepMatch, ProcessIdentity, PtyProcess, PtySize,
     remote::{
@@ -366,7 +366,7 @@ impl<E: Executor + 'static> Processes<E> {
         LocalManagedExecutor::new(server, self.session, move || clock())
     }
 
-    fn key(&self, id: EffectId) -> RemoteEffectKey {
+    fn key(&self, id: DispatchId) -> RemoteEffectKey {
         RemoteEffectKey {
             scope_id: self.session.scope_id,
             effect_id: id.0,
@@ -399,7 +399,7 @@ impl<E: Executor + 'static> Processes<E> {
     pub(crate) async fn shell(
         &self,
         root: &Path,
-        id: EffectId,
+        id: DispatchId,
         call_id: &str,
         writes: Writes,
         arguments: Value,
@@ -523,7 +523,7 @@ impl<E: Executor + 'static> Processes<E> {
         &self,
         launch: ManagedLaunch,
         writes: Writes,
-        effect: EffectId,
+        effect: DispatchId,
     ) -> Result<Value> {
         let id = effect_resource_id("terminal", effect);
         let key = self.key(effect);
@@ -839,7 +839,7 @@ mod tests {
             "action": "run",
             "command": "printf before; printf err >&2; while ! test -e go; do /bin/sleep 0.05; done; printf after; printf second >&2; exit 7",
         });
-        let effect = EffectId([2; 16]);
+        let effect = DispatchId([2; 16]);
         let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(
                 processes.shell(&root, effect, "shell-call", Writes::Workspace, args),
@@ -889,7 +889,7 @@ mod tests {
                 "command": "/bin/stty -echo; printf ready; IFS= read -r line; /bin/stty size > size; printf '%s' \"$line\" > input; exec /bin/sleep 30",
             });
             let (launch, _) = managed_terminal_launch(&root, &args).unwrap().unwrap();
-            let effect = EffectId([3; 16]);
+            let effect = DispatchId([3; 16]);
             let opened = processes.open_terminal(launch, Writes::Workspace, effect).await.unwrap();
             let terminal = opened["id"].as_str().unwrap();
             let ManagedState::Running(process) = processes.poll(processes.key(effect)).await.unwrap().state else {

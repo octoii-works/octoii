@@ -9,6 +9,7 @@ description = "Safe Rust bindings for the Siphon native engine"
 [target.'cfg(unix)'.dependencies]
 futures-channel = "0.3"
 libloading = "0.8.9"
+postcard.workspace = true
 sha2 = "0.10"
 tempfile = "3"
 zeroize = "1"

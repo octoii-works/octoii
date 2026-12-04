@@ -1,5 +1,6 @@
 use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     advisory::{ADVISORIES, Advisory},
     agent::{AgentState, ThreadEvent},
@@ -20,7 +21,7 @@ use octoii_ext_std::{
 };
 use serde_json::{Value, json};
 use siphon_db::{GcsParams, KeyRange};
-use siphon_durable::{EffectId, ReadScopeCx};
+use siphon_durable::ReadScopeCx;
 use siphon_store::{RefStore, ScopeId, WatchFilter};
 
 use crate::{ExecutionHost, LocalProfile, memory::ProfileMemory};
@@ -416,7 +417,7 @@ impl ThreadHost for ProfileThreads {
     async fn create_child(
         &self,
         parent: ScopeId,
-        effect: EffectId,
+        effect: DispatchId,
         mode: Mode,
         request: ChildDispatch<'_>,
     ) -> Result<ScopeId> {
@@ -472,7 +473,7 @@ impl ThreadHost for ProfileThreads {
 
     async fn fork(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         mode: Mode,
         from_seq: Option<NonZeroU64>,
     ) -> Result<(ScopeId, Handoff)> {
@@ -637,7 +638,7 @@ mod tests {
                 handoff,
             }
         }
-        let effect = EffectId([13; 16]);
+        let effect = DispatchId([13; 16]);
         assert!(
             host.create_child(parent.scope_id, effect, Mode::Default, request(&handoff))
                 .await

@@ -155,11 +155,11 @@ mod tests {
     use octoii_core::agent::ToolEffectInput;
     use octoii_core::extension::Registrar;
     use octoii_core::llm::ToolCall;
+    use octoii_core::proc_kernel::DispatchId;
     use octoii_core::routing::DeviceSelector;
     use octoii_core::schema::Audience;
     use octoii_ext_std::ToolServices;
     use serde_json::json;
-    use siphon_durable::EffectId;
 
     use super::*;
     use octoii_client::NewThread;
@@ -213,7 +213,7 @@ mod tests {
             workspace_id: thread.workspace_id,
         };
         let tool = registrar.tool_for(&input).unwrap();
-        let output = tool.exec(EffectId([1; 16]), input).await.unwrap();
+        let output = tool.exec(DispatchId([1; 16]), input).await.unwrap();
         assert!(!output.is_error, "{output:?}");
         assert_eq!(output.result["code"], 0);
         assert_eq!(output.result["stdout"]["text"], "success");

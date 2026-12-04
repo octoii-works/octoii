@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use octoii_core::extension::LocalFuture;
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -9,7 +10,6 @@ use octoii_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 
 use crate::tool_result;
 use crate::tool_schema::{integer, native, object, text};
@@ -38,7 +38,7 @@ impl Tool for WebSearchTool {
     }
     fn exec<'a>(
         &'a self,
-        _: EffectId,
+        _: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

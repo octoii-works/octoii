@@ -50,6 +50,7 @@ impl ThreadRunner {
         dispatch: ManagedDispatch,
     ) -> Result<Bytes> {
         let input: ToolEffectInput = decode(payload)?;
+        let dispatch_id = octoii_core::proc_kernel::DispatchId(id.0);
         let epoch = self.check_tool_target(&input).await?;
         // The VM can report a successful relocation even after its old checkout
         // becomes invalid. Each tool it yields still checks the binding.
@@ -90,13 +91,16 @@ impl ThreadRunner {
                 }
             }
             let started_ms = self.profile.clock().now_ms();
-            let mut out = tool.exec(id, input).await.map_err(Error::Extension)?;
+            let mut out = tool
+                .exec(dispatch_id, input)
+                .await
+                .map_err(Error::Extension)?;
             let now_ms = self.profile.clock().now_ms();
             out.duration_ms = Some(now_ms.saturating_sub(started_ms));
             out
         };
         output.completed_ms = Some(self.profile.clock().now_ms() as i64);
-        self.blobs.bound_output(id, &mut output).await?;
+        self.blobs.bound_output(dispatch_id, &mut output).await?;
         if let Some(hub) = &self.hub {
             self.profile
                 .upload_effect_blobs(&self.scope, hub, self.blobs.staged_blobs())

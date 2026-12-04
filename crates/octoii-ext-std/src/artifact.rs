@@ -5,6 +5,7 @@ use std::rc::Rc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use octoii_core::agent::ArtifactMutation;
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
@@ -18,7 +19,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_sandbox::Executor;
 
 use crate::{
@@ -124,7 +124,7 @@ impl<E: Executor> Tool for ArtifactTool<E> {
     }
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
@@ -189,7 +189,7 @@ struct Update {
 impl<E: Executor> ArtifactTool<E> {
     async fn run(
         &self,
-        effect_id: EffectId,
+        effect_id: DispatchId,
         arguments: Value,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {

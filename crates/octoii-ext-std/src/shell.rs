@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -7,7 +8,6 @@ use octoii_core::{
     permissions::Effect,
 };
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_sandbox::Executor;
 
 use crate::tool_schema::{action, integer, native, text, variants};
@@ -60,7 +60,7 @@ where
     }
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

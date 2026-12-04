@@ -4965,6 +4965,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "siphon",
  "siphon-db",
  "siphon-durable",
@@ -5115,7 +5116,6 @@ dependencies = [
  "octoii-core",
  "serde",
  "serde_json",
- "siphon-durable",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -5144,7 +5144,6 @@ dependencies = [
  "serde",
  "serde_json",
  "siphon-db",
- "siphon-durable",
  "siphon-sandbox",
  "siphon-store",
  "tempfile",
@@ -5308,6 +5307,7 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tracing",
  "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]

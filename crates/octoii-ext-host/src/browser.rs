@@ -206,7 +206,7 @@ impl octoii_core::extension::Tool for BrowserExtension {
     }
     fn exec<'a>(
         &'a self,
-        id: siphon_durable::EffectId,
+        id: octoii_core::proc_kernel::DispatchId,
         input: octoii_core::agent::ToolEffectInput,
     ) -> octoii_core::extension::LocalFuture<'a, octoii_core::agent::ToolEffectOutput> {
         Box::pin(async move {
@@ -345,7 +345,7 @@ mod tests {
         registrar
             .tool_for(&input)
             .unwrap()
-            .exec(siphon_durable::EffectId([1; 16]), input)
+            .exec(octoii_core::proc_kernel::DispatchId([1; 16]), input)
             .await
             .unwrap();
         assert_eq!(driver.0.borrow().as_slice(), ["page"]);

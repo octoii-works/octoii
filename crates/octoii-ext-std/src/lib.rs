@@ -40,13 +40,13 @@ pub use storage::{BlobLoader, BlobStager};
 pub use thread::{ChildDispatch, ChildKind, ThreadHost, ThreadWait};
 pub use workspace_tools::{WorkspaceHost, WorkspacePatch, WorkspaceRequest, WorktreeAction};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectOutput, ViewMutation},
     view::{DurableView, ViewPayload},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -122,7 +122,7 @@ fn tool_error(error: Error) -> ToolEffectOutput {
     }
 }
 
-fn effect_resource_id(kind: &str, effect_id: EffectId) -> String {
+fn effect_resource_id(kind: &str, effect_id: DispatchId) -> String {
     format!("{kind}-{}-0", hex::encode(effect_id.0))
 }
 
@@ -237,7 +237,7 @@ mod tests {
             }
         }
 
-        async fn run(&self, id: EffectId, input: ToolEffectInput) -> ToolEffectOutput {
+        async fn run(&self, id: DispatchId, input: ToolEffectInput) -> ToolEffectOutput {
             let tool = match self.registrar.tool_for(&input) {
                 Ok(tool) => tool,
                 Err(error) => return tool_error(Error::Denied(error)),
@@ -293,7 +293,7 @@ mod tests {
                 "local_files": { "archive.zip": "source.zip" },
             }),
         );
-        let output = tools.run(EffectId([1; 16]), in_script(input)).await;
+        let output = tools.run(DispatchId([1; 16]), in_script(input)).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(output.views.len(), 1);
         let [ArtifactMutation::Put(manifest)] = output.artifacts.as_slice() else {
@@ -334,7 +334,7 @@ mod tests {
                 "id": manifest.id, "path": "archive.zip",
             }),
         );
-        let output = tools.run(EffectId([2; 16]), in_script(input)).await;
+        let output = tools.run(DispatchId([2; 16]), in_script(input)).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(
             STANDARD
@@ -355,7 +355,7 @@ mod tests {
         let invoke = |name, arguments| in_script(test_input(Audience::Working, name, arguments));
         let created = tools
             .run(
-                EffectId([10; 16]),
+                DispatchId([10; 16]),
                 invoke(
                     "artifact.create",
                     json!({
@@ -393,7 +393,10 @@ mod tests {
 
         let edit = json!({"id":initial.id,"expected_rev":1,"edits":[{"path":"notes.txt","operation":{"kind":"replace","old":"prior","new":"current"}}]});
         let updated = tools
-            .run(EffectId([11; 16]), invoke("artifact.update", edit.clone()))
+            .run(
+                DispatchId([11; 16]),
+                invoke("artifact.update", edit.clone()),
+            )
             .await;
         let [
             ArtifactMutation::Update {
@@ -418,14 +421,14 @@ mod tests {
         publish(next, 1_001).await;
 
         let conflict = tools
-            .run(EffectId([12; 16]), invoke("artifact.update", edit))
+            .run(DispatchId([12; 16]), invoke("artifact.update", edit))
             .await;
         assert!(conflict.is_error);
         assert_eq!(conflict.result["current_rev"], 2);
         assert!(conflict.artifacts.is_empty());
         let current = tools
             .run(
-                EffectId([13; 16]),
+                DispatchId([13; 16]),
                 invoke("artifact.read", json!({"id":initial.id,"path":"notes.txt"})),
             )
             .await;
@@ -451,7 +454,7 @@ mod tests {
         let code = json!({"code":"await tools.fs.write({path:'created.txt',content:'example'}); return 7;"});
         let denied = tools
             .run(
-                EffectId([1; 16]),
+                DispatchId([1; 16]),
                 test_input(Audience::Explorer, "execute", code.clone()),
             )
             .await;
@@ -459,7 +462,7 @@ mod tests {
         assert!(!temp.path().join("created.txt").exists());
         let yielded = tools
             .run(
-                EffectId([2; 16]),
+                DispatchId([2; 16]),
                 test_input(Audience::Working, "execute", code),
             )
             .await;
@@ -516,7 +519,7 @@ mod tests {
         }
         fn exec<'a>(
             &'a self,
-            _: EffectId,
+            _: DispatchId,
             input: ToolEffectInput,
         ) -> LocalFuture<'a, ToolEffectOutput> {
             Box::pin(async move {
@@ -613,7 +616,7 @@ mod tests {
         );
         let initial = tools
             .run(
-                EffectId([1; 16]),
+                DispatchId([1; 16]),
                 test_input(Audience::Explorer, "execute", json!({"code": source})),
             )
             .await;
@@ -639,7 +642,7 @@ mod tests {
             initial_calls[0].arguments.clone(),
         );
         first.invocation = Invocation::Script;
-        let first = tools.run(EffectId([2; 16]), first).await;
+        let first = tools.run(DispatchId([2; 16]), first).await;
         assert_eq!(calls.get(), 1);
         publish_settlement(&scope, &mut checkpoint, 1, 10, 2000, first).await;
         tools.blobs.release_published_blobs();
@@ -649,8 +652,8 @@ mod tests {
             test_services(&temp, scope.clone()).with_script_stepping(ScriptStepping::ColdReplay);
         let cold = RegisteredTools::new(&cold_services);
         let input = test_input(Audience::Explorer, "execute", Value::Null);
-        let resumed = tools.run(EffectId([3; 16]), input.clone()).await;
-        let oracle = cold.run(EffectId([3; 16]), input.clone()).await;
+        let resumed = tools.run(DispatchId([3; 16]), input.clone()).await;
+        let oracle = cold.run(DispatchId([3; 16]), input.clone()).await;
         assert_eq!(encode(&resumed).unwrap(), encode(&oracle).unwrap());
         assert!(!resumed.is_error, "{}", resumed.result);
         let resumed = resumed.script.unwrap();
@@ -669,8 +672,8 @@ mod tests {
 
         let third = tool_result(Ok(resumed_calls[0].arguments.clone()));
         publish_settlement(&scope, &mut checkpoint, 3, 11, 3000, third).await;
-        let resumed = tools.run(EffectId([4; 16]), input.clone()).await;
-        let oracle = cold.run(EffectId([4; 16]), input.clone()).await;
+        let resumed = tools.run(DispatchId([4; 16]), input.clone()).await;
+        let oracle = cold.run(DispatchId([4; 16]), input.clone()).await;
         assert_eq!(encode(&resumed).unwrap(), encode(&oracle).unwrap());
         assert!(!resumed.is_error, "{}", resumed.result);
         assert!(
@@ -679,8 +682,8 @@ mod tests {
 
         let denied = tool_error(Error::Denied("denied by approval".into()));
         publish_settlement(&scope, &mut checkpoint, 2, 12, 4000, denied).await;
-        let finished = tools.run(EffectId([5; 16]), input.clone()).await;
-        let oracle = cold.run(EffectId([5; 16]), input).await;
+        let finished = tools.run(DispatchId([5; 16]), input.clone()).await;
+        let oracle = cold.run(DispatchId([5; 16]), input).await;
         assert_eq!(encode(&finished).unwrap(), encode(&oracle).unwrap());
         assert!(!finished.is_error, "{}", finished.result);
         assert_eq!(
@@ -719,7 +722,7 @@ mod tests {
         ] {
             let output = tools
                 .run(
-                    EffectId([6; 16]),
+                    DispatchId([6; 16]),
                     test_input(Audience::Working, "execute", json!({"code":code})),
                 )
                 .await;
@@ -771,7 +774,7 @@ mod tests {
             "execute",
             json!({"code":"const name = search('display name', 1)[0].name; const tool = name.split('.').reduce((object, part) => object[part], tools); return await tool({name});"}),
         );
-        let output = tools.run(EffectId([1; 16]), input).await;
+        let output = tools.run(DispatchId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         let yielded = output.script.unwrap();
         let ScriptAction::Wait(calls) = yielded.action else {
@@ -864,7 +867,7 @@ mod tests {
         let code = json!({"code":"return [typeof tools.fs, search('fs.'), typeof tools.thread.read, search('thread.read')[0].name];"});
         let mut input = test_input(Audience::Working, "execute", code);
         input.caller = ToolCaller::ExternalHarness;
-        let output = tools.run(EffectId([1; 16]), input).await;
+        let output = tools.run(DispatchId([1; 16]), input).await;
         assert!(!output.is_error, "{}", output.result);
         assert_eq!(
             output.result["return"],
@@ -880,7 +883,7 @@ mod tests {
         std::fs::write(temp.path().join("large.txt"), "x".repeat(100_000)).unwrap();
         let output = tools
             .run(
-                EffectId([31; 16]),
+                DispatchId([31; 16]),
                 test_input(Audience::Working, "fs.read", json!({"path":"large.txt"})),
             )
             .await;
@@ -930,7 +933,7 @@ mod tests {
         let tools = RegisteredTools::new(&services);
         let output = tools
             .run(
-                EffectId([32; 16]),
+                DispatchId([32; 16]),
                 test_input(
                     Audience::Working,
                     "execute",

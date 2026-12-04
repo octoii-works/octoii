@@ -34,11 +34,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeSnapshot};
 use siphon_durable::Clock;
 use siphon_store::{
-    DeviceId, DeviceRoster, Durability, HlcTimestamp, PackStore, PersonalMembership, RefStore,
-    ScopeId,
+    DeviceId, DeviceRoster, Durability, HlcTimestamp, KeyEnvelope, PackStore, PersonalMembership,
+    RefStore, ScopeId,
 };
 use siphon_tokio::{TokioClock, TokioWorkPool};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::{Error, Result, remote::TunnelState};
 
@@ -54,6 +55,17 @@ pub type LocalScope =
     Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
 pub type ProcVolumeScope = Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
+
+/// Host credentials for enrolling one Proc volume through the native SDK.
+pub struct ProcVolumeCredentials {
+    pub authority: [u8; 32],
+    pub device: [u8; 32],
+    pub trusted_roster: [u8; 32],
+    pub roster: Vec<u8>,
+    pub envelope: Vec<u8>,
+    pub recipient_secret: Zeroizing<[u8; 32]>,
+    pub signer: Zeroizing<[u8; 32]>,
+}
 
 /// Verified host checkout held stable while the execution host dispatches a request.
 pub struct ExecutionCheckout {
@@ -277,6 +289,52 @@ impl LocalProfile {
                 Scope::new(reader, identity.signer.clone(), siphon_db::InlineWorkPool),
                 roster,
             ))
+        })
+    }
+
+    pub fn proc_native_enrollment(
+        &self,
+        directory: &Path,
+    ) -> Result<impl Fn([u8; 16]) -> Result<ProcVolumeCredentials> + use<>> {
+        let identity = Identity {
+            signer: self.identity.signer.clone(),
+            agreement: self.identity.agreement.clone(),
+        };
+        let membership = self.membership.for_proc_pack(directory)?;
+        let profile_membership = Rc::clone(&self.membership);
+        let catalog = self.catalog().id();
+        Ok(move |volume| {
+            let id = ScopeId(volume);
+            let scope = membership.open_scope(id, &identity, || {
+                let device = identity.id();
+                let roster = profile_membership.data.current(catalog)?;
+                let local = roster
+                    .devices
+                    .get(&device)
+                    .ok_or(Error::DeviceNotAuthorized)?;
+                Ok(BTreeMap::from([(device, local.clone())]))
+            })?;
+            let grants = membership.data.scopes.borrow();
+            let grant = grants.get(&id).ok_or(Error::MissingScopeRoster)?;
+            let mut envelope = None;
+            for value in &grant.envelopes {
+                let bytes = hex::decode(value)
+                    .map_err(|_| Error::InvalidEnrollment("invalid binary key envelope"))?;
+                let candidate = KeyEnvelope::decode(&bytes)?;
+                if candidate.scope_id == id && candidate.key_epoch == scope.roster.key_epoch {
+                    envelope = Some(bytes);
+                    break;
+                }
+            }
+            Ok(ProcVolumeCredentials {
+                authority: membership.data.authority.to_bytes(),
+                device: identity.id().0,
+                trusted_roster: scope.roster.id()?.0,
+                roster: scope.roster.encode()?,
+                envelope: envelope.ok_or(Error::DeviceNotAuthorized)?,
+                recipient_secret: Zeroizing::new(identity.agreement.to_bytes()),
+                signer: Zeroizing::new(*identity.signer.as_bytes()),
+            })
         })
     }
 

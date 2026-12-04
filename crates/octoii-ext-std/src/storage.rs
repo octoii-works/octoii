@@ -2,8 +2,9 @@ use std::{cell::RefCell, rc::Rc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ThreadEvent, ToolEffectOutput, ViewMutation},
+    agent::{ThreadEvent, ToolEffectOutput, ViewMutation, read_timeline_entry, read_timeline_tail},
     extension::LocalFuture,
     schema::decode,
     view::{DurableView, ViewPayload, ViewTarget},
@@ -11,7 +12,6 @@ use octoii_core::{
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use siphon_db::{BlobCap, BlobStore, Scope, ScopeSnapshot, WorkPool};
-use siphon_durable::{EffectId, ReadScopeCx};
 use siphon_store::{
     AuthVerifier, ChunkPin, ChunkStore, Durability, RefStore, ScopeId, ScopeKeyResolver,
 };
@@ -95,27 +95,19 @@ where
         if let Some(event) = self.get(&key).await? {
             return Ok(Some(decode(event.as_ref())?));
         }
-        let events = ReadScopeCx::at(self.storage.scope.reader(), &self.snapshot)
-            .read_events_range(seq..=seq)
+        read_timeline_entry(self.storage.scope.reader(), &self.snapshot, seq)
             .await
-            .map_err(Error::external)?;
-        events
-            .into_iter()
-            .next()
-            .map(|(_, raw)| decode(&raw))
-            .transpose()
-            .map_err(Error::from)
+            .map_err(Error::external)
     }
 
     async fn timeline(&self, limit: usize) -> Result<Value> {
-        let events = ReadScopeCx::at(self.storage.scope.reader(), &self.snapshot)
-            .read_latest_events(limit)
+        let events = read_timeline_tail(self.storage.scope.reader(), &self.snapshot, limit)
             .await
             .map_err(Error::external)?;
         let events = events
             .into_iter()
-            .map(|(seq, raw)| Ok(json!({ "seq": seq, "event": decode::<ThreadEvent>(&raw)? })))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(seq, event)| json!({ "seq": seq, "event": event }))
+            .collect();
         Ok(Value::Array(events))
     }
 
@@ -183,7 +175,7 @@ impl BlobStager {
         self.pending.take();
     }
 
-    pub async fn bound_output(&self, id: EffectId, output: &mut ToolEffectOutput) -> Result<()> {
+    pub async fn bound_output(&self, id: DispatchId, output: &mut ToolEffectOutput) -> Result<()> {
         if let Err(error) = self.spill_result(id, output).await {
             output.script = None;
             output.is_error = true;
@@ -199,7 +191,7 @@ impl BlobStager {
         Ok(())
     }
 
-    async fn spill_result(&self, id: EffectId, output: &mut ToolEffectOutput) -> Result<()> {
+    async fn spill_result(&self, id: DispatchId, output: &mut ToolEffectOutput) -> Result<()> {
         let bytes = serde_json::to_vec(&output.result)?;
         if bytes.len() <= 16 * 1024 {
             return Ok(());

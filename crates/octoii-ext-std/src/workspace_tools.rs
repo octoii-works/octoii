@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -8,7 +9,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 
 use crate::tool_schema::{action, array, native, object, text, variants};
 use crate::{Result, args, tool_result};
@@ -387,7 +387,7 @@ impl Tool for WorkspaceTool {
 
     fn exec<'a>(
         &'a self,
-        _: EffectId,
+        _: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

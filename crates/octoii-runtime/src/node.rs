@@ -724,7 +724,7 @@ pub(crate) mod tests {
         }
         fn exec<'a>(
             &'a self,
-            _: siphon_durable::EffectId,
+            _: octoii_core::proc_kernel::DispatchId,
             _: octoii_core::agent::ToolEffectInput,
         ) -> LocalFuture<'a, octoii_core::agent::ToolEffectOutput> {
             Box::pin(async {

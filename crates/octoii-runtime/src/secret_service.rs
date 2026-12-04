@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     catalog::McpTransport,
     driver::{DriverBinding, HarnessInstanceRef},
@@ -10,7 +11,7 @@ use octoii_ext_std::{
     mcp::HttpMcpClient,
 };
 use serde_json::Value;
-use siphon_durable::{Clock, EffectId};
+use siphon_durable::Clock;
 use siphon_store::ScopeId;
 
 use crate::{
@@ -28,7 +29,7 @@ struct Origin {
 }
 
 struct Grant {
-    effect: EffectId,
+    effect: DispatchId,
     origin: Origin,
     label: Option<String>,
     collection: Option<[u8; 32]>,
@@ -189,7 +190,7 @@ impl SecretHost for ProfileSecrets {
 
     async fn issue(
         &self,
-        effect: EffectId,
+        effect: DispatchId,
         label: String,
         purpose: String,
         consumer: SecretConsumer,
@@ -308,7 +309,7 @@ mod tests {
         assert_eq!(descriptors[0].label, "fixture");
         assert!(
             host.issue(
-                EffectId([1; 16]),
+                DispatchId([1; 16]),
                 "missing".into(),
                 "fixture purpose".into(),
                 consumer.clone(),
@@ -319,7 +320,7 @@ mod tests {
         );
         let grant = host
             .issue(
-                EffectId([2; 16]),
+                DispatchId([2; 16]),
                 "fixture".into(),
                 "fixture purpose".into(),
                 consumer.clone(),
@@ -402,7 +403,7 @@ mod tests {
         assert!(profile.secret("new").await.unwrap().is_none());
         let issue = |effect, digest, signer| {
             host.issue(
-                EffectId([effect; 16]),
+                DispatchId([effect; 16]),
                 "new".into(),
                 "publish once".into(),
                 consumer.clone(),
@@ -469,7 +470,7 @@ mod tests {
         )
         .unwrap();
         let grant = |expires_ms| Grant {
-            effect: EffectId([3; 16]),
+            effect: DispatchId([3; 16]),
             origin: origin.clone(),
             label: Some("fixture vault key".into()),
             collection: None,

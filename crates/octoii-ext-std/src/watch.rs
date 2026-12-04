@@ -1,5 +1,6 @@
 use std::{num::NonZeroU64, rc::Rc};
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{
         AgentState, ToolEffectInput, ToolEffectOutput, WatchDirective, WatchRecord, WatchTrigger,
@@ -11,7 +12,6 @@ use octoii_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_store::ScopeId;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -106,7 +106,7 @@ impl Tool for ScheduleTool {
 
     fn exec<'a>(
         &'a self,
-        id: EffectId,
+        id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {
@@ -132,7 +132,7 @@ impl ScheduleTool {
 
     async fn run(
         &self,
-        id: EffectId,
+        id: DispatchId,
         arguments: Value,
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {

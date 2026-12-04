@@ -3,6 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bytes::Bytes;
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{
         Invocation, MAX_CODE_MODE_SOURCE, MAX_SCRIPT_HISTORY_BATCHES, ScriptAction, ScriptCall,
@@ -25,7 +26,6 @@ use octoii_script::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use siphon_db::BlobCap;
-use siphon_durable::EffectId;
 
 use crate::{
     Error, Result, args,
@@ -200,7 +200,7 @@ impl Tool for ExecuteTool {
 
     fn exec<'a>(
         &'a self,
-        _id: EffectId,
+        _id: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move {

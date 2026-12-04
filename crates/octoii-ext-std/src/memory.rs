@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
     agent::{ToolEffectInput, ToolEffectOutput, ToolIdempotency},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
@@ -14,7 +15,6 @@ use octoii_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_durable::EffectId;
 use siphon_store::ScopeId;
 
 use crate::tool_schema::{integer, native, object, tagged, text, variants};
@@ -108,7 +108,7 @@ impl Tool for MemoryTool {
     }
     fn exec<'a>(
         &'a self,
-        _: EffectId,
+        _: DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput> {
         Box::pin(async move { Ok(self.run(input).await.unwrap_or_else(tool_error)) })

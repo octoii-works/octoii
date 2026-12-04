@@ -59,7 +59,7 @@ pub trait Tool {
     }
     fn exec<'a>(
         &'a self,
-        id: siphon_durable::EffectId,
+        id: crate::proc_kernel::DispatchId,
         input: ToolEffectInput,
     ) -> LocalFuture<'a, ToolEffectOutput>;
 }
@@ -470,7 +470,7 @@ mod tests {
         }
         fn exec<'a>(
             &'a self,
-            _: siphon_durable::EffectId,
+            _: crate::proc_kernel::DispatchId,
             _: ToolEffectInput,
         ) -> LocalFuture<'a, ToolEffectOutput> {
             Box::pin(async { Ok(ToolEffectOutput::default()) })

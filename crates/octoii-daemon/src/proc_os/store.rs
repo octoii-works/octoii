@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use octoii_client::proc_os::ProcRpcError;
@@ -10,7 +10,9 @@ use octoii_core::proc_kernel::{
 };
 use octoii_storage::{
     AdvanceOutcome, Alarm, Cursor, HlcTimestamp, HostId as StoreHostId, OctoiiStore, OutboxMessage,
-    ReadView, ScanOrder, ScanPage, SessionKey, SiphonVolumeStore, StoreError, Volume, WriteOp,
+    ReadView, ScanOrder, ScanPage, SessionKey, SiphonVolumeStore, StoreError, Volume,
+    VolumePrivacy, WriteOp,
+    native::{Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess},
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -38,14 +40,31 @@ const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const PAGE: usize = 256;
 
 type Result<T> = std::result::Result<T, ProcRpcError>;
-type Backend = SiphonVolumeStore<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
+#[path = "volume_backend.rs"]
+mod volume_backend;
+use volume_backend::Backend;
+
+type RustBackend =
+    SiphonVolumeStore<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
 type ScopeOpener =
     dyn Fn(ScopeId) -> octoii_runtime::Result<(octoii_runtime::ProcVolumeScope, DeviceRoster)>;
+type NativeOpener =
+    dyn Fn([u8; 16]) -> octoii_runtime::Result<octoii_runtime::ProcVolumeCredentials>;
+
+enum ProcPack {
+    Rust {
+        pack: Arc<PackStore>,
+        open_scope: Box<ScopeOpener>,
+    },
+    Native {
+        engine: Rc<Engine>,
+        open_scope: Box<NativeOpener>,
+    },
+}
 
 pub(super) struct ProcStore {
     volumes: OctoiiStore<Backend>,
-    open_scope: Box<ScopeOpener>,
-    pack: Arc<PackStore>,
+    pack: ProcPack,
     catalog_open: bool,
     private: PathBuf,
     bindings: PathBuf,
@@ -67,6 +86,14 @@ pub(super) struct LocalBinding {
 
 impl ProcStore {
     pub(super) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
+        let native = configured_native_library()?;
+        Self::open_with_library(profile, native.as_ref()).await
+    }
+
+    async fn open_with_library(
+        profile: &crate::LocalProfile,
+        native: Option<&NativeSiphon>,
+    ) -> Result<Self> {
         let private = profile.directory().join("proc.v1");
         files::private_directory(&private).map_err(host_error)?;
         if private
@@ -82,36 +109,58 @@ impl ProcStore {
         files::private_directory(&bindings).map_err(host_error)?;
         let pack_path = private.join("pack");
         files::private_directory(&pack_path).map_err(host_error)?;
-        let pack = Arc::new(PackStore::open(pack_path).map_err(host_error)?);
         let authority = StoreHostId(profile.authority_id().0);
-        let clock = profile.clock();
-        let node_id = u32::from_be_bytes(*profile.device_id().0.first_chunk().unwrap());
-        let mut backend = Backend::daemon_writer(authority, move || HlcTimestamp {
-            physical_ms: clock.now_ms(),
-            logical: 0,
-            node_id,
-        });
-        backend.attach_local_pack(pack.clone());
-        let mut store = Self {
-            volumes: OctoiiStore::daemon_writer(backend, authority),
-            open_scope: Box::new(
+        let (backend, pack) = if let Some(native) = native {
+            let engine = Rc::new(native.open(&pack_path).map_err(host_error)?);
+            let backend = Backend::Native(Box::new(
+                NativeVolumeStore::new(engine.clone()).map_err(host_error)?,
+            ));
+            let open_scope = Box::new(
+                profile
+                    .proc_native_enrollment(&private)
+                    .map_err(host_error)?,
+            );
+            (backend, ProcPack::Native { engine, open_scope })
+        } else {
+            let pack = Arc::new(PackStore::open(pack_path).map_err(host_error)?);
+            let clock = profile.clock();
+            let node_id = u32::from_be_bytes(*profile.device_id().0.first_chunk().unwrap());
+            let mut backend = RustBackend::daemon_writer(authority, move || HlcTimestamp {
+                physical_ms: clock.now_ms(),
+                logical: 0,
+                node_id,
+            });
+            backend.attach_local_pack(pack.clone());
+            let open_scope = Box::new(
                 profile
                     .proc_volume_opener(&private, pack.clone())
                     .map_err(host_error)?,
-            ),
+            );
+            (
+                Backend::Rust(Box::new(backend)),
+                ProcPack::Rust { pack, open_scope },
+            )
+        };
+        let mut store = Self {
+            volumes: OctoiiStore::daemon_writer(backend, authority),
             pack,
             catalog_open: false,
             private,
             bindings,
         };
         let catalog = ScopeId(store.volumes.volume_id(Volume::Catalog).0);
-        if store
-            .pack
-            .get_ref(catalog)
-            .await
-            .map_err(host_error)?
-            .is_some()
-        {
+        let catalog_exists = match &store.pack {
+            ProcPack::Rust { pack, .. } => {
+                pack.get_ref(catalog).await.map_err(host_error)?.is_some()
+            }
+            ProcPack::Native { engine, .. } => engine
+                .head(catalog.0)
+                .map_err(host_error)?
+                .await
+                .map_err(host_error)?
+                .is_some(),
+        };
+        if catalog_exists {
             store.open_catalog().await?;
         }
         for session in store.load_session_index().await? {
@@ -130,22 +179,43 @@ impl ProcStore {
 
     async fn enroll(&mut self, volume: Volume) -> Result<()> {
         let id = ScopeId(self.volumes.volume_id(volume).0);
-        let (scope, roster) = (self.open_scope)(id).map_err(host_error)?;
-        let roster_id = roster.id().map_err(host_error)?;
-        let encoded = Bytes::from(roster.encode().map_err(host_error)?);
-        self.pack
-            .put_batch(&[(roster_id, encoded)], Durability::FullSync)
-            .await
-            .map_err(host_error)?;
-        let inbox_writers = roster
-            .devices
-            .iter()
-            .filter(|(_, device)| device.permissions.contains(&Permission::Write))
-            .map(|(id, _)| *id)
-            .collect();
-        let backend = self.volumes.substrate_mut();
-        backend.enroll(volume, scope, inbox_writers)?;
-        backend.update_backup_roster(roster)?;
+        match (&self.pack, self.volumes.substrate_mut()) {
+            (ProcPack::Rust { pack, open_scope }, Backend::Rust(backend)) => {
+                let (scope, roster) = open_scope(id).map_err(host_error)?;
+                let roster_id = roster.id().map_err(host_error)?;
+                let encoded = Bytes::from(roster.encode().map_err(host_error)?);
+                pack.put_batch(&[(roster_id, encoded)], Durability::FullSync)
+                    .await
+                    .map_err(host_error)?;
+                let inbox_writers = roster
+                    .devices
+                    .iter()
+                    .filter(|(_, device)| device.permissions.contains(&Permission::Write))
+                    .map(|(id, _)| *id)
+                    .collect();
+                backend.enroll(volume, scope, inbox_writers)?;
+                backend.update_backup_roster(roster)?;
+            }
+            (ProcPack::Native { open_scope, .. }, Backend::Native(backend)) => {
+                let grant = open_scope(id.0).map_err(host_error)?;
+                let spec = volume.spec(StoreHostId(grant.authority));
+                backend.enroll(
+                    spec.clone(),
+                    VolumeReadAccess {
+                        volume: spec.id,
+                        authority: grant.authority,
+                        trusted_roster: grant.trusted_roster,
+                        device: grant.device,
+                        recipient_secret: &grant.recipient_secret,
+                        roster: &grant.roster,
+                        envelope: &grant.envelope,
+                        strict: spec.privacy == VolumePrivacy::Strict,
+                    },
+                    Some(&grant.signer),
+                )?;
+            }
+            _ => return Err(invalid_store("Proc pack and storage backend do not match")),
+        }
         self.volumes.open_volume(volume).await?;
         Ok(())
     }
@@ -790,6 +860,28 @@ impl ProcStore {
     }
 }
 
+fn configured_native_library() -> Result<Option<NativeSiphon>> {
+    match (
+        std::env::var_os("OCTOII_SIPHON_LIBRARY"),
+        std::env::var_os("OCTOII_SIPHON_SHA256"),
+    ) {
+        (None, None) => Ok(None),
+        (Some(path), Some(digest)) => {
+            let digest = digest
+                .to_str()
+                .ok_or_else(|| invalid_store("native Siphon digest must be hexadecimal"))?;
+            let mut sha256 = [0; 32];
+            hex::decode_to_slice(digest, &mut sha256).map_err(host_error)?;
+            NativeSiphon::load_verified(std::path::Path::new(&path), sha256)
+                .map(Some)
+                .map_err(host_error)
+        }
+        _ => Err(invalid_store(
+            "configure both OCTOII_SIPHON_LIBRARY and OCTOII_SIPHON_SHA256",
+        )),
+    }
+}
+
 pub(super) struct PendingDispatch {
     pub(super) id: DispatchId,
     lease: LeaseGuard,
@@ -895,7 +987,10 @@ mod tests {
         store.write_workspaces(&[workspace]).unwrap();
         store.write_session(&session).await.unwrap();
         let scope = ScopeId(store.volumes.volume_id(Volume::Session(session.id.0)).0);
-        let head = store.pack.get_ref(scope).await.unwrap().unwrap();
+        let ProcPack::Rust { pack, .. } = &store.pack else {
+            panic!("expected a Rust pack")
+        };
+        let head = pack.get_ref(scope).await.unwrap().unwrap();
         assert_eq!(head.writer, profile.device_id());
         assert!(head.auth_ref.is_some());
         assert!(head.lease.is_some());
@@ -905,9 +1000,76 @@ mod tests {
 
         let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
         let store = ProcStore::open(&profile).await.unwrap();
-        assert_eq!(store.pack.get_ref(scope).await.unwrap(), Some(head));
+        let ProcPack::Rust { pack, .. } = &store.pack else {
+            panic!("expected a Rust pack")
+        };
+        assert_eq!(pack.get_ref(scope).await.unwrap(), Some(head));
         let kernel = store.load_kernel(host).await.unwrap();
         assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a built siphon-ffi shared library"]
+    async fn native_proc_store_reads_and_updates_an_existing_signed_pack() {
+        use sha2::{Digest, Sha256};
+
+        let file = std::path::PathBuf::from(std::env::var_os("SIPHON_FFI_TEST_LIBRARY").unwrap());
+        let digest = Sha256::digest(std::fs::read(&file).unwrap()).into();
+        let library = NativeSiphon::load_verified(&file, digest).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let host = HostId(profile.device_id().0);
+        let workspace = WorkspaceRegistration {
+            id: WorkspaceId([81; 16]),
+            root: directory.path().into(),
+            generation: 1,
+            identity: WorkspaceIdentity {
+                device: 1,
+                inode: 2,
+            },
+        };
+        let original = SessionRecord {
+            id: SessionId([82; 16]),
+            workspace: workspace.id,
+            title: "Rust pack".into(),
+            created_ms: 1,
+        };
+        let added = SessionRecord {
+            id: SessionId([83; 16]),
+            workspace: workspace.id,
+            title: "Native ABI".into(),
+            created_ms: 2,
+        };
+        let mut legacy = ProcStore::open_with_library(&profile, None).await.unwrap();
+        legacy.write_workspaces(&[workspace]).unwrap();
+        legacy.write_session(&original).await.unwrap();
+        drop(legacy);
+
+        let mut native = ProcStore::open_with_library(&profile, Some(&library))
+            .await
+            .unwrap();
+        assert_eq!(
+            native
+                .load_kernel(host)
+                .await
+                .unwrap()
+                .sessions()
+                .collect::<Vec<_>>(),
+            [&original]
+        );
+        native.write_session(&added).await.unwrap();
+        drop(native);
+
+        let legacy = ProcStore::open_with_library(&profile, None).await.unwrap();
+        assert_eq!(
+            legacy
+                .load_kernel(host)
+                .await
+                .unwrap()
+                .sessions()
+                .collect::<Vec<_>>(),
+            [&original, &added]
+        );
     }
 
     #[tokio::test]
