@@ -1,10 +1,15 @@
 //! Agent-OS process service hosted by the resident daemon.
 
+mod builtin;
+#[cfg(feature = "harnesses")]
+mod direct;
 mod files;
 mod profiles;
 mod pty;
 mod runtime;
+mod search;
 mod store;
+mod structured;
 mod terminal;
 mod ui;
 mod ui_output;
@@ -25,7 +30,7 @@ use tokio::{
     time::{self, timeout},
 };
 
-use crate::{LocalProfile, ipc::LocalListener};
+use crate::ipc::LocalListener;
 use runtime::{Attached, Dispatch, Runtime};
 use store::service_error;
 
@@ -43,12 +48,13 @@ pub(crate) struct ProcServer {
 }
 
 impl ProcServer {
-    pub(crate) async fn open(profile: &LocalProfile) -> crate::Result<Self> {
+    pub(crate) async fn open(node: Rc<octoii_runtime::hosting::Node>) -> crate::Result<Self> {
+        let profile = node.profile();
         let directory = profile.directory().canonicalize()?;
         let socket = directory.join(SOCKET_NAME);
         let listener = LocalListener::bind(socket.clone()).await?;
         let runtime = Rc::new(
-            Runtime::open(profile, socket)
+            Runtime::open(profile, socket, Some(node.clone()))
                 .await
                 .map_err(service_error)?,
         );

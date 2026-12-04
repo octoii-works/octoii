@@ -28,7 +28,7 @@ pub fn run_term_holder_entry(args: impl IntoIterator<Item = OsString>) -> crate:
     Ok(())
 }
 
-fn open_workspace(path: &Path) -> io::Result<std::fs::File> {
+pub(super) fn open_workspace(path: &Path) -> io::Result<std::fs::File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -39,7 +39,7 @@ pub(super) fn workspace_identity(path: &Path) -> io::Result<WorkspaceIdentity> {
     identity(&open_workspace(path)?)
 }
 
-fn identity(directory: &std::fs::File) -> io::Result<WorkspaceIdentity> {
+pub(super) fn identity(directory: &std::fs::File) -> io::Result<WorkspaceIdentity> {
     let metadata = directory.metadata()?;
     Ok(WorkspaceIdentity {
         device: metadata.dev(),
@@ -117,7 +117,7 @@ fn supported_shell(program: &Path) -> bool {
     )
 }
 
-fn pass_default_environment(name: &OsStr) -> bool {
+pub(super) fn pass_default_environment(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         matches!(
             name,

@@ -1,10 +1,10 @@
 //! Volume data, synchronization and administrative contracts.
 
+use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -33,26 +33,59 @@ pub struct HlcTimestamp {
 /// A verified head coordinate bound to exactly one volume.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct Cursor {
-    pub(crate) volume: VolumeId,
-    pub(crate) epoch: u64,
-    pub(crate) seq: u64,
-    pub(crate) key_epoch: u32,
-    pub(crate) head_hash: [u8; 32],
+    volume: VolumeId,
+    epoch: u64,
+    seq: u64,
+    key_epoch: u32,
+    head_hash: [u8; 32],
 }
 
 impl Cursor {
+    /// Construct a coordinate from a store's verified head.
+    pub fn new(
+        volume: VolumeId,
+        epoch: u64,
+        seq: u64,
+        key_epoch: u32,
+        head_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            volume,
+            epoch,
+            seq,
+            key_epoch,
+            head_hash,
+        }
+    }
+
     pub fn volume(&self) -> VolumeId {
         self.volume
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
+    pub fn head_hash(&self) -> [u8; 32] {
+        self.head_hash
     }
 }
 
 /// An opaque 64-byte capability together with key generation and length.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct BlobRef {
-    pub(crate) id: [u8; 32],
-    pub(crate) key: [u8; 32],
-    pub(crate) key_epoch: u32,
-    pub(crate) size: u64,
+    id: [u8; 32],
+    key: [u8; 32],
+    key_epoch: u32,
+    size: u64,
 }
 
 impl fmt::Debug for BlobRef {
@@ -65,6 +98,25 @@ impl fmt::Debug for BlobRef {
 }
 
 impl BlobRef {
+    /// Build an opaque reference from backend-issued capability bytes.
+    pub fn new(id: [u8; 32], key: [u8; 32], key_epoch: u32, size: u64) -> Self {
+        Self {
+            id,
+            key,
+            key_epoch,
+            size,
+        }
+    }
+
+    /// Capability bytes for the storage backend. The second component is secret.
+    pub fn capability(&self) -> (&[u8; 32], &[u8; 32]) {
+        (&self.id, &self.key)
+    }
+
+    pub fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -72,14 +124,9 @@ impl BlobRef {
 
 /// Dropping a staged handle releases its live GC pin.
 pub struct StagedBlob {
-    pub(crate) volume: VolumeId,
-    pub(crate) reference: BlobRef,
-    pub(crate) pin: StagingPin,
-}
-
-pub(crate) enum StagingPin {
-    Local(Arc<()>),
-    Siphon(siphon_db::StagedScopeBlob),
+    volume: VolumeId,
+    reference: BlobRef,
+    pin: Box<dyn Any + Send + Sync>,
 }
 
 impl fmt::Debug for StagedBlob {
@@ -93,8 +140,35 @@ impl fmt::Debug for StagedBlob {
 }
 
 impl StagedBlob {
+    /// Transfer ownership of a backend's live pin into a staged capability.
+    pub fn from_pin<P: Send + Sync + 'static>(
+        volume: VolumeId,
+        reference: BlobRef,
+        pin: P,
+    ) -> Self {
+        Self {
+            volume,
+            reference,
+            pin: Box::new(pin),
+        }
+    }
+
+    pub fn volume(&self) -> VolumeId {
+        self.volume
+    }
+
     pub fn blob_ref(&self) -> &BlobRef {
         &self.reference
+    }
+
+    /// Borrow the live pin for validation by the backend that issued it.
+    pub fn pin<P: Any>(&self) -> Option<&P> {
+        self.pin.downcast_ref()
+    }
+
+    /// Transfer the original pin into a backend commit. A mismatched pin is released.
+    pub fn into_pin<P: Any>(self) -> Option<P> {
+        self.pin.downcast().ok().map(|pin| *pin)
     }
 }
 

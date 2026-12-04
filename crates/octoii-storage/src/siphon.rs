@@ -266,13 +266,13 @@ pub struct SiphonReadView<C, R, A, K> {
 }
 
 fn head_cursor(scope: ScopeId, head: Option<&SignedRefHead>, hash: Option<RefHash>) -> Cursor {
-    Cursor {
-        volume: VolumeId(scope.0),
-        epoch: head.map_or(0, |head| head.epoch),
-        seq: head.map_or(0, |head| head.seq),
-        key_epoch: head.map_or(0, |head| head.key_epoch),
-        head_hash: hash.map_or([0; 32], |hash| hash.0),
-    }
+    Cursor::new(
+        VolumeId(scope.0),
+        head.map_or(0, |head| head.epoch),
+        head.map_or(0, |head| head.seq),
+        head.map_or(0, |head| head.key_epoch),
+        hash.map_or([0; 32], |hash| hash.0),
+    )
 }
 
 impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> SiphonReadView<C, R, A, K> {
@@ -634,7 +634,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> WatchStat
                     .await
                     .map_err(db_error)?;
                 return Ok(Some(WatchEvent::InboxChanged {
-                    volume: self.previous.volume,
+                    volume: self.previous.volume(),
                     writer: HostId(head.writer.0),
                 }));
             }
@@ -644,7 +644,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> WatchStat
         if head.as_ref().is_some_and(siphon_store::is_scope_tombstone) {
             self.ended = true;
             return Ok(Some(WatchEvent::Tombstoned {
-                volume: self.previous.volume,
+                volume: self.previous.volume(),
             }));
         }
         let current = reader.snapshot_at(head).await.map_err(db_error)?;
@@ -666,7 +666,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> WatchStat
                 let key = change.key();
                 if let Some(writer) = siphon_db::inbox::drain_writer(key) {
                     self.pending_inbox.push_back(WatchEvent::InboxChanged {
-                        volume: cursor.volume,
+                        volume: cursor.volume(),
                         writer: HostId(writer.0),
                     });
                 }
@@ -1084,10 +1084,10 @@ fn attachments(
                 ScopeId(volume.0),
                 &blob,
             ))),
-            BlobAttach::Staged(staged) if staged.volume == volume => match staged.pin {
-                StagingPin::Siphon(pin) => Ok(siphon_db::BlobAttach::Staged(pin)),
-                StagingPin::Local(_) => Err(StoreError::Unauthorized),
-            },
+            BlobAttach::Staged(staged) if staged.volume() == volume => staged
+                .into_pin()
+                .map(siphon_db::BlobAttach::Staged)
+                .ok_or(StoreError::Unauthorized),
             BlobAttach::Staged(_) => Err(StoreError::Unauthorized),
         })
         .collect()
@@ -1105,11 +1105,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver, Access: C
             let scope = self.binding(volume)?.writer()?;
             let view = scope.reader().snapshot().await.map_err(db_error)?;
             let pin = scope.stage_row_blob(&view, data).await.map_err(db_error)?;
-            Ok(StagedBlob {
-                volume,
-                reference: from_blob(pin.blob_ref()),
-                pin: StagingPin::Siphon(pin),
-            })
+            Ok(StagedBlob::from_pin(volume, from_blob(pin.blob_ref()), pin))
         })
     }
 }
@@ -1402,10 +1398,10 @@ fn archive_prefix<'a>(policy: &DbArchivePolicy, prefix: &'a [u8]) -> Option<(&'a
 
 fn consecutive(head: Option<&SignedRefHead>, previous: &Cursor) -> bool {
     head.is_some_and(|head| {
-        head.epoch == previous.epoch
-            && previous.seq.checked_add(1) == Some(head.seq)
-            && head.key_epoch == previous.key_epoch
-            && head.parents.contains(&RefHash(previous.head_hash))
+        head.epoch == previous.epoch()
+            && previous.seq().checked_add(1) == Some(head.seq)
+            && head.key_epoch == previous.key_epoch()
+            && head.parents.contains(&RefHash(previous.head_hash()))
     })
 }
 
@@ -1414,7 +1410,7 @@ fn visible(key: &[u8]) -> bool {
 }
 
 fn require_volume(volume: VolumeId, cursor: &Cursor) -> Result<()> {
-    if cursor.volume != volume {
+    if cursor.volume() != volume {
         return Err(StoreError::IntegrityViolation(
             IntegrityKind::CursorVolumeMismatch,
         ));
@@ -1423,12 +1419,12 @@ fn require_volume(volume: VolumeId, cursor: &Cursor) -> Result<()> {
 }
 
 fn check_progress(previous: &Cursor, current: &Cursor) -> Result<()> {
-    let before = (previous.epoch, previous.seq);
-    let after = (current.epoch, current.seq);
-    if previous.head_hash == [0; 32] {
+    let before = (previous.epoch(), previous.seq());
+    let after = (current.epoch(), current.seq());
+    if previous.head_hash() == [0; 32] {
         return Ok(());
     }
-    if current.key_epoch < previous.key_epoch {
+    if current.key_epoch() < previous.key_epoch() {
         return Err(StoreError::IntegrityViolation(
             IntegrityKind::KeyEpochRollback,
         ));
@@ -1440,26 +1436,27 @@ fn check_progress(previous: &Cursor, current: &Cursor) -> Result<()> {
 }
 
 fn to_blob(scope: ScopeId, blob: &BlobRef) -> siphon_db::BlobRef {
+    let (id, key) = blob.capability();
     siphon_db::BlobRef {
         scope,
         link: siphon_db::BlobLink {
             cap: siphon_db::BlobCap(ChunkCap {
-                id: ChunkId(blob.id),
-                key: ChunkKey(blob.key),
+                id: ChunkId(*id),
+                key: ChunkKey(*key),
             }),
-            key_epoch: blob.key_epoch,
+            key_epoch: blob.key_epoch(),
         },
-        len: blob.size,
+        len: blob.size(),
     }
 }
 
 fn from_blob(blob: &siphon_db::BlobRef) -> BlobRef {
-    BlobRef {
-        id: blob.link.cap.id().0,
-        key: blob.link.cap.0.key.0,
-        key_epoch: blob.link.key_epoch,
-        size: blob.len,
-    }
+    BlobRef::new(
+        blob.link.cap.id().0,
+        blob.link.cap.0.key.0,
+        blob.link.key_epoch,
+        blob.len,
+    )
 }
 
 fn invalid(reason: &str) -> StoreError {

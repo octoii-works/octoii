@@ -6,9 +6,10 @@ use bytes::Bytes;
 
 use crate::error::StoreError;
 use crate::volume::{
-    AdvanceOutcome, ArchivePolicy, BlobAttach, BlobStaging, Cursor, HostId, InboxEntry,
-    InboxHeadBatch, InboxStore, LeaseGuard, LocalFuture, MergeRule, StagedBlob, VolumeAdmin,
-    VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter, WatchStream, WriteOp,
+    AdvanceOutcome, ArchivePolicy, BlobAttach, BlobStaging, Cursor, HlcTimestamp, HostId,
+    InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard, LocalFuture, MergeRule, StagedBlob,
+    VolumeAdmin, VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter, WatchStream,
+    WriteOp,
 };
 
 mod delivery;
@@ -341,6 +342,10 @@ impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
 }
 
 impl<S: VolumeWriter> OctoiiStore<S, DaemonWriter> {
+    pub async fn lease_time(&self, lease: &LeaseGuard) -> Result<HlcTimestamp, StoreError> {
+        self.substrate.lease_time(lease).await
+    }
+
     pub async fn acquire_lease(
         &self,
         volume: Volume,

@@ -14,9 +14,9 @@ futures-util.workspace = true
 postcard.workspace = true
 serde = { workspace = true, features = ["rc"] }
 siphon-db.workspace = true
+siphon-sdk = { path = "../siphon-sdk" }
 siphon-store.workspace = true
 tempfile = "3"
-thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 

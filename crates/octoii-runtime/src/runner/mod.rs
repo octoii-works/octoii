@@ -3,6 +3,7 @@ mod catalogue;
 mod compact;
 mod files;
 mod llm;
+pub use llm::BuiltinModel;
 mod review;
 mod tool;
 

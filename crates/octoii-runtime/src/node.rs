@@ -138,6 +138,7 @@ pub struct Node {
     hub: Option<crate::HubClient>,
     host: Rc<dyn ExecutionHost>,
     models: Option<Arc<Models>>,
+    builtin_catalogue: tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>,
     supervisor: Rc<dyn ProcessSupervisor>,
     metrics: Option<ObservedMetrics>,
 }
@@ -155,6 +156,7 @@ impl Node {
             hub: None,
             host,
             models: None,
+            builtin_catalogue: tokio::sync::OnceCell::new(),
             supervisor: Rc::new(GracefulDrain::default()),
             metrics: None,
         }
@@ -178,6 +180,11 @@ impl Node {
     }
     pub fn profile(&self) -> &LocalProfile {
         &self.profile
+    }
+
+    pub async fn open_builtin_model(&self) -> Result<crate::BuiltinModel> {
+        crate::BuiltinModel::open(&self.profile, self.models.as_ref(), &self.builtin_catalogue)
+            .await
     }
 
     pub(crate) fn profile_handle(&self) -> Rc<LocalProfile> {

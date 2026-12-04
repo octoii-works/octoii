@@ -33,6 +33,49 @@ pub(crate) struct ModelSession {
     secret: Option<String>,
     provider: String,
 }
+
+/// Provider connection for a single Proc. The caller supplies its authorized context.
+pub struct BuiltinModel(ModelSession);
+
+impl BuiltinModel {
+    pub(crate) async fn open(
+        profile: &LocalProfile,
+        models: Option<&Arc<Models>>,
+        catalogue: &tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>,
+    ) -> Result<Self> {
+        let preferences = profile.preferences().await?;
+        let model =
+            ModelSession::resolve(profile, preferences.model(), models, &[], catalogue).await?;
+        Ok(Self(model))
+    }
+
+    pub async fn complete(
+        &self,
+        profile: &LocalProfile,
+        system: String,
+        messages: Vec<LlmMessage>,
+        live: &octoii_core::stream::LiveEventBus,
+    ) -> Result<octoii_core::llm::LlmResponse> {
+        let response = self
+            .0
+            .ai
+            .complete_turn(
+                LlmRequest {
+                    model: self.0.model.clone(),
+                    reasoning: self.0.reasoning,
+                    system,
+                    messages,
+                    tools: Vec::new(),
+                    max_output_tokens: 4096,
+                },
+                live,
+            )
+            .await?;
+        self.0.persist(profile).await?;
+        Ok(response)
+    }
+}
+
 impl ModelSession {
     pub(super) async fn persist(&self, profile: &LocalProfile) -> Result<()> {
         if let Some(secret) = &self.secret
@@ -96,10 +139,16 @@ fn initial_credential(
     }
 }
 
-impl ThreadRunner {
-    pub(crate) async fn provider(&self, reference: &str) -> Result<ModelSession> {
-        let reasoning = self.profile.preferences().await?.reasoning_for(reference);
-        if let Some(models) = &self.models {
+impl ModelSession {
+    pub(crate) async fn resolve(
+        profile: &LocalProfile,
+        reference: &str,
+        models: Option<&Arc<Models>>,
+        registered: &[Provider],
+        openrouter_catalogue: &tokio::sync::OnceCell<Vec<octoii_ai::catalogue::Model>>,
+    ) -> Result<Self> {
+        let reasoning = profile.preferences().await?.reasoning_for(reference);
+        if let Some(models) = models {
             if models.model(reference).is_none() {
                 return Err(Error::UnknownModel(reference.into()));
             }
@@ -118,10 +167,8 @@ impl ThreadRunner {
         let (name, id) = reference
             .split_once('/')
             .ok_or_else(|| Error::MissingProvider(reference.into()))?;
-        let config: Option<ProviderConfig> = self.profile.catalog_value(provider_key(name)).await?;
-        let mut provider = if let Some(registered) =
-            self.registrar.providers.iter().find(|p| p.id == name)
-        {
+        let config: Option<ProviderConfig> = profile.catalog_value(provider_key(name)).await?;
+        let mut provider = if let Some(registered) = registered.iter().find(|p| p.id == name) {
             registered.clone()
         } else {
             let driver: Arc<dyn Driver> = match config.as_ref().map(|c| c.protocol) {
@@ -151,7 +198,7 @@ impl ThreadRunner {
             .as_ref()
             .map(|c| c.secret.clone())
             .unwrap_or_else(|| name.into());
-        let record = self.profile.secret(&secret).await?;
+        let record = profile.secret(&secret).await?;
         let resolve = |stored: Option<&str>| {
             initial_credential(stored, &secret, provider.driver.connection(), |name| {
                 std::env::var(name).ok()
@@ -171,8 +218,7 @@ impl ThreadRunner {
             && !catalogue
                 .iter()
                 .any(|model| model.provider == provider.catalogue && model.id == id)
-            && let Some(model) = self
-                .openrouter_catalogue
+            && let Some(model) = openrouter_catalogue
                 .get_or_try_init(openrouter_models)
                 .await?
                 .iter()
@@ -218,6 +264,20 @@ impl ThreadRunner {
             provider: name.into(),
         })
     }
+}
+
+impl ThreadRunner {
+    pub(crate) async fn provider(&self, reference: &str) -> Result<ModelSession> {
+        ModelSession::resolve(
+            &self.profile,
+            reference,
+            self.models.as_ref(),
+            &self.registrar.providers,
+            &self.openrouter_catalogue,
+        )
+        .await
+    }
+
     pub(crate) async fn native_reason(&self, input: LlmTurnInput) -> Result<Bytes> {
         if let Some(root) = self.effective_root.as_deref()
             && self.workspace_host == self.profile.device_id()

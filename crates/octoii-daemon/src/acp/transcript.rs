@@ -3,18 +3,12 @@ use std::path::Path;
 
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as v1, v2::schema as v2};
 use octoii_core::proc_kernel::{
-    DispatchId, Exploration, FileEdit, FilePatch, ItemId, LiveDelta, MessageRole, NoticeKind,
-    PlanStep, RunId, StepState, TextKind, TranscriptContent, TranscriptItem, TranscriptRun,
-    TranscriptStatus, WorkStep,
+    DispatchId, Exploration, FileEdit, FilePatch, FinishedTranscript, ItemId, LiveDelta,
+    MessageRole, NoticeKind, PlanStep, RunId, StepState, TextKind, TranscriptContent,
+    TranscriptRun, TranscriptStatus, WorkStep,
 };
 
 use super::{AcpPromptOutcome, AcpSession, AcpSessionProtocol, AcpUpdate};
-
-/// Finished normalized run. The owner may persist these items in the Proc log.
-pub struct AcpTranscript {
-    pub items: Vec<TranscriptItem>,
-    pub status: NoticeKind,
-}
 
 impl AcpSession {
     /// Run a single prompt and emit normalized hot updates while it is active.
@@ -25,7 +19,7 @@ impl AcpSession {
         dispatch_id: Option<DispatchId>,
         text: String,
         mut live: impl FnMut(LiveDelta),
-    ) -> AcpTranscript {
+    ) -> FinishedTranscript {
         for _ in 0..super::UPDATE_CAPACITY {
             if self.updates.try_recv().is_err() {
                 break;
@@ -33,7 +27,7 @@ impl AcpSession {
         }
         let protocol = &self.protocol;
         let mut projection = RunProjection::new(run_id, dispatch_id);
-        let prompt = protocol.prompt(text);
+        let prompt = protocol.prompt(dispatch_id, text);
         tokio::pin!(prompt);
 
         let mut accepted = None;
@@ -56,15 +50,9 @@ impl AcpSession {
                             match update.update {
                                 v2::SessionUpdate::UserMessage(ref message) => {
                                     echoed_message = Some(message.message_id.clone());
-                                    if let Some(delta) = projection.v2(update.update) {
-                                        live(delta);
-                                    }
                                 }
                                 v2::SessionUpdate::UserMessageChunk(ref chunk) => {
                                     echoed_message = Some(chunk.message_id.clone());
-                                    if let Some(delta) = projection.v2(update.update) {
-                                        live(delta);
-                                    }
                                 }
                                 v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
                                 | v2::SessionUpdate::StateUpdate(v2::StateUpdate::RequiresAction(_)) => {
@@ -102,7 +90,7 @@ impl AcpSession {
         if let Some(delta) = projection.notice(status, status_summary(&status).into()) {
             live(delta);
         }
-        AcpTranscript {
+        FinishedTranscript {
             items: projection.run.finish(),
             status,
         }
@@ -127,9 +115,6 @@ impl RunProjection {
     fn v1(&mut self, update: v1::SessionUpdate) -> Option<LiveDelta> {
         use v1::SessionUpdate as U;
         match update {
-            U::UserMessageChunk(chunk) => {
-                self.append_v1(TextKind::Message(MessageRole::User), chunk)
-            }
             U::AgentMessageChunk(chunk) => {
                 self.append_v1(TextKind::Message(MessageRole::Assistant), chunk)
             }
@@ -198,18 +183,10 @@ impl RunProjection {
     fn v2(&mut self, update: v2::SessionUpdate) -> Option<LiveDelta> {
         use v2::SessionUpdate as U;
         match update {
-            U::UserMessageChunk(chunk) => {
-                self.append_v2(TextKind::Message(MessageRole::User), chunk)
-            }
             U::AgentMessageChunk(chunk) => {
                 self.append_v2(TextKind::Message(MessageRole::Assistant), chunk)
             }
             U::AgentThoughtChunk(chunk) => self.append_v2(TextKind::Reasoning, chunk),
-            U::UserMessage(message) => self.replace_v2(
-                TextKind::Message(MessageRole::User),
-                &message.message_id.to_string(),
-                message.content,
-            ),
             U::AgentMessage(message) => self.replace_v2(
                 TextKind::Message(MessageRole::Assistant),
                 &message.message_id.to_string(),

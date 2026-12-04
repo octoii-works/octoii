@@ -5,12 +5,12 @@ use std::{path::PathBuf, time::Duration};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, v1, v2};
 use octoii_core::proc_kernel::{
-    ContextBuilder, DriverAdmission, DriverCaps, DriverError, DriverRequirements, ProcKind,
+    ContextBuilder, DispatchId, DriverAdmission, DriverCaps, DriverError, DriverRequirements,
+    ProcKind,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
 mod transcript;
-pub use transcript::AcpTranscript;
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_CAPACITY: usize = 128;
@@ -128,6 +128,10 @@ pub enum AcpPromptOutcome {
 }
 
 impl AcpSession {
+    pub fn is_closed(&self) -> bool {
+        self._task.0.is_finished()
+    }
+
     pub async fn prompt_with_context(
         &self,
         context: &ContextBuilder<'_>,
@@ -138,12 +142,16 @@ impl AcpSession {
     }
 
     pub async fn prompt(&self, text: String) -> Result<AcpPromptOutcome, DriverError> {
-        self.protocol.prompt(text).await
+        self.protocol.prompt(None, text).await
     }
 }
 
 impl AcpSessionProtocol {
-    async fn prompt(&self, text: String) -> Result<AcpPromptOutcome, DriverError> {
+    async fn prompt(
+        &self,
+        dispatch: Option<DispatchId>,
+        text: String,
+    ) -> Result<AcpPromptOutcome, DriverError> {
         match self {
             AcpSessionProtocol::V1 { connection, id } => {
                 use v1::schema::{ContentBlock, PromptRequest, TextContent};
@@ -158,11 +166,15 @@ impl AcpSessionProtocol {
                 Ok(AcpPromptOutcome::Completed(response.stop_reason))
             }
             AcpSessionProtocol::V2 { connection, id } => {
+                let key = dispatch
+                    .map(|id| v2::schema::IdempotencyKey::new(hex::encode(id.0)))
+                    .transpose()
+                    .map_err(|error| DriverError::Failed(error.to_string()))?;
                 let response = connection
-                    .send_request(v2::schema::PromptRequest::new(
-                        id.clone(),
-                        vec![text.into()],
-                    ))
+                    .send_request(
+                        v2::schema::PromptRequest::new(id.clone(), vec![text.into()])
+                            .idempotency_key(key),
+                    )
                     .block_task()
                     .await
                     .map_err(driver_error)?;

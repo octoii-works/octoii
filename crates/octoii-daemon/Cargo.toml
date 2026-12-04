@@ -10,6 +10,7 @@ description = "Octoii always-on headless execution node and RemoteExec host."
 control-plane = ["dep:octoii-durable", "dep:octoii-durable-bridge"]
 harnesses = [
     "dep:agent-client-protocol",
+    "dep:tokio-util",
     "dep:octoii-harness-core",
     "dep:octoii-harness-acp",
     "dep:octoii-harness-codex",
@@ -63,6 +64,7 @@ png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
 nix = { version = "0.31", features = ["user"] }
 octoii-harness-core = { workspace = true, optional = true }
 octoii-harness-acp = { workspace = true, optional = true }

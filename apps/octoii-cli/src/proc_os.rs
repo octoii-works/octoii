@@ -20,10 +20,10 @@ use octoii_client::proc_os::{
     CredentialKey, ProcClient, ProcCredential, ProcFrames, SOCKET_NAME, load_credential,
 };
 use octoii_core::proc_kernel::{
-    AccessMode, Capability, Cascade, DeliveryMode, DriverKind, DriverRequirements, GateError,
-    ProcId, ProcInstance, ProcKind, ProcRef, ProcToken, PtySize, SendReceipt, SessionId,
-    SkillPrompt, SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame,
-    TerminalKey, ViewerId, ViewerRole, WorkspaceId,
+    AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DriverKind,
+    DriverRequirements, GateError, ProcId, ProcInstance, ProcKind, ProcRef, ProcToken, PtySize,
+    SendReceipt, SessionId, SkillPrompt, SpawnRequest, Syscall, SyscallReply, TerminalAttachment,
+    TerminalFrame, TerminalKey, ViewerId, ViewerRole, WorkspaceId,
 };
 use serde::Serialize;
 use tokio::{
@@ -83,6 +83,16 @@ enum ProcCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read one page of the process's durable structured transcript as JSON.
+    Transcript {
+        target: ProcRef,
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Search the local index of committed transcripts.
+    Search { query: String },
+    /// Restore an idle Builtin Proc's private state to a completed transcript sequence.
+    Rewind { target: ProcRef, checkpoint: u64 },
     /// Follow the terminal. Press Ctrl+] to detach an interactive attachment.
     Attach {
         target: ProcRef,
@@ -112,6 +122,17 @@ struct SpawnArgs {
     kind: SpawnKind,
     #[arg(long)]
     agent: Option<String>,
+    /// Start an ACP stdio agent by absolute path. Requires --kind agent --access full.
+    #[arg(long, conflicts_with = "agent")]
+    acp: bool,
+    /// Start the Builtin driver with the profile's default model.
+    #[arg(long, conflicts_with_all = ["acp", "direct", "agent", "command"])]
+    builtin: bool,
+    /// Start a native provider using a registered host-local account.
+    #[arg(long, value_enum, conflicts_with_all = ["acp", "agent", "command"], requires = "account")]
+    direct: Option<SpawnProvider>,
+    #[arg(long, requires = "direct")]
+    account: Option<String>,
     #[arg(long)]
     alias: Option<String>,
     #[arg(long, value_enum, default_value = "ask")]
@@ -132,7 +153,7 @@ struct SpawnArgs {
     #[arg(long)]
     skill_prompt: Option<String>,
     #[arg(
-        required = true,
+        required_unless_present_any = ["direct", "builtin"],
         trailing_var_arg = true,
         value_name = "PROGRAM [ARGS]"
     )]
@@ -143,6 +164,12 @@ struct SpawnArgs {
 enum SpawnKind {
     Command,
     Agent,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SpawnProvider {
+    Codex,
+    Claude,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -192,6 +219,10 @@ impl SpawnArgs {
             session,
             kind,
             agent,
+            acp,
+            builtin,
+            direct,
+            account,
             alias,
             access,
             block_native_subagents,
@@ -206,10 +237,12 @@ impl SpawnArgs {
             SpawnKind::Command => ProcKind::Command,
             SpawnKind::Agent => ProcKind::Agent,
         };
-        if kind == ProcKind::Command && (agent.is_some() || grant_spawn) {
+        if kind == ProcKind::Command
+            && (agent.is_some() || acp || builtin || direct.is_some() || grant_spawn)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--agent and --grant-spawn require --kind agent",
+                "Agent launch options require --kind agent",
             )
             .into());
         }
@@ -220,9 +253,20 @@ impl SpawnArgs {
             SpawnAccess::Full => AccessMode::Full,
         };
         let mut command = command.into_iter();
-        let program = command.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "a process program is required")
-        })?;
+        let program = command.next().unwrap_or_default();
+        let driver = match direct {
+            Some(provider) => DriverKind::Direct {
+                provider: match provider {
+                    SpawnProvider::Codex => DirectProvider::Codex,
+                    SpawnProvider::Claude => DirectProvider::Claude,
+                },
+            },
+            None if acp => DriverKind::Acp {
+                extension_id: "stdio".into(),
+            },
+            None if builtin => DriverKind::Builtin,
+            None => DriverKind::Pty { agent },
+        };
         let skill_prompt = match skill_prompt {
             Some(prompt) => SkillPrompt::Custom(prompt),
             None if no_skill_prompt => SkillPrompt::Disabled,
@@ -236,7 +280,8 @@ impl SpawnArgs {
                 kind,
                 alias,
                 access_mode,
-                driver: DriverKind::Pty { agent },
+                driver,
+                account_source: account.map(AccountSource::Isolated).unwrap_or_default(),
                 requirements: DriverRequirements {
                     blocks_native_subagents: block_native_subagents,
                     precise_native_subagent_budget: precise_subagent_budget,
@@ -261,6 +306,13 @@ impl ProcArgs {
             ProcCommand::Spawn(args) => (args.into_syscall()?, false),
             ProcCommand::Ls { session } => (Syscall::List { session }, false),
             ProcCommand::Get { target } => (Syscall::Get { target }, false),
+            ProcCommand::Transcript { target, after } => {
+                (Syscall::Transcript { target, after }, false)
+            }
+            ProcCommand::Search { query } => (Syscall::SearchTranscripts { query }, false),
+            ProcCommand::Rewind { target, checkpoint } => {
+                (Syscall::RewindBuiltin { target, checkpoint }, false)
+            }
             ProcCommand::Send { target, text, mode } => (
                 Syscall::Send {
                     target,
@@ -330,6 +382,8 @@ impl ProcArgs {
             SyscallReply::Spawned(record) => println!("{}", record.id),
             SyscallReply::Processes(records) => print_json(&records)?,
             SyscallReply::Process(record) => print_json(&record)?,
+            SyscallReply::Transcript(page) => print_json(&page)?,
+            SyscallReply::TranscriptMatches(hits) => print_json(&hits)?,
             SyscallReply::Sent(receipt) => {
                 print_json(&receipt)?;
                 require_delivery(receipt)?;
@@ -369,7 +423,7 @@ fn parse_key(key: String) -> TerminalKey {
 
 fn require_delivery(receipt: SendReceipt) -> Result<()> {
     match receipt {
-        SendReceipt::Written => Ok(()),
+        SendReceipt::Written | SendReceipt::Queued => Ok(()),
         SendReceipt::Cancelled(reason) => {
             Err(io::Error::other(format!("input was cancelled ({reason:?})")).into())
         }

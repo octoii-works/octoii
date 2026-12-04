@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -14,11 +15,12 @@ use octoii_client::ui_os::{
 };
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
-    ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot, LocalProcState,
-    Operation, ProcClaims, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef, ProcState,
-    ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord, SpawnRequest, Syscall,
-    SyscallReply, TerminalKey, ViewerId, ViewerRole, WorkspaceId, WorkspaceRegistration,
+    DriverKind, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot,
+    LocalProcState, Operation, ProcClaims, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef,
+    ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord, SpawnRequest,
+    Syscall, SyscallReply, TerminalKey, ViewerId, ViewerRole, WorkspaceId, WorkspaceRegistration,
 };
+use octoii_runtime::hosting::Node;
 use octoii_term::{
     ControlPrincipal, HolderAuthToken, InjectorPrincipal, KeyInput, LaunchError, TermError,
     TermHandle, TermId, TermManager, TermState, TerminalAttachment as PtyAttachment,
@@ -32,8 +34,14 @@ use tokio::{
 
 use super::{
     pty,
+    search::TranscriptIndex,
     store::{LocalBinding, ProcCredentialRecord, ProcStore, host_error},
     terminal,
+};
+
+use {
+    super::structured::{self, StructuredProc},
+    octoii_core::proc_kernel::{NoticeKind, SendReceipt},
 };
 
 type Result<T> = std::result::Result<T, ProcRpcError>;
@@ -59,9 +67,13 @@ pub(super) struct ActiveTerminal {
 struct State {
     kernel: Kernel,
     profile_root: PathBuf,
+    product_node: Option<Rc<Node>>,
     store: ProcStore,
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
+    index: TranscriptIndex,
+
+    structured: BTreeMap<ProcInstance, StructuredProc>,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
     next_viewer: u64,
@@ -96,7 +108,11 @@ pub(super) struct Attached {
 }
 
 impl Runtime {
-    pub(super) async fn open(profile: &crate::LocalProfile, socket: PathBuf) -> Result<Self> {
+    pub(super) async fn open(
+        profile: &crate::LocalProfile,
+        socket: PathBuf,
+        product_node: Option<Rc<Node>>,
+    ) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = HostId(profile.device_id().0);
         let store = ProcStore::open(profile).await?;
@@ -106,9 +122,13 @@ impl Runtime {
         let mut state = State {
             kernel,
             profile_root: directory.clone(),
+            product_node,
             store,
             pty,
             terms: BTreeMap::new(),
+            index: TranscriptIndex::default(),
+
+            structured: BTreeMap::new(),
             bearers: BTreeMap::new(),
             viewers: BTreeMap::new(),
             next_viewer: 1,
@@ -436,7 +456,27 @@ impl Runtime {
         text: &str,
         mode: DeliveryMode,
     ) -> Result<SyscallReply> {
-        let (_, handle) = self.target(principal, target, Operation::SendProc).await?;
+        let handle = {
+            let mut state = self.state.lock().await;
+            let now = self.now();
+            let instance = state.resolve(principal, target, Operation::SendProc, now)?;
+
+            if matches!(
+                state.kernel.proc(instance)?.driver,
+                DriverKind::Acp { .. } | DriverKind::Direct { .. } | DriverKind::Builtin
+            ) {
+                if !principal.is_human() {
+                    return Err(GateError::Unauthorized.into());
+                }
+                if mode == DeliveryMode::Steer {
+                    return Err(GateError::Unsupported("structured input steering".into()).into());
+                }
+                state.refresh(instance, now).await?;
+                state.start_structured_run(instance, text, now).await?;
+                return Ok(SyscallReply::Sent(SendReceipt::Queued));
+            }
+            state.handle(instance)?
+        };
         if mode == DeliveryMode::Steer {
             return Err(GateError::Unsupported("native Pty steering".into()).into());
         }
@@ -607,7 +647,10 @@ impl Runtime {
     pub(super) async fn tick(&self) {
         let mut state = self.state.lock().await;
         let now_ms = self.now();
-        let ids: Vec<_> = state.terms.keys().copied().collect();
+        let ids = state.terms.keys().copied();
+
+        let ids = ids.chain(state.structured.keys().copied());
+        let ids: Vec<_> = ids.collect();
         for instance in ids {
             if let Err(error) = state.refresh(instance, now_ms).await {
                 tracing::warn!(%error, "failed to reconcile native Proc");
@@ -617,6 +660,9 @@ impl Runtime {
                 tracing::warn!(%error, "failed to save native Proc checkpoint");
                 break;
             }
+        }
+        if let Err(error) = state.refresh_index().await {
+            tracing::debug!(%error, "transcript index could not advance");
         }
     }
 }
@@ -730,6 +776,30 @@ impl State {
             }
             Syscall::Kill { target, cascade } => {
                 self.stop(principal, &target, cascade, now_ms).await
+            }
+            Syscall::Transcript { target, after } => {
+                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
+                let record = self.kernel.proc(instance)?;
+                Ok(SyscallReply::Transcript(
+                    self.store.transcript(record, after).await?,
+                ))
+            }
+            Syscall::SearchTranscripts { query } => {
+                self.search_transcripts(principal, &query, now_ms).await
+            }
+            Syscall::RewindBuiltin { target, checkpoint } => {
+                self.ensure_writer()?;
+                let instance =
+                    self.resolve(principal, &target, Operation::ConfigureProc, now_ms)?;
+                let record = self.kernel.proc(instance)?;
+                if record.driver != DriverKind::Builtin || record.state != ProcState::Idle {
+                    return Err(GateError::Unsupported(
+                        "rewind requires an idle Builtin Proc".into(),
+                    )
+                    .into());
+                }
+                self.store.rewind_builtin(record, checkpoint).await?;
+                Ok(SyscallReply::Ack)
             }
             Syscall::List { session } => {
                 self.kernel
@@ -931,9 +1001,33 @@ impl State {
             Operation::CreateExecutor(entry.entrance()),
             now_ms,
         )?;
-        let (spec, offered) = super::profiles::prepare(spec)?;
-        let mut admission = DriverAdmission::native_pty();
-        admission.account_authorized = matches!(spec.account_source, AccountSource::Default);
+        let launch = if structured::supports(&spec.driver) {
+            Some(structured::prepare(
+                self.product_node.as_ref(),
+                #[cfg(feature = "harnesses")]
+                &self.profile_root,
+                principal,
+                &spec,
+            )?)
+        } else {
+            None
+        };
+        let (spec, offered, admission) = if let Some(launch) = &launch {
+            (
+                spec,
+                None,
+                DriverAdmission {
+                    account_authorized: true,
+                    caps: launch.initial_caps(),
+                    ..DriverAdmission::default()
+                },
+            )
+        } else {
+            let (spec, offered) = super::profiles::prepare(spec)?;
+            let mut admission = DriverAdmission::native_pty();
+            admission.account_authorized = matches!(spec.account_source, AccountSource::Default);
+            (spec, offered, admission)
+        };
         let old = self.kernel.snapshot();
         let mut next = Kernel::rehydrate(old.clone())?;
         let proc_id = ProcId(rand::random());
@@ -960,6 +1054,17 @@ impl State {
         {
             return Err(GateError::StaleWorkspace.into());
         }
+
+        if let Some(launch) = launch {
+            let registered = registered.clone();
+            self.persist_start(&old, next, new_session).await?;
+            self.structured.insert(
+                instance,
+                structured::start(launch, request, registered, admission),
+            );
+            self.index.register(instance);
+            return Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()));
+        }
         let mut launch = pty::spawn_spec(
             &request.program,
             &request.args,
@@ -984,13 +1089,7 @@ impl State {
             now_ms,
             &mut launch,
         )?;
-        if let Some(session) = new_session
-            && let Err(error) = self.store.write_session(&session).await
-        {
-            self.read_only = true;
-            return Err(error);
-        }
-        self.publish(&old, next).await?;
+        self.persist_start(&old, next, new_session).await?;
         let manager = match self.pty.primary().await {
             Ok(manager) => manager,
             Err(error) => {
@@ -1074,6 +1173,82 @@ impl State {
         Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()))
     }
 
+    async fn persist_start(
+        &mut self,
+        old: &KernelSnapshot,
+        next: Kernel,
+        session: Option<SessionRecord>,
+    ) -> Result<()> {
+        if let Some(session) = session
+            && let Err(error) = self.store.write_session(&session).await
+        {
+            self.read_only = true;
+            return Err(error);
+        }
+        self.publish(old, next).await
+    }
+
+    async fn complete_structured_start(
+        &mut self,
+        instance: ProcInstance,
+        session: structured::Session,
+        admission: DriverAdmission,
+        input: Option<String>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        next.complete_start(instance, admission, now_ms)?;
+        next.transition(instance, ProcState::Idle, now_ms)?;
+        self.publish(&old, next).await?;
+        self.structured
+            .insert(instance, StructuredProc::Idle(session));
+        if let Some(input) = input {
+            self.start_structured_run(instance, &input, now_ms).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_structured_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.ensure_writer()?;
+        if text.len() > structured::MAX_PROMPT_BYTES {
+            return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
+        }
+        if !matches!(
+            self.structured.get(&instance),
+            Some(StructuredProc::Idle(_))
+        ) {
+            return Err(
+                GateError::Unsupported("structured session is busy or unavailable".into()).into(),
+            );
+        }
+        let record = self.kernel.proc(instance)?;
+        let previous = if record.driver == DriverKind::Builtin {
+            self.store.builtin_context(record).await?
+        } else {
+            None
+        };
+        let dispatch = self.store.reserve_dispatch(record, text).await?;
+        self.transition(instance, ProcState::Running, now_ms)
+            .await?;
+        let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
+            unreachable!("checked while holding the runtime lock");
+        };
+        self.structured.insert(
+            instance,
+            StructuredProc::Running {
+                task: structured::start_run(session, dispatch.id, text.to_owned(), previous),
+                dispatch,
+            },
+        );
+        Ok(())
+    }
+
     async fn stop(
         &mut self,
         principal: &CallerPrincipal,
@@ -1089,6 +1264,15 @@ impl State {
         self.publish(&old, next).await?;
         let mut stopped = Vec::new();
         for instance in accepted {
+            if let Some(session) = self.structured.remove(&instance) {
+                drop(session);
+                self.store
+                    .reconcile_dispatch(self.kernel.proc(instance)?)
+                    .await?;
+                self.transition(instance, ProcState::Unknown, now_ms)
+                    .await?;
+                continue;
+            }
             if let Some(term) = self.terms.get(&instance) {
                 let receipt = term
                     .handle
@@ -1146,6 +1330,9 @@ impl State {
     }
 
     async fn refresh(&mut self, instance: ProcInstance, now_ms: u64) -> Result<()> {
+        if let Some(proc) = self.structured.remove(&instance) {
+            return self.refresh_structured(instance, proc, now_ms).await;
+        }
         let record = self.kernel.proc(instance)?;
         if !record.state.is_terminal()
             && let Some(term) = self.terms.get(&instance)
@@ -1156,6 +1343,104 @@ impl State {
         Ok(())
     }
 
+    async fn refresh_structured(
+        &mut self,
+        instance: ProcInstance,
+        proc: StructuredProc,
+        now_ms: u64,
+    ) -> Result<()> {
+        match proc {
+            StructuredProc::Starting {
+                task,
+                mut admission,
+                input,
+            } if task.is_finished() => {
+                return match task.finish().await.and_then(|result| result) {
+                    Ok((session, caps)) => {
+                        admission.caps = caps;
+                        self.complete_structured_start(instance, session, admission, input, now_ms)
+                            .await
+                    }
+                    Err(error) => {
+                        self.transition(instance, ProcState::Unknown, now_ms)
+                            .await?;
+                        Err(error)
+                    }
+                };
+            }
+            StructuredProc::Running { task, mut dispatch } if task.is_finished() => {
+                let finished = task.finish().await.ok();
+                let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
+                let (status, items) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
+                    (run.status, run.items.as_slice())
+                });
+                if let Err(error) = self.store.maintain_dispatch(&mut dispatch, now_ms).await {
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                let record = self.kernel.proc(instance)?;
+                if let Err(error) = self
+                    .store
+                    .finish_dispatch(record, &dispatch, status, items)
+                    .await
+                {
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                if matches!(status, NoticeKind::Completed | NoticeKind::Cancelled)
+                    && let Some((session, _)) = finished
+                {
+                    self.transition(instance, ProcState::Idle, now_ms).await?;
+                    self.structured
+                        .insert(instance, StructuredProc::Idle(session));
+                    return Ok(());
+                }
+                let state = match status {
+                    NoticeKind::NeedsHandoff => ProcState::NeedsHandoff {
+                        reason: "Provider interaction requires handoff".into(),
+                    },
+                    _ => ProcState::Unknown,
+                };
+                return self.transition(instance, state, now_ms).await;
+            }
+            StructuredProc::Running { task, mut dispatch } => {
+                if let Err(error) = self.store.maintain_dispatch(&mut dispatch, now_ms).await {
+                    drop(task);
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                self.structured
+                    .insert(instance, StructuredProc::Running { task, dispatch });
+            }
+            StructuredProc::Idle(session) if session.is_closed() => {
+                return self.transition(instance, ProcState::Unknown, now_ms).await;
+            }
+            proc => {
+                self.structured.insert(instance, proc);
+            }
+        }
+        Ok(())
+    }
+
+    async fn abandon_structured(
+        &mut self,
+        instance: ProcInstance,
+        error: &ProcRpcError,
+        now_ms: u64,
+    ) -> Result<()> {
+        if matches!(
+            error,
+            ProcRpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+        ) {
+            // The signed Session state belongs to the current writer. Stop
+            // advertising this host's old execution while leaving that state alone.
+            return Ok(self
+                .kernel
+                .transition(instance, ProcState::Unknown, now_ms)?);
+        }
+        self.transition(instance, ProcState::Unknown, now_ms).await
+    }
+
     fn checkpoint(&mut self, instance: ProcInstance) -> Result<()> {
         if let Some(terminal) = self.terms.get_mut(&instance) {
             terminal.checkpoint(&self.store, Checkpoint::Changed)?;
@@ -1163,11 +1448,93 @@ impl State {
         Ok(())
     }
 
+    async fn refresh_index(&mut self) -> Result<()> {
+        let Some((instance, after)) = self.index.next_stream() else {
+            return Ok(());
+        };
+        let Ok(record) = self.kernel.proc(instance) else {
+            self.index.remove(instance);
+            return Ok(());
+        };
+        let page = match self.store.transcript(record, after).await {
+            Ok(page) => page,
+            Err(ProcRpcError::Store(
+                octoii_storage::StoreError::Unauthorized
+                | octoii_storage::StoreError::VolumeTombstoned,
+            )) => {
+                self.index.remove(instance);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        self.index.apply(instance, page);
+        Ok(())
+    }
+
+    async fn search_transcripts(
+        &self,
+        principal: &CallerPrincipal,
+        query: &str,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.kernel
+            .authorize(principal, Operation::ListProcesses, now_ms)?;
+        let query = TranscriptIndex::query(query)
+            .ok_or_else(|| GateError::InvalidRequest("invalid transcript search text".into()))?;
+        let records = self.kernel.processes().filter(|record| {
+            self.kernel
+                .authorize(principal, Operation::ReadProc(record.instance()), now_ms)
+                .is_ok()
+        });
+        let mut hits = Vec::new();
+        let mut readable = BTreeMap::new();
+        for entry in self.index.matches(records, &query) {
+            let granted = match readable.get(&entry.session) {
+                Some(granted) => *granted,
+                None => {
+                    let granted = self.store.can_read_session(entry.session).await;
+                    readable.insert(entry.session, granted);
+                    granted
+                }
+            };
+            if granted {
+                hits.push(entry);
+                if hits.len() == 50 {
+                    break;
+                }
+            }
+        }
+        Ok(SyscallReply::TranscriptMatches(hits))
+    }
+
     async fn recover(&mut self, now_ms: u64) -> Result<()> {
         let records: Vec<_> = self.kernel.processes().cloned().collect();
         let mut groups = BTreeMap::<u64, Vec<(ProcRecord, LocalBinding)>>::new();
         for record in records {
             let instance = record.instance();
+            if !matches!(record.driver, DriverKind::Pty { .. }) {
+                self.index.register(instance);
+            }
+            if record.host != self.kernel.host() {
+                continue;
+            }
+
+            if matches!(
+                record.driver,
+                DriverKind::Acp { .. } | DriverKind::Direct { .. } | DriverKind::Builtin
+            ) && let Err(error) = self.store.reconcile_dispatch(&record).await
+            {
+                if matches!(
+                    error,
+                    ProcRpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+                ) {
+                    if !record.state.is_terminal() {
+                        self.abandon_structured(instance, &error, now_ms).await?;
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
             if let Some(binding) = self.store.load_binding(instance.proc_id)? {
                 if binding.state.instance != instance
                     || binding.state.holder_socket_path != self.pty.socket(binding.state.holder_gen)
@@ -1406,5 +1773,648 @@ fn term_key(key: TerminalKey) -> KeyInput {
         TerminalKey::Enter => KeyInput::Enter,
         TerminalKey::Escape => KeyInput::Escape,
         TerminalKey::Backspace => KeyInput::Backspace,
+    }
+}
+
+#[cfg(all(test, feature = "harnesses"))]
+mod tests {
+    use super::*;
+    use octoii_core::proc_kernel::{
+        AccessMode, DirectProvider, DriverRequirements, TranscriptContent, TranscriptPage,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    const ACP_AGENT: &str = r#"
+import json, os, sys
+
+version = int(sys.argv[1])
+
+def emit(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+
+def update(**fields):
+    emit(method="session/update", params=dict(sessionId="fixture", update=fields))
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req["method"]
+    if method == "initialize":
+        assert req["params"]["protocolVersion"] in (2, version)
+        emit(id=req["id"], result=dict(protocolVersion=version, info=dict(name="fixture", version="1"), capabilities=dict(session={})))
+    elif method == "session/new":
+        assert os.getcwd() == req["params"]["cwd"]
+        emit(id=req["id"], result=dict(sessionId="fixture"))
+    elif method == "session/prompt":
+        text = req["params"]["prompt"][0]["text"]
+        if version == 2:
+            assert len(req["params"]["idempotencyKey"]) == 32
+            emit(id=req["id"], result=dict(messageId="submitted"))
+            update(sessionUpdate="user_message_chunk", messageId="submitted", content=dict(type="text", text=text))
+            update(sessionUpdate="state_update", state="running")
+        else:
+            update(sessionUpdate="user_message_chunk", content=dict(type="text", text=text))
+        if text == "hold":
+            with open("prompt-received", "w"):
+                pass
+            continue
+        content = dict(type="text", text="durable answer")
+        if version == 2:
+            update(sessionUpdate="agent_message_chunk", messageId="answer", content=content)
+            update(sessionUpdate="state_update", state="idle", stopReason="end_turn")
+        else:
+            update(sessionUpdate="agent_message_chunk", content=content)
+            emit(id=req["id"], result=dict(stopReason="end_turn"))
+"#;
+
+    const DIRECT_AGENT: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+args = sys.argv[1:]
+is_claude = "app-server" not in args
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit()
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+def notification(method, **params):
+    send(method=method, params=params)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if not is_claude:
+        method = frame["method"]
+        params = frame.get("params", {})
+        if method == "initialized":
+            continue
+        result = {}
+        if method == "initialize":
+            result = dict(userAgent="octoii_harness/0.172.0 (fixture)")
+        elif method == "account/read":
+            result = dict(account=dict(type="apiKey"), requiresOpenaiAuth=True)
+        elif method == "config/read":
+            result = dict(config={})
+        elif method == "thread/start":
+            assert params["sandbox"] == "workspace-write"
+            result = dict(thread=dict(id="native", cwd=params["cwd"], status=dict(type="idle")))
+        elif method == "mcpServerStatus/list":
+            result = dict(data=[], nextCursor=None)
+        elif method == "turn/start":
+            send(id=frame["id"], result=dict(turn=dict(id="turn", status="inProgress")))
+            notification("item/agentMessage/delta", threadId="native", turnId="turn", delta="native output")
+            notification("turn/completed", threadId="native", turn=dict(id="turn", status="completed"))
+            continue
+        send(id=frame["id"], result=result)
+    elif frame["type"] == "control_request":
+        request = frame["request"]["subtype"]
+        response = {}
+        if request == "initialize":
+            response = dict(claude_code_version="2.1.332", current_permission_mode="default",
+                            account=dict(apiProvider="firstParty", apiKeySource="ANTHROPIC_API_KEY"))
+        elif request == "mcp_status":
+            response = dict(mcpServers=[])
+        send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response=response))
+    elif frame["type"] == "user":
+        session = frame["session_id"]
+        send(type="assistant", session_id=session,
+             message=dict(id="m1", content=[dict(type="text", text="native output")]))
+        send(type="result", session_id=session, subtype="success", is_error=False)
+"#;
+
+    async fn call(runtime: &Runtime, syscall: Syscall) -> SyscallReply {
+        runtime
+            .call(&CallerPrincipal::human_root(), syscall)
+            .await
+            .unwrap()
+    }
+
+    async fn workspace_session(runtime: &Runtime, path: &Path) -> SessionId {
+        let SyscallReply::Workspace(workspace) = call(
+            runtime,
+            Syscall::WorkspaceRegister {
+                path: path.to_owned(),
+            },
+        )
+        .await
+        else {
+            panic!("expected a registered workspace");
+        };
+        let SyscallReply::Session(session) = call(
+            runtime,
+            Syscall::SessionCreate {
+                workspace: workspace.id,
+                title: "ACP fixture".into(),
+            },
+        )
+        .await
+        else {
+            panic!("expected a Session");
+        };
+        session.id
+    }
+
+    fn acp_spec(version: u8) -> SpawnRequest {
+        SpawnRequest {
+            program: "/usr/bin/env".into(),
+            args: vec![
+                "python3".into(),
+                "-c".into(),
+                ACP_AGENT.into(),
+                version.to_string(),
+            ],
+            kind: ProcKind::Agent,
+            driver: DriverKind::Acp {
+                extension_id: "stdio".into(),
+            },
+            access_mode: AccessMode::Full,
+            ..SpawnRequest::default()
+        }
+    }
+
+    async fn spawn(runtime: &Runtime, session: SessionId, version: u8) -> ProcRef {
+        let SyscallReply::Spawned(proc) = call(
+            runtime,
+            Syscall::Spawn {
+                session,
+                spec: acp_spec(version),
+            },
+        )
+        .await
+        else {
+            panic!("expected a spawned Proc");
+        };
+        assert_eq!(proc.state, ProcState::Starting);
+        proc.id.to_string().parse().unwrap()
+    }
+
+    async fn wait_idle(runtime: &Runtime, target: &ProcRef) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let SyscallReply::Process(proc) = call(
+                    runtime,
+                    Syscall::Get {
+                        target: target.clone(),
+                    },
+                )
+                .await
+                else {
+                    panic!("expected a Proc");
+                };
+                match proc.state {
+                    ProcState::Idle => return,
+                    ProcState::Starting | ProcState::Running => sleep(POLL).await,
+                    state => panic!("unexpected ACP Proc state {state:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn transcript(runtime: &Runtime, target: &ProcRef, after: Option<u64>) -> TranscriptPage {
+        let SyscallReply::Transcript(page) = call(
+            runtime,
+            Syscall::Transcript {
+                target: target.clone(),
+                after,
+            },
+        )
+        .await
+        else {
+            panic!("expected a transcript page");
+        };
+        page
+    }
+
+    #[tokio::test]
+    async fn acp_stdio_procs_commit_v2_and_v1_runs_and_reopen_the_transcript() {
+        tokio::task::LocalSet::new()
+            .run_until(acp_stdio_round_trip())
+            .await;
+    }
+
+    async fn acp_stdio_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let socket = directory.path().join("proc.sock");
+        let runtime = Runtime::open(&profile, socket.clone(), None).await.unwrap();
+        let mut records = Vec::new();
+        for version in [2, 1] {
+            let session = workspace_session(&runtime, workspace.path()).await;
+            let target = spawn(&runtime, session, version).await;
+            wait_idle(&runtime, &target).await;
+            for _ in 0..2 {
+                let reply = call(
+                    &runtime,
+                    Syscall::Send {
+                        target: target.clone(),
+                        text: "unindexed user input".into(),
+                        mode: DeliveryMode::Queue,
+                    },
+                )
+                .await;
+                assert_eq!(reply, SyscallReply::Sent(SendReceipt::Queued));
+                wait_idle(&runtime, &target).await;
+            }
+            let page = transcript(&runtime, &target, None).await;
+            assert!(!page.cold_gap);
+            assert_eq!(
+                page.items.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+                [1, 2, 3, 4]
+            );
+            assert_eq!(
+                transcript(&runtime, &target, Some(2)).await.items,
+                page.items[2..]
+            );
+            for run in page.items.as_chunks::<2>().0 {
+                assert!(
+                    matches!(&run[0].1.content, TranscriptContent::Message { markdown, .. } if markdown == "durable answer")
+                );
+                assert_eq!(run[0].1.dispatch_id, run[1].1.dispatch_id);
+                assert!(run[0].1.dispatch_id.is_some());
+            }
+            assert_ne!(page.items[0].1.dispatch_id, page.items[2].1.dispatch_id);
+            records.push((target, page));
+        }
+        drop(runtime);
+        let reopened = Runtime::open(&profile, socket, None).await.unwrap();
+        for (target, page) in records {
+            assert_eq!(transcript(&reopened, &target, None).await, page);
+            reopened.tick().await;
+        }
+        let SyscallReply::TranscriptMatches(matches) = call(
+            &reopened,
+            Syscall::SearchTranscripts {
+                query: "DURABLE".into(),
+            },
+        )
+        .await
+        else {
+            panic!("expected transcript hits");
+        };
+        assert_eq!(matches.len(), 4);
+        assert_ne!(matches[0].session, matches[3].session);
+        assert_eq!(
+            call(
+                &reopened,
+                Syscall::SearchTranscripts {
+                    query: "unindexed".into()
+                }
+            )
+            .await,
+            SyscallReply::TranscriptMatches(Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_refuses_unverified_native_subagent_barriers_and_never_replays_pending_input() {
+        tokio::task::LocalSet::new().run_until(acp_recovery()).await;
+    }
+
+    async fn acp_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let socket = directory.path().join("proc.sock");
+        let runtime = Runtime::open(&profile, socket.clone(), None).await.unwrap();
+        let session = workspace_session(&runtime, workspace.path()).await;
+        let error = runtime
+            .call(
+                &CallerPrincipal::human_root(),
+                Syscall::Spawn {
+                    session,
+                    spec: SpawnRequest {
+                        requirements: DriverRequirements {
+                            blocks_native_subagents: true,
+                            ..DriverRequirements::default()
+                        },
+                        ..acp_spec(2)
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ProcRpcError::Gate(GateError::NativeSubagentsUnverified)
+        ));
+        let target = spawn(&runtime, session, 2).await;
+        wait_idle(&runtime, &target).await;
+        call(
+            &runtime,
+            Syscall::Send {
+                target: target.clone(),
+                text: "hold".into(),
+                mode: DeliveryMode::Queue,
+            },
+        )
+        .await;
+        let marker = workspace.path().join("prompt-received");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !marker.exists() {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(runtime);
+        std::fs::remove_file(&marker).unwrap();
+        let reopened = Runtime::open(&profile, socket, None).await.unwrap();
+        let SyscallReply::Process(proc) = call(
+            &reopened,
+            Syscall::Get {
+                target: target.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("expected a Proc");
+        };
+        assert_eq!(proc.state, ProcState::Unknown);
+        assert!(transcript(&reopened, &target, None).await.items.is_empty());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_acp_lease_stops_local_execution_without_fencing_other_sessions() {
+        tokio::task::LocalSet::new()
+            .run_until(acp_expired_lease())
+            .await;
+    }
+
+    async fn acp_expired_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let runtime = Runtime::open(&profile, directory.path().join("proc.sock"), None)
+            .await
+            .unwrap();
+        let session = workspace_session(&runtime, workspace.path()).await;
+        let target = spawn(&runtime, session, 2).await;
+        wait_idle(&runtime, &target).await;
+        call(
+            &runtime,
+            Syscall::Send {
+                target: target.clone(),
+                text: "hold".into(),
+                mode: DeliveryMode::Queue,
+            },
+        )
+        .await;
+        let marker = workspace.path().join("prompt-received");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !marker.exists() {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let request = Syscall::Get { target };
+        let error = runtime
+            .call(&CallerPrincipal::human_root(), request.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ProcRpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+        ));
+        let SyscallReply::Process(proc) = call(&runtime, request).await else {
+            panic!("expected a Proc");
+        };
+        assert_eq!(proc.state, ProcState::Unknown);
+        assert_ne!(session, workspace_session(&runtime, workspace.path()).await);
+    }
+
+    #[tokio::test]
+    async fn direct_native_providers_commit_normalized_transcripts() {
+        tokio::task::LocalSet::new()
+            .run_until(direct_round_trip())
+            .await;
+    }
+
+    async fn direct_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let root = profile.directory().canonicalize().unwrap();
+        let program = root.join("direct-provider");
+        private_file(&program, DIRECT_AGENT, 0o700);
+        let runtime = Runtime::open(&profile, root.join("proc.sock"), None)
+            .await
+            .unwrap();
+        let session = workspace_session(&runtime, workspace.path()).await;
+        for (name, provider) in [
+            ("codex", DirectProvider::Codex),
+            ("claude", DirectProvider::Claude),
+        ] {
+            let account = root.join("harness").join(name).join("test");
+            let credentials = account.join("profile");
+            std::fs::create_dir_all(&credentials).unwrap();
+            for path in [&account, &credentials] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let config = serde_json::json!({"executable": program, "credential_files": ["auth"] });
+            private_file(&account.join("instance.json"), &config.to_string(), 0o600);
+            private_file(&credentials.join("auth"), "fixture credential only", 0o600);
+            let SyscallReply::Spawned(proc) = call(
+                &runtime,
+                Syscall::Spawn {
+                    session,
+                    spec: SpawnRequest {
+                        kind: ProcKind::Agent,
+                        driver: DriverKind::Direct { provider },
+                        access_mode: AccessMode::Full,
+                        account_source: AccountSource::Isolated("test".into()),
+                        ..SpawnRequest::default()
+                    },
+                },
+            )
+            .await
+            else {
+                panic!("expected a Direct Proc");
+            };
+            let target = proc.id.to_string().parse().unwrap();
+            wait_idle(&runtime, &target).await;
+            call(
+                &runtime,
+                Syscall::Send {
+                    target: target.clone(),
+                    text: "fixture request".into(),
+                    mode: DeliveryMode::Queue,
+                },
+            )
+            .await;
+            wait_idle(&runtime, &target).await;
+            let page = transcript(&runtime, &target, None).await;
+            assert!(
+                matches!(&page.items[0].1.content, TranscriptContent::Message { markdown, .. } if markdown == "native output")
+            );
+            assert_eq!(page.items.len(), 2);
+        }
+    }
+
+    fn private_file(path: &Path, text: &str, mode: u32) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn builtin_rewind_changes_only_the_selected_proc_context() {
+        tokio::task::LocalSet::new()
+            .run_until(builtin_round_trip())
+            .await;
+    }
+
+    async fn builtin_round_trip() {
+        use octoii_ai::{
+            drivers,
+            models::{Host, Models, Provider},
+        };
+        use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let catalogue = octoii_ai::catalogue::bundled();
+        let model = catalogue
+            .iter()
+            .find(|model| model.provider == "openai")
+            .unwrap()
+            .reference();
+        profile
+            .set_catalog(
+                bytes::Bytes::from_static(octoii_core::catalog::PREFS),
+                &octoii_core::catalog::Preferences {
+                    default_model: Some(model),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let credentials = Arc::new(CredentialStore::default());
+        credentials
+            .keep(
+                "openai",
+                &Credential::ApiKey {
+                    api_key: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let transport = Arc::new(MockTransport::default());
+        for answer in [
+            "first answer",
+            "second answer",
+            "sibling answer",
+            "after rewind",
+            "sibling follow-up",
+        ] {
+            let message = serde_json::json!({
+                "type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":answer}]
+            });
+            let frames = [
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":message}),
+                serde_json::json!({"type":"response.output_item.done","output_index":0,"item":message}),
+                serde_json::json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[message],"usage":{"input_tokens":100,"output_tokens":10}}}),
+            ].into_iter().map(|frame| bytes::Bytes::from(format!("data: {frame}\n\n"))).collect();
+            transport.responses.lock().unwrap().push_back(frames);
+        }
+        let models = Models::new(
+            Host {
+                credentials,
+                transport: transport.clone(),
+                new_id: Arc::new(|| "fixture".into()),
+                clock: Arc::new(|| 1000),
+            },
+            vec![Provider::of(Arc::new(drivers::OPENAI))],
+            catalogue,
+        );
+        let node = Rc::new(
+            Node::new(
+                profile,
+                octoii_runtime::NodeConfig::default(),
+                Rc::new(crate::HostExecution::default()),
+            )
+            .with_models(Arc::new(models)),
+        );
+        let runtime = Runtime::open(
+            node.profile(),
+            directory.path().join("proc.sock"),
+            Some(node.clone()),
+        )
+        .await
+        .unwrap();
+        let session = workspace_session(&runtime, workspace.path()).await;
+        let first = spawn_builtin(&runtime, session).await;
+        let sibling = spawn_builtin(&runtime, session).await;
+        send_builtin(&runtime, &first).await;
+        let page = transcript(&runtime, &first, None).await;
+        let checkpoint = page.items.last().unwrap().0;
+        send_builtin(&runtime, &first).await;
+        send_builtin(&runtime, &sibling).await;
+        let sibling_before = transcript(&runtime, &sibling, None).await;
+        assert_eq!(
+            call(
+                &runtime,
+                Syscall::RewindBuiltin {
+                    target: first.clone(),
+                    checkpoint
+                }
+            )
+            .await,
+            SyscallReply::Ack
+        );
+        assert_eq!(transcript(&runtime, &sibling, None).await, sibling_before);
+        send_builtin(&runtime, &first).await;
+        send_builtin(&runtime, &sibling).await;
+        let requests = transport.requests.lock().unwrap();
+        let after_rewind = std::str::from_utf8(requests[3].body()).unwrap();
+        let sibling_follow_up = std::str::from_utf8(requests[4].body()).unwrap();
+        assert!(after_rewind.contains("first answer"));
+        assert!(!after_rewind.contains("second answer"));
+        assert!(sibling_follow_up.contains("sibling answer"));
+    }
+
+    async fn spawn_builtin(runtime: &Runtime, session: SessionId) -> ProcRef {
+        let SyscallReply::Spawned(proc) = call(
+            runtime,
+            Syscall::Spawn {
+                session,
+                spec: SpawnRequest {
+                    kind: ProcKind::Agent,
+                    driver: DriverKind::Builtin,
+                    requirements: DriverRequirements {
+                        blocks_native_subagents: true,
+                        ..Default::default()
+                    },
+                    ..SpawnRequest::default()
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected a Builtin Proc");
+        };
+        let target = proc.id.to_string().parse().unwrap();
+        wait_idle(runtime, &target).await;
+        target
+    }
+
+    async fn send_builtin(runtime: &Runtime, target: &ProcRef) {
+        call(
+            runtime,
+            Syscall::Send {
+                target: target.clone(),
+                text: "fixture prompt".into(),
+                mode: DeliveryMode::Queue,
+            },
+        )
+        .await;
+        wait_idle(runtime, target).await;
     }
 }

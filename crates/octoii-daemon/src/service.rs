@@ -284,7 +284,7 @@ impl Daemon {
         let (stop, stopping) = watch::channel(());
         let (sync_updates, synced) = mpsc::channel(1);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let proc_os = crate::proc_os::ProcServer::open(self.profile()).await?;
+        let proc_os = crate::proc_os::ProcServer::open(self.node.clone()).await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let proc_os = proc_os.serve(stopping.clone());
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlobRef, HlcTimestamp, HostId, VolumeId};
+use crate::volume::{BlobRef, HlcTimestamp, HostId, VolumeId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FenceState {

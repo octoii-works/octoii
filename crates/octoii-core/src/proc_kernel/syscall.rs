@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AgentProfile, CallerPrincipal, Capability, DriverKind, DriverRequirements, GateError,
-    SkillPrompt,
+    SkillPrompt, TranscriptItem,
 };
 
 macro_rules! id_type {
@@ -300,6 +300,8 @@ pub enum SendReceipt {
     Written,
     Cancelled(InputCancellation),
     PendingTimeout,
+    /// The structured driver queued the input. Provider acceptance is separate.
+    Queued,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -356,6 +358,20 @@ pub struct ScreenSnapshot {
     pub visible_text: String,
     pub history_tail: Option<String>,
     pub incomplete_reason: Option<IncompleteReason>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptPage {
+    pub items: Vec<(u64, TranscriptItem)>,
+    pub next_after: Option<u64>,
+    pub cold_gap: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptMatch {
+    pub session: SessionId,
+    pub proc: ProcInstance,
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -476,6 +492,17 @@ pub enum Syscall {
     ScheduleCreate {
         schedule: ScheduleRequest,
     },
+    Transcript {
+        target: ProcRef,
+        after: Option<u64>,
+    },
+    SearchTranscripts {
+        query: String,
+    },
+    RewindBuiltin {
+        target: ProcRef,
+        checkpoint: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -493,6 +520,8 @@ pub enum SyscallReply {
     Session(SessionRecord),
     Profiles(Vec<AgentSummary>),
     Ack,
+    Transcript(TranscriptPage),
+    TranscriptMatches(Vec<TranscriptMatch>),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

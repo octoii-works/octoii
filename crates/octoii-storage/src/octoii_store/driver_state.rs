@@ -11,6 +11,7 @@ use crate::{
 
 const STATE_PREFIX: &[u8] = b"state/";
 const CHECKPOINT_PREFIX: &[u8] = b"ckpt/";
+const ASSISTANT_STATE: &[u8] = b"state/assistant";
 const PAGE: usize = 128;
 
 #[derive(Serialize, Deserialize)]
@@ -32,38 +33,49 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
     ) -> Result<Cursor, StoreError> {
         let volume = Volume::Session(session);
         let view = self.open_view(volume).await?;
-        let prefix = driver_key(proc, STATE_PREFIX);
-        let mut state = DriverState::new();
-        for (key, value) in scan_state(&view, &prefix).await? {
-            let blobs = view.row_blobs(&key).await?;
-            state.insert(key.slice(prefix.len()..), StateRow { value, blobs });
-        }
-        let blobs = state
-            .values()
-            .flat_map(|row| row.blobs.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(BlobAttach::Existing)
-            .collect();
-        let checkpoint = checkpoint_key(proc, turn);
-        let value = postcard::to_stdvec(&state)
-            .map_err(|_| invalid_operation("could not encode Builtin checkpoint"))?;
+        let state = read_state(&view, proc).await?;
         self.commit(
             volume,
             lease,
             Some(view.cursor()),
-            vec![
-                WriteOp::ExpectAbsent {
-                    key: checkpoint.clone(),
-                },
-                WriteOp::Put {
-                    key: checkpoint,
-                    value: value.into(),
-                    blobs,
-                },
-            ],
+            checkpoint_ops(proc, turn, &state)?,
         )
         .await
+    }
+
+    /// Load the most recent completed answer from this Proc's rewindable state.
+    pub async fn builtin_context(
+        &self,
+        session: [u8; 16],
+        proc: [u8; 16],
+    ) -> Result<Option<Bytes>, StoreError> {
+        let view = self.open_view(Volume::Session(session)).await?;
+        view.get(&driver_key(proc, ASSISTANT_STATE)).await
+    }
+
+    /// Include the new answer and its checkpoint in the transaction that records completion.
+    pub async fn builtin_completion_ops(
+        &self,
+        view: &impl ReadView,
+        proc: [u8; 16],
+        turn: u64,
+        answer: Bytes,
+    ) -> Result<Vec<WriteOp>, StoreError> {
+        let mut state = read_state(view, proc).await?;
+        state.insert(
+            Bytes::from_static(&ASSISTANT_STATE[STATE_PREFIX.len()..]),
+            StateRow {
+                value: answer.clone(),
+                blobs: Vec::new(),
+            },
+        );
+        let mut ops = checkpoint_ops(proc, turn, &state)?;
+        ops.push(WriteOp::Put {
+            key: driver_key(proc, ASSISTANT_STATE),
+            value: answer,
+            blobs: Vec::new(),
+        });
+        Ok(ops)
     }
 
     /// Reconstruct only this Proc's driver state in a new fenced commit.
@@ -105,6 +117,41 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.commit(volume, lease, Some(view.cursor()), writes)
             .await
     }
+}
+
+async fn read_state(view: &impl ReadView, proc: [u8; 16]) -> Result<DriverState, StoreError> {
+    let prefix = driver_key(proc, STATE_PREFIX);
+    let mut state = DriverState::new();
+    for (key, value) in scan_state(view, &prefix).await? {
+        let blobs = view.row_blobs(&key).await?;
+        state.insert(key.slice(prefix.len()..), StateRow { value, blobs });
+    }
+    Ok(state)
+}
+
+fn checkpoint_ops(
+    proc: [u8; 16],
+    turn: u64,
+    state: &DriverState,
+) -> Result<Vec<WriteOp>, StoreError> {
+    let blobs = state
+        .values()
+        .flat_map(|row| row.blobs.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(BlobAttach::Existing)
+        .collect();
+    let key = checkpoint_key(proc, turn);
+    let value = postcard::to_stdvec(state)
+        .map_err(|_| invalid_operation("could not encode Builtin checkpoint"))?;
+    Ok(vec![
+        WriteOp::ExpectAbsent { key: key.clone() },
+        WriteOp::Put {
+            key,
+            value: value.into(),
+            blobs,
+        },
+    ])
 }
 
 fn driver_key(proc: [u8; 16], key: &[u8]) -> Bytes {

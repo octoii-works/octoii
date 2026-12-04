@@ -84,37 +84,11 @@ impl ProviderHost {
             ));
         }
         let root = profile.directory().to_path_buf();
-        let instance_id = &descriptor.identity.instance_id;
-        if instance_id.is_empty()
-            || instance_id.len() > 128
-            || !instance_id.as_bytes()[0].is_ascii_alphanumeric()
-            || !instance_id
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || b"._-".contains(&ch))
-        {
-            return Err(Error::InvalidService(
-                "invalid external account instance ID",
-            ));
-        }
-        let path = root
-            .join("harness")
-            .join(descriptor.identity.driver.as_str())
-            .join(instance_id);
-        let profile_dir = path.join("profile");
-        if private_path(&path, PathKind::Directory)? != path
-            || private_path(&profile_dir, PathKind::Directory)? != profile_dir
-        {
-            return Err(Error::InvalidService(
-                "external account profile must use a direct host-local directory",
-            ));
-        }
-        let config_path = path.join("instance.json");
-        if private_path(&config_path, PathKind::File)? != config_path {
-            return Err(Error::InvalidService(
-                "external account registration must be host-local",
-            ));
-        }
-        let config: AccountConfig = serde_json::from_slice(&fs::read(config_path)?)?;
+        let (config, profile_dir) = registered_account(
+            &root,
+            descriptor.identity.driver,
+            &descriptor.identity.instance_id,
+        )?;
         let mut environment = BTreeMap::new();
         for (name, secret) in &config.secret_refs {
             let value = profile.secret(secret).await?.ok_or(Error::InvalidService(
@@ -127,22 +101,7 @@ impl ProviderHost {
                 "external account requires a locally verified credential",
             ));
         }
-        for file in &config.credential_files {
-            let mut parts = Path::new(file).components();
-            if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
-                return Err(Error::InvalidService(
-                    "external credential must be a profile-local file",
-                ));
-            }
-            let file = profile_dir.join(file);
-            if private_path(&file, PathKind::File)? != file
-                || fs::File::open(&file)?.metadata()?.len() == 0
-            {
-                return Err(Error::InvalidService(
-                    "external account credentials are unavailable",
-                ));
-            }
-        }
+        verify_credentials(&profile_dir, &config.credential_files)?;
         let mode = if metadata.audience == Audience::Explorer {
             Mode::Plan
         } else {
@@ -248,6 +207,78 @@ fn private_path(path: &Path, kind: PathKind) -> Result<PathBuf> {
         ));
     }
     Ok(path.canonicalize()?)
+}
+
+fn registered_account(
+    root: &Path,
+    driver: HarnessDriverKind,
+    id: &str,
+) -> Result<(AccountConfig, PathBuf)> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+        || !id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || b"._-".contains(&ch))
+    {
+        return Err(Error::InvalidService(
+            "invalid external account instance ID",
+        ));
+    }
+    let path = root.join("harness").join(driver.as_str()).join(id);
+    let profile = path.join("profile");
+    let config = path.join("instance.json");
+    if private_path(&path, PathKind::Directory)? != path
+        || private_path(&profile, PathKind::Directory)? != profile
+        || private_path(&config, PathKind::File)? != config
+    {
+        return Err(Error::InvalidService(
+            "external account registration and profile must be host-local",
+        ));
+    }
+    Ok((serde_json::from_slice(&fs::read(config)?)?, profile))
+}
+
+fn verify_credentials(profile: &Path, files: &[String]) -> Result<()> {
+    for file in files {
+        let mut parts = Path::new(file).components();
+        if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+            return Err(Error::InvalidService(
+                "external credential must be a profile-local file",
+            ));
+        }
+        let path = profile.join(file);
+        if private_path(&path, PathKind::File)? != path
+            || fs::File::open(&path)?.metadata()?.len() == 0
+        {
+            return Err(Error::InvalidService(
+                "external account credentials are unavailable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn direct_account(
+    root: &Path,
+    driver: HarnessDriverKind,
+    id: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let (config, profile) = registered_account(root, driver, id)?;
+    if config.credential_files.is_empty() || !config.secret_refs.is_empty() {
+        return Err(Error::InvalidService(
+            "Direct requires a private file-backed account",
+        ));
+    }
+    verify_credentials(&profile, &config.credential_files)?;
+    let executable =
+        config
+            .executable
+            .filter(|path| path.is_absolute())
+            .ok_or(Error::InvalidService(
+                "Direct requires a registered absolute executable path",
+            ))?;
+    Ok((executable.canonicalize()?, profile))
 }
 
 #[async_trait(?Send)]

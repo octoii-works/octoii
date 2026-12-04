@@ -209,14 +209,14 @@ impl Engine {
     }
 
     fn staged_data(&self, staged: &StagedBlob, volume: VolumeId) -> Result<Bytes> {
-        let StagingPin::Local(pin) = &staged.pin else {
+        let Some(pin) = staged.pin::<Arc<()>>() else {
             return Err(StoreError::Unauthorized);
         };
-        if staged.volume != volume {
+        if staged.volume() != volume {
             return Err(StoreError::Unauthorized);
         }
         self.staged
-            .get(&(volume, staged.reference.clone()))
+            .get(&(volume, staged.blob_ref().clone()))
             .filter(|record| record.pin.ptr_eq(&Arc::downgrade(pin)))
             .map(|record| record.bytes.clone())
             .ok_or(StoreError::Unauthorized)
@@ -255,13 +255,7 @@ struct ArchiveSegment {
 impl Volume {
     fn new(spec: VolumeSpec) -> Result<Self> {
         validate_policies(&spec.archive_policies)?;
-        let cursor = Cursor {
-            volume: spec.id,
-            epoch: 0,
-            seq: 0,
-            key_epoch: 0,
-            head_hash: blake3::hash(&encode(&spec)?).into(),
-        };
+        let cursor = Cursor::new(spec.id, 0, 0, 0, blake3::hash(&encode(&spec)?).into());
         Ok(Self {
             spec,
             cursor,
@@ -337,19 +331,21 @@ impl Volume {
     }
 
     fn validate_cursor(&self, cursor: &Cursor) -> Result<()> {
-        if cursor.volume != self.cursor.volume {
+        if cursor.volume() != self.cursor.volume() {
             return Err(StoreError::IntegrityViolation(
                 IntegrityKind::CursorVolumeMismatch,
             ));
         }
-        if cursor.key_epoch > self.cursor.key_epoch {
+        if cursor.key_epoch() > self.cursor.key_epoch() {
             return Err(StoreError::IntegrityViolation(
                 IntegrityKind::KeyEpochRollback,
             ));
         }
         let observed = std::iter::once(&self.cursor)
             .chain(&self.history)
-            .find(|candidate| (candidate.epoch, candidate.seq) == (cursor.epoch, cursor.seq));
+            .find(|candidate| {
+                (candidate.epoch(), candidate.seq()) == (cursor.epoch(), cursor.seq())
+            });
         if observed.is_some_and(|candidate| candidate != cursor) {
             return Err(StoreError::IntegrityViolation(IntegrityKind::ForkDetected));
         }
@@ -391,19 +387,22 @@ impl Volume {
 
     fn head_conflict(&self) -> StoreError {
         StoreError::HeadConflict {
-            current_hash: Some(self.cursor.head_hash),
-            current_epoch: Some(self.cursor.epoch),
-            current_seq: Some(self.cursor.seq),
+            current_hash: Some(self.cursor.head_hash()),
+            current_epoch: Some(self.cursor.epoch()),
+            current_seq: Some(self.cursor.seq()),
         }
     }
 
     fn publish_head(&mut self, keys: Vec<Bytes>) -> Result<(Cursor, Vec<WatchEvent>)> {
         let prev = self.cursor.clone();
         let seq = prev
-            .seq
+            .seq()
             .checked_add(1)
             .ok_or_else(|| invalid("volume sequence exhausted"))?;
-        let epoch = self.lease.as_ref().map_or(prev.epoch, |lease| lease.epoch);
+        let epoch = self
+            .lease
+            .as_ref()
+            .map_or(prev.epoch(), |lease| lease.epoch);
         let material = encode(&(
             &prev,
             epoch,
@@ -413,12 +412,13 @@ impl Volume {
             &self.archives,
             &self.seen,
         ))?;
-        self.cursor = Cursor {
+        self.cursor = Cursor::new(
+            prev.volume(),
             epoch,
             seq,
-            head_hash: blake3::hash(&material).into(),
-            ..prev
-        };
+            prev.key_epoch(),
+            blake3::hash(&material).into(),
+        );
         self.history.push_back(prev);
         if self.history.len() > CURSOR_HISTORY {
             self.history.pop_front();
@@ -588,8 +588,9 @@ impl Volume {
                 }
                 BlobAttach::Staged(staged) => {
                     let bytes = engine.staged_data(&staged, self.spec.id)?;
-                    self.blobs.entry(staged.reference.clone()).or_insert(bytes);
-                    staged.reference.clone()
+                    let reference = staged.blob_ref().clone();
+                    self.blobs.entry(reference.clone()).or_insert(bytes);
+                    reference
                 }
             };
             refs.insert(reference);
@@ -1217,19 +1218,14 @@ impl<K> BlobStaging for Store<K> {
     fn stage_blob(&self, volume: VolumeId, data: Bytes) -> LocalFuture<'_, Result<StagedBlob>> {
         Box::pin(async move {
             let mut engine = self.lock()?;
-            let key_epoch = engine.volume(volume)?.cursor.key_epoch;
+            let key_epoch = engine.volume(volume)?.cursor.key_epoch();
             let mut hash = blake3::Hasher::new_derive_key("octoii v1 local blob identity");
             hash.update(&volume.0);
             hash.update(&key_epoch.to_be_bytes());
             hash.update(&data);
             let id = *hash.finalize().as_bytes();
             let key = blake3::derive_key("octoii v1 local blob capability", &id);
-            let reference = BlobRef {
-                id,
-                key,
-                key_epoch,
-                size: data.len() as u64,
-            };
+            let reference = BlobRef::new(id, key, key_epoch, data.len() as u64);
             let slot = engine
                 .staged
                 .entry((volume, reference.clone()))
@@ -1242,11 +1238,7 @@ impl<K> BlobStaging for Store<K> {
                 slot.pin = Arc::downgrade(&pin);
                 pin
             });
-            Ok(StagedBlob {
-                volume,
-                reference,
-                pin: StagingPin::Local(pin),
-            })
+            Ok(StagedBlob::from_pin(volume, reference, pin))
         })
     }
 }

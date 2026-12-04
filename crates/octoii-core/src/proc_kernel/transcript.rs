@@ -29,6 +29,11 @@ pub struct TranscriptItem {
     pub content: TranscriptContent,
 }
 
+pub struct FinishedTranscript {
+    pub items: Vec<TranscriptItem>,
+    pub status: NoticeKind,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptContent {

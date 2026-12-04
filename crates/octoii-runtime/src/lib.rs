@@ -20,6 +20,7 @@ mod remote;
 #[doc(hidden)]
 pub mod remote_exec;
 mod runner;
+pub use runner::BuiltinModel;
 mod secret_service;
 mod services;
 mod session;

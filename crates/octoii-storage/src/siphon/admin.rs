@@ -281,7 +281,7 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> VolumeAdm
             for trusted in &opts.trusted_heads {
                 let head = heads
                     .iter()
-                    .find(|head| head.volume == trusted.volume)
+                    .find(|head| head.volume() == trusted.volume())
                     .ok_or(StoreError::IntegrityViolation(
                         IntegrityKind::CursorVolumeMismatch,
                     ))?;

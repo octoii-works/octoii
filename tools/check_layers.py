@@ -81,17 +81,27 @@ def reject(errors, context, packages):
         errors.append(f"{context} contains forbidden packages: {', '.join(sorted(packages))}")
 
 
-def check_engine_pins(errors):
-    architecture = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+def locked_packages():
     lockfile = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
     # Cargo writes each name/source as a single-line quoted field. Inspect all
     # lock entries, including optional packages omitted from the default graphs.
     entries = re.findall(r"^\[\[package\]\]\n(.*?)(?=^\[|\Z)", lockfile, re.MULTILINE | re.DOTALL)
-    packages = [
+    return [
         dict(re.findall(r'^(name|source|version) = "([^"\n]+)"$', entry, re.MULTILINE))
         for entry in entries
     ]
+
+
+def private_siphon(source):
+    return bool(source and source.startswith("git+") and
+                re.search(r"/devxiyang/siphon(?:\.git)?(?:[/?#]|$)", source, re.IGNORECASE))
+
+
+def check_engine_pins(errors, packages, *, check_private):
+    architecture = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
     for engine in ("siphon",):
+        if not check_private:
+            continue
         url = f"ssh://git@github.com/devxiyang/{engine}.git"
         coordinate = re.search(
             rf"`{engine}` at `([0-9a-f]{{40}})` from `{re.escape(url)}`",
@@ -143,9 +153,26 @@ def check_engine_pins(errors):
             errors.append(f"Cargo.lock must resolve {adapter} 0.0.2 from crates.io")
 
 
-def check_workspace(errors):
+def check_workspace(errors, require_public_storage):
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
     workspace = {package["name"]: package for package in metadata["packages"]}
+    sdk_path = str(Path(workspace["siphon-sdk"]["manifest_path"]).parent)
+    if not any(
+        dep["name"] == "siphon-sdk" and dep.get("path") == sdk_path
+        and dep["kind"] is None and not dep["optional"] and dep["target"] is None
+        for dep in workspace["octoii-storage"]["dependencies"]
+    ):
+        errors.append("octoii-storage must use the workspace siphon-sdk volume contract")
+    if require_public_storage:
+        remaining = {
+            f"{package['name']} -> {dep['name']}"
+            for package in workspace.values()
+            for dep in package["dependencies"]
+            if private_siphon(dep.get("source"))
+            or (in_family(dep["name"], {"siphon"}) and
+                (package["name"], dep["name"]) != ("octoii-storage", "siphon-sdk"))
+        }
+        reject(errors, "Slice 3 workspace manifests", remaining)
     actual_ui = {name for name in workspace if in_family(name, {"octoii-ui"})}
     if actual_ui != UI_EDGES.keys():
         errors.append(f"Expected the authored UI package, found {', '.join(sorted(actual_ui))}")
@@ -186,7 +213,7 @@ def check_workspace(errors):
     }
     if optional != HARNESS_CRATES:
         errors.append("the daemon must declare all external Harness crates as optional crates.io dependencies")
-    harness_feature = {f"dep:{crate}" for crate in HARNESS_CRATES | {"agent-client-protocol"}}
+    harness_feature = {f"dep:{crate}" for crate in HARNESS_CRATES | {"agent-client-protocol", "tokio-util"}}
     if set(daemon["features"].get("harnesses", [])) != harness_feature:
         errors.append("the daemon harnesses feature must explicitly enable its adapters and ACP SDK")
 
@@ -245,7 +272,7 @@ def check_graphs(errors):
         package for package in storage
         if in_family(package, {"octara"})
         or (in_family(package, {"siphon"}) and package not in {
-            "siphon-db", "siphon-kernel", "siphon-store",
+            "siphon-db", "siphon-kernel", "siphon-sdk", "siphon-store",
         })
         or (package.startswith("octoii-") and package not in {"octoii-storage", "octoii-e2ee"})
     })
@@ -297,11 +324,21 @@ def main():
         "--feature-off-artifact", action="append", type=Path, default=[],
         help="also inspect symbols in an unstripped feature-off binary or library (repeatable)",
     )
+    parser.add_argument(
+        "--slice3-exit", action="store_true",
+        help="require the public VolumeStore boundary across the lockfile and every manifest",
+    )
     args = parser.parse_args()
     errors = []
     try:
-        check_engine_pins(errors)
-        check_workspace(errors)
+        packages = locked_packages()
+        private_packages = {
+            package["name"] for package in packages if private_siphon(package.get("source"))
+        }
+        if args.slice3_exit:
+            reject(errors, "Slice 3 lockfile", private_packages)
+        check_engine_pins(errors, packages, check_private=bool(private_packages) and not args.slice3_exit)
+        check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
         check_core_clock(errors)
         check_harness_syscalls(errors)
         check_graphs(errors)
