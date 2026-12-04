@@ -93,6 +93,14 @@
 - **默认纯 Rust，产品启用 Ghostty**：独立 crate 默认使用纯 Rust 后端。可选 `ghostty-vt` feature 启用 Rust 封装 `0.9.0+ghostty-vt.1.0.1`，Octoii 产品宿主自 WP1.3 起启用它。Rust 封装为 Apache-2.0，底层 `libghostty-vt` 为 MIT。Apple 平台可使用官方预编译 XCFramework，Windows GNU 可使用官方静态库，Linux 的封装构建须准备匹配的 Zig 工具链。两种后端共用与平台无关的 VT 接缝。 [Rust 封装](https://docs.rs/ghostty-vt/0.9.0%2Bghostty-vt.1.0.1/ghostty_vt/) · [原生库构建与分发](https://docs.rs/crate/ghostty-vt-sys/0.9.0%2Bghostty-vt.1.0.1)
 - **复用原生能力**：用 `Terminal` 成批解析 VT，并由其处理 Mode 2027 Unicode Grapheme、宽字符、调整尺寸重排、历史页、Alternate Screen 和 Mode 2026 同步输出。用 `RenderState`、`RowIterator`、`CellIterator` 取得原生脏行和单元格，为 Stage 1/2 画面更新以及 Slice 4 Octara Metal 的借用读取提供数据。用 `KeyEncoder` 和 `MouseEncoder` 支持当前终端模式及 Kitty 键盘协议，用 `Formatter` 生成纯文本读屏与 Ground-State ANSI 快照。 [libghostty-vt API](https://lib.ghostty.org/vt/topics.html) · [渲染状态](https://lib.ghostty.org/vt/group__render.html)
 
+### 3.4 默认 Rust 后端的生产设计
+
+1. **页式单元格和样式**：滚动历史以连续页保存紧凑单元格，每个单元格用 `u16 style_id` 引用页内去重样式表。样式引用随单元格写入与回收更新，历史达到上限后按整页回收。
+2. **增量 `RenderState`**：按脏行同步可见投影。DEC Mode 2026 期间收集变更，结束后一次发布；出错或跨越资源预算时明确报告投影失效。
+3. **坐标与锚点**：用独立的 `Active`、`Viewport`、`Screen` 坐标表达当前网格、可视窗口与完整屏幕。`Pin` 绑定稳定页与逻辑位置，滚动时随内容移动，源页回收时显式失效。
+4. **解析与过滤**：用编译期状态转移表处理控制边界；连续的普通可打印区间走借用切片与批处理快路径，按平台使用 `memchr` 的加速。跨帧保留 UTF-8 和控制序列状态，OSC 52 严格过滤，OSC 7501/7577 仅生成产品无关的元数据。
+5. **统一导出与输入模式**：`Formatter` 共享逻辑行去换行、纯文本和 ANSI 快照导出的基础逻辑。压缩的 `Modes` 保存输入编码所需状态，由 `KeyEncoder`、`MouseEncoder` 消费。
+
 ---
 
 ## 4. 多客户端接入：四权分离 + 原子写入校验 + Rex 三层调度
@@ -228,4 +236,4 @@ impl TermHandle {
 4. **热升级单接管者 Draining 测试**：并发启动两个新引擎尝试热升级，验证仅单一接管者拉起新 holder，旧 holder 拒绝新 `spawn` 且保持旧 socket 路由直到旧终端全部退出后自动清理。
 5. **重连迟到 `detach`、秘密输入取消与 `draft_wait` 超时**：同一 `ViewerId` 重连取得新 `attachment_gen = 2` 后旧连接迟到发送 `detach(gen = 1)` 不影响新连接；进入无回显秘密输入态立即取消待决注入；人类持续输入超过超时时间返回 `PendingTimeout` 且不交错字符；验证 OSC 7577 绝不自动执行任意命令。
 6. **跨平台基线与零闭源依赖**：Slice 1 通过 macOS (Apple Silicon) 与 Linux (x86_64/aarch64) 双进程和故障恢复测试，验证无 Siphon、Octara 或 Octoii 闭源依赖。Windows 收敛门禁包含默认后端与 `ghostty-vt` 的 `x86_64-pc-windows-gnu` 或 MSVC 交叉编译，以及真实 ConPTY、Job Object、Named Pipe ACL、认领、背压取消和崩溃恢复的 Windows 原生运行。交叉编译与原生运行分别记录。
-7. **双 VT 后端门禁**：共享用例覆盖 Ground 快照、分片 UTF-8/CSI/OSC、OSC 52、查询唯一应答、滚动历史和 checkpoint 恢复。使用相同尺寸、相同输入记录及固定轮数比较解析吞吐、快照延迟与输入编码。单独记录原生特性场景中的同步输出、字素和重排差异。
+7. **双 VT 后端门禁**：以 Ghostty 为差分参考验证共享语义，覆盖 Ground 快照、分片 UTF-8/CSI/OSC、OSC 52、查询唯一应答、滚动历史和 checkpoint 恢复。记录扩展模式、宽字素和重排的差异与支持边界。用相同输入、尺寸和候选构建分别实测 **100 MB 刷屏吞吐**、**高刷 TUI 脏行合批率**以及 **20 个终端中一个持续满速刷屏时其余 19 个的击键往返 p99**。三项结果均记录平台、构建配置与样本量。默认 Rust 后端、Ghostty 接入与对拍基准完成后再继续 WP1.3/WP1.4。
