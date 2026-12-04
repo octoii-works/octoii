@@ -71,11 +71,25 @@ impl BlobRef {
 }
 
 /// Dropping a staged handle releases its live GC pin.
-#[derive(Debug)]
 pub struct StagedBlob {
     pub(crate) volume: VolumeId,
     pub(crate) reference: BlobRef,
-    pub(crate) pin: Arc<()>,
+    pub(crate) pin: StagingPin,
+}
+
+pub(crate) enum StagingPin {
+    Local(Arc<()>),
+    Siphon(siphon_db::StagedScopeBlob),
+}
+
+impl fmt::Debug for StagedBlob {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StagedBlob")
+            .field("volume", &self.volume)
+            .field("reference", &self.reference)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StagedBlob {

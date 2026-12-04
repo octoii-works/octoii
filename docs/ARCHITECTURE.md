@@ -10,9 +10,9 @@ Before cutting over the settlement protocol, drain outstanding peer dispatches a
 
 ## 1. Dependency coordinates
 
-| Layer | v4 coordinate | Ownership |
+| Layer | Pinned coordinate | Ownership |
 | --- | --- | --- |
-| Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
+| Storage and execution | `siphon` at `eab71eda4937781ee34af03f74653fe264998097` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
 | UI and platform | `octara* 0.4.0` from `crates.io` | Reactive UI, layout, text, GPU-driven `GpuScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |

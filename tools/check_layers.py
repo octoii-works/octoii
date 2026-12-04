@@ -94,14 +94,14 @@ def check_engine_pins(errors):
     for engine in ("siphon",):
         url = f"ssh://git@github.com/devxiyang/{engine}.git"
         coordinate = re.search(
-            rf"`{engine}\*? (v?\d+\.\d+\.\d+)` at `([0-9a-f]{{40}})` from `{re.escape(url)}`",
+            rf"`{engine}` at `([0-9a-f]{{40}})` from `{re.escape(url)}`",
             architecture,
         )
         if coordinate is None:
             errors.append(f"docs/ARCHITECTURE.md is missing the canonical {engine} Git coordinate")
             continue
-        tag, revision = coordinate.groups()
-        expected = f"git+{url}?tag={tag}#{revision}"
+        revision, = coordinate.groups()
+        expected = f"git+{url}?rev={revision}#{revision}"
         entries = [
             entry for entry in packages
             if in_family(entry["name"], {engine})
@@ -238,8 +238,11 @@ def check_graphs(errors):
     storage = tree("all", ("octoii-storage",))
     reject(errors, "octoii-storage production graph", {
         package for package in storage
-        if in_family(package, {"siphon", "octara"})
-        or (package.startswith("octoii-") and package != "octoii-storage")
+        if in_family(package, {"octara"})
+        or (in_family(package, {"siphon"}) and package not in {
+            "siphon-db", "siphon-kernel", "siphon-store",
+        })
+        or (package.startswith("octoii-") and package not in {"octoii-storage", "octoii-e2ee"})
     })
     forbidden_layers = UI_FRAMEWORKS | UI_EDGES.keys() | HOST_PACKAGES | HARNESS_PACKAGES
     for name in ("octoii-core", "octoii-runtime"):

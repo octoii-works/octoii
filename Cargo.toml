@@ -22,18 +22,18 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Siphon v0.0.1 substrate
-siphon = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["client-crypto"] }
-siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["remote"] }
-siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false, features = ["pack"] }
-siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-node = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-net = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
-siphon-octoii-bridge = { git = "ssh://git@github.com/devxiyang/siphon.git", tag = "v0.0.1", default-features = false }
+# Siphon Slice 2 substrate
+siphon = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false, features = ["client-crypto"] }
+siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false, features = ["remote"] }
+siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false, features = ["pack"] }
+siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-node = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-net = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
+siphon-octoii-bridge = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "eab71eda4937781ee34af03f74653fe264998097", default-features = false }
 
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"

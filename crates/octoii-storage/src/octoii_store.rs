@@ -204,6 +204,16 @@ pub struct ReadOnlyEnvelope {
     allowed: BTreeSet<VolumeId>,
 }
 
+impl ReadOnlyEnvelope {
+    pub(crate) fn authority(&self) -> HostId {
+        self.authority
+    }
+
+    pub(crate) fn permits(&self, volume: Volume) -> bool {
+        volume != Volume::Secrets && self.allowed.contains(&volume.id(self.authority))
+    }
+}
+
 /// Marks the store held by the trusted resident writer.
 pub struct DaemonWriter;
 

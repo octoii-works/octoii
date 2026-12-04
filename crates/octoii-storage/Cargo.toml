@@ -9,15 +9,23 @@ description = "Octoii's volume contract and local storage adapter"
 [dependencies]
 blake3.workspace = true
 bytes = { workspace = true, features = ["serde"] }
+ed25519-dalek.workspace = true
 futures-util.workspace = true
 postcard.workspace = true
 serde = { workspace = true, features = ["rc"] }
+siphon-db.workspace = true
+siphon-store.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
+rand.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+siphon-store = { workspace = true, features = ["pack-store"] }
 
 [lints]
 workspace = true

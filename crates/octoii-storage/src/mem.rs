@@ -209,12 +209,15 @@ impl Engine {
     }
 
     fn staged_data(&self, staged: &StagedBlob, volume: VolumeId) -> Result<Bytes> {
+        let StagingPin::Local(pin) = &staged.pin else {
+            return Err(StoreError::Unauthorized);
+        };
         if staged.volume != volume {
             return Err(StoreError::Unauthorized);
         }
         self.staged
             .get(&(volume, staged.reference.clone()))
-            .filter(|record| record.pin.ptr_eq(&Arc::downgrade(&staged.pin)))
+            .filter(|record| record.pin.ptr_eq(&Arc::downgrade(pin)))
             .map(|record| record.bytes.clone())
             .ok_or(StoreError::Unauthorized)
     }
@@ -1220,7 +1223,7 @@ impl<K> BlobStaging for Store<K> {
             Ok(StagedBlob {
                 volume,
                 reference,
-                pin,
+                pin: StagingPin::Local(pin),
             })
         })
     }

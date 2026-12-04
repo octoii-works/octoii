@@ -152,8 +152,8 @@ async fn connection(
         result = runtime.dispatch(request.credential, request.syscall) => result,
     };
     match result {
-        Ok(Dispatch::Reply(reply)) => send(&mut stream, &Frame::reply(Ok(reply))).await,
-        Err(error) => send(&mut stream, &Frame::reply(Err(error))).await,
+        Ok(Dispatch::Reply(reply)) => send_reply(&mut stream, Ok(reply)).await,
+        Err(error) => send_reply(&mut stream, Err(error)).await,
         Ok(Dispatch::Attached(mut attached)) => {
             let result = stream_attachment(&mut stream, &runtime, &mut attached, closing).await;
             let _ = runtime
@@ -167,6 +167,13 @@ async fn connection(
             result
         }
     }
+}
+
+async fn send_reply(
+    stream: &mut UnixStream,
+    reply: Result<SyscallReply, ProcRpcError>,
+) -> io::Result<()> {
+    send(stream, &Frame::reply(reply)).await
 }
 
 async fn stream_attachment(
@@ -210,4 +217,76 @@ async fn stream_attachment(
 
 async fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
     timeout(IO_DEADLINE, write_frame(stream, frame)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use octoii_client::proc_os::{ProcClient, ProcClientError, ProcCredential};
+    use octoii_core::proc_kernel::Syscall;
+    use octoii_storage::{
+        FenceState, HlcTimestamp, HostId, IntegrityKind, PreconditionKind, StoreError,
+    };
+
+    #[tokio::test]
+    async fn structured_store_errors_survive_proc_socket_round_trip() {
+        let errors = [
+            StoreError::EpochFenced(FenceState::Unobserved),
+            StoreError::EpochFenced(FenceState::NoLease {
+                observed_epoch: None,
+            }),
+            StoreError::EpochFenced(FenceState::NoLease {
+                observed_epoch: Some(u64::MAX),
+            }),
+            StoreError::EpochFenced(FenceState::Held {
+                holder: HostId([0x52; 32]),
+                epoch: 435,
+                expires_hlc: HlcTimestamp {
+                    physical_ms: 921_117,
+                    logical: u32::MAX - 2,
+                    node_id: 177,
+                },
+            }),
+            StoreError::HeadConflict {
+                current_hash: Some([0x97; 32]),
+                current_epoch: Some(352),
+                current_seq: Some(u64::MAX),
+            },
+            StoreError::PreconditionFailed {
+                key: Bytes::from_static(b"\x00\x2f\x80"),
+                kind: PreconditionKind::HashMismatch,
+            },
+            StoreError::GcPublicationFenced {
+                cutoff_ms: u64::MAX - 1,
+            },
+            StoreError::IntegrityViolation(IntegrityKind::CursorVolumeMismatch),
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join(SOCKET_NAME);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = ProcClient::new(socket, ProcCredential::Host([0x55; 32]));
+        let serve = async {
+            for error in &errors {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request: Request = read_frame(&mut socket).await.unwrap();
+                assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+                assert!(matches!(request.syscall, Syscall::List { session: None }));
+                send_reply(&mut socket, Err(ProcRpcError::from(error.clone())))
+                    .await
+                    .unwrap();
+            }
+        };
+        let check = async {
+            for expected in &errors {
+                let error = client
+                    .call(Syscall::List { session: None })
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, ProcClientError::Remote(remote)
+                        if matches!(remote.as_ref(), ProcRpcError::Store(actual) if actual == expected)));
+            }
+        };
+        tokio::join!(serve, check);
+    }
 }

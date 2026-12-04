@@ -201,10 +201,9 @@ impl ProcFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_storage::FenceState;
 
     #[test]
-    fn credential_diagnostics_are_redacted_and_store_errors_stay_structured() {
+    fn credential_diagnostics_are_redacted() {
         let host = ProcCredential::Host([0x7f; 32]);
         assert_eq!(format!("{host:?}"), "Host([REDACTED])");
         let scoped = ProcCredential::Proc(ProcToken::from_bytes([0x62; 32]));
@@ -214,23 +213,5 @@ mod tests {
         assert!(
             matches!(decoded, ProcCredential::Proc(token) if token == ProcToken::from_bytes([0x62;32]))
         );
-        let source = Frame::reply(Err(ProcRpcError::Store(StoreError::EpochFenced(
-            FenceState::NoLease {
-                observed_epoch: Some(42),
-            },
-        ))));
-        let encoded = postcard::to_allocvec(&source).unwrap();
-        let decoded: Frame = postcard::from_bytes(&encoded).unwrap();
-        let Frame::Reply(decoded) = decoded else {
-            panic!("expected protocol reply")
-        };
-        assert!(matches!(
-            *decoded,
-            Err(ProcRpcError::Store(StoreError::EpochFenced(
-                FenceState::NoLease {
-                    observed_epoch: Some(42)
-                }
-            )))
-        ));
     }
 }

@@ -28,6 +28,8 @@ pub enum IntegrityKind {
 pub enum PreconditionKind {
     AlreadyExists,
     HashMismatch,
+    InboxHeadChanged,
+    ArchiveSequenceMismatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -36,6 +38,7 @@ pub enum UnsupportedOperation {
     Backup,
     Restore,
     StrictVolume,
+    GarbageCollection,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
