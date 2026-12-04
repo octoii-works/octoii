@@ -11,6 +11,10 @@ use crate::volume::{
     VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter, WatchStream, WriteOp,
 };
 
+mod delivery;
+mod driver_state;
+pub use delivery::{Alarm, OutboxMessage};
+
 const PROC_ID_LEN: usize = 16;
 const LOG_PREFIX: &[u8] = b"log/";
 const DRIVER_PREFIX: &[u8] = b"driver/";
@@ -72,8 +76,9 @@ pub enum SessionKey<'a> {
     },
     ApprovalRequest(&'a [u8]),
     ApprovalDecision(&'a [u8]),
-    Effect(&'a [u8]),
+    Dispatch([u8; 16]),
     Outbox([u8; 16]),
+    Delivery([u8; 16]),
     Alarm([u8; 16]),
     Artifact(&'a [u8]),
     View(&'a [u8]),
@@ -93,8 +98,9 @@ impl<'a> SessionKey<'a> {
             Self::Log { proc, seq } => proc_key(LOG_PREFIX, proc, &seq.to_be_bytes()),
             Self::ApprovalRequest(id) => prefixed(APPROVAL_REQUEST_PREFIX, id),
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
-            Self::Effect(id) => prefixed(b"effects/", id),
+            Self::Dispatch(id) => prefixed(b"dispatches/", &id),
             Self::Outbox(id) => prefixed(b"outbox/", &id),
+            Self::Delivery(id) => prefixed(b"deliveries/", &id),
             Self::Alarm(id) => prefixed(b"alarms/", &id),
             Self::Artifact(id) => prefixed(b"artifacts/", id),
             Self::View(id) => prefixed(b"views/", id),
@@ -130,8 +136,9 @@ impl<'a> SessionKey<'a> {
                     _ => None,
                 }
             }
-            b"effects" => Some(Self::Effect(suffix)),
+            b"dispatches" => Some(Self::Dispatch(suffix.try_into().ok()?)),
             b"outbox" => Some(Self::Outbox(suffix.try_into().ok()?)),
+            b"deliveries" => Some(Self::Delivery(suffix.try_into().ok()?)),
             b"alarms" => Some(Self::Alarm(suffix.try_into().ok()?)),
             b"artifacts" => Some(Self::Artifact(suffix)),
             b"views" => Some(Self::View(suffix)),
@@ -236,6 +243,10 @@ impl<S> OctoiiStore<S, DaemonWriter> {
             authority,
             access: DaemonWriter,
         }
+    }
+
+    pub fn substrate_mut(&mut self) -> &mut S {
+        &mut self.substrate
     }
 
     /// The host chooses the authorized volumes before giving the envelope to a reader.
@@ -525,8 +536,8 @@ mod tests {
                 Bytes::from_static(b"approvals/dec/req"),
             ),
             (
-                SessionKey::Effect(b"abc"),
-                Bytes::from_static(b"effects/abc"),
+                SessionKey::Dispatch([0x2f; 16]),
+                Bytes::from_static(b"dispatches/////////////////"),
             ),
             (
                 SessionKey::Outbox(proc),

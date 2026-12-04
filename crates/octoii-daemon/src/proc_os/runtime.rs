@@ -99,7 +99,7 @@ impl Runtime {
     pub(super) async fn open(profile: &crate::LocalProfile, socket: PathBuf) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = HostId(profile.device_id().0);
-        let store = ProcStore::open(&directory, host, HostId(profile.authority_id().0)).await?;
+        let store = ProcStore::open(profile).await?;
         let kernel = store.load_kernel(host).await?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
         let clock = profile.clock();

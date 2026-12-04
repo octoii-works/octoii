@@ -45,11 +45,11 @@
 | --- | --- | --- | --- |
 | `siphon-durable`：跨 `Session` 持久 `signal` / `outbox` | `ProcKernel::Kernel` + `OctoiiStore` | 源端写入 `outbox/<id>` 持久留痕，目标端按幂等键去重收敛；失租即停止投递，不丢不重 | 源端发后崩溃恢复、目标端重复接收去重 |
 | `siphon-durable`：持久 `alarm`（定时唤醒） | `ProcKernel::Kernel` | 持久化于 `Session` 卷；失租立即取消本机触发；到点唤醒必须复核当前租约与状态 | 失租后旧主控禁止触发定时副作用、重启后按时恢复唤醒 |
-| `siphon-durable`：运行中 effect 确认与失租取消 | `ProcKernel::Gate` + `EffectJournal` | 先持久预留 `effect_id` 再派发；失租取消未发副作用；已发未确认恢复后按原 ID 对账，无法证明标 `Unknown` | 派发后回执落盘前崩溃、失租瞬间并发派发拦阻 |
+| `siphon-durable`：运行中 effect 确认与失租取消 | `ProcKernel::Gate` + `DispatchLog` | 先持久预留 `dispatch_id` 再派发；失租取消未发副作用；已发未确认恢复后按原 ID 对账，无法证明标 `Unknown` | 派发后回执落盘前崩溃、失租瞬间并发派发拦阻 |
 | `siphon-durable`：`checkpoint` 与 `rewind` | `Drivers::Builtin`（`driver/<proc_id>/...`） | 在新 Fenced Commit 中仅恢复该 `Proc` 私有 KV 与 `BlobRef`，保留当前历史与系统队列；**绝不回滚同 `Session` 兄弟 `Proc` 的 `Artifact`、审批或回执** | 同 `Session` 双 `Proc` 并发写 Artifact 后单个 `Builtin` 执行 Rewind |
 | `siphon-sandbox`：`process/{macos,linux,unix,pty}.rs` | 开源 `octoii-term`（`octoii-term-holder`） | 保留 `TIOCPTYGNAME`/`TIOCGPTPEER`、`CLOEXEC` 清理、XNU `release_pty_exit` 与 `ProcessIdentity`；明确区分非子进程组平台差异（Linux `pidfd` vs macOS `Unsupported`） | XNU 强退不卡死、PID 回绕防误杀、FD 泄漏检查 |
 | `siphon-sandbox`：Seatbelt / Landlock / Seccomp + `PathPolicy` | `octoii-sandbox`（经 `pre_exec` 钩子交由最终 `fork/exec` 方） | PTY 分支在同一 `pre_exec` 原子序列内执行 **`verified cwd FD → setsid/ctty → isolation.apply()`**，非 PTY 批命令分支执行 **`verified cwd FD → setpgid → isolation.apply()`**；无法落实所请求的隔离策略时拒绝启动 | symlink/TOCTOU 逃逸拦截、`DYLD_*` 清理、未落实隔离拒启 |
-| `siphon-sandbox`：`remote.rs` + `managed.rs` + `output.rs` | Octoii `octoii/exec/v1` | 执行宿主先持久预留 `effect_id` 再启动进程（拒绝同 ID 异摘要，旧代次存在未决 `Running/Orphaned/Interrupted` 时围栏新代次）；保留非 PTY 命令输出捕获与截断水位、`action_digest` 服务端重算与 journal 写失败确定性清理 | journal 写失败清理、跨 `fencing_epoch` 未决围栏、断连重连按原 `effect_id` 对账、防调包拒绝 |
+| `siphon-sandbox`：`remote.rs` + `managed.rs` + `output.rs` | Octoii `octoii/exec/v1` | 执行宿主先持久预留 `dispatch_id` 再启动进程（拒绝同 ID 异摘要，旧代次存在未决 `Running/Orphaned/Interrupted` 时围栏新代次）；保留非 PTY 命令输出捕获与截断水位、`action_digest` 服务端重算与 journal 写失败确定性清理 | journal 写失败清理、跨 `fencing_epoch` 未决围栏、断连重连按原 `dispatch_id` 对账、防调包拒绝 |
 
 ---
 
@@ -166,11 +166,12 @@
 | `authority` | `Fenced` | 指定 writer 与单调 `writer_generation`（与 `LeaseGuard.epoch` 绑定，经单调 CAS 发布移交，绝不放进 LWW） |
 | `meta` | `LastWriteWins` | `SessionMeta` 展示元数据：标题、`workspace_id`、worktree/host 提示、布局记忆 |
 | `procs/<proc_id_16B>` | `Fenced` | `ProcRecord`（不含本机 PID / holder UDS / `provider_session_id`） |
-| `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`item_id`/`effect_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
+| `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`item_id`/`dispatch_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
 | `approvals/req/<approval_id>` | `Fenced` | 待处理审批请求（含目标 `proc_id`/`instance_gen`/`checkout_generation`/`action_digest`/`expires_ms`） |
 | `approvals/dec/<approval_id>` | `Fenced` | 唯一胜出裁决（通过 **`ExpectAbsent`** 保证唯一胜出；请求与决议分键彻底消除同键写冲突） |
-| `effects/<effect_id>` | `Fenced` | 执行宿主持久化 journal 的投影与对账视图（实际派发预留与跨 `fencing_epoch` 围栏由执行宿主负责，证不明标 `Unknown`） |
+| `dispatches/<dispatch_id>` | `Fenced` | 执行宿主持久化 journal 的投影与对账视图（实际派发预留与跨 `fencing_epoch` 围栏由执行宿主负责，证不明标 `Unknown`） |
 | `outbox/<msg_id_16B>` | `Fenced` | 跨 `Session` 持久出站队列（与目标端幂等去重收敛） |
+| `deliveries/<dispatch_id_16B>` | `Fenced` | 目标卷先以唯一派发 ID 记录已送达消息，源端再确认移除出站记录。送达只证明目标收到了消息。 |
 | `alarms/<alarm_id_16B>` | `Fenced` | 持久定时唤醒（失租即取消本机触发） |
 | `artifacts/<artifact_id>` | `Fenced` | 版本化 Artifact 清单，大载荷经 `StagedBlob` 转正或 `Existing(BlobRef)` 续链保边 |
 | `views/<view_id>` | `Fenced` | 持久 `ScenePacket` / 视图状态 |

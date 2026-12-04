@@ -1059,6 +1059,17 @@ impl ReadView for StoreReadView {
         })
     }
 
+    fn row_blobs<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Vec<BlobRef>>> {
+        Box::pin(async move {
+            self.require_read()?;
+            Ok(self
+                .snapshot
+                .row(key)
+                .map(|row| row.blobs.clone())
+                .unwrap_or_default())
+        })
+    }
+
     fn scan_prefix<'a>(
         &'a self,
         prefix: &'a [u8],
@@ -1113,6 +1124,17 @@ impl ReadView for StoreReadView {
 }
 
 impl<K> VolumeWriter for Store<K> {
+    fn lease_time<'a>(&'a self, lease: &'a LeaseGuard) -> LocalFuture<'a, Result<HlcTimestamp>> {
+        Box::pin(async move {
+            let clock = (self.clock)();
+            let engine = self.lock()?;
+            let volume = engine.volume(lease.volume)?;
+            let now = clock.max(volume.clock_floor);
+            volume.require_lease(lease, self.host, now)?;
+            Ok(now)
+        })
+    }
+
     fn acquire_lease(&self, volume: VolumeId, ttl_ms: u64) -> LocalFuture<'_, Result<LeaseGuard>> {
         Box::pin(async move {
             self.with_volume(volume, |_, volume, now| {

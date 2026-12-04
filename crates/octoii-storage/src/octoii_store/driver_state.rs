@@ -1,0 +1,234 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use super::{DaemonWriter, OctoiiStore, SessionKey, Volume, invalid_operation};
+use crate::{
+    BlobAttach, BlobRef, Cursor, LeaseGuard, ReadView, ScanOrder, StoreError, VolumeReader,
+    VolumeWriter, WriteOp,
+};
+
+const STATE_PREFIX: &[u8] = b"state/";
+const CHECKPOINT_PREFIX: &[u8] = b"ckpt/";
+const PAGE: usize = 128;
+
+#[derive(Serialize, Deserialize)]
+struct StateRow {
+    value: Bytes,
+    blobs: Vec<BlobRef>,
+}
+
+type DriverState = BTreeMap<Bytes, StateRow>;
+
+impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
+    /// Capture Builtin's private state and retain its attachment edges in one CAS.
+    pub async fn checkpoint_builtin(
+        &self,
+        session: [u8; 16],
+        proc: [u8; 16],
+        turn: u64,
+        lease: &LeaseGuard,
+    ) -> Result<Cursor, StoreError> {
+        let volume = Volume::Session(session);
+        let view = self.open_view(volume).await?;
+        let prefix = driver_key(proc, STATE_PREFIX);
+        let mut state = DriverState::new();
+        for (key, value) in scan_state(&view, &prefix).await? {
+            let blobs = view.row_blobs(&key).await?;
+            state.insert(key.slice(prefix.len()..), StateRow { value, blobs });
+        }
+        let blobs = state
+            .values()
+            .flat_map(|row| row.blobs.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(BlobAttach::Existing)
+            .collect();
+        let checkpoint = checkpoint_key(proc, turn);
+        let value = postcard::to_stdvec(&state)
+            .map_err(|_| invalid_operation("could not encode Builtin checkpoint"))?;
+        self.commit(
+            volume,
+            lease,
+            Some(view.cursor()),
+            vec![
+                WriteOp::ExpectAbsent {
+                    key: checkpoint.clone(),
+                },
+                WriteOp::Put {
+                    key: checkpoint,
+                    value: value.into(),
+                    blobs,
+                },
+            ],
+        )
+        .await
+    }
+
+    /// Reconstruct only this Proc's driver state in a new fenced commit.
+    /// Driver admission, archives, receipts and sibling rows stay outside this write set.
+    pub async fn rewind_builtin(
+        &self,
+        session: [u8; 16],
+        proc: [u8; 16],
+        turn: u64,
+        lease: &LeaseGuard,
+    ) -> Result<Cursor, StoreError> {
+        let volume = Volume::Session(session);
+        let view = self.open_view(volume).await?;
+        let checkpoint = view
+            .get(&checkpoint_key(proc, turn))
+            .await?
+            .ok_or_else(|| invalid_operation("Builtin checkpoint does not exist"))?;
+        let (state, trailing): (DriverState, _) = postcard::take_from_bytes(&checkpoint)
+            .map_err(|_| invalid_operation("invalid Builtin checkpoint"))?;
+        if !trailing.is_empty() || state.keys().any(Bytes::is_empty) {
+            return Err(invalid_operation("invalid Builtin checkpoint rows"));
+        }
+        let prefix = driver_key(proc, STATE_PREFIX);
+        let mut writes = Vec::new();
+        for (key, _) in scan_state(&view, &prefix).await? {
+            if !state.contains_key(&key[prefix.len()..]) {
+                writes.push(WriteOp::Delete { key });
+            }
+        }
+        for (suffix, row) in state {
+            let key = [prefix.as_ref(), suffix.as_ref()].concat().into();
+            let blobs = row.blobs.into_iter().map(BlobAttach::Existing).collect();
+            writes.push(WriteOp::Put {
+                key,
+                value: row.value,
+                blobs,
+            });
+        }
+        self.commit(volume, lease, Some(view.cursor()), writes)
+            .await
+    }
+}
+
+fn driver_key(proc: [u8; 16], key: &[u8]) -> Bytes {
+    SessionKey::Driver { proc, key }.encode()
+}
+
+fn checkpoint_key(proc: [u8; 16], turn: u64) -> Bytes {
+    driver_key(proc, &[CHECKPOINT_PREFIX, &turn.to_be_bytes()].concat())
+}
+
+async fn scan_state(
+    view: &impl ReadView,
+    prefix: &[u8],
+) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = view
+            .scan_prefix(prefix, ScanOrder::Asc, cursor.as_deref(), PAGE)
+            .await?;
+        if let Some(blob) = page.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob });
+        }
+        if page
+            .entries
+            .iter()
+            .any(|(key, _)| key.len() <= prefix.len() || !key.starts_with(prefix))
+        {
+            return Err(invalid_operation("invalid Builtin state key"));
+        }
+        rows.extend(page.entries);
+        let Some(next) = page.next_cursor else {
+            return Ok(rows);
+        };
+        if cursor.as_ref().is_some_and(|previous| previous >= &next) {
+            return Err(invalid_operation("invalid Builtin state cursor"));
+        }
+        cursor = Some(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HlcTimestamp, HostId, MemVolumeStore, VolumeAdmin};
+
+    #[tokio::test]
+    async fn rewind_restores_blob_edges_and_preserves_sibling_artifacts_and_receipts() {
+        let authority = HostId([51; 32]);
+        let backend = MemVolumeStore::new(authority, || HlcTimestamp {
+            physical_ms: 100,
+            ..HlcTimestamp::default()
+        });
+        let store = OctoiiStore::daemon_writer(backend, authority);
+        let session = [52; 16];
+        let first = [53; 16];
+        let sibling = [54; 16];
+        let volume = Volume::Session(session);
+        store.open_volume(volume).await.unwrap();
+        let lease = store.acquire_lease(volume, 30_000).await.unwrap();
+        let state = driver_key(first, b"state/context");
+        let fresh = driver_key(first, b"state/temporary");
+        let sibling_state = driver_key(sibling, b"state/context");
+        let artifact = SessionKey::Artifact(b"sibling").encode();
+        let decision = SessionKey::ApprovalDecision(b"sibling").encode();
+        let dispatch = SessionKey::Dispatch([55; 16]).encode();
+        let attachment = store
+            .stage_blob(volume, Bytes::from_static(b"original context"))
+            .await
+            .unwrap();
+        let reference = attachment.blob_ref().clone();
+        store
+            .commit(
+                volume,
+                &lease,
+                None,
+                vec![WriteOp::Put {
+                    key: state.clone(),
+                    value: Bytes::from_static(b"old"),
+                    blobs: vec![BlobAttach::Staged(attachment)],
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .checkpoint_builtin(session, first, 1, &lease)
+            .await
+            .unwrap();
+        let put = |key| WriteOp::Put {
+            key,
+            value: Bytes::from_static(b"new"),
+            blobs: Vec::new(),
+        };
+        store
+            .commit(
+                volume,
+                &lease,
+                None,
+                vec![
+                    put(state.clone()),
+                    put(fresh.clone()),
+                    put(sibling_state.clone()),
+                    put(artifact.clone()),
+                    put(decision.clone()),
+                    put(dispatch.clone()),
+                ],
+            )
+            .await
+            .unwrap();
+        store.substrate.run_gc(Some(lease.volume)).await.unwrap();
+        store
+            .rewind_builtin(session, first, 1, &lease)
+            .await
+            .unwrap();
+        let view = store.open_view(volume).await.unwrap();
+        assert_eq!(view.get(&state).await.unwrap().unwrap(), "old");
+        assert_eq!(
+            view.row_blobs(&state).await.unwrap(),
+            std::slice::from_ref(&reference)
+        );
+        assert_eq!(view.get_blob(&reference).await.unwrap(), "original context");
+        assert_eq!(view.get(&fresh).await.unwrap(), None);
+        for key in [sibling_state, artifact, decision, dispatch] {
+            assert_eq!(view.get(&key).await.unwrap().unwrap(), "new");
+        }
+    }
+}

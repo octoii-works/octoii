@@ -104,7 +104,7 @@ def check_engine_pins(errors):
         expected = f"git+{url}?rev={revision}#{revision}"
         entries = [
             entry for entry in packages
-            if in_family(entry["name"], {engine})
+            if (in_family(entry["name"], {engine}) and entry["name"] != "siphon-sdk")
             or f"/devxiyang/{engine}.git" in entry.get("source", "")
         ]
         if not any(entry["name"] == engine for entry in entries):
@@ -186,8 +186,9 @@ def check_workspace(errors):
     }
     if optional != HARNESS_CRATES:
         errors.append("the daemon must declare all external Harness crates as optional crates.io dependencies")
-    if set(daemon["features"].get("harnesses", [])) != {f"dep:{crate}" for crate in HARNESS_CRATES}:
-        errors.append("the daemon harnesses feature must explicitly enable the five Harness dependencies")
+    harness_feature = {f"dep:{crate}" for crate in HARNESS_CRATES | {"agent-client-protocol"}}
+    if set(daemon["features"].get("harnesses", [])) != harness_feature:
+        errors.append("the daemon harnesses feature must explicitly enable its adapters and ACP SDK")
 
 
 def rust_code(source):
@@ -235,6 +236,10 @@ def check_core_clock(errors):
 
 
 def check_graphs(errors):
+    sdk = tree("all", ("siphon-sdk",))
+    reject(errors, "siphon-sdk production graph", {
+        package for package in sdk if in_family(package, {"siphon"}) and package != "siphon-sdk"
+    })
     storage = tree("all", ("octoii-storage",))
     reject(errors, "octoii-storage production graph", {
         package for package in storage

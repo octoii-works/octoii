@@ -23,7 +23,7 @@ Octoii 在 [ARCHITECTURE.md](../ARCHITECTURE.md) 中将自身定位为 **local-f
 ### 全栈统一术语锚点（冻结词表）
 
 - **顶层工作组织**：**`Workspace` → `Session` → `Proc`**（磁盘静态角色定义叫 **`Agent`** = `agents/*.md`；外部 Agent 原生会话 ID 显式命名为 `provider_session_id`）。
-- **进程驱动四类**：**`Pty`**（任意 CLI / TUI / Shell）· **`Acp`**（开放协议驱动，首版锚定稳定 ACP v1，含 `agy acp` / `opencode` / `gemini` / `goose` / `kimi` / `kiro` 及社区扩展）· **`Direct`**（官方专有协议深度集成：`Codex` / `Claude`）· **`Builtin`**（内置循环，支持确定性 Checkpoint/Rewind 与 `octoii-script`）。
+- **进程驱动四类**：**`Pty`**（任意 CLI / TUI / Shell）· **`Acp`**（开放协议驱动，默认优先协商 ACP v2（`protocolVersion = 2`），向下兼容稳定 ACP v1（`protocolVersion = 1`），含 `agy acp` / `opencode` / `gemini` / `goose` / `kimi` / `kiro` 及社区扩展）· **`Direct`**（官方专有协议深度集成：`Codex` / `Claude`）· **`Builtin`**（内置循环，支持确定性 Checkpoint/Rewind 与 `octoii-script`）。
 - **内核四模块**：**`Kernel`** · **`Gate`** · **`Syscall`** · **`Drivers`**。
 - **Siphon 底层存储**：**`Volume`**（独立加密卷）· **`VolumeStore` / `VolumeAdmin`**（`siphon-sdk` 拥有的通用存储契约）· **`OctoiiStore`**（`octoii-storage` 拥有的产品领域存储契约）· **`Cursor`**（私有不透明、绑定 `VolumeId` 的已验证水位）· **`ReadView`**（全异步只读视图）· **`StagedBlob` → `BlobRef`**（两阶段原子 GC pin 移交与不透明能力句柄）· **`Inbox` / `Outbox`**（脱机入站提案箱 vs 跨 `Session` 持久出站队列）· **`tombstone_volume`**（前台立墓碑 + 后台 GC 回收）· **`Archive`**（自动热转冷分段归档）vs **`Backup`**（离线全密文灾备包）。
 - **终端与 GUI**：**`octoii-term-holder`**（单控源哑持有器）· **`Observer` / `Controller` / `Injector` / `Kill`** · **`draft_wait`** · **`Display Server`** · **`Stage`** · **`Peek`** · **`Blocked`** · **`AnchoredDraft`** · **`SecuritySurface`**。
@@ -44,14 +44,14 @@ Octoii 在 [ARCHITECTURE.md](../ARCHITECTURE.md) 中将自身定位为 **local-f
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 3 · Progressive Proc Drivers（零成本通用 → 社区扩展 → 少数旗舰深定）       │
 │  Pty:     Raw PTY + agents/*.md（任意 CLI/TUI/Shell，零代码复用宿主环境）      │
-│  Acp:     ACP v1 Drivers（agy acp · opencode · gemini · 社区 driver.toml）     │
+│  Acp:     ACP v2 优先 / v1 兼容（agy acp · opencode · gemini · 社区 driver.toml）     │
 │  Direct:  Proprietary Drivers（Codex app-server · Claude stream-json）         │
 │  Builtin: BuiltinAgentDriver（内置循环 + 确定性 Checkpoint/Rewind + 脚本流）   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 2 · Octoii ProcKernel（无头 OS 进程微内核 · 4 模块：Kernel/Gate/Syscall/Drivers）│
 │  统一扁平 ProcTable（最多 1 层派生 · 授权 holder 跨重启保活）· 统一 IPC       │
 │  统一状态机（ProcState: Blocked/Exited/NeedsHandoff）· 跨机 octoii/exec/v1     │
-│  统一安全围栏（Gate: AccessMode · SignedApproval · EffectJournal · Secrets）   │
+│  统一安全围栏（Gate: AccessMode · SignedApproval · DispatchLog · Secrets）   │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1 · Siphon（产品无关的加密本地优先状态与 E2EE 同步引擎 · VolumeStore）    │
 │  本地段式 PackStore + FastCDC Blob + 自动 Archive · 加密 Volume (Fenced/LWW)  │
@@ -364,7 +364,7 @@ pub struct ProcRef {
 pub enum DriverKind {
     /// 通用原始终端：任意 CLI / TUI Agent / Shell / Server
     Pty { agent: Option<String> },
-    /// 开放协议驱动：首版锚定稳定 ACP v1（含 agy acp / opencode / gemini / goose / kimi / kiro 及社区扩展）
+    /// 开放协议驱动：默认优先协商 ACP v2（`protocolVersion = 2`），向下兼容稳定 ACP v1（`protocolVersion = 1`）（含 agy acp / opencode / gemini / goose / kimi / kiro 及社区扩展）
     Acp { extension_id: String },
     /// 官方专有协议深度集成（Codex / Claude）
     Direct { provider: DirectProvider },
@@ -444,12 +444,12 @@ pub struct ProcRecord {
 
 ### 4.3 热层 vs 冷层分离（`Pty` 与 Siphon / iOS 边界）
 
-为避免终端高频刷新污染加密同步，同时保证 iOS 与离线可回溯，对所有 `Proc` 统一实施热/冷分层，并延续 v4 的 **live → durable 收敛语义**（持久记录 `run_id` / `item_id` / `effect_id`，使热流条目被权威冷事件确定性替换而不重复）：
+为避免终端高频刷新污染加密同步，同时保证 iOS 与离线可回溯，对所有 `Proc` 统一实施热/冷分层，并延续 v4 的 **live → durable 收敛语义**（持久记录 `run_id` / `item_id` / `dispatch_id`，使热流条目被权威冷事件确定性替换而不重复）：
 
 | 层次 | 承载路径 | 适用对象与内容 |
 | --- | --- | --- |
 | **热层（Live / Ephemeral）** | `octoii-term` 引擎（daemon 内权威 VT 与 checkpoint）+ `octoii-term-holder`（PTY FD 与 1 MiB 字节尾环）+ 授权本地 UDS / 远程 `octoii/exec/v1` | **不写入 Siphon**。持有权威 VT 状态、有界 scrollback ring，以及 `Acp`/`Direct`/`Builtin` 的流式 token delta。桌面、外部 `attach`、在线时的 iOS 均直接消费热层。 |
-| **冷层（Durable / Synced）** | `OctoiiStore` → Siphon 加密 `Volume` | **加密持久化并多端同步**：<br>- `authority`（Fenced CAS）：指定 writer 与单调 `writer_generation`（与 `LeaseGuard.epoch` 绑定，绝不放进 LWW）<br>- `meta`（LWW）：`SessionMeta` 展示元数据（标题、Workspace/Worktree/Host 提示、布局记忆）<br>- `procs/<proc_id_16B>`：`ProcRecord` 元信息与状态<br>- `log/<proc_id_16B>/<seq_be64>`（按定长 16B `ProcId` 分流严格连续自动冷归档；跨 `Proc` 聚合时间线在读侧做轻量 k-way 归并或写入本机派生只读索引，**不在同步卷中冗余双写 `timeline/`**）：<br>  • **`Acp`/`Direct`/`Builtin`**：结构化事件（带 `run_id`/`item_id`/`effect_id`）<br>  • **`Pty`**：稀疏语义边界（`Spawned`、非敏感 `proc.send` 指令、`Exited`，以及经显式开启 `sync_snapshot` 后在停稳节点截取的去重纯文本可见屏快照 ≤16 KiB）<br>- `approvals/req/<id>` 与 `approvals/dec/<id>`、`effects/<effect_id>`（执行宿主日志的投影与对账视图）、`artifacts/...`、`views/...`、`scratch/...`、`outbox/...`、`alarms/...`、`driver/<proc_id_16B>/...` |
+| **冷层（Durable / Synced）** | `OctoiiStore` → Siphon 加密 `Volume` | **加密持久化并多端同步**：<br>- `authority`（Fenced CAS）：指定 writer 与单调 `writer_generation`（与 `LeaseGuard.epoch` 绑定，绝不放进 LWW）<br>- `meta`（LWW）：`SessionMeta` 展示元数据（标题、Workspace/Worktree/Host 提示、布局记忆）<br>- `procs/<proc_id_16B>`：`ProcRecord` 元信息与状态<br>- `log/<proc_id_16B>/<seq_be64>`（按定长 16B `ProcId` 分流严格连续自动冷归档；跨 `Proc` 聚合时间线在读侧做轻量 k-way 归并或写入本机派生只读索引，**不在同步卷中冗余双写 `timeline/`**）：<br>  • **`Acp`/`Direct`/`Builtin`**：结构化事件（带 `run_id`/`item_id`/`dispatch_id`）<br>  • **`Pty`**：稀疏语义边界（`Spawned`、非敏感 `proc.send` 指令、`Exited`，以及经显式开启 `sync_snapshot` 后在停稳节点截取的去重纯文本可见屏快照 ≤16 KiB）<br>- `approvals/req/<id>` 与 `approvals/dec/<id>`、`dispatches/<dispatch_id>`（执行宿主日志的投影与对账视图）、`artifacts/...`、`views/...`、`scratch/...`、`outbox/...`、`alarms/...`、`driver/<proc_id_16B>/...` |
 
 ### 4.4 `AgentMachine` 的拆解与收束：4 个直白核心模块
 
@@ -458,7 +458,7 @@ pub struct ProcRecord {
 | 原模块 | 新归属（4 核心模块） | 职责与承接的不变量 |
 | --- | --- | --- |
 | `agent/{state,transition,io,watch,harness}.rs` + `siphon-durable` 调度部分 | **`Kernel`** | 管理 `Session`、扁平 `ProcTable`（硬上限 1 层派生与 `--cascade` 止损）、`send/wait`、跨 `Session` 持久 **`Outbox`**（源端持久写 + 目标端去重收敛）、持久 **`Alarm`**（定时唤醒/失租即取消）、`OctoiiStore` 落盘与 `Inbox` 整头消费；**不认识 `llm.turn`、ReAct 或 `Compaction`** |
-| `agent/{approval,interceptor}.rs` + `remote/managed.rs` 效应预留 | **`Gate`** | 守在所有 Syscall / Effect / PTY 跨权输入入口的统一安全与硬预算闸门：`AccessMode` 权限交集、`SignedApproval` 唯一状态转移、**效应预留日志（Effect Journal：先持久预留 `effect_id` 再派发，崩溃后按原 ID 对账，证不明则标 `Unknown`）**、用户硬预算持久账本与非热路径 `QuotaTracker` 消费 |
+| `agent/{approval,interceptor}.rs` + `remote/managed.rs` 效应预留 | **`Gate`** | 守在所有 Syscall / Effect / PTY 跨权输入入口的统一安全与硬预算闸门：`AccessMode` 权限交集、`SignedApproval` 唯一状态转移、**效应预留日志（DispatchLog：先持久预留 `dispatch_id` 再派发，崩溃后按原 ID 对账，证不明则标 `Unknown`）**、用户硬预算持久账本与非热路径 `QuotaTracker` 消费 |
 | `agent/{codemode,script,tool_receipt}.rs` | **`Syscall`** | `Registrar` 工具注册表 + 统一调用网关 + 幂等回执 + **全 OS 唯一嵌入式脚本引擎 `octoii-script`**（每次运行绑定独立 `principal`、能力白名单、资源预算与持久化范围，每次 host call 重新过 `Gate`） |
 | `agent/{transition,tools,checkpoint,compaction}.rs`（纯 ReAct 部分） | **`Drivers`** | 承载 `Pty` / `Acp` / `Direct`（`Codex`/`Claude`）/ `Builtin` 与四层 `ContextBuilder`。`Builtin` 的 `Rewind` 在新 Fenced Commit 中仅回滚该 `Proc` 私有状态（`driver/<proc_id>/...`），**绝不回滚同 `Session` 兄弟 `Proc` 的 `Artifact`、审批或执行回执** |
 
@@ -477,11 +477,13 @@ pub struct ProcRecord {
 | 驱动类别 | 定位与代表 | 维护主体 | 接入形态 |
 | --- | --- | --- | --- |
 | **`Pty`** | 任意 CLI/TUI Agent（`pi`、`aider`、新出的任意 CLI）、`zsh`、`nvim`、dev server、调试器 | **零代码，开箱即用** | 直接命令，或 `~/.config/octoii/agents/<name>.md`（frontmatter 声明 `command`、`description`、`submit`、`stop`、`requested_caps`；正文为开场指令） |
-| **`Acp`** | `agy acp`、`opencode`、`gemini`、`goose`、`kimi`、`kiro` 及社区自研 Agent | **官方内置方言 + 开源社区共建**（`octoii-harness-acp` / `octoii-extensions`） | `AcpDialect` / `driver.toml` 清单 + **稳定 ACP v1 基线**（stdio；后续协议版本通过显式支持矩阵按能力协商升级，不让“最新稳定”静默改变已验收行为） |
+| **`Acp`** | `agy acp`、`opencode`、`gemini`、`goose`、`kimi`、`kiro` 及社区自研 Agent | **官方内置方言 + 开源社区共建**（`octoii-harness-acp` / `octoii-extensions`） | `AcpDialect` / `driver.toml` 清单 + **ACP v2 优先协商，兼容稳定 ACP v1**（stdio；首个 `initialize` 请求发送 `protocolVersion = 2`，按对端确认版本选用类型化会话。仅在明确返回 v1 时降级，拒绝未知版本） |
 | **`Direct`** | **Codex (`app-server`)**、**Claude Code (`stream-json`)** | **官方深度定制（严格控制在 2 个专有协议）** | 专有协议深度集成：多路复用、原生 `steer`/队列、精确步骤 Diff、跨 Host `Handoff` |
 | **`Builtin`** | **`BuiltinAgentDriver`**（内置 ReAct 驱动） | **官方内置核心** | 进程内直连 `Syscall`，提供确定性 `Checkpoint`/`Rewind` 与 `octoii-script` 多天耐久工作流 |
 
 ### 5.3 `ProcDriver` Trait 族精确 Rust 契约
+
+ACP v2 目前通过 SDK 的 `unstable_protocol_v2` feature 启用。v2 的 `session/prompt` 响应仅确认接收输入，轮次完成由该会话的状态更新确认。v1 使用 v1 的 prompt 完成语义。如果 v1 实现需要的初始化参数与首个请求不一致，关闭探测连接并在新连接上以 v1 初始化，再开始会话。两个版本均以各自的协商结果和驱动实现求交集来生成 `DriverCaps`。
 
 内核编译期注册 **5 个实现**：`PtyDriver`、`AcpDriver`（含 `agy` 等内置 `AcpDialect`）、`CodexDriver`、`ClaudeDriver`、`BuiltinDriver`。
 
@@ -716,13 +718,13 @@ pub enum ProcEvent {
 
 ## 7. 跨主机执行、`octoii-term` 统一底座与重启恢复语义
 
-- **零损耗整合执行与沙盒底座**：原 `siphon-sandbox` 拆分归位——XNU `release_pty_exit` 与 `ProcessIdentity` → `octoii-term`；Seatbelt/Landlock/Seccomp 与 FD-Safe `PathPolicy` → `octoii-sandbox`；防调包签名远端执行与执行宿主持久化 `EffectJournal`（含同 ID 异摘要拒绝与跨 `fencing_epoch` 未决围栏）→ `octoii/exec/v1`。
+- **零损耗整合执行与沙盒底座**：原 `siphon-sandbox` 拆分归位——XNU `release_pty_exit` 与 `ProcessIdentity` → `octoii-term`；Seatbelt/Landlock/Seccomp 与 FD-Safe `PathPolicy` → `octoii-sandbox`；防调包签名远端执行与执行宿主持久化 `DispatchLog`（含同 ID 异摘要拒绝与跨 `fencing_epoch` 未决围栏）→ `octoii/exec/v1`。
   - **`pre_exec` 原子序列不变量**：只要需要 OS 隔离，必须在最终 `fork/exec` 的同一 `pre_exec` 原子序列内按顺序完成隔离，绝不可拆成跨进程两段执行——**PTY 分支**执行 **`verified cwd FD → setsid/ctty → isolation.apply()`**，**非 PTY 批命令分支**执行 **`verified cwd FD → setpgid → isolation.apply()`**。
   - **保留非 PTY 命令路径与失败清理**：批处理受保护命令继续支持无 PTY 的 stdout/stderr 精确捕获，以及 managed journal 持久化失败时的确定性清理。
 - **审批唯一胜出、跨机授权与至多派发一次（三项独立保证）**：
   1. **审批唯一胜出**：待处理审批请求（`approvals/req/<id>`）与唯一裁决（`approvals/dec/<id>`）分键存储，在线持租宿主落盘裁决前复核请求仍待决、摘要一致且未过期，通过 `ExpectAbsent` 保证唯一胜出；
   2. **跨机执行授权与停派边界**：执行宿主以可验证的新鲜授权（含 `(session_id, proc_id, instance_gen, request_id, writer_generation, lease_epoch, checkout_generation, action_digest, expires_ms)`）或既有许可的有限期限裁决；无法联系权威且许可过期即停派；离线 Face ID 仅签发待审意图写入 `Inbox`，**绝不延长已过期的执行许可**；新增 Secret 须在 `Secrets` 卷提交使 `SecretRef` 可消费后，才向请求方回报成功；
-  3. **同一 effect 身份至多派发一次**：受保护外部执行必须在**执行宿主**先持久化预留 `effect_id`（拒绝同 ID 异摘要，并在旧代次存在未决 `Running/Orphaned/Interrupted` 记录时围栏新代次）后才允许启动进程；`Session` 卷的 `effects/<effect_id>` 作为结果投影与对账视图。崩溃恢复按原 `effect_id` 对账，无法证明外部副作用是否已发生时诚实标为 **`Unknown`**，绝不盲目重发；**UI 仅在收到权威执行回执后才显示已执行**。
+  3. **同一 `dispatch_id` 至多派发一次**：受保护外部执行必须在**执行宿主**先持久化预留 `dispatch_id`（拒绝同 ID 异摘要，并在旧代次存在未决 `Running/Orphaned/Interrupted` 记录时围栏新代次）后才允许启动进程；`Session` 卷的 `dispatches/<dispatch_id>` 作为结果投影与对账视图。崩溃恢复按原 `dispatch_id` 对账，无法证明外部副作用是否已发生时诚实标为 **`Unknown`**，绝不盲目重发；**UI 仅在收到权威执行回执后才显示已执行**。
 - **分级重启恢复语义**：
   - **`Pty`（`octoii-term-holder`）**：详见 [RFC-0003](0003-octoii-term-spec.md)，诚实区分**进程存活 / 字节连续 / 画面连续**三层承诺；若 holder 自身崩溃则标记 `Lost`/`Unknown`。
   - **`Acp` / `Direct`**：正常升级走带明确截止时间的 **`GracefulDrain`**（停止接新轮次、允许既有轮次完成所需回调后重启；截止时间到期时须为未决步骤留下确定结果 `Unknown`，再按 `LocalProcState.provider_session_id` 执行 `native_resume`——仅恢复 `provider_session_id` 不能判定上一次工具调用已成功）；不支持 `native_resume` 的驱动与硬崩溃时处于未确认副作用中的步骤，均产出独立确定的恢复状态（`Unknown` / `Lost`）。
@@ -752,7 +754,7 @@ pub enum ProcEvent {
 | **开源层（MIT OR Apache-2.0）** | `octoii-e2ee` · `octoii-tunnel` · `octoii-ai` | 加密与传输层公开可审计，模型词汇统一 |
 | **开源层（MIT OR Apache-2.0）** | `siphon-sdk` | 封装 `libsiphon` 稳定 C-ABI（`siphon_abi_v1`），仅拥有产品无关的 **`VolumeStore` / `VolumeAdmin`** 通用存储契约 |
 | **开源层（MIT OR Apache-2.0）** | `octoii-term`（含 `octoii-term-holder`） | 跨平台持久 PTY 运行时 + 授权 holder + OSC 7501/7577 + VT 快照协议（100% 产品无关） |
-| **开源层（MIT OR Apache-2.0）** | `octoii-harness-*` | 外部 Agent 协议适配器（ACP v1 基线 / Codex / Claude / Plugin） |
+| **开源层（MIT OR Apache-2.0）** | `octoii-harness-*` | 外部 Agent 协议适配器（ACP v2 优先协商、兼容稳定 v1 / Codex / Claude / Plugin） |
 | **开源层（MIT OR Apache-2.0）** | `octoii-extensions` + `agents/*.md` 角色库 + `--skill` 规范 | 社区扩展与统一角色库（可选同步开源 `octoii-script` 沙盒层） |
 | **闭源层（核心护城河）** | **Siphon**（瘦身聚焦后的加密 `Volume` 状态与 E2EE 同步引擎 + Blind Hub） | 本地段式 `PackStore`、FastCDC Blob、自动 `Archive`、多卷 `siphon-node`、SY v2 同步、盲中继 GC 与离线 `Backup` |
 | **闭源层（商业产品）** | **Octoii 产品内核集成**（`ProcKernel` + `octoii-storage::OctoiiStore` + `Gate` + `octoii-daemon`） | 单仓演进，面向 `VolumeStore` 编程，保留本地无同步开源出口 |
@@ -771,7 +773,7 @@ pub enum ProcEvent {
 | --- | --- | --- |
 | **Slice 1** | 本机 `Pty` 驱动 + 单控源 `octoii-term-holder` + 单写入者本地内核（统一 `CallerPrincipal` 准入与扁平 `Proc`）+ `AccountSource::Default` / `agents/*.md` + 外部终端 Ground-State `attach` + Octara **Stage 单 Pane**（1 个宿主生成的受控 Artifact、`AnchoredDraft` 回流与该 Artifact 的 `ui shot`） | 验通：① 同一 `depth = 1` 主体走直接/延迟/跨 Session/无令牌入口权限上限一致；② `blocks_native_subagents` 首条输入前验证与失败拒入；③ 杀 daemon 后经宿主凭据认领 holder + 旧连接滞留写拒绝 + 背压换主取消未写字节；④ 跨帧控制序列中途 `attach` 无花屏；⑤ Stage 受控 Artifact `AnchoredDraft` 防 Follow 漂移与 `ui shot` |
 | **Slice 2** | **在固定版本真实 Siphon 上落地 `VolumeStore` / `OctoiiStore` 适配路径**；明确 4 种打开权限（daemon 写者、桌面只读 reader 卷信封、iOS 嵌入 runtime、Blind Hub）；完成双端故障与实验 ABI 等价验证（不要求在此阶段清除 Slice 3 才迁移的旧 crate 依赖） | 实测跑通 **2 设备同步 + 1 轮撤权 + 1 次 GC 重基 + 1 次跨段 `ResyncRequired` + 1 次含附件事件归档→删热引用→换钥 GC→对端读回附件本体** + **四步黄金故障序列**（手机离线签批 → 主控失租 → Hub GC → 主控与手机反向重连：原意可查、旧授权不可执行、UI 不误显为已执行） |
-| **Slice 3** | 迁移真实外部驱动（`Direct` / `Acp` v1）与 `Builtin` 驱动；贯通执行端 `EffectJournal`、`Outbox`、`Alarm`、单 `Proc` 隔离 `Rewind`、失租取消与 `Unknown`；补齐本地派生跨 `Session` 全文索引；**最后一个旧消费者迁完后删除 `siphon-durable`、落实全仓零私有 Siphon Git 依赖并正式冻结 `siphon_abi_v1`** | 用旧基线全部故障用例验证新 owner；通过 `tools/check_layers.py` 全仓依赖门禁与 C-ABI 生命周期三时序+关闭后释句柄测试；保持 `-O0` 参考路径与 `StateVerifier` 等价通过 |
+| **Slice 3** | 迁移真实外部驱动（`Direct` / `Acp` v2 优先、兼容稳定 v1）与 `Builtin` 驱动；贯通执行端 `DispatchLog`、`Outbox`、`Alarm`、单 `Proc` 隔离 `Rewind`、失租取消与 `Unknown`；补齐本地派生跨 `Session` 全文索引；**最后一个旧消费者迁完后删除 `siphon-durable`、落实全仓零私有 Siphon Git 依赖并正式冻结 `siphon_abi_v1`** | 用旧基线全部故障用例验证新 owner；通过 `tools/check_layers.py` 全仓依赖门禁与 C-ABI 生命周期三时序+关闭后释句柄测试；保持 `-O0` 参考路径与 `StateVerifier` 等价通过 |
 | **Slice 4** | 开放跨机 `octoii/exec/v1`（`vps/p3`）、iOS 离线审批与停稳快照、Octara 内置 GPU 真 VT 终端窗格、完整图层重合成 `ui shot`（含终端独立 `terminal:capture` 权限） | 验通主控失联期间远端退出、换钥撤权后旧手机重连、`Workspace` 迁移期间收到旧审批、以及混合窗口（受控 Browser + 终端 + `SecuritySurface` + `Redacted<T>`）安全截屏与逐像素断言 |
 
 ---
@@ -796,7 +798,7 @@ pub enum ProcEvent {
   - 当原主控永久损毁/丢失时，允许保持只读，或由可信权威（如另一受信任设备经显式权威移交）通过单调 CAS 发布更高 `writer_generation` 接管并隔离旧代次；旧主即便从历史备份上线，其旧租约与旧代次也会被立即围栏拒绝。
 
 ### D-4：`Acp` 开放协议与 `Direct` 专有驱动边界
-- 唯一 `Acp` 协议栈首版固定锚定稳定 **ACP v1**（含 `agy acp`、`opencode`、`gemini`、`goose`、`kimi`、`kiro` 及社区扩展）；后续 ACP 版本通过显式支持矩阵按能力协商接入；`Direct` 严格聚焦 `Codex` 与 `Claude` 两个专有协议驱动；无 ACP 的 CLI 由 `Pty` + `agents/*.md` 零成本兜底。
+- 唯一 `Acp` 协议栈默认优先协商 **ACP v2**（`protocolVersion = 2`），向下兼容稳定 **ACP v1**（`protocolVersion = 1`）（含 `agy acp`、`opencode`、`gemini`、`goose`、`kimi`、`kiro` 及社区扩展）；按实际协商的协议和已实现能力生成 `DriverCaps`；未获证实的权限模式、恢复与硬隔离能力保持关闭；`Direct` 严格聚焦 `Codex` 与 `Claude` 两个专有协议驱动；无 ACP 的 CLI 由 `Pty` + `agents/*.md` 零成本兜底。
 
 ### D-5：Octara Display Server 焦点礼仪与图层重合成 `ui shot`
 - Agent 调用 `octoii ui open / do` 默认强制 `focus = false`；人类 CLI 默认 `focus = true`。

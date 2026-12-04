@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 
 const OUTPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(256 * 1024).unwrap();
 const MAX_RECORDS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
-type Server = ManagedExecServer<LocalExecutor, Approvers, Journal>;
+type Server = ManagedExecServer<LocalExecutor, Approvers, DispatchLog>;
 
 pub(crate) struct LeaseGrant {
     pub(crate) host: DeviceId,
@@ -174,7 +174,7 @@ impl ManagedExecutions {
             // running identities as orphans in the newly selected checkout.
             slot.take();
             let authorization = Arc::new(std::sync::RwLock::new(HashSet::new()));
-            let journal = Journal::open(&lease.journal, scope, binding.clone())?;
+            let journal = DispatchLog::open(&lease.journal, scope, binding.clone())?;
             let (records, historical) = journal.load()?;
             let config = ManagedExecConfig {
                 scope_id: scope.0,
@@ -321,7 +321,7 @@ impl StartAuthorization for Approvers {
     }
 }
 
-struct Journal {
+struct DispatchLog {
     directory: PathBuf,
     scope: ScopeId,
     binding: Binding,
@@ -377,7 +377,7 @@ impl HistoricalReceipt {
     }
 }
 
-impl Journal {
+impl DispatchLog {
     fn open(root: &Path, scope: ScopeId, binding: Binding) -> Result<Self> {
         fs::create_dir_all(root)?;
         if let Some(parent) = root.parent() {
@@ -416,12 +416,12 @@ impl Journal {
             if bytes.len() > LIMIT || bytes.len() < 65 {
                 return Err(SandboxError::Invalid("invalid managed receipt"));
             }
-            let mut effect_id = [0; 16];
+            let mut dispatch_id = [0; 16];
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .ok_or(SandboxError::Invalid("invalid managed receipt name"))?;
-            hex::decode_to_slice(stem, &mut effect_id)
+            hex::decode_to_slice(stem, &mut dispatch_id)
                 .map_err(|_| SandboxError::Invalid("invalid managed receipt name"))?;
             let idempotency_key = bytes[4..20].try_into().unwrap();
             let fencing_epoch = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
@@ -500,7 +500,7 @@ impl Journal {
             let record = ManagedExecRecord {
                 key: RemoteEffectKey {
                     scope_id: self.scope.0,
-                    effect_id,
+                    effect_id: dispatch_id,
                     idempotency_key,
                     fencing_epoch,
                 },
@@ -512,7 +512,7 @@ impl Journal {
                 records.push(record);
             } else {
                 historical.insert(
-                    effect_id,
+                    dispatch_id,
                     HistoricalReceipt {
                         workspace: owner.workspace,
                         record,
@@ -533,7 +533,7 @@ impl Journal {
     }
 }
 
-impl ManagedExecJournal for Journal {
+impl ManagedExecJournal for DispatchLog {
     fn persist(&mut self, record: &ManagedExecRecord) -> Result<()> {
         let status = RemoteFrame::Response {
             id: 0,

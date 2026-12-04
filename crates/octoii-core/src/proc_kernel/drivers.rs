@@ -10,7 +10,9 @@ use super::{
     ViewerId, ViewerRole, WorkspaceId,
 };
 
+mod context;
 mod profiles;
+pub use context::{ContextBuilder, ProjectContext};
 pub use profiles::{AgentProfile, AgentProfileError, StopMode, SubmitMode};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

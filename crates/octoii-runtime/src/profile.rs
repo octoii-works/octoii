@@ -53,6 +53,8 @@ use octoii_client::{
 pub type LocalScope =
     Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
 
+pub type ProcVolumeScope = Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
+
 /// Verified host checkout held stable while the execution host dispatches a request.
 pub struct ExecutionCheckout {
     pub root: PathBuf,
@@ -243,6 +245,29 @@ impl LocalProfile {
             self.scope_authority(id)?,
             Arc::clone(&self.cache),
         )
+    }
+
+    /// Open the Agent-OS volumes using this profile's authority and a dedicated pack.
+    pub fn proc_volume_opener(
+        &self,
+        pack: Arc<PackStore>,
+    ) -> impl Fn(ScopeId) -> Result<(ProcVolumeScope, DeviceRoster)> + use<> {
+        let identity = Identity {
+            signer: self.identity.signer.clone(),
+            agreement: self.identity.agreement.clone(),
+        };
+        let membership = Rc::clone(&self.membership);
+        let catalog = self.catalog().id();
+        let cache = Arc::clone(&self.cache);
+        move |id| {
+            let authority = membership.authority_for(id, catalog, &identity)?;
+            let roster = authority.roster.clone();
+            let reader = authority.into_reader(pack.clone(), pack.clone(), cache.clone())?;
+            Ok((
+                Scope::new(reader, identity.signer.clone(), siphon_db::InlineWorkPool),
+                roster,
+            ))
+        }
     }
 
     pub fn cache(&self) -> &Arc<NodeCache> {

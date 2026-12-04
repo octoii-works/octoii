@@ -792,6 +792,20 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver>
 impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> VolumeWriter
     for SiphonVolumeStore<C, R, A, K, DaemonWriter>
 {
+    fn lease_time<'a>(&'a self, lease: &'a LeaseGuard) -> LocalFuture<'a, Result<HlcTimestamp>> {
+        Box::pin(async move {
+            let scope = self.binding(lease.volume)?.writer()?;
+            let head = scope
+                .reader()
+                .verified_current_head()
+                .await
+                .map_err(db_error)?;
+            let now = at_after(head.as_ref(), (self.clock)())?;
+            require_lease(head.as_ref(), scope.writer(), now, lease)?;
+            Ok(from_time(now))
+        })
+    }
+
     fn acquire_lease(&self, volume: VolumeId, ttl_ms: u64) -> LocalFuture<'_, Result<LeaseGuard>> {
         Box::pin(self.lease(volume, None, ttl_ms))
     }
@@ -1191,6 +1205,40 @@ impl<C: ChunkStore, R: RefStore, A: AuthVerifier, K: ScopeKeyResolver> ReadView
                 .await
                 .map_err(db_error)?
                 .map(|value| Bytes::copy_from_slice(value.as_ref())))
+        })
+    }
+
+    fn row_blobs<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Vec<BlobRef>>> {
+        Box::pin(async move {
+            self.require_live().await?;
+            if !visible(key) {
+                return Ok(Vec::new());
+            }
+            if let Some((policy, stream, sequence)) = self.arch_key(key) {
+                let page = self
+                    .reader()
+                    .read_archive_page(&self.view, policy, &stream, sequence..=sequence, false, 1)
+                    .await
+                    .map_err(db_error)?;
+                if let Some(blob) = page.cold_gap.as_ref() {
+                    return Err(StoreError::ColdSegmentUnavailable {
+                        blob: from_blob(blob),
+                    });
+                }
+                return Ok(page
+                    .rows
+                    .first()
+                    .map(|row| row.blobs.iter().map(from_blob).collect())
+                    .unwrap_or_default());
+            }
+            Ok(self
+                .reader()
+                .row_blobs(&self.view, key)
+                .await
+                .map_err(db_error)?
+                .iter()
+                .map(from_blob)
+                .collect())
         })
     }
 

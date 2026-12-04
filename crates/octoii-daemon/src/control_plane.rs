@@ -23,10 +23,10 @@ use octoii_durable::{
         mcp::{McpServerInfo, handle_mcp_request},
     },
 };
+use octoii_durable_bridge::{CapabilityBridge, CapabilityPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::{Clock, EVENT_PREFIX, ReadScopeCx};
-use siphon_octoii_bridge::{CapabilityBridge, CapabilityPolicy};
 use siphon_store::{
     ChunkId, DeviceId, Permission, PersonalVerifier, RefStore, RefWatch, RequestContext,
     RequestReplayGuard, SignedRequest, VerifiedActor, WatchFilter,

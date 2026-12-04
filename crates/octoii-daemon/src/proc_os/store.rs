@@ -1,23 +1,23 @@
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use octoii_client::proc_os::ProcRpcError;
+use octoii_client::profile::ScopeVerifier;
 use octoii_client::ui_os::{ControlledArtifact, PaneRef};
 use octoii_core::proc_kernel::{
     HostId, Kernel, KernelSnapshot, LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy,
     ProcRecord, SessionId, SessionRecord, WorkspaceRegistration,
 };
 use octoii_storage::{
-    AdvanceOutcome, Cursor, HostId as StoreHostId, LocalVolumeStore, OctoiiStore, ReadView,
-    ScanOrder, SessionKey, StoreError, Volume, WriteOp,
+    AdvanceOutcome, Cursor, HlcTimestamp, HostId as StoreHostId, OctoiiStore, ReadView, ScanOrder,
+    SessionKey, SiphonVolumeStore, StoreError, Volume, WriteOp,
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use siphon_durable::Clock;
+use siphon_store::{
+    ChunkStore, DeviceRoster, Durability, PackStore, Permission, PersonalMembership, ScopeId,
+};
 
 use super::files;
 
@@ -30,9 +30,14 @@ const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const PAGE: usize = 256;
 
 type Result<T> = std::result::Result<T, ProcRpcError>;
+type Backend = SiphonVolumeStore<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
+type ScopeOpener =
+    dyn Fn(ScopeId) -> octoii_runtime::Result<(octoii_runtime::ProcVolumeScope, DeviceRoster)>;
 
 pub(super) struct ProcStore {
-    volumes: OctoiiStore<LocalVolumeStore>,
+    volumes: OctoiiStore<Backend>,
+    open_scope: Box<ScopeOpener>,
+    pack: Arc<PackStore>,
     private: PathBuf,
     bindings: PathBuf,
 }
@@ -52,23 +57,66 @@ pub(super) struct LocalBinding {
 }
 
 impl ProcStore {
-    pub(super) async fn open(profile: &Path, host: HostId, authority: HostId) -> Result<Self> {
-        let private = profile.join("proc.v1");
+    pub(super) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
+        let private = profile.directory().join("proc.v1");
         files::private_directory(&private).map_err(host_error)?;
+        if private
+            .join("volumes/volumes.v1")
+            .try_exists()
+            .map_err(host_error)?
+        {
+            return Err(invalid_store(
+                "the local Proc volume image requires migration before opening the Siphon backend",
+            ));
+        }
         let bindings = private.join("pty");
         files::private_directory(&bindings).map_err(host_error)?;
-        let backend = LocalVolumeStore::open(private.join("volumes"), StoreHostId(host.0))
-            .map_err(ProcRpcError::Store)?;
-        let volumes = OctoiiStore::daemon_writer(backend, StoreHostId(authority.0));
-        volumes
-            .open_volume(Volume::Catalog)
-            .await
-            .map_err(ProcRpcError::Store)?;
-        Ok(Self {
-            volumes,
+        let pack_path = private.join("pack");
+        files::private_directory(&pack_path).map_err(host_error)?;
+        let pack = Arc::new(PackStore::open(pack_path).map_err(host_error)?);
+        let authority = StoreHostId(profile.authority_id().0);
+        let clock = profile.clock();
+        let node_id = u32::from_be_bytes(*profile.device_id().0.first_chunk().unwrap());
+        let mut backend = Backend::daemon_writer(authority, move || HlcTimestamp {
+            physical_ms: clock.now_ms(),
+            logical: 0,
+            node_id,
+        });
+        backend.attach_local_pack(pack.clone());
+        let mut store = Self {
+            volumes: OctoiiStore::daemon_writer(backend, authority),
+            open_scope: Box::new(profile.proc_volume_opener(pack.clone())),
+            pack,
             private,
             bindings,
-        })
+        };
+        store.enroll(Volume::Catalog).await?;
+        for session in store.load_session_index().await? {
+            store.enroll(Volume::Session(session.0)).await?;
+        }
+        Ok(store)
+    }
+
+    async fn enroll(&mut self, volume: Volume) -> Result<()> {
+        let id = ScopeId(self.volumes.volume_id(volume).0);
+        let (scope, roster) = (self.open_scope)(id).map_err(host_error)?;
+        let roster_id = roster.id().map_err(host_error)?;
+        let encoded = Bytes::from(roster.encode().map_err(host_error)?);
+        self.pack
+            .put_batch(&[(roster_id, encoded)], Durability::FullSync)
+            .await
+            .map_err(host_error)?;
+        let inbox_writers = roster
+            .devices
+            .iter()
+            .filter(|(_, device)| device.permissions.contains(&Permission::Write))
+            .map(|(id, _)| *id)
+            .collect();
+        let backend = self.volumes.substrate_mut();
+        backend.enroll(volume, scope, inbox_writers)?;
+        backend.update_backup_roster(roster)?;
+        self.volumes.open_volume(volume).await?;
+        Ok(())
     }
 
     pub(super) fn load_workspaces(&self) -> Result<Vec<WorkspaceRegistration>> {
@@ -197,12 +245,9 @@ impl ProcStore {
         .map_err(ProcRpcError::Gate)
     }
 
-    pub(super) async fn write_session(&self, session: &SessionRecord) -> Result<()> {
+    pub(super) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
         let volume = Volume::Session(session.id.0);
-        self.volumes
-            .open_volume(volume)
-            .await
-            .map_err(ProcRpcError::Store)?;
+        self.enroll(volume).await?;
         self.commit(volume, vec![put(SessionKey::Meta.encode(), session)?])
             .await?;
         let mut ids = self.load_session_index().await?;
@@ -419,4 +464,69 @@ pub(super) fn host_error(error: impl std::fmt::Display) -> ProcRpcError {
 
 pub(super) fn service_error(error: ProcRpcError) -> io::Error {
     io::Error::other(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::proc_kernel::{WorkspaceId, WorkspaceIdentity};
+    use siphon_store::RefStore;
+
+    #[tokio::test]
+    async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let host = HostId(profile.device_id().0);
+        let workspace = WorkspaceRegistration {
+            id: WorkspaceId([61; 16]),
+            root: directory.path().into(),
+            generation: 1,
+            identity: WorkspaceIdentity {
+                device: 1,
+                inode: 2,
+            },
+        };
+        let session = SessionRecord {
+            id: SessionId([67; 16]),
+            workspace: workspace.id,
+            title: "Restart".into(),
+            created_ms: 1,
+        };
+        let mut store = ProcStore::open(&profile).await.unwrap();
+        store.write_workspaces(&[workspace]).unwrap();
+        store.write_session(&session).await.unwrap();
+        let scope = ScopeId(store.volumes.volume_id(Volume::Session(session.id.0)).0);
+        let head = store.pack.get_ref(scope).await.unwrap().unwrap();
+        assert_eq!(head.writer, profile.device_id());
+        assert!(head.auth_ref.is_some());
+        assert!(head.lease.is_some());
+        drop(store);
+        drop(profile);
+
+        let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
+        let store = ProcStore::open(&profile).await.unwrap();
+        assert_eq!(store.pack.get_ref(scope).await.unwrap(), Some(head));
+        let kernel = store.load_kernel(host).await.unwrap();
+        assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
+    }
+
+    #[tokio::test]
+    async fn opening_with_a_local_volume_image_preserves_it_and_requires_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let private = profile.directory().join("proc.v1");
+        let legacy = private.join("volumes");
+        files::private_directory(&private).unwrap();
+        files::private_directory(&legacy).unwrap();
+        let image = legacy.join("volumes.v1");
+        std::fs::write(&image, b"existing image").unwrap();
+
+        assert!(matches!(
+            ProcStore::open(&profile).await,
+            Err(ProcRpcError::Store(StoreError::InvalidOperation { reason }))
+                if reason.contains("requires migration")
+        ));
+        assert_eq!(std::fs::read(image).unwrap(), b"existing image");
+        assert!(!private.join("pack").exists());
+    }
 }

@@ -7,8 +7,9 @@ license.workspace = true
 description = "Octoii always-on headless execution node and RemoteExec host."
 
 [features]
-control-plane = ["dep:octoii-durable", "dep:siphon-octoii-bridge"]
+control-plane = ["dep:octoii-durable", "dep:octoii-durable-bridge"]
 harnesses = [
+    "dep:agent-client-protocol",
     "dep:octoii-harness-core",
     "dep:octoii-harness-acp",
     "dep:octoii-harness-codex",
@@ -43,7 +44,7 @@ siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-hub = { workspace = true, features = ["native"] }
 siphon-node.workspace = true
-siphon-octoii-bridge = { workspace = true, features = ["native"], optional = true }
+octoii-durable-bridge = { workspace = true, features = ["native"], optional = true }
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
 siphon-tokio.workspace = true
@@ -61,6 +62,7 @@ postcard.workspace = true
 png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2"], optional = true }
 nix = { version = "0.31", features = ["user"] }
 octoii-harness-core = { workspace = true, optional = true }
 octoii-harness-acp = { workspace = true, optional = true }

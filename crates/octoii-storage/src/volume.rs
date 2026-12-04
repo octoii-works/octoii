@@ -283,6 +283,8 @@ pub trait VolumeReader {
 pub trait ReadView {
     fn cursor(&self) -> &Cursor;
     fn get<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Option<Bytes>, StoreError>>;
+    /// Attachment capabilities held by this row in the same verified snapshot.
+    fn row_blobs<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Vec<BlobRef>, StoreError>>;
     fn scan_prefix<'a>(
         &'a self,
         prefix: &'a [u8],
@@ -306,6 +308,12 @@ pub trait ReadView {
 }
 
 pub trait VolumeWriter {
+    /// Verify the current write fence against the backend's trusted clock.
+    fn lease_time<'a>(
+        &'a self,
+        lease: &'a LeaseGuard,
+    ) -> LocalFuture<'a, Result<HlcTimestamp, StoreError>>;
+
     fn acquire_lease(
         &self,
         volume: VolumeId,

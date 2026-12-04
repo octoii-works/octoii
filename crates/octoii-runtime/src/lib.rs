@@ -46,7 +46,7 @@ pub mod hosting {
 }
 pub use hub::HubClient;
 pub use managed_tools::managed_idempotency_key;
-pub use profile::{ExecutionCheckout, LocalProfile, LocalScope};
+pub use profile::{ExecutionCheckout, LocalProfile, LocalScope, ProcVolumeScope};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
 pub use remote_exec::EXEC_ALPN;
 pub use sync::sync_client;
