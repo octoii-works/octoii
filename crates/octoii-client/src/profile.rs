@@ -176,6 +176,20 @@ pub struct DeviceGrant {
 
 impl DeviceGrant {
     pub fn into_scopes(self) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
+        let authority = self.authority;
+        let scopes = self.into_scope_map()?;
+        if personal_scopes(authority)
+            .iter()
+            .any(|id| !scopes.contains_key(id))
+        {
+            return Err(Error::InvalidEnrollment(
+                "the enrollment grant is missing a personal scope roster",
+            ));
+        }
+        Ok(scopes)
+    }
+
+    fn into_scope_map(self) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
         let mut scopes = BTreeMap::new();
         for grant in self.scopes {
             let scope = grant
@@ -188,14 +202,6 @@ impl DeviceGrant {
                     "duplicate scope in membership grant",
                 ));
             }
-        }
-        if personal_scopes(self.authority)
-            .iter()
-            .any(|id| !scopes.contains_key(id))
-        {
-            return Err(Error::InvalidEnrollment(
-                "the enrollment grant is missing a personal scope roster",
-            ));
         }
         Ok(scopes)
     }
@@ -367,13 +373,25 @@ pub fn public_grant_scopes(
     directory: &Path,
     authority: &VerifyingKey,
 ) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
+    verified_grant(directory, authority)?.into_scopes()
+}
+
+/// Open the roster list of a separately authorized pack.
+pub fn pack_grant_scopes(
+    directory: &Path,
+    authority: &VerifyingKey,
+) -> Result<BTreeMap<ScopeId, ScopeGrant>> {
+    verified_grant(directory, authority)?.into_scope_map()
+}
+
+fn verified_grant(directory: &Path, authority: &VerifyingKey) -> Result<DeviceGrant> {
     let grant = read_grant(directory)?;
     if grant.authority.0 != authority.to_bytes() {
         return Err(Error::InvalidEnrollment(
             "membership belongs to another authority",
         ));
     }
-    grant.into_scopes()
+    Ok(grant)
 }
 
 pub fn authority_key(id: DeviceId) -> Result<VerifyingKey> {

@@ -250,24 +250,34 @@ impl LocalProfile {
     /// Open the Agent-OS volumes using this profile's authority and a dedicated pack.
     pub fn proc_volume_opener(
         &self,
+        directory: &Path,
         pack: Arc<PackStore>,
-    ) -> impl Fn(ScopeId) -> Result<(ProcVolumeScope, DeviceRoster)> + use<> {
+    ) -> Result<impl Fn(ScopeId) -> Result<(ProcVolumeScope, DeviceRoster)> + use<>> {
         let identity = Identity {
             signer: self.identity.signer.clone(),
             agreement: self.identity.agreement.clone(),
         };
-        let membership = Rc::clone(&self.membership);
+        let membership = self.membership.for_proc_pack(directory)?;
+        let profile_membership = Rc::clone(&self.membership);
         let catalog = self.catalog().id();
         let cache = Arc::clone(&self.cache);
-        move |id| {
-            let authority = membership.authority_for(id, catalog, &identity)?;
+        Ok(move |id| {
+            let authority = membership.open_scope(id, &identity, || {
+                let device = identity.id();
+                let roster = profile_membership.data.current(catalog)?;
+                let local = roster
+                    .devices
+                    .get(&device)
+                    .ok_or(Error::DeviceNotAuthorized)?;
+                Ok(BTreeMap::from([(device, local.clone())]))
+            })?;
             let roster = authority.roster.clone();
             let reader = authority.into_reader(pack.clone(), pack.clone(), cache.clone())?;
             Ok((
                 Scope::new(reader, identity.signer.clone(), siphon_db::InlineWorkPool),
                 roster,
             ))
-        }
+        })
     }
 
     pub fn cache(&self) -> &Arc<NodeCache> {

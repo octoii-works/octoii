@@ -13,6 +13,7 @@ use std::{
     marker::PhantomData,
     os::unix::ffi::OsStrExt,
     path::Path,
+    pin::Pin,
     ptr::{self, NonNull},
     rc::Rc,
     sync::{
@@ -34,6 +35,8 @@ const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW;
 const OK: u32 = 0;
 const WATCH_CLOSED: u32 = 4;
 const RESYNC_REQUIRED: u32 = 5;
+
+pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
 type Callback = unsafe extern "C" fn(*mut c_void, u64, u32, *mut c_void);
 type Request =
@@ -185,7 +188,7 @@ impl Engine {
     pub fn head(
         &self,
         scope: [u8; 16],
-    ) -> Result<impl Future<Output = Result<Option<OwnedBytes>, Error>> + use<>, Error> {
+    ) -> Result<LocalFuture<Result<Option<OwnedBytes>, Error>>, Error> {
         let id = self.next_id()?;
         let (context, receiver) = self.completion();
         // SAFETY: The handle and input live through the call. On acceptance the
@@ -193,7 +196,7 @@ impl Engine {
         let status =
             unsafe { (self.abi.head)(self.handle.as_ptr(), &scope, id, Some(complete), context) };
         finish_submission(status, context)?;
-        Ok(async move { receive(receiver).await })
+        Ok(Box::pin(receive(receiver)))
     }
 
     pub fn watch(&self, scope: [u8; 16]) -> Result<Watch<'_>, Error> {
@@ -229,12 +232,12 @@ impl Engine {
         })
     }
 
-    pub fn close(&self) -> Result<impl Future<Output = Result<(), Error>> + use<>, Error> {
+    pub fn close(&self) -> Result<LocalFuture<Result<(), Error>>, Error> {
         let (context, receiver) = self.completion();
         // SAFETY: On success the terminal callback owns the supplied context.
         let status = unsafe { (self.abi.close)(self.handle.as_ptr(), Some(complete), context) };
         finish_submission(status, context)?;
-        Ok(async move { receive(receiver).await.map(drop) })
+        Ok(Box::pin(async move { receive(receiver).await.map(drop) }))
     }
 
     fn next_id(&self) -> Result<u64, Error> {

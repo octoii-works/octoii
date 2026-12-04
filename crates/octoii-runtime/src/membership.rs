@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::SigningKey;
 use octoii_client::profile::{
     AUTHORITY_FILE, DeviceGrant, DeviceRequest, IDENTITY_FILE, Identity, MEMBERSHIP_FILE, Owner,
-    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, persist_profile_key,
-    personal_scopes, public_grant_scopes,
+    ProfileMembership, ScopeAuthority, ScopeGrant, authority_key, pack_grant_scopes,
+    persist_profile_key, personal_scopes, public_grant_scopes,
 };
 use rand::{RngCore, rngs::OsRng};
 use siphon_store::{
@@ -94,6 +94,30 @@ impl Membership {
         })
     }
 
+    /// Persist Agent-OS grants beside their pack so thread sync never advertises them.
+    pub(crate) fn for_proc_pack(&self, directory: &Path) -> Result<Self> {
+        let scopes = if directory.join(MEMBERSHIP_FILE).try_exists()? {
+            pack_grant_scopes(directory, &self.data.authority)?
+        } else {
+            BTreeMap::new()
+        };
+        let owner = self
+            .data
+            .owner
+            .as_ref()
+            .map(|_| Owner::read(&self.directory))
+            .transpose()?;
+        Ok(Self {
+            directory: directory.into(),
+            device: self.device,
+            data: ProfileMembership {
+                authority: self.data.authority,
+                owner,
+                scopes: RefCell::new(scopes),
+            },
+        })
+    }
+
     pub(crate) fn join(
         directory: &Path,
         identity: &Identity,
@@ -147,9 +171,17 @@ impl Membership {
         catalog: ScopeId,
         identity: &Identity,
     ) -> Result<ScopeAuthority> {
+        self.open_scope(scope, identity, || Ok(self.data.current(catalog)?.devices))
+    }
+
+    pub(crate) fn open_scope(
+        &self,
+        scope: ScopeId,
+        identity: &Identity,
+        genesis_devices: impl FnOnce() -> Result<BTreeMap<DeviceId, RosterDevice>>,
+    ) -> Result<ScopeAuthority> {
         if !self.data.scopes.borrow().contains_key(&scope) {
-            let devices = self.data.current(catalog)?.devices;
-            let grant = self.first_scope(scope, devices)?;
+            let grant = self.first_scope(scope, genesis_devices()?)?;
             let mut updated = self.data.scopes.borrow().clone();
             updated.insert(scope, grant);
             self.persist(&updated)?;

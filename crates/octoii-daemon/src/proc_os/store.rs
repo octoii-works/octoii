@@ -16,7 +16,8 @@ use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_durable::Clock;
 use siphon_store::{
-    ChunkStore, DeviceRoster, Durability, PackStore, Permission, PersonalMembership, ScopeId,
+    ChunkStore, DeviceRoster, Durability, PackStore, Permission, PersonalMembership, RefStore,
+    ScopeId,
 };
 
 use super::files;
@@ -38,6 +39,7 @@ pub(super) struct ProcStore {
     volumes: OctoiiStore<Backend>,
     open_scope: Box<ScopeOpener>,
     pack: Arc<PackStore>,
+    catalog_open: bool,
     private: PathBuf,
     bindings: PathBuf,
 }
@@ -85,16 +87,38 @@ impl ProcStore {
         backend.attach_local_pack(pack.clone());
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
-            open_scope: Box::new(profile.proc_volume_opener(pack.clone())),
+            open_scope: Box::new(
+                profile
+                    .proc_volume_opener(&private, pack.clone())
+                    .map_err(host_error)?,
+            ),
             pack,
+            catalog_open: false,
             private,
             bindings,
         };
-        store.enroll(Volume::Catalog).await?;
+        let catalog = ScopeId(store.volumes.volume_id(Volume::Catalog).0);
+        if store
+            .pack
+            .get_ref(catalog)
+            .await
+            .map_err(host_error)?
+            .is_some()
+        {
+            store.open_catalog().await?;
+        }
         for session in store.load_session_index().await? {
             store.enroll(Volume::Session(session.0)).await?;
         }
         Ok(store)
+    }
+
+    async fn open_catalog(&mut self) -> Result<()> {
+        if !self.catalog_open {
+            self.enroll(Volume::Catalog).await?;
+            self.catalog_open = true;
+        }
+        Ok(())
     }
 
     async fn enroll(&mut self, volume: Volume) -> Result<()> {
@@ -133,6 +157,9 @@ impl ProcStore {
     }
 
     pub(super) async fn load_session_index(&self) -> Result<Vec<SessionId>> {
+        if !self.catalog_open {
+            return Ok(Vec::new());
+        }
         let catalog = self
             .volumes
             .open_view(Volume::Catalog)
@@ -247,6 +274,7 @@ impl ProcStore {
 
     pub(super) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
         let volume = Volume::Session(session.id.0);
+        self.open_catalog().await?;
         self.enroll(volume).await?;
         self.commit(volume, vec![put(SessionKey::Meta.encode(), session)?])
             .await?;
@@ -470,13 +498,13 @@ pub(super) fn service_error(error: ProcRpcError) -> io::Error {
 mod tests {
     use super::*;
     use octoii_core::proc_kernel::{WorkspaceId, WorkspaceIdentity};
-    use siphon_store::RefStore;
 
     #[tokio::test]
     async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
         let host = HostId(profile.device_id().0);
+        let thread_rosters = profile.current_rosters().unwrap();
         let workspace = WorkspaceRegistration {
             id: WorkspaceId([61; 16]),
             root: directory.path().into(),
@@ -500,6 +528,7 @@ mod tests {
         assert_eq!(head.writer, profile.device_id());
         assert!(head.auth_ref.is_some());
         assert!(head.lease.is_some());
+        assert_eq!(profile.current_rosters().unwrap(), thread_rosters);
         drop(store);
         drop(profile);
 
