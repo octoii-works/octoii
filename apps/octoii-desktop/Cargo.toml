@@ -7,41 +7,26 @@ license.workspace = true
 description = "Octoii's native macOS desktop app."
 
 [target.'cfg(target_os = "macos")'.dependencies]
-blake3.workspace = true
-block2 = "0.6"
 clap.workspace = true
-dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSResponder", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSKeyValueCoding", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLLibrary", "MTLPixelFormat", "MTLRenderPipeline"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
 octara.workspace = true
 octara-host-native.workspace = true
-octara-modules = { workspace = true, features = ["platform", "biometrics", "desktop-shell", "haptics", "network", "notifications", "picker", "secure-store", "webview"] }
+octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store"] }
 octara-render-metal.workspace = true
+octara-pipeline = "0.4.0"
+octara-render = "0.4.0"
+png = "0.18"
 octoii-client.workspace = true
 octoii-ui.workspace = true
-octoii-ui-core.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-bytes.workspace = true
-futures-util.workspace = true
-http = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "libc"] }
 octara-inspect.workspace = true
-octara-kit = { workspace = true, features = ["devtools"] }
-octoii-ai.workspace = true
-octoii-core.workspace = true
-octoii-daemon = { workspace = true, features = ["test-support"] }
-octoii-runtime.workspace = true
-siphon-db.workspace = true
-siphon-durable.workspace = true
-siphon-store.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "libc"] }
 
 [[test]]
 name = "native_smoke"

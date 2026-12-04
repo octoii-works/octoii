@@ -450,25 +450,158 @@ impl SessionArgs {
 #[derive(Args)]
 pub(crate) struct UiArgs {
     /// Print the Display Server command guide.
-    #[arg(long = "skill", required = true)]
-    _skill: bool,
+    #[arg(long)]
+    skill: bool,
+    #[command(subcommand)]
+    command: Option<UiVerb>,
+}
+
+#[derive(Subcommand)]
+enum UiVerb {
+    /// List visible controlled panes.
+    Ls,
+    /// Show the current mode and Follow state.
+    Status,
+    /// Open a controlled view.
+    Open {
+        #[command(subcommand)]
+        target: UiTarget,
+    },
+    /// Focus an authorized pane.
+    Focus { pane: Option<String> },
+    /// Change Stage mode or Follow.
+    Do {
+        action: Option<String>,
+        enabled: Option<bool>,
+    },
+    /// Export the active authorized Artifact pane.
+    Shot { path: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum UiTarget {
+    Artifact {
+        #[arg(long)]
+        session: Option<SessionId>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        focus: Option<bool>,
+    },
 }
 
 impl UiArgs {
-    pub(crate) fn run(self) -> Result<()> {
-        println!(
-            "Octoii {} Display Server guide
-
-The desktop Stage shows artifacts and anchored drafts in the current workspace.
-Use octoii proc and octoii session for process control.
-Display Server open requests address an artifact in an authorized session.
-Use stage.toggle and stage.follow to change Stage behavior. Screenshot capture
-requires separate authorization and a running Octara host.
-Inspect the installed command surface with octoii ui --help.",
-            env!("CARGO_PKG_VERSION")
-        );
-        Ok(())
+    pub(crate) fn wants_skill(&self) -> bool {
+        self.skill
     }
+
+    pub(crate) async fn run(self, directory: &Path) -> Result<()> {
+        self.execute(directory).await.map_err(structured_ui_error)
+    }
+
+    async fn execute(self, directory: &Path) -> Result<()> {
+        use octoii_client::ui_os::UiCommand;
+        if self.skill {
+            if self.command.is_some() {
+                return Err(ui_argument("--skill expects no display command"));
+            }
+            println!(
+                "Octoii {} Display Server guide
+
+Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect Stage.
+Open a Proc's host-generated report with ui open artifact --session ID --target PROC_ID.
+Use ui focus PANE, ui do stage.toggle, or ui do stage.follow true.
+Use ui shot [PATH] to export the active authorized Artifact pane.",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        let command = match self
+            .command
+            .ok_or_else(|| ui_argument("supply a display command or --skill"))?
+        {
+            UiVerb::Ls => UiCommand::List,
+            UiVerb::Status => UiCommand::Status,
+            UiVerb::Open {
+                target:
+                    UiTarget::Artifact {
+                        session,
+                        target,
+                        focus,
+                    },
+            } => UiCommand::OpenArtifact {
+                session: session
+                    .ok_or_else(|| ui_argument("ui open artifact requires --session"))?,
+                target: target.ok_or_else(|| ui_argument("ui open artifact requires --target"))?,
+                focus,
+            },
+            UiVerb::Focus { pane } => UiCommand::Focus {
+                pane: pane.ok_or_else(|| ui_argument("ui focus requires a pane ID"))?,
+            },
+            UiVerb::Do { action, enabled } => match (action.as_deref(), enabled) {
+                (Some("stage.toggle"), None) => UiCommand::ToggleStage,
+                (Some("stage.follow"), enabled) => UiCommand::StageFollow {
+                    enabled: enabled.unwrap_or(true),
+                },
+                _ => {
+                    return Err(ui_argument(
+                        "ui do expects stage.toggle or stage.follow [true|false]",
+                    ));
+                }
+            },
+            UiVerb::Shot { path } => UiCommand::Shot { path },
+        };
+        let (directory, credential) = display_origin(directory)?;
+        let reply = octoii_client::ui_os::command(&directory, credential, command).await?;
+        print_json(&reply)
+    }
+}
+
+pub(crate) async fn issue_display_ticket(directory: &Path) -> Result<()> {
+    let (directory, credential) = display_origin(directory).map_err(structured_ui_error)?;
+    let ticket = octoii_client::ui_os::issue_display_ticket(&directory, credential)
+        .await
+        .map_err(|error| structured_ui_error(Box::new(error)))?;
+    let mut output = tokio::io::stdout();
+    output.write_all(ticket.bytes()).await?;
+    output.flush().await?;
+    Ok(())
+}
+
+fn display_origin(directory: &Path) -> Result<(PathBuf, ProcCredential)> {
+    if let Some((socket, credential)) = managed_origin(
+        env::var_os("OCTOII_SOCK"),
+        env::var_os("OCTOII_TOKEN"),
+        env::var_os("OCTOII_PROC_ID").is_some() || env::var_os("OCTOII_SESSION_ID").is_some(),
+    )? {
+        if socket.file_name() != Some(std::ffi::OsStr::new(SOCKET_NAME)) {
+            return Err(GateError::Unauthorized.into());
+        }
+        let directory = socket.parent().ok_or(GateError::Unauthorized)?.to_owned();
+        Ok((directory, credential))
+    } else {
+        let credential = load_credential(directory, CredentialKey::Host)?;
+        Ok((directory.to_owned(), ProcCredential::Host(credential)))
+    }
+}
+
+fn ui_argument(message: &'static str) -> Box<dyn std::error::Error> {
+    io::Error::new(io::ErrorKind::InvalidInput, message).into()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StructuredUiError(String);
+
+fn structured_ui_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    use octoii_client::ui_os::UiClientError;
+    let details = match error.downcast_ref::<UiClientError>() {
+        Some(UiClientError::Remote(error)) => serde_json::to_value(error).unwrap_or_default(),
+        _ => serde_json::Value::Null,
+    };
+    let output =
+        serde_json::json!({"error": "display", "message": error.to_string(), "detail": details});
+    Box::new(StructuredUiError(output.to_string()))
 }
 
 pub(crate) fn print_skill() {
@@ -511,14 +644,20 @@ fn managed_client(
     token: Option<OsString>,
     managed: bool,
 ) -> Result<Option<ProcClient>> {
+    Ok(managed_origin(socket, token, managed)?
+        .map(|(socket, credential)| ProcClient::new(socket, credential)))
+}
+
+fn managed_origin(
+    socket: Option<OsString>,
+    token: Option<OsString>,
+    managed: bool,
+) -> Result<Option<(PathBuf, ProcCredential)>> {
     match (socket, token) {
         (None, None) if !managed => Ok(None),
         (Some(socket), Some(token)) if !socket.is_empty() => {
             let token = ProcToken::parse_env(token.to_str().ok_or(GateError::Unauthorized)?)?;
-            Ok(Some(ProcClient::new(
-                socket.into(),
-                ProcCredential::Proc(token),
-            )))
+            Ok(Some((socket.into(), ProcCredential::Proc(token))))
         }
         _ => Err(GateError::Unauthorized.into()),
     }

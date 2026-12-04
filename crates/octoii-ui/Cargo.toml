@@ -8,18 +8,12 @@ license.workspace = true
 [dependencies]
 octara.workspace = true
 octara-kit.workspace = true
-octara-markdown.workspace = true
-octara-modules = { workspace = true, features = ["biometrics", "picker"] }
 octoii-core.workspace = true
 octoii-client.workspace = true
-octoii-ui-core.workspace = true
-octoii-ui-views.workspace = true
-octoii-ui-settings.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
 octara-inspect.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

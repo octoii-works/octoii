@@ -9,6 +9,9 @@ use std::{
 use octoii_client::proc_os::{
     CredentialKey, ProcCredential, ProcRpcError, load_credential, persist_credential,
 };
+use octoii_client::ui_os::{
+    AnchoredDraft, ControlledArtifact, PaneRef, UiError, WorkbenchSnapshot,
+};
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
     ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot, LocalProcState,
@@ -22,7 +25,10 @@ use octoii_term::{
 };
 use siphon::durable::Clock as _;
 use siphon_tokio::TokioClock;
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{
+    sync::{Mutex, watch},
+    time::sleep,
+};
 
 use super::{
     pty,
@@ -40,6 +46,14 @@ pub(super) struct Runtime {
     clock: TokioClock,
     host_secret: HolderAuthToken,
     socket: PathBuf,
+    active_terminal: watch::Sender<Option<ActiveTerminal>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ActiveTerminal {
+    pub(super) owner: ProcInstance,
+    viewer: ViewerId,
+    generation: u64,
 }
 
 struct State {
@@ -106,6 +120,7 @@ impl Runtime {
             clock,
             host_secret: host_secret(&directory)?,
             socket,
+            active_terminal: watch::channel(None).0,
         })
     }
 
@@ -113,7 +128,7 @@ impl Runtime {
         self.clock.now_ms()
     }
 
-    async fn principal(&self, credential: ProcCredential) -> Result<CallerPrincipal> {
+    pub(super) async fn principal(&self, credential: ProcCredential) -> Result<CallerPrincipal> {
         match credential {
             ProcCredential::Host(bytes)
                 if self
@@ -135,6 +150,147 @@ impl Runtime {
                 Ok(CallerPrincipal::from_proc_claims(claims.clone()))
             }
         }
+    }
+
+    pub(super) async fn workbench_snapshot(&self) -> WorkbenchSnapshot {
+        let state = self.state.lock().await;
+        WorkbenchSnapshot {
+            sessions: state.kernel.sessions().cloned().collect(),
+            processes: state.kernel.processes().cloned().collect(),
+        }
+    }
+
+    pub(super) fn active_terminal(&self) -> watch::Receiver<Option<ActiveTerminal>> {
+        self.active_terminal.subscribe()
+    }
+
+    pub(super) async fn authorize_ui(
+        &self,
+        principal: &CallerPrincipal,
+        operation: Operation,
+    ) -> std::result::Result<(), UiError> {
+        self.state
+            .lock()
+            .await
+            .kernel
+            .authorize(principal, operation, self.now())
+            .map_err(UiError::Gate)
+    }
+
+    pub(super) async fn open_artifact(
+        &self,
+        principal: &CallerPrincipal,
+        session: SessionId,
+        artifact_id: &str,
+    ) -> std::result::Result<ControlledArtifact, UiError> {
+        let state = self.state.lock().await;
+        state
+            .kernel
+            .authorize(principal, Operation::UiOpen(session), self.now())?;
+        state
+            .kernel
+            .authorize(principal, Operation::ReadArtifact(session), self.now())?;
+        state
+            .kernel
+            .session(session)
+            .ok_or(GateError::UnknownSession)?;
+        state
+            .store
+            .controlled_artifact(session, artifact_id)
+            .await
+            .map_err(ui_error)?
+            .ok_or(UiError::UnknownArtifact)
+    }
+
+    pub(super) async fn follow_artifact(
+        &self,
+        active: ActiveTerminal,
+    ) -> std::result::Result<ControlledArtifact, UiError> {
+        let state = self.state.lock().await;
+        let record = state.kernel.proc(active.owner)?;
+        state
+            .store
+            .controlled_artifact(record.session_id, &record.id.to_string())
+            .await
+            .map_err(ui_error)?
+            .ok_or(UiError::UnknownArtifact)
+    }
+
+    pub(super) async fn send_anchored_draft(
+        &self,
+        draft: AnchoredDraft,
+    ) -> std::result::Result<(), UiError> {
+        let instance = draft.owner();
+        let handle = {
+            let state = self.state.lock().await;
+            let record = state
+                .kernel
+                .proc(instance)
+                .map_err(|_| UiError::DraftTargetUnavailable)?;
+            if record.session_id != draft.session_id || !record.state.accepts_input() {
+                return Err(UiError::DraftTargetUnavailable);
+            }
+            state.kernel.authorize(
+                &CallerPrincipal::human_root(),
+                Operation::SendProc(instance),
+                self.now(),
+            )?;
+            let artifact = state
+                .store
+                .controlled_artifact(draft.session_id, &draft.artifact_id)
+                .await
+                .map_err(ui_error)?
+                .ok_or(UiError::UnknownArtifact)?;
+            let expected =
+                AnchoredDraft::cite(&artifact, draft.range).ok_or(UiError::UnknownArtifact)?;
+            if expected.owner() != instance
+                || expected.excerpt != draft.excerpt
+                || !state
+                    .store
+                    .verifies_cursor(draft.session_id, &draft.source_cursor)
+                    .await
+                    .map_err(ui_error)?
+            {
+                return Err(UiError::PaneChanged);
+            }
+            state
+                .handle(instance)
+                .map_err(|_| UiError::DraftTargetUnavailable)?
+        };
+        match deliver(&handle, &draft.excerpt).await.map_err(ui_error)? {
+            octoii_core::proc_kernel::SendReceipt::Written => Ok(()),
+            _ => Err(UiError::DraftTargetUnavailable),
+        }
+    }
+
+    pub(super) async fn capture_workspace(
+        &self,
+        principal: &CallerPrincipal,
+        pane: &PaneRef,
+    ) -> std::result::Result<Option<WorkspaceRegistration>, UiError> {
+        let state = self.state.lock().await;
+        state.kernel.authorize(
+            principal,
+            Operation::ReadArtifact(pane.session_id),
+            self.now(),
+        )?;
+        state
+            .kernel
+            .authorize(principal, Operation::UiShot(pane.session_id), self.now())?;
+        let proc = state.kernel.proc(pane.owner)?;
+        if proc.session_id != pane.session_id {
+            return Err(UiError::PaneChanged);
+        }
+        Ok(principal
+            .is_human()
+            .then(|| {
+                state
+                    .kernel
+                    .session(pane.session_id)
+                    .and_then(|session| state.kernel.workspace(session.workspace))
+                    .cloned()
+            })
+            .flatten())
     }
 
     pub(super) async fn dispatch(
@@ -281,21 +437,10 @@ impl Runtime {
         mode: DeliveryMode,
     ) -> Result<SyscallReply> {
         let (_, handle) = self.target(principal, target, Operation::SendProc).await?;
-        let mode = match mode {
-            DeliveryMode::Queue | DeliveryMode::Immediate => {
-                octoii_term::DeliveryMode::PasteAndEnter {
-                    paste_gap: Duration::from_millis(80),
-                }
-            }
-            DeliveryMode::Steer => {
-                return Err(GateError::Unsupported("native Pty steering".into()).into());
-            }
-        };
-        let receipt = handle
-            .send_injected(InjectorPrincipal::authorized_by_host(), text, mode)
-            .await
-            .map_err(host_error)?;
-        Ok(SyscallReply::Sent(terminal::send_receipt(receipt)))
+        if mode == DeliveryMode::Steer {
+            return Err(GateError::Unsupported("native Pty steering".into()).into());
+        }
+        Ok(SyscallReply::Sent(deliver(&handle, text).await?))
     }
 
     async fn screen(
@@ -390,6 +535,13 @@ impl Runtime {
                 .await;
             return Err(error);
         }
+        if terminal.owner_epoch.is_some() {
+            self.active_terminal.send_replace(Some(ActiveTerminal {
+                owner: instance,
+                viewer,
+                generation: terminal.attachment_gen,
+            }));
+        }
         let reply = octoii_core::proc_kernel::TerminalAttachment {
             target: instance,
             viewer,
@@ -432,10 +584,24 @@ impl Runtime {
             state.viewers.remove(&(target, viewer.0));
             state.handle(target)?
         };
-        handle
+        let result = handle
             .detach(octoii_term::ViewerId(viewer.0), generation)
             .await
-            .map_err(host_error)
+            .map_err(host_error);
+        let current = ActiveTerminal {
+            owner: target,
+            viewer,
+            generation,
+        };
+        self.active_terminal.send_if_modified(|active| {
+            if *active == Some(current) {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        });
+        result
     }
 
     pub(super) async fn tick(&self) {
@@ -452,6 +618,27 @@ impl Runtime {
                 break;
             }
         }
+    }
+}
+
+async fn deliver(handle: &TermHandle, text: &str) -> Result<octoii_core::proc_kernel::SendReceipt> {
+    let mode = octoii_term::DeliveryMode::PasteAndEnter {
+        paste_gap: Duration::from_millis(80),
+    };
+    let receipt = handle
+        .send_injected(InjectorPrincipal::authorized_by_host(), text, mode)
+        .await
+        .map_err(host_error)?;
+    Ok(terminal::send_receipt(receipt))
+}
+
+pub(super) fn ui_error(error: ProcRpcError) -> UiError {
+    match error {
+        ProcRpcError::Unauthorized => UiError::Unauthorized,
+        ProcRpcError::UnsupportedProtocol => UiError::UnsupportedProtocol,
+        ProcRpcError::Gate(error) => UiError::Gate(error),
+        ProcRpcError::Store(error) => UiError::Store(error),
+        ProcRpcError::Host { message } => UiError::Host { message },
     }
 }
 

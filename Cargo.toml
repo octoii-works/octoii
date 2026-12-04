@@ -10,9 +10,6 @@ members = [
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
-    "crates/octoii-ui-core",
-    "crates/octoii-ui-views",
-    "crates/octoii-ui-settings",
     "crates/octoii-ui",
     "apps/octoii-cli",
     "apps/octoii-desktop",
@@ -54,13 +51,12 @@ octoii-e2ee = { version = "0.0.1", default-features = false }
 octoii-durable = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
-octara = "0.3.0"
-octara-kit = "0.3.0"
-octara-host-native = "0.3.0"
-octara-inspect = "0.3.0"
-octara-render-metal = "0.3.0"
-octara-markdown = { version = "0.3.0", features = ["highlight", "math", "media", "composer"] }
-octara-modules = { version = "0.3.0", default-features = false }
+octara = "0.4.0"
+octara-kit = "0.4.0"
+octara-host-native = "0.4.0"
+octara-inspect = "0.4.0"
+octara-render-metal = "0.4.0"
+octara-modules = { version = "0.4.0", default-features = false }
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
@@ -73,9 +69,6 @@ octoii-ext-std = { path = "crates/octoii-ext-std" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }
-octoii-ui-core = { path = "crates/octoii-ui-core" }
-octoii-ui-views = { path = "crates/octoii-ui-views" }
-octoii-ui-settings = { path = "crates/octoii-ui-settings" }
 octoii-ui = { path = "crates/octoii-ui" }
 
 # Pure-Rust ecosystem crates

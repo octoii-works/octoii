@@ -7,13 +7,14 @@ use std::{
 
 use bytes::Bytes;
 use octoii_client::proc_os::ProcRpcError;
+use octoii_client::ui_os::{ControlledArtifact, PaneRef};
 use octoii_core::proc_kernel::{
     HostId, Kernel, KernelSnapshot, LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy,
     ProcRecord, SessionId, SessionRecord, WorkspaceRegistration,
 };
 use octoii_storage::{
-    HostId as StoreHostId, LocalVolumeStore, OctoiiStore, ReadView, ScanOrder, SessionKey,
-    StoreError, Volume, WriteOp,
+    AdvanceOutcome, Cursor, HostId as StoreHostId, LocalVolumeStore, OctoiiStore, ReadView,
+    ScanOrder, SessionKey, StoreError, Volume, WriteOp,
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -257,6 +258,21 @@ impl ProcStore {
             }
             let rows = writes.entry(record.session_id).or_default();
             rows.push(put(SessionKey::Proc(record.id.0).encode(), record)?);
+            if !before.contains_key(&instance) {
+                let artifact_id = record.id.to_string();
+                let title = format!("Process {}", record.display_ref);
+                let artifact = HostArtifact {
+                    owner: instance,
+                    title,
+                    text: format!(
+                        "Process {}\nSession {}\nDriver {:?}\nAccess {:?}\n",
+                        record.display_ref, record.session_id, record.driver, record.access_mode
+                    ),
+                };
+                let key = SessionKey::Artifact(artifact_id.as_bytes()).encode();
+                rows.push(WriteOp::ExpectAbsent { key: key.clone() });
+                rows.push(put(key, &artifact)?);
+            }
             rows.push(put(
                 SessionKey::Driver {
                     proc: record.id.0,
@@ -278,6 +294,41 @@ impl ProcStore {
             self.commit(Volume::Session(session.0), ops).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn controlled_artifact(
+        &self,
+        session_id: SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<ControlledArtifact>> {
+        let volume = Volume::Session(session_id.0);
+        let view = self.volumes.open_view(volume).await?;
+        let key = SessionKey::Artifact(artifact_id.as_bytes()).encode();
+        let Some(data) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let row: HostArtifact = decode(&data)?;
+        Ok(Some(ControlledArtifact {
+            pane: PaneRef {
+                artifact_id: artifact_id.into(),
+                session_id,
+                owner: row.owner,
+                source_cursor: view.cursor().clone(),
+            },
+            title: row.title,
+            text: row.text,
+        }))
+    }
+
+    pub(super) async fn verifies_cursor(&self, session: SessionId, from: &Cursor) -> Result<bool> {
+        let advanced = self
+            .volumes
+            .advance(Volume::Session(session.0), from)
+            .await?;
+        Ok(matches!(
+            advanced,
+            AdvanceOutcome::UpToDate | AdvanceOutcome::Advanced(_)
+        ))
     }
 
     async fn commit(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<()> {
@@ -314,6 +365,13 @@ impl ProcStore {
         files::publish(&self.binding_path(binding.state.instance.proc_id), &bytes)
             .map_err(host_error)
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostArtifact {
+    owner: ProcInstance,
+    title: String,
+    text: String,
 }
 
 #[derive(Deserialize, Serialize)]

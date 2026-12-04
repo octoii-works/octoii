@@ -2,7 +2,6 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
     time::Duration,
 };
 
@@ -17,12 +16,7 @@ use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 use octoii_client::{ReadProfile, RuntimeHandle};
 
-pub(crate) mod desktop_services;
-pub(crate) mod gpu_passes;
-mod modifiers;
-mod platform;
-
-use platform::Desktop;
+mod stage;
 
 #[derive(Default, Parser)]
 #[command(version, about = "Octoii desktop")]
@@ -38,6 +32,8 @@ struct Options {
 struct ConnectedDesktop {
     application: AppDefinition,
     directory: PathBuf,
+    daemon: PathBuf,
+    display: octoii_ui::stage::DisplayMount,
     runtime: RuntimeHandle,
     executor: tokio::runtime::Runtime,
 }
@@ -46,18 +42,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let ConnectedDesktop {
         application,
         directory,
+        daemon,
+        display,
         runtime,
         executor,
     } = connect(Options::parse())?;
+    let stage = stage::StageHost::new(directory.clone(), daemon, display);
     let memory = WindowMemory::for_launch(directory);
     let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
         application,
         WindowHooks {
             memory,
-            carets: octoii_ui::EditorSelections::default(),
             selection: None,
             save_after_input: false,
+            inspect_actions: false,
+            stage,
         },
     );
     let shutdown = executor.block_on(runtime.shutdown());
@@ -97,7 +97,6 @@ fn restore_window_state(
 }
 
 fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
-    gpu_passes::register();
     let data_dir = options
         .data_dir
         .or_else(|| env::var_os("OCTOII_DATA_DIR").map(PathBuf::from))
@@ -125,19 +124,16 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
                 directory.display()
             )
         })?;
-    let platform = Arc::new(Desktop::new(directory.clone(), daemon));
-    let application = octoii_ui::app(runtime.clone(), platform)
+    let display = octoii_ui::stage::DisplayMount::default();
+    let application = octoii_ui::app_with_display(display.clone())
         .with_module(octara_modules::biometrics::module())
-        .with_module(octara_modules::desktop_shell::module())
         .with_module(octara_modules::haptics::module())
-        .with_module(octara_modules::network::module())
-        .with_module(octara_modules::notifications::module())
-        .with_module(octara_modules::picker::module())
-        .with_module(desktop_secure_store())
-        .with_module(octara_modules::webview::module());
+        .with_module(desktop_secure_store());
     Ok(ConnectedDesktop {
         application,
         directory,
+        daemon,
+        display,
         runtime,
         executor,
     })
@@ -190,7 +186,7 @@ impl WindowMemory {
     }
 
     fn path(&self) -> PathBuf {
-        self.directory.join("window-state.json")
+        self.directory.join("agent-os-window.v1.json")
     }
 
     fn write(&self, state: &RestartState) -> io::Result<()> {
@@ -291,14 +287,15 @@ impl Drop for WindowMemory {
 
 struct WindowHooks {
     memory: Option<WindowMemory>,
-    carets: octoii_ui::EditorSelections,
     selection: Option<WindowId>,
     save_after_input: bool,
+    inspect_actions: bool,
+    stage: stage::StageHost,
 }
 
 impl ShellHook for WindowHooks {
     fn before_input(&mut self, app: &App, window: WindowId, input: &Input) {
-        self.carets.before_input(app, window, input);
+        self.inspect_actions = true;
         if matches!(
             input,
             Input::Interaction(InteractionEvent::PointerUp { .. } | InteractionEvent::Key(_))
@@ -320,15 +317,11 @@ impl ShellHook for WindowHooks {
         frames: &ShellFrames<'_>,
     ) -> Result<Option<Duration>, ShellError> {
         if let Some(window) = self.selection.take() {
-            octoii_ui::sync_reply_selection(app, window)
+            self.stage
+                .sync_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
         let window = app.runtime().windows().next().map(|(&id, _)| id);
-        if let Some(window) = window {
-            self.carets
-                .sync(app, window)
-                .map_err(|error| ShellError(error.to_string()))?;
-        }
         if let Some(memory) = &mut self.memory {
             let frame = window
                 .and_then(|id| frames.presented(id))
@@ -336,7 +329,14 @@ impl ShellHook for WindowHooks {
             memory.observe(app, self.save_after_input, frame)?;
         }
         self.save_after_input = false;
-        Ok(None)
+        let inspect_actions = std::mem::take(&mut self.inspect_actions);
+        match window {
+            Some(window) => self
+                .stage
+                .tick(app, window, frames, inspect_actions)
+                .map_err(|error| ShellError(error.to_string())),
+            None => Ok(None),
+        }
     }
 }
 
@@ -428,7 +428,7 @@ mod tests {
     use octara::{
         WindowDefinition,
         module::{HostSurfaceKind, ModuleCall, ModuleError},
-        prelude::{WindowOptions, el, point},
+        prelude::{WindowOptions, hstack, point},
     };
     use octara_inspect::driver::HeadlessDriver;
     use octara_modules::secure_store::{AccessPolicy, SecureDelete, SecureGet, SecureSet};
@@ -515,7 +515,7 @@ mod tests {
                     persistence_key: Some(KEY.into()),
                     ..WindowOptions::default()
                 },
-                |_| el(),
+                |_| hstack(),
             )))
             .unwrap()[0];
         let initial = driver

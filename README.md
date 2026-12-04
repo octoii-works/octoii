@@ -42,5 +42,5 @@ Each thread request requires an `Authorization: Siphon <hex>` header containing 
 - [Octoii v4 architecture](docs/ARCHITECTURE.md) covers storage, deployment, peer lanes, Remote-SSH, platform boundaries and milestone gates.
 - [Harness architecture](docs/HARNESS.md) defines driver families, account isolation, continuation and durable delivery.
 - [Tools and extensions](docs/TOOLS.md) defines `Registrar`, CodeMode, credential references and community packages.
-- [Repository instructions](AGENTS.md) defines dependency ownership and implementation constraints.
-- [UI design](docs/UI_DESIGN.md) specifies the workbench, interaction states and terminal parity.
+- [Agent-OS ProcKernel](docs/rfcs/0001-agent-os-proc-kernel.md) defines Session and Proc admission and driver contracts.
+- [Octara Display Server](docs/rfcs/0004-octara-display-server.md) specifies the native Workbench, Stage, anchored drafts, and controlled capture.

@@ -135,6 +135,40 @@ impl Profile {
         child
     }
 
+    async fn create_session(&self, title: &str) -> SessionId {
+        self.run(&[
+            "session",
+            "create",
+            "--workspace",
+            self.workspace.to_str().unwrap(),
+            "--title",
+            title,
+        ])
+        .await
+        .trim()
+        .parse()
+        .unwrap()
+    }
+
+    async fn spawn_echo(&self, session: SessionId, alias: &str) -> String {
+        let session = session.to_string();
+        self.run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--alias",
+            alias,
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'ready\n'; IFS= read -r line; printf 'received %s\n' \"$line\"",
+        ])
+        .await
+        .trim()
+        .to_owned()
+    }
+
     async fn observe_screen(&self, target: &str, marker: &[u8]) {
         let mut attach = self
             .cli()
@@ -388,4 +422,236 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
             "unexpected rejection: {error}"
         );
     }
+}
+
+#[tokio::test]
+async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
+    use octoii_client::ui_os::{
+        AnchoredDraft, CiteRange, DisplayChannel, DisplayCommand, DisplayCredential, DisplayMode,
+        DisplayReply, DisplayResponse, DisplayStatus, UiCommand, UiError, UiReply, command,
+        send_draft,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let profile = Profile::initialize().await;
+    let _daemon = profile.daemon().await;
+    let a = profile.create_session("First Session").await;
+    let b = profile.create_session("Second Session").await;
+    let first = profile.spawn_echo(a, "first-pane").await;
+    let second = profile.spawn_echo(b, "second-pane").await;
+    profile.screen_containing("first-pane", "ready").await;
+    profile.screen_containing("second-pane", "ready").await;
+    let ticket = profile
+        .cli()
+        .arg("__ui-display-ticket")
+        .output()
+        .await
+        .unwrap();
+    assert!(ticket.status.success());
+    let ticket = DisplayCredential::new(
+        ticket
+            .stdout
+            .try_into()
+            .expect("private display bootstrap length"),
+    );
+    let (mut display, draft_credential) = DisplayChannel::attach(&profile.directory, ticket)
+        .await
+        .unwrap();
+    let visible = Arc::new(Mutex::new(None));
+    let focus = Arc::new(Mutex::new(None));
+    let native = tokio::spawn({
+        let visible = Arc::clone(&visible);
+        let focus = Arc::clone(&focus);
+        async move {
+            let mut status = DisplayStatus {
+                mode: DisplayMode::Full,
+                follow: false,
+                pane: None,
+            };
+            while let Ok(request) = display.next_request().await {
+                let reply = match request.command {
+                    DisplayCommand::Status => DisplayReply::Status(status.clone()),
+                    DisplayCommand::Workbench(_) => DisplayReply::Ack,
+                    DisplayCommand::Open {
+                        artifact,
+                        focus: activate,
+                    } => {
+                        *focus.lock().unwrap() = Some(activate);
+                        status.mode = DisplayMode::Stage;
+                        status.pane = Some(artifact.pane.clone());
+                        *visible.lock().unwrap() = Some(artifact);
+                        DisplayReply::Ack
+                    }
+                    DisplayCommand::StageFollow { enabled, .. } => {
+                        status.follow = enabled;
+                        DisplayReply::Ack
+                    }
+                    DisplayCommand::FollowArtifact(artifact) => {
+                        status.pane = Some(artifact.pane.clone());
+                        *visible.lock().unwrap() = Some(artifact);
+                        DisplayReply::Ack
+                    }
+                    DisplayCommand::Capture { pane } => DisplayReply::Capture {
+                        pane,
+                        width: 1,
+                        height: 1,
+                        png: fixture_png(),
+                    },
+                    other => panic!("unexpected display command {other:?}"),
+                };
+                display
+                    .respond(DisplayResponse {
+                        id: request.id,
+                        result: Ok(reply),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let a_arg = a.to_string();
+    let agent_script = r#"
+        umask 077
+        printf %s "$OCTOII_TOKEN" > stage.credential.tmp
+        /bin/mv stage.credential.tmp stage.credential
+        i=0
+        while [ ! -f finish ] && [ "$i" -lt 750 ]; do /bin/sleep 0.03; i=$((i+1)); done
+    "#;
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &a_arg,
+            "--kind",
+            "agent",
+            "--alias",
+            "display-agent",
+            "--",
+            "/bin/sh",
+            "-c",
+            agent_script,
+        ])
+        .await;
+    let agent_key = profile.workspace.join("stage.credential");
+    wait_file(&agent_key).await;
+    let credential = ProcCredential::Proc(
+        ProcToken::parse_env(&fs::read_to_string(&agent_key).unwrap()).unwrap(),
+    );
+    fs::remove_file(agent_key).unwrap();
+    command(
+        &profile.directory,
+        credential.clone(),
+        UiCommand::OpenArtifact {
+            session: a,
+            target: first,
+            focus: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(*focus.lock().unwrap(), Some(false));
+    let artifact = visible.lock().unwrap().clone().unwrap();
+    let range = CiteRange {
+        start: 0,
+        end: artifact.text.find('\n').unwrap() as u32,
+    };
+    let draft = AnchoredDraft::cite(&artifact, range).unwrap();
+
+    profile.run(&["ui", "do", "stage.follow", "true"]).await;
+    let controller = profile
+        .cli()
+        .args(["proc", "attach", "second-pane", "--json"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    timeout(WAIT, async {
+        while !visible
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|artifact| artifact.pane.artifact_id == second)
+        {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let UiReply::Panes(panes) = command(&profile.directory, credential.clone(), UiCommand::List)
+        .await
+        .unwrap()
+    else {
+        panic!("expected scoped pane list")
+    };
+    assert!(panes.is_empty());
+    assert!(
+        command(
+            &profile.directory,
+            credential,
+            UiCommand::Shot { path: None }
+        )
+        .await
+        .is_err()
+    );
+    let mut forged = serde_json::to_value(&draft).unwrap();
+    let byte = forged["source_cursor"]["head_hash"][0].as_u64().unwrap();
+    forged["source_cursor"]["head_hash"][0] = serde_json::json!(byte ^ 1);
+    let forged = serde_json::from_value(forged).unwrap();
+    assert!(
+        send_draft(&profile.directory, &draft_credential, forged)
+            .await
+            .is_err()
+    );
+    send_draft(&profile.directory, &draft_credential, draft.clone())
+        .await
+        .unwrap();
+    profile
+        .screen_containing("first-pane", &format!("received {}", draft.excerpt))
+        .await;
+    assert!(
+        !profile
+            .run(&["proc", "read", "second-pane"])
+            .await
+            .contains("received")
+    );
+    profile.run(&["proc", "wait", "first-pane"]).await;
+    assert!(
+        matches!(send_draft(&profile.directory, &draft_credential, draft).await,
+        Err(octoii_client::ui_os::UiClientError::Remote(error)) if *error == UiError::DraftTargetUnavailable)
+    );
+
+    let shot = profile.run(&["ui", "shot", "stage.png"]).await;
+    let UiReply::Shot(shot) = serde_json::from_str::<UiReply>(&shot).unwrap() else {
+        panic!("expected PNG receipt")
+    };
+    assert_eq!(fs::read(shot.path).unwrap(), fixture_png());
+    let escaping = profile
+        .cli()
+        .args(["ui", "shot", "../escaped.png"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!escaping.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&escaping.stderr).unwrap();
+    assert_eq!(err["detail"], "UnauthorizedPath");
+    assert!(!profile.directory.join("escaped.png").exists());
+    native.abort();
+    drop(controller);
+    fs::write(profile.workspace.join("finish"), []).unwrap();
+    profile.run(&["proc", "kill", "second-pane"]).await;
+}
+
+async fn wait_file(path: &Path) {
+    timeout(WAIT, async {
+        while !path.is_file() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn fixture_png() -> Vec<u8> {
+    hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63506870000001a400e1add3a7810000000049454e44ae426082").unwrap()
 }

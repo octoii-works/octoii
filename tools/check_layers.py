@@ -10,12 +10,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_EDGES = {
-    "octoii-ui": {"octoii-ui-core", "octoii-ui-settings", "octoii-ui-views"},
-    "octoii-ui-core": set(),
-    "octoii-ui-settings": {"octoii-ui-core"},
-    "octoii-ui-views": {"octoii-ui-core"},
-}
+UI_EDGES = {"octoii-ui": {"octoii-client"}}
 UI_STATE = {"octoii-client", "octoii-core"}
 IOS_LIBRARIES = ("octoii-client", "octoii-runtime", *UI_EDGES)
 CORE_PACKAGES = {"octoii-core", "octoii-shell", "octoii-ai", "octoii-e2ee"}
@@ -153,12 +148,10 @@ def check_workspace(errors):
     workspace = {package["name"]: package for package in metadata["packages"]}
     actual_ui = {name for name in workspace if in_family(name, {"octoii-ui"})}
     if actual_ui != UI_EDGES.keys():
-        errors.append(f"Expected the four UI packages, found {', '.join(sorted(actual_ui))}")
+        errors.append(f"Expected the authored UI package, found {', '.join(sorted(actual_ui))}")
     for name, dependencies in UI_EDGES.items():
         if name not in workspace:
             continue
-        if name == "octoii-ui-core":
-            dependencies = dependencies | UI_STATE
         allowed = dependencies | UI_STATE
         direct = workspace[name]["dependencies"]
         required = {

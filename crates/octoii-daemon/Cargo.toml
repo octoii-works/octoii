@@ -48,6 +48,7 @@ siphon-sandbox.workspace = true
 siphon-store.workspace = true
 siphon-tokio.workspace = true
 thiserror.workspace = true
+subtle = "2.6"
 tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
@@ -57,6 +58,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 octoii-storage.workspace = true
 octoii-term.workspace = true
 postcard.workspace = true
+png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["user"] }

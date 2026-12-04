@@ -1,0 +1,743 @@
+//! Native presentation of the daemon's Session and Proc projection.
+
+use std::{cell::Cell, rc::Rc};
+
+use octara::prelude::*;
+use octara_kit::{ControlSize, DialogState, alert_dialog, button, list, list_item};
+use octoii_client::ui_os::WorkbenchSnapshot;
+use octoii_core::proc_kernel::{
+    AccessMode, DriverKind, ProcInstance, ProcKind, ProcRecord, ProcState, SessionId,
+};
+
+use crate::stage::{DisplayMount, StageView};
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkbenchMount(Rc<Cell<Option<(WindowId, Workbench)>>>);
+
+impl WorkbenchMount {
+    fn get(&self, window: WindowId) -> Option<Workbench> {
+        self.0
+            .get()
+            .filter(|(mounted, _)| *mounted == window)
+            .map(|(_, workbench)| workbench)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Workbench {
+    snapshot: Signal<WorkbenchSnapshot>,
+    session: Signal<Option<SessionId>>,
+    process: Signal<Option<ProcInstance>>,
+    report: Signal<Report>,
+    security: Signal<Option<HostSecuritySurface>>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Report {
+    #[default]
+    Idle,
+    Queued {
+        session: SessionId,
+        target: String,
+    },
+    Opening,
+    Failed(String),
+}
+
+impl Report {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Queued { .. } | Self::Opening)
+    }
+}
+
+pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
+    let workbench = Workbench {
+        snapshot: b.signal(WorkbenchSnapshot {
+            sessions: Vec::new(),
+            processes: Vec::new(),
+        }),
+        session: b.signal(None),
+        process: b.signal(None),
+        report: b.signal(Report::Idle),
+        security: b.signal(None),
+    };
+    let window = b.window();
+    mount.0.set(Some((window, workbench)));
+    b.on_cleanup(move |_| {
+        if mount
+            .get(window)
+            .is_some_and(|active| active.snapshot == workbench.snapshot)
+        {
+            mount.0.set(None);
+        }
+    });
+    workbench
+}
+
+/// Applies a daemon snapshot without requesting window or keyboard focus.
+pub fn update(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+    snapshot: WorkbenchSnapshot,
+) -> Result<(), AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        let (session, process) = selection(
+            &snapshot,
+            w.get(workbench.session),
+            w.get(workbench.process),
+        );
+        w.set_if_changed(workbench.snapshot, snapshot);
+        w.set_if_changed(workbench.session, session);
+        w.set_if_changed(workbench.process, process);
+    })
+}
+
+fn selection(
+    snapshot: &WorkbenchSnapshot,
+    session: Option<SessionId>,
+    process: Option<ProcInstance>,
+) -> (Option<SessionId>, Option<ProcInstance>) {
+    let session = session
+        .filter(|id| snapshot.sessions.iter().any(|row| row.id == *id))
+        .or_else(|| snapshot.sessions.first().map(|row| row.id));
+    let mut processes = snapshot
+        .processes
+        .iter()
+        .filter(|row| Some(row.session_id) == session);
+    let selected = processes
+        .clone()
+        .find(|row| Some(row.instance()) == process)
+        .or_else(|| processes.next());
+    (session, selected.map(ProcRecord::instance))
+}
+
+/// Takes the pending report request for transmission by the authenticated display host.
+pub fn take_open_report(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<(SessionId, String)>, AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        if let Report::Queued { session, target } = w.get(workbench.report) {
+            w.set(workbench.report, Report::Opening);
+            Some((session, target))
+        } else {
+            None
+        }
+    })
+}
+
+/// Records the host's result and clears the busy state.
+pub fn complete_open_report(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+    result: Result<(), String>,
+) -> Result<(), AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        if w.get(workbench.report) == Report::Opening {
+            w.set(
+                workbench.report,
+                result.map_or_else(Report::Failed, |()| Report::Idle),
+            );
+        }
+    })
+}
+
+impl Workbench {
+    pub(crate) fn view(self, b: &mut BuildCx<'_>, stage: StageView) -> El {
+        let compact = b.env().size_class;
+        let sidebar = self.sessions(b);
+        let main = self.inspector(b);
+        vstack()
+            .test_id("workbench")
+            .fill()
+            .min_width(0)
+            .min_height(0)
+            .background(ColorToken::Canvas)
+            .child(
+                hstack()
+                    .padding(spacing_steps(4.0))
+                    .spacing(spacing_steps(3.0))
+                    .align(Align::Center)
+                    .child(text("Workbench").font(Font::Headline).level(1))
+                    .child(spacer())
+                    .child(
+                        button("Stage")
+                            .test_id("workbench-stage")
+                            .control_size(ControlSize::Small)
+                            .on_tap(move |w| stage.open(w)),
+                    ),
+            )
+            .child(divider())
+            .child(
+                hstack()
+                    .expand()
+                    .style_with(move |r, style| {
+                        if r.get(compact) == SizeClass::Compact {
+                            style.direction(FlexDirection::Column)
+                        } else {
+                            style
+                        }
+                    })
+                    .child(sidebar.style_with(move |r, style| {
+                        if r.get(compact) == SizeClass::Compact {
+                            style.fill_width().max_height(fraction(0.3))
+                        } else {
+                            style.width(240).fill_height()
+                        }
+                    }))
+                    .child(main),
+            )
+    }
+
+    fn sessions(self, b: &mut BuildCx<'_>) -> El {
+        let sessions = b.derive_list(move |r| {
+            r.with(self.snapshot, |snapshot| {
+                snapshot
+                    .sessions
+                    .iter()
+                    .map(|session| (session.id, session.title.clone()))
+                    .collect::<Vec<_>>()
+            })
+        });
+        list()
+            .header(
+                text("Sessions")
+                    .font(Font::Subheadline)
+                    .font_weight(Weight::Semibold),
+            )
+            .label("Sessions")
+            .test_id("workbench-sessions")
+            .padding(spacing_steps(3.0))
+            .background(ColorToken::Surface)
+            .scroll(Axis::Vertical)
+            .shrink(0.0)
+            .empty(bind(move |r: &mut ReadCx<'_>| r.keys(sessions).is_empty()))
+            .empty_view(text("No sessions yet").font(Font::Caption))
+            .child(each(sessions, move |b, &session, title| {
+                list_item(
+                    text(move |r: &mut ReadCx<'_>| r.try_get(title).unwrap_or_default()).truncate(),
+                )
+                .test_id(format!("workbench-session-{session}"))
+                .selected(bind(move |r: &mut ReadCx<'_>| {
+                    r.get(self.session) == Some(session)
+                }))
+                .on_tap(move |w| {
+                    if w.get(self.session) == Some(session) {
+                        return;
+                    }
+                    let first = w.with(self.snapshot, |snapshot| {
+                        snapshot
+                            .processes
+                            .iter()
+                            .find(|row| row.session_id == session)
+                            .map(ProcRecord::instance)
+                    });
+                    w.set_if_changed(self.session, Some(session));
+                    w.set_if_changed(self.process, first);
+                })
+                .build(b)
+            }))
+            .build(b)
+    }
+
+    fn inspector(self, b: &mut BuildCx<'_>) -> El {
+        let title = b.memo(move |r| {
+            let selected = r.get(self.session);
+            r.with(self.snapshot, |data| {
+                data.sessions
+                    .iter()
+                    .find(|session| Some(session.id) == selected)
+                    .map_or_else(|| "Processes".to_owned(), |session| session.title.clone())
+            })
+        });
+        let rows = b.derive_list(move |r| {
+            let selected = r.get(self.session);
+            r.with(self.snapshot, |data| {
+                data.processes
+                    .iter()
+                    .filter(|process| Some(process.session_id) == selected)
+                    .cloned()
+                    .map(|row| (format!("{}-{}", row.id, row.instance_gen), row))
+                    .collect::<Vec<_>>()
+            })
+        });
+        let list = list()
+            .label("Processes")
+            .test_id("workbench-processes")
+            .empty(bind(move |r: &mut ReadCx<'_>| r.keys(rows).is_empty()))
+            .empty_view(text("No processes in this session").font(Font::Subheadline))
+            .child(each(rows, move |b, _, row| {
+                // Rows follow the daemon's exact instance identity, not a display alias.
+                let record = b.read(|r| r.get(row));
+                let instance = record.instance();
+                let label = text(move |r: &mut ReadCx<'_>| {
+                    r.try_with(row, process_name).unwrap_or_default()
+                })
+                .truncate();
+                let status = text(move |r: &mut ReadCx<'_>| {
+                    r.try_with(row, |row| process_status(&row.state))
+                        .unwrap_or_default()
+                })
+                .font(Font::Caption)
+                .foreground(ColorToken::LabelSecondary)
+                .shrink(0.0);
+                list_item(
+                    hstack()
+                        .fill_width()
+                        .align(Align::Center)
+                        .child(label)
+                        .child(spacer())
+                        .child(status),
+                )
+                .test_id(format!(
+                    "workbench-process-{}-{}",
+                    instance.proc_id, instance.instance_gen
+                ))
+                .selected(bind(move |r: &mut ReadCx<'_>| {
+                    r.get(self.process) == Some(instance)
+                }))
+                .on_tap(move |w| {
+                    w.set_if_changed(self.process, Some(instance));
+                })
+                .build(b)
+            }))
+            .build(b);
+
+        vstack()
+            .test_id("workbench-inspector")
+            .expand()
+            .scroll(Axis::Vertical)
+            .padding(spacing_steps(5.0))
+            .spacing(spacing_steps(4.0))
+            .child(
+                text(title)
+                    .font(Font::Title3)
+                    .level(2)
+                    .truncate()
+                    .test_id("workbench-session-title"),
+            )
+            .child(list)
+            .child(self.process_detail(b))
+    }
+
+    fn process_detail(self, b: &mut BuildCx<'_>) -> View {
+        let process = b.memo(move |r| {
+            let selected = r.get(self.process);
+            r.with(self.snapshot, |snapshot| {
+                snapshot
+                    .processes
+                    .iter()
+                    .find(|row| Some(row.instance()) == selected)
+                    .cloned()
+            })
+        });
+        show(
+            move |r| r.with(process, Option::is_some),
+            move |_| {
+                vstack()
+                    .test_id("workbench-process-detail")
+                    .spacing(spacing_steps(3.0))
+                    .child(divider())
+                    .child(
+                        hstack()
+                            .align(Align::Center)
+                            .spacing(spacing_steps(2.0))
+                            .child(
+                                text(move |r: &mut ReadCx<'_>| {
+                                    r.with(process, |selected| {
+                                        selected.as_ref().map(process_name).unwrap_or_default()
+                                    })
+                                })
+                                .test_id("workbench-process-name")
+                                .font(Font::Headline)
+                                .truncate(),
+                            )
+                            .child(spacer())
+                            .child(
+                                button("Open report")
+                                    .control_size(ControlSize::Small)
+                                    .test_id("workbench-open-report")
+                                    .disabled(bind(move |r: &mut ReadCx<'_>| {
+                                        r.with(self.report, Report::pending)
+                                    }))
+                                    .on_tap(move |w| {
+                                        if w.with(self.report, Report::pending) {
+                                            return;
+                                        }
+                                        if let Some(row) = w.get(process) {
+                                            w.set(
+                                                self.report,
+                                                Report::Queued {
+                                                    session: row.session_id,
+                                                    target: row.id.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        text(move |r: &mut ReadCx<'_>| {
+                            r.with(process, |selected| {
+                                selected.as_ref().map(process_details).unwrap_or_default()
+                            })
+                        })
+                        .font(Font::Subheadline)
+                        .foreground(ColorToken::LabelSecondary),
+                    )
+                    .child(
+                        text(move |r: &mut ReadCx<'_>| {
+                            r.with(process, |selected| {
+                                selected
+                                    .as_ref()
+                                    .map(|row| row.cwd_hint.clone())
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .visible_when(move |r: &mut ReadCx<'_>| {
+                            r.with(process, |selected| {
+                                selected
+                                    .as_ref()
+                                    .is_some_and(|row| !row.cwd_hint.is_empty())
+                            })
+                        })
+                        .font(Font::Caption)
+                        .foreground(ColorToken::LabelTertiary)
+                        .truncate(),
+                    )
+                    .child(show(
+                        move |r| r.with(self.report, |state| matches!(state, Report::Failed(_))),
+                        move |_| {
+                            text(move |r: &mut ReadCx<'_>| {
+                                r.with(self.report, |state| {
+                                    if let Report::Failed(message) = state {
+                                        message.clone()
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                            })
+                            .test_id("workbench-report-error")
+                            .font(Font::Subheadline)
+                            .foreground(ColorToken::Danger)
+                        },
+                    ))
+            },
+        )
+    }
+
+    pub(crate) fn security_surface(self, b: &mut BuildCx<'_>) -> View {
+        let open = b.binding(
+            move |r| r.with(self.security, Option::is_some),
+            move |w, open| {
+                if !open {
+                    w.set_if_changed(self.security, None);
+                }
+            },
+        );
+        let state = DialogState::new(b, open);
+        alert_dialog(state)
+            .test_id("host-security-surface")
+            .title("Security")
+            .content(move |_| {
+                keyed(
+                    move |r| SecurityContent(r.get(self.security)),
+                    move |b, content| {
+                        content
+                            .0
+                            .as_ref()
+                            .map(|surface| (surface.render)(b))
+                            .unwrap_or_else(|| hstack().into_view())
+                    },
+                )
+            })
+            .into_view()
+    }
+}
+
+fn process_name(process: &ProcRecord) -> String {
+    match &process.alias {
+        Some(alias) if !alias.is_empty() => format!("{alias} · {}", process.display_ref),
+        _ => process.display_ref.clone(),
+    }
+}
+
+fn process_status(state: &ProcState) -> &'static str {
+    match state {
+        ProcState::Starting => "Starting",
+        ProcState::Running => "Running",
+        ProcState::Blocked { .. } => "Blocked",
+        ProcState::NeedsHandoff { .. } => "Needs handoff",
+        ProcState::Idle => "Idle",
+        ProcState::Exited { .. } => "Exited",
+        ProcState::Failed { .. } => "Failed",
+        ProcState::Lost => "Lost",
+        ProcState::Unknown => "Unknown",
+    }
+}
+
+fn process_details(process: &ProcRecord) -> String {
+    let kind = match process.kind {
+        ProcKind::Agent => "Agent",
+        ProcKind::Command => "Command",
+    };
+    let driver = match &process.driver {
+        DriverKind::Pty { .. } => "Terminal",
+        DriverKind::Acp { .. } => "ACP",
+        DriverKind::Direct { .. } => "Direct",
+        DriverKind::Builtin => "Built-in",
+    };
+    let access = match process.access_mode {
+        AccessMode::ReadOnly => "Read-only",
+        AccessMode::Ask => "Ask",
+        AccessMode::Auto => "Auto",
+        AccessMode::Full => "Full access",
+    };
+    format!(
+        "{kind} · {driver} · {access} · {}",
+        process_status(&process.state)
+    )
+}
+
+/// Local-only UI supplied by the trusted host for a security interaction.
+///
+/// The host owns the request's lifecycle and result. This type has no wire representation.
+#[derive(Clone)]
+pub struct HostSecuritySurface {
+    render: Rc<dyn Fn(&mut BuildCx<'_>) -> View>,
+}
+
+impl HostSecuritySurface {
+    pub fn new<V: IntoView>(render: impl Fn(&mut BuildCx<'_>) -> V + 'static) -> Self {
+        Self {
+            render: Rc::new(move |b| render(b).into_view()),
+        }
+    }
+}
+
+impl PartialEq for HostSecuritySurface {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.render, &other.render)
+    }
+}
+
+#[derive(PartialEq)]
+struct SecurityContent(Option<HostSecuritySurface>);
+
+impl std::fmt::Display for SecurityContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("security")
+    }
+}
+
+/// Mounts or dismisses a security dialog via the trusted in-process host.
+pub fn mount_security_surface(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+    surface: Option<HostSecuritySurface>,
+) -> Result<(), AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        w.set_if_changed(workbench.security, surface);
+    })
+}
+
+/// Whether a capture must be refused because security UI is active or the mount is absent.
+pub fn security_active(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<bool, AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(true);
+    };
+    app.update_window(window, |w| w.with(workbench.security, Option::is_some))
+}
+
+#[cfg(test)]
+mod tests {
+    use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
+    use octoii_core::proc_kernel::{
+        AccountSource, HostId, ProcId, SessionRecord, WorkMode, WorkspaceId,
+    };
+
+    use super::*;
+
+    fn snapshot() -> WorkbenchSnapshot {
+        let sessions: Vec<_> = [(1, "Build"), (2, "Review")]
+            .into_iter()
+            .map(|(id, title)| SessionRecord {
+                id: SessionId([id; 16]),
+                title: title.into(),
+                workspace: WorkspaceId([9; 16]),
+                created_ms: u64::from(id),
+            })
+            .collect();
+        let processes = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| ProcRecord {
+                id: ProcId([index as u8 + 1; 16]),
+                instance_gen: 4,
+                display_ref: format!("p{}", index + 1),
+                alias: None,
+                session_id: session.id,
+                kind: ProcKind::Command,
+                spawned_by: None,
+                host: HostId([0; 32]),
+                driver: DriverKind::default(),
+                account_source: AccountSource::default(),
+                access_mode: AccessMode::ReadOnly,
+                work_mode: WorkMode::Execute,
+                state: ProcState::Running,
+                cwd_hint: String::new(),
+                created_ms: session.created_ms,
+                exited_ms: None,
+            })
+            .collect();
+        WorkbenchSnapshot {
+            sessions,
+            processes,
+        }
+    }
+
+    fn action(driver: &mut HeadlessDriver, window: WindowId, id: &str, action: A11yAction) {
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let [node] = tree.test_ids(id) else {
+            panic!("expected one node with test ID {id}");
+        };
+        let target = tree.guard(*node);
+        let receipt = driver.execute(AgentRequest::new(
+            Some(window),
+            AgentCommand::Act {
+                target,
+                action: AgentAction::Accessibility { action },
+            },
+        ));
+        assert!(receipt.ok, "{receipt:?}");
+    }
+
+    fn text_at(driver: &HeadlessDriver, window: WindowId, id: &str) -> String {
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let [node] = tree.test_ids(id) else {
+            panic!("expected one node with test ID {id}");
+        };
+        tree.text(*node).unwrap().text.to_string()
+    }
+
+    #[test]
+    fn report_uses_selected_session_and_proc_and_refresh_stays_passive() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let [window] = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[..]
+        else {
+            panic!("expected one Workbench window");
+        };
+        let snapshot = snapshot();
+        update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
+        let selected = &snapshot.processes[1];
+        let session_control = format!("workbench-session-{}", selected.session_id);
+        action(&mut driver, window, &session_control, A11yAction::Press);
+        assert_eq!(
+            text_at(&driver, window, "workbench-session-title"),
+            "Review"
+        );
+        assert_eq!(text_at(&driver, window, "workbench-process-name"), "p2");
+        action(&mut driver, window, &session_control, A11yAction::Focus);
+        let focus = driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .focus();
+
+        let mut refreshed = snapshot.clone();
+        refreshed.processes[1].state = ProcState::Idle;
+        refreshed.sessions.reverse();
+        update(&display, driver.app_mut(), window, refreshed).unwrap();
+        assert_eq!(
+            text_at(&driver, window, "workbench-session-title"),
+            "Review"
+        );
+        assert!(focus.is_some());
+        assert_eq!(
+            driver
+                .app()
+                .runtime()
+                .window(window)
+                .unwrap()
+                .tree()
+                .focus(),
+            focus
+        );
+
+        action(
+            &mut driver,
+            window,
+            "workbench-open-report",
+            A11yAction::Press,
+        );
+        assert_eq!(
+            take_open_report(&display, driver.app_mut(), window).unwrap(),
+            Some((selected.session_id, selected.id.to_string()))
+        );
+        assert_eq!(
+            take_open_report(&display, driver.app_mut(), window).unwrap(),
+            None
+        );
+        complete_open_report(
+            &display,
+            driver.app_mut(),
+            window,
+            Err("Report is unavailable".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            text_at(&driver, window, "workbench-report-error"),
+            "Report is unavailable"
+        );
+    }
+
+    #[test]
+    fn trusted_security_content_occupies_the_modal_and_requires_capture_refusal() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        assert!(!security_active(&display, driver.app_mut(), window).unwrap());
+        mount_security_surface(
+            &display,
+            driver.app_mut(),
+            window,
+            Some(HostSecuritySurface::new(|_| {
+                text("Host confirmation").test_id("test-security-content")
+            })),
+        )
+        .unwrap();
+        assert!(security_active(&display, driver.app_mut(), window).unwrap());
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        assert!(tree.front_modal().is_some());
+        assert_eq!(tree.test_ids("test-security-content").len(), 1);
+        mount_security_surface(&display, driver.app_mut(), window, None).unwrap();
+        assert!(!security_active(&display, driver.app_mut(), window).unwrap());
+    }
+}

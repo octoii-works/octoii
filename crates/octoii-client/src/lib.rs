@@ -15,6 +15,8 @@ mod reader;
 #[doc(hidden)]
 pub mod records;
 pub mod timeline;
+#[cfg(unix)]
+pub mod ui_os;
 pub mod workspace;
 
 pub use endpoint::SyncEndpoint;

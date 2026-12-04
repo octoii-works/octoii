@@ -80,9 +80,12 @@ enum Command {
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Session(proc_os::SessionArgs),
-    /// Read the Display Server command guide.
+    /// Control the running Octara Display Server.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Ui(proc_os::UiArgs),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[command(name = "__ui-display-ticket", hide = true)]
+    UiDisplayTicket,
 }
 
 fn main() {
@@ -126,7 +129,12 @@ async fn run_cli() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Command::Ui(args) = cli.command {
-        return args.run();
+        let directory = if args.wants_skill() {
+            PathBuf::new()
+        } else {
+            data_dir(cli.data_dir)?
+        };
+        return args.run(&directory).await;
     }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
@@ -158,7 +166,9 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Ui(_) => unreachable!("Display Server guide handled before loading the profile"),
+        Command::Ui(_) => unreachable!("display commands are handled before profile startup"),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::UiDisplayTicket => proc_os::issue_display_ticket(&directory).await,
     }
 }
 

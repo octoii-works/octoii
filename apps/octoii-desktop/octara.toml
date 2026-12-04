@@ -11,6 +11,3 @@ directories = ["bundle-assets"]
 
 [modules."octara.biometrics"]
 face_id_usage_description = "Authenticate to reveal a credential or confirm a protected approval."
-
-[modules."octara.picker"]
-photo_library_usage_description = "Attach photos to an Octoii conversation."

@@ -13,7 +13,7 @@ Before cutting over the settlement protocol, drain outstanding peer dispatches a
 | Layer | v4 coordinate | Ownership |
 | --- | --- | --- |
 | Storage and execution | `siphon v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` from `ssh://git@github.com/devxiyang/siphon.git` | PackStore, canonical watermarks, `TargetProfile` cost models, durable turns, leases, E2EE coordination, scheduler, SY v2 sync, Hub and RE v3 managed sandbox |
-| UI and platform | `octara* 0.3.0` from `crates.io` | Reactive UI, layout, text, GPU-driven `GpuScene`, native drawing, Inspect and platform modules |
+| UI and platform | `octara* 0.4.0` from `crates.io` | Reactive UI, layout, text, GPU-driven `GpuScene`, native drawing, Inspect and platform modules |
 | Cryptographic contracts | `octoii-e2ee 0.0.1` on crates.io | Device identity, rosters, signed requests and approval envelopes |
 | External capability surfaces | `octoii-durable 0.0.1` on crates.io | Contract, object and server components for authorized HTTP, SSE and MCP projection |
 | Peer transport | `octoii-tunnel 0.0.2` on crates.io | Key-addressed QUIC and direct, ICE and relay paths. Enable `e2ee` where roster admission is needed. |
@@ -64,15 +64,13 @@ The host selects interceptors by configuration.
 - `octoii-daemon` owns the desktop writer, UDS, peer endpoints, workspace and PTY services, and webhooks. Work continues when the UI closes. Opt-in HTTP/SSE/MCP projections may use `siphon-octoii-bridge` against the same authenticated scopes and cursors.
 - `octoii-client` owns `RuntimeHandle`, `RuntimeOp`, `RuntimeReply`, `RuntimeEvent`, local transport and direct `TokioPackReader` projections. Mobile embeds the same runtime contract.
 
-The shared UI has a four-crate DAG. Arrows point to a dependency.
+The authored UI depends on the typed client contract.
 
 ```text
-octoii-ui ──────────► octoii-ui-core ──► octoii-client / octoii-core
-    ├─► octoii-ui-views    ─────┘
-    └─► octoii-ui-settings ────┘
+octoii-ui ──► octoii-client
 ```
 
-The four UI packages separate composition, workspace views, settings and shared UI state. AppKit, UIKit and OS modules stay at host entry points.
+`octoii-ui` composes the Workbench, Stage, and host-supplied SecuritySurface. Native host entry points own AppKit, UIKit, OS modules, and the display connection. The resident daemon owns writes. See [Octara Display Server](rfcs/0004-octara-display-server.md).
 
 The daemon's optional `harnesses` feature consumes the five open-source `octoii-harness-*` crates at `0.0.2` from crates.io. ACP executables and plugins use only [stable ACP v1](https://github.com/agentclientprotocol/agent-client-protocol/) over stdio. Desktop and development hosts opt in. iOS, `preset-cloud-node` and `preset-edge-hub` default off and omit the adapter and subprocess code. `DriverKind`, `DriverBinding` and `HarnessInstanceDescriptor` remain pure data in `octoii-core`. Authorized iOS and keyed cloud clients can inspect, approve and request remote execution from a feature-enabled host over `octoii/exec/v1`. Blind Hubs retain ciphertext-only authority. See [Harness architecture](HARNESS.md).
 
@@ -202,10 +200,7 @@ Prefer `octara::declarative::ScenePacket` (`octara.scene/1`) for Agent and L0/L1
 
 Desktop and mobile derive attention from progress and durable decisions. **Running** covers active or unsettled work. **Needs You** takes precedence for blocking approvals, credentials, questions and pauses requiring a user decision through `SecuritySurface`. **Settled** means the turn and its tracked follow-ups have settled.
 
-- **L0 typed styles**. Delete `tw!()` and redundant wrappers in `octoii-ui-core/src/design/`. Prefer short typed `Styled` methods and static `CompiledStyle` references for reusable styles. On the 64-bit target a static reference occupies eight bytes. Layout, visual and text styles use their independent `LayoutStyleId`, `VisualStyleId` and `TextStyleId` pools.
-- **Themes**. Start with Octara's System, Light, and Dark appearance, native font preferences, and independently resolved reduced motion. Use `Radius::Concentric` for nested chrome. The [Rex interface design](UI_DESIGN.md) owns the visual and interaction contracts.
-- **Materials**. Use one opaque native `Background` canvas for the workbench. Hairlines separate its regions. Resolve transient Kit overlays to matte elevated colors. Code and change highlights use local semantic contrast.
-- **L1–L3 components**. Mark static skeletons with `#[ui]` and structure fixed children as tuples where helpful. Use Octara's eligible static subtree promotion. Compose Fluent `octara-kit` builders with `Styled` and `IntoView` for navigation, data views, settings, command palette and overlays. Use `Sortable<K>`, `Swipeable` and `Resizable` for the matching interactions and retain keyboard and accessibility semantics. Keep product-specific components, such as thread rows and the approval dock, in Octoii.
+- **Styles and controls**. Author views with Octara 0.4 typed styles, system appearance, semantic tokens, and Octara Kit controls. Native typography, accessibility, and reduced-motion settings flow through the host and framework.
 - **Borrowed SPI**. Adapt immutable revisioned source chunks to `ExternalTextSource` for long diff, file preview and terminal content. Supply the application-owned row and column index through `ExternalExtentSource` where applicable. Provide stable UTF-8 boundaries and monotone finite offsets for a frame. Read visible ranges without cloning a second full document or extent index.
 - **`SecuritySurface`**. The host owns and composes approval cards, credential entry and trust indicators in an exclusive presentation layer. Content, theme patches and extensions cannot restyle, replace or draw over it. The host supplies accessibility and authentication. Ordinary chrome follows the active native appearance.
 
@@ -261,7 +256,7 @@ Compare M3.5 Apple M4 Release `FrameTelemetry` to `4dd23be` and M3 `0.1.4`. Matc
 
 In M5, standalone `octoii-pty` parses the [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status). Map wire `working` to Running, `blocked` to Needs You, and `idle`, `done` (finished) and `error` (failed) to Settled with distinct outcomes. Honor `clear` by removing the record. Treat reports as process status, without granting approval or changing durable execution authority.
 
-### M4B workbench acceptance
+### Historical M4B workbench acceptance
 
 Follow the [UI design](UI_DESIGN.md) for workbench layout, attention and interaction semantics.
 

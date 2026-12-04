@@ -1,0 +1,574 @@
+//! Capture a controlled Artifact's painted subtree from a single presented frame.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use octara::{
+    App,
+    model::{geometry::Rect, identity::FrameStamp},
+    runtime::WindowId,
+    tree::NodeId,
+};
+use octara_pipeline::{DrawRole, NativeEngine, ObservedFrame, SampleError, SampledFrame};
+use octara_render::frame::{
+    CLIP_ROOT, ClipNode, CurveDraw, DrawItem, DrawPayload, FrameView, FrameWriter, NO_PARAM,
+    PassOp, RamFrame, RamFrameWriter,
+    assets::{
+        AssetError, AssetResolver, CpuAssetResolver, CurveBinding, CurveChunk, FontInstanceKey,
+        FrameAssets, GlyphBinding, GlyphRequest, ImageBindingSource,
+    },
+};
+use octara_render_metal::{GpuContext, MetalFrameSession};
+use octoii_client::ui_os::{DisplayReply, PaneRef, UiError};
+
+const MAX_SIDE: f32 = 4096.0;
+const MAX_PIXELS: f32 = 8_000_000.0;
+const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) struct Frame {
+    pane: PaneRef,
+    frame: RamFrame,
+    assets: FrameAssets,
+}
+
+impl Frame {
+    pub(super) fn render(self) -> Result<DisplayReply, UiError> {
+        let context = GpuContext::system_default_frame()
+            .map_err(|_| capture_unavailable("Metal context is unavailable"))?;
+        let mut renderer = MetalFrameSession::new(context)
+            .map_err(|_| capture_unavailable("Metal offscreen session is unavailable"))?;
+        let picture = renderer
+            .capture(self.frame.view(), &self.assets)
+            .map_err(|_| capture_unavailable("Metal readback did not complete"))?;
+        let (width, height) = (picture.width(), picture.height());
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            let mut writer = encoder.write_header().map_err(unavailable)?;
+            writer
+                .write_image_data(picture.rgba())
+                .map_err(unavailable)?;
+            writer.finish().map_err(unavailable)?;
+        }
+        if png.len() > MAX_PNG_BYTES {
+            return Err(capture_unavailable(
+                "PNG exceeds the capture response bound",
+            ));
+        }
+        Ok(DisplayReply::Capture {
+            pane: self.pane,
+            width,
+            height,
+            png,
+        })
+    }
+}
+
+pub(super) fn freeze(
+    display: &octoii_ui::stage::DisplayMount,
+    app: &mut App,
+    window: WindowId,
+    stamp: Option<FrameStamp>,
+    pane: &PaneRef,
+) -> Result<Option<Frame>, UiError> {
+    if octoii_ui::workbench::security_active(display, app, window).map_err(unavailable)? {
+        return Err(capture_unavailable("security surface is active"));
+    }
+    let node = octoii_ui::stage::capture_pane(display, app, window, pane).inspect_err(|error| {
+        if matches!(error, UiError::CaptureUnavailable) {
+            trace("controlled pane is not available in the window tree");
+        }
+    })?;
+    let now = app.runtime().now();
+    app.runtime_mut()
+        .with_host_engine_mut::<NativeEngine, _>(window, |tree, engine| {
+            let Some(latest) = engine.latest() else {
+                return Ok(None);
+            };
+            // A passive command can commit a new Stage revision before it is presented. Capture
+            // the committed scene in that case, without an AppKit activation or a display grab.
+            let sampled_at = stamp
+                .filter(|stamp| {
+                    latest.tree == stamp.tree
+                        && latest.number == stamp.native_rev
+                        && latest.epoch == stamp.epoch
+                })
+                .map_or(now, |stamp| stamp.sample.sampled_at);
+            let sample = match engine.sample_capture(tree, latest.viewport, sampled_at) {
+                Ok(sample) => sample,
+                Err(
+                    SampleError::Uncommitted
+                    | SampleError::StaleProjection
+                    | SampleError::StaleViewport,
+                ) => return Ok(None),
+                Err(SampleError::InvalidViewport) => {
+                    return Err(capture_unavailable("invalid sampled viewport"));
+                }
+            };
+            let bounds = sample
+                .visual_bounds(node)
+                .ok_or_else(|| capture_unavailable("pane has no sampled bounds"))?;
+            let viewport = Rect::new(
+                0.,
+                0.,
+                sample.viewport.size.width,
+                sample.viewport.size.height,
+            );
+            let crop = Crop::new(bounds.intersect(&viewport), sample.viewport.scale)?;
+            let nodes: HashSet<NodeId> = tree.subtree(node).collect();
+            if nodes.iter().any(|&node| tree.native(node).is_some()) {
+                return Err(capture_unavailable("pane contains a native surface"));
+            }
+            let observed = observe_outlines(&sample)?;
+            let (frame, assets) = compose(&observed, &nodes, crop)?;
+            Ok(Some(Frame {
+                pane: pane.clone(),
+                frame,
+                assets,
+            }))
+        })
+        .ok_or_else(|| capture_unavailable("native render engine is unavailable"))?
+}
+
+fn observe_outlines(sample: &SampledFrame<'_>) -> Result<ObservedFrame, UiError> {
+    let mut writer = RamFrameWriter::new(sample.viewport_px(), sample.viewport.scale);
+    let mut assets = OutlineAssets::default();
+    let mut draws = Vec::new();
+    sample
+        .emit_observed(&mut writer, &mut assets, &mut |draw| draws.push(draw))
+        .map_err(|_| capture_unavailable("could not observe the sampled frame"))?;
+    Ok(ObservedFrame {
+        frame: writer.finish().map_err(unavailable)?,
+        assets: assets.0.finish(),
+        draws,
+    })
+}
+
+// Ask Octara to use independent outlines instead of a window-wide hinted glyph atlas.
+#[derive(Default)]
+struct OutlineAssets(CpuAssetResolver);
+
+impl AssetResolver for OutlineAssets {
+    fn resolve_glyph(
+        &mut self,
+        font: &FontInstanceKey,
+        request: GlyphRequest,
+    ) -> Result<GlyphBinding, AssetError> {
+        self.0.resolve_glyph(
+            font,
+            GlyphRequest {
+                pixel: None,
+                resident_phase_position: None,
+                ..request
+            },
+        )
+    }
+
+    fn resolve_image(&mut self, image: &ImageBindingSource) -> Result<Option<u32>, AssetError> {
+        match image {
+            ImageBindingSource::Pixels(_) => self.0.resolve_image(image),
+            ImageBindingSource::External(_) => Ok(None),
+        }
+    }
+
+    fn resolve_curve(&mut self, chunk: Arc<CurveChunk>) -> Result<CurveBinding, AssetError> {
+        self.0.resolve_curve(chunk)
+    }
+}
+
+struct Crop {
+    origin: [f32; 2],
+    pixels: [f32; 2],
+    scale: f32,
+}
+
+impl Crop {
+    fn new(bounds: Rect, scale: f32) -> Result<Self, UiError> {
+        let start = [(bounds.x * scale).floor(), (bounds.y * scale).floor()];
+        let end = [
+            (bounds.right() * scale).ceil(),
+            (bounds.bottom() * scale).ceil(),
+        ];
+        let pixels = [end[0] - start[0], end[1] - start[1]];
+        if !scale.is_finite()
+            || scale <= 0.
+            || bounds.is_empty()
+            || pixels
+                .into_iter()
+                .any(|extent| !extent.is_finite() || extent < 1. || extent > MAX_SIDE)
+            || pixels[0] * pixels[1] > MAX_PIXELS
+        {
+            return Err(capture_unavailable(
+                "pane extent is empty or exceeds the capture bound",
+            ));
+        }
+        Ok(Self {
+            origin: [start[0] / scale, start[1] / scale],
+            pixels,
+            scale,
+        })
+    }
+}
+
+fn compose(
+    observed: &ObservedFrame,
+    nodes: &HashSet<NodeId>,
+    crop: Crop,
+) -> Result<(RamFrame, FrameAssets), UiError> {
+    let source = observed.view();
+    if observed.draws.len() != source.streams.draws.len() {
+        return Err(capture_unavailable(
+            "draw provenance does not cover the sampled frame",
+        ));
+    }
+    let mut painter = Painter {
+        source,
+        source_assets: &observed.assets,
+        target: RamFrameWriter::new(crop.pixels, crop.scale),
+        target_assets: CpuAssetResolver::default(),
+        transforms: HashMap::new(),
+        clips: HashMap::new(),
+        crop,
+    };
+    let mut group_depth = 0usize;
+    let mut drawn = 0;
+    for pass in source.streams.pass_ops {
+        match pass {
+            PassOp::BeginGroup { .. } => group_depth += 1,
+            PassOp::EndGroup => {
+                group_depth = group_depth
+                    .checked_sub(1)
+                    .ok_or(UiError::CaptureUnavailable)?
+            }
+            PassOp::DrawSpan(span) => {
+                for index in span.clone() {
+                    let draw = observed
+                        .draws
+                        .get(index as usize)
+                        .ok_or(UiError::CaptureUnavailable)?;
+                    if draw.index != index
+                        || source.streams.draws.get(index as usize) != Some(&draw.item)
+                    {
+                        return Err(UiError::CaptureUnavailable);
+                    }
+                    if draw.node.is_some_and(|node| nodes.contains(&node)) {
+                        if group_depth != 0 {
+                            return Err(capture_unavailable(
+                                "pane draw depends on group compositing",
+                            ));
+                        }
+                        painter.draw(draw.item, draw.role)?;
+                        drawn += 1;
+                    }
+                }
+            }
+            // Stage admits only plain authored draws. No backdrop or custom passes enter the export.
+            PassOp::BackdropBlur { .. } | PassOp::CustomPass { .. } => {}
+        }
+    }
+    if group_depth != 0 || drawn == 0 {
+        return Err(capture_unavailable("no complete pane draw span was found"));
+    }
+    painter
+        .target
+        .push_pass_op(PassOp::DrawSpan(0..drawn))
+        .map_err(unavailable)?;
+    let frame = painter.target.finish().map_err(unavailable)?;
+    frame.view().validate().map_err(unavailable)?;
+    Ok((frame, painter.target_assets.finish()))
+}
+
+struct Painter<'a> {
+    source: FrameView<'a>,
+    source_assets: &'a FrameAssets,
+    target: RamFrameWriter,
+    target_assets: CpuAssetResolver,
+    transforms: HashMap<u32, u32>,
+    clips: HashMap<u32, u32>,
+    crop: Crop,
+}
+
+impl Painter<'_> {
+    fn draw(&mut self, item: DrawItem, role: DrawRole) -> Result<(), UiError> {
+        let payload = match (item.decoded_payload(), role) {
+            (
+                Some(DrawPayload::Quad(quad)),
+                DrawRole::Background | DrawRole::Quad | DrawRole::Outline | DrawRole::Scrollbar(_),
+            ) if quad.param_offset == NO_PARAM && quad.flags == 0 && quad.blur_sigma == 0. => {
+                DrawPayload::Quad(quad)
+            }
+            (Some(DrawPayload::Curve(curve)), DrawRole::Glyph { .. }) => {
+                let chunk = self
+                    .source_assets
+                    .curve(curve.curve_space_id)
+                    .cloned()
+                    .ok_or(UiError::CaptureUnavailable)?;
+                let remapped = self
+                    .target_assets
+                    .resolve_curve(chunk)
+                    .map_err(unavailable)?;
+                DrawPayload::Curve(CurveDraw {
+                    curve_space_id: remapped.space_id,
+                    ..curve
+                })
+            }
+            (Some(DrawPayload::Image(image)), DrawRole::Glyph { .. })
+                if image.param_offset == NO_PARAM =>
+            {
+                let binding = self
+                    .source_assets
+                    .image(image.texture_slot)
+                    .filter(|image| matches!(image, ImageBindingSource::Pixels(_)))
+                    .ok_or(UiError::CaptureUnavailable)?;
+                let slot = self
+                    .target_assets
+                    .resolve_image(binding)
+                    .map_err(unavailable)?
+                    .ok_or(UiError::CaptureUnavailable)?;
+                DrawPayload::Image(octara_render::frame::ImageDraw {
+                    texture_slot: slot,
+                    ..image
+                })
+            }
+            _ => {
+                let reason = match role {
+                    DrawRole::Background | DrawRole::Quad => {
+                        "pane shape uses an unsupported paint operation"
+                    }
+                    DrawRole::Glyph { .. } => "pane glyph uses an unsupported binding",
+                    DrawRole::Outline | DrawRole::Scrollbar(_) => {
+                        "pane outline uses an unsupported effect"
+                    }
+                    DrawRole::Gradient | DrawRole::Shadow => {
+                        "pane draw depends on a paint parameter table"
+                    }
+                    DrawRole::Image | DrawRole::Cutout => {
+                        "pane draw references a native or unrelated texture"
+                    }
+                };
+                return Err(capture_unavailable(reason));
+            }
+        };
+        let transform = self.transform(item.transform_id)?;
+        let clip = self.clip(item.clip_chain_id)?;
+        self.target
+            .push_draw(DrawItem::new(
+                item.bounds,
+                clip,
+                transform,
+                item.color,
+                payload,
+            ))
+            .map_err(unavailable)?;
+        Ok(())
+    }
+
+    fn transform(&mut self, index: u32) -> Result<u32, UiError> {
+        if let Some(&id) = self.transforms.get(&index) {
+            return Ok(id);
+        }
+        let mut value = *self
+            .source
+            .streams
+            .transforms
+            .get(index as usize)
+            .ok_or(UiError::CaptureUnavailable)?;
+        value.m[4] -= self.crop.origin[0];
+        value.m[5] -= self.crop.origin[1];
+        let id = self.target.push_transform(value).map_err(unavailable)?;
+        self.transforms.insert(index, id);
+        Ok(id)
+    }
+
+    fn clip(&mut self, index: u32) -> Result<u32, UiError> {
+        let mut current = index;
+        let mut ancestry = Vec::new();
+        while current != CLIP_ROOT && !self.clips.contains_key(&current) {
+            let value = *self
+                .source
+                .streams
+                .clip_nodes
+                .get(current as usize)
+                .ok_or(UiError::CaptureUnavailable)?;
+            if value.parent_id != CLIP_ROOT && value.parent_id >= current {
+                return Err(UiError::CaptureUnavailable);
+            }
+            ancestry.push((current, value));
+            current = value.parent_id;
+        }
+        let mut parent = self.clips.get(&current).copied().unwrap_or(CLIP_ROOT);
+        for (index, value) in ancestry.into_iter().rev() {
+            let shape = *self
+                .source
+                .streams
+                .clip_shapes
+                .get(value.shape_id as usize)
+                .ok_or(UiError::CaptureUnavailable)?;
+            let shape = self.target.push_clip_shape(shape).map_err(unavailable)?;
+            let transform = self.transform(value.transform_id)?;
+            parent = self
+                .target
+                .push_clip_node(ClipNode {
+                    parent_id: parent,
+                    shape_id: shape,
+                    transform_id: transform,
+                    flags: value.flags,
+                })
+                .map_err(unavailable)?;
+            self.clips.insert(index, parent);
+        }
+        Ok(parent)
+    }
+}
+
+fn trace(reason: &str) {
+    if cfg!(debug_assertions) {
+        eprintln!("octoii-desktop: Stage capture: {reason}");
+    }
+}
+
+fn capture_unavailable(reason: &str) -> UiError {
+    trace(reason);
+    UiError::CaptureUnavailable
+}
+
+fn unavailable(_: impl std::fmt::Display) -> UiError {
+    UiError::CaptureUnavailable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octara_pipeline::DrawObservation;
+    use octara_render::frame::{QuadDraw, Transform2D, pack_half4};
+
+    fn observed(group: bool) -> (ObservedFrame, NodeId, Crop) {
+        let selected = NodeId::new(1, 1).unwrap();
+        let unrelated = NodeId::new(2, 1).unwrap();
+        let mut writer = RamFrameWriter::new([50., 50.], 1.);
+        let transform = writer.push_transform(Transform2D::IDENTITY).unwrap();
+        let bounds = [10., 10., 30., 25.];
+        let mut draws = Vec::new();
+        for (node, color) in [
+            (selected, pack_half4([0., 1., 0., 1.])),
+            (unrelated, pack_half4([1., 0., 0., 1.])),
+        ] {
+            let item = DrawItem::new(
+                bounds,
+                CLIP_ROOT,
+                transform,
+                color,
+                DrawPayload::Quad(QuadDraw::default()),
+            );
+            draws.push(DrawObservation {
+                index: writer.push_draw(item).unwrap(),
+                node: Some(node),
+                role: DrawRole::Quad,
+                item,
+                transform: Transform2D::IDENTITY.m,
+                clip_bounds: Rect::new(0., 0., 50., 50.),
+                node_opacity: 1.,
+            });
+        }
+        if group {
+            writer
+                .push_pass_op(PassOp::BeginGroup {
+                    rect: bounds,
+                    opacity: 0.5,
+                    clip_chain_id: CLIP_ROOT,
+                    target_format: 0,
+                    flags: 0,
+                })
+                .unwrap();
+        }
+        writer.push_pass_op(PassOp::DrawSpan(0..2)).unwrap();
+        if group {
+            writer.push_pass_op(PassOp::EndGroup).unwrap();
+        }
+        let source = ObservedFrame {
+            frame: writer.finish().unwrap(),
+            assets: FrameAssets::default(),
+            draws,
+        };
+        (
+            source,
+            selected,
+            Crop::new(Rect::new(10., 10., 20., 15.), 1.).unwrap(),
+        )
+    }
+
+    #[test]
+    fn metal_recomposes_only_authorized_pane_draws() {
+        let (source, selected, crop) = observed(false);
+        let (result, assets) = compose(&source, &HashSet::from([selected]), crop).unwrap();
+        let view = result.view();
+        assert_eq!(view.header.viewport_px, [20., 15.]);
+        assert_eq!(view.streams.draws.len(), 1);
+        let mut renderer =
+            MetalFrameSession::new(GpuContext::system_default_frame().unwrap()).unwrap();
+        let picture = renderer.capture(view, &assets).unwrap();
+        assert_eq!((picture.width(), picture.height()), (20, 15));
+        let center = (7 * 20 + 10) * 4;
+        assert_eq!(&picture.rgba()[center..center + 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn capture_rejects_selected_draws_depended_on_group_compositing() {
+        let (source, selected, crop) = observed(true);
+        assert!(matches!(
+            compose(&source, &HashSet::from([selected]), crop),
+            Err(UiError::CaptureUnavailable)
+        ));
+    }
+
+    #[test]
+    fn captures_a_committed_stage_before_any_presentation() {
+        use octara_inspect::HeadlessDriver;
+        use octoii_client::ui_os::{ControlledArtifact, DisplayCommand};
+        use octoii_ui::stage::{DisplayMount, display_command};
+
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(octoii_ui::app_with_display(display.clone()))
+            .unwrap()[0];
+        let artifact: ControlledArtifact = serde_json::from_value(serde_json::json!({
+            "pane": {
+                "artifact_id": "report",
+                "session_id": vec![1;16],
+                "owner": {"proc_id": vec![2;16], "instance_gen": 8},
+                "source_cursor": {"volume": vec![1;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![1;32]},
+            },
+            "title": "Process report",
+            "text": "Report from the committed Stage",
+        })).unwrap();
+        let pane = artifact.pane.clone();
+        let (_, focus) = display_command(
+            &display,
+            driver.app_mut(),
+            window,
+            DisplayCommand::Open {
+                artifact,
+                focus: false,
+            },
+        )
+        .unwrap();
+        assert!(!focus);
+        let frame = freeze(&display, driver.app_mut(), window, None, &pane)
+            .unwrap()
+            .unwrap();
+        let DisplayReply::Capture {
+            width, height, png, ..
+        } = frame.render().unwrap()
+        else {
+            panic!("missing PNG capture")
+        };
+        assert!(width > 0 && height > 0);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}

@@ -3,7 +3,8 @@
 - **状态**：Proposed（面向 Slice 1 / Slice 4 实施基线；不改动当前 v4 代码）
 - **日期**：2026-12-04
 - **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
-- **关联文档**：[UI_DESIGN.md](../UI_DESIGN.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md)
+- **原生渲染基线**：Octara `0.4.x`
+- **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md)
 
 ---
 
@@ -27,7 +28,7 @@
   5. **真交互 VT 终端窗格**（基于 `octoii-term`，与外部终端共享同一活进程）
   6. **宿主独占 `SecuritySurface`**（Touch ID / Face ID 生物审批与 `Redacted<T>` 凭证录入）
 
-视觉美学、零分割线 Glass 层次、四条对齐轴与渲染预算严格沿用 [UI_DESIGN.md](../UI_DESIGN.md)。
+原生 Workbench 与 Stage 使用 Octara 0.4 的系统主题、语义 Token、内置控件及其无障碍和动效设置。`octoii-ui` 组合只读客户端投影与本机显示状态，平台服务和 SecuritySurface 由宿主拥有。
 
 ---
 
@@ -98,7 +99,7 @@
 
 ## 5. Slice 4：Octara 内置真交互 VT 终端窗格（基于 `octoii-term`）
 
-升级现有只读去 ANSI 的 [terminal.rs](../../crates/octoii-ui-views/src/views/terminal.rs)，使单窗口内同样拥有完整终端体验：
+在原生 Workbench 中加入可交互的终端窗格：
 
 1. **共享同一套受鉴权 `octoii-term` 底座**：GUI 终端窗格作为 `octoii-term` 的普通受控 `Viewer`，与外部 Ghostty 的 `octoii proc attach` 共享同一个 `octoii-term-holder` 进程，遵循完整的 `Observer`/`Controller` 与 `(attachment_gen, owner_epoch)` 写入校验。
 2. **零拷贝 GPU 渲染**：消费 `octoii-term` 的 Rex 三层接入（首屏快照 + 经 OSC 52 过滤的实时字节流 + 后台 scrollback 分页），经 Octara `ExternalTextSource` / `ExternalExtentSource` 零拷贝送入 Metal 渲染，各窗格独立保有滚动位置与文本选区。
@@ -110,7 +111,7 @@
 
 ## 6. iOS 移动控制塔协同
 
-延续 [UI_DESIGN.md §8](../UI_DESIGN.md) 的两级原生导航栈，全面适配 `Workspace → Session → Proc` 与 `Inbox` 离线协议：
+采用两级原生导航，通过只读客户端适配 `Workspace → Session → Proc` 与 `Inbox` 离线协议：
 - **根目录**：顶部动态 **`Blocked`** 分组（审批、提问、OSC 7501 `blocked`、配额触顶/预算到达），下方为按 Workspace 分组的 `Session` 卡片（单进程隐式折叠，多进程显示活跃角标）+ 底部快捷派活条（展示非热路径 `QuotaTracker` 观测状态，不依赖跨设备配额强一致）。
 - **详情页**：底部单手拇指栏在当前 `Session` 的各 `Proc`（`Acp`/`Direct`/`Builtin` 结构化流、`Pty` 停稳快照/在线实时终端）与 `Diff` / `Artifact` / `Files` 间切换。
 - **诚实的离线投影与签批边界**：

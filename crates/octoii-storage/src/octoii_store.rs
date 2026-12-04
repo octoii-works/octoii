@@ -310,6 +310,13 @@ impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
     pub async fn open_view(&self, volume: Volume) -> Result<S::View, StoreError> {
         self.substrate.open_view(self.volume_id(volume)).await
     }
+    pub async fn advance(
+        &self,
+        volume: Volume,
+        from: &Cursor,
+    ) -> Result<AdvanceOutcome<S::View>, StoreError> {
+        self.substrate.advance(self.volume_id(volume), from).await
+    }
 }
 
 impl<S: VolumeWriter> OctoiiStore<S, DaemonWriter> {

@@ -6,6 +6,8 @@ mod pty;
 mod runtime;
 mod store;
 mod terminal;
+mod ui;
+mod ui_output;
 
 use std::{io, rc::Rc, time::Duration};
 
@@ -37,25 +39,48 @@ const MAX_CONNECTIONS: usize = 128;
 pub(crate) struct ProcServer {
     listener: LocalListener,
     runtime: Rc<Runtime>,
+    ui: ui::UiServer,
 }
 
 impl ProcServer {
     pub(crate) async fn open(profile: &LocalProfile) -> crate::Result<Self> {
-        let socket = profile.directory().canonicalize()?.join(SOCKET_NAME);
+        let directory = profile.directory().canonicalize()?;
+        let socket = directory.join(SOCKET_NAME);
         let listener = LocalListener::bind(socket.clone()).await?;
-        let runtime = Runtime::open(profile, socket)
-            .await
-            .map_err(service_error)?;
+        let runtime = Rc::new(
+            Runtime::open(profile, socket)
+                .await
+                .map_err(service_error)?,
+        );
+        let ui = ui::UiServer::bind(directory, runtime.clone()).await?;
         Ok(Self {
             listener,
-            runtime: Rc::new(runtime),
+            runtime,
+            ui,
         })
     }
 
-    pub(crate) async fn serve(self, mut stopping: watch::Receiver<()>) -> crate::Result<()> {
+    pub(crate) async fn serve(self, stopping: watch::Receiver<()>) -> crate::Result<()> {
+        let Self {
+            listener,
+            runtime,
+            ui,
+        } = self;
+        tokio::try_join!(
+            Self::serve_proc(listener, runtime, stopping.clone()),
+            ui.serve(stopping)
+        )?;
+        Ok(())
+    }
+
+    async fn serve_proc(
+        listener: LocalListener,
+        runtime: Rc<Runtime>,
+        mut stopping: watch::Receiver<()>,
+    ) -> crate::Result<()> {
         let mut clients = JoinSet::new();
         let (close, closing) = watch::channel(());
-        let runtime = self.runtime.clone();
+        let maintenance_runtime = runtime.clone();
         let mut tick_closing = closing.clone();
         let worker = tokio::task::spawn_local(async move {
             let mut tick = time::interval(RECONCILE_INTERVAL);
@@ -64,16 +89,16 @@ impl ProcServer {
                 tokio::select! {
                     biased;
                     _ = tick_closing.changed() => break,
-                    _ = tick.tick() => runtime.tick().await,
+                    _ = tick.tick() => maintenance_runtime.tick().await,
                 }
             }
         });
         let result = loop {
             tokio::select! {
                 _ = stopping.changed() => break Ok(()),
-                stream = self.listener.accept() => match stream {
+                stream = listener.accept() => match stream {
                     Ok(stream) if clients.len() < MAX_CONNECTIONS => {
-                        clients.spawn_local(connection(stream, self.runtime.clone(), closing.clone()));
+                        clients.spawn_local(connection(stream, runtime.clone(), closing.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => break Err(error),
@@ -82,7 +107,7 @@ impl ProcServer {
             }
         };
         drop(close);
-        drop(self);
+        drop(listener);
         while let Some(joined) = clients.join_next().await {
             log_connection(joined);
         }
