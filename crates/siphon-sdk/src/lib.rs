@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 const ABI_VERSION: u32 = 1;
 const SIGNED_HEAD: u64 = 1;
 const REF_WATCH: u64 = 2;
+const HEAD_VIEW: u64 = 4;
+const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW;
 const OK: u32 = 0;
 const WATCH_CLOSED: u32 = 4;
 const RESYNC_REQUIRED: u32 = 5;
@@ -40,6 +42,8 @@ type Close = unsafe extern "C" fn(*const c_void, Option<Callback>, *mut c_void) 
 type WatchClose = unsafe extern "C" fn(*const c_void, u64) -> u32;
 type Data = unsafe extern "C" fn(*const c_void, *mut usize) -> *const u8;
 type Free = unsafe extern "C" fn(*mut c_void);
+type OpenView = unsafe extern "C" fn(*const c_void, *const [u8; 16], *mut *mut c_void) -> u32;
+type ReadView = unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> u32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -76,6 +80,9 @@ struct Abi {
     engine_free: Free,
     bytes_data: Data,
     bytes_free: Free,
+    view_open: OpenView,
+    view_read: ReadView,
+    view_free: Free,
     _library: Library,
     _directory: tempfile::TempDir,
 }
@@ -118,7 +125,7 @@ impl NativeSiphon {
             }
             let capabilities: unsafe extern "C" fn() -> u64 =
                 *library.get(b"siphon_capabilities")?;
-            if capabilities() & (SIGNED_HEAD | REF_WATCH) != SIGNED_HEAD | REF_WATCH {
+            if capabilities() & REQUIRED_CAPABILITIES != REQUIRED_CAPABILITIES {
                 return Err(Error::MissingCapabilities);
             }
             Ok(Self(Arc::new(Abi {
@@ -130,6 +137,9 @@ impl NativeSiphon {
                 engine_free: *library.get(b"siphon_engine_free")?,
                 bytes_data: *library.get(b"siphon_bytes_data")?,
                 bytes_free: *library.get(b"siphon_bytes_free")?,
+                view_open: *library.get(b"siphon_head_view_open")?,
+                view_read: *library.get(b"siphon_head_view_read")?,
+                view_free: *library.get(b"siphon_head_view_free")?,
                 _library: library,
                 _directory: directory,
             })))
@@ -157,6 +167,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn head_view(&self, scope: [u8; 16]) -> Result<HeadView, Error> {
+        let mut handle = ptr::null_mut();
+        // SAFETY: The engine, scope and writable pointer live for the call.
+        let status = unsafe { (self.abi.view_open)(self.handle.as_ptr(), &scope, &mut handle) };
+        if status != OK {
+            return Err(Error::Status(status));
+        }
+        Ok(HeadView {
+            handle: NonNull::new(handle).ok_or(Error::Disconnected)?,
+            abi: self.abi.clone(),
+        })
+    }
+
     /// The request is submitted synchronously. Dropping the returned future
     /// drops its receiver; a late callback releases any native result.
     pub fn head(
@@ -235,6 +258,31 @@ impl Drop for Engine {
         // SAFETY: Engine exclusively owns the handle. Native work and results
         // retain their own resources and library references.
         unsafe { (self.abi.engine_free)(self.handle.as_ptr()) };
+    }
+}
+
+/// Owned read snapshot. It can be dropped after engine quiescence.
+pub struct HeadView {
+    handle: NonNull<c_void>,
+    abi: Arc<Abi>,
+}
+
+impl HeadView {
+    pub fn head(&self) -> Result<Option<OwnedBytes>, Error> {
+        let mut bytes = ptr::null_mut();
+        // SAFETY: This object owns the native view until the call returns.
+        let status = unsafe { (self.abi.view_read)(self.handle.as_ptr(), &mut bytes) };
+        if status != OK {
+            return Err(Error::Status(status));
+        }
+        Ok(NativeBytes::take(bytes, self.abi.clone()).map(OwnedBytes))
+    }
+}
+
+impl Drop for HeadView {
+    fn drop(&mut self) {
+        // SAFETY: This object uniquely owns the native view.
+        unsafe { (self.abi.view_free)(self.handle.as_ptr()) };
     }
 }
 
@@ -414,10 +462,14 @@ mod tests {
         drop(native);
         let scope = [46; 16];
         let mut watch = engine.watch(scope).unwrap();
+        let view = engine.head_view(scope).unwrap();
         drop(engine.head(scope).unwrap());
         assert!(engine.head(scope).unwrap().await.unwrap().is_none());
         engine.close().unwrap().await.unwrap();
         assert!(watch.next().await.is_none());
         assert!(matches!(engine.head(scope), Err(Error::Status(2))));
+        drop(watch);
+        drop(engine);
+        assert!(matches!(view.head(), Err(Error::Status(2))));
     }
 }
