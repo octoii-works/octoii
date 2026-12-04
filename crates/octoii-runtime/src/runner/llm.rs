@@ -54,6 +54,7 @@ impl BuiltinModel {
         profile: &LocalProfile,
         system: String,
         messages: Vec<LlmMessage>,
+        tools: Vec<octoii_core::declarations::ToolDeclaration>,
         live: &octoii_core::stream::LiveEventBus,
     ) -> Result<octoii_core::llm::LlmResponse> {
         let response = self
@@ -65,7 +66,7 @@ impl BuiltinModel {
                     reasoning: self.0.reasoning,
                     system,
                     messages,
-                    tools: Vec::new(),
+                    tools,
                     max_output_tokens: 4096,
                 },
                 live,

@@ -22,6 +22,7 @@ use {
 use super::{
     builtin::BuiltinSession,
     pty,
+    runtime::tool_gateway::ToolGateway,
     store::{PendingDispatch, host_error},
 };
 use octoii_client::proc_os::ProcRpcError;
@@ -137,9 +138,10 @@ impl Session {
         dispatch: DispatchId,
         prompt: String,
         previous: Option<String>,
+        tools: ToolGateway,
     ) -> FinishedTranscript {
         match self {
-            Self::Builtin(session) => session.run(id, dispatch, prompt, previous).await,
+            Self::Builtin(session) => session.run(id, dispatch, prompt, previous, &tools).await,
             #[cfg(feature = "harnesses")]
             Self::Acp(session) => {
                 session
@@ -188,16 +190,19 @@ pub(super) fn start_run(
     dispatch: DispatchId,
     prompt: String,
     previous: Option<String>,
+    tools: ToolGateway,
 ) -> Task<(Session, Option<FinishedTranscript>)> {
     let run = RunId(hex::encode(dispatch.0));
     Task(tokio::task::spawn_local(async move {
         // A failed dispatch or disconnected peer says nothing about whether
         // external effects happened. Do not reuse that session automatically.
-        let result =
-            tokio::time::timeout(RUN_TIMEOUT, session.run(run, dispatch, prompt, previous))
-                .await
-                .ok()
-                .filter(|run| fits_cold_log(&run.items));
+        let result = tokio::time::timeout(
+            RUN_TIMEOUT,
+            session.run(run, dispatch, prompt, previous, tools),
+        )
+        .await
+        .ok()
+        .filter(|run| fits_cold_log(&run.items));
         (session, result)
     }))
 }
@@ -219,6 +224,7 @@ pub(super) fn start(
     mut request: SpawnRequest,
     workspace: WorkspaceRegistration,
     admission: DriverAdmission,
+    #[cfg(feature = "harnesses")] mcp: Option<octoii_harness_core::McpStdio>,
 ) -> StructuredProc {
     let input = request.initial_input.take();
     let task = Task(tokio::task::spawn_local(async move {
@@ -233,14 +239,14 @@ pub(super) fn start(
                 Ok((Session::Builtin(session), BuiltinSession::caps()))
             }
             #[cfg(feature = "harnesses")]
-            Launch::Acp => acp_stdio::open(&request, &workspace, admission)
+            Launch::Acp => acp_stdio::open(&request, &workspace, admission, mcp)
                 .await
                 .map(|(session, caps)| (Session::Acp(session), caps)),
             #[cfg(feature = "harnesses")]
             Launch::Direct(account) => {
                 let session = tokio::time::timeout(
                     SESSION_TIMEOUT,
-                    DirectSession::open(account, &workspace.root),
+                    DirectSession::open(account, &workspace.root, mcp),
                 )
                 .await
                 .map_err(host_error)??;

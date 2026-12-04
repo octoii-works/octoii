@@ -4955,6 +4955,7 @@ dependencies = [
  "octoii-harness-core",
  "octoii-harness-plugin",
  "octoii-runtime",
+ "octoii-script",
  "octoii-storage",
  "octoii-term",
  "octoii-tunnel",
@@ -7402,16 +7403,21 @@ name = "siphon-sdk"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "ed25519-dalek 2.2.0",
  "futures-channel",
  "futures-util",
  "libloading",
+ "octoii-e2ee",
  "postcard",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]

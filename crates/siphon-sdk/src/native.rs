@@ -14,7 +14,7 @@ use std::{
     path::Path,
     pin::Pin,
     ptr::{self, NonNull},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -25,12 +25,20 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
 use libloading::Library;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::volume::{BlobRef, Cursor, VolumeId};
+
+#[path = "native_writer.rs"]
+mod writer;
+pub use writer::NativeVolumeWriter;
 
 const ABI_VERSION: u32 = 1;
 const SIGNED_HEAD: u64 = 1;
 const REF_WATCH: u64 = 2;
 const HEAD_VIEW: u64 = 4;
 const READ_ONLY_HEAD: u64 = 8;
+const VOLUME_POINT_READ: u64 = 16;
 const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW;
 const OK: u32 = 0;
 const ENGINE_CLOSED: u32 = 2;
@@ -50,6 +58,96 @@ type Free = unsafe extern "C" fn(*mut c_void);
 type OpenView = unsafe extern "C" fn(*const c_void, *const [u8; 16], *mut *mut c_void) -> u32;
 type ReadView = unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> u32;
 
+#[repr(C)]
+struct VolumeReadAccessWire {
+    scope: [u8; 16],
+    authority: [u8; 32],
+    trusted_roster: [u8; 32],
+    device: [u8; 32],
+    recipient_secret: [u8; 32],
+    roster: *const u8,
+    roster_len: usize,
+    envelope: *const u8,
+    envelope_len: usize,
+    strict: u32,
+}
+
+impl Drop for VolumeReadAccessWire {
+    fn drop(&mut self) {
+        self.recipient_secret.zeroize();
+    }
+}
+
+impl From<&VolumeReadAccess<'_>> for VolumeReadAccessWire {
+    fn from(access: &VolumeReadAccess<'_>) -> Self {
+        Self {
+            scope: access.volume.0,
+            authority: access.authority,
+            trusted_roster: access.trusted_roster,
+            device: access.device,
+            recipient_secret: *access.recipient_secret,
+            roster: access.roster.as_ptr(),
+            roster_len: access.roster.len(),
+            envelope: access.envelope.as_ptr(),
+            envelope_len: access.envelope.len(),
+            strict: u32::from(access.strict),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct VolumeCursorWire {
+    volume: [u8; 16],
+    epoch: u64,
+    sequence: u64,
+    key_epoch: u32,
+    head_hash: [u8; 32],
+}
+
+type OpenVolumeView =
+    unsafe extern "C" fn(*const c_void, *const VolumeReadAccessWire, *mut *mut c_void) -> u32;
+type VolumeCursor = unsafe extern "C" fn(*const c_void, *mut VolumeCursorWire) -> u32;
+type GetVolumeValue = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const u8,
+    usize,
+    u64,
+    Option<Callback>,
+    *mut c_void,
+) -> u32;
+type GetBlob = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const writer::BlobWire,
+    u64,
+    Option<Callback>,
+    *mut c_void,
+) -> u32;
+
+#[derive(Clone, Copy)]
+struct VolumeReadApi {
+    open: OpenVolumeView,
+    cursor: VolumeCursor,
+    get: GetVolumeValue,
+    row_blobs: GetVolumeValue,
+    blob: GetBlob,
+    free: Free,
+}
+
+/// Credentials for a single enrolled volume's current epoch.
+pub struct VolumeReadAccess<'a> {
+    pub volume: VolumeId,
+    pub authority: [u8; 32],
+    pub trusted_roster: [u8; 32],
+    pub device: [u8; 32],
+    pub recipient_secret: &'a [u8; 32],
+    pub roster: &'a [u8],
+    pub envelope: &'a [u8],
+    pub strict: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -68,6 +166,8 @@ pub enum Error {
     Open,
     #[error("Siphon reported status {0}")]
     Status(u32),
+    #[error(transparent)]
+    Store(#[from] crate::StoreError),
     #[error("Siphon completion was lost")]
     Disconnected,
     #[error("the Siphon watch buffer was exceeded")]
@@ -89,6 +189,8 @@ struct Abi {
     view_open: OpenView,
     view_read: ReadView,
     view_free: Free,
+    volume_read: Option<VolumeReadApi>,
+    volume_write: Option<writer::WriteApi>,
     _library: Library,
     _directory: tempfile::TempDir,
 }
@@ -140,6 +242,19 @@ impl NativeSiphon {
             } else {
                 None
             };
+            let volume_read = if capabilities & VOLUME_POINT_READ == VOLUME_POINT_READ {
+                Some(VolumeReadApi {
+                    open: *library.get(b"siphon_read_view_open")?,
+                    cursor: *library.get(b"siphon_read_view_cursor")?,
+                    get: *library.get(b"siphon_read_view_get")?,
+                    row_blobs: *library.get(b"siphon_read_view_row_blobs")?,
+                    blob: *library.get(b"siphon_read_view_blob")?,
+                    free: *library.get(b"siphon_read_view_free")?,
+                })
+            } else {
+                None
+            };
+            let volume_write = writer::WriteApi::load(&library, capabilities)?;
             Ok(Self(Arc::new(Abi {
                 open: *library.get(b"siphon_engine_open")?,
                 open_read_only,
@@ -153,6 +268,8 @@ impl NativeSiphon {
                 view_open: *library.get(b"siphon_head_view_open")?,
                 view_read: *library.get(b"siphon_head_view_read")?,
                 view_free: *library.get(b"siphon_head_view_free")?,
+                volume_read,
+                volume_write,
                 _library: library,
                 _directory: directory,
             })))
@@ -197,6 +314,32 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn open_volume_view(
+        self: &Rc<Self>,
+        access: VolumeReadAccess<'_>,
+    ) -> Result<NativeVolumeView, Error> {
+        let api = self.abi.volume_read.ok_or(Error::MissingCapabilities)?;
+        let access = VolumeReadAccessWire::from(&access);
+        let mut handle = ptr::null_mut();
+        // SAFETY: Engine, credentials and the output pointer stay live for open.
+        let status = unsafe { (api.open)(self.handle.as_ptr(), &access, &mut handle) };
+        if status != OK {
+            return Err(Error::Status(status));
+        }
+        let handle = NonNull::new(handle).ok_or(Error::Disconnected)?;
+        let view = NativeVolumeView {
+            handle,
+            api,
+            origin: Rc::downgrade(self),
+            _abi: self.abi.clone(),
+        };
+        let cursor = view.cursor()?;
+        if cursor.volume().0 != access.scope {
+            return Err(Error::Disconnected);
+        }
+        Ok(view)
+    }
+
     pub fn head_view(&self, scope: [u8; 16]) -> Result<HeadView, Error> {
         let mut handle = ptr::null_mut();
         // SAFETY: The engine, scope and writable pointer live for the call.
@@ -288,6 +431,111 @@ impl Engine {
     }
 }
 
+/// A pinned snapshot of an authenticated volume. Drop may run after quiescence.
+pub struct NativeVolumeView {
+    handle: NonNull<c_void>,
+    api: VolumeReadApi,
+    origin: Weak<Engine>,
+    _abi: Arc<Abi>,
+}
+
+impl NativeVolumeView {
+    pub fn cursor(&self) -> Result<Cursor, Error> {
+        let mut wire = VolumeCursorWire::default();
+        // SAFETY: View and writable output survive the call.
+        let status = unsafe { (self.api.cursor)(self.handle.as_ptr(), &mut wire) };
+        if status != OK {
+            return Err(Error::Status(status));
+        }
+        Ok(Cursor::new(
+            VolumeId(wire.volume),
+            wire.epoch,
+            wire.sequence,
+            wire.key_epoch,
+            wire.head_hash,
+        ))
+    }
+
+    /// A submitted read owns a native reference to its snapshot and a copied key.
+    pub fn get(&self, key: &[u8]) -> Result<LocalFuture<Result<Option<OwnedBytes>, Error>>, Error> {
+        self.key_request(self.api.get, key)
+    }
+
+    pub fn row_blobs(&self, key: &[u8]) -> Result<LocalFuture<Result<Vec<BlobRef>, Error>>, Error> {
+        let request = self.key_request(self.api.row_blobs, key)?;
+        Ok(Box::pin(async move {
+            let bytes = request.await?.ok_or(Error::Disconnected)?;
+            let mut wire = bytes.as_slice();
+            let mut blobs = Vec::new();
+            while !wire.is_empty() {
+                blobs.push(BlobRef::new(
+                    writer::take(&mut wire).ok_or(Error::Disconnected)?,
+                    writer::take(&mut wire).ok_or(Error::Disconnected)?,
+                    u32::from_le_bytes(writer::take(&mut wire).ok_or(Error::Disconnected)?),
+                    u64::from_le_bytes(writer::take(&mut wire).ok_or(Error::Disconnected)?),
+                ));
+            }
+            Ok(blobs)
+        }))
+    }
+
+    pub fn get_blob(
+        &self,
+        reference: &BlobRef,
+    ) -> Result<LocalFuture<Result<OwnedBytes, Error>>, Error> {
+        let engine = self.origin.upgrade().ok_or(Error::Status(ENGINE_CLOSED))?;
+        let id = engine.next_id()?;
+        let receiver = engine.callbacks.register(id)?;
+        let reference = writer::BlobWire::from(reference);
+        // SAFETY: The engine and view are live, and native copies the capability before return.
+        let status = unsafe {
+            (self.api.blob)(
+                engine.handle.as_ptr(),
+                self.handle.as_ptr(),
+                &reference,
+                id,
+                Some(complete),
+                engine.callbacks.context(),
+            )
+        };
+        engine.callbacks.finish_submission(id, status)?;
+        Ok(Box::pin(async move {
+            receive(receiver).await?.ok_or(Error::Disconnected)
+        }))
+    }
+
+    fn key_request(
+        &self,
+        submit: GetVolumeValue,
+        key: &[u8],
+    ) -> Result<LocalFuture<Result<Option<OwnedBytes>, Error>>, Error> {
+        let engine = self.origin.upgrade().ok_or(Error::Status(ENGINE_CLOSED))?;
+        let id = engine.next_id()?;
+        let receiver = engine.callbacks.register(id)?;
+        // SAFETY: The engine and view are live; the key is borrowed only for submission.
+        let status = unsafe {
+            submit(
+                engine.handle.as_ptr(),
+                self.handle.as_ptr(),
+                key.as_ptr(),
+                key.len(),
+                id,
+                Some(complete),
+                engine.callbacks.context(),
+            )
+        };
+        engine.callbacks.finish_submission(id, status)?;
+        Ok(Box::pin(receive(receiver)))
+    }
+}
+
+impl Drop for NativeVolumeView {
+    fn drop(&mut self) {
+        // SAFETY: The SDK owns this native view and retains the library for its release.
+        unsafe { (self.api.free)(self.handle.as_ptr()) };
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: Engine exclusively owns the handle. Native work and results
@@ -321,7 +569,7 @@ impl Drop for HeadView {
     }
 }
 
-type Completion = Result<Option<NativeBytes>, Error>;
+type Completion = (u32, Option<NativeBytes>);
 
 struct CallbackRegistry {
     abi: Arc<Abi>,
@@ -363,10 +611,15 @@ impl CallbackRegistry {
 }
 
 async fn receive(receiver: oneshot::Receiver<Completion>) -> Result<Option<OwnedBytes>, Error> {
-    Ok(receiver
-        .await
-        .map_err(|_| Error::Disconnected)??
-        .map(OwnedBytes))
+    let (status, bytes) = receiver.await.map_err(|_| Error::Disconnected)?;
+    let bytes = bytes.map(OwnedBytes);
+    if status == OK {
+        return Ok(bytes);
+    }
+    Err(writer::decode_error(
+        status,
+        bytes.as_ref().map(OwnedBytes::as_slice),
+    ))
 }
 
 unsafe extern "C" fn complete(context: *mut c_void, id: u64, status: u32, bytes: *mut c_void) {
@@ -379,11 +632,7 @@ unsafe extern "C" fn complete(context: *mut c_void, id: u64, status: u32, bytes:
     if let Ok(mut guard) = slot.sender.lock()
         && let Some(sender) = guard.take()
     {
-        let _ = sender.send(if status == OK {
-            Ok(result)
-        } else {
-            Err(Error::Status(status))
-        });
+        let _ = sender.send((status, result));
     }
 }
 

@@ -9,8 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AgentProfile, CallerPrincipal, Capability, DriverKind, DriverRequirements, GateError,
-    SkillPrompt, TranscriptItem,
+    AgentProfile, CallerPrincipal, Capability, DispatchId, DriverKind, DriverRequirements,
+    GateError, SkillPrompt, TranscriptItem,
 };
 
 macro_rules! id_type {
@@ -503,6 +503,16 @@ pub enum Syscall {
         target: ProcRef,
         checkpoint: u64,
     },
+    /// Persist input in its source Session until it can be delivered to a local Proc.
+    EnqueueInput {
+        source: SessionId,
+        target: ProcRef,
+        id: DispatchId,
+        text: String,
+    },
+    ExecuteProc {
+        code: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -522,6 +532,7 @@ pub enum SyscallReply {
     Ack,
     Transcript(TranscriptPage),
     TranscriptMatches(Vec<TranscriptMatch>),
+    ToolValue { json: String },
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

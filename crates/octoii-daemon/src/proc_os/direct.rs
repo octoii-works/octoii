@@ -14,8 +14,8 @@ use octoii_core::{
 use octoii_harness_claude::ClaudeAdapter;
 use octoii_harness_codex::CodexAdapter;
 use octoii_harness_core::{
-    AccountStatus, HarnessAdapter, OpenSession, SessionContinuation, StartTurn, TurnCorrelation,
-    TurnEventKind,
+    AccountStatus, HarnessAdapter, McpStdio, OpenSession, SessionContinuation, StartTurn,
+    TurnCorrelation, TurnEventKind,
 };
 use serde_json::Value;
 
@@ -54,7 +54,11 @@ impl DirectAccount {
 }
 
 impl DirectSession {
-    pub(super) async fn open(account: DirectAccount, cwd: &Path) -> Result<Self, ProcRpcError> {
+    pub(super) async fn open(
+        account: DirectAccount,
+        cwd: &Path,
+        mcp: Option<McpStdio>,
+    ) -> Result<Self, ProcRpcError> {
         let DirectAccount {
             provider,
             executable,
@@ -80,10 +84,10 @@ impl DirectSession {
                 continuation: SessionContinuation::Create,
                 model: None,
                 permission_mode: Some(mode.into()),
-                mcp_servers: Vec::new(),
+                mcp_servers: mcp.into_iter().collect(),
             })
             .await
-            .map_err(host_error)?;
+            .map_err(|_| host_error("native provider could not open the authenticated session"))?;
         Ok(Self { adapter, handle })
     }
 

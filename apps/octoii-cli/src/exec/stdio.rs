@@ -51,7 +51,16 @@ struct Secret {
     idempotency_key: Option<String>,
 }
 
-pub(super) async fn serve(directory: &Path, token: &str) -> crate::Result<()> {
+pub(super) enum Backend<'a> {
+    Legacy {
+        directory: &'a Path,
+        token: &'a str,
+    },
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Proc(octoii_client::proc_os::ProcClient),
+}
+
+pub(super) async fn serve(backend: Backend<'_>) -> crate::Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut frame = Vec::new();
@@ -100,7 +109,7 @@ pub(super) async fn serve(directory: &Path, token: &str) -> crate::Result<()> {
             "ping" => success(id.clone(), json!({})),
             "tools/list" if initialized => success(id.clone(), schemas()),
             "tools/call" if initialized => {
-                call(directory, token, id.clone(), request.params, &mut output).await?
+                call(&backend, id.clone(), request.params, &mut output).await?
             }
             _ => failure(id.clone(), -32601, "Method unavailable"),
         };
@@ -109,8 +118,7 @@ pub(super) async fn serve(directory: &Path, token: &str) -> crate::Result<()> {
 }
 
 async fn call(
-    directory: &Path,
-    token: &str,
+    backend: &Backend<'_>,
     id: Value,
     params: Value,
     output: &mut (impl AsyncWrite + Unpin),
@@ -122,6 +130,11 @@ async fn call(
         return Ok(failure(id, -32602, "Unknown tool or invalid arguments"));
     };
     let invocation = invocation.unwrap_or_else(invocation_id);
+    let (directory, token) = match backend {
+        Backend::Legacy { directory, token } => (*directory, *token),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Backend::Proc(client) => return Ok(proc_call(client, id, operation).await),
+    };
     let progress = call
         .metadata
         .as_ref()
@@ -182,6 +195,42 @@ async fn call(
         id,
         json!({"content":[{"type":"text","text":"CodeMode result in structuredContent."}],"structuredContent":body,"isError":is_error}),
     ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn proc_call(
+    client: &octoii_client::proc_os::ProcClient,
+    id: Value,
+    operation: CodeModeOperation,
+) -> Value {
+    use octoii_core::proc_kernel::{Syscall, SyscallReply};
+    let CodeModeOperation::Execute { code } = operation else {
+        return tool_result(
+            id,
+            json!({"error":"This Proc has no registered vault consumer"}),
+            true,
+        );
+    };
+    match client.call(Syscall::ExecuteProc { code }).await {
+        Ok(SyscallReply::ToolValue { json }) => match serde_json::from_str::<Value>(&json) {
+            Ok(body) => tool_result(id, body, false),
+            Err(_) => failure(id, -32603, "Invalid Proc tool response"),
+        },
+        Err(error) => tool_result(id, json!({"error": error.to_string()}), true),
+        Ok(_) => failure(id, -32603, "Invalid Proc tool response"),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn tool_result(id: Value, body: Value, is_error: bool) -> Value {
+    success(
+        id,
+        json!({
+            "content": [{"type": "text", "text": body.to_string()}],
+            "structuredContent": body,
+            "isError": is_error
+        }),
+    )
 }
 
 async fn write_script_progress(

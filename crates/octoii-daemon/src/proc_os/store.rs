@@ -9,8 +9,8 @@ use octoii_core::proc_kernel::{
     ProcRecord, SessionId, SessionRecord, TranscriptPage, WorkspaceRegistration,
 };
 use octoii_storage::{
-    AdvanceOutcome, Cursor, HlcTimestamp, HostId as StoreHostId, OctoiiStore, ReadView, ScanOrder,
-    SessionKey, SiphonVolumeStore, StoreError, Volume, WriteOp,
+    AdvanceOutcome, Alarm, Cursor, HlcTimestamp, HostId as StoreHostId, OctoiiStore, OutboxMessage,
+    ReadView, ScanOrder, ScanPage, SessionKey, SiphonVolumeStore, StoreError, Volume, WriteOp,
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -433,8 +433,12 @@ impl ProcStore {
         &self,
         proc: &ProcRecord,
         prompt: &str,
+        delivery: Option<&OutboxMessage>,
     ) -> Result<PendingDispatch> {
-        let id = DispatchId(rand::random());
+        let id = delivery.map_or_else(
+            || DispatchId(rand::random()),
+            |row| DispatchId(row.dispatch_id),
+        );
         let volume = Volume::Session(proc.session_id.0);
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
@@ -446,24 +450,91 @@ impl ProcStore {
         };
         let dispatch = SessionKey::Dispatch(id.0).encode();
         let pending = pending_key(proc.id);
+        let mut writes = vec![
+            WriteOp::ExpectAbsent {
+                key: dispatch.clone(),
+            },
+            WriteOp::ExpectAbsent {
+                key: pending.clone(),
+            },
+            put(dispatch, &record)?,
+            put(pending, &id)?,
+        ];
+        if let Some(delivery) = delivery {
+            if delivery.target != proc.session_id.0 || delivery.recipient != proc.id.0 {
+                return Err(invalid_store("queued input targets a different Proc"));
+            }
+            let key = SessionKey::ReadyDelivery(id.0).encode();
+            let encoded = postcard::to_stdvec(delivery).map_err(host_error)?;
+            writes.push(WriteOp::ExpectHash {
+                key: key.clone(),
+                blake3: *blake3::hash(&encoded).as_bytes(),
+            });
+            writes.push(WriteOp::Delete { key });
+        }
         self.volumes
-            .commit(
-                volume,
-                &lease,
-                Some(view.cursor()),
-                vec![
-                    WriteOp::ExpectAbsent {
-                        key: dispatch.clone(),
-                    },
-                    WriteOp::ExpectAbsent {
-                        key: pending.clone(),
-                    },
-                    put(dispatch, &record)?,
-                    put(pending, &id)?,
-                ],
-            )
+            .commit(volume, &lease, Some(view.cursor()), writes)
             .await?;
         Ok(PendingDispatch { id, lease })
+    }
+
+    pub(super) async fn enqueue_input(&self, message: &OutboxMessage) -> Result<()> {
+        let lease = self
+            .volumes
+            .acquire_lease(Volume::Session(message.source), LEASE_MS)
+            .await?;
+        self.volumes.enqueue_outbox(&lease, message).await?;
+        Ok(())
+    }
+
+    pub(super) async fn schedule_wake(&self, alarm: &Alarm) -> Result<()> {
+        let lease = self
+            .volumes
+            .acquire_lease(Volume::Session(alarm.message.source), LEASE_MS)
+            .await?;
+        self.volumes.schedule_alarm(&lease, alarm).await?;
+        Ok(())
+    }
+
+    pub(super) async fn fire_alarm(&self, alarm: &Alarm) -> Result<()> {
+        let source = alarm.message.source;
+        let lease = self
+            .volumes
+            .acquire_lease(Volume::Session(source), LEASE_MS)
+            .await?;
+        self.volumes
+            .fire_alarm(source, alarm.message.dispatch_id, &lease)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn relay_input(&self, message: &OutboxMessage) -> Result<()> {
+        let source = self
+            .volumes
+            .acquire_lease(Volume::Session(message.source), LEASE_MS)
+            .await?;
+        let target = self
+            .volumes
+            .acquire_lease(Volume::Session(message.target), LEASE_MS)
+            .await?;
+        self.volumes
+            .deliver_outbox(message.source, message.dispatch_id, &source, &target)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn scan_delivery_queue(
+        &self,
+        session: SessionId,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<ScanPage> {
+        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
+        let page = view.scan_prefix(prefix, ScanOrder::Asc, after, 16).await?;
+        if let Some(blob) = page.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
+        }
+        Ok(page)
     }
 
     pub(super) async fn maintain_dispatch(
@@ -564,6 +635,7 @@ impl ProcStore {
             if proc.driver == DriverKind::Builtin && status == NoticeKind::Completed {
                 let answer = items
                     .iter()
+                    .rev()
                     .find_map(|item| match &item.content {
                         TranscriptContent::Message {
                             role: MessageRole::Assistant,
@@ -769,7 +841,7 @@ fn put(key: Bytes, value: &impl Serialize) -> Result<WriteOp> {
     })
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let (value, remaining) = postcard::take_from_bytes(bytes).map_err(host_error)?;
     if !remaining.is_empty() {
         return Err(invalid_store("unexpected trailing Proc data"));

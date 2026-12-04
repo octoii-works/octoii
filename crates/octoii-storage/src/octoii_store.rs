@@ -79,7 +79,9 @@ pub enum SessionKey<'a> {
     ApprovalDecision(&'a [u8]),
     Dispatch([u8; 16]),
     Outbox([u8; 16]),
+    OutboxAck([u8; 16]),
     Delivery([u8; 16]),
+    ReadyDelivery([u8; 16]),
     Alarm([u8; 16]),
     Artifact(&'a [u8]),
     View(&'a [u8]),
@@ -101,7 +103,9 @@ impl<'a> SessionKey<'a> {
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
             Self::Dispatch(id) => prefixed(b"dispatches/", &id),
             Self::Outbox(id) => prefixed(b"outbox/", &id),
+            Self::OutboxAck(id) => prefixed(b"outbox-acks/", &id),
             Self::Delivery(id) => prefixed(b"deliveries/", &id),
+            Self::ReadyDelivery(id) => prefixed(b"ready-deliveries/", &id),
             Self::Alarm(id) => prefixed(b"alarms/", &id),
             Self::Artifact(id) => prefixed(b"artifacts/", id),
             Self::View(id) => prefixed(b"views/", id),
@@ -139,7 +143,9 @@ impl<'a> SessionKey<'a> {
             }
             b"dispatches" => Some(Self::Dispatch(suffix.try_into().ok()?)),
             b"outbox" => Some(Self::Outbox(suffix.try_into().ok()?)),
+            b"outbox-acks" => Some(Self::OutboxAck(suffix.try_into().ok()?)),
             b"deliveries" => Some(Self::Delivery(suffix.try_into().ok()?)),
+            b"ready-deliveries" => Some(Self::ReadyDelivery(suffix.try_into().ok()?)),
             b"alarms" => Some(Self::Alarm(suffix.try_into().ok()?)),
             b"artifacts" => Some(Self::Artifact(suffix)),
             b"views" => Some(Self::View(suffix)),
@@ -212,6 +218,7 @@ pub struct ReadOnlyEnvelope {
     allowed: BTreeSet<VolumeId>,
 }
 
+#[cfg(feature = "siphon-rust")]
 impl ReadOnlyEnvelope {
     pub(crate) fn authority(&self) -> HostId {
         self.authority

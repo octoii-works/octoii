@@ -53,6 +53,7 @@ pub(super) async fn open(
     request: &SpawnRequest,
     workspace: &WorkspaceRegistration,
     admission: DriverAdmission,
+    mcp: Option<octoii_harness_core::McpStdio>,
 ) -> Result<(AcpSession, DriverCaps)> {
     let directory = pty::open_workspace(&workspace.root).map_err(host_error)?;
     if pty::identity(&directory).map_err(host_error)? != workspace.identity {
@@ -72,7 +73,7 @@ pub(super) async fn open(
     let caps = peer.caps();
     let session = tokio::time::timeout(
         SESSION_TIMEOUT,
-        peer.open_session(workspace.root.clone(), admission, request.requirements),
+        peer.open_session_with_mcp(workspace.root.clone(), admission, request.requirements, mcp),
     )
     .await
     .map_err(host_error)?

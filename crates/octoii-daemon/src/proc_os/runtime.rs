@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     time::Duration,
 };
 
@@ -45,12 +45,17 @@ use {
 };
 
 type Result<T> = std::result::Result<T, ProcRpcError>;
+#[path = "delivery.rs"]
+mod delivery;
+#[path = "tool_gateway.rs"]
+pub(super) mod tool_gateway;
+use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(100);
 
 pub(super) struct Runtime {
-    state: Mutex<State>,
+    state: Rc<Mutex<State>>,
     clock: TokioClock,
     host_secret: HolderAuthToken,
     socket: PathBuf,
@@ -72,6 +77,10 @@ struct State {
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
     index: TranscriptIndex,
+    delivery: delivery::DeliveryPoll,
+    tool_state: Weak<Mutex<State>>,
+    tool_socket: PathBuf,
+    clock: TokioClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
@@ -119,24 +128,30 @@ impl Runtime {
         let kernel = store.load_kernel(host).await?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
         let clock = profile.clock();
-        let mut state = State {
-            kernel,
-            profile_root: directory.clone(),
-            product_node,
-            store,
-            pty,
-            terms: BTreeMap::new(),
-            index: TranscriptIndex::default(),
+        let state = Rc::new_cyclic(|weak| {
+            Mutex::new(State {
+                kernel,
+                profile_root: directory.clone(),
+                product_node,
+                store,
+                pty,
+                terms: BTreeMap::new(),
+                index: TranscriptIndex::default(),
+                delivery: delivery::DeliveryPoll::default(),
+                tool_state: weak.clone(),
+                tool_socket: socket.clone(),
+                clock,
 
-            structured: BTreeMap::new(),
-            bearers: BTreeMap::new(),
-            viewers: BTreeMap::new(),
-            next_viewer: 1,
-            read_only: false,
-        };
-        state.recover(clock.now_ms()).await?;
+                structured: BTreeMap::new(),
+                bearers: BTreeMap::new(),
+                viewers: BTreeMap::new(),
+                next_viewer: 1,
+                read_only: false,
+            })
+        });
+        state.lock().await.recover(clock.now_ms()).await?;
         Ok(Self {
-            state: Mutex::new(state),
+            state,
             clock,
             host_secret: host_secret(&directory)?,
             socket,
@@ -330,6 +345,16 @@ impl Runtime {
 
     async fn call(&self, principal: &CallerPrincipal, syscall: Syscall) -> Result<SyscallReply> {
         match syscall {
+            Syscall::ExecuteProc { code } => {
+                let gateway = ToolGateway {
+                    state: Rc::downgrade(&self.state),
+                    principal: principal.clone(),
+                    socket: self.socket.clone(),
+                    clock: self.clock,
+                };
+                let json = gateway.execute(&code).await?.to_string();
+                Ok(SyscallReply::ToolValue { json })
+            }
             Syscall::Wait { target } => self.wait(principal, &target).await,
             Syscall::Read {
                 target,
@@ -661,6 +686,8 @@ impl Runtime {
                 break;
             }
         }
+        state.poll_deliveries(now_ms).await;
+        state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "transcript index could not advance");
         }
@@ -901,12 +928,23 @@ impl State {
             }
             Syscall::ScheduleCreate { schedule } => {
                 let operation = match schedule {
-                    ScheduleRequest::Wake { target, .. } => Operation::Wake(target),
+                    ScheduleRequest::Wake { target, at_ms } => {
+                        return self.schedule_wake(principal, target, at_ms, now_ms).await;
+                    }
                     ScheduleRequest::Independent { session, .. } => {
                         Operation::CreateExecutor(ExecutorEntrance::IndependentSchedule(session))
                     }
                 };
                 self.unsupported(principal, operation, now_ms)
+            }
+            Syscall::EnqueueInput {
+                source,
+                target,
+                id,
+                text,
+            } => {
+                self.enqueue_input(principal, source, &target, id, text, now_ms)
+                    .await
             }
             _ => Err(GateError::InvalidRequest("unexpected Proc request routing".into()).into()),
         }
@@ -920,7 +958,7 @@ impl State {
     ) -> Result<SyscallReply> {
         self.kernel.authorize(principal, operation, now_ms)?;
         Err(GateError::Unsupported(
-            "this executor operation is not available in the native Pty slice".into(),
+            "independent scheduled launches are not available for Proc".into(),
         )
         .into())
     }
@@ -1057,10 +1095,48 @@ impl State {
 
         if let Some(launch) = launch {
             let registered = registered.clone();
+            #[cfg(feature = "harnesses")]
+            let mcp = if self.product_node.is_some()
+                && matches!(
+                    request.driver,
+                    DriverKind::Acp { .. } | DriverKind::Direct { .. }
+                ) {
+                let token = ProcToken::from_bytes(rand::random());
+                let claims =
+                    ProcClaims::pty(instance, session, now_ms.saturating_add(TOKEN_TTL_MS));
+                let program = std::env::current_exe().map_err(host_error)?;
+                let socket = socket.to_str().ok_or_else(|| {
+                    GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
+                })?;
+                let server = octoii_harness_core::McpStdio {
+                    name: "octoii".into(),
+                    command: program,
+                    args: vec!["exec".into(), "--proc-mcp".into()],
+                    environment: BTreeMap::from([
+                        ("OCTOII_SOCK".into(), socket.into()),
+                        ("OCTOII_TOKEN".into(), token.encode_env().with(Clone::clone)),
+                    ]),
+                };
+                Some((digest(&token), claims, server))
+            } else {
+                None
+            };
             self.persist_start(&old, next, new_session).await?;
+            #[cfg(feature = "harnesses")]
+            let mcp = mcp.map(|(digest, claims, server)| {
+                self.bearers.insert(digest, claims);
+                server
+            });
             self.structured.insert(
                 instance,
-                structured::start(launch, request, registered, admission),
+                structured::start(
+                    launch,
+                    request,
+                    registered,
+                    admission,
+                    #[cfg(feature = "harnesses")]
+                    mcp,
+                ),
             );
             self.index.register(instance);
             return Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()));
@@ -1215,6 +1291,16 @@ impl State {
         text: &str,
         now_ms: u64,
     ) -> Result<()> {
+        self.start_queued_run(instance, text, now_ms, None).await
+    }
+
+    async fn start_queued_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+        delivery: Option<&octoii_storage::OutboxMessage>,
+    ) -> Result<()> {
         self.ensure_writer()?;
         if text.len() > structured::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
@@ -1233,7 +1319,17 @@ impl State {
         } else {
             None
         };
-        let dispatch = self.store.reserve_dispatch(record, text).await?;
+        let dispatch = self.store.reserve_dispatch(record, text, delivery).await?;
+        let tool_gateway = ToolGateway {
+            state: self.tool_state.clone(),
+            principal: CallerPrincipal::from_proc_claims(ProcClaims::pty(
+                instance,
+                record.session_id,
+                now_ms.saturating_add(5 * 60 * 1000),
+            )),
+            socket: self.tool_socket.clone(),
+            clock: self.clock,
+        };
         self.transition(instance, ProcState::Running, now_ms)
             .await?;
         let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
@@ -1242,7 +1338,13 @@ impl State {
         self.structured.insert(
             instance,
             StructuredProc::Running {
-                task: structured::start_run(session, dispatch.id, text.to_owned(), previous),
+                task: structured::start_run(
+                    session,
+                    dispatch.id,
+                    text.to_owned(),
+                    previous,
+                    tool_gateway,
+                ),
                 dispatch,
             },
         );
@@ -1800,9 +1902,16 @@ for line in sys.stdin:
     method = req["method"]
     if method == "initialize":
         assert req["params"]["protocolVersion"] in (2, version)
-        emit(id=req["id"], result=dict(protocolVersion=version, info=dict(name="fixture", version="1"), capabilities=dict(session={})))
+        emit(id=req["id"], result=dict(protocolVersion=version, info=dict(name="fixture", version="1"), capabilities=dict(session=dict(mcp=dict(stdio={})))))
     elif method == "session/new":
         assert os.getcwd() == req["params"]["cwd"]
+        servers = req["params"].get("mcpServers", [])
+        if servers:
+            assert len(servers) == 1 and servers[0]["name"] == "octoii"
+            assert servers[0]["args"] == ["exec", "--proc-mcp"]
+            values = {entry["name"]: entry["value"] for entry in servers[0]["env"]}
+            with os.fdopen(os.open("fixture-tool-token", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+                out.write(values["OCTOII_TOKEN"])
         emit(id=req["id"], result=dict(sessionId="fixture"))
     elif method == "session/prompt":
         text = req["params"]["prompt"][0]["text"]
@@ -1946,6 +2055,160 @@ for line in sys.stdin:
         };
         assert_eq!(proc.state, ProcState::Starting);
         proc.id.to_string().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let directory = tempfile::tempdir().unwrap();
+                let workspace = tempfile::tempdir().unwrap();
+                let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+                let node = Rc::new(Node::new(
+                    profile,
+                    octoii_runtime::NodeConfig::default(),
+                    Rc::new(crate::HostExecution::default()),
+                ));
+                let runtime = Runtime::open(
+                    node.profile(),
+                    directory.path().join("proc.sock"),
+                    Some(node.clone()),
+                )
+                .await
+                .unwrap();
+                let session = workspace_session(&runtime, workspace.path()).await;
+                let other = workspace_session(&runtime, workspace.path()).await;
+                for version in [2, 1] {
+                    let target = spawn(&runtime, session, version).await;
+                    wait_idle(&runtime, &target).await;
+                    let path = workspace.path().join("fixture-tool-token");
+                    let credential = ProcCredential::Proc(
+                        ProcToken::parse_env(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+                    );
+                    std::fs::remove_file(path).unwrap();
+                    let Dispatch::Reply(SyscallReply::ToolValue { json }) = runtime
+                        .dispatch(
+                            credential.clone(),
+                            Syscall::ExecuteProc {
+                                code: format!(
+                                    r#"return await tools.session.read({{session:"{session}"}})"#
+                                ),
+                            },
+                        )
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected tool output");
+                    };
+                    assert!(json.contains("ACP fixture"));
+                    assert!(matches!(
+                        runtime
+                            .dispatch(
+                                credential.clone(),
+                                Syscall::ExecuteProc {
+                                    code: format!(
+                                        r#"return await tools.session.read({{session:"{other}"}})"#
+                                    ),
+                                }
+                            )
+                            .await,
+                        Err(ProcRpcError::Gate(GateError::Driver(_)))
+                    ));
+                    call(
+                        &runtime,
+                        Syscall::Kill {
+                            target,
+                            cascade: Cascade::No,
+                        },
+                    )
+                    .await;
+                    assert!(matches!(
+                        runtime
+                            .dispatch(
+                                credential,
+                                Syscall::ExecuteProc {
+                                    code: "return 1".into()
+                                }
+                            )
+                            .await,
+                        Err(ProcRpcError::Gate(
+                            GateError::Unauthorized | GateError::Stopping
+                        ))
+                    ));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let directory = tempfile::tempdir().unwrap();
+                let workspace = tempfile::tempdir().unwrap();
+                let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+                let runtime = Runtime::open(&profile, directory.path().join("proc.sock"), None)
+                    .await
+                    .unwrap();
+                let source = workspace_session(&runtime, workspace.path()).await;
+                let destination = workspace_session(&runtime, workspace.path()).await;
+                let target = spawn(&runtime, destination, 2).await;
+                wait_idle(&runtime, &target).await;
+                let SyscallReply::Process(record) = call(
+                    &runtime,
+                    Syscall::Get {
+                        target: target.clone(),
+                    },
+                )
+                .await
+                else {
+                    panic!("expected a Proc");
+                };
+                let id = octoii_core::proc_kernel::DispatchId([91; 16]);
+                let outbox = Syscall::EnqueueInput {
+                    source,
+                    target: target.clone(),
+                    id,
+                    text: "durably queued".into(),
+                };
+                let wake = Syscall::ScheduleCreate {
+                    schedule: ScheduleRequest::Wake {
+                        target: record.instance(),
+                        at_ms: runtime.now(),
+                    },
+                };
+                for (expected, count) in [(&outbox, 2), (&wake, 4)] {
+                    assert_eq!(call(&runtime, expected.clone()).await, SyscallReply::Ack);
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        loop {
+                            runtime.tick().await;
+                            if transcript(&runtime, &target, None).await.items.len() == count {
+                                break;
+                            }
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(call(&runtime, expected.clone()).await, SyscallReply::Ack);
+                }
+                for _ in 0..12 {
+                    runtime.tick().await;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                let items = transcript(&runtime, &target, None).await.items;
+                assert_eq!(items.len(), 4);
+                assert_eq!(items[0].1.dispatch_id, Some(id));
+                assert_eq!(items[1].1.dispatch_id, Some(id));
+                assert_ne!(items[2].1.dispatch_id, Some(id));
+                let SyscallReply::Process(after) = call(&runtime, Syscall::Get { target }).await
+                else {
+                    panic!("expected a Proc");
+                };
+                assert_eq!(after.instance(), record.instance());
+                assert_eq!(after.spawned_by, record.spawned_by);
+            })
+            .await;
     }
 
     async fn wait_idle(runtime: &Runtime, target: &ProcRef) {
@@ -2307,6 +2570,20 @@ for line in sys.stdin:
             )
             .unwrap();
         let transport = Arc::new(MockTransport::default());
+        let tool_call = serde_json::json!({
+            "type": "function_call",
+            "id": "tool",
+            "call_id": "lookup-session",
+            "name": "execute",
+            "arguments": serde_json::json!({"code": "return (await tools.session.list()).Sessions.length;"}).to_string(),
+        });
+        transport.responses.lock().unwrap().push_back(vec![
+            bytes::Bytes::from(format!("data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": tool_call}),
+                serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": tool_call}),
+                serde_json::json!({"type": "response.completed", "response": {"id": "turn-with-tool", "status": "completed", "output": [tool_call]}})
+            )),
+        ]);
         for answer in [
             "first answer",
             "second answer",
@@ -2373,8 +2650,11 @@ for line in sys.stdin:
         send_builtin(&runtime, &first).await;
         send_builtin(&runtime, &sibling).await;
         let requests = transport.requests.lock().unwrap();
-        let after_rewind = std::str::from_utf8(requests[3].body()).unwrap();
-        let sibling_follow_up = std::str::from_utf8(requests[4].body()).unwrap();
+        let tool_result = std::str::from_utf8(requests[1].body()).unwrap();
+        assert!(tool_result.contains("lookup-session"));
+        assert!(tool_result.contains("function_call_output"));
+        let after_rewind = std::str::from_utf8(requests[4].body()).unwrap();
+        let sibling_follow_up = std::str::from_utf8(requests[5].body()).unwrap();
         assert!(after_rewind.contains("first answer"));
         assert!(!after_rewind.contains("second answer"));
         assert!(sibling_follow_up.contains("sibling answer"));

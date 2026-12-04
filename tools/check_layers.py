@@ -272,7 +272,7 @@ def check_graphs(errors):
         package for package in storage
         if in_family(package, {"octara"})
         or (in_family(package, {"siphon"}) and package not in {
-            "siphon-db", "siphon-kernel", "siphon-sdk", "siphon-store",
+            "siphon-sdk",
         })
         or (package.startswith("octoii-") and package not in {"octoii-storage", "octoii-e2ee"})
     })

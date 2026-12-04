@@ -31,11 +31,15 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         if message.source == message.target {
             return Err(invalid_operation("outbox target must be another Session"));
         }
+        let wire = encode(message)?;
+        let digest = Bytes::copy_from_slice(blake3::hash(&wire).as_bytes());
         self.insert_message(
             lease,
             Volume::Session(message.source),
             SessionKey::Outbox(message.dispatch_id).encode(),
-            encode(message)?,
+            wire,
+            Some((SessionKey::OutboxAck(message.dispatch_id).encode(), digest)),
+            None,
         )
         .await
     }
@@ -71,6 +75,8 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             Volume::Session(message.target),
             SessionKey::Delivery(dispatch_id).encode(),
             wire.clone(),
+            None,
+            Some(dispatch_id),
         )
         .await?;
         self.commit(
@@ -79,6 +85,11 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             Some(view.cursor()),
             vec![
                 expect_value(source_key.clone(), &wire),
+                WriteOp::Put {
+                    key: SessionKey::OutboxAck(dispatch_id).encode(),
+                    value: Bytes::copy_from_slice(blake3::hash(&wire).as_bytes()),
+                    blobs: Vec::new(),
+                },
                 WriteOp::Delete { key: source_key },
             ],
         )
@@ -92,11 +103,21 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         alarm: &Alarm,
     ) -> Result<(), StoreError> {
         let message = &alarm.message;
+        let acknowledgement = if message.target == message.source {
+            Some((
+                SessionKey::Delivery(message.dispatch_id).encode(),
+                encode(message)?,
+            ))
+        } else {
+            None
+        };
         self.insert_message(
             lease,
             Volume::Session(message.source),
             SessionKey::Alarm(message.dispatch_id).encode(),
             encode(alarm)?,
+            acknowledgement,
+            None,
         )
         .await
     }
@@ -124,28 +145,30 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         if alarm.due > now {
             return Ok(false);
         }
-        let ready = if alarm.message.target == session {
+        let destination = if alarm.message.target == session {
             SessionKey::Delivery(dispatch_id)
         } else {
             SessionKey::Outbox(dispatch_id)
         }
         .encode();
-        self.commit(
-            volume,
-            lease,
-            Some(view.cursor()),
-            vec![
-                expect_value(key.clone(), &wire),
-                WriteOp::Delete { key },
-                WriteOp::ExpectAbsent { key: ready.clone() },
-                WriteOp::Put {
-                    key: ready,
-                    value: encode(&alarm.message)?,
-                    blobs: Vec::new(),
-                },
-            ],
-        )
-        .await?;
+        let value = encode(&alarm.message)?;
+        let mut writes = vec![
+            expect_value(key.clone(), &wire),
+            WriteOp::Delete { key },
+            WriteOp::ExpectAbsent {
+                key: destination.clone(),
+            },
+            WriteOp::Put {
+                key: destination,
+                value: value.clone(),
+                blobs: Vec::new(),
+            },
+        ];
+        if alarm.message.target == session {
+            enqueue_ready(dispatch_id, value, &mut writes);
+        }
+        self.commit(volume, lease, Some(view.cursor()), writes)
+            .await?;
         Ok(true)
     }
 
@@ -155,9 +178,23 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         volume: Volume,
         key: Bytes,
         value: Bytes,
+        acknowledgement: Option<(Bytes, Bytes)>,
+        ready: Option<[u8; 16]>,
     ) -> Result<(), StoreError> {
         self.require_volume_lease(volume, lease)?;
         let view = self.open_view(volume).await?;
+        if let Some((key, expected)) = acknowledgement
+            && let Some(digest) = view.get(&key).await?
+        {
+            self.substrate.lease_time(lease).await?;
+            return if digest == expected {
+                Ok(())
+            } else {
+                Err(invalid_operation(
+                    "different delivery already uses this dispatch ID",
+                ))
+            };
+        }
         if let Some(existing) = view.get(&key).await? {
             if existing != value {
                 return Err(invalid_operation(
@@ -167,20 +204,19 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             self.substrate.lease_time(lease).await?;
             return Ok(());
         }
-        self.commit(
-            volume,
-            lease,
-            Some(view.cursor()),
-            vec![
-                WriteOp::ExpectAbsent { key: key.clone() },
-                WriteOp::Put {
-                    key,
-                    value,
-                    blobs: Vec::new(),
-                },
-            ],
-        )
-        .await?;
+        let mut writes = vec![
+            WriteOp::ExpectAbsent { key: key.clone() },
+            WriteOp::Put {
+                key,
+                value: value.clone(),
+                blobs: Vec::new(),
+            },
+        ];
+        if let Some(id) = ready {
+            enqueue_ready(id, value, &mut writes);
+        }
+        self.commit(volume, lease, Some(view.cursor()), writes)
+            .await?;
         Ok(())
     }
 
@@ -190,6 +226,16 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         }
         Ok(())
     }
+}
+
+fn enqueue_ready(id: [u8; 16], value: Bytes, writes: &mut Vec<WriteOp>) {
+    let key = SessionKey::ReadyDelivery(id).encode();
+    writes.push(WriteOp::ExpectAbsent { key: key.clone() });
+    writes.push(WriteOp::Put {
+        key,
+        value,
+        blobs: Vec::new(),
+    });
 }
 
 fn expect_value(key: Bytes, value: &[u8]) -> WriteOp {
@@ -274,6 +320,8 @@ mod tests {
                 Volume::Session(TARGET),
                 receipt.clone(),
                 wire.clone(),
+                None,
+                Some(ID),
             )
             .await
             .unwrap();

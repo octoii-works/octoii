@@ -6,11 +6,13 @@
 mod local;
 mod mem;
 mod octoii_store;
+#[cfg(feature = "siphon-rust")]
 mod siphon;
 
 pub use local::LocalVolumeStore;
 pub use mem::MemVolumeStore;
 pub use octoii_store::*;
+#[cfg(feature = "siphon-rust")]
 pub use siphon::{
     SiphonDesktop, SiphonEmbedded, SiphonReadKeys, SiphonReadView, SiphonVolumeStore,
     VolumeSyncControl,

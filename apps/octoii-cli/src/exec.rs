@@ -12,19 +12,32 @@ use serde_json::{Value, json};
 #[derive(Args)]
 pub(crate) struct Exec {
     #[arg(
-        required_unless_present = "mcp",
-        conflicts_with = "mcp",
+        required_unless_present_any = ["mcp", "proc_mcp"],
+        conflicts_with_all = ["mcp", "proc_mcp"],
         value_name = "JS"
     )]
     code: Option<String>,
-    #[arg(long, conflicts_with = "mcp")]
+    #[arg(long, conflicts_with_all = ["mcp", "proc_mcp"])]
     idempotency_key: Option<String>,
     #[arg(long, hide = true)]
     mcp: bool,
+    #[arg(long, hide = true, conflicts_with = "mcp")]
+    proc_mcp: bool,
 }
 
 impl Exec {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
+        if self.proc_mcp {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            return stdio::serve(stdio::Backend::Proc(crate::proc_os::managed_only_client()?))
+                .await;
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native Proc MCP is unavailable",
+            )
+            .into());
+        }
         let token = env::var("OCTOII_CODEMODE_TOKEN").map_err(|_| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -32,7 +45,11 @@ impl Exec {
             )
         })?;
         if self.mcp {
-            return stdio::serve(directory, &token).await;
+            return stdio::serve(stdio::Backend::Legacy {
+                directory,
+                token: &token,
+            })
+            .await;
         }
         let code = self.code.expect("Clap requires script source");
         let id = self.idempotency_key.unwrap_or_else(invocation_id);

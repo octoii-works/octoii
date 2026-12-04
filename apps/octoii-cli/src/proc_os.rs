@@ -20,10 +20,11 @@ use octoii_client::proc_os::{
     CredentialKey, ProcClient, ProcCredential, ProcFrames, SOCKET_NAME, load_credential,
 };
 use octoii_core::proc_kernel::{
-    AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DriverKind,
-    DriverRequirements, GateError, ProcId, ProcInstance, ProcKind, ProcRef, ProcToken, PtySize,
-    SendReceipt, SessionId, SkillPrompt, SpawnRequest, Syscall, SyscallReply, TerminalAttachment,
-    TerminalFrame, TerminalKey, ViewerId, ViewerRole, WorkspaceId,
+    AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DispatchId,
+    DriverKind, DriverRequirements, GateError, ProcId, ProcInstance, ProcKind, ProcRef, ProcToken,
+    PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt, SpawnRequest, Syscall,
+    SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole,
+    WorkspaceId,
 };
 use serde::Serialize;
 use tokio::{
@@ -61,6 +62,18 @@ enum ProcCommand {
         #[arg(long, value_enum, default_value = "queue")]
         mode: SendMode,
     },
+    /// Persist input for a local structured process in another Session.
+    Enqueue {
+        target: ProcRef,
+        text: String,
+        #[arg(long)]
+        from: SessionId,
+        /// A 32-digit hex ID. Reuse it when retrying the same request.
+        #[arg(long)]
+        id: String,
+    },
+    /// Schedule a wake for the current process instance at a Unix millisecond timestamp.
+    WakeAt { target: ProcRef, at_ms: u64 },
     /// Send keys using an active controller attachment.
     Keys {
         #[command(flatten)]
@@ -325,6 +338,39 @@ impl ProcArgs {
                 },
                 false,
             ),
+            ProcCommand::Enqueue {
+                target,
+                text,
+                from,
+                id,
+            } => {
+                let mut bytes = [0; 16];
+                hex::decode_to_slice(&id, &mut bytes)?;
+                (
+                    Syscall::EnqueueInput {
+                        target,
+                        text,
+                        source: from,
+                        id: DispatchId(bytes),
+                    },
+                    false,
+                )
+            }
+            ProcCommand::WakeAt { target, at_ms } => {
+                let SyscallReply::Process(record) = client.call(Syscall::Get { target }).await?
+                else {
+                    return Err(invalid_reply());
+                };
+                (
+                    Syscall::ScheduleCreate {
+                        schedule: ScheduleRequest::Wake {
+                            target: record.instance(),
+                            at_ms,
+                        },
+                    },
+                    false,
+                )
+            }
             ProcCommand::Keys {
                 attachment,
                 owner_epoch,
@@ -691,6 +737,15 @@ pub(crate) async fn client(directory: &Path) -> Result<ProcClient> {
         directory.join(SOCKET_NAME),
         ProcCredential::Host(credential),
     ))
+}
+
+pub(crate) fn managed_only_client() -> Result<ProcClient> {
+    managed_client(
+        env::var_os("OCTOII_SOCK"),
+        env::var_os("OCTOII_TOKEN"),
+        true,
+    )?
+    .ok_or_else(|| GateError::Unauthorized.into())
 }
 
 fn managed_client(

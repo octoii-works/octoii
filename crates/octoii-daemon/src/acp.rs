@@ -42,6 +42,7 @@ enum AcpUpdate {
 pub struct AcpPeer {
     connection: AcpConnection,
     caps: DriverCaps,
+    stdio_mcp: bool,
     updates: mpsc::Receiver<AcpUpdate>,
     task: ConnectionTask,
 }
@@ -66,6 +67,17 @@ impl AcpPeer {
         admission: DriverAdmission,
         requirements: DriverRequirements,
     ) -> Result<AcpSession, DriverError> {
+        self.open_session_with_mcp(cwd, admission, requirements, None)
+            .await
+    }
+
+    pub(crate) async fn open_session_with_mcp(
+        self,
+        cwd: PathBuf,
+        admission: DriverAdmission,
+        requirements: DriverRequirements,
+        mcp: Option<octoii_harness_core::McpStdio>,
+    ) -> Result<AcpSession, DriverError> {
         DriverAdmission {
             caps: self.caps,
             ..admission
@@ -76,20 +88,57 @@ impl AcpPeer {
         }
         let protocol = match self.connection {
             AcpConnection::V1(connection) => {
+                let servers = mcp
+                    .into_iter()
+                    .map(|server| {
+                        v1::schema::McpServer::Stdio(
+                            v1::schema::McpServerStdio::new(server.name, server.command)
+                                .args(server.args)
+                                .env(
+                                    server
+                                        .environment
+                                        .into_iter()
+                                        .map(|(key, value)| {
+                                            v1::schema::EnvVariable::new(key, value)
+                                        })
+                                        .collect(),
+                                ),
+                        )
+                    })
+                    .collect();
                 let id = connection
-                    .send_request(v1::schema::NewSessionRequest::new(cwd))
+                    .send_request(v1::schema::NewSessionRequest::new(cwd).mcp_servers(servers))
                     .block_task()
                     .await
-                    .map_err(driver_error)?
+                    .map_err(session_open_failed)?
                     .session_id;
                 AcpSessionProtocol::V1 { connection, id }
             }
             AcpConnection::V2(connection) => {
+                let servers = mcp
+                    .into_iter()
+                    .filter(|_| self.stdio_mcp)
+                    .map(|server| {
+                        v2::schema::McpServer::Stdio(
+                            v2::schema::McpServerStdio::new(server.name, server.command)
+                                .args(server.args)
+                                .env(
+                                    server
+                                        .environment
+                                        .into_iter()
+                                        .map(|(key, value)| {
+                                            v2::schema::EnvVariable::new(key, value)
+                                        })
+                                        .collect(),
+                                ),
+                        )
+                    })
+                    .collect();
                 let id = connection
-                    .send_request(v2::schema::NewSessionRequest::new(cwd))
+                    .send_request(v2::schema::NewSessionRequest::new(cwd).mcp_servers(servers))
                     .block_task()
                     .await
-                    .map_err(driver_error)?
+                    .map_err(session_open_failed)?
                     .session_id;
                 AcpSessionProtocol::V2 { connection, id }
             }
@@ -188,6 +237,10 @@ fn driver_error(error: Error) -> DriverError {
     DriverError::Failed(error.to_string())
 }
 
+fn session_open_failed(_: Error) -> DriverError {
+    DriverError::Failed("ACP could not open the authenticated session".into())
+}
+
 struct ConnectionTask(JoinHandle<Result<(), Error>>);
 
 impl Drop for ConnectionTask {
@@ -235,7 +288,7 @@ impl AcpDriver {
                             ..DriverCaps::default()
                         };
                         ready
-                            .send((AcpConnection::V1(connection), caps))
+                            .send((AcpConnection::V1(connection), caps, true))
                             .await
                             .map_err(Error::into_internal_error)
                     })
@@ -277,14 +330,19 @@ impl AcpDriver {
                             structured_events: true,
                             ..DriverCaps::default()
                         };
+                        let stdio_mcp = response
+                            .capabilities
+                            .session
+                            .and_then(|session| session.mcp)
+                            .is_some_and(|mcp| mcp.stdio.is_some());
                         ready
-                            .send((AcpConnection::V2(connection), caps))
+                            .send((AcpConnection::V2(connection), caps, stdio_mcp))
                             .await
                             .map_err(Error::into_internal_error)
                     })
             });
         let mut task = ConnectionTask(tokio::spawn(connector.connect_to(transport)));
-        let (connection, caps) = tokio::time::timeout(INITIALIZE_TIMEOUT, async {
+        let (connection, caps, stdio_mcp) = tokio::time::timeout(INITIALIZE_TIMEOUT, async {
             tokio::select! {
                 biased;
                 Some(initialized) = initialized.recv() => Ok(initialized),
@@ -303,6 +361,7 @@ impl AcpDriver {
         Ok(AcpPeer {
             connection,
             caps,
+            stdio_mcp,
             updates,
             task,
         })
