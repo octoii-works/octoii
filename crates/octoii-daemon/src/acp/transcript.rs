@@ -461,7 +461,10 @@ impl Tool {
                 state: self.state,
             },
             ToolKind::Search => WorkStep::Explore {
-                operations: vec![Exploration::Search { query: label }],
+                operations: vec![Exploration::Search {
+                    query: None,
+                    label: Some(label),
+                }],
                 state: self.state,
             },
             ToolKind::Command => WorkStep::Command {

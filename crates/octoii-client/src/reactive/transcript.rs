@@ -214,7 +214,8 @@ fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
                 .into_iter()
                 .find_map(|key| input.get(key)?.as_str())
                 .map(|query| Exploration::Search {
-                    query: query.into(),
+                    query: Some(query.into()),
+                    label: None,
                 })
                 .into_iter()
                 .collect(),
