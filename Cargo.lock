@@ -5590,6 +5590,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "octoii-storage"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "futures-util",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "octoii-tunnel"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

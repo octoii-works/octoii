@@ -242,6 +242,12 @@ def check_core_clock(errors):
 
 
 def check_graphs(errors):
+    storage = tree("all", ("octoii-storage",))
+    reject(errors, "octoii-storage production graph", {
+        package for package in storage
+        if in_family(package, {"siphon", "octara"})
+        or (package.startswith("octoii-") and package != "octoii-storage")
+    })
     forbidden_layers = UI_FRAMEWORKS | UI_EDGES.keys() | HOST_PACKAGES | HARNESS_PACKAGES
     for name in ("octoii-core", "octoii-runtime"):
         graph = tree("all", (name,), features=("--all-features",))

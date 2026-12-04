@@ -1,0 +1,359 @@
+//! Volume data, synchronization and administrative contracts.
+
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+
+use crate::StoreError;
+
+pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchEvent, StoreError>>>>;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct VolumeId(pub [u8; 16]);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct HostId(pub [u8; 32]);
+
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+pub struct HlcTimestamp {
+    pub physical_ms: u64,
+    pub logical: u32,
+    pub node_id: u32,
+}
+
+/// A verified head coordinate bound to exactly one volume.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub(crate) volume: VolumeId,
+    pub(crate) epoch: u64,
+    pub(crate) seq: u64,
+    pub(crate) key_epoch: u32,
+    pub(crate) head_hash: [u8; 32],
+}
+
+impl Cursor {
+    pub fn volume(&self) -> VolumeId {
+        self.volume
+    }
+}
+
+/// An opaque 64-byte capability together with key generation and length.
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub(crate) id: [u8; 32],
+    pub(crate) key: [u8; 32],
+    pub(crate) key_epoch: u32,
+    pub(crate) size: u64,
+}
+
+impl fmt::Debug for BlobRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlobRef")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlobRef {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+/// Dropping a staged handle releases its live GC pin.
+#[derive(Debug)]
+pub struct StagedBlob {
+    pub(crate) volume: VolumeId,
+    pub(crate) reference: BlobRef,
+    pub(crate) pin: Arc<()>,
+}
+
+impl StagedBlob {
+    pub fn blob_ref(&self) -> &BlobRef {
+        &self.reference
+    }
+}
+
+#[derive(Debug)]
+pub enum BlobAttach {
+    Staged(StagedBlob),
+    Existing(BlobRef),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VolumePrivacy {
+    Standard,
+    Strict,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MergeRule {
+    Fenced,
+    LastWriteWins,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ScanOrder {
+    #[default]
+    Desc,
+    Asc,
+}
+
+/// Only a strictly append-only keyspace can opt into archival.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArchivePolicy {
+    pub prefix: Bytes,
+    pub stream_prefix_len: usize,
+    pub hot_tail_keys: u32,
+    pub segment_keys: u32,
+    pub segment_max_bytes: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeSpec {
+    pub id: VolumeId,
+    pub privacy: VolumePrivacy,
+    pub merge_rule: MergeRule,
+    pub archive_policies: Vec<ArchivePolicy>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScanPage {
+    pub entries: Vec<(Bytes, Bytes)>,
+    /// Exclusive continuation key in the requested direction.
+    pub next_cursor: Option<Bytes>,
+    pub cold_gap: Option<BlobRef>,
+}
+
+#[derive(Debug)]
+pub enum AdvanceOutcome<V> {
+    UpToDate,
+    Advanced(V),
+    ResyncRequired { current: V },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LeaseGuard {
+    pub volume: VolumeId,
+    pub epoch: u64,
+    pub holder: HostId,
+    pub expires_hlc: HlcTimestamp,
+}
+
+#[derive(Debug)]
+pub enum WriteOp {
+    Put {
+        key: Bytes,
+        value: Bytes,
+        blobs: Vec<BlobAttach>,
+    },
+    Delete {
+        key: Bytes,
+    },
+    ExpectAbsent {
+        key: Bytes,
+    },
+    ExpectHash {
+        key: Bytes,
+        blake3: [u8; 32],
+    },
+    AckInboxHead {
+        writer: HostId,
+        head_hash: [u8; 32],
+        batch_digest: [u8; 32],
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InboxEntry {
+    pub id: [u8; 16],
+    pub sender: HostId,
+    pub hlc_ms: u64,
+    pub base_cursor: Option<Cursor>,
+    pub expires_ms: Option<u64>,
+    pub payload: Bytes,
+    pub blobs: Vec<BlobRef>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InboxHeadBatch {
+    pub writer: HostId,
+    pub head_hash: [u8; 32],
+    pub batch_digest: [u8; 32],
+    pub entries: Vec<InboxEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WatchEvent {
+    Changed { cursor: Cursor, keys: Vec<Bytes> },
+    InboxChanged { volume: VolumeId, writer: HostId },
+    ResyncRequired { current: Cursor },
+    Tombstoned { volume: VolumeId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub peers: Vec<HostId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub connected: Vec<HostId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub blobs_removed: u64,
+    pub bytes_removed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ColdSegmentPolicy {
+    RequireComplete,
+    AllowIncomplete,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackupOptions {
+    pub cold_segments: ColdSegmentPolicy,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RestoreOptions {
+    pub trusted_heads: Vec<Cursor>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub heads: Vec<Cursor>,
+    pub incomplete_cold_segments: Vec<BlobRef>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StorageMetrics {
+    pub volumes: u64,
+    pub rows: u64,
+    pub blobs: u64,
+    pub pinned_blobs: u64,
+    pub archive_segments: u64,
+}
+
+pub trait VolumeReader {
+    type View: ReadView;
+
+    fn open_view(&self, volume: VolumeId) -> LocalFuture<'_, Result<Self::View, StoreError>>;
+    fn advance<'a>(
+        &'a self,
+        volume: VolumeId,
+        from: &'a Cursor,
+    ) -> LocalFuture<'a, Result<AdvanceOutcome<Self::View>, StoreError>>;
+    /// Returns the initial authorized view and its subscription atomically.
+    fn watch_prefixes(
+        &self,
+        volume: VolumeId,
+        from: Option<Cursor>,
+        prefixes: Vec<Bytes>,
+    ) -> LocalFuture<'_, Result<(Self::View, WatchStream), StoreError>>;
+}
+
+pub trait ReadView {
+    fn cursor(&self) -> &Cursor;
+    fn get<'a>(&'a self, key: &'a [u8]) -> LocalFuture<'a, Result<Option<Bytes>, StoreError>>;
+    fn scan_prefix<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        order: ScanOrder,
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalFuture<'a, Result<ScanPage, StoreError>>;
+    fn scan_range<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: &'a [u8],
+        order: ScanOrder,
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> LocalFuture<'a, Result<ScanPage, StoreError>>;
+    fn get_blob<'a>(&'a self, blob: &'a BlobRef) -> LocalFuture<'a, Result<Bytes, StoreError>>;
+    fn read_inbox_pending(
+        &self,
+        limit: usize,
+    ) -> LocalFuture<'_, Result<Vec<InboxHeadBatch>, StoreError>>;
+}
+
+pub trait VolumeWriter {
+    fn acquire_lease(
+        &self,
+        volume: VolumeId,
+        ttl_ms: u64,
+    ) -> LocalFuture<'_, Result<LeaseGuard, StoreError>>;
+    fn renew_lease<'a>(
+        &'a self,
+        lease: &'a LeaseGuard,
+        ttl_ms: u64,
+    ) -> LocalFuture<'a, Result<LeaseGuard, StoreError>>;
+    fn commit<'a>(
+        &'a self,
+        lease: &'a LeaseGuard,
+        expected: Option<&'a Cursor>,
+        ops: Vec<WriteOp>,
+    ) -> LocalFuture<'a, Result<Cursor, StoreError>>;
+}
+
+pub trait InboxStore {
+    fn enqueue(
+        &self,
+        volume: VolumeId,
+        entry: InboxEntry,
+        blobs: Vec<BlobAttach>,
+    ) -> LocalFuture<'_, Result<(), StoreError>>;
+    fn peek_heads<'a>(
+        &'a self,
+        lease: &'a LeaseGuard,
+        max_heads: usize,
+    ) -> LocalFuture<'a, Result<Vec<InboxHeadBatch>, StoreError>>;
+}
+
+pub trait BlobStaging {
+    fn stage_blob(
+        &self,
+        volume: VolumeId,
+        data: Bytes,
+    ) -> LocalFuture<'_, Result<StagedBlob, StoreError>>;
+}
+
+pub trait VolumeAdmin {
+    fn open_volume(&self, spec: VolumeSpec) -> LocalFuture<'_, Result<(), StoreError>>;
+    fn tombstone_volume(&self, volume: VolumeId) -> LocalFuture<'_, Result<(), StoreError>>;
+    fn configure_sync(&self, config: SyncConfig) -> LocalFuture<'_, Result<(), StoreError>>;
+    fn sync_status(&self) -> LocalFuture<'_, Result<SyncStatus, StoreError>>;
+    fn run_gc(&self, volume: Option<VolumeId>) -> LocalFuture<'_, Result<GcReport, StoreError>>;
+    fn export_backup(
+        &self,
+        dest_path: PathBuf,
+        opts: BackupOptions,
+    ) -> LocalFuture<'_, Result<BackupManifest, StoreError>>;
+    fn restore_backup(
+        &self,
+        src_path: PathBuf,
+        opts: RestoreOptions,
+    ) -> LocalFuture<'_, Result<BackupManifest, StoreError>>;
+    fn metrics_snapshot(&self) -> LocalFuture<'_, Result<StorageMetrics, StoreError>>;
+}
+
+pub trait VolumeStore:
+    VolumeReader + VolumeWriter + InboxStore + BlobStaging + VolumeAdmin
+{
+}
+
+impl<T: VolumeReader + VolumeWriter + InboxStore + BlobStaging + VolumeAdmin> VolumeStore for T {}

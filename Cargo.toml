@@ -4,6 +4,7 @@ members = [
     "crates/octoii-script",
     "crates/octoii-shell",
     "crates/octoii-core",
+    "crates/octoii-storage",
     "crates/octoii-ext-std",
     "crates/octoii-ext-host",
     "crates/octoii-client",
@@ -66,6 +67,7 @@ octoii-script = { path = "crates/octoii-script" }
 octoii-shell = { path = "crates/octoii-shell" }
 octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
+octoii-storage = { path = "crates/octoii-storage" }
 octoii-ext-std = { path = "crates/octoii-ext-std" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }

@@ -1,0 +1,23 @@
+[package]
+name = "octoii-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii's volume contract and local storage adapter"
+
+[dependencies]
+blake3.workspace = true
+bytes = { workspace = true, features = ["serde"] }
+futures-util.workspace = true
+postcard.workspace = true
+serde = { workspace = true, features = ["rc"] }
+tempfile = "3"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
