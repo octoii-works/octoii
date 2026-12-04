@@ -271,6 +271,11 @@ pub struct DriverConfigPatch {
 #[derive(Clone, Debug)]
 pub enum ProcEvent {
     StateChanged(ProcState),
+    LiveDelta(super::LiveDelta),
+    TranscriptCommitted {
+        position: super::TranscriptPosition,
+        item: super::TranscriptItem,
+    },
     Exited {
         code: Option<i32>,
         final_snapshot: Option<String>,

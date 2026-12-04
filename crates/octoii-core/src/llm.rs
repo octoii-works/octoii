@@ -174,6 +174,19 @@ pub struct LlmResponse {
     pub thinking_ms: Option<u64>,
 }
 
+impl LlmResponse {
+    /// Project the durable assistant output at the same identity as its live generation.
+    pub fn transcript_items(&self, source_seq: u64) -> Vec<crate::proc_kernel::TranscriptItem> {
+        crate::proc_kernel::assistant_items(
+            self.generation
+                .unwrap_or_else(|| source_seq.saturating_sub(1)),
+            source_seq,
+            &self.text,
+            self.reasoning.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
     #[error("invalid LLM JSON: {0}")]

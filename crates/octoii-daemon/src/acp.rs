@@ -9,6 +9,9 @@ use octoii_core::proc_kernel::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
+mod transcript;
+pub use transcript::AcpTranscript;
+
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_CAPACITY: usize = 128;
 
@@ -30,7 +33,7 @@ impl AcpConnection {
     }
 }
 
-pub enum AcpUpdate {
+enum AcpUpdate {
     V1(v1::schema::SessionNotification),
     V2(v2::schema::UpdateSessionNotification),
 }
@@ -50,10 +53,6 @@ impl AcpPeer {
 
     pub fn caps(&self) -> DriverCaps {
         self.caps
-    }
-
-    pub async fn next_update(&mut self) -> Option<AcpUpdate> {
-        self.updates.recv().await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -139,7 +138,13 @@ impl AcpSession {
     }
 
     pub async fn prompt(&self, text: String) -> Result<AcpPromptOutcome, DriverError> {
-        match &self.protocol {
+        self.protocol.prompt(text).await
+    }
+}
+
+impl AcpSessionProtocol {
+    async fn prompt(&self, text: String) -> Result<AcpPromptOutcome, DriverError> {
+        match self {
             AcpSessionProtocol::V1 { connection, id } => {
                 use v1::schema::{ContentBlock, PromptRequest, TextContent};
                 let response = connection
@@ -164,10 +169,6 @@ impl AcpSession {
                 Ok(AcpPromptOutcome::Accepted(response.message_id))
             }
         }
-    }
-
-    pub async fn next_update(&mut self) -> Option<AcpUpdate> {
-        self.updates.recv().await
     }
 }
 
@@ -300,6 +301,9 @@ impl AcpDriver {
 mod tests {
     use super::*;
     use agent_client_protocol::Builder;
+    use octoii_core::proc_kernel::{
+        DispatchId, NoticeKind, RunId, TranscriptContent, TranscriptPosition, TranscriptProjection,
+    };
     use std::sync::{Arc, Mutex};
 
     fn account() -> DriverAdmission {
@@ -337,9 +341,39 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    async |prompt: v2::schema::PromptRequest, responder, _| {
+                    async |prompt: v2::schema::PromptRequest,
+                           responder,
+                           connection: v2::ConnectionTo<Client>| {
                         assert_eq!(prompt.session_id, "session-v2".into());
-                        responder.respond(v2::schema::PromptResponse::new("accepted-message"))
+                        use v2::schema as s;
+                        let updates = [
+                            s::SessionUpdate::UserMessage(s::UserMessage::new("accepted-message")),
+                            s::SessionUpdate::StateUpdate(s::StateUpdate::Running(
+                                s::RunningStateUpdate::new(),
+                            )),
+                            s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+                                "hello ".into(),
+                                "answer",
+                            )),
+                            s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+                                "world".into(),
+                                "answer",
+                            )),
+                            s::SessionUpdate::StateUpdate(s::StateUpdate::Idle(
+                                s::IdleStateUpdate::new().stop_reason(s::StopReason::EndTurn),
+                            )),
+                        ];
+                        responder.respond(s::PromptResponse::new("accepted-message"))?;
+                        for update in updates {
+                            connection.send_notification_to(
+                                Client,
+                                s::UpdateSessionNotification::new(
+                                    prompt.session_id.clone(),
+                                    update,
+                                ),
+                            )?;
+                        }
+                        Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -354,14 +388,11 @@ mod tests {
                 ..DriverCaps::default()
             }
         );
-        let session = peer
+        let mut session = peer
             .open_session("/".into(), account(), DriverRequirements::default())
             .await
             .unwrap();
-        assert_eq!(
-            session.prompt("test".into()).await.unwrap(),
-            AcpPromptOutcome::Accepted("accepted-message".into())
-        );
+        assert_transcript(&mut session).await;
     }
 
     #[tokio::test]
@@ -383,11 +414,21 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    async |prompt: v1::schema::PromptRequest, responder, _| {
+                    async |prompt: v1::schema::PromptRequest,
+                           responder,
+                           connection: v1::ConnectionTo<Client>| {
                         assert_eq!(prompt.session_id, v1::schema::SessionId::new("session-v1"));
-                        responder.respond(v1::schema::PromptResponse::new(
-                            v1::schema::StopReason::EndTurn,
-                        ))
+                        use v1::schema as s;
+                        for text in ["hello ", "world"] {
+                            let chunk = s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(
+                                s::ContentBlock::Text(s::TextContent::new(text)),
+                            ));
+                            connection.send_notification_to(
+                                Client,
+                                s::SessionNotification::new(prompt.session_id.clone(), chunk),
+                            )?;
+                        }
+                        responder.respond(s::PromptResponse::new(s::StopReason::EndTurn))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -397,14 +438,49 @@ mod tests {
         assert_eq!(peer.protocol_version(), ProtocolVersion::V1);
         assert!(peer.caps().structured_events);
         assert!(!peer.caps().blocks_native_subagents);
-        let session = peer
+        let mut session = peer
             .open_session("/".into(), account(), DriverRequirements::default())
             .await
             .unwrap();
-        assert_eq!(
-            session.prompt("test".into()).await.unwrap(),
-            AcpPromptOutcome::Completed(v1::schema::StopReason::EndTurn)
+        assert_transcript(&mut session).await;
+    }
+
+    async fn assert_transcript(session: &mut AcpSession) {
+        let mut projected = TranscriptProjection::default();
+        let mut deltas = Vec::new();
+        let transcript = tokio::time::timeout(
+            Duration::from_secs(3),
+            session.run_transcript(
+                RunId("run".into()),
+                Some(DispatchId([3; 16])),
+                "test".into(),
+                |delta| {
+                    projected.apply_live(delta.clone());
+                    deltas.push(delta);
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(transcript.status, NoticeKind::Completed);
+        assert_eq!(transcript.items.len(), 2);
+        assert_eq!(transcript.items[0].dispatch_id, Some(DispatchId([3; 16])));
+        assert!(
+            matches!(&transcript.items[0].content, TranscriptContent::Message { markdown, .. } if markdown == "hello world")
         );
+        for (item_offset, item) in transcript.items.iter().cloned().enumerate() {
+            projected.apply_committed(
+                TranscriptPosition {
+                    source_seq: 1,
+                    item_offset,
+                },
+                item,
+            );
+        }
+        for delta in deltas {
+            projected.apply_live(delta);
+        }
+        assert_eq!(projected.into_items().collect::<Vec<_>>(), transcript.items);
     }
 
     #[tokio::test]

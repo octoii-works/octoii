@@ -446,6 +446,8 @@ pub struct ProcRecord {
 
 为避免终端高频刷新污染加密同步，同时保证 iOS 与离线可回溯，对所有 `Proc` 统一实施热/冷分层，并延续 v4 的 **live → durable 收敛语义**（持久记录 `run_id` / `item_id` / `dispatch_id`，使热流条目被权威冷事件确定性替换而不重复）：
 
+执行引用属于 `Proc`，展示引用属于 Session 内的 `Block`。Direct、Acp v2/v1 与 Builtin 在驱动边界统一产出 [RFC-0004 的七类 `TranscriptItem`](0004-octara-display-server.md#结构化-transcript)。以 `(proc_id, instance_gen, run_id, item_id)` 确认条目身份，冷事件提交整项后替换同身份的 `LiveDelta` 投影，晚到热流不能覆盖已提交项。桌面及 iOS 在 Transcript Block 中渲染这套语义，终端使用流式 `octoii proc watch [--json]`。原生 TUI 继续使用 Pty 和 `proc attach`。
+
 | 层次 | 承载路径 | 适用对象与内容 |
 | --- | --- | --- |
 | **热层（Live / Ephemeral）** | `octoii-term` 引擎（daemon 内权威 VT 与 checkpoint）+ `octoii-term-holder`（PTY FD 与 1 MiB 字节尾环）+ 授权本地 UDS / 远程 `octoii/exec/v1` | **不写入 Siphon**。持有权威 VT 状态、有界 scrollback ring，以及 `Acp`/`Direct`/`Builtin` 的流式 token delta。桌面、外部 `attach`、在线时的 iOS 均直接消费热层。 |
@@ -615,7 +617,7 @@ pub trait StructuredSurface {
 
 pub enum ProcEvent {
     StateChanged(ProcState),
-    LiveDelta(LiveDelta),               // 仅走 Live Bus，永不写 Siphon
+    LiveDelta(LiveDelta),               // TranscriptItem 的热增量，仅走 Live Bus
     DurableEvent(ProcLogEntry),         // 写 Session Volume log/<proc_id_16B>/<seq_be64>
     InteractionRequested(PendingInteraction),
     /// 纯观测配额上报（协议事件 / 响应头 / 429 错误），由非热路径 QuotaTracker 消费
@@ -775,6 +777,8 @@ pub enum ProcEvent {
 | **Slice 2** | **在固定版本真实 Siphon 上落地 `VolumeStore` / `OctoiiStore` 适配路径**；明确 4 种打开权限（daemon 写者、桌面只读 reader 卷信封、iOS 嵌入 runtime、Blind Hub）；完成双端故障与实验 ABI 等价验证（不要求在此阶段清除 Slice 3 才迁移的旧 crate 依赖） | 实测跑通 **2 设备同步 + 1 轮撤权 + 1 次 GC 重基 + 1 次跨段 `ResyncRequired` + 1 次含附件事件归档→删热引用→换钥 GC→对端读回附件本体** + **四步黄金故障序列**（手机离线签批 → 主控失租 → Hub GC → 主控与手机反向重连：原意可查、旧授权不可执行、UI 不误显为已执行） |
 | **Slice 3** | 迁移真实外部驱动（`Direct` / `Acp` v2 优先、兼容稳定 v1）与 `Builtin` 驱动；贯通执行端 `DispatchLog`、`Outbox`、`Alarm`、单 `Proc` 隔离 `Rewind`、失租取消与 `Unknown`；补齐本地派生跨 `Session` 全文索引；**最后一个旧消费者迁完后删除 `siphon-durable`、落实全仓零私有 Siphon Git 依赖并正式冻结 `siphon_abi_v1`** | 用旧基线全部故障用例验证新 owner；通过 `tools/check_layers.py` 全仓依赖门禁与 C-ABI 生命周期三时序+关闭后释句柄测试；保持 `-O0` 参考路径与 `StateVerifier` 等价通过 |
 | **Slice 4** | 开放跨机 `octoii/exec/v1`（`vps/p3`）、iOS 离线审批与停稳快照、Octara 内置 GPU 真 VT 终端窗格、完整图层重合成 `ui shot`（含终端独立 `terminal:capture` 权限） | 验通主控失联期间远端退出、换钥撤权后旧手机重连、`Workspace` 迁移期间收到旧审批、以及混合窗口（受控 Browser + 终端 + `SecuritySurface` + `Redacted<T>`）安全截屏与逐像素断言 |
+
+Slice 3 同时验证三类结构化驱动的 Transcript 同形、冷热重放去重及权限边界。Slice 4 的 Window Manager 按 `BlockRef` 组合各内容通道，具体验收见 RFC-0004。
 
 ---
 

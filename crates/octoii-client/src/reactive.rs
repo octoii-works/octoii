@@ -1,5 +1,6 @@
 //! Persistent scope projections and device-local UI focus.
 mod events;
+mod transcript;
 pub use events::{EventHistory, EventRange};
 
 use crate::{Error, Result};
