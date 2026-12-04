@@ -1,6 +1,6 @@
-# RFC-0002：Siphon 瘦身与 `StateStore` 适配规格
+# RFC-0002：Siphon 瘦身与 `VolumeStore` / `OctoiiStore` 适配规格
 
-- **状态**：Proposed（配套 [RFC-0001](0001-agent-os-proc-kernel.md) 子规格；不影响当前 v4 代码与锁文件）
+- **状态**：Proposed（面向 Slice 2–3 演进基线；待 Slice 3 最后一个旧消费者迁出后正式冻结 `siphon_abi_v1`）
 - **日期**：2026-12-04
 - **实测基线**：Siphon `v0.0.1 @ 13c09cea87d3ec9a5b20ab1e8be12b1b264a8091`（12 crates，约 107.6K 行 Rust）
 
@@ -8,154 +8,232 @@
 
 ## 1. 目标与核心结论
 
-在 [RFC-0001](0001-agent-os-proc-kernel.md) 将 Octoii 重构为 **平等 `Proc` 微内核** 后，Siphon 不再需要承担 LLM Turn 执行器、远程进程沙盒或产品桥接职责；**但经逐文件极端场景审查（Chesterton's Fence），Siphon 既有的存储、多分区冷热调度、E2EE 同步、盲中继 GC、自动冷归档与弱网/云端加速护城河全部保留，并通过极简 C-ABI 开箱自动运转**。
+在 [RFC-0001](0001-agent-os-proc-kernel.md) 将 Octoii 重构为 **平等 `Proc` 微内核** 后，Siphon 不再需要承担 LLM Turn 执行器、远程进程沙盒或产品桥接职责；但经逐文件极端场景审查，Siphon 既有的存储引擎（含本地段式后端 **`PackStore`** 与云端对象/分层后端）、多卷冷热调度、E2EE 同步、盲中继 GC、自动冷归档与弱网/云端加速护城河全部保留。
 
 本次边界重整聚焦达成四个硬目标：
-1. **只拆错位边界、零误伤核心护城河**：仅删除 `siphon-durable` 的 LLM Turn 执行器主体（抽离完整 `mailbox` 与通用 `archive` 进 `siphon-db`），并将 `siphon-sandbox`（零损耗拆分迁回 `octoii-term` / `octoii-sandbox` / `octoii/exec/v1`）与 `siphon-octoii-bridge` 移出 Siphon 仓库；**保留 9 个核心 crate（含 `siphon-node` 藏于 `siphon-ffi` 之后作为内部多分区引擎总管）**。
-2. **彻底去 `Scope` 化与双向不泄露**：Siphon 底层统一采用纯存储视角术语 **`Partition`**；Octoii 领域层不再裸用任何 Siphon 类型，仅通过 `StateStore` 4 个极简数据面 Trait（**9 方法**）+ 1 个控制面 Trait（`StorageAdmin`）交互。
-3. **默认逆序扫描 + 自动冷归档 + 离线灾备**：`SnapshotView` 默认采用 **`ScanOrder::Desc`（逆序，最新在前）**；热转冷归档通过 `PartitionSpec::ColdArchiveRule` 内置在 Siphon 中由 `siphon-node` P2 自动封存、读侧 100% 透明；离线全密文灾备导出/恢复收口在 `StorageAdmin`。
-4. **机制内聚、零旋钮最优默认**：上层只需选择 `TargetProfile::{Desktop, Mobile, CloudNode}`，所有核心机制（冷热休眠、MLFQ P0/P1/P2、Group Commit、TOAST 大值溢出、自动冷归档、自动在线/盲存储 GC、离线 `GcPublicationFenced` 自动重基、持久双向双车道同步）全部默认启用最优参数运转。
+1. **只拆错位边界、按安全构建顺序退场**：`siphon-durable` 的 LLM Turn 执行器主体**延后至 Slice 3 最后一个消费者迁完后再删除**（先抽离完整 `inbox` 与通用 `archive` 进 `siphon-db`）；`siphon-sandbox`（零损耗拆分迁回 `octoii-term` / `octoii-sandbox` / `octoii/exec/v1`）与 `siphon-octoii-bridge` 移出 Siphon 仓库；**保留 9 个核心 crate（含 `siphon-node` 藏于 `siphon-ffi` 之后作为内部多卷引擎总管）**。
+2. **统一 `Volume` 术语与单一契约 Owner**：
+   - Siphon 与开源 **`siphon-sdk`** 底层统一使用纯存储视角术语 **`Volume`**，只拥有产品无关的通用存储接口 **`VolumeStore` / `VolumeAdmin`** 与稳定 C-ABI；
+   - Octoii 侧由唯一适配层 **`octoii-storage`（`OctoiiStore`）** 拥有领域映射、确定性 `VolumeId` 派生、键编码与产品级不变量（如跨 `Session` 的 `Outbox` 与审批协调）。
+3. **补齐全部存储正确性闭环**：用 **`StagedBlob` → `BlobRef`** 原子移交 GC pin；用不透明已验证 **`Cursor`** 与原子 `watch_prefixes` 消除分叉、回退与订阅空窗；将 **`ReadView`** 全面异步化以匹配透明冷段拉取；用整头 **`AckInboxHead`** 与受控重基闭合脱机 `Inbox`；用定长二进制键与条数+字节双限修复自动 **`Archive`**；用前台 **`tombstone_volume`** 与独立跨卷 **`Backup`** 取代不实承诺。
+4. **机制内聚、区分默认参数与性能基准**：调用方按 `TargetProfile::{Desktop, Mobile, CloudNode}` 装配默认策略；明确区分**默认参数**（如 `hot_tail_keys = 512`、`segment_keys = 1024`、Watch 合批 `30–60 ms`）与**指定硬件上的实测基准**，不把默认参数包装成无条件硬性能承诺。
 
 ---
 
-## 2. Siphon 12 个 Crate 精确归位与零误伤清单（基于 `13c09ce` 实测）
+## 2. Siphon 12 个 Crate 精确归位与跨模块迁移不变量清单
+
+### 2.1 Crate 归位总览（基于 `13c09ce` 实测）
 
 | Crate | `src/` 规模 | 处置决策 | 具体改造内容与极端场景保全 |
 | --- | --- | --- | --- |
-| **`siphon-kernel`** | 9 files / 2.1K 行 | **完整保留** | 保留 `aligned`、`arena`、`binary_fuse`、`radix`、`simd`、`timing_wheel`、`entity`、`metrics`（服务内部 `siphon-node` 与 `siphon-store`） |
-| **`siphon-store`** | 19 files / 8.0K 行 | **完整保留并更名** | 保留 PackStore 4 KiB 单日志 Group Commit、加密帧（`Standard` / `HighSensitivity`）、`Lease`、`FenceInfo`、`ObjectChunkStore`/`TieredStore`/`NamespacedChunkStore`（云中继后端）、`O_DIRECT`/`io_uring`（云节点 feature）与 `fault`；`ScopeId` 统一更名为 **`PartitionId`** |
-| **`siphon-db`** | 28 files / 11.8K 行 | **保留并吸收 2 个通用原语** | 保留 Prolly Tree、FastCDC `blob`、TOAST 透明大值溢出、3-Way Merge（`history.rs`）、`NodeCache`、`DeltaRing`、`snapshot_advance`、可选 `DerivedIndex`（`flat`/`trigram`/`gcs`）、`DbLimits` 写前 Fail-Fast；**从 `siphon-durable` 完整迁入去 Turn 化的 `mailbox` 与通用前缀自动冷归档 `archive`** |
-| **`siphon-node`** | 12 files / 7.6K 行 | **保留并内部化（藏于 FFI 后）** | 不再作为 Octoii 外部 Actor 调度器暴露；在「1 Session = 1 Partition」下作为 `libsiphon` 内部总管，承担数千分区的 `Cold ↔ Warm ↔ Active` 休眠（64B `ScopeCore`）、`SyncMux` 信用复用、全盘 `GcCoordinator` 与 P0/P1/P2 公平调度；仅解除 `dev-dependencies` 对 `siphon-durable` 的依赖 |
+| **`siphon-kernel`** | 9 files / 2.1K 行 | **完整保留** | 保留 `aligned`、`arena`、`binary_fuse`、`radix`、`simd`、`timing_wheel`、`entity`、`metrics` |
+| **`siphon-store`** | 19 files / 8.0K 行 | **完整保留并更名** | 保留本地段式存储后端 **`PackStore`**（4 KiB 扇区对齐单日志 Group Commit、`PackReader`）与云端 `ObjectChunkStore`/`TieredStore`/`NamespacedChunkStore`、加密帧（`Standard` / `Strict`）、`Lease`、`FenceInfo`、`O_DIRECT`/`io_uring` 与 `fault`；`ScopeId` 统一更名为 **`VolumeId`** |
+| **`siphon-db`** | 28 files / 11.8K 行 | **保留并吸收 2 个通用原语** | 保留 Prolly Tree、FastCDC `blob`（`stage_blob` + `BlobRef` 原子 pin）、TOAST 透明大值溢出、3-Way Merge（`history.rs`）、`NodeCache`、`DeltaRing`、`snapshot_advance`、可选 `DerivedIndex`、`DbLimits` 写前 Fail-Fast；**从 `siphon-durable` 完整迁入通用 `inbox` 与通用定长前缀冷归档 `archive`** |
+| **`siphon-node`** | 12 files / 7.6K 行 | **保留并内部化（藏于 FFI 后）** | 不再作为 Octoii 外部 Actor 调度器暴露；作为 `libsiphon` 内部多卷总管，承担数千 `Volume` 的 `Cold ↔ Warm ↔ Active` 休眠（64B 元数据）、`SyncMux` 信用复用、全盘 `GcCoordinator` 与 P0/P1/P2 公平调度（含 P2 最低进展与磁盘压力策略） |
 | **`siphon-tokio`** | 6 files / 2.2K 行 | **保留** | 保留 `TokioPackReader`、credit 同步通道、`tunnel` 集成，移除 `durable`/`sandbox` 胶水 |
-| **`siphon-sync`** | 9 files / 6.8K 行 | **完整保留** | 保留持久双向增量 `SyncSession`、SY v2、Negentropy、Snap-sync、Merkle 证明与可选 RIBLT（术语对齐 `PartitionId`） |
-| **`siphon-hub`** | 7 files / 3.3K 行 | **完整保留** | 保留 Blind Hub 密文中继、`BinaryFuse` 盲存储 GC（含 `GcPublicationFenced { cutoff_ms }`）、`mirror` 与 `recovery` |
-| **`siphon-net`** | 9 files / 3.5K 行 | **完整保留（按 Profile 装配）** | 保留插在 `octoii-tunnel` 4 个 SPI 上的商业加速层（移动 Wi-Fi↔5G Make-before-Break、弱网 P0 FEC、Relay Backbone、Linux GSO/`io_uring`、多租户 QoS） |
-| **`siphon`** | 2 files / 0.3K 行 | **保留并精简** | 保留 `TargetProfile::{Desktop, Mobile, CloudNode, WasmEdge}` 最优默认预设门面，删除 `durable` / `sandbox` / `bridge` feature |
-| **`siphon-durable`** | 14 files / 8.1K 行 | **抽离 2 模块后删除** | 完整抽离 `inbox.rs`（含 `rebase_detached_inbox`）→ `siphon-db::mailbox`、通用化 `archive.rs` → `siphon-db::archive`；删除 LLM Turn 状态机（`engine.rs` / `turn.rs` / `handler.rs` / `checkpoint.rs` / `record.rs` 等） |
-| **`siphon-sandbox`** | 12 files / 7.7K 行 | **移出 Siphon、零损耗拆分归位** | **绝不丢弃任何极端场景代码**：<br>• `process/{macos,linux,unix,pty}.rs`（XNU `release_pty_exit` 防死锁、`TIOCPTYGNAME`/`TIOCGPTPEER`、fork 后 `CLOEXEC` 清理、`ProcessIdentity` 防 PID 复用误杀）→ 迁入开源 **`octoii-term`**<br>• Seatbelt（防 `DYLD_*` 注入）+ Landlock/Seccomp + FD-Safe `PathPolicy`（防 TOCTOU/symlink 逃逸）→ 迁入 **`octoii-sandbox`**<br>• `remote.rs` + `managed.rs` + `output.rs`（`AuthenticatedExecSession`、`action_digest` 服务端重算、防遗忘重试日志、信用流控与截断水位）→ 迁入 Octoii 作为 **`octoii/exec/v1`** 核心 |
-| **`siphon-octoii-bridge`** | 5 files / 1.4K 行 | **移出 Siphon** | 迁回 Octoii 仓库作为可选外部 HTTP/SSE/MCP 桥接扩展，彻底移除 Siphon 对 `octoii-durable-*` 的反向依赖 |
+| **`siphon-sync`** | 9 files / 6.8K 行 | **完整保留** | 保留持久双向增量 `SyncSession`、SY v2、Negentropy、Snap-sync、Merkle 证明与可选 RIBLT（术语对齐 `VolumeId`） |
+| **`siphon-hub`** | 7 files / 3.3K 行 | **完整保留** | 保留 Blind Hub 密文中继、`BinaryFuse` 盲存储 GC（含 `GcPublicationFenced { cutoff_ms }`）、`mirror` 与认证拒绝原因编解码（`siphon_hub::recovery`，注：它不是整机备份协议） |
+| **`siphon-net`** | 9 files / 3.5K 行 | **完整保留（按 Profile 装配）** | 保留插在 `octoii-tunnel` SPI 上的移动弱网切换、P0 FEC、Relay Backbone、Linux GSO/`io_uring` 与多租户 QoS |
+| **`siphon`** | 2 files / 0.3K 行 | **保留并精简** | 保留 `TargetProfile::{Desktop, Mobile, CloudNode, WasmEdge}` 预设门面，待 Slice 3 后移除 `durable` / `sandbox` / `bridge` feature |
+| **`siphon-durable`** | 14 files / 8.1K 行 | **Slice 2 抽离 2 原语，Slice 3 迁完后删除** | 抽离 `inbox.rs` → `siphon-db::inbox`、`archive.rs` → `siphon-db::archive`；其余不变量按 2.2 节迁入 `ProcKernel` / `OctoiiStore` / `Builtin` 后，于 Slice 3 最后一个消费者退场后删除 |
+| **`siphon-sandbox`** | 12 files / 7.7K 行 | **移出 Siphon、零损耗拆分归位** | 按 2.2 节拆分迁入开源 `octoii-term`、`octoii-sandbox` 与 `octoii/exec/v1` |
+| **`siphon-octoii-bridge`** | 5 files / 1.4K 行 | **移出 Siphon** | 迁回 Octoii 仓库作为可选外部 HTTP/SSE/MCP 桥接扩展 |
 
----
+### 2.2 跨模块迁移不变量清单（防止拆分丢契约）
 
-## 3. `siphon-db` 内置两大自动化原语与开箱最优默认机制
-
-### 3.1 通用脱机信箱（`siphon-db::mailbox`，完整保留极端场景重基）
-- **定位**：允许**不持有写入 Lease** 的已授权设备（离线 iOS 批复 `SignedApproval`、主控离线时远端 `vps` 上报 `Blocked` 快照）向目标 `Partition` 投递带 16 字节幂等键的 `MailboxEntry`。跨机永远不抢占 Lease，读侧（`read_detached`）零写锁合并主流与待处理信箱。
-- **撞上 Blind Hub GC 后的内部自动重基（核心极端场景防御）**：当离线设备重连投递撞上 `HubError::GcPublicationFenced { cutoff_ms }` 时，由 `libsiphon` 内部自动调用 `rebase_detached_inbox` 将本地离线意图重放到最新权威头（`hlc > cutoff_ms` + 新签名）后重投，上层无需写脏重试代码。
-- **防篡改隔离 + 恰好一次消费**：主控端 `drain` **只提取并校验系统信箱前缀下的条目**（绝不盲目合入 detached 分支对其他业务键的修改），检测同 ID 异载荷冲突攻击，并在 `PartitionWriter::commit` 中与业务写入、幂等 `seen_key` 及 `WriteOp::AckMailbox` 放进**同一笔原子 CAS 事务**。
-
-### 3.2 内置自动热转冷归档（`siphon-db::archive` + `siphon-node` P2）
-- **声明式策略（零业务层键空间污染）**：通过 `PartitionSpec` 声明 `ColdArchiveRule`：
-  - **默认最优参数**：`hot_tail_keys = 512`（远超首屏 48 turns / 256 events 窗口，日常 99% 读取只走热树）、`segment_keys = 1024`（每满 1024 条封存 1 个不可变 FastCDC `BlobLink`，兼顾压缩率与移动端按需拉取粒度）、`stream_delimiter = Some(b'/')`（按子流 `log/<proc_id>/` 各自维护独立归档水位，多 `Proc` 互不干扰且单 `Proc` 读保持 `O(limit)`）。
-- **硬性 `AppendOnly` 约束（绝不搞冷热叠层 Tombstone）**：冷归档仅允许用于单调追加前缀（如 `log/`）；若写入尝试修改或删除 `<= archived_through_key` 的已封存历史键，在 `put` 阶段 **Fail-Fast 返回 `StoreError::ArchivedKeyImmutable`**。
-- **后台无感封存**：`siphon-node` 的 `P2` 调度器在持租节点空闲时自动发起单笔 Fenced CAS 封存（写系统冷段索引 + 推游标 + 裁热键）；若期间前台 `P0` 写入推进了 Head，P2 自动让步，零阻塞、零损坏。
-- **读侧 100% 透明（默认 `ScanOrder::Desc` 逆序）**：
-  - `SnapshotView::scan_prefix` / `scan_range` **默认逆序（`ScanOrder::Desc`，最新在前）**，读取最新 N 条永远只碰热树 `O(limit)`；
-  - 向上翻阅历史跨过归档水位时，Siphon 自动按需解码本地缓存冷段或向 Blind Hub 拉取对应加密冷段；若移动端离线且本地缺失该冷段，显式返回 `StoreError::ColdSegmentUnavailable { blob_ref }` 供 UI 优雅提示“联网加载更早历史”。
-
-### 3.3 开箱最优默认机制总表（Zero-Knob Optimal Defaults）
-
-调用方打开 `libsiphon` 时只需声明 `TargetProfile::{Desktop, Mobile, CloudNode}`，所有核心机制默认启用最优策略，不向业务层泄漏调参复杂度：
-
-| 机制维度 | 默认最优行为 / 参数 | 说明 |
-| --- | --- | --- |
-| **扫描顺序** | `ScanOrder::default() = Desc`（逆序，最新在前） | 杜绝首屏误扫最老冷段，热尾读取恒为 `O(limit)` |
-| **自动冷归档** | `hot_tail_keys = 512`、`segment_keys = 1024`、`delimiter = '/'` | `siphon-node` P2 自动单笔 CAS 封存，热树永不膨胀 |
-| **多分区托管** | `Cold ↔ Warm ↔ Active`（冷分区 64B `ScopeCore`）+ 3 级 MLFQ | `P0` 交互/租约 > `P1` 定时/回执 > `P2` 后台归档/同步/GC；同 tick 并发写自动 Group Commit |
-| **大值与写前校验** | TOAST/BlobDB 透明溢出默认开启 + `DbLimits` 写前 Fail-Fast | 杜绝 ≥64 KiB 值在 Prolly `rollup` 时砖分区；超限在 `put` 立即失败 |
-| **在线 GC 与盲中继 GC** | `siphon-node` P2 按脏块比例/周期自动触发 | 全盘 `GcCoordinator` Mark-and-Sweep + 云端 `BinaryFuse` 摘要；删废弃 Session 直接走 `drop_partition` O(1) 物理回收 |
-| **离线信箱重基** | 遇 `GcPublicationFenced { cutoff_ms }` 内部自动重基重试 | 离线端多天断网恢复后自动对齐权威头，上层零重试样板 |
-| **同步与传输** | 持久双向增量 `SyncSession` + 控制/批量双车道 + Watch 30–60ms 合批 | `Desktop`：高速 PackStore + LZ4；`Mobile`：紧凑内存预算 + LZ4 + 弱网 `siphon-net` 切换；`CloudNode`：`O_DIRECT`/`io_uring` + 多租户 + `ObjectChunkStore`/`TieredStore` |
-| **错误与恢复** | M9.1 结构化恢复错误全链路透传 + 跨段翻转显式 `ResyncRequired` | `Conflict`/`EpochFenced`/`GcPublicationFenced` 均带最新坐标实现 1-RTT 确定性恢复 |
-
----
-
-## 4. `StateStore` Trait ↔ Siphon 1:1 映射表
-
-[RFC-0001 第 3.3 节](0001-agent-os-proc-kernel.md#L81-L231) 定义的 **4 个数据面 Trait（9 个方法）+ 1 个控制面 Trait（`StorageAdmin`）** 与收束后 Siphon 的精确映射关系如下：
-
-| `StateStore` Trait 方法 | 对应 Siphon 原语 | 关键不变量 |
-| --- | --- | --- |
-| `PartitionReader::snapshot` | `siphon_db::PartitionReader::open_snapshot` | 零写锁验证读（Canonical Watermark），默认 `ScanOrder::Desc` 透明跨热/冷段 |
-| `PartitionReader::advance` | `siphon_db::PartitionReader::snapshot_advance` | 增量延伸返回 `Advanced(snap)`；跨段翻转/跳跃显式返回 `ResyncRequired` |
-| `PartitionReader::watch_prefixes` | `siphon_db::PartitionWatch` + `DeltaRing` + `RadixTree` | 30–60ms 合批，仅推送命中前缀的 key-only 变更 |
-| `PartitionWriter::acquire_lease` | `siphon_store` 签名 `Lease` + `FenceInfo` | 单主控持租（跨机不抢占，离线端仅走 `Mailbox`）；租约失效携带 `FenceInfo` |
-| `PartitionWriter::commit` | `siphon_db::PartitionTx` 原子 CAS + `siphon-node` Group Commit | 校验 `lease.epoch`、`expected_rev`、`ExpectAbsent`/`ExpectHash`、拒绝修改已归档旧键，同事务 `AckMailbox` |
-| `MailboxStore::enqueue` | `siphon_db::mailbox::enqueue` + 自动 `rebase_detached_inbox` | 无需持 Lease；幂等去重；撞上 Hub GC 自动重基 |
-| `MailboxStore::peek` | `siphon_db::mailbox::peek` / `read_detached` | 仅读取受隔离验证的信箱条目，配合 `AckMailbox` 原子消费；读侧支持离线合并呈现 |
-| `BlobStore::put_blob` / `get_blob` | `siphon_db::blob`（FastCDC `BlobCap`） | 内容寻址大对象，支持离线懒加载与全盘 GC 可达性追踪 |
-| `StorageAdmin::open_partition` / `drop_partition` | `siphon_node::NodeHost` + `siphon_store` 分区注册/删除 | 声明加密帧、`PrefixMerge` 与 `ColdArchiveRule`；删废弃 Session 走 `drop_partition` O(1) 物理回收 |
-| `StorageAdmin::configure_sync` / `sync_status` | `siphon_node::SyncMux` + `siphon_sync` + `siphon_hub` + `siphon_net` | 按 `TargetProfile` 自动装配最优传输/弱网策略；`MasterRootKey` 仅在打开引擎时经安全存储注入 |
-| `StorageAdmin::run_gc` | `siphon_node::GcCoordinator` + `siphon_hub::gc` | 正常由 P2 自动触发；保护全部活跃分区根、冷段索引与 `BlobRef` |
-| `StorageAdmin::export_backup` / `restore_backup` | `siphon_store` 一致 `GcEpoch` 快照导出 + `siphon_hub::recovery` | 导出全密文可校验离线灾备包（可安全存 NAS/硬盘/iCloud），恢复前验证全部 Merkle 与签名头 |
-| `StorageAdmin::metrics_snapshot` | `siphon_kernel::MetricsSink` 内部原子聚合 | 一次性拉取观测快照，零热路径跨 FFI 回调 |
-
----
-
-## 5. Octoii 存储适配层（`octoii-storage`）：领域 ID 到 Siphon 分区的唯一桥梁
-
-为严格守住 **「Siphon 不向上泄露，业务 Scope 不向下泄露」**，在 Octoii 中设立单一存储适配层（对外只暴露强类型业务接口，对内实现 `StateStore` 映射）：
-
-### 5.1 确定性分区派生（全局仅 4 类分区）
-
-| 业务分区 | `PartitionId` 派生公式（取 BLAKE3 前 16 字节） | `Sensitivity` | 合并规则（`PrefixMerge`） |
+| 原模块与原子操作 | 目标 Owner | 失败 / 异常结果契约 | 必须继承验证的故障用例 |
 | --- | --- | --- | --- |
-| **`Catalog`** | `blake3("octoii/v1/partition/catalog" \|\| authority_id)` | `Standard` | 默认 `LwwHlc`（Workspaces、Devices、Session 摘要、`agents/*.md` 元数据、Grants；**`QuotaTracker` 态势严格按状态跃迁或 ≥5 分钟节流写入，避免高频刷写引发多余多端同步**） |
-| **`Secrets`** | `blake3("octoii/v1/partition/secrets" \|\| authority_id)` | **`HighSensitivity`** | 默认 `FencedOnly`（禁压缩 + Padmé 填充，独立加密域） |
-| **`Memory`** | `blake3("octoii/v1/partition/memory" \|\| authority_id)` | `Standard` | `LwwHlc` + 乐观 `ExpectHash`（长期记忆与可复用 Skills） |
-| **`Session(id)`** | `blake3("octoii/v1/partition/session" \|\| session_id)` | `Standard` | 见 5.2 节键空间表（**1 `Session` = 1 `Partition`**，落实 `D-1`） |
-
-> **跨 `Session` 长期规模化搜索**：`Catalog` 仅保存标题、标签与近期摘要；面对数千条历史 `Session` 的全文检索，由每台设备维护一份**本机派生的只读全文索引**（从本地 PackStore 异步增量构建，**不参与跨端同步**），避免一次搜索打开数百个加密分区。
-
-### 5.2 `Session` 分区键空间规范（完整、正交、零冗余）
-
-| 键前缀 | 合并策略 | 写入内容与说明 |
-| --- | --- | --- |
-| `meta` | `LwwHlc` | `SessionMeta`：标题、`workspace_id`、worktree/host 绑定、窗口布局提示、创建时间 |
-| `procs/<proc_id>` | `FencedOnly` | `ProcRecord`：逻辑身份、父子树、`DriverTier`、`AttentionState`、摘要（**严禁写入本机 PID / holder UDS / 本地凭证路径**） |
-| `log/<proc_id>/<seq_be64>` | `FencedOnly` + 自动冷归档（按 `/` 子流） | L1/L2 结构化事件流或 L0 稀疏语义节点；`AppendOnly` 声明 `ColdArchiveRule`（默认热尾 512 / 每段 1024），`ScanOrder::Desc` 读侧透明跨冷热段 |
-| `approvals/<approval_id>` | `FencedOnly` | 待处理审批与唯一胜出裁决（通过 `WriteOp::ExpectAbsent` 原子防多端脑裂） |
-| `receipts/<proc_id>/<tool>/<idem_key>` | `FencedOnly` | Syscall / 扩展幂等执行回执（通过 `WriteOp::ExpectAbsent` 防重放） |
-| `artifacts/<artifact_id>` | `FencedOnly` | 版本化 Artifact 清单，大文件内容指向不可变 `BlobRef`（Session 内所有 `Proc` 共享） |
-| `views/<view_id>` | `FencedOnly` | 持久 `ScenePacket` / 视图状态（Session 内共享） |
-| `scratch/<key>` | `FencedOnly` | Session 共享草稿本（通过 `WriteOp::ExpectHash` 乐观并发编辑） |
-| `driver/<proc_id>/<key>` | `FencedOnly` | 驱动私有耐久状态（例如 `NativeAgentDriver` 回滚检查点 `ckpt/<turn>` + `BlobRef`、`octoii-script` 的 `ScriptCheckpoint`） |
-| `_mailbox/`（系统保留） | `Mailbox` | 跨端脱机指令（iOS `SignedApproval` / `ProcSend` / `Interrupt`，或主控离线时已配对 `vps` 投递的 `Blocked` 停稳快照） |
-
-### 5.3 双后端可插拔（支撑测试、DST 与未来模式 A 开源出口）
-1. **`SiphonSdkStateStore`（闭源生产后端，经 C-ABI 接入）**：通过开源极薄封装 `siphon-sdk` 绑定预编译 `libsiphon`，提供完整 E2EE、PackStore、FastCDC、SY v2 同步、Blind Hub 与在线 GC。
-2. **`MemStateStore` / `LocalStateStore`（轻量本地后端）**：~300 行纯内存/本地文件实现同一套 4 个 Trait，用于 `octoii-core` 毫秒级单元测试、`SimCluster` 确定性仿真，以及开源单机无同步版无头内核（RFC-0001 模式 A）时的默认零私仓后端。
+| `siphon-durable`：跨 `Session` 持久 `signal` / `outbox` | `ProcKernel::Kernel` + `OctoiiStore` | 源端写入 `outbox/<id>` 持久留痕，目标端按幂等键去重收敛；失租即停止投递，不丢不重 | 源端发后崩溃恢复、目标端重复接收去重 |
+| `siphon-durable`：持久 `alarm`（定时唤醒） | `ProcKernel::Kernel` | 持久化于 `Session` 卷；失租立即取消本机触发；到点唤醒必须复核当前租约与状态 | 失租后旧主控禁止触发定时副作用、重启后按时恢复唤醒 |
+| `siphon-durable`：运行中 effect 确认与失租取消 | `ProcKernel::Gate` + `EffectJournal` | 先持久预留 `effect_id` 再派发；失租取消未发副作用；已发未确认恢复后按原 ID 对账，无法证明标 `Unknown` | 派发后回执落盘前崩溃、失租瞬间并发派发拦阻 |
+| `siphon-durable`：`checkpoint` 与 `rewind` | `Drivers::Builtin`（`driver/<proc_id>/...`） | 在新 Fenced Commit 中仅恢复该 `Proc` 私有 KV 与 `BlobRef`，保留当前历史与系统队列；**绝不回滚同 `Session` 兄弟 `Proc` 的 `Artifact`、审批或回执** | 同 `Session` 双 `Proc` 并发写 Artifact 后单个 `Builtin` 执行 Rewind |
+| `siphon-sandbox`：`process/{macos,linux,unix,pty}.rs` | 开源 `octoii-term`（`octoii-term-holder`） | 保留 `TIOCPTYGNAME`/`TIOCGPTPEER`、`CLOEXEC` 清理、XNU `release_pty_exit` 与 `ProcessIdentity`；明确区分非子进程组平台差异（Linux `pidfd` vs macOS `Unsupported`） | XNU 强退不卡死、PID 回绕防误杀、FD 泄漏检查 |
+| `siphon-sandbox`：Seatbelt / Landlock / Seccomp + `PathPolicy` | `octoii-sandbox`（经 `pre_exec` 钩子交由最终 `fork/exec` 方） | PTY 分支在同一 `pre_exec` 原子序列内执行 **`verified cwd FD → setsid/ctty → isolation.apply()`**，非 PTY 批命令分支执行 **`verified cwd FD → setpgid → isolation.apply()`**；无法落实所请求的隔离策略时拒绝启动 | symlink/TOCTOU 逃逸拦截、`DYLD_*` 清理、未落实隔离拒启 |
+| `siphon-sandbox`：`remote.rs` + `managed.rs` + `output.rs` | Octoii `octoii/exec/v1` | 执行宿主先持久预留 `effect_id` 再启动进程（拒绝同 ID 异摘要，旧代次存在未决 `Running/Orphaned/Interrupted` 时围栏新代次）；保留非 PTY 命令输出捕获与截断水位、`action_digest` 服务端重算与 journal 写失败确定性清理 | journal 写失败清理、跨 `fencing_epoch` 未决围栏、断连重连按原 `effect_id` 对账、防调包拒绝 |
 
 ---
 
-## 6. Siphon 稳定 C-ABI 边界（`siphon-ffi` + `siphon-sdk`）
+## 3. `siphon-db` 核心自动化原语与完整正确性契约
 
-正因为 `StateStore` 已经收敛为 **4 个数据面 Trait（仅 9 个方法）+ 1 个 `StorageAdmin` 控制面 Trait**，Siphon 通过稳定 **C-ABI（`siphon_abi_v1`）** 独立分发预编译产物，彻底消除 Octoii 对私有 Siphon Git 源码仓的依赖（替代 v4 的私有 Cargo Git 依赖约定）：
+### 3.1 `StagedBlob` → `BlobRef` 两阶段 GC 根保全
+
+彻底废弃“先独立 `put_blob` 再裸写业务字节”的漏 pin 路径，改为引擎内可枚举的两阶段所有权与边集合管理：
+1. **暂存态（`BlobStaging::stage_blob`）**：返回 `StagedBlob`（持有本机内存活 GC pin；注意：本机内存 pin 对离线远端 Blind Hub 不可见，只有随 `commit` 发布后才进入 Hub GC 根）。调用方通过 `staged.blob_ref()` 读取**不透明能力句柄 `BlobRef`**（内部完整承载底层 64B 解密能力 + `key_epoch` + `size`，跨设备与密钥轮换零信息丢失）；未提交而取消时 `StagedBlob::drop` 自动释放本机 pin。
+2. **原子转正与既有引用续链（`VolumeWriter::commit` / `InboxStore::enqueue`）**：
+   - `WriteOp::Put { key, value, blobs: Vec<BlobAttach> }` 同时支持新转正的 `BlobAttach::Staged(StagedBlob)` 与从已验证 `ReadView` 续链的 `BlobAttach::Existing(BlobRef)`；
+   - **覆盖行定义完整边集合**：覆盖某键时，引擎将 `blobs` 视为该行的新完整 `BlobRef` 边集合（例如更新 Artifact 标题但保留旧附件，只需传入 `Existing(old_ref)` 即可保边）；`WriteOp::Delete { key }` 同步解除该行登记的 `BlobRef` 边；
+   - **归档与确认自动转移边**：冷归档 CAS 封存并删除热行时，引擎同步将段内事件引用的附件 `BlobRef` 边原子转移到归档段根；`AckInboxHead` 原子转移所需 detached 附件 `BlobRef` 边。
+3. **完备的 GC 根集合**：全盘 `GcCoordinator` 与盲中继 `BinaryFuse` 必须联合保护 5 类根——① 全部活跃卷主头可达的 Prolly 节点与行级登记 `BlobRef`、② 活跃冷归档段及其转移保留的段内附件 `BlobRef`、③ 未确认 detached `Inbox` 分支声明的 `BlobRef`、④ 本机内存存活的 `StagedBlob` 与 `ReadView` 快照 pin（仅限本机 GC 可见）、⑤ 进行中的同步传输与 `Backup` 导出 pin。
+
+### 3.2 通用脱机入站提案箱（`siphon-db::inbox`）
+
+- **无写租约的授权只读合并与 detached 通知**：不持有 `LeaseGuard` 的离线端（如 iOS）既可通过 `InboxStore::enqueue` 追加提案，也可通过 **`ReadView::read_inbox_pending`** 在无写锁状态下读取本卷已授权的待处理 `Inbox` 分支，并由 `watch_prefixes` 同时覆盖 detached 分支更新通知与已消费水位，供 UI 与权威主流合并展示（显式标为**「待主控处理」**）。
+- **有界整头校验与 `AckInboxHead` 原子收敛**：
+  - 沿用 Siphon `inbox.rs` 的有界整头模型，主控端调用 `InboxStore::peek_heads(lease, max_heads)` 按写入者分支头一次读齐完整批次 `InboxHeadBatch { writer, head_hash, batch_digest, entries }`，完成防篡改/同 ID 异载荷冲突校验后，在同一笔 Fenced CAS 中落盘各条目处理结果 + 幂等 `seen_key` + **`WriteOp::AckInboxHead { writer, head_hash, batch_digest }`**，同时转移所需 detached `BlobRef` 边；
+  - **四态分开投影与单条容错**：`Acked` / `Expired` / `Rejected` / `Executed` 分开投影；单条已过期条目记录 `Expired` 结果（保持用户原意可查），绝不阻塞同批其余合法条目继续收敛。
+- **受控离线重基（遇 `GcPublicationFenced { cutoff_ms }`）**：
+  - 重基**只重签存储层的 detached 提案包装**，原样保留内嵌的原始业务签名、目标坐标、`base_cursor` 与 `expires_ms`；
+  - 严格执行可信时钟检查：若 `trusted_now <= cutoff_ms` 明确返回 `StoreError::GcPublicationFenced { cutoff_ms }` 而非强行伪造时间戳；设备已撤权返回 `Unauthorized`，业务动作已过 `expires_ms` 返回 `Expired`。
+
+### 3.3 内置自动热转冷归档（`siphon-db::archive` + `siphon-node` P2）
+
+- **定长二进制流前缀 + 严格连续序号 + 双预算封存**：
+  - 通过 `VolumeSpec::ArchivePolicy { prefix, stream_prefix_len, hot_tail_keys, segment_keys, segment_max_bytes }` 声明（如 `prefix = b"log/"`, `stream_prefix_len = 16` 精确切分 16B 二进制 `ProcId`，后缀为严格连续递增的 `seq_be64`）；
+  - 封存同时受**条数上限（默认参数 `1024`）**与**字节上限（`segment_max_bytes`）**双重约束，封存前验证整数序号区间连续覆盖（对齐 Siphon `archive.rs`）并原子转移段内事件引用的 `BlobRef` 边，热尾默认保留 `hot_tail_keys = 512`。
+- **强不变量与无幻影删除**：
+  - 仅允许用于严格连续 `AppendOnly` 前缀；CAS 写入时复核归档水位，尝试修改/删除已归档键立即返回 `StoreError::ArchivedKeyImmutable`；
+  - P2 后台搬移热键进不可变冷段属于物理存储重排，**绝不向 `WatchStream` 发射逻辑 `Delete` 事件**；
+  - **P2 最低进展与磁盘压力策略**：当某卷持续存在前台 P0 高频写入导致 P2 连续让步时，按磁盘水位/滞后阈值触发短暂 P0 节流或微批封存，确保冷归档永不饿死。
+- **全异步 `ReadView` 透明读与离线部分返回**：
+  - `ReadView::get` / `scan_prefix` / `scan_range` 全部异步化，默认 `ScanOrder::Desc`；在**单流、命中热尾且底层具备逆向定位能力**的常见首屏查询下实现 `O(limit)` 读取；
+  - 翻页跨过归档水位若遇离线缺失冷段，返回 `ScanPage { entries: 已读热前缀, next_cursor, cold_gap: Some(blob_ref) }`，允许 UI 立即呈现已读部分并提示联网补拉。
+
+### 3.4 `tombstone_volume` 与独立跨卷离线 `Backup` 协议
+
+- **`tombstone_volume(volume)`**：
+  - 由于本地 `PackStore` 的多个 `Volume` 共用物理 pack segment，且活跃快照、detached 分支与同步 pin 可能仍引用旧块，前台 `tombstone_volume` 的完成条件严格定义为：**原子提交卷墓碑、撤销新读写访问、阻止旧同步端复活该卷**；
+  - 底层共享段中的不可达密文块由后续全盘 `GcCoordinator` 在安全 `GcEpoch` 下异步压缩回收。
+- **独立跨卷离线全密文 `Backup` / `Restore` 协议**：
+  - 与 `siphon_hub::recovery`（Hub 认证拒绝原因编解码）彻底区分；
+  - **`export_backup`**：固定跨卷 `BackupManifest`（包含各卷签名头、引用根集合、导出时刻的 `DeviceRoster` 与撤权水位、缺失冷段策略：`RequireComplete` 或显式记录 `incomplete_cold_segments`），在导出期间 pin 住全部所需块；导出包全密文且不含明文根密钥，新设备恢复历史密钥需具备受信任主密钥恢复材料或已授权设备移交；
+  - **`restore_backup`**：备份本身仅能证明**导出时刻**的撤权状态。恢复先在**隔离暂存目录**验证签名与 Merkle 完整性，再向独立可信水位或在线权威核验最新撤权状态与防回滚水位；**若离线无法联系权威核验最新撤权状态，仅允许隔离只读恢复，待完成联网重授权后才启用写者**，严禁复活在备份完成后被撤权的设备、旧租约或旧执行许可。
+
+### 3.5 默认参数与运行策略总表
+
+调用方按 `TargetProfile::{Desktop, Mobile, CloudNode}` 装配默认策略（下表数值为**默认参数**，具体吞吐/延迟由目标硬件基准门禁实测验证）：
+
+| 机制维度 | 默认参数 / 行为 | 说明 |
+| --- | --- | --- |
+| **扫描顺序** | `ScanOrder::default() = Desc` | 单流命中热尾逆向读取不误触冷归档段 |
+| **自动冷归档** | `hot_tail_keys = 512`、`segment_keys = 1024` + `segment_max_bytes` | 定长二进制 `stream_prefix_len`，P2 含最低进展与磁盘压力保护 |
+| **多卷托管** | `Cold ↔ Warm ↔ Active`（64B 元数据）+ 3 级 MLFQ | `P0` 交互/租约 > `P1` 定时/回执 > `P2` 归档/同步/GC；同 tick 写 Group Commit |
+| **大值与写前校验** | TOAST/BlobDB 透明溢出 + `DbLimits` 写前 Fail-Fast | 杜绝超大值在 Prolly `rollup` 时砖卷 |
+| **在线与盲中继 GC** | `siphon-node` P2 自动触发 + 5 类完备根集合 | 保护 `StagedBlob`、已登记 `BlobRef`、冷段、detached `Inbox` 与活跃 `ReadView` |
+| **同步与传输** | 持久双向增量 `SyncSession` + 控制/批量双车道 + Watch 合批（默认 `30–60 ms`） | `Desktop`：`PackStore` + LZ4；`Mobile`：紧凑内存 + 弱网切换；`CloudNode`：`O_DIRECT`/`io_uring` + `ObjectChunkStore`/`TieredStore` |
+| **错误与恢复** | M9.1 结构化错误全链路透传 + `Cursor` 连续性验证 | 严格区分 `HeadConflict` / `PreconditionFailed` / `EpochFenced(三态)` / `ResyncRequired` / `IntegrityViolation` |
+
+---
+
+## 4. `VolumeStore` Trait ↔ Siphon 1:1 映射表
+
+[RFC-0001 §3.3](0001-agent-os-proc-kernel.md) 定义的通用存储 ABI 与收束后 Siphon 的精确映射如下：
+
+| `VolumeStore` 方法 | 对应 Siphon 原语 | 关键不变量 |
+| --- | --- | --- |
+| `VolumeReader::open_view` | `siphon_db` 签名验证读 | 仅打开已获授权的卷信封；返回携带 `Cursor` 的全异步 `ReadView` |
+| `VolumeReader::advance` | `siphon_db::snapshot_advance` | 连续可证返 `Advanced`；跨段连续性未知返 `ResyncRequired`；分叉/密钥回退返 `IntegrityViolation` |
+| `VolumeReader::watch_prefixes` | 原子快照 + `VolumeWatch` / `DeltaRing` + detached 通知 | 单次调用原子返回 `(ReadView, WatchStream)`，同时覆盖 canonical 推进与 detached `Inbox` 更新 |
+| `ReadView::get / scan_* / get_blob` | 异步热树 + 冷归档段 + FastCDC Blob 读 | `BlobRef` 内部携带完整 64B 能力；遇离线缺冷段返回已读前缀 + `cold_gap: Some(BlobRef)` |
+| `ReadView::read_inbox_pending` | 授权只读 detached 分支读 | 无需写 Lease；供离线 iOS 合并展示未确认提案 |
+| `VolumeWriter::acquire_lease / renew_lease` | `siphon_store` 签名 `Lease` + `FenceInfo` | 失效返回完整保留三态与 HLC 精度的 `EpochFenced` |
+| `VolumeWriter::commit` | `siphon_db` 原子 CAS + `siphon-node` Group Commit | 原子校验绑定卷的 `Cursor`、登记 `BlobAttach`（新 `StagedBlob` + 既有 `BlobRef`）完整边集合、`ExpectAbsent`/`ExpectHash`、`AckInboxHead`（含 detached 边转移），并复核归档水位 |
+| `InboxStore::enqueue` | `siphon-db::inbox::enqueue` + 受控重基 | 无需 Lease；登记 `blobs` 边；遇 Hub GC 仅重签存储包装并验 `trusted_now > cutoff_ms` |
+| `InboxStore::peek_heads` | `siphon-db::inbox::peek_heads` | 按 writer 分支头一次读齐有界整头批次与 `batch_digest`，严禁半批确认 |
+| `BlobStaging::stage_blob` | `siphon-db::blob::stage_blob` | 返回持有活 GC pin 的 `StagedBlob`，Drop 自动释放 |
+| `VolumeAdmin::open_volume / tombstone_volume` | `siphon-node` 卷注册与墓碑提交 | `tombstone_volume` 前台立墓碑+撤权防复活，GC 异步回收共享段 |
+| `VolumeAdmin::configure_sync / sync_status` | `siphon-node::SyncMux` + `siphon-sync` / `hub` / `net` | `MasterRootKey` 仅在宿主打开引擎时经安全存储注入 |
+| `VolumeAdmin::run_gc` | `siphon-node::GcCoordinator` + `siphon-hub::gc` | 枚举 5 类完备 GC 根集合 |
+| `VolumeAdmin::export_backup / restore_backup` | 独立跨卷 `Backup` 编排器 | 隔离恢复 + 完整性/撤权/防回滚校验后再切换，不复活旧租约 |
+| `VolumeAdmin::metrics_snapshot` | `siphon-kernel::MetricsSink` 原子聚合 | 一次性拉取只读快照，零热路径回调 |
+
+---
+
+## 5. Octoii 产品存储适配层（`octoii-storage::OctoiiStore`）
+
+`octoii-storage` 是领域模型与 `VolumeStore` 之间的**唯一桥梁**，负责强类型业务契约、确定性卷派生与授权边界控制：
+
+### 5.1 确定性卷派生与授权信封隔离（全局仅 4 类卷）
+
+| 业务卷 | `VolumeId` 派生公式（BLAKE3 前 16 字节） | `VolumePrivacy` | `MergeRule` 与打开权限边界 |
+| --- | --- | --- | --- |
+| **`Catalog`** | `blake3("octoii/v1/volume/catalog" \|\| authority_id)` | `Standard` | `LastWriteWins`（Workspaces、Devices、Session 摘要、`agents/*.md` 元数据、Grants、Vault 非敏感元数据） |
+| **`Secrets`** | `blake3("octoii/v1/volume/secrets" \|\| authority_id)` | **`Strict`** | `Fenced`（禁压缩 + Padmé 填充）；**仅宿主安全进程持有密钥信封，桌面只读 `VolumeReader` / UI 严禁获发 `Secrets` 卷访问权，UI 只读 `Catalog` 中的获准 Vault 元数据** |
+| **`Memory`** | `blake3("octoii/v1/volume/memory" \|\| authority_id)` | `Standard` | `LastWriteWins` + 乐观 `ExpectHash` |
+| **`Session(id)`** | `blake3("octoii/v1/volume/session" \|\| session_id_16B)` | `Standard` | 见 5.2 节键空间表（**1 `Session` = 1 `Volume`**） |
+
+> **四种打开权限模型（Slice 2 明确落实）**：
+> 1. **Daemon 写者**：持有宿主主密钥、读写全量授权卷与 `Secrets` 消费权；
+> 2. **桌面只读 Reader（UI / CLI 读侧）**：仅获签发授权卷（`Catalog` / `Memory` / 获准 `Session`）的只读卷信封，**无法解密或打开 `Secrets` 卷**；
+> 3. **iOS 嵌入 Runtime**：通过 Secure Enclave / Face ID 解锁宿主身份，按需拉取活跃 `Session` 卷，离线写 `Inbox` 并通过 `ReadView::read_inbox_pending` 零写锁合并呈现；
+> 4. **Blind Hub**：零明文、仅持密文块、签名头与 `BinaryFuse` 盲存储 GC 摘要。
+>
+> **跨 `Session` 全文搜索**：每台设备从本地已解密状态异步维护一份**本机派生只读全文索引**（不参与同步，源头排除高敏输入与 `Secrets`）。
+
+### 5.2 `Session` 卷键空间规范（权威分离、二进制编码与零冗余时间线）
+
+| 键前缀（二进制精确布局） | 合并策略 | 写入内容与不变量 |
+| --- | --- | --- |
+| `authority` | `Fenced` | 指定 writer 与单调 `writer_generation`（与 `LeaseGuard.epoch` 绑定，经单调 CAS 发布移交，绝不放进 LWW） |
+| `meta` | `LastWriteWins` | `SessionMeta` 展示元数据：标题、`workspace_id`、worktree/host 提示、布局记忆 |
+| `procs/<proc_id_16B>` | `Fenced` | `ProcRecord`（不含本机 PID / holder UDS / `provider_session_id`） |
+| `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`item_id`/`effect_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
+| `approvals/req/<approval_id>` | `Fenced` | 待处理审批请求（含目标 `proc_id`/`instance_gen`/`checkout_generation`/`action_digest`/`expires_ms`） |
+| `approvals/dec/<approval_id>` | `Fenced` | 唯一胜出裁决（通过 **`ExpectAbsent`** 保证唯一胜出；请求与决议分键彻底消除同键写冲突） |
+| `effects/<effect_id>` | `Fenced` | 执行宿主持久化 journal 的投影与对账视图（实际派发预留与跨 `fencing_epoch` 围栏由执行宿主负责，证不明标 `Unknown`） |
+| `outbox/<msg_id_16B>` | `Fenced` | 跨 `Session` 持久出站队列（与目标端幂等去重收敛） |
+| `alarms/<alarm_id_16B>` | `Fenced` | 持久定时唤醒（失租即取消本机触发） |
+| `artifacts/<artifact_id>` | `Fenced` | 版本化 Artifact 清单，大载荷经 `StagedBlob` 转正或 `Existing(BlobRef)` 续链保边 |
+| `views/<view_id>` | `Fenced` | 持久 `ScenePacket` / 视图状态 |
+| `scratch/<key>` | `Fenced` | Session 共享草稿本（经 `ExpectHash` 乐观并发编辑） |
+| `driver/<proc_id_16B>/<key>` | `Fenced` | 驱动私有耐久状态（如 `Builtin` 回滚检查点 `ckpt/<turn>` + `BlobRef`；Rewind 严格限定在此前缀内） |
+| `_inbox/`（系统保留） | `Inbox` | 跨端脱机提案箱（有界整头 `AckInboxHead` 收敛 + 四态投影） |
+
+> **跨 `Proc` 时间线（零同步冗余）**：在扁平 `Proc` 模型（`depth <= 1`）下，`Session` 卷**不双写同步态 `timeline/` 索引**；跨 `Proc` 聚合时间线在读侧对各活跃 `Proc` 的 `log/<proc_id_16B>/<seq_be64>` 热尾做轻量 k-way 归并，或写入本机派生只读索引。
+
+### 5.3 双后端可插拔（明确验证分工）
+1. **`SiphonVolumeStore`（生产后端）**：Slice 2 先直接对接固定版本的真实 Rust Siphon 完成新适配路径与双端故障验收；Slice 3 迁完最后一个旧消费者后统一切换至 `siphon-sdk` 稳定 C-ABI 对接预编译 `libsiphon`。
+2. **`MemVolumeStore` / `LocalVolumeStore`（测试与单机后端）**：实现同一套 `VolumeStore` Trait，用于 `octoii-core` 单元测试、故障注入 `SimCluster` 状态机验证与未来开源单机版出口（**明确界定**：纯内存后端仅验证上层状态机，**不能替代真实 `PackStore` 崩溃一致性或 C-ABI 生命周期验证**）。
+
+---
+
+## 6. Siphon 稳定 C-ABI 边界与完整所有权/生命周期协议
+
+待 Slice 2 跑通新适配路径与双端故障验证、且 Slice 3 最后一个旧消费者迁出后，正式冻结 **`siphon_abi_v1`**，通过开源 `siphon-sdk` 封装全部 `unsafe`，实现全仓零 Siphon 私有 Git 编译期依赖：
 
 ```text
-Octoii 仓库（零 Siphon 私有 Git 依赖）
-  octoii-storage::SiphonSdkStateStore
-        │  依赖开源极薄绑定 crate `siphon-sdk`（~400 行，封装全部 unsafe）
+Octoii 仓库（Slice 3 冻结 C-ABI 后全仓零 Siphon 私有 Git 依赖）
+  octoii-storage::OctoiiStore
+        │  依赖开源 `siphon-sdk`（仅拥有通用 VolumeStore/VolumeAdmin ABI 与安全封装）
         ▼  稳定 C-ABI (`siphon_abi_v1`，`siphon-sdk.lock` SHA-256 校验)
 Siphon 私有仓库
   crates/siphon-ffi ──产出──▶ libsiphon.a / libsiphon.dylib / Siphon.xcframework + siphon.h
 ```
 
-### 6.1 四条 FFI 工程红线
-1. **绝不跨边界传递 Rust 类型或 Tokio Future**：`libsiphon` 内部自持 Tokio runtime、`siphon-node` 多分区调度总管与内存分配器；对外仅暴露不透明句柄（`SiphonEngine*` / `SiphonSnapshot*` / `SiphonLease*` / `SiphonWatch*`）、带 M9.1 结构化恢复坐标的错误载荷 `SiphonError`（保留 `Conflict` / `EpochFenced` / `GcPublicationFenced { cutoff_ms }` / `ColdSegmentUnavailable`）与配对释放的 `SiphonBytes { ptr, len, cap }` + `siphon_bytes_free`。异步接口走 `extern "C" fn(user_data, status, result)` 回调，在 `siphon-sdk` 内部桥接回 `LocalFuture`，上层 0 行 `unsafe`。
-2. **ABI 版本强握手与 Fail-Closed**：强制导出 `siphon_abi_version() -> u32` 与 `siphon_capabilities() -> u64`；主版本不匹配直接拒绝初始化。
-3. **粗粒度批处理与合批回调**：`commit` 的 `WriteOp` 列表一次编码成紧凑二进制块跨 FFI 提交；`watch_prefixes` 在 FFI 内部完成前缀过滤与 30–60ms 合批后再回调。
-4. **全平台合法交付**：macOS / Linux 开发期支持动态链接 `libsiphon.dylib/.so`（改 Siphon 无需重编 Octoii）；正式发布版按平台静态链接 `libsiphon.a` 或打入已签名 `.app` / **`Siphon.xcframework`（iOS App Store 完全合规）**，通过 `siphon-sdk.lock` 锁定产物 SHA-256。
+### 6.1 六条 FFI 所有权与生命周期红线（令 `?Send` + C 回调内存安全成立）
+
+1. **输入借用截止点**：所有跨 FFI 传入的字节切片与结构体指针**仅在同步发起调用返回前有效**；`libsiphon` 若需异步持有，必须在返回前拷贝或接管所有权，绝不在异步回调中解引用调用方栈指针。
+2. **请求 ID、一次性完成与线程交接**：
+   - 每个异步操作在 `siphon-sdk` 侧分配单调 `request_id` 登记进线程安全的完成槽（`Arc<CompletionSlot>`），跨 FFI 仅传递 `(request_id, registry_ptr)`；
+   - `libsiphon` 工作线程完成操作后，**严格调用一次** `extern "C" fn(request_id, status, result)`，回调内部**只向线程安全队列写入结果并触发 Waker**，由原 `?Send` 执行器唤醒 `LocalFuture`，绝不在 C 工作线程执行业务逻辑或直接释放 `!Send` 状态。
+3. **取消与提交竞态（Drop-Safe）**：若调用方丢弃 `LocalFuture`，`siphon-sdk` 标记该槽已取消并可发出尽力而为的 `siphon_cancel(request_id)`；若底层提交恰好已落盘，迟到回调到达时安全释放结果载荷并丢弃，**绝不产生 UAF**，且明确取消不回滚已落盘事务。
+4. **Watch 流终止（不依赖被阻塞的本地执行器）**：退订 `WatchStream` 调用 `siphon_watch_close(watch_id)`，引擎独立推进并保证发送最后一次终止标记 `WATCH_CLOSED` 后不再对该 `watch_id` 触发任何回调（关闭过程不依赖调用方本地执行器继续轮询）；`siphon-sdk` 收到 `WATCH_CLOSED` 确认点后才回收关联上下文。
+5. **逻辑关闭与最终资源销毁解耦**：
+   - `SiphonReadView*` / `SiphonStagedBlob*` / `SiphonBytes` / `SiphonError` 均持有引擎内部分配器与资源引用计数；引擎发起逻辑关闭或卷被 `tombstone_volume` 后，后续读返回确定错误（`EngineClosed` / `VolumeTombstoned`），绝不悬垂；
+   - **`siphon_engine_close` 严格分为两层**：逻辑关闭立即拒绝新请求并等待全部在途回调与 Watch 到达静默确认点（`quiesced`）；底层引擎分配器与共享资源的最终销毁**延迟至最后一个返回对象（`SiphonBytes` / `SiphonError` / `StagedBlob` / `ReadView`）被调用方配对 `free/drop` 之后**，彻底杜绝关闭后释放对象触发 UAF。
+6. **ABI 强握手与全平台交付**：导出 `siphon_abi_version() -> u32` 与 `siphon_capabilities() -> u64`（主版本不匹配 Fail-Closed）；开发期支持动态链接 `libsiphon.dylib/.so`，发布版静态链接 `libsiphon.a` / `Siphon.xcframework` 并以 `siphon-sdk.lock` 校验 SHA-256。
 
 ---
 
-## 7. 零历史包袱基线与验证门禁
+## 7. 零历史包袱基线与分阶段验证门禁
 
-由于产品尚未对外部用户开放，**所有协议、存储格式与领域派生域全部归零回到干净的 `v1` 初始化基线**（如 `octoii/v1/partition/*`、`siphon_abi_v1`、`octoii/exec/v1`），**不保留任何旧格式兼容垫片、双轨解析或历史迁移工具**。
+所有协议、卷派生域与存储键全部归零至干净的 `v1` 初始化基线（`octoii/v1/volume/*`、`siphon_abi_v1`、`octoii/exec/v1`），不保留历史兼容垫片。
 
-### 验证门禁
-1. **架构边界门禁**：`tools/check_layers.py` 强制禁止 `octoii-core` / `octoii-client` / `octoii-ui*` / 全部开源 crate 直接依赖私有 Siphon；Octoii 全仓通过 `siphon-sdk` + `StateStore` 唯一接缝通信。
-2. **契约等价测试**：同一套 `StateStore Conformance Suite` 同时跑通 `MemStateStore` 与真实预编译 `libsiphon`（覆盖 `ExpectAbsent` 审批防脑裂、`AckMailbox` 与 `GcPublicationFenced` 离线重基、`ScanOrder::Desc` 透明跨自动冷归档读、离线 `ColdSegmentUnavailable`、`drop_partition` O(1) 回收、`export_backup`/`restore_backup` 往返、以及 iOS 静态链接烟雾测试）。
-3. **双层 DST 分工**：
-   - **Siphon 仓内**：纯 Rust + `siphon-store::fault` 验证 PackStore 恢复、同步、盲中继 GC 与故障注入；
-   - **Octoii 仓内**：纯 Rust `MemStateStore`（带故障注入钩子）跑 `ProcKernel` / `Session` / 跨端 `Blocked` 审批 / `QuotaTracker` 的高速 `SimCluster` 确定性仿真。
+### Slice 2 验证门禁（新 `OctoiiStore` / `SiphonVolumeStore` 路径与实验 ABI 等价性）
+
+1. **四步黄金故障验收序列（同时检验 `Inbox`、Lease、审批、GC 与读侧投影）**：
+   - 顺序执行：**① 手机离线签批写 `Inbox` → ② 主控失租 → ③ Blind Hub 完成 GC（推进 `cutoff_ms`）→ ④ 主控与手机按相反顺序重连**；
+   - 合格标准必须同时满足：**用户原意仍可查；已失效的旧授权绝不被执行；UI 绝不把待处理意图显示为已执行；同批其余未过期条目正常收敛**。
+2. **存储正确性专项矩阵**：
+   - **Blob 全链路 GC（含既有引用与归档内嵌附件）**：覆盖 `stage_blob`、覆盖行续链 `Existing(BlobRef)`、**归档一条含附件的事件 → 删掉最后一个热引用 → 换钥（推进 `key_epoch`）并执行 GC → 第二台设备通过冷事件读出完整附件本体**；
+   - **二进制键、游标与错误透传**：两卷互换 `Cursor` 拒绝、三态 `EpochFenced`（含 `observed_epoch` 与 HLC 精度）经 SDK → IPC 往返无损、含 `0x2F ('/')` 序号与 `segment_max_bytes` 触发封存、离线跨冷段返回已读前缀 + `cold_gap`、归档搬移不发逻辑删除通知；
+   - **备份与防回滚**：构造**备份完成后才撤权**的设备，验证 `restore_backup` 在离线无法核验最新撤权时仅允许隔离只读恢复，联网重授权后拒绝复活已撤权设备、旧租约与旧执行许可。
+3. **双层 DST 分工**：Siphon 仓内用 `siphon-store::fault` 验证 `PackStore` 崩溃恢复、同步与盲中继 GC；Octoii 仓内用可注入故障的 `MemVolumeStore` 跑 `ProcKernel` / `Session` / 跨端 `Blocked` 的高速 `SimCluster` 仿真，并保留 `-O0` 参考路径与 `StateVerifier`。
+
+### Slice 3 公开冻结门禁（迁完最后一个旧消费者后，冻结 `siphon_abi_v1` 前必过）
+
+1. **全仓架构边界门禁**：最后一个旧消费者从 `siphon-durable` / `siphon-db` 迁出并删除 `siphon-durable` 后，`tools/check_layers.py` 强制验证 `octoii-core` / `octoii-client` / `octoii-ui*` / 全部开源 crate 零 Siphon 私有 Git 依赖，唯一接缝为 `VolumeStore`（`siphon-sdk`）→ `OctoiiStore`（`octoii-storage`）。
+2. **C-ABI 生命周期四时序门禁**：
+   - 提交已落盘但调用方 `LocalFuture` 提前被 Drop；
+   - 在 `WatchStream` 回调执行期间（及本地执行器阻塞时）发起退订；
+   - 引擎发起逻辑关闭时仍有存活 `ReadView` 并发发起读请求；
+   - **引擎完成逻辑关闭（`quiesced`）后**，调用方再对早先持有的 `SiphonBytes` / `SiphonError` / `StagedBlob` / `ReadView` 执行最后一次 `free/drop`，验证零 UAF 与资源完全回收。

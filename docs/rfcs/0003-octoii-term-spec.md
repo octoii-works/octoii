@@ -1,6 +1,6 @@
 # RFC-0003：`octoii-term` 独立开源 Crate 详细协议规格
 
-- **状态**：Proposed（配套 [RFC-0001](0001-agent-os-proc-kernel.md) 子规格；独立开源 MIT OR Apache-2.0）
+- **状态**：Proposed（面向 Slice 1 实施基线；独立开源 MIT OR Apache-2.0）
 - **日期**：2026-12-04
 - **协议基线**：`octoii-term/v1`（零历史包袱，全套初始化 `v1` 基线）
 
@@ -8,152 +8,180 @@
 
 ## 1. 定位与边界红线
 
-`octoii-term` 是面向所有终端程序、Shell 与 CLI/TUI Agent 的**跨平台持久 PTY 运行时与终端协议引擎**。它既作为 Octoii `ProcKernel` 中 L0 `PtyDriver` 的唯一底层底座，也独立发布到 crates.io 供社区自由复用。
+`octoii-term` 是面向所有终端程序、Shell 与 CLI/TUI Agent 的**跨平台持久 PTY 运行时与终端协议引擎**。它既是 Octoii `ProcKernel` 中 `Pty` 驱动的底层底座，也独立发布到 crates.io 供社区自由复用。
 
 ### 架构红线
 1. **100% 产品无关**：严禁依赖 `octoii-core`、`siphon*`、`octara*`、`octoii-harness*` 或任何 LLM / MCP / 同步概念。
-2. **哑 Holder + 智引擎分离**：将「极简进程持有器（Holder）」与「VT 解析 / 多端分发 / 策略控制库（Engine）」物理拆成两个进程边界，保证上层 Daemon 崩溃、重启或升级时，所有运行中的子进程与 PTY 字节流 **0 丢失**。
+2. **哑 Holder + 智引擎分离**：将「极简受鉴权进程持有器（`octoii-term-holder`）」与「VT 解析 / 多端分发 / 策略控制库（Engine）」物理拆成两个进程边界。
 3. **绝不猜屏**：进程状态严格来自标准 OSC 协议或显式进程退出码，绝不用正则启发式猜测终端画面内容。
+4. **诚实分层承诺**：严格区分 **① 子进程存活**、**② 字节流连续**、**③ VT 画面连续** 三层保证，超环或强制退清时诚实返回 `Gap`，绝不虚标“任意场景 0 丢失”。
 
 ---
 
-## 2. 双层进程架构：哑 Holder + 智 VT 引擎
+## 2. 双层进程架构：受鉴权哑 Holder + 智 VT 引擎
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ 上层调用方（octoii-daemon / 外部 CLI / 任意嵌入应用）                        │
-│   └─ octoii-term 库（VT 状态机 · OSC 解析 · 多 Viewer 调度 · draft_wait）    │
+│   └─ octoii-term 库（权威 VT 状态机 · OSC 解析 · 唯一输入仲裁 · draft_wait） │
 └───────────────────────────────┬───────────────────────────────────────────┘
-                                │ 本地 UDS (0600) · octoii-term/holder/v1
+                                │ 本地 UDS (0600) + 独立能力令牌握手 · octoii-term/holder/v1
                                 ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ octoii-term-holder（独立哑常驻进程 · 极小、几乎永不崩溃、支持零宕机热升级）     │
-│   只做 5 件事：spawn · pump(+1 MiB 尾环) · resize · signal · reap          │
+│ octoii-term-holder（独立哑常驻进程 · 极小、支持单接管者热升级）              │
+│   只做 5 件事：spawn(含原子 pre_exec) · pump(+1 MiB 尾环) · resize · signal · reap │
 │   不解析 VT · 不解析 OSC · 不含任何业务逻辑                                  │
 └───────┬────────────────────────┬────────────────────────┬─────────────────┘
         ▼                        ▼                        ▼
    [PTY #1: pi]            [PTY #2: nvim]          [PTY #3: cargo watch]
 ```
 
-### 2.1 `octoii-term-holder` 核心设计（吸收 Herdr `holder` 实战经验）
-- **独立写入线程隔离**：每个受管 PTY 拥有独立的 stdin 写入通道；某个子进程卡死不读 stdin 时只阻塞它自己，绝不阻塞主状态锁或其他终端。
-- **绝对偏移 + 1 MiB 原始字节尾环**：每个终端持续追踪单调递增的 `raw_offset: u64` 与最近 `1 MiB` 原始字节 `tail`；发往上层引擎的帧队列设 `8 MiB` 有界背压上限（超出时暂缓读取子进程，防 OOM）。
-- **Daemon 重启无缝认领（Zero-Loss Reclaim）**：
-  - `octoii-daemon` 重启并重连 holder UDS 后，holder 立即返回全量 `HeldTermInfo { term_id, pid, cols, rows, raw_offset, exited }` 及断连期间积压的原始字节尾段；
-  - 上层引擎结合本地检查点或尾段重放重建画面，进程 PID、运行态与输出完全不断。
-- **零宕机版本热升级（Draining 模式）**：
-  - 新版 `octoii-term` 启动新的 holder 进程监听新 socket；旧 holder 收到 `EnterDrain` 指令后停止接收新 `spawn`，继续忠实托管已有终端直到最后一个退出后自动销毁退出。
-- **Unix / Windows 进程树与内核级极端防护（完整继承自原 `siphon-sandbox` 实测实现）**：
-  - **安全 PTY 开盘**：macOS 使用 `TIOCPTYGNAME` + `O_NOCTTY | O_CLOEXEC | O_NOFOLLOW`，Linux 使用 `TIOCGPTPEER`，彻底避免 `ptsname` 竞争与符号链接替换攻击。
-  - **fork 后全量 `CLOEXEC` 清理**：子进程 `exec` 前在 macOS 通过 `PROC_PIDLISTFDS`、在 Linux 通过 `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` 关闭父进程所有继承 FD（同时保留 Rust `std` exec 错误管道），防止子进程偷拿 daemon UDS 或存储文件描述符。
-  - **XNU (macOS) PTY 退出防死锁（`release_pty_exit`）**：针对 XNU 在 session-leader 退出（含 `SIGKILL`）时若控制终端有未排空数据会卡死退出态的内核特性，循环执行 `tcflush(TCOFLUSH)` 直至 `waitid(WNOHANG)` 可观测退出。
-  - **PID 复用防误杀（`ProcessIdentity`）**：记录 `(pid, start_time, pgid)`，在 `signal` / `attach` / 重启后 `reap_orphan` 前强制核验 OS 进程快照（Linux 正确解析含空格、括号与非 UTF-8 的 `/proc/<pid>/stat`；macOS 走 `proc_pidinfo`），杜绝 PID 回绕误杀系统其他进程。
-  - **进程组清理契约**：Unix 启动时 `setsid()` 建独立会话与前台进程组；正常 `kill` 向进程组发 `SIGHUP` / `SIGTERM`，超时（默认 3s）升级 `SIGKILL`，**不追杀用户显式用 `nohup` / `setsid` 脱离的后台服务**；Windows（预留 `platform` Trait）采用 ConPTY + Named Pipe + Job Object。
-- **Socket 权限硬约束**：运行目录 `0700`、holder UDS `0600`，校验同 UID（`SO_PEERCRED` / `LOCAL_PEERCRED`）。
+### 2.1 `octoii-term-holder` 核心设计与安全边界
+
+- **单控源拓扑与宿主凭据托管（绝不只靠 `0600` + 同 UID）**：
+  - `octoii-term-holder` **仅接受单一活跃控制连接**（即宿主 `octoii-daemon` / 唯一控制引擎），不向外部 Viewer 或程序化客户端开放直连；所有 `Observer` / `Controller` / `Injector` 均经上层控制引擎接入并过 `Gate`，彻底消除多角色 holder 令牌与双边状态分裂。
+  - **初次交付、宿主托管与重启认领**：holder 启动时生成高熵 `HolderAuthToken` 经受控初始化通道交给启动它的 daemon，并由 daemon 存入**宿主安全存储**（macOS Keychain / Linux Secret Service / 宿主私有凭据托管，绝不注入受管子进程环境）；daemon 崩溃重启后从宿主安全存储取回凭据完成重连认领；未通过令牌握手的同 UID 连接立即拒绝。同时诚实界定 OS 边界：未沙盒化的同 UID 本地进程本身与宿主同权，强隔离场景须叠加 `octoii-sandbox` 阻断子进程访问 holder socket 路径。
+  - **唯一单调 `control_epoch` 与写入点最终裁决**：每次经认证的控制端接管（含重启认领），holder 推进唯一单调 **`control_epoch: u64`** 并立即围栏踢出旧控制连接；所有发往 holder 的 stdin 写入帧均携带 `(control_epoch, owner_epoch)`，**holder 在实际 `write(pty_fd)` 的瞬间原子校验两个代次**，并在接管、换主或取消通知到达时立即丢弃排队/背压中的未写字节，彻底闭合“Engine 仲裁与 holder 实际写入”之间的分裂窗口。
+- **独立写入线程与有界背压**：每个受管 PTY 拥有独立 stdin 写入通道；子进程卡死不读 stdin 时只阻塞它自己；发往上层引擎的帧队列设 `8 MiB` 有界背压上限（注意：暂停读取会让高速输出的子进程在内核 PTY 缓冲区满时反压阻塞）。
+- **三层诚实恢复承诺**：
+  1. **子进程存活**：上层 daemon 重启或崩溃期间，只要 `octoii-term-holder` 存活，受管子进程 PID 与运行态保持存活；**若 holder 自身崩溃，上层必须独立识别并记录 `Lost` / `Unknown`**。
+  2. **字节流连续**：holder 为每个终端维护单调 `raw_offset: u64` 与最近 **`1 MiB` 原始字节尾环**；daemon 重连时，若断连期间总输出未超过尾环上限，可无损补齐字节；若超出尾环上限，**显式返回 `ReplayGap { missed_from, resumed_at }`**，绝不假装连续。此外，macOS 的 `release_pty_exit` 在强制退出时本质上通过 `tcflush(TCOFLUSH)` **显式丢弃未排空输出**以防 XNU 死锁，此时尾部输出不保证完整。
+  3. **VT 画面连续**：仅有可见单元格与偏移量不足以重建处于转义序列中间态的 VT；画面连续恢复必须以**完整 VT 解析器 checkpoint + 连续字节区间**为准，一旦出现 `ReplayGap` 或解析器状态缺失，返回 `ScreenGap` 并仅在权威引擎仍保有完整状态时提供重新快照。
+- **单接管者热升级（Draining 模式）**：
+  - 每个 holder 实例带唯一单调 **`holder_gen: u64`** 与版本化 socket 路径；
+  - 热升级通过唯一锁文件选举**单一接管者（Single Takeover Coordinator）**，避免并发拉起双新 holder；旧 holder 收到 `EnterDrain` 后拒绝新 `spawn`，保持旧 socket 稳定路由直至其托管终端全部退出后自动销毁清理。
+- **Unix / Windows 内核防护、原子 `pre_exec` 与诚实进程组终止边界**：
+  - **安全 PTY 开盘**：macOS 用 `TIOCPTYGNAME` + `O_NOCTTY | O_CLOEXEC | O_NOFOLLOW`，Linux 用 `TIOCGPTPEER`，杜绝 `ptsname` 竞争与符号链接攻击。
+  - **fork 后全量 `CLOEXEC` 清理**：macOS 经 `PROC_PIDLISTFDS`、Linux 经 `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` 清理父进程继承 FD（含 holder 控制密钥与 UDS）。
+  - **原子 `pre_exec` 隔离序列**：当上层请求 OS 沙盒（如 `octoii-sandbox` Seatbelt / Landlock / Seccomp / `PathPolicy`）时，必须在最终 `fork/exec` 的**同一 `pre_exec` 原子序列内**完成，绝不拆到两个进程边界——**PTY 进程**按顺序执行 **`verified cwd FD (fchdir) → setsid / 控制终端绑定 → isolation.apply()`**；**非 PTY 批命令**（在 `octoii-sandbox` / `octoii/exec/v1` 中）按顺序执行 **`verified cwd FD (fchdir) → setpgid → isolation.apply()`**。
+  - **XNU 退出防死锁（`release_pty_exit`）**：循环 `tcflush(TCOFLUSH)` 直至 `waitid(WNOHANG)` 可观测退出。
+  - **PID 复用防误杀与诚实进程组终止边界**：记录 `ProcessIdentity { pid, start_time, pgid }` 核验进程快照；对失去亲子关系的非子进程组孤儿清理，Linux 遵循 `pidfd` 能力，**macOS 保留 `Unsupported` 诚实边界**（绝不仅凭 PID 快照强杀非子进程组）。需诚实面对 Unix 进程组语义：`nohup` 本身不改变 PGID，而交互式 shell 的前台作业可能另立 PGID——因此 `kill` 明确负责终止受管启动进程组（及经核验的当前受管前台进程组），**在延迟升级为 `SIGKILL` 前必须重新持有安全的 `ProcessIdentity` 核验依据**，若无法证明所有脱离后代均已停止，向调用方返回明确的未完全确认回执。Windows 预留 ConPTY + Named Pipe + Job Object。
 
 ---
 
-## 3. VT 状态机与原生 OSC 协议族
+## 3. 权威 VT 状态机与原生 OSC 协议族
 
-`octoii-term` 库在内存中为每个活跃终端维护权威虚拟终端状态（推荐基于成熟纯 Rust VT 内核封装，隔离在内部模块，对外仅暴露稳定抽象）：
+### 3.1 唯一权威响应器与 Headless 启动零卡死
+- **唯一权威解析与响应器**：一个终端在任何时刻**仅由单一权威 VT 引擎实例**负责解析并应答终端查询（`DA1/DA2`、`DSR`、`OSC 10/11/12`、`CSI 16t`）；外部 Viewer（如 Ghostty 或 Octara 窗格）以只渲染方式接入，**绝不与权威引擎重复应答终端查询**，避免双份响应污染子进程 stdin。
+- 无 Viewer 后台启动时，权威引擎按默认 `PtySize` 与 `DisplayMetrics` 毫秒级自动应答，杜绝现代 TUI 启动卡死。
 
-### 3.1 Headless 启动零卡死保障
-- 许多现代 TUI 程序（Neovim、Claude Code、Codex、Pi、Opencode 等）启动时会发出终端查询（如 `DA1/DA2`、`DSR` 光标位置、`OSC 10/11/12` 前景/背景/光标色、`CSI 16t` 单元格像素尺寸）。
-- 当进程以 `--bg` 无头启动、尚无任何 Viewer 接入时，`octoii-term` 根据启动参数中的默认 `PtySize`（如 `200×120`）与 `DisplayMetrics { fg, bg, cursor, cell_px }` **即时自动应答查询**，绝不让 TUI 启动超时卡死。
+### 3.2 原生 OSC 协议解析与安全边界
 
-### 3.2 原生 OSC 协议解析表
-
-| 协议 | 解析内容 | 对外事件 / 行为 |
+| 协议 | 解析内容 | 对外事件与安全约束 |
 | --- | --- | --- |
-| **OSC 7501**（Program Status Protocol） | `working` / `blocked` / `idle` / `done` / `error` / `clear` + 可选简短文本 | 发出 `TermEvent::StatusChanged(ProgramStatus)`；Unix 检测到前台进程回到交互式 root shell 时自动清零状态 |
-| **OSC 7577**（Program Resume Protocol） | 程序自报的恢复命令行与工作目录 | 记录在 `TermMeta::resume_hint`，供宿主机重启或崩溃后按策略原地恢复会话 |
-| **OSC 7** | 当前工作目录 URI | 更新 `TermMeta::cwd` 并发出 `TermEvent::CwdChanged` |
+| **OSC 7501**（Program Status） | `working` / `blocked` / `idle` / `done` / `error` / `clear` + 简短文本 | 发出 `TermEvent::StatusChanged(ProgramStatus)`；Unix 检测到前台进程回到交互式 root shell 时自动清零 |
+| **OSC 7577**（Program Resume） | 程序自报的恢复命令行与工作目录 | 记录在 `TermMeta::resume_hint`；**严格视为不可信提示（Untrusted Hint）**——绝不自动执行其声明的命令行，任何基于此的恢复均须经上层宿主白名单或用户显式确认 |
+| **OSC 7** | 当前工作目录 URI | 更新 `TermMeta::cwd_hint` 并发出 `TermEvent::CwdChanged`（仅展示提示，不替代宿主注册表） |
 | **OSC 0 / 2** | 窗口 / 图标标题 | 更新 `TermMeta::title` 并发出 `TermEvent::TitleChanged` |
-| **OSC 52** | 剪贴板读写请求 | **默认拦截隔离**；仅在 Viewer 显式授权策略允许时转发，禁止后台无头进程静默读写系统剪贴板 |
+| **OSC 52**（剪贴板） | 剪贴板读写请求 | **默认拦截并从原始字节流剥离**：不仅在权威 VT 内部拦截，**转发给任何外部 Viewer 的实时原始字节流也必须过滤/剥离未授权的 OSC 52 序列**，防止后台程序借外部终端（如 Ghostty）静默窃取或篡改系统剪贴板 |
 
 ---
 
-## 4. 多客户端接入：Rex 式三层分层调度 + `attach` / `detach` / `set_owner`
+## 4. 多客户端接入：四权分离 + 原子写入校验 + Rex 三层调度
 
-### 4.1 Viewer 角色与单所有权裁决
-- **两种角色**：
-  - `ViewerRole::Controller`：可发送键盘/鼠标输入，并决定 PTY 的 `(cols, rows)`。
-  - `ViewerRole::Observer`：只读观察（用于后台 Peek、多窗格同屏监控、CLI `attach --observe`、只读 iOS 预览），**永不触发 PTY resize**。
-- **单所有权规则**：
-  - 任意时刻可挂载 `0..N` 个 Viewer，但至多 **1 个 Active Owner**；
-  - 新 `Controller` 接入或调用 `set_owner(viewer_id)` 时，原子切换所有权并按新 Owner 的尺寸触发一次 `SIGWINCH`；原 Owner 自动平滑降级为 `Observer`（收到 `OwnerChanged` 通知，绝不断连）。
-- **`detach(viewer_id)` 硬语义**：
-  1. 显式调用、或 `TerminalAttachment` 被 `Drop`、或客户端连接断开时自动触发，保证幂等；
-  2. **脱离绝不杀死进程**（即使最后一个 Viewer 脱离，终端继续在 holder 中后台运行）；
-  3. 若当前 Owner 脱离，Owner 静默归为 `None`（PTY 保持原尺寸后台运行），**绝不自动把控制权抢交给被动 `Observer`**，避免画面意外抖动 resize。
+### 4.1 四种独立能力与单所有权裁决
 
-### 4.2 Rex 式三层独立调度接入（首屏秒开，历史不卡流）
+明确拆分四种独立能力，并严格区分**授权角色（`Observer` / `Controller` / `Injector` / `Kill`）**与**时序代次（`attachment_gen` / `owner_epoch`）**：
+1. **`Observer`（只读观察）**：仅接收画面与事件流，**永不触发 PTY resize、永不写 stdin、永不能自行升级为 `Controller`**。
+2. **`Controller`（人类独占交互所有权）**：可发送人类键盘/鼠标输入并决定 PTY `(cols, rows)`。每次 `attach` 分配单调 **`attachment_gen: u64`**；每次所有权切换递增单调 **`owner_epoch: u64`**。
+   - 切换所有权（`set_owner`）须由上层调用方显式授权（向更高权限 `Proc` 接管 PTY 须重新过 `Gate`）；原 `Controller` 自动平滑降级为 `Observer`（绝不断连）；
+   - **`detach(viewer_id, attachment_gen)` 硬语义**：必须匹配当前连接代次 `attachment_gen`（防止同一 `ViewerId` 断线重连后，旧连接迟到的 `detach` 误踢新连接）；脱离**绝不杀进程**；若当前 `Controller` 脱离，Owner 静默归为 `None`（保持原尺寸后台运行），绝不自动抢交给被动 `Observer`。
+3. **`Injector`（程序化投递，如 `proc.send`）**：独立于人类 `Controller`，必须携带经上层 `Gate` 授权的 `InjectorPrincipal`，走 `draft_wait` 礼让机制，不改变 PTY 尺寸。
+4. **`Kill`（生命周期终止）**：独立控制权，与观察/输入解耦。
 
-当任意客户端（Ghostty CLI、Octara GUI 窗格、远程 SSH 或在线 iOS）调用 `attach(viewer_id, role)` 时，协议按三个独立阶段交付，避免大历史阻塞首屏操作：
+### 4.2 三层独立调度接入（首屏安全边界，历史不卡流）
 
-1. **Stage 1 · 首屏状态快照（同步立即返回）**：
-   - 包含当前可见屏幕完整单元格状态（字符、属性、颜色）、光标坐标与形态、尺寸 `(cols, rows)`、alternate screen 标志、键盘/鼠标协议模式，以及对应的精确 `snapshot_offset: u64`。
-   - 客户端拿到后 **1 帧内即可绘制并开始交互**。
-2. **Stage 2 · 实时字节流（从 `snapshot_offset` 无缝续接）**：
-   - 推送带绝对 `raw_offset` 的实时 PTY 字节块；
-   - 若慢客户端落伍超出引擎内存缓冲，明确下发 `AttachFrame::ResyncRequired`，客户端重新拉取 Stage 1 快照对齐，绝不静默花屏。
-3. **Stage 3 · 后台 Scrollback 分页补齐（低优先级按需拉取）**：
-   - 客户端通过 `fetch_scrollback(before_line, limit)` 在后台反向补齐历史滚动行（默认有界内存环，如 10,000 行 / 4 MiB），且**每个客户端独立维护自己的滚动位置与文本选区**。
+1. **Stage 1 · Ground-State 首屏状态快照（同步立即返回）**：仅在权威 VT 解析器处于 **Ground State（绝不落在多字节字符或转义/控制序列中途）** 时生成首屏快照，返回完整可见单元格、光标、尺寸、alt screen、键盘/鼠标模式、过滤后对齐的 `stream_offset: u64` 与 `attachment_gen`（外部 Viewer 亦可直接消费已解析的画面变更帧）。
+2. **Stage 2 · 实时渲染流（从 `stream_offset` 无缝续接）**：下发已解析的画面变更帧，或在安全边界对齐的**经策略过滤字节流**（过滤剥离未授权 OSC 52，并显式抑制外部 Viewer 对 `DA/DSR/OSC` 终端查询的重复应答；按过滤后源区间精确维护 `stream_offset`）；慢客户端落伍超出内存缓冲时明确下发 `AttachFrame::ResyncRequired`，客户端重拉 Stage 1 对齐，绝不静默花屏。
+3. **Stage 3 · 后台 Scrollback 分页补齐**：通过 `fetch_scrollback(before_line, limit)` 按需反向补齐有界滚动历史，每个 Viewer 独立保有本地滚动位置与文本选区。
 
 ---
 
-## 5. 人机同构输入、`draft_wait` 礼让与安全读屏
+## 5. 单一输入仲裁队列、`draft_wait` 诚实边界与安全读屏
 
-### 5.1 输入投递与 `draft_wait` 礼让
-- **`send(text, DeliveryMode, SubmitProfile)`**：
-  - 使用 Bracketed Paste（若程序已启用 `?2004h`）注入文本，等待可配置的 `paste_gap_ms`（默认 30–100ms，适配缓慢解析粘贴的 TUI），再发送配置声明的 `submit` 键序（默认 `Enter`）。
-  - **`draft_wait` 人机礼让（`DeliveryMode::Queue` 默认开启）**：引擎记录人类 `Controller` 最后一次交互式击键时间与行编辑活跃状态；当父 Agent 或脚本调用 `send` 时，若人类正在输入草稿，投递自动挂起等待（默认最长 `60s`，可配置）直到人类提交或清空后再发，绝不把机器消息插进人类打到一半的句子中。
-- **`send_keys(keys)` & `interrupt(stop_key)`**：
-  - 统一键位语法（`enter`、`tab`、`esc`、`up`/`down`/`left`/`right`、`ctrl+c`、`ctrl+\`、`shift+enter` 等），按当前 VT 键盘模式（标准 xterm / Kitty keyboard protocol）准确编码。
+### 5.1 写入 PTY 瞬间的原子校验
+- 每个终端由**单一串行输入队列**仲裁全部写入（人类 `send_keys`、程序 `Injector::send`、括号粘贴与延迟 `Enter`）。
+- **最终写入点原子校验**：所有按键与分步投递（包括粘贴文本后等待 `paste_gap_ms` 再发的 `Enter`，以及从 `draft_wait` 唤醒后的投递）在 Engine 排队校验之外，**由 `octoii-term-holder` 在真正执行 `write(pty_fd)` 的那一刻再次校验 `(control_epoch, owner_epoch)`** 与目标进程存活态。
+- **即刻取消条件**：一旦发生 **控制端接管**、**Owner 切换**、**终端进入密码/秘密输入态（如 echo off / `SecretSurface`）**、或 **目标进程退出**，Engine 与 holder 写通道中尚未写出的剩余按键与延迟 `Enter` **立即取消并向调用方返回确定状态（`Cancelled(Reason)`）**，彻底杜绝背压期间或粘贴后换主导致的误提交。
 
-### 5.2 结构化读屏（`read_screen`）
-- 供上层 `proc.read` 与 Octoii L0 停稳冷快照使用：
-  ```rust
-  pub struct ScreenSnapshot {
-      pub cols: u16,
-      pub rows: u16,
-      pub alt_screen: bool,
-      pub raw_offset: u64,
-      pub visible_text: String,       // 剥离控制序列、去除行尾空白的干净纯文本可见屏
-      pub history_tail: Option<String>, // 可选附带最近 N 行主屏滚动历史
-      pub incomplete_reason: Option<IncompleteReason>, // 如 AltScreen / Gap / Busy
-  }
-  ```
-- **安全读屏约束**：当程序处于 `working` / `blocked` / `error` 或位于 alternate screen 时，默认只读当前内存可见屏，**绝不向程序发送翻页键来“偷读”滚动历史**，防止破坏交互现场。
+### 5.2 `draft_wait` 礼让的诚实语义
+- 任意 TUI 并没有通用的“草稿已彻底清空”底层信号；因此 `draft_wait` 基于 `Controller` 最近交互击键活动窗口与显式提交键作尽力而为礼让；
+- 若在 `draft_wait_timeout`（默认 60s，可配置）内人类仍处于活跃输入状态，**绝不强行硬插**，而是按策略明确返回 **`SendOutcome::PendingTimeout` 或 `SendOutcome::Cancelled`**，由上层决定提示或稍后重试。
+
+### 5.3 结构化读屏（`read_screen`）
+```rust
+pub struct ScreenSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub alt_screen: bool,
+    pub raw_offset: u64,
+    pub visible_text: String,       // 剥离控制序列、去除行尾空白的干净纯文本可见屏
+    pub history_tail: Option<String>,
+    pub incomplete_reason: Option<IncompleteReason>, // AltScreen | ReplayGap | ScreenGap | Busy
+}
+```
+- **安全读屏约束**：程序处于 `working`/`blocked`/`error` 或 alt screen 时只读内存可见屏，绝不发翻页键偷读历史。
 
 ---
 
 ## 6. 核心公共 Rust API 概览（`octoii-term` Crate）
 
 ```rust
-pub struct TermManager { /* 连接 holder UDS + 管理所有 TermState */ }
+pub struct TermManager { /* 持有 holder 能力密钥 + 管理所有权威 TermState */ }
 
 impl TermManager {
-    pub async fn connect_or_spawn_holder(socket: PathBuf) -> Result<Self, TermError>;
+    /// 启动或重连受能力令牌保护的 holder（单接管者热升级安全）
+    pub async fn connect_or_spawn_holder(
+        socket: PathBuf,
+        auth_token: HolderAuthToken,
+    ) -> Result<Self, TermError>;
+
     pub async fn spawn(&self, spec: TermSpawnSpec) -> Result<TermId, TermError>;
     pub async fn list(&self) -> Vec<TermSummary>;
     pub async fn get(&self, id: TermId) -> Option<TermHandle>;
 }
 
 impl TermHandle {
-    pub async fn attach(&self, viewer: ViewerId, role: ViewerRole) -> Result<TerminalAttachment, TermError>;
-    pub async fn detach(&self, viewer: ViewerId) -> Result<(), TermError>;
-    pub async fn set_owner(&self, viewer: ViewerId) -> Result<(), TermError>;
-    pub async fn resize(&self, viewer: ViewerId, size: PtySize) -> Result<(), TermError>;
+    pub async fn attach(&self, viewer: ViewerId, role: ViewerRole)
+        -> Result<TerminalAttachment, TermError>;
+    /// 必须携带 attachment_gen，防止旧连接迟到 detach 误踢重连后的新连接
+    pub async fn detach(&self, viewer: ViewerId, attachment_gen: u64)
+        -> Result<(), TermError>;
+    /// 显式授权转移控制所有权，返回递增后的新 owner_epoch
+    pub async fn set_owner(&self, viewer: ViewerId, attachment_gen: u64)
+        -> Result<u64, TermError>;
+    pub async fn resize(
+        &self,
+        viewer: ViewerId,
+        attachment_gen: u64,
+        owner_epoch: u64,
+        size: PtySize,
+    ) -> Result<(), TermError>;
 
-    pub async fn send(&self, text: &str, mode: DeliveryMode) -> Result<SendReceipt, TermError>;
-    pub async fn send_keys(&self, viewer: Option<ViewerId>, keys: &[KeyInput]) -> Result<(), TermError>;
-    pub async fn interrupt(&self) -> Result<(), TermError>;
-    pub async fn kill(&self, grace: Duration) -> Result<(), TermError>;
+    /// 人类 Controller 按键写入（写入瞬间原子校验 attachment_gen + owner_epoch）
+    pub async fn send_keys(
+        &self,
+        viewer: ViewerId,
+        attachment_gen: u64,
+        owner_epoch: u64,
+        keys: &[KeyInput],
+    ) -> Result<SendOutcome, TermError>;
+
+    /// 程序化 Injector 投递（独立于 Controller，走 draft_wait 礼让与秘密态取消）
+    pub async fn send_injected(
+        &self,
+        injector: InjectorPrincipal,
+        text: &str,
+        mode: DeliveryMode,
+    ) -> Result<SendOutcome, TermError>;
+
+    pub async fn interrupt(&self, caller: ControlPrincipal) -> Result<(), TermError>;
+    pub async fn kill(&self, caller: ControlPrincipal, grace: Duration) -> Result<(), TermError>;
 
     pub async fn read_screen(&self, history_lines: usize) -> Result<ScreenSnapshot, TermError>;
-    pub async fn fetch_scrollback(&self, before_line: u64, limit: usize) -> Result<ScrollbackPage, TermError>;
-    pub fn subscribe_events(&self) -> TermEventStream; // StatusChanged / CwdChanged / TitleChanged / Exited
+    pub async fn fetch_scrollback(&self, before_line: u64, limit: usize)
+        -> Result<ScrollbackPage, TermError>;
+    pub fn subscribe_events(&self) -> TermEventStream;
 }
 ```
 
@@ -161,9 +189,17 @@ impl TermHandle {
 
 ## 7. 验证与验收标准
 
-1. **Daemon 崩溃/重启零丢失测试**：在 holder 托管下运行交互式长任务（含持续输出 + OSC 7501 状态），强制 `SIGKILL` 上层引擎并重启重连，验证子进程 PID 不变、重启期间输出通过 1 MiB 尾环无损补齐、OSC 状态与尺寸完好。
-2. **热升级 Draining 测试**：启动新版本 holder 后，旧 holder 拒绝新 `spawn` 且继续维持旧终端正常运行；旧终端全部退出后旧 holder 自动退出并清理旧 socket。
-3. **多 Viewer 与 `detach` 语义测试**：`Controller A` + `Observer B` 同看一终端，`B` 发 resize 被拒绝；`A` 显式 `detach` 或异常断连后，进程继续存活、Owner 归 `None` 且不误切给 `B`；`B` 显式 `set_owner` 后接管输入与尺寸。
-4. **`draft_wait` 礼让测试**：模拟人类敲入半句未回车时，并发调用 `send(Queue)` 阻塞等待直至人类提交后才投递，无字符交错。
-5. **全屏 TUI 与 Headless 启动测试**：在无 Viewer 状态下启动发出颜色/尺寸查询的 TUI 夹具，验证毫秒级自动应答不卡死，随后 `attach` 立即渲染正确首屏并支持 Neovim / 模拟 Agent 完整键盘交互。
-6. **跨平台基线**：Slice 1 通过 macOS (Apple Silicon) + Linux (x86_64/aarch64) 全套测试；严格验证零依赖 Siphon / Octara / Octoii 闭源 crate。
+1. **真实双进程认领与写入点裁决验收（Slice 1 必过）**：将以下四项合并在同一真实双进程（daemon + holder）测试中验通——
+   - 同 OS UID 下未持令牌连接 `octoii-term-holder` UDS 立即被拒；
+   - 杀掉 daemon 后，新 daemon 仅凭宿主安全存储托管的 `HolderAuthToken` 成功认领活着的 holder（推进 `control_epoch`）；
+   - 旧 daemon 连接的滞留写请求被 holder 立即拒绝；
+   - PTY 背压期间触发 `Controller` 换主，holder 在写入点撤销原 `Controller` 尚未写出的剩余字节与延迟 `Enter`。
+2. **跨帧控制序列中途 `attach` 验收（Slice 1 必过）**：在子进程持续输出跨帧转义/多字节序列与未授权 OSC 52 的中途发起外部 `attach`，验证 Stage 1 快照对齐 Ground State、无半截控制序列花屏、OSC 52 被过滤且外部 Viewer 不重复应答终端查询。
+3. **分层故障恢复测试**：
+   - **杀 Daemon 保留 Holder**：正常尾环范围内重启重连，验证子进程 PID 不变、字节连续补齐、VT 状态完好；
+   - **超 1 MiB 尾环输出**：验证显式上报 `ReplayGap` / `ScreenGap`，绝不静默伪造连续；
+   - **杀 Holder 本身**：验证上层独立识别并记录 `Lost`/`Unknown`；
+   - **macOS `release_pty_exit` 强退**：验证不卡死且遵循尾部输出丢弃的诚实契约。
+4. **热升级单接管者 Draining 测试**：并发启动两个新引擎尝试热升级，验证仅单一接管者拉起新 holder，旧 holder 拒绝新 `spawn` 且保持旧 socket 路由直到旧终端全部退出后自动清理。
+5. **重连迟到 `detach`、秘密输入取消与 `draft_wait` 超时**：同一 `ViewerId` 重连取得新 `attachment_gen = 2` 后旧连接迟到发送 `detach(gen = 1)` 不影响新连接；进入无回显秘密输入态立即取消待决注入；人类持续输入超过超时时间返回 `PendingTimeout` 且不交错字符；验证 OSC 7577 绝不自动执行任意命令。
+6. **跨平台基线与零闭源依赖**：Slice 1 通过 macOS (Apple Silicon) + Linux (x86_64/aarch64) 全套测试；验证 0 依赖 Siphon / Octara / Octoii 闭源 crate。
