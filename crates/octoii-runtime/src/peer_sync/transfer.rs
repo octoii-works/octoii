@@ -9,7 +9,6 @@ use octoii_core::{
 };
 use rand::{RngCore as _, rngs::OsRng};
 use siphon_db::{BlobStore, DbError, MergePolicies, ScopeSnapshot};
-use siphon_durable::Clock;
 use siphon_store::{
     CasOutcome, ChunkId, ChunkStore, CipherSuite, Codec, DeviceId, Durability, FramingProfile,
     HlcTimestamp, KeyError, Padding, Permission, PersonalMembership, RefStore, ScopeId, ScopeKey,
@@ -18,8 +17,8 @@ use siphon_store::{
 use siphon_sync::{ApplyOutcome, MAX_TRANSFER_WINDOW, SyncOptions, SyncPreference, SyncSession};
 use std::collections::HashSet;
 
+use crate::HostClock;
 use crate::{LocalProfile, LocalScope, Result, storage_gc::blob_references, sync::wrong_epoch};
-use siphon_tokio::TokioClock;
 
 pub(super) type Session<'a> = SyncSession<ScopeVerifier, SessionKeys<'a>>;
 
@@ -40,7 +39,7 @@ pub(super) struct PeerScope {
     pub(super) authority: ScopeAuthority,
     policies: MergePolicies,
     codec: Codec,
-    clock: TokioClock,
+    clock: HostClock,
     peer: DeviceId,
 }
 

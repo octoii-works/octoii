@@ -7,10 +7,12 @@ use crate::volume::{AdvanceOutcome, ArchivePolicy, Cursor, HlcTimestamp, LeaseGu
 use super::{
     Callback, CallbackRegistry, Completion, ENGINE_CLOSED, Engine, Error, LocalFuture,
     NativeVolumeView, NativeVolumeWriter, OK, VolumeCursorWire, VolumeReadAccess, complete,
-    writer::{LeaseWire, NativePin, decode_error, take},
+    volume_watch::SliceWire,
+    writer::{LeaseWire, NativePin, decode_cursor, decode_error, take},
 };
 
 const CAP_VOLUME_OPERATIONS: u64 = 2048;
+const CAP_VOLUME_ARCHIVE: u64 = 8192;
 
 type Stage = unsafe extern "C" fn(
     *const c_void,
@@ -30,12 +32,23 @@ type LeaseTime = unsafe extern "C" fn(
     *mut c_void,
 ) -> u32;
 type Advance = unsafe extern "C" fn(*const c_void, *const VolumeCursorWire, *mut u32) -> u32;
+type Archive = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const LeaseWire,
+    *const SliceWire,
+    *const SliceWire,
+    u64,
+    Option<Callback>,
+    *mut c_void,
+) -> u32;
 
 #[derive(Clone, Copy)]
 pub(super) struct OperationsApi {
     stage: Stage,
     lease_time: LeaseTime,
     advance: Advance,
+    pub(super) archive: Option<Archive>,
 }
 
 impl OperationsApi {
@@ -49,6 +62,11 @@ impl OperationsApi {
                 stage: *library.get(b"siphon_volume_stage_blob_async")?,
                 lease_time: *library.get(b"siphon_volume_lease_time")?,
                 advance: *library.get(b"siphon_read_view_advance")?,
+                archive: if capabilities & CAP_VOLUME_ARCHIVE != 0 {
+                    Some(*library.get(b"siphon_volume_archive_stream")?)
+                } else {
+                    None
+                },
             }))
         }
     }
@@ -93,6 +111,50 @@ impl Engine {
 }
 
 impl NativeVolumeWriter {
+    /// Seal one eligible segment of a registered stream under the live lease.
+    pub fn archive_stream(
+        &self,
+        lease: &LeaseGuard,
+        prefix: &[u8],
+        stream: &[u8],
+    ) -> Result<LocalFuture<Result<Option<Cursor>, Error>>, Error> {
+        let lease = LeaseWire::from(lease);
+        let prefix = SliceWire {
+            bytes: prefix.as_ptr(),
+            len: prefix.len(),
+        };
+        let stream = SliceWire {
+            bytes: stream.as_ptr(),
+            len: stream.len(),
+        };
+        let response = self.request(|engine, writer, id| {
+            let archive = engine
+                .abi
+                .operations
+                .and_then(|api| api.archive)
+                .ok_or(Error::MissingCapabilities)?;
+            // SAFETY: Native copies the lease and slices before returning.
+            Ok(unsafe {
+                archive(
+                    engine.handle.as_ptr(),
+                    writer,
+                    &lease,
+                    &prefix,
+                    &stream,
+                    id,
+                    Some(complete),
+                    engine.callbacks.context(),
+                )
+            })
+        })?;
+        Ok(Box::pin(async move {
+            response
+                .await?
+                .map(|bytes| decode_cursor(bytes.as_slice()).ok_or(Error::Disconnected))
+                .transpose()
+        }))
+    }
+
     pub fn lease_time(
         &self,
         lease: &LeaseGuard,

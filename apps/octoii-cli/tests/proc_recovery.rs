@@ -91,6 +91,9 @@ impl Profile {
 
     fn cli(&self) -> Command {
         let mut command = self.command(CLI);
+        if let Some(lock) = std::env::var_os("OCTOII_SIPHON_LOCK") {
+            command.env("OCTOII_SIPHON_LOCK", lock);
+        }
         command.arg("--data-dir").arg(&self.directory);
         command
     }

@@ -16,7 +16,7 @@ use octoii_core::{
 use octoii_runtime::hosting::Node;
 use serde::{Deserialize, Serialize};
 use siphon_db::KeyRange;
-use siphon_durable::{Clock, EVENT_PREFIX, ReadScopeCx};
+use siphon_durable::{EVENT_PREFIX, ReadScopeCx};
 use siphon_store::ScopeId;
 use tokio::time::timeout;
 

@@ -1,6 +1,7 @@
 # RFC-0002：Siphon 瘦身与 `VolumeStore` / `OctoiiStore` 适配规格
 
 - **状态**：Proposed（面向 Slice 2–3 演进基线；待 Slice 3 最后一个旧消费者迁出后正式冻结 `siphon_abi_v1`）
+- **Slice 3 落地**：Proc 持久化通过原生 SDK 读写签名 pack。旧线程、客户端读路径和同步链路的私有依赖仍受 `--slice3-exit` 约束。
 - **日期**：2026-12-04
 - **实测基线**：Siphon `v0.0.1 @ 13c09cea87d3ec9a5b20ab1e8be12b1b264a8091`（12 crates，约 107.6K 行 Rust）
 
@@ -212,6 +213,15 @@ Siphon 私有仓库
    - `SiphonReadView*` / `SiphonStagedBlob*` / `SiphonBytes` / `SiphonError` 均持有引擎内部分配器与资源引用计数；引擎发起逻辑关闭或卷被 `tombstone_volume` 后，后续读返回确定错误（`EngineClosed` / `VolumeTombstoned`），绝不悬垂；
    - **`siphon_engine_close` 严格分为两层**：逻辑关闭立即拒绝新请求并等待全部在途回调与 Watch 到达静默确认点（`quiesced`）；底层引擎分配器与共享资源的最终销毁**延迟至最后一个返回对象（`SiphonBytes` / `SiphonError` / `StagedBlob` / `ReadView`）被调用方配对 `free/drop` 之后**，彻底杜绝关闭后释放对象触发 UAF。
 6. **ABI 强握手与全平台交付**：导出 `siphon_abi_version() -> u32` 与 `siphon_capabilities() -> u64`（主版本不匹配 Fail-Closed）；开发期支持动态链接 `libsiphon.dylib/.so`，发布版静态链接 `libsiphon.a` / `Siphon.xcframework` 并以 `siphon-sdk.lock` 校验 SHA-256。
+
+Proc daemon 默认从可执行文件所在目录加载 `siphon-sdk.lock`，开发和测试可以用 `OCTOII_SIPHON_LOCK` 指向可信部署目录中的锁文件。锁的两行分别为 `siphon_abi_v1` 和 `sha256 <64 位十六进制摘要>`。SDK 校验与锁同目录的 `libsiphon.dylib` 或 `libsiphon.so`，再从私有副本握手并加载。缺少锁、摘要不符或能力不足时，daemon 启动失败。
+
+从当前 Siphon Slice 3 提交构建动态库后，可用以下命令为已审核的部署制品生成锁。把 `libsiphon.dylib` 换成目标平台实际生成的库文件名。
+
+```sh
+python3 tools/siphon_sdk_lock.py "$ARTIFACT_DIR/libsiphon.dylib" > "$ARTIFACT_DIR/siphon-sdk.lock"
+OCTOII_SIPHON_LOCK="$ARTIFACT_DIR/siphon-sdk.lock" cargo test --workspace --all-features
+```
 
 ---
 

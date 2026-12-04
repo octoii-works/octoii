@@ -317,8 +317,7 @@ mod tests {
         view::{ArtifactEntry, ArtifactManifest},
     };
     use siphon_durable::{
-        Clock, RoutedSignal, SignalId, TurnCommit, archive_events, claim_and_commit_turn,
-        enqueue_signal,
+        RoutedSignal, SignalId, TurnCommit, archive_events, claim_and_commit_turn, enqueue_signal,
     };
     use siphon_store::{ChunkId, Durability};
 

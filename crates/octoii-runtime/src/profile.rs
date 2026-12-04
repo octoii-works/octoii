@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{cell::RefCell, collections::BTreeMap, fs, rc::Rc};
 
+use crate::HostClock;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use octoii_core::agent::{AgentPhase, AgentState, InboxItem, read_timeline, submit_inbox};
@@ -32,12 +33,11 @@ use octoii_core::{
 use rand::{RngCore, rngs::OsRng};
 use serde::{Serialize, de::DeserializeOwned};
 use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeSnapshot};
-use siphon_durable::Clock;
 use siphon_store::{
     DeviceId, DeviceRoster, Durability, HlcTimestamp, KeyEnvelope, PackStore, PersonalMembership,
     RefStore, ScopeId,
 };
-use siphon_tokio::{TokioClock, TokioWorkPool};
+use siphon_tokio::TokioWorkPool;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -53,8 +53,6 @@ use octoii_client::{
 
 pub type LocalScope =
     Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
-
-pub type ProcVolumeScope = Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership>;
 
 /// Host credentials for enrolling one Proc volume through the native SDK.
 pub struct ProcVolumeCredentials {
@@ -88,7 +86,7 @@ pub struct LocalProfile {
     membership: Rc<Membership>,
     catalog: RefCell<Rc<LocalScope>>,
     roster_changes: Mutex<()>,
-    clock: TokioClock,
+    clock: HostClock,
     pub(crate) tunnel: TunnelState,
 }
 
@@ -132,7 +130,7 @@ impl LocalProfile {
             membership: Rc::new(membership),
             catalog: RefCell::new(Rc::new(catalog)),
             roster_changes: Mutex::new(()),
-            clock: TokioClock::new(),
+            clock: HostClock::new(),
             tunnel: TunnelState::default(),
         })
     }
@@ -260,38 +258,6 @@ impl LocalProfile {
     }
 
     /// Open the Agent-OS volumes using this profile's authority and a dedicated pack.
-    pub fn proc_volume_opener(
-        &self,
-        directory: &Path,
-        pack: Arc<PackStore>,
-    ) -> Result<impl Fn(ScopeId) -> Result<(ProcVolumeScope, DeviceRoster)> + use<>> {
-        let identity = Identity {
-            signer: self.identity.signer.clone(),
-            agreement: self.identity.agreement.clone(),
-        };
-        let membership = self.membership.for_proc_pack(directory)?;
-        let profile_membership = Rc::clone(&self.membership);
-        let catalog = self.catalog().id();
-        let cache = Arc::clone(&self.cache);
-        Ok(move |id| {
-            let authority = membership.open_scope(id, &identity, || {
-                let device = identity.id();
-                let roster = profile_membership.data.current(catalog)?;
-                let local = roster
-                    .devices
-                    .get(&device)
-                    .ok_or(Error::DeviceNotAuthorized)?;
-                Ok(BTreeMap::from([(device, local.clone())]))
-            })?;
-            let roster = authority.roster.clone();
-            let reader = authority.into_reader(pack.clone(), pack.clone(), cache.clone())?;
-            Ok((
-                Scope::new(reader, identity.signer.clone(), siphon_db::InlineWorkPool),
-                roster,
-            ))
-        })
-    }
-
     pub fn proc_native_enrollment(
         &self,
         directory: &Path,
@@ -342,7 +308,7 @@ impl LocalProfile {
         &self.cache
     }
 
-    pub fn clock(&self) -> TokioClock {
+    pub fn clock(&self) -> HostClock {
         self.clock
     }
 
@@ -1303,6 +1269,47 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn independent_reader_observes_published_view_with_writer_open() {
+        use octoii_core::view::{SurfaceContent, ViewPayload};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let reader = ReadProfile::open(directory.path()).await.unwrap();
+        let thread = profile
+            .create_thread(NewThread {
+                title: "Live view".into(),
+                model: "model".into(),
+                workspace: None,
+                mode: octoii_core::permissions::Mode::Default,
+            })
+            .await
+            .unwrap();
+        assert!(reader.views(&thread.id).await.unwrap().is_empty());
+
+        let view = DurableView {
+            id: "live".into(),
+            title: "New view".into(),
+            revision: 1,
+            open: true,
+            content: ViewPayload::Surface(SurfaceContent::Detail {
+                summary: None,
+                markdown: "Published by the active writer".into(),
+                metadata: vec![],
+            }),
+        };
+        let scope = profile.scope(thread.scope_id).unwrap();
+        let mut tx = scope.begin().await.unwrap();
+        tx.put(
+            octoii_core::schema::view_key(&view.id),
+            encode(&view).unwrap(),
+        )
+        .unwrap();
+        let at = profile.commit_time(tx.snapshot()).unwrap();
+        scope.commit(tx, at, Durability::FullSync).await.unwrap();
+        assert_eq!(reader.views(&thread.id).await.unwrap(), [view]);
+    }
 
     #[tokio::test]
     async fn invalid_catalog_key_leaves_the_verified_head_unchanged() {

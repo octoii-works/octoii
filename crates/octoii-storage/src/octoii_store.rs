@@ -218,17 +218,6 @@ pub struct ReadOnlyEnvelope {
     allowed: BTreeSet<VolumeId>,
 }
 
-#[cfg(feature = "siphon-rust")]
-impl ReadOnlyEnvelope {
-    pub(crate) fn authority(&self) -> HostId {
-        self.authority
-    }
-
-    pub(crate) fn permits(&self, volume: Volume) -> bool {
-        volume != Volume::Secrets && self.allowed.contains(&volume.id(self.authority))
-    }
-}
-
 /// Marks the store held by the trusted resident writer.
 pub struct DaemonWriter;
 
@@ -331,6 +320,23 @@ impl<S: VolumeAdmin> OctoiiStore<S, DaemonWriter> {
     pub async fn open_volume(&self, volume: Volume) -> Result<(), StoreError> {
         self.substrate
             .open_volume(volume.spec(self.authority))
+            .await
+    }
+}
+
+#[cfg(unix)]
+impl OctoiiStore<crate::native::NativeVolumeStore, DaemonWriter> {
+    pub async fn seal_transcript(
+        &self,
+        session: [u8; 16],
+        proc: [u8; 16],
+        lease: &LeaseGuard,
+    ) -> Result<Option<Cursor>, StoreError> {
+        if lease.volume != self.volume_id(Volume::Session(session)) {
+            return Err(StoreError::Unauthorized);
+        }
+        self.substrate
+            .archive_stream(lease, LOG_PREFIX, &proc)
             .await
     }
 }

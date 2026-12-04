@@ -25,7 +25,6 @@ use octoii_core::{
 };
 use octoii_ext_std::{BlobLoader, ToolServices};
 use siphon::kernel::NoopMetrics;
-use siphon_durable::Clock;
 use siphon_node::{AlarmRecord, ScopeSlot};
 use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
 use tokio::sync::Mutex;

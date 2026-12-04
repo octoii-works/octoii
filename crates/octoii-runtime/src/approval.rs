@@ -7,7 +7,6 @@ use octoii_core::{
     secrets::{Redacted, collection_id},
 };
 use siphon_db::ScopeSnapshot;
-use siphon_durable::Clock;
 use siphon_store::{DeviceId, Permission, RefStore, ScopeId};
 use tokio::{sync::watch, time::Instant};
 

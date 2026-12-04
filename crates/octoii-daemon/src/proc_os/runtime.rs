@@ -20,13 +20,12 @@ use octoii_core::proc_kernel::{
     ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord, SpawnRequest,
     Syscall, SyscallReply, TerminalKey, ViewerId, ViewerRole, WorkspaceId, WorkspaceRegistration,
 };
+use octoii_runtime::HostClock;
 use octoii_runtime::hosting::Node;
 use octoii_term::{
     ControlPrincipal, HolderAuthToken, InjectorPrincipal, KeyInput, LaunchError, TermError,
     TermHandle, TermId, TermManager, TermState, TerminalAttachment as PtyAttachment,
 };
-use siphon::durable::Clock as _;
-use siphon_tokio::TokioClock;
 use tokio::{
     sync::{Mutex, watch},
     time::sleep,
@@ -56,7 +55,7 @@ const POLL: Duration = Duration::from_millis(100);
 
 pub(super) struct Runtime {
     state: Rc<Mutex<State>>,
-    clock: TokioClock,
+    clock: HostClock,
     host_secret: HolderAuthToken,
     socket: PathBuf,
     active_terminal: watch::Sender<Option<ActiveTerminal>>,
@@ -80,7 +79,7 @@ struct State {
     delivery: delivery::DeliveryPoll,
     tool_state: Weak<Mutex<State>>,
     tool_socket: PathBuf,
-    clock: TokioClock,
+    clock: HostClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
@@ -1476,7 +1475,7 @@ impl State {
                 let (status, items) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
                     (run.status, run.items.as_slice())
                 });
-                if let Err(error) = self.store.maintain_dispatch(&mut dispatch, now_ms).await {
+                if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
@@ -1506,7 +1505,7 @@ impl State {
                 return self.transition(instance, state, now_ms).await;
             }
             StructuredProc::Running { task, mut dispatch } => {
-                if let Err(error) = self.store.maintain_dispatch(&mut dispatch, now_ms).await {
+                if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
                     drop(task);
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
@@ -2435,8 +2434,8 @@ for line in sys.stdin:
         .await
         .unwrap();
 
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(31)).await;
+        // The native lease clock advances independently of Tokio time.
+        sleep(Duration::from_secs(31)).await;
         let request = Syscall::Get { target };
         let error = runtime
             .call(&CallerPrincipal::human_root(), request.clone())

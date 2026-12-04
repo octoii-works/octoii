@@ -1,7 +1,6 @@
 //! Safe ownership of native Siphon engines, observations and subscriptions.
 //!
-//! The currently implemented library capabilities are signed-head observation
-//! and ref watches. Engine handles and their request futures are executor-local.
+//! Engine handles and their request futures are executor-local.
 
 use std::{
     cell::Cell,
@@ -171,6 +170,8 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("Siphon library SHA-256 does not match")]
     DigestMismatch,
+    #[error("invalid siphon-sdk.lock (expected ABI v1 and a SHA-256 digest)")]
+    ArtifactLock,
     #[error("cannot load the Siphon library: {0}")]
     Load(#[from] libloading::Error),
     #[error("unsupported Siphon ABI version {0}")]
@@ -221,6 +222,21 @@ struct Abi {
 pub struct NativeSiphon(Arc<Abi>);
 
 impl NativeSiphon {
+    /// Load the native artifact beside a trusted deployment lock file.
+    pub fn load_locked(lock: &Path) -> Result<Self, Error> {
+        let mut contents = String::new();
+        std::fs::File::open(lock)?
+            .take(128)
+            .read_to_string(&mut contents)?;
+        let pin = artifact_digest(&contents)?;
+        let library = format!(
+            "{}siphon{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        Self::load_verified(&lock.with_file_name(library), pin)
+    }
+
     /// Verify the exact binary specified by a trusted SHA-256 pin. Load a private
     /// copy of the verified bytes so changes to the source path cannot race loading.
     pub fn load_verified(path: &Path, sha256: [u8; 32]) -> Result<Self, Error> {
@@ -329,6 +345,16 @@ impl NativeSiphon {
         let handle = NonNull::new(unsafe { open(path.as_ptr()) }).ok_or(Error::Open)?;
         Ok(Engine::from_open_handle(handle, self.0.clone()))
     }
+}
+
+fn artifact_digest(contents: &str) -> Result<[u8; 32], Error> {
+    let digest = contents
+        .strip_prefix("siphon_abi_v1\nsha256 ")
+        .and_then(|value| value.strip_suffix('\n'))
+        .ok_or(Error::ArtifactLock)?;
+    let mut pin = [0; 32];
+    hex::decode_to_slice(digest, &mut pin).map_err(|_| Error::ArtifactLock)?;
+    Ok(pin)
 }
 
 pub struct Engine {
@@ -848,12 +874,43 @@ unsafe extern "C" fn watch_update(context: *mut c_void, _id: u64, status: u32, b
 mod tests {
     use super::*;
 
+    #[test]
+    fn artifact_lock_accepts_only_one_v1_sha256_pin() {
+        let valid = format!("siphon_abi_v1\nsha256 {}\n", "ab".repeat(32));
+        assert_eq!(artifact_digest(&valid).unwrap(), [0xab; 32]);
+        for invalid in [
+            valid.replace("abi_v1", "abi_v2"),
+            valid.replace("ab", "xx"),
+            format!("{valid}extra\n"),
+            "siphon_abi_v1\nsha256 ab\n".into(),
+        ] {
+            assert!(matches!(
+                artifact_digest(&invalid),
+                Err(Error::ArtifactLock)
+            ));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires a built siphon-ffi shared library"]
     async fn verified_library_drains_dropped_requests_and_terminates_the_watch() {
         let file = std::path::PathBuf::from(std::env::var_os("SIPHON_FFI_TEST_LIBRARY").unwrap());
-        let digest = Sha256::digest(std::fs::read(&file).unwrap()).into();
-        let native = NativeSiphon::load_verified(&file, digest).unwrap();
+        let digest = Sha256::digest(std::fs::read(&file).unwrap());
+        let artifacts = tempfile::tempdir().unwrap();
+        let lock = artifacts.path().join("siphon-sdk.lock");
+        let library = artifacts.path().join(format!(
+            "{}siphon{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        std::fs::copy(&file, &library).unwrap();
+        std::fs::write(&lock, format!("siphon_abi_v1\nsha256 {digest:x}\n")).unwrap();
+        let native = NativeSiphon::load_locked(&lock).unwrap();
+        std::fs::write(library, b"substituted after verification").unwrap();
+        assert!(matches!(
+            NativeSiphon::load_locked(&lock),
+            Err(Error::DigestMismatch)
+        ));
         let directory = tempfile::tempdir().unwrap();
         let engine = native.open(directory.path()).unwrap();
         let reader = native.open_read_only(directory.path()).unwrap();

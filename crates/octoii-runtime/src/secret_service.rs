@@ -11,7 +11,6 @@ use octoii_ext_std::{
     mcp::HttpMcpClient,
 };
 use serde_json::Value;
-use siphon_durable::Clock;
 use siphon_store::ScopeId;
 
 use crate::{

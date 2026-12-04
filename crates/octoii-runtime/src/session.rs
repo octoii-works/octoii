@@ -1,6 +1,7 @@
 //! A thread's leased execution, inbox forwarding and durable turn outcomes.
 use std::{cell::RefCell, num::NonZeroU64, ops::Bound, rc::Rc};
 
+use crate::HostClock;
 use bytes::Bytes;
 use octoii_client::TurnOutcome;
 use octoii_core::{
@@ -16,12 +17,11 @@ use octoii_core::{
 use siphon::kernel::MetricsSink;
 use siphon_db::{DbError, KeyRange, ScopeSnapshot, Value};
 use siphon_durable::{
-    Clock, DurableEngine, DurableError, DurableEvent, DurableHandler, DurableReader, DurableScope,
+    DurableEngine, DurableError, DurableEvent, DurableHandler, DurableReader, DurableScope,
     EffectId, EffectRunner, HandlerError, ReadScopeCx, SignalRouter, TurnCx,
 };
 use siphon_node::{AlarmRecord, AlarmVersion};
 use siphon_store::{Durability, FenceInfo, RefStore, ScopeId, StoreError};
-use siphon_tokio::TokioClock;
 
 use crate::{
     Error, ExecutionScope, Node, Result, approval::ApprovalSubmission, runner::ThreadRunner,
@@ -120,16 +120,16 @@ impl EffectRunner for Resources {
     }
 }
 
-type Engine<'a> = DurableEngine<'a, ExecutionScope, Resources, TokioClock, Resources>;
+type Engine<'a> = DurableEngine<'a, ExecutionScope, Resources, HostClock, Resources>;
 
 pub struct ThreadSession<'a> {
     open: &'a OpenThread,
-    clock: TokioClock,
+    clock: HostClock,
     engine: Engine<'a>,
 }
 
 impl<'a> ThreadSession<'a> {
-    pub(crate) fn new(open: &'a OpenThread, clock: TokioClock, lease: NonZeroU64) -> Self {
+    pub(crate) fn new(open: &'a OpenThread, clock: HostClock, lease: NonZeroU64) -> Self {
         let resources = Resources::default();
         Self {
             open,
@@ -583,7 +583,7 @@ pub(crate) async fn state_at(
 
 pub(crate) async fn expired_local_lease<R: RefStore>(
     scope: &ExecutionScope<R>,
-    clock: TokioClock,
+    clock: HostClock,
     error: &octoii_core::agent::AgentError,
 ) -> Result<bool> {
     let octoii_core::agent::AgentError::Db(DbError::Store(StoreError::EpochFenced(fence))) = error
@@ -689,7 +689,7 @@ pub(crate) async fn inspect_work<R: RefStore>(
 
 async fn await_quiescence(
     scope: &ExecutionScope,
-    clock: TokioClock,
+    clock: HostClock,
     live: &LiveEventBus,
     mut cursor: u64,
 ) -> Result<()> {

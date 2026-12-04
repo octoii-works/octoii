@@ -613,8 +613,9 @@ mod tests {
     use crate::{
         NativeSiphon, NativeVolumeStore, SyncTransport,
         volume::{
-            BackupOptions, ColdSegmentPolicy, InboxEntry, MergeRule, ReadView, RestoreOptions,
-            SyncConfig, SyncStatus, VolumeAdmin, VolumePrivacy, VolumeReader, VolumeSpec,
+            AdvanceOutcome, BackupOptions, ColdSegmentPolicy, InboxEntry, MergeRule, ReadView,
+            RestoreOptions, ScanOrder, SyncConfig, SyncStatus, VolumeAdmin, VolumePrivacy,
+            VolumeReader, VolumeSpec, VolumeWriter,
         },
     };
 
@@ -811,9 +812,9 @@ mod tests {
                 &lease,
                 &expected,
                 vec![WriteOp::Put {
-                    key,
+                    key: key.clone(),
                     value: Bytes::from_static(b"updated"),
-                    blobs: vec![BlobAttach::Existing(staged_ref)],
+                    blobs: vec![BlobAttach::Existing(staged_ref.clone())],
                 }],
             )
             .unwrap()
@@ -886,7 +887,13 @@ mod tests {
             id: VolumeId(scope.0),
             privacy: VolumePrivacy::Strict,
             merge_rule: MergeRule::Fenced,
-            archive_policies: Vec::new(),
+            archive_policies: vec![ArchivePolicy {
+                prefix: Bytes::from_static(b"log/"),
+                stream_prefix_len: 2,
+                hot_tail_keys: 1,
+                segment_keys: 2,
+                segment_max_bytes: 1024,
+            }],
         };
         store
             .enroll(spec.clone(), access(), Some(&signer_seed))
@@ -941,6 +948,110 @@ mod tests {
             b"updated".as_slice()
         );
         drop(fresh);
+        let log_key = |seq: u64| Bytes::from([b"log//a/".as_slice(), &seq.to_be_bytes()].concat());
+        let cold = log_key(1);
+        let before_seal = store
+            .commit(
+                &lease,
+                Some(&ack_cursor),
+                vec![
+                    WriteOp::Put {
+                        key: cold.clone(),
+                        value: Bytes::from_static(b"cold record"),
+                        blobs: vec![BlobAttach::Existing(staged_ref.clone())],
+                    },
+                    WriteOp::Put {
+                        key: log_key(2),
+                        value: Bytes::from_static(b"hot record"),
+                        blobs: Vec::new(),
+                    },
+                    WriteOp::Put {
+                        key: log_key(3),
+                        value: Bytes::from_static(b"eligible record"),
+                        blobs: Vec::new(),
+                    },
+                    WriteOp::Put {
+                        key: log_key(4),
+                        value: Bytes::from_static(b"tail"),
+                        blobs: Vec::new(),
+                    },
+                    WriteOp::Delete { key: key.clone() },
+                ],
+            )
+            .await
+            .unwrap();
+        let (_, mut archive_watch) = store
+            .watch_prefixes(
+                spec.id,
+                Some(before_seal.clone()),
+                vec![Bytes::from_static(b"log/")],
+            )
+            .await
+            .unwrap();
+        store
+            .archive_stream(&lease, b"log/", b"/a")
+            .await
+            .unwrap()
+            .unwrap();
+        use futures_util::StreamExt as _;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), archive_watch.next())
+                .await
+                .is_err()
+        );
+        let sealed = store
+            .archive_stream(&lease, b"log/", b"/a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .archive_stream(&lease, b"log/", b"/a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.advance(spec.id, &before_seal).await.unwrap(),
+            AdvanceOutcome::ResyncRequired { .. }
+        ));
+        let view = store.open_view(spec.id).await.unwrap();
+        assert_eq!(view.cursor(), &sealed);
+        assert!(view.get(&key).await.unwrap().is_none());
+        let page = view
+            .scan_prefix(b"log/", ScanOrder::Asc, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries[0],
+            (cold.clone(), Bytes::from_static(b"cold record"))
+        );
+        assert_eq!(
+            view.row_blobs(&cold).await.unwrap(),
+            std::slice::from_ref(&staged_ref)
+        );
+        assert_eq!(
+            view.get_blob(&staged_ref).await.unwrap(),
+            b"attachment from C ABI".as_slice()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), archive_watch.next())
+                .await
+                .is_err()
+        );
+        store.tombstone_volume(spec.id).await.unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), archive_watch.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(event, Some(Ok(crate::volume::WatchEvent::Tombstoned { volume })) if volume == spec.id)
+        );
+        assert!(matches!(
+            view.get(&cold).await,
+            Err(StoreError::VolumeTombstoned)
+        ));
+        drop(view);
+        drop(archive_watch);
         drop(store);
         watch.close();
         drop(watch);

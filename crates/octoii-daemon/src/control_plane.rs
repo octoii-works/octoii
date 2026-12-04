@@ -23,15 +23,15 @@ use octoii_durable::{
         mcp::{McpServerInfo, handle_mcp_request},
     },
 };
-use octoii_durable_bridge::{CapabilityBridge, CapabilityPolicy};
+
+use octoii_runtime::HostClock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_durable::{Clock, EVENT_PREFIX, ReadScopeCx};
+use siphon_durable::{EVENT_PREFIX, ReadScopeCx};
 use siphon_store::{
     ChunkId, DeviceId, Permission, PersonalVerifier, RefStore, RefWatch, RequestContext,
     RequestReplayGuard, SignedRequest, VerifiedActor, WatchFilter,
 };
-use siphon_tokio::TokioClock;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, mpsc, oneshot, watch},
@@ -39,6 +39,9 @@ use tokio::{
 };
 
 use crate::{Error, LocalProfile, Result as DaemonResult};
+
+mod auth;
+use auth::{CapabilityBridge, CapabilityPolicy};
 
 const THREAD_READ: &str = "thread:read";
 const READ_ACTION: u8 = 1;
@@ -61,7 +64,7 @@ pub struct ControlPlaneService {
 struct ControlPlane {
     reader: Arc<ReadProfile>,
     router: DurableRouter<ThreadProjection>,
-    clock: TokioClock,
+    clock: HostClock,
     replay: Mutex<RequestReplayGuard>,
     reads: mpsc::Sender<ProjectionRead>,
 }
@@ -221,7 +224,7 @@ impl ControlPlane {
         Self {
             reader,
             router,
-            clock: TokioClock::new(),
+            clock: HostClock::new(),
             replay: Mutex::new(RequestReplayGuard::new(REQUEST_SKEW_MS, REPLAY_CAPACITY)),
             reads,
         }
@@ -577,7 +580,7 @@ mod tests {
             key_epoch: roster.key_epoch,
             auth_ref: Some(roster.id().unwrap()),
             action: READ_ACTION,
-            timestamp_ms: TokioClock::new().now_ms(),
+            timestamp_ms: HostClock::new().now_ms(),
             nonce: rand::random(),
             payload_digest: payload_digest(identity.id(), &method, target, last_event_id, body),
             writer: identity.id(),

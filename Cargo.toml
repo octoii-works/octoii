@@ -11,7 +11,6 @@ members = [
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
-    "crates/octoii-durable-bridge",
     "crates/octoii-ui",
     "apps/octoii-cli",
     "apps/octoii-desktop",
@@ -50,10 +49,6 @@ octoii-harness-plugin = "0.0.2"
 octoii-tunnel = { version = "0.0.2", default-features = false, features = ["e2ee"] }
 octoii-e2ee = { version = "0.0.1", default-features = false }
 octoii-durable = { version = "0.0.1", default-features = false }
-octoii-durable-bridge = { path = "crates/octoii-durable-bridge", default-features = false }
-octoii-durable-contract = { version = "0.0.1", default-features = false }
-octoii-durable-object = { version = "0.0.1", default-features = false }
-octoii-durable-server = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
 octara = "0.4.0"

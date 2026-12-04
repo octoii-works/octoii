@@ -156,6 +156,11 @@ mod tests {
             ))
             .await
             .unwrap();
+            let client = connect(path).await.unwrap();
+            client.open_thread(&parked.id).await.unwrap();
+            let snapshot = client.reactive().snapshot();
+            let queue = &snapshot.threads[&parked.id].pending_inbox_messages;
+            assert_eq!(queue.len(), 1);
         })
         .await;
         drop(daemon);
@@ -169,15 +174,5 @@ mod tests {
 
         assert_eq!(reader.search("smoke").await.unwrap().len(), 1);
         assert_eq!(reader.secret_names().await.unwrap(), ["test"]);
-        let scope = reader.scope(parked.scope_id).unwrap();
-        let snapshot = scope.snapshot().await.unwrap();
-        let queue = scope
-            .range(
-                &snapshot,
-                siphon_db::KeyRange::prefix(octoii_core::schema::INBOX),
-            )
-            .await
-            .unwrap();
-        assert_eq!(queue.len(), 1);
     }
 }

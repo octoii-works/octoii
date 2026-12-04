@@ -19,7 +19,6 @@ use octoii_core::{
     schema::encode,
     stream::LiveEvent,
 };
-use siphon_durable::Clock;
 
 use crate::{Error, LocalProfile, Result, history::history};
 

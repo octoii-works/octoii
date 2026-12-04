@@ -4857,8 +4857,6 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
- "siphon-db",
- "siphon-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4946,7 +4944,7 @@ dependencies = [
  "octoii-client",
  "octoii-core",
  "octoii-durable",
- "octoii-durable-bridge",
+ "octoii-e2ee",
  "octoii-ext-host",
  "octoii-ext-std",
  "octoii-harness-acp",
@@ -4965,7 +4963,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "siphon",
  "siphon-db",
  "siphon-durable",
@@ -4973,7 +4970,6 @@ dependencies = [
  "siphon-node",
  "siphon-sandbox",
  "siphon-store",
- "siphon-tokio",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -5016,31 +5012,6 @@ dependencies = [
  "octoii-durable-contract",
  "octoii-durable-object",
  "octoii-durable-server",
-]
-
-[[package]]
-name = "octoii-durable-bridge"
-version = "0.0.1"
-dependencies = [
- "async-channel",
- "async-lock",
- "blake3",
- "bytes",
- "ed25519-dalek 2.2.0",
- "futures-executor",
- "http",
- "octoii-durable-contract",
- "octoii-durable-object",
- "octoii-durable-server",
- "octoii-e2ee",
- "serde",
- "serde_json",
- "siphon-db",
- "siphon-durable",
- "siphon-store",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -5335,18 +5306,14 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "bytes",
- "ed25519-dalek 2.2.0",
  "futures-util",
  "postcard",
  "rand 0.8.8",
  "serde",
  "serde_json",
- "siphon-db",
  "siphon-sdk",
- "siphon-store",
  "tempfile",
  "tokio",
- "x25519-dalek 2.0.1",
 ]
 
 [[package]]
@@ -7406,6 +7373,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures-channel",
  "futures-util",
+ "hex",
  "libloading",
  "octoii-e2ee",
  "postcard",

@@ -1,30 +1,27 @@
-use octoii_durable_contract::{ActorKind, AuthContext};
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-use octoii_durable_contract::{CapabilityDecision, EffectLevel, EndpointDescriptor, EndpointKind};
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-use octoii_durable_server::{CapabilityGuard, DefaultCapabilityGuard};
+use octoii_durable::contract::{ActorKind, AuthContext};
+use octoii_durable::contract::{CapabilityDecision, EffectLevel, EndpointDescriptor, EndpointKind};
+use octoii_durable::server::{CapabilityGuard, DefaultCapabilityGuard};
 use octoii_e2ee::{
     AuthVerifier, Permission, RequestContext, RequestReplayError, RequestReplayGuard,
     SignedRequest, VerifiedActor,
 };
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use octoii_e2ee::{DeviceId, ScopeId};
 
 /// Decrypted authorization policy supplied by the trusted execution host.
 #[derive(Clone, Debug)]
-pub struct CapabilityPolicy {
+pub(super) struct CapabilityPolicy {
     actor: ActorKind,
     scopes: Vec<String>,
 }
 
 impl CapabilityPolicy {
-    pub fn new(actor: ActorKind, scopes: Vec<String>) -> Self {
+    pub(super) fn new(actor: ActorKind, scopes: Vec<String>) -> Self {
         Self { actor, scopes }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum CapabilityError {
+pub(super) enum CapabilityError {
     #[error(transparent)]
     Request(#[from] RequestReplayError),
     #[error("verified identity does not match the signed scope and writer")]
@@ -35,18 +32,18 @@ pub enum CapabilityError {
 
 /// Maps an authenticated scope identity to its current plaintext policy.
 /// Use the returned context only for the operation bound by the signed request.
-pub struct CapabilityBridge<P> {
+pub(super) struct CapabilityBridge<P> {
     lookup: P,
 }
 
 impl<P: Fn(VerifiedActor) -> Option<CapabilityPolicy>> CapabilityBridge<P> {
-    pub fn new(lookup: P) -> Self {
+    pub(super) fn new(lookup: P) -> Self {
         Self { lookup }
     }
 
     /// The host supplies the expected operation and digest from trusted routing
     /// and payload inputs. A request must be verified before it gains a context.
-    pub fn bind_request(
+    pub(super) fn bind_request(
         &self,
         replay: &mut RequestReplayGuard,
         verifier: &(impl AuthVerifier + ?Sized),
@@ -93,7 +90,6 @@ fn subject(actor: VerifiedActor, permission: Permission) -> String {
     subject
 }
 
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 impl<P> CapabilityGuard for CapabilityBridge<P>
 where
     P: Fn(VerifiedActor) -> Option<CapabilityPolicy> + Send + Sync + 'static,
@@ -131,7 +127,6 @@ where
     }
 }
 
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 fn parse_subject(subject: &str) -> Option<(VerifiedActor, bool)> {
     let rest = subject.strip_prefix("siphon/v1/")?;
     let (scope, rest) = rest.split_once('/')?;
@@ -150,7 +145,6 @@ fn parse_subject(subject: &str) -> Option<(VerifiedActor, bool)> {
     ))
 }
 
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 fn decode_hex<const N: usize>(encoded: &str) -> Option<[u8; N]> {
     let (pairs, remainder) = encoded.as_bytes().as_chunks::<2>();
     if !remainder.is_empty() || pairs.len() != N {
@@ -170,7 +164,7 @@ fn decode_hex<const N: usize>(encoded: &str) -> Option<[u8; N]> {
     Some(decoded)
 }
 
-#[cfg(all(test, feature = "native", not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
     use octoii_e2ee::StaticMembership;

@@ -7,7 +7,7 @@ license.workspace = true
 description = "Octoii always-on headless execution node and RemoteExec host."
 
 [features]
-control-plane = ["dep:octoii-durable", "dep:octoii-durable-bridge"]
+control-plane = ["dep:octoii-durable", "dep:octoii-e2ee"]
 harnesses = [
     "dep:agent-client-protocol",
     "dep:tokio-util",
@@ -33,6 +33,7 @@ octoii-ai.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-durable = { workspace = true, optional = true }
+octoii-e2ee = { workspace = true, optional = true }
 octoii-runtime.workspace = true
 octoii-ext-host.workspace = true
 octoii-ext-std.workspace = true
@@ -45,10 +46,8 @@ siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-hub = { workspace = true, features = ["native"] }
 siphon-node.workspace = true
-octoii-durable-bridge = { workspace = true, features = ["native"], optional = true }
 siphon-sandbox.workspace = true
 siphon-store.workspace = true
-siphon-tokio.workspace = true
 thiserror.workspace = true
 subtle = "2.6"
 tempfile = "3"
@@ -58,7 +57,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 octoii-script.workspace = true
-octoii-storage = { workspace = true, features = ["siphon-rust"] }
+octoii-storage.workspace = true
 octoii-term.workspace = true
 postcard.workspace = true
 png = "0.18"
@@ -86,7 +85,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 http = "1"
-sha2 = "0.10"
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

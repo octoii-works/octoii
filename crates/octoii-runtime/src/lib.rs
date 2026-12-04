@@ -1,5 +1,7 @@
 //! Embeddable local node: no host services or desktop capability dependencies.
 mod approval;
+mod clock;
+pub use clock::HostClock;
 mod coordination;
 mod embedding;
 mod executor;
@@ -47,9 +49,7 @@ pub mod hosting {
 }
 pub use hub::HubClient;
 pub use managed_tools::managed_idempotency_key;
-pub use profile::{
-    ExecutionCheckout, LocalProfile, LocalScope, ProcVolumeCredentials, ProcVolumeScope,
-};
+pub use profile::{ExecutionCheckout, LocalProfile, LocalScope, ProcVolumeCredentials};
 pub use remote::{RemoteWorkspace, remote_workspace_root};
 pub use remote_exec::EXEC_ALPN;
 pub use sync::sync_client;

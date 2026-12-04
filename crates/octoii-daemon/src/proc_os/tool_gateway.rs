@@ -4,11 +4,10 @@ use octoii_core::{
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
     proc_kernel::{CallerPrincipal, GateError, Operation, ProcRef, SessionId, Syscall},
 };
+use octoii_runtime::HostClock;
 use octoii_script::{Host, Limits, Progress, Script, Settlement, SettlementOutcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_durable::Clock;
-use siphon_tokio::TokioClock;
 use tokio::sync::Mutex;
 
 use super::{Result, State, host_error};
@@ -41,7 +40,7 @@ pub(in crate::proc_os) struct ToolGateway {
     pub(super) state: Weak<Mutex<State>>,
     pub(super) principal: CallerPrincipal,
     pub(super) socket: PathBuf,
-    pub(super) clock: TokioClock,
+    pub(super) clock: HostClock,
 }
 
 impl ToolGateway {

@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
+use crate::HostClock;
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use siphon_durable::Clock;
 use siphon_hub::{HubRosterCheckpoint, PublicRelayCx, ReachabilityGcConfig, SyncHubHandler};
 use siphon_store::{ChunkId, MemStore, PersonalVerifier, ScopeId, StoreError};
-use siphon_tokio::TokioClock;
 use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::LocalProfile;
@@ -19,7 +18,7 @@ use super::{
 pub(crate) struct TestHub {
     audience: [u8; 32],
     scopes: BTreeMap<ScopeId, TestScope>,
-    clock: TokioClock,
+    clock: HostClock,
 }
 
 struct TestScope {

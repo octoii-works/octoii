@@ -6,7 +6,7 @@ use octoii_core::{
     routing::DeviceSelector,
     schema::{META, ThreadMeta, decode, encode},
 };
-use siphon_durable::{Clock, EffectId};
+use siphon_durable::EffectId;
 
 use crate::{
     Error, Result,

@@ -15,9 +15,9 @@ const CAP_VOLUME_WATCH: u64 = 128;
 const CURSOR_BYTES: usize = 68;
 
 #[repr(C)]
-struct SliceWire {
-    bytes: *const u8,
-    len: usize,
+pub(super) struct SliceWire {
+    pub(super) bytes: *const u8,
+    pub(super) len: usize,
 }
 
 type OpenWatch = unsafe extern "C" fn(

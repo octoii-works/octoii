@@ -92,6 +92,9 @@ impl Fixture {
 
     fn cli(&self) -> Command {
         let mut command = self.process(&self.cli);
+        if let Some(lock) = std::env::var_os("OCTOII_SIPHON_LOCK") {
+            command.env("OCTOII_SIPHON_LOCK", lock);
+        }
         command.arg("--data-dir").arg(&self.profile);
         command
     }

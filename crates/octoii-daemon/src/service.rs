@@ -7,18 +7,17 @@ use futures_util::FutureExt;
 use octoii_ai::models::Models;
 use octoii_client::reactive::ReactiveStore;
 use octoii_core::stream::LiveEventBus;
+use octoii_runtime::HostClock;
 use octoii_runtime::HubClient;
 use octoii_runtime::{
     NodeConfig,
     hosting::{Node, ThreadWork},
 };
-use siphon::durable::Clock;
 use siphon::kernel::timing_wheel::TimerId;
 use siphon_node::{
     NEAR_TIMER_HORIZON_MS, NearTimerKind, NearTimerPrecision, Notification, ScopeSlot,
 };
 use siphon_store::{RefWatchUpdate, ScopeId};
-use siphon_tokio::TokioClock;
 use std::{
     collections::{BTreeSet, HashMap},
     future,
@@ -532,7 +531,7 @@ impl Daemon {
     }
 }
 
-async fn sleep_until(clock: TokioClock, next: Option<u64>) {
+async fn sleep_until(clock: HostClock, next: Option<u64>) {
     match next {
         Some(at) => clock.sleep_until(at).await,
         None => future::pending().await,

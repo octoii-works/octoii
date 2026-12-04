@@ -9,17 +9,16 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use ed25519_dalek::VerifyingKey;
+use octoii_runtime::HostClock;
 use octoii_runtime::hub::{
     AUDIENCE_REQUEST, HubReply, HubRequest, HubRequestOperation, new_audience,
 };
 use siphon::TargetProfile;
-use siphon_durable::Clock;
 use siphon_hub::{
     BlindGcOutcome, HubResponse, PreparedReachability, PublicRelayCx, ReachabilityDigest,
     SyncHubHandler,
 };
 use siphon_store::{DeviceRoster, GcEpoch, PackStore, PersonalVerifier, ScopeId, StoreError};
-use siphon_tokio::TokioClock;
 
 use self::checkpoint::RosterCheckpoint;
 use self::gc::GcCheckpoint;
@@ -82,7 +81,7 @@ impl ScopeHub {
 
 pub(super) struct NativeHub {
     audience: [u8; 32],
-    clock: TokioClock,
+    clock: HostClock,
     scopes: BTreeMap<ScopeId, ScopeHub>,
 }
 
@@ -129,7 +128,7 @@ impl NativeHub {
         }
         Ok(Self {
             audience,
-            clock: TokioClock::new(),
+            clock: HostClock::new(),
             scopes: hubs,
         })
     }

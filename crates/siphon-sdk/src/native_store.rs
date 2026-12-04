@@ -56,6 +56,19 @@ impl Volume {
 }
 
 impl NativeVolumeStore {
+    pub async fn archive_stream(
+        &self,
+        lease: &LeaseGuard,
+        prefix: &[u8],
+        stream: &[u8],
+    ) -> Result<Option<Cursor>, StoreError> {
+        self.writer(lease.volume)?
+            .archive_stream(lease, prefix, stream)
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)
+    }
+
     pub fn new(engine: Rc<Engine>) -> Result<Self, Error> {
         let abi = &engine.abi;
         if abi.volume_read.is_none()
@@ -65,7 +78,7 @@ impl NativeVolumeStore {
             || abi.inbox.is_none()
             || abi.admin.is_none()
             || abi.sync.is_none()
-            || abi.operations.is_none()
+            || abi.operations.and_then(|ops| ops.archive).is_none()
         {
             return Err(Error::MissingCapabilities);
         }

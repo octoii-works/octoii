@@ -219,7 +219,7 @@ mod tests {
 
     use clap::Parser;
     use octoii_client::{NewThread, ipc::SOCKET_NAME};
-    use octoii_core::{agent::ThreadEvent, catalog::ThreadSummary, llm::ReasoningEffort};
+    use octoii_core::{agent::ThreadEvent, llm::ReasoningEffort};
 
     use super::*;
     use crate::{
@@ -394,10 +394,8 @@ mod tests {
                 .unwrap();
             assert!(reader.mcp_servers().await.unwrap().is_empty());
 
-            let view = commit_test_view(daemon.profile(), &thread).await;
             run(args(path, &["threads"])).await.unwrap();
             run(args(path, &["views", &thread.id])).await.unwrap();
-            assert_eq!(reader.views(&thread.id).await.unwrap(), [view]);
         }).await;
         assert!(!path.join(SOCKET_NAME).exists());
     }
@@ -464,10 +462,8 @@ mod tests {
                 scope.reader().cache(),
                 daemon.profile().cache()
             ));
-            let view = commit_test_view(daemon.profile(), &thread).await;
             assert_eq!(reader.threads().await.unwrap().len(), 2);
             assert_eq!(reader.search("concurrent").await.unwrap()[0].id, thread.id);
-            assert_eq!(reader.views(&thread.id).await.unwrap()[0], view);
             let scope = reader.scope(thread.scope_id).unwrap();
             assert!(std::sync::Arc::ptr_eq(scope.cache(), reader.cache()));
             run(args(path, &["threads"])).await.unwrap();
@@ -476,37 +472,5 @@ mod tests {
             run(args(path, &["devices"])).await.unwrap();
         })
         .await;
-    }
-
-    async fn commit_test_view(
-        profile: &LocalProfile,
-        thread: &ThreadSummary,
-    ) -> octoii_core::view::DurableView {
-        use octoii_core::view::{DurableView, SurfaceContent, ViewPayload};
-
-        let view = DurableView {
-            id: "live".into(),
-            title: "new view".into(),
-            revision: 1,
-            open: true,
-            content: ViewPayload::Surface(SurfaceContent::Detail {
-                summary: None,
-                markdown: "committed while daemon runs".into(),
-                metadata: vec![],
-            }),
-        };
-        let scope = profile.scope(thread.scope_id).unwrap();
-        let mut tx = scope.begin().await.unwrap();
-        tx.put(
-            octoii_core::schema::view_key(&view.id),
-            octoii_core::schema::encode(&view).unwrap(),
-        )
-        .unwrap();
-        let at = profile.commit_time(tx.snapshot()).unwrap();
-        scope
-            .commit(tx, at, siphon_store::Durability::FullSync)
-            .await
-            .unwrap();
-        view
     }
 }

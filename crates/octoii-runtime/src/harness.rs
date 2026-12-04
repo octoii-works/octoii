@@ -25,7 +25,7 @@ use octoii_core::{
     stream::{LiveEvent, LiveEventBus},
 };
 use serde_json::Value;
-use siphon_durable::{Clock, EffectId, ReadScopeCx, TurnCx, commit_turn};
+use siphon_durable::{EffectId, ReadScopeCx, TurnCx, commit_turn};
 use tokio::sync::Mutex;
 
 use crate::{

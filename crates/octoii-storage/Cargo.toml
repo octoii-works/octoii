@@ -6,31 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii's volume contract and local storage adapter"
 
-[features]
-# The product daemon still enrolls legacy Rust scopes while native volume
-# registration and the remaining ABI operations are migrated.
-siphon-rust = ["dep:ed25519-dalek", "dep:siphon-db", "dep:siphon-store", "dep:x25519-dalek"]
-
 [dependencies]
 blake3.workspace = true
 bytes = { workspace = true, features = ["serde"] }
-ed25519-dalek = { workspace = true, optional = true }
 futures-util.workspace = true
 postcard.workspace = true
 serde = { workspace = true, features = ["rc"] }
-siphon-db = { workspace = true, optional = true }
 siphon-sdk = { path = "../siphon-sdk" }
-siphon-store = { workspace = true, optional = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
-x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
 
 [dev-dependencies]
 rand.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-siphon-store = { workspace = true, features = ["pack-store"], optional = true }
 
 [lints]
 workspace = true
