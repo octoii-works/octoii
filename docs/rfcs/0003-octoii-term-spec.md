@@ -25,7 +25,7 @@
 │ 上层调用方（octoii-daemon / 外部 CLI / 任意嵌入应用）                        │
 │   └─ octoii-term 库（权威 VT 状态机 · OSC 解析 · 唯一输入仲裁 · draft_wait） │
 └───────────────────────────────┬───────────────────────────────────────────┘
-                                │ 本地 UDS (0600) + 独立能力令牌握手 · octoii-term/holder/v1
+                                │ 本机 UDS / Named Pipe + 独立能力令牌握手 · octoii-term/holder/v1
                                 ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ octoii-term-holder（独立哑常驻进程 · 极小、支持单接管者热升级）              │
@@ -38,9 +38,9 @@
 
 ### 2.1 `octoii-term-holder` 核心设计与安全边界
 
-- **单控源拓扑与宿主凭据托管（绝不只靠 `0600` + 同 UID）**：
+- **单控源拓扑与宿主凭据托管**：
   - `octoii-term-holder` **仅接受单一活跃控制连接**（即宿主 `octoii-daemon` / 唯一控制引擎），不向外部 Viewer 或程序化客户端开放直连；所有 `Observer` / `Controller` / `Injector` 均经上层控制引擎接入并过 `Gate`，彻底消除多角色 holder 令牌与双边状态分裂。
-  - **初次交付、宿主托管与重启认领**：holder 启动时生成高熵 `HolderAuthToken` 经受控初始化通道交给启动它的 daemon，并由 daemon 存入**宿主安全存储**（macOS Keychain / Linux Secret Service / 宿主私有凭据托管，绝不注入受管子进程环境）；daemon 崩溃重启后从宿主安全存储取回凭据完成重连认领；未通过令牌握手的同 UID 连接立即拒绝。同时诚实界定 OS 边界：未沙盒化的同 UID 本地进程本身与宿主同权，强隔离场景须叠加 `octoii-sandbox` 阻断子进程访问 holder socket 路径。
+  - **初次交付、宿主托管与重启认领**：holder 启动时生成高熵 `HolderAuthToken` 经受控初始化通道交给启动它的 daemon，并由 daemon 存入**宿主安全存储**（macOS Keychain / Linux Secret Service / 宿主私有凭据托管，绝不注入受管子进程环境）；daemon 崩溃重启后从宿主安全存储取回凭据完成重连认领；未通过令牌握手的同用户连接立即拒绝。macOS / Linux 使用 `0600` UDS，Windows 使用仅当前用户 SID 可访问的本地 Named Pipe。同时诚实界定 OS 边界：未沙盒化的同 UID 本地进程本身与宿主同权，强隔离场景须叠加 `octoii-sandbox` 阻断子进程访问 holder socket 路径。
   - **唯一单调 `control_epoch` 与写入点最终裁决**：每次经认证的控制端接管（含重启认领），holder 推进唯一单调 **`control_epoch: u64`** 并立即围栏踢出旧控制连接；所有发往 holder 的 stdin 写入帧均携带 `(control_epoch, owner_epoch)`，**holder 在实际 `write(pty_fd)` 的瞬间原子校验两个代次**，并在接管、换主或取消通知到达时立即丢弃排队/背压中的未写字节，彻底闭合“Engine 仲裁与 holder 实际写入”之间的分裂窗口。
 - **独立写入线程与有界背压**：每个受管 PTY 拥有独立 stdin 写入通道；子进程卡死不读 stdin 时只阻塞它自己；发往上层引擎的帧队列设 `8 MiB` 有界背压上限（注意：暂停读取会让高速输出的子进程在内核 PTY 缓冲区满时反压阻塞）。
 - **三层诚实恢复承诺**：
@@ -56,12 +56,18 @@
   - **空载静默退场**：当托管 PTY 归零且无活跃控制连接超过可配置宽限期（默认 `60s`）时，holder 自动优雅退出并清理 socket，空载零内存占用，下次 `spawn` 由 `connect_or_spawn_holder` 毫秒级透明拉起；
   - **单二进制多入口**：`octoii-term` 既独立交付 `octoii-term-holder` 可执行文件，也导出库入口 **`run_holder_main(...)`**，支持宿主（如 `octoii-daemon __term-holder`）通过 `current_exe()` 单二进制内嵌拉起，彻底消除打包签名、权限组与外部二进制路径/版本漂移；
   - **只读健康自检**：提供轻量 `Health / Stats` 帧（当前托管 PTY 数、各 PTY 尾环水位、`control_epoch`、`holder_gen`、运行时长），供上层 `doctor` 与诊断视图零侵入观测。
-- **Unix / Windows 内核防护、原子 `pre_exec` 与诚实进程组终止边界**：
+- **Unix 内核防护、原子 `pre_exec` 与诚实进程组终止边界**：
   - **安全 PTY 开盘**：macOS 用 `TIOCPTYGNAME` + `O_NOCTTY | O_CLOEXEC | O_NOFOLLOW`，Linux 用 `TIOCGPTPEER`，杜绝 `ptsname` 竞争与符号链接攻击。
   - **fork 后全量 `CLOEXEC` 清理**：macOS 经 `PROC_PIDLISTFDS`、Linux 经 `SYS_close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` 清理父进程继承 FD（含 holder 控制密钥与 UDS）。
   - **原子 `pre_exec` 隔离序列**：当上层请求 OS 沙盒（如 `octoii-sandbox` Seatbelt / Landlock / Seccomp / `PathPolicy`）时，必须在最终 `fork/exec` 的**同一 `pre_exec` 原子序列内**完成，绝不拆到两个进程边界——**PTY 进程**按顺序执行 **`verified cwd FD (fchdir) → setsid / 控制终端绑定 → isolation.apply()`**；**非 PTY 批命令**（在 `octoii-sandbox` / `octoii/exec/v1` 中）按顺序执行 **`verified cwd FD (fchdir) → setpgid → isolation.apply()`**。
   - **XNU 退出防死锁（`release_pty_exit`）**：循环 `tcflush(TCOFLUSH)` 直至 `waitid(WNOHANG)` 可观测退出。
-  - **PID 复用防误杀与诚实进程组终止边界**：记录 `ProcessIdentity { pid, start_time, pgid }` 核验进程快照；对失去亲子关系的非子进程组孤儿清理，Linux 遵循 `pidfd` 能力，**macOS 保留 `Unsupported` 诚实边界**（绝不仅凭 PID 快照强杀非子进程组）。需诚实面对 Unix 进程组语义：`nohup` 本身不改变 PGID，而交互式 shell 的前台作业可能另立 PGID——因此 `kill` 明确负责终止受管启动进程组（及经核验的当前受管前台进程组），**在延迟升级为 `SIGKILL` 前必须重新持有安全的 `ProcessIdentity` 核验依据**，若无法证明所有脱离后代均已停止，向调用方返回明确的未完全确认回执。Windows 预留 ConPTY + Named Pipe + Job Object。
+  - **PID 复用防误杀与诚实进程组终止边界**：记录 `ProcessIdentity { pid, start_time, pgid }` 核验进程快照；对失去亲子关系的非子进程组孤儿清理，Linux 遵循 `pidfd` 能力，**macOS 保留 `Unsupported` 诚实边界**（绝不仅凭 PID 快照强杀非子进程组）。需诚实面对 Unix 进程组语义：`nohup` 本身不改变 PGID，而交互式 shell 的前台作业可能另立 PGID——因此 `kill` 明确负责终止受管启动进程组（及经核验的当前受管前台进程组），**在延迟升级为 `SIGKILL` 前必须重新持有安全的 `ProcessIdentity` 核验依据**，若无法证明所有脱离后代均已停止，向调用方返回明确的未完全确认回执。
+
+### 2.2 Windows 持有器契约
+
+- **进程与终端**：通过 ConPTY 创建、调整并关闭伪控制台。启动时以受限继承句柄和 `STARTUPINFOEX` 绑定控制台，先将挂起的子进程加入 Job Object 再恢复执行。用 `GetProcessTimes` 的创建时间和已持有的进程句柄核验 `ProcessIdentity`；终止回执须区分已确认的 Job 退出与无法确认的后代。ConPTY 读写与收尾各有独立调度，输出堵塞仍须可取消和回收。
+- **本机控制通道**：使用拒绝远端连接的版本化 Named Pipe，显式 DACL 仅授权当前用户 SID，且每次认领均校验 `HolderAuthToken`。令牌经私有引导管道交付，由宿主安全存储保管。与 Unix 共用协议版本、控制代次、写入点围栏、尾环和 `Draining` 语义。
+- **保活与清理**：用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 脱离父控制台并重定向标准句柄。`CREATE_NO_WINDOW` 可用于未采用 `DETACHED_PROCESS` 的无窗口启动，Windows 会忽略同时设置的 `CREATE_NO_WINDOW`。部署时父进程 Job 必须允许 holder 独立存活。协调锁保护版本分配，以实际 Named Pipe 连接判断活性，空载退场释放句柄。无可靠回显信息时，程序化输入按秘密态边界拒绝。 [Windows 进程启动标志](https://learn.microsoft.com/en-us/windows/desktop/ProcThread/process-creation-flags) · [ConPTY 会话](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session) · [Named Pipe 访问控制](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
 
 ---
 
@@ -80,6 +86,12 @@
 | **OSC 7** | 当前工作目录 URI | 更新 `TermMeta::cwd_hint` 并发出 `TermEvent::CwdChanged`（仅展示提示，不替代宿主注册表） |
 | **OSC 0 / 2** | 窗口 / 图标标题 | 更新 `TermMeta::title` 并发出 `TermEvent::TitleChanged` |
 | **OSC 52**（剪贴板） | 剪贴板读写请求 | **默认拦截并从原始字节流剥离**：不仅在权威 VT 内部拦截，**转发给任何外部 Viewer 的实时原始字节流也必须过滤/剥离未授权的 OSC 52 序列**，防止后台程序借外部终端（如 Ghostty）静默窃取或篡改系统剪贴板 |
+
+### 3.3 `VtBackend` 与 `ghostty-vt`
+
+- **共享安全与恢复语义**：`VtBackend` 提供 VT 处理、显示快照、增量渲染与输入编码接缝。Ground 边界、过滤后 `stream_offset`、OSC 52 屏蔽和 OSC 7501/7577 应用协议由后端之外的共享路径负责。使用 `memchr` 扫描控制序列边界，普通字节区间借用传入切片并成批送入后端。未授权 OSC 52 在进入解析器及外部 Viewer 前移除。Checkpoint 绑定后端及其格式，恢复时校验连续性。
+- **默认纯 Rust，产品启用 Ghostty**：独立 crate 默认使用纯 Rust 后端。可选 `ghostty-vt` feature 启用 Rust 封装 `0.9.0+ghostty-vt.1.0.1`，Octoii 产品宿主自 WP1.3 起启用它。Rust 封装为 Apache-2.0，底层 `libghostty-vt` 为 MIT。Apple 平台可使用官方预编译 XCFramework，Windows GNU 可使用官方静态库，Linux 的封装构建须准备匹配的 Zig 工具链。两种后端共用与平台无关的 VT 接缝。 [Rust 封装](https://docs.rs/ghostty-vt/0.9.0%2Bghostty-vt.1.0.1/ghostty_vt/) · [原生库构建与分发](https://docs.rs/crate/ghostty-vt-sys/0.9.0%2Bghostty-vt.1.0.1)
+- **复用原生能力**：用 `Terminal` 成批解析 VT，并由其处理 Mode 2027 Unicode Grapheme、宽字符、调整尺寸重排、历史页、Alternate Screen 和 Mode 2026 同步输出。用 `RenderState`、`RowIterator`、`CellIterator` 取得原生脏行和单元格，为 Stage 1/2 画面更新以及 Slice 4 Octara Metal 的借用读取提供数据。用 `KeyEncoder` 和 `MouseEncoder` 支持当前终端模式及 Kitty 键盘协议，用 `Formatter` 生成纯文本读屏与 Ground-State ANSI 快照。 [libghostty-vt API](https://lib.ghostty.org/vt/topics.html) · [渲染状态](https://lib.ghostty.org/vt/group__render.html)
 
 ---
 
@@ -135,6 +147,9 @@ pub struct ScreenSnapshot {
 ```rust
 /// 导出给独立 `octoii-term-holder` 二进制或宿主内嵌子命令（如 `octoii-daemon __term-holder`）共用的 holder 入口
 pub fn run_holder_main(config: HolderLaunchConfig) -> Result<(), TermError>;
+
+/// 选择权威 VT 后端，跟随宿主构建配置。
+pub enum VtBackendKind { Rust, Ghostty }
 
 pub struct TermManager { /* 持有 holder 能力密钥 + 管理所有权威 TermState */ }
 
@@ -212,4 +227,5 @@ impl TermHandle {
    - **macOS `release_pty_exit` 强退**：验证不卡死且遵循尾部输出丢弃的诚实契约。
 4. **热升级单接管者 Draining 测试**：并发启动两个新引擎尝试热升级，验证仅单一接管者拉起新 holder，旧 holder 拒绝新 `spawn` 且保持旧 socket 路由直到旧终端全部退出后自动清理。
 5. **重连迟到 `detach`、秘密输入取消与 `draft_wait` 超时**：同一 `ViewerId` 重连取得新 `attachment_gen = 2` 后旧连接迟到发送 `detach(gen = 1)` 不影响新连接；进入无回显秘密输入态立即取消待决注入；人类持续输入超过超时时间返回 `PendingTimeout` 且不交错字符；验证 OSC 7577 绝不自动执行任意命令。
-6. **跨平台基线与零闭源依赖**：Slice 1 通过 macOS (Apple Silicon) + Linux (x86_64/aarch64) 全套测试；验证 0 依赖 Siphon / Octara / Octoii 闭源 crate。
+6. **跨平台基线与零闭源依赖**：Slice 1 通过 macOS (Apple Silicon) 与 Linux (x86_64/aarch64) 双进程和故障恢复测试，验证无 Siphon、Octara 或 Octoii 闭源依赖。Windows 收敛门禁包含默认后端与 `ghostty-vt` 的 `x86_64-pc-windows-gnu` 或 MSVC 交叉编译，以及真实 ConPTY、Job Object、Named Pipe ACL、认领、背压取消和崩溃恢复的 Windows 原生运行。交叉编译与原生运行分别记录。
+7. **双 VT 后端门禁**：共享用例覆盖 Ground 快照、分片 UTF-8/CSI/OSC、OSC 52、查询唯一应答、滚动历史和 checkpoint 恢复。使用相同尺寸、相同输入记录及固定轮数比较解析吞吐、快照延迟与输入编码。单独记录原生特性场景中的同步输出、字素和重排差异。
