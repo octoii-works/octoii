@@ -21,5 +21,10 @@ tokio.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+octoii-storage.workspace = true
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+url = "2"
+
 [lints]
 workspace = true

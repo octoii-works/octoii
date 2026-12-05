@@ -22,6 +22,9 @@ use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::files;
+use hub_endpoints::HubEndpoints;
+
+mod hub_endpoints;
 
 use {
     octoii_core::proc_kernel::{
@@ -44,6 +47,7 @@ type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<D
 
 pub(super) struct ProcStore {
     volumes: OctoiiStore<NativeVolumeStore>,
+    hub_endpoints: HubEndpoints,
     open_scope: Box<NativeOpener>,
     issue_desktop_read: Box<ReadIssuer>,
     desktop_grants: PathBuf,
@@ -78,6 +82,7 @@ impl ProcStore {
                 "the local Proc volume image requires migration before opening the Siphon backend",
             ));
         }
+        let hub_endpoints = HubEndpoints::load(&private).map_err(host_error)?;
         let native = configured_native_library()?;
         let bindings = private.join("pty");
         files::private_directory(&bindings).map_err(host_error)?;
@@ -113,6 +118,7 @@ impl ProcStore {
         };
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
+            hub_endpoints,
             open_scope,
             issue_desktop_read: Box::new(profile.desktop_read_issuer(read_recipient)),
             desktop_grants,
@@ -132,21 +138,22 @@ impl ProcStore {
         let id = self.volumes.volume_id(volume);
         let grant = (self.open_scope)(id.0).map_err(host_error)?;
         let spec = volume.spec(StoreHostId(grant.authority));
-        let strict = spec.privacy == VolumePrivacy::Strict;
-        self.volumes.substrate_mut().enroll(
-            spec,
-            VolumeReadAccess {
-                volume: id,
-                authority: grant.authority,
-                trusted_roster: grant.trusted_roster,
-                device: grant.device,
-                recipient_secret: &grant.recipient_secret,
-                roster: &grant.roster,
-                envelope: &grant.envelope,
-                strict,
-            },
-            Some(&grant.signer),
-        )?;
+        let access = VolumeReadAccess {
+            volume: id,
+            authority: grant.authority,
+            trusted_roster: grant.trusted_roster,
+            device: grant.device,
+            recipient_secret: &grant.recipient_secret,
+            rosters: &grant.rosters,
+            envelopes: &grant.envelopes,
+            strict: spec.privacy == VolumePrivacy::Strict,
+        };
+        let backend = self.volumes.substrate_mut();
+        match self.hub_endpoints.transport(id).map_err(host_error)? {
+            Some(transport) => backend.enroll_hub_writer(spec, access, &grant.signer, transport)?,
+            None => backend.enroll(spec, access, Some(&grant.signer))?,
+        }
+        // Opening a Hub writer's volume refreshes its verified replica first.
         self.volumes.open_volume(volume).await?;
         let delegation = (self.issue_desktop_read)(&grant).map_err(host_error)?;
         let bytes = postcard::to_stdvec(&delegation).map_err(host_error)?;
@@ -883,8 +890,12 @@ pub(super) fn service_error(error: ProcRpcError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+
     use super::*;
+    use octoii_client::desktop_reader::DesktopReader;
     use octoii_core::proc_kernel::{WorkspaceId, WorkspaceIdentity};
+    use octoii_storage::{UnsupportedOperation, VolumeReader};
 
     #[tokio::test]
     async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {
@@ -927,8 +938,6 @@ mod tests {
         assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
         drop(store);
 
-        use octoii_client::desktop_reader::DesktopReader;
-        use octoii_storage::VolumeReader;
         let reader =
             DesktopReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
         let snapshot = reader.workbench(profile.clock().now_ms()).await.unwrap();
@@ -963,6 +972,52 @@ mod tests {
                 StoreError::IntegrityViolation(_)
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn unavailable_hub_blocks_daemon_open_but_cached_desktop_grant_still_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let store = ProcStore::open(&profile).await.unwrap();
+        let catalog = store.volumes.volume_id(Volume::Catalog);
+        let sessions = Vec::<SessionId>::new();
+        store
+            .commit(
+                Volume::Catalog,
+                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &sessions).unwrap()],
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = format!(
+            r#"{{"{}":"https://{address}/sync"}}"#,
+            hex::encode(catalog.0)
+        );
+        files::publish(
+            &directory
+                .path()
+                .join(PROFILE_DIR)
+                .join("hub-endpoints.json"),
+            config.as_bytes(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            ProcStore::open(&profile).await,
+            Err(ProcRpcError::Store(StoreError::Unsupported {
+                operation: UnsupportedOperation::Sync,
+            }))
+        ));
+        let reader =
+            DesktopReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
+        let cache = reader.open_volume(DesktopVolume::Catalog).unwrap();
+        let view = cache.open_view(catalog).await.unwrap();
+        let value = view.get(CATALOG_SESSION_INDEX).await.unwrap().unwrap();
+        assert_eq!(decode::<Vec<SessionId>>(&value).unwrap(), sessions);
     }
 
     #[tokio::test]

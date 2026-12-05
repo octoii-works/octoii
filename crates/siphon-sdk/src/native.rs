@@ -58,7 +58,8 @@ const REF_WATCH: u64 = 2;
 const HEAD_VIEW: u64 = 4;
 const READ_ONLY_HEAD: u64 = 8;
 const VOLUME_POINT_READ: u64 = 16;
-const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW;
+const VOLUME_MATERIAL_CHAIN: u64 = 32_768;
+const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW | VOLUME_MATERIAL_CHAIN;
 const OK: u32 = 0;
 const ENGINE_CLOSED: u32 = 2;
 const WATCH_CLOSED: u32 = 4;
@@ -97,20 +98,58 @@ impl Drop for VolumeReadAccessWire {
     }
 }
 
-impl From<&VolumeReadAccess<'_>> for VolumeReadAccessWire {
-    fn from(access: &VolumeReadAccess<'_>) -> Self {
-        Self {
+struct EncodedAccess {
+    wire: VolumeReadAccessWire,
+    _rosters: Vec<u8>,
+    _envelopes: Vec<u8>,
+}
+
+impl EncodedAccess {
+    fn new(access: &VolumeReadAccess<'_>) -> Result<Self, Error> {
+        const MAX_MATERIAL: usize = 1024 * 1024;
+        let invalid = || {
+            Error::Store(crate::StoreError::InvalidOperation {
+                reason: "invalid volume roster or envelope chain size".into(),
+            })
+        };
+        if !(1..=1024).contains(&access.rosters.len())
+            || !(1..=1024).contains(&access.envelopes.len())
+        {
+            return Err(invalid());
+        }
+        let mut rosters = Vec::new();
+        for roster in access.rosters {
+            if roster.is_empty() || roster.len() > MAX_MATERIAL.saturating_sub(rosters.len() + 4) {
+                return Err(invalid());
+            }
+            rosters.extend_from_slice(&(roster.len() as u32).to_le_bytes());
+            rosters.extend_from_slice(roster);
+        }
+        let mut envelopes = Vec::new();
+        for envelope in access.envelopes {
+            if envelope.is_empty() || envelope.len() > MAX_MATERIAL.saturating_sub(envelopes.len())
+            {
+                return Err(invalid());
+            }
+            envelopes.extend_from_slice(envelope);
+        }
+        let wire = VolumeReadAccessWire {
             scope: access.volume.0,
             authority: access.authority,
             trusted_roster: access.trusted_roster,
             device: access.device,
             recipient_secret: *access.recipient_secret,
-            roster: access.roster.as_ptr(),
-            roster_len: access.roster.len(),
-            envelope: access.envelope.as_ptr(),
-            envelope_len: access.envelope.len(),
+            roster: rosters.as_ptr(),
+            roster_len: rosters.len(),
+            envelope: envelopes.as_ptr(),
+            envelope_len: envelopes.len(),
             strict: u32::from(access.strict),
-        }
+        };
+        Ok(Self {
+            wire,
+            _rosters: rosters,
+            _envelopes: envelopes,
+        })
     }
 }
 
@@ -155,7 +194,8 @@ struct VolumeReadApi {
     free: Free,
 }
 
-/// Credentials for a single enrolled volume's current epoch.
+/// Credentials for the current epoch and any granted history of one volume.
+#[derive(Clone, Copy)]
 pub struct VolumeReadAccess<'a> {
     pub volume: VolumeId,
     pub authority: [u8; 32],
@@ -163,8 +203,10 @@ pub struct VolumeReadAccess<'a> {
     /// A roster member, or `DELEGATED_READER` for an authority-sealed observer.
     pub device: [u8; 32],
     pub recipient_secret: &'a [u8; 32],
-    pub roster: &'a [u8],
-    pub envelope: &'a [u8],
+    /// An authority-signed contiguous chain, oldest first, ending at `trusted_roster`.
+    pub rosters: &'a [Vec<u8>],
+    /// Sealed to `recipient_secret` in increasing epoch order, with the current epoch last.
+    pub envelopes: &'a [Vec<u8>],
     pub strict: bool,
 }
 
@@ -395,14 +437,14 @@ impl Engine {
         access: VolumeReadAccess<'_>,
     ) -> Result<NativeVolumeView, Error> {
         let api = self.abi.volume_read.ok_or(Error::MissingCapabilities)?;
-        let access = VolumeReadAccessWire::from(&access);
+        let encoded = EncodedAccess::new(&access)?;
         let mut handle = ptr::null_mut();
         // SAFETY: Engine, credentials and the output pointer stay live for open.
-        let status = unsafe { (api.open)(self.handle.as_ptr(), &access, &mut handle) };
+        let status = unsafe { (api.open)(self.handle.as_ptr(), &encoded.wire, &mut handle) };
         if status != OK {
             return Err(writer::decode_error(status, None));
         }
-        self.finish_volume_view(api, handle, VolumeId(access.scope))
+        self.finish_volume_view(api, handle, access.volume)
     }
 
     fn finish_volume_view(

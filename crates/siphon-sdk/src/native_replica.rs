@@ -23,6 +23,27 @@ pub(super) struct TransportWire {
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+impl TransportWire {
+    /// Native adopts the context only on success.
+    pub(super) fn submit<T: AuthenticatedHubTransport>(
+        transport: T,
+        submit: impl FnOnce(&Self) -> u32,
+    ) -> u32 {
+        let host = Box::into_raw(Box::new(transport));
+        let descriptor = Self {
+            context: host.cast(),
+            exchange: Some(exchange::<T>),
+            release: Some(release::<T>),
+        };
+        let status = submit(&descriptor);
+        if status != OK {
+            // SAFETY: A rejected submission did not adopt the host allocation.
+            drop(unsafe { Box::from_raw(host) });
+        }
+        status
+    }
+}
+
 pub(super) type ReplicaPull = unsafe extern "C" fn(
     *const c_void,
     *const VolumeReadAccessWire,
@@ -64,32 +85,24 @@ impl Engine {
         transport: T,
     ) -> Result<LocalFuture<Result<(), Error>>, Error> {
         let pull = self.abi.replica_pull.ok_or(Error::MissingCapabilities)?;
+        let encoded = super::EncodedAccess::new(&access)?;
         let id = self.next_id()?;
         let response = self.callbacks.register(id)?;
-        let host = Box::into_raw(Box::new(transport));
-        let descriptor = TransportWire {
-            context: host.cast(),
-            exchange: Some(exchange::<T>),
-            release: Some(release::<T>),
-        };
-        let access = VolumeReadAccessWire::from(&access);
         // SAFETY: Native copies credentials and descriptor before returning.
         // Only an accepted request adopts host through the release callback.
-        let status = unsafe {
+        let status = TransportWire::submit(transport, |descriptor| unsafe {
             pull(
                 self.handle.as_ptr(),
-                &access,
+                &encoded.wire,
                 signer,
-                &descriptor,
+                descriptor,
                 id,
                 Some(complete),
                 self.callbacks.context(),
             )
-        };
+        });
         if status != OK {
             self.callbacks.remove(id);
-            // SAFETY: A rejected submission leaves the original box here.
-            drop(unsafe { Box::from_raw(host) });
             return Err(decode_error(status, None));
         }
         Ok(Box::pin(async move { receive(response).await.map(drop) }))
@@ -123,6 +136,10 @@ unsafe extern "C" fn release<T: AuthenticatedHubTransport>(context: *mut c_void)
 
 #[cfg(test)]
 mod tests {
+    mod golden {
+        include!("native_replica_golden.rs");
+    }
+
     use std::{
         fs::{self, File},
         io::{Read as _, Write as _},
@@ -156,7 +173,7 @@ mod tests {
         }
     }
 
-    fn serve(root: &Path, key: &SigningKey, roster_file: &Path) -> (LocalHub, Loopback) {
+    fn serve(root: &Path, key: &SigningKey, roster_file: &Path) -> (LocalHub, SocketAddr) {
         let binary = std::env::var_os("SIPHON_HUB_TEST_BINARY").unwrap();
         let log = root.join("hub.log");
         let mut process = LocalHub(
@@ -167,7 +184,16 @@ mod tests {
                 .arg(hex::encode(key.verifying_key().to_bytes()))
                 .arg("--roster")
                 .arg(roster_file)
-                .args(["--listen", "127.0.0.1:0", "--transport", "tcp"])
+                .args([
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--transport",
+                    "tcp",
+                    "--max-clock-skew-ms",
+                    "1500",
+                    "--gc-grace-ms",
+                    "2000",
+                ])
                 .stderr(File::create(&log).unwrap())
                 .spawn()
                 .unwrap(),
@@ -181,14 +207,7 @@ mod tests {
             {
                 let address: SocketAddr = address.parse().unwrap();
                 assert!(address.ip().is_loopback());
-                let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                return (process, Loopback(stream));
+                return (process, address);
             }
             assert!(process.0.try_wait().unwrap().is_none(), "{output}");
             assert!(Instant::now() < deadline, "{output}");
@@ -199,6 +218,20 @@ mod tests {
     // The fixture owns the subprocess and its loopback listener. Real host
     // transports authenticate the Hub independently of the network address.
     struct Loopback(TcpStream);
+
+    impl Loopback {
+        fn connect(address: SocketAddr) -> Self {
+            let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.set_nodelay(true).unwrap();
+            Self(stream)
+        }
+    }
 
     impl AuthenticatedHubTransport for Loopback {
         fn exchange(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
@@ -264,46 +297,59 @@ mod tests {
             },
         );
         roster.sign(&authority).unwrap();
-        let trusted_roster = roster.id().unwrap().0;
-        let roster = roster.encode().unwrap();
-        let seal = |public| {
+        let genesis_id = roster.id().unwrap();
+        let genesis = roster.encode().unwrap();
+        roster.revision = 1;
+        roster.prev_roster_id = Some(genesis_id);
+        roster.key_epoch = 1;
+        roster.sign(&authority).unwrap();
+        let successor_id = roster.id().unwrap();
+        let successor = roster.encode().unwrap();
+        let seal = |epoch, public| {
             KeyEnvelope::seal(
                 scope,
-                0,
-                &ScopeKey([7; 32]),
+                epoch,
+                &ScopeKey([7 + epoch as u8; 32]),
                 public,
                 &authority,
                 &mut rand::rngs::OsRng,
             )
             .unwrap()
             .encode()
+            .to_vec()
         };
-        let source_envelope = seal(&source_public);
-        let replica_envelope = seal(&replica_public);
+        let genesis_rosters = [genesis.clone()];
+        let rosters = [genesis.clone(), successor.clone()];
+        let source_envelopes = [seal(0, &source_public), seal(1, &source_public)];
+        let replica_envelopes = [seal(0, &replica_public), seal(1, &replica_public)];
         let source_access = || VolumeReadAccess {
             volume: VolumeId(scope.0),
             authority: authority.verifying_key().to_bytes(),
-            trusted_roster,
+            trusted_roster: genesis_id.0,
             device: source_device,
             recipient_secret: &source_secret,
-            roster: &roster,
-            envelope: &source_envelope,
+            rosters: &genesis_rosters,
+            envelopes: &source_envelopes[..1],
             strict: false,
+        };
+        let rotated_access = || VolumeReadAccess {
+            trusted_roster: successor_id.0,
+            rosters: &rosters,
+            envelopes: &source_envelopes,
+            ..source_access()
         };
         let replica_access = || VolumeReadAccess {
             device: replica_device,
             recipient_secret: &replica_secret,
-            envelope: &replica_envelope,
-            ..source_access()
+            envelopes: &replica_envelopes,
+            ..rotated_access()
         };
         let hub_root = tempfile::tempdir().unwrap();
         let roster_file = hub_root.path().join("roster");
-        fs::write(&roster_file, &roster).unwrap();
-        let source_path = hub_root.path().join("scopes").join(hex::encode(scope.0));
-        fs::create_dir_all(&source_path).unwrap();
-        // Seed the Hub from a closed, signed source pack. This fixture exercises
-        // inbound replica transfer, including cold attachments and head validation.
-        let source = Rc::new(native.open(&source_path).unwrap());
+        fs::write(&roster_file, genesis).unwrap();
+        let (_hub, endpoint) = serve(hub_root.path(), &authority, &roster_file);
+        let source_root = tempfile::tempdir().unwrap();
+        let source = Rc::new(native.open(source_root.path()).unwrap());
         let policies = [ArchivePolicy {
             prefix: Bytes::from_static(b"log/"),
             stream_prefix_len: 1,
@@ -312,9 +358,14 @@ mod tests {
             segment_max_bytes: 4096,
         }];
         let writer = source
-            .open_volume_writer(source_access(), &source_seed, &policies)
+            .open_hub_volume_writer(
+                source_access(),
+                &source_seed,
+                &policies,
+                Loopback::connect(endpoint),
+            )
             .unwrap();
-        let lease = writer.lease(None, 60_000).unwrap().await.unwrap();
+        let lease = writer.lease(None, 3_000).unwrap().await.unwrap();
         let baseline = source
             .open_volume_view(source_access())
             .unwrap()
@@ -357,7 +408,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(live, sealed);
-        let compacted = writer
+        let before_rotation = writer
             .commit(
                 &lease,
                 &sealed,
@@ -369,19 +420,79 @@ mod tests {
             .await
             .unwrap();
         writer
-            .run_gc(Some(VolumeId(scope.0)))
+            .publish_hub_roster(&successor)
             .unwrap()
             .await
             .unwrap();
+
+        let rotated = source
+            .open_hub_volume_writer(
+                rotated_access(),
+                &source_seed,
+                &policies,
+                Loopback::connect(endpoint),
+            )
+            .unwrap();
+        assert!(matches!(
+            rotated.lease(None, 20_000).unwrap().await,
+            Err(Error::Store(crate::StoreError::EpochFenced(
+                crate::FenceState::Held { .. }
+            )))
+        ));
+        let authority = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match rotated.lease(None, 20_000).unwrap().await {
+                    Ok(guard) => break guard,
+                    Err(Error::Store(crate::StoreError::EpochFenced(
+                        crate::FenceState::Held { .. },
+                    ))) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(error) => panic!("rotation failed: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(authority.epoch > lease.epoch);
+        let current = source
+            .open_volume_view(rotated_access())
+            .unwrap()
+            .cursor()
+            .unwrap();
+        assert!(current.key_epoch() > before_rotation.key_epoch());
+        assert!(writer.lease(Some(&lease), 20_000).unwrap().await.is_err());
+        rotated.prepare_hub_gc().unwrap().await.unwrap();
+        let fence = hub_root
+            .path()
+            .join("rosters")
+            .join(format!("{}.gc", hex::encode(scope.0)));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fence.is_file() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(rotated);
         drop(writer);
         drop(source);
 
-        let (_hub, transport) = serve(hub_root.path(), &authority, &roster_file);
         let independent = tempfile::tempdir().unwrap();
         let local = Rc::new(native.open(independent.path()).unwrap());
         assert!(local.head(scope.0).unwrap().await.unwrap().is_none());
+        let only_latest = VolumeReadAccess {
+            envelopes: &replica_envelopes[1..],
+            ..replica_access()
+        };
+        assert!(
+            local
+                .pull_replica(only_latest, &replica_seed, Loopback::connect(endpoint))
+                .unwrap()
+                .await
+                .is_err()
+        );
+        assert!(local.head(scope.0).unwrap().await.unwrap().is_none());
         local
-            .pull_replica(replica_access(), &replica_seed, transport)
+            .pull_replica(replica_access(), &replica_seed, Loopback::connect(endpoint))
             .unwrap()
             .await
             .unwrap();
@@ -392,7 +503,7 @@ mod tests {
         let view = reader
             .open_volume_view_with_archive(replica_access(), &policies)
             .unwrap();
-        assert_eq!(view.cursor().unwrap(), compacted);
+        assert_eq!(view.cursor().unwrap(), current);
         assert!(view.get(&hot_alias).unwrap().await.unwrap().is_none());
         assert_eq!(
             view.get(&cold).unwrap().await.unwrap().unwrap().as_slice(),

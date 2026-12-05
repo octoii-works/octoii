@@ -65,7 +65,7 @@ impl Engine {
     ) -> Result<(NativeVolumeView, NativeVolumeWatch), Error> {
         let api = self.abi.volume_watch.ok_or(Error::MissingCapabilities)?;
         let read = self.abi.volume_read.ok_or(Error::MissingCapabilities)?;
-        let access = VolumeReadAccessWire::from(&access);
+        let encoded = super::EncodedAccess::new(&access)?;
         let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
         let prefixes: Vec<_> = prefixes
             .iter()
@@ -82,7 +82,7 @@ impl Engine {
             unsafe {
                 (api.0)(
                     self.handle.as_ptr(),
-                    &access,
+                    &encoded.wire,
                     policies.as_ptr(),
                     policies.len(),
                     prefixes.as_ptr(),
@@ -99,7 +99,7 @@ impl Engine {
             data,
             engine: self.clone(),
         };
-        let view = self.finish_volume_view(read, handle, VolumeId(access.scope))?;
+        let view = self.finish_volume_view(read, handle, access.volume)?;
         Ok((view, watch))
     }
 }

@@ -92,7 +92,7 @@ impl Engine {
             .volume_scan
             .and_then(|scan| scan.open_async)
             .ok_or(Error::MissingCapabilities)?;
-        let wire = VolumeReadAccessWire::from(&access);
+        let encoded = super::EncodedAccess::new(&access)?;
         let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
         let id = self.next_id()?;
         let receiver = self.callbacks.register(id)?;
@@ -100,7 +100,7 @@ impl Engine {
         let status = unsafe {
             open(
                 self.handle.as_ptr(),
-                &wire,
+                &encoded.wire,
                 policies.as_ptr(),
                 policies.len(),
                 id,
@@ -131,14 +131,14 @@ impl Engine {
         let api = self.abi.volume_read.ok_or(Error::MissingCapabilities)?;
         let scan = self.abi.volume_scan.ok_or(Error::MissingCapabilities)?;
         let volume = access.volume;
-        let wire = VolumeReadAccessWire::from(&access);
+        let encoded = super::EncodedAccess::new(&access)?;
         let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
         let mut handle = ptr::null_mut();
         // SAFETY: All credentials and policy buffers remain live during open.
         let status = unsafe {
             (scan.open)(
                 self.handle.as_ptr(),
-                &wire,
+                &encoded.wire,
                 policies.as_ptr(),
                 policies.len(),
                 &mut handle,

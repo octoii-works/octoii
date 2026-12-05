@@ -22,7 +22,8 @@ pub mod native {
     use std::path::{Path, PathBuf};
 
     pub use siphon_sdk::{
-        Engine, NativeReadSnapshot, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
+        AuthenticatedHubTransport, Engine, NativeReadSnapshot, NativeSiphon, NativeVolumeStore,
+        VolumeReadAccess,
     };
 
     pub fn load_pack_library(executable: &Path) -> Result<NativeSiphon, siphon_sdk::Error> {

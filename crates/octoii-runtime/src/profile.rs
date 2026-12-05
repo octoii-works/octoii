@@ -12,8 +12,8 @@ use octoii_client::profile::{
     AUTHORITY_FILE, IDENTITY_FILE, persist_profile_key, read_profile_key,
 };
 use octoii_e2ee::{
-    DeviceId, DeviceRoster, KeyEnvelope, MasterRootKey, Permission, PersonalVerifier, RosterDevice,
-    ScopeId, ScopeKeyMode,
+    DeviceId, DeviceRoster, KeyEnvelope, KeyError, MasterRootKey, Permission, PersonalVerifier,
+    RosterDevice, ScopeId, ScopeKeyMode,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -34,11 +34,12 @@ pub struct LocalProfile {
 }
 
 pub struct ProcVolumeCredentials {
+    pub volume: [u8; 16],
     pub authority: [u8; 32],
     pub device: [u8; 32],
     pub trusted_roster: [u8; 32],
-    pub roster: Vec<u8>,
-    pub envelope: Vec<u8>,
+    pub rosters: Vec<Vec<u8>>,
+    pub envelopes: Vec<Vec<u8>>,
     pub recipient_secret: Zeroizing<[u8; 32]>,
     pub signer: Zeroizing<[u8; 32]>,
 }
@@ -108,28 +109,33 @@ impl LocalProfile {
         let recipient = PublicKey::from(&StaticSecret::from(recipient));
         move |writer| {
             use octoii_client::desktop_reader::DesktopReadGrant;
-            let envelope = KeyEnvelope::decode(&writer.envelope).map_err(io::Error::other)?;
-            let key = envelope
-                .open(
-                    &StaticSecret::from(*writer.recipient_secret),
-                    &authority.verifying_key(),
-                )
-                .map_err(io::Error::other)?;
-            let delegation = KeyEnvelope::seal(
-                envelope.scope_id,
-                envelope.key_epoch,
-                &key,
-                &recipient,
-                &authority,
-                &mut OsRng,
-            )
-            .map_err(io::Error::other)?;
+            let writer_secret = StaticSecret::from(*writer.recipient_secret);
+            let delegates = writer
+                .envelopes
+                .iter()
+                .map(|wire| {
+                    let envelope = KeyEnvelope::decode(wire).map_err(io::Error::other)?;
+                    let key = envelope
+                        .open(&writer_secret, &authority.verifying_key())
+                        .map_err(io::Error::other)?;
+                    let delegation = KeyEnvelope::seal(
+                        envelope.scope_id,
+                        envelope.key_epoch,
+                        &key,
+                        &recipient,
+                        &authority,
+                        &mut OsRng,
+                    )
+                    .map_err(io::Error::other)?;
+                    Ok(delegation.encode().to_vec())
+                })
+                .collect::<Result<Vec<_>>>()?;
             Ok(DesktopReadGrant {
                 authority: writer.authority,
-                volume: envelope.scope_id.0,
+                volume: writer.volume,
                 trusted_roster: writer.trusted_roster,
-                roster: writer.roster.clone(),
-                envelope: delegation.encode().into(),
+                rosters: writer.rosters.clone(),
+                envelopes: delegates,
             })
         }
     }
@@ -227,24 +233,39 @@ impl LocalProfile {
                     "device is not a volume writer",
                 ));
             }
-            let mut envelope = None;
+            let mut envelopes = BTreeMap::new();
             for value in &grant.envelopes {
                 let bytes = hex::decode(value).map_err(io::Error::other)?;
                 let candidate = KeyEnvelope::decode(&bytes).map_err(io::Error::other)?;
-                if candidate.scope_id == scope && candidate.key_epoch == roster.key_epoch {
-                    candidate
-                        .open(&recipient, &authority.verifying_key())
-                        .map_err(io::Error::other)?;
-                    envelope = Some(bytes);
-                    break;
+                if candidate.scope_id != scope || candidate.key_epoch > roster.key_epoch {
+                    return Err(invalid("envelope outside its volume or trusted epoch"));
+                }
+                match candidate.open(&recipient, &authority.verifying_key()) {
+                    Ok(_) => {
+                        if envelopes.insert(candidate.key_epoch, bytes).is_some() {
+                            return Err(invalid("multiple envelopes for one device and epoch"));
+                        }
+                    }
+                    Err(KeyError::RecipientMismatch) => {}
+                    Err(error) => return Err(io::Error::other(error)),
                 }
             }
+            if !envelopes.contains_key(&roster.key_epoch) {
+                return Err(invalid("missing current volume envelope"));
+            }
+            let rosters = grant
+                .rosters
+                .iter()
+                .map(hex::decode)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
             Ok(ProcVolumeCredentials {
+                volume: scope.0,
                 authority: authority.verifying_key().to_bytes(),
                 device: device.0,
                 trusted_roster: roster.id().map_err(io::Error::other)?.0,
-                roster: roster.encode().map_err(io::Error::other)?,
-                envelope: envelope.ok_or_else(|| invalid("missing current volume envelope"))?,
+                rosters,
+                envelopes: envelopes.into_values().collect(),
                 recipient_secret: Zeroizing::new(recipient.to_bytes()),
                 signer: signer.clone(),
             })

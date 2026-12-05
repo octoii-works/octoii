@@ -26,7 +26,7 @@ pub const PROFILE_DIR: &str = "proc.v1";
 pub const PACK_DIR: &str = "pack";
 pub const READER_DIR: &str = "desktop-reader.v1";
 pub const RECIPIENT_FILE: &str = "recipient";
-const MAX_GRANT_BYTES: u64 = 1024 * 1024 + 1024;
+const MAX_GRANT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopVolume {
@@ -58,8 +58,8 @@ pub struct DesktopReadGrant {
     pub authority: [u8; 32],
     pub volume: [u8; 16],
     pub trusted_roster: [u8; 32],
-    pub roster: Vec<u8>,
-    pub envelope: Vec<u8>,
+    pub rosters: Vec<Vec<u8>>,
+    pub envelopes: Vec<Vec<u8>>,
 }
 
 pub type DesktopStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
@@ -166,8 +166,8 @@ impl DesktopReader {
                     trusted_roster: grant.trusted_roster,
                     device: VolumeReadAccess::DELEGATED_READER,
                     recipient_secret: &self.recipient,
-                    roster: &grant.roster,
-                    envelope: &grant.envelope,
+                    rosters: &grant.rosters,
+                    envelopes: &grant.envelopes,
                     strict: false,
                 },
             )],

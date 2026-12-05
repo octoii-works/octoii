@@ -35,9 +35,10 @@ struct Volume {
     trusted_roster: [u8; 32],
     device: [u8; 32],
     recipient_secret: Zeroizing<[u8; 32]>,
-    roster: Bytes,
-    envelope: Bytes,
+    rosters: Vec<Vec<u8>>,
+    envelopes: Vec<Vec<u8>>,
     writer: Option<NativeVolumeWriter>,
+    hub_authority: bool,
 }
 
 impl Volume {
@@ -48,8 +49,8 @@ impl Volume {
             trusted_roster: self.trusted_roster,
             device: self.device,
             recipient_secret: &self.recipient_secret,
-            roster: &self.roster,
-            envelope: &self.envelope,
+            rosters: &self.rosters,
+            envelopes: &self.envelopes,
             strict: self.spec.privacy == VolumePrivacy::Strict,
         }
     }
@@ -96,6 +97,46 @@ impl NativeVolumeStore {
         access: VolumeReadAccess<'_>,
         signer: Option<&[u8; 32]>,
     ) -> Result<(), StoreError> {
+        self.enroll_with(spec, access, false, |engine, access, policies| {
+            signer
+                .map(|signer| engine.open_volume_writer(access, signer, policies))
+                .transpose()
+        })
+    }
+
+    pub fn enroll_hub_writer(
+        &mut self,
+        spec: VolumeSpec,
+        access: VolumeReadAccess<'_>,
+        signer: &[u8; 32],
+        transport: impl super::AuthenticatedHubTransport,
+    ) -> Result<(), StoreError> {
+        self.enroll_with(spec, access, true, |engine, access, policies| {
+            engine
+                .open_hub_volume_writer(access, signer, policies, transport)
+                .map(Some)
+        })
+    }
+
+    pub async fn refresh_hub(&self, volume: VolumeId) -> Result<(), StoreError> {
+        self.writer(volume)?
+            .refresh_hub()
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)
+    }
+
+    fn enroll_with(
+        &mut self,
+        spec: VolumeSpec,
+        access: VolumeReadAccess<'_>,
+        hub_authority: bool,
+        bind: impl FnOnce(
+            &Rc<Engine>,
+            VolumeReadAccess<'_>,
+            &[crate::volume::ArchivePolicy],
+        ) -> Result<Option<NativeVolumeWriter>, Error>,
+    ) -> Result<(), StoreError> {
         if spec.id != access.volume || access.strict != (spec.privacy == VolumePrivacy::Strict) {
             return Err(StoreError::IntegrityViolation(
                 IntegrityKind::CursorVolumeMismatch,
@@ -106,38 +147,23 @@ impl NativeVolumeStore {
                 reason: "volume is already enrolled".into(),
             });
         };
-        self.engine
-            .open_volume_view_with_archive(
-                VolumeReadAccess {
-                    volume: access.volume,
-                    authority: access.authority,
-                    trusted_roster: access.trusted_roster,
-                    device: access.device,
-                    recipient_secret: access.recipient_secret,
-                    roster: access.roster,
-                    envelope: access.envelope,
-                    strict: access.strict,
-                },
-                &spec.archive_policies,
-            )
-            .map_err(storage_error)?;
-        let mut volume = Volume {
+        let writer = bind(&self.engine, access, &spec.archive_policies).map_err(storage_error)?;
+        if writer.is_none() {
+            self.engine
+                .open_volume_view_with_archive(access, &spec.archive_policies)
+                .map_err(storage_error)?;
+        }
+        let volume = Volume {
             spec,
             authority: access.authority,
             trusted_roster: access.trusted_roster,
             device: access.device,
             recipient_secret: Zeroizing::new(*access.recipient_secret),
-            roster: Bytes::copy_from_slice(access.roster),
-            envelope: Bytes::copy_from_slice(access.envelope),
-            writer: None,
+            rosters: access.rosters.to_vec(),
+            envelopes: access.envelopes.to_vec(),
+            writer,
+            hub_authority,
         };
-        if let Some(signer) = signer {
-            volume.writer = Some(
-                self.engine
-                    .open_volume_writer(volume.access(), signer, &volume.spec.archive_policies)
-                    .map_err(storage_error)?,
-            );
-        }
         slot.insert(volume);
         Ok(())
     }
@@ -157,6 +183,14 @@ impl NativeVolumeStore {
 
     fn volume(&self, id: VolumeId) -> Result<&Volume, StoreError> {
         self.volumes.get(&id).ok_or(StoreError::Unauthorized)
+    }
+
+    async fn read_access(&self, id: VolumeId) -> Result<&Volume, StoreError> {
+        let volume = self.volume(id)?;
+        if volume.hub_authority {
+            self.refresh_hub(id).await?;
+        }
+        Ok(volume)
     }
 
     fn writer(&self, id: VolumeId) -> Result<&NativeVolumeWriter, StoreError> {
@@ -190,7 +224,7 @@ impl VolumeReader for NativeVolumeStore {
 
     fn open_view(&self, volume: VolumeId) -> LocalFuture<'_, Result<Self::View, StoreError>> {
         Box::pin(async move {
-            let volume = self.volume(volume)?;
+            let volume = self.read_access(volume).await?;
             let native = self
                 .engine
                 .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
@@ -207,7 +241,7 @@ impl VolumeReader for NativeVolumeStore {
         from: &'a Cursor,
     ) -> LocalFuture<'a, Result<AdvanceOutcome<Self::View>, StoreError>> {
         Box::pin(async move {
-            let volume = self.volume(volume)?;
+            let volume = self.read_access(volume).await?;
             let view = self
                 .engine
                 .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
@@ -237,7 +271,7 @@ impl VolumeReader for NativeVolumeStore {
         prefixes: Vec<Bytes>,
     ) -> LocalFuture<'_, Result<(Self::View, WatchStream), StoreError>> {
         Box::pin(async move {
-            let volume = self.volume(volume)?;
+            let volume = self.read_access(volume).await?;
             let (view, watch) = self
                 .engine
                 .watch_volume(

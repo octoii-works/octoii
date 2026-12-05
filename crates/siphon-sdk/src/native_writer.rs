@@ -131,9 +131,38 @@ type Tombstone =
 type Stage = unsafe extern "C" fn(*const c_void, *const u8, usize, *mut *mut c_void) -> u32;
 type Reference = unsafe extern "C" fn(*const c_void, *mut BlobWire) -> u32;
 
+const CAP_HUB_WRITE: u64 = 65_536;
+type OpenHub = unsafe extern "C" fn(
+    *const c_void,
+    *const VolumeReadAccessWire,
+    *const [u8; 32],
+    *const PolicyWire,
+    usize,
+    *const super::replica::TransportWire,
+    *mut *mut c_void,
+) -> u32;
+type PublishRoster = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    *const u8,
+    usize,
+    u64,
+    Option<Callback>,
+    *mut c_void,
+) -> u32;
+
+#[derive(Clone, Copy)]
+struct HubWriteApi {
+    open: OpenHub,
+    publish_roster: PublishRoster,
+    prepare_gc: Tombstone,
+    refresh: Tombstone,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WriteApi {
     open: Open,
+    hub: Option<HubWriteApi>,
     free: Free,
     lease: Lease,
     commit: Commit,
@@ -152,6 +181,16 @@ impl WriteApi {
         unsafe {
             Ok(Some(Self {
                 open: *library.get(b"siphon_volume_writer_open")?,
+                hub: if capabilities & CAP_HUB_WRITE != 0 {
+                    Some(HubWriteApi {
+                        open: *library.get(b"siphon_volume_hub_writer_open")?,
+                        publish_roster: *library.get(b"siphon_volume_hub_publish_roster")?,
+                        prepare_gc: *library.get(b"siphon_volume_hub_prepare_gc")?,
+                        refresh: *library.get(b"siphon_volume_hub_refresh")?,
+                    })
+                } else {
+                    None
+                },
                 free: *library.get(b"siphon_volume_writer_free")?,
                 lease: *library.get(b"siphon_volume_lease")?,
                 commit: *library.get(b"siphon_volume_commit")?,
@@ -180,14 +219,14 @@ impl Engine {
         archive: &[ArchivePolicy],
     ) -> Result<NativeVolumeWriter, Error> {
         let api = self.abi.volume_write.ok_or(Error::MissingCapabilities)?;
-        let wire = VolumeReadAccessWire::from(&access);
+        let encoded = super::EncodedAccess::new(&access)?;
         let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
         let mut handle = ptr::null_mut();
         // SAFETY: All input buffers live through the synchronous open call.
         let status = unsafe {
             (api.open)(
                 self.handle.as_ptr(),
-                &wire,
+                &encoded.wire,
                 signer,
                 policies.as_ptr(),
                 policies.len(),
@@ -197,17 +236,114 @@ impl Engine {
         if status != OK {
             return Err(decode_error(status, None));
         }
+        self.finish_writer(api, handle, access.volume)
+    }
+
+    /// Enroll an authoritative writer. Every canonical publication uses the selected Hub.
+    pub fn open_hub_volume_writer(
+        self: &Rc<Self>,
+        access: VolumeReadAccess<'_>,
+        signer: &[u8; 32],
+        archive: &[ArchivePolicy],
+        transport: impl super::AuthenticatedHubTransport,
+    ) -> Result<NativeVolumeWriter, Error> {
+        let api = self.abi.volume_write.ok_or(Error::MissingCapabilities)?;
+        let open = api.hub.ok_or(Error::MissingCapabilities)?.open;
+        let encoded = super::EncodedAccess::new(&access)?;
+        let policies: Vec<_> = archive.iter().map(PolicyWire::from).collect();
+        let mut handle = ptr::null_mut();
+        let status = super::replica::TransportWire::submit(transport, |descriptor| {
+            // SAFETY: The native function borrows all buffers during enrollment and
+            // adopts the transport only on success.
+            unsafe {
+                open(
+                    self.handle.as_ptr(),
+                    &encoded.wire,
+                    signer,
+                    policies.as_ptr(),
+                    policies.len(),
+                    descriptor,
+                    &mut handle,
+                )
+            }
+        });
+        if status != OK {
+            return Err(decode_error(status, None));
+        }
+        self.finish_writer(api, handle, access.volume)
+    }
+
+    fn finish_writer(
+        self: &Rc<Self>,
+        api: WriteApi,
+        handle: *mut c_void,
+        volume: VolumeId,
+    ) -> Result<NativeVolumeWriter, Error> {
         Ok(NativeVolumeWriter {
             handle: NonNull::new(handle).ok_or(Error::Disconnected)?,
             abi: self.abi.clone(),
             api,
-            volume: access.volume,
+            volume,
             origin: Rc::downgrade(self),
         })
     }
 }
 
 impl NativeVolumeWriter {
+    /// Publish a signed successor roster. The host re-enrolls using the new trusted tip.
+    pub fn publish_hub_roster(
+        &self,
+        roster: &[u8],
+    ) -> Result<LocalFuture<Result<(), Error>>, Error> {
+        let publish = self
+            .api
+            .hub
+            .ok_or(Error::MissingCapabilities)?
+            .publish_roster;
+        let response = self.request(|engine, writer, id| {
+            // SAFETY: The roster and engine are borrowed through submission.
+            Ok(unsafe {
+                publish(
+                    engine.handle.as_ptr(),
+                    writer,
+                    roster.as_ptr(),
+                    roster.len(),
+                    id,
+                    Some(complete),
+                    engine.callbacks.context(),
+                )
+            })
+        })?;
+        Ok(Box::pin(async move { response.await.map(drop) }))
+    }
+
+    /// Submit a reachability mark to the Hub. The Hub owns its grace and sweep.
+    pub fn prepare_hub_gc(&self) -> Result<LocalFuture<Result<(), Error>>, Error> {
+        let prepare = self.api.hub.ok_or(Error::MissingCapabilities)?.prepare_gc;
+        self.hub_command(prepare)
+    }
+
+    pub fn refresh_hub(&self) -> Result<LocalFuture<Result<(), Error>>, Error> {
+        let refresh = self.api.hub.ok_or(Error::MissingCapabilities)?.refresh;
+        self.hub_command(refresh)
+    }
+
+    fn hub_command(&self, command: Tombstone) -> Result<LocalFuture<Result<(), Error>>, Error> {
+        let response = self.request(|engine, writer, id| {
+            // SAFETY: Native copies the operation before returning.
+            Ok(unsafe {
+                command(
+                    engine.handle.as_ptr(),
+                    writer,
+                    id,
+                    Some(complete),
+                    engine.callbacks.context(),
+                )
+            })
+        })?;
+        Ok(Box::pin(async move { response.await.map(drop) }))
+    }
+
     pub fn lease(
         &self,
         previous: Option<&LeaseGuard>,
@@ -548,11 +684,29 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
             _ => return Error::Disconnected,
         }),
         10 => {
-            let current = payload.and_then(decode_cursor);
+            let (current_hash, current_epoch, current_seq) = match wire {
+                [] => (None, None, None),
+                _ => {
+                    let mut wire = wire;
+                    let (Some(hash), Some(epoch), Some(sequence)) =
+                        (take(&mut wire), take(&mut wire), take(&mut wire))
+                    else {
+                        return Error::Disconnected;
+                    };
+                    if !wire.is_empty() {
+                        return Error::Disconnected;
+                    }
+                    (
+                        Some(hash),
+                        Some(u64::from_le_bytes(epoch)),
+                        Some(u64::from_le_bytes(sequence)),
+                    )
+                }
+            };
             StoreError::HeadConflict {
-                current_hash: current.as_ref().map(Cursor::head_hash),
-                current_epoch: current.as_ref().map(Cursor::epoch),
-                current_seq: current.as_ref().map(Cursor::seq),
+                current_hash,
+                current_epoch,
+                current_seq,
             }
         }
         11 => {
@@ -700,15 +854,17 @@ mod tests {
         .unwrap()
         .encode();
         let trusted_roster = roster.id().unwrap().0;
-        let roster = roster.encode().unwrap();
+        let rosters = [roster.encode().unwrap()];
+        let envelopes = [envelope.to_vec()];
+        let peer_envelopes = [peer_envelope.to_vec()];
         let access = || VolumeReadAccess {
             volume: VolumeId(scope.0),
             authority: authority.verifying_key().to_bytes(),
             trusted_roster,
             device: device.0,
             recipient_secret: &recipient_secret,
-            roster: &roster,
-            envelope: &envelope,
+            rosters: &rosters,
+            envelopes: &envelopes,
             strict: true,
         };
         let writer = engine
@@ -834,7 +990,7 @@ mod tests {
                 VolumeReadAccess {
                     device: peer_device.0,
                     recipient_secret: &peer_recipient_secret,
-                    envelope: &peer_envelope,
+                    envelopes: &peer_envelopes,
                     ..access()
                 },
                 &peer_seed,
@@ -871,7 +1027,7 @@ mod tests {
             .open_volume_view(VolumeReadAccess {
                 device: VolumeReadAccess::DELEGATED_READER,
                 recipient_secret: &desktop_secret,
-                envelope: &desktop_envelope,
+                envelopes: &[desktop_envelope.to_vec()],
                 ..access()
             })
             .unwrap();
