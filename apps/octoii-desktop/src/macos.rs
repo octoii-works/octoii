@@ -15,6 +15,7 @@ use octara::{
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 
+mod init_config;
 mod live_transcript;
 mod stage;
 mod terminal;
@@ -115,7 +116,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         let terminal = terminal.clone();
         move |b, pane| terminal.mount(b, pane)
     });
-    let application = octoii_ui::app_with_display(display.clone())
+    let application = init_config::add_menu(octoii_ui::app_with_display(display.clone()), &display)
         .with_module(octara_modules::biometrics::module())
         .with_module(octara_modules::haptics::module())
         .with_module(desktop_secure_store());
@@ -319,13 +320,9 @@ impl ShellHook for WindowHooks {
         }
         self.save_after_input = false;
         let inspect_actions = std::mem::take(&mut self.inspect_actions);
-        match window {
-            Some(window) => self
-                .stage
-                .tick(app, window, frames, inspect_actions)
-                .map_err(|error| ShellError(error.to_string())),
-            None => Ok(None),
-        }
+        self.stage
+            .tick(app, window, frames, inspect_actions)
+            .map_err(|error| ShellError(error.to_string()))
     }
 }
 

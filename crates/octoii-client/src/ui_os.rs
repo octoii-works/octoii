@@ -9,7 +9,9 @@ pub use octoii_core::proc_kernel::SessionId;
 use octoii_core::proc_kernel::{
     BlockKind, BlockRef, GateError, ProcId, ProcInstance, ProcRecord, ProcRef, SessionRecord,
 };
-use octoii_core::proc_kernel::{SyscallReply, TerminalAttachment, TerminalFrame};
+use octoii_core::proc_kernel::{
+    SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId,
+};
 use octoii_storage::{Cursor, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
@@ -21,6 +23,8 @@ use crate::proc_os::ProcCredential;
 pub const PROTOCOL: &str = "octoii/ui/v1";
 pub const SOCKET_NAME: &str = "ui.sock";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub mod scene;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PaneRef {
@@ -35,7 +39,8 @@ pub struct PaneRef {
 pub struct ControlledBlock {
     pub pane: PaneRef,
     pub title: String,
-    /// Static authorized content. Terminal and Transcript use their own feeds.
+    /// Static authorized content. A Scene carries a validated `octara.scene/1` packet.
+    /// Terminal and Transcript use their own feeds.
     pub text: Option<String>,
 }
 
@@ -82,6 +87,12 @@ pub struct AnchoredDraft {
 
 impl AnchoredDraft {
     pub fn cite(block: &ControlledBlock, range: CiteRange) -> Option<Self> {
+        if !matches!(
+            block.pane.kind,
+            BlockKind::Artifact(_) | BlockKind::Diff(_) | BlockKind::File(_)
+        ) {
+            return None;
+        }
         let excerpt = block
             .text
             .as_deref()?
@@ -121,6 +132,7 @@ pub enum UiCommand {
     },
     Shot {
         path: Option<PathBuf>,
+        include_terminal: bool,
     },
 }
 
@@ -136,6 +148,7 @@ pub struct DisplayStatus {
     pub mode: DisplayMode,
     pub follow: bool,
     pub pane: Option<PaneRef>,
+    pub panes: Vec<PaneRef>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -143,8 +156,8 @@ pub struct WorkbenchSnapshot {
     pub sessions: Vec<SessionRecord>,
     pub processes: Vec<ProcRecord>,
     pub pending: std::collections::BTreeMap<SessionId, Vec<crate::projection::PendingState>>,
-    /// The selected Session for which transcript tails were requested.
-    pub transcript_session: Option<SessionId>,
+    /// Sessions for which transcript tails were requested.
+    pub transcript_sessions: std::collections::BTreeSet<SessionId>,
     pub transcripts:
         std::collections::BTreeMap<ProcInstance, Arc<crate::projection::ProcTranscript>>,
     pub unavailable: bool,
@@ -164,6 +177,22 @@ pub struct TerminalHistory {
     pub truncated: bool,
 }
 
+/// The ownership granted to this controller socket for one exact terminal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalControl {
+    pub block: BlockRef,
+    pub target: ProcInstance,
+    pub viewer: ViewerId,
+    pub attachment_gen: u64,
+    pub owner_epoch: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalInput {
+    pub control: TerminalControl,
+    pub keys: Vec<TerminalKey>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UiReply {
     Panes(Vec<PaneRef>),
@@ -172,6 +201,7 @@ pub enum UiReply {
     Opened(BlockRef),
     History(TerminalHistory),
     Ack,
+    TerminalControl(TerminalControl),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -186,8 +216,6 @@ pub enum UiError {
     DisplayOccupied,
     #[error("the block is unavailable in the selected session")]
     UnknownBlock,
-    #[error("this display cannot open the block at the requested position")]
-    UnsupportedPlacement,
     #[error("the selected pane has changed")]
     PaneChanged,
     #[error("this frame is unavailable for controlled capture")]
@@ -202,6 +230,10 @@ pub enum UiError {
     Store(#[from] StoreError),
     #[error("display operation failed: {message}")]
     Host { message: String },
+    #[error("this terminal already has an input controller")]
+    TerminalOccupied,
+    #[error("terminal control has ended")]
+    TerminalControlLost,
 }
 
 pub struct DisplayCredential([u8; 32]);
@@ -267,6 +299,11 @@ pub enum UiRequest {
         display_token: [u8; 32],
         draft: AnchoredDraft,
     },
+    ControlTerminal {
+        protocol: String,
+        display_token: [u8; 32],
+        pane: PaneRef,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,6 +336,7 @@ pub enum DisplayCommand {
         block: ControlledBlock,
         place: BlockPlacement,
         focus: bool,
+        scope: Option<SessionId>,
     },
     Focus {
         pane: PaneRef,
@@ -314,7 +352,7 @@ pub enum DisplayCommand {
     },
     FollowBlock(ControlledBlock),
     Capture {
-        pane: PaneRef,
+        panes: Vec<PaneRef>,
     },
 }
 
@@ -326,9 +364,9 @@ pub struct DisplayResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DisplayReply {
-    Status(DisplayStatus),
+    Status(Box<DisplayStatus>),
     Capture {
-        pane: PaneRef,
+        panes: Vec<PaneRef>,
         width: u32,
         height: u32,
         png: Vec<u8>,
@@ -435,6 +473,67 @@ pub struct DisplayChannel {
 pub struct TerminalFeed {
     stream: UnixStream,
     pub attachment: TerminalAttachment,
+}
+
+/// A display's explicit terminal controller. Closing the socket detaches its viewer.
+pub struct TerminalController {
+    stream: UnixStream,
+    control: TerminalControl,
+}
+
+impl TerminalController {
+    pub async fn open(
+        directory: &Path,
+        credential: &DisplayCredential,
+        pane: PaneRef,
+    ) -> Result<Self, UiClientError> {
+        let expected = (pane.block, pane.owner);
+        let (frame, stream) = exchange_stream(
+            directory,
+            UiRequest::ControlTerminal {
+                protocol: PROTOCOL.into(),
+                display_token: *credential.bytes(),
+                pane,
+            },
+        )
+        .await?;
+        match receive_reply(frame)? {
+            UiReply::TerminalControl(control) if (control.block, control.target) == expected => {
+                Ok(Self { stream, control })
+            }
+            _ => Err(UiClientError::InvalidReply),
+        }
+    }
+
+    /// Cancelled input exchanges must close the controller with the socket.
+    pub async fn send_keys(&mut self, keys: Vec<TerminalKey>) -> Result<(), UiClientError> {
+        timeout(REQUEST_TIMEOUT, async {
+            write_frame(
+                &mut self.stream,
+                &TerminalInput {
+                    control: self.control,
+                    keys,
+                },
+            )
+            .await?;
+            match receive_reply(read_frame(&mut self.stream).await?)? {
+                UiReply::Ack => Ok(()),
+                _ => Err(UiClientError::InvalidReply),
+            }
+        })
+        .await
+        .map_err(|_| UiClientError::Timeout)?
+    }
+
+    /// Wait for loss of control while no input exchange is in progress.
+    pub async fn closed(&mut self) -> Result<(), UiClientError> {
+        use tokio::io::AsyncReadExt;
+
+        match self.stream.read(&mut [0]).await? {
+            0 => Ok(()),
+            _ => Err(UiClientError::InvalidReply),
+        }
+    }
 }
 
 impl TerminalFeed {

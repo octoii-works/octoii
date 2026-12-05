@@ -177,13 +177,14 @@ impl DesktopReader {
     }
 
     pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
-        self.workbench_with_transcripts(now_ms, None).await
+        self.workbench_with_transcripts(now_ms, &Default::default())
+            .await
     }
 
     pub async fn workbench_with_transcripts(
         &self,
         now_ms: u64,
-        transcript_session: Option<SessionId>,
+        transcript_sessions: &std::collections::BTreeSet<SessionId>,
     ) -> Result<WorkbenchSnapshot, Error> {
         let catalog = self.open_volume(DesktopVolume::Catalog)?;
         let view = catalog
@@ -201,8 +202,8 @@ impl DesktopReader {
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let projection = if Some(id) == transcript_session {
-                snapshot.transcript_session = Some(id);
+            let projection = if transcript_sessions.contains(&id) {
+                snapshot.transcript_sessions.insert(id);
                 match read_session(&store, id, TRANSCRIPT_TAIL, now_ms).await {
                     Ok(projection) => projection,
                     // A failed transcript read should still leave verified navigation and Inbox data.

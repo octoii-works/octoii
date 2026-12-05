@@ -214,6 +214,10 @@ pub fn complete_open_report(
 }
 
 impl Workbench {
+    pub(crate) fn has_security_surface(self, w: &mut WriteCx<'_>) -> bool {
+        w.with(self.security, Option::is_some)
+    }
+
     pub(crate) fn select_block(self, w: &mut WriteCx<'_>, pane: &octoii_client::ui_os::PaneRef) {
         w.set_if_changed(self.session, Some(pane.block.session_id));
         w.set_if_changed(self.process, Some(pane.owner));
@@ -824,7 +828,7 @@ mod tests {
         let proc = &mut snapshot.processes[0];
         proc.driver = DriverKind::Builtin;
         let selected = proc.instance();
-        snapshot.transcript_session = Some(proc.session_id);
+        snapshot.transcript_sessions.insert(proc.session_id);
         let explore = |operation| {
             TranscriptContent::WorkStep(WorkStep::Explore {
                 operations: vec![operation],
@@ -1001,7 +1005,7 @@ mod tests {
         child.spawned_by = Some(parent.id);
         child.display_ref = "p3".into();
         snapshot.processes.push(child.clone());
-        snapshot.transcript_session = Some(parent.session_id);
+        snapshot.transcript_sessions.insert(parent.session_id);
         snapshot.transcripts.insert(
             parent.instance(),
             tail(
@@ -1152,7 +1156,7 @@ mod tests {
             })],
         );
         Arc::get_mut(&mut transcript).unwrap().items[0].0 = seq;
-        snapshot.transcript_session = Some(source);
+        snapshot.transcript_sessions.insert(source);
         snapshot.transcripts.insert(proc.instance(), transcript);
         let other_session = snapshot.sessions[1].id;
         update(&display, driver.app_mut(), window, snapshot).unwrap();

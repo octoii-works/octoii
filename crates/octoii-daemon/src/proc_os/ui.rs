@@ -6,10 +6,14 @@ use octoii_client::{
     ipc::{read_frame, write_frame},
     ui_os::{
         DisplayCommand, DisplayReply, DisplayRequest, DisplayResponse, DisplayStatus, PROTOCOL,
-        PaneRef, SOCKET_NAME, UiCommand, UiError, UiFrame, UiReply, UiRequest,
+        PaneRef, SOCKET_NAME, TerminalControl, TerminalInput, UiCommand, UiError, UiFrame, UiReply,
+        UiRequest,
     },
 };
-use octoii_core::proc_kernel::{CallerPrincipal, Operation, SessionId};
+use octoii_core::proc_kernel::{
+    CallerPrincipal, Operation, SendReceipt, SessionId, Syscall, SyscallReply,
+};
+use octoii_term::TermState;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
@@ -134,6 +138,7 @@ async fn connection(
         | UiRequest::SendDraft { protocol, .. }
         | UiRequest::OpenBlock { protocol, .. }
         | UiRequest::ObserveTerminal { protocol, .. }
+        | UiRequest::ControlTerminal { protocol, .. }
         | UiRequest::ObserveTranscript { protocol, .. }
         | UiRequest::TerminalHistory { protocol, .. } => protocol,
     };
@@ -199,6 +204,15 @@ async fn connection(
         } => {
             return service
                 .observe_terminal(stream, display_token, pane, closing)
+                .await;
+        }
+        UiRequest::ControlTerminal {
+            display_token,
+            pane,
+            ..
+        } => {
+            return service
+                .control_terminal(stream, display_token, pane, closing)
                 .await;
         }
         UiRequest::ObserveTranscript {
@@ -326,6 +340,125 @@ impl Service {
         result
     }
 
+    async fn control_terminal(
+        &self,
+        mut stream: UnixStream,
+        token: [u8; 32],
+        pane: PaneRef,
+        mut closing: watch::Receiver<()>,
+    ) -> io::Result<()> {
+        let Some(mut active) = self.viewer_lifetime(&token) else {
+            return send(&mut stream, &UiFrame::reply(Err(UiError::Unauthorized))).await;
+        };
+        // Let attachment complete even if the peer closes during setup so the
+        // runtime can always release any ownership it acquired.
+        let attached = match self.runtime.control_pane(&pane).await {
+            Ok(attached) => attached,
+            Err(error) => return send(&mut stream, &UiFrame::reply(Err(error))).await,
+        };
+        let reply = &attached.reply;
+        let result = tokio::select! {
+            biased;
+            _ = closing.changed() => Ok(()),
+            _ = active.changed() => Ok(()),
+            result = async {
+                let Some(owner_epoch) = reply.owner_epoch else {
+                    let error = if attached.handle.info().state == TermState::Running {
+                        UiError::TerminalOccupied
+                    } else {
+                        UiError::TerminalControlLost
+                    };
+                    return send(&mut stream, &UiFrame::reply(Err(error))).await;
+                };
+                let control = TerminalControl {
+                    block: pane.block,
+                    target: reply.target,
+                    viewer: reply.viewer,
+                    attachment_gen: reply.attachment_gen,
+                    owner_epoch,
+                };
+                let check_owner = async {
+                    let mut check = tokio::time::interval(super::ATTACH_CHECK);
+                    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        check.tick().await;
+                        let info = attached.handle.info();
+                        if info.owner_epoch != owner_epoch
+                            || info.state != TermState::Running
+                            || !self.runtime.can_stream(&attached).await
+                        {
+                            return Ok(());
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    result = check_owner => result,
+                    result = self.terminal_input(&mut stream, &attached.principal, control) => result,
+                }
+            } => result,
+        };
+        let _ = self
+            .runtime
+            .detach(
+                &attached.principal,
+                reply.target,
+                reply.viewer,
+                reply.attachment_gen,
+            )
+            .await;
+        result
+    }
+
+    async fn terminal_input(
+        &self,
+        stream: &mut UnixStream,
+        principal: &CallerPrincipal,
+        control: TerminalControl,
+    ) -> io::Result<()> {
+        send(
+            stream,
+            &UiFrame::reply(Ok(UiReply::TerminalControl(control))),
+        )
+        .await?;
+        loop {
+            let TerminalInput {
+                control: input,
+                keys,
+            } = match read_frame(stream).await {
+                Ok(input) => input,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let result = if input != control {
+                Err(UiError::Unauthorized)
+            } else {
+                self.runtime
+                    .call(
+                        principal,
+                        Syscall::Keys {
+                            target: control.target,
+                            viewer: control.viewer,
+                            attachment_gen: control.attachment_gen,
+                            owner_epoch: control.owner_epoch,
+                            keys,
+                        },
+                    )
+                    .await
+                    .map_err(ui_error)
+                    .and_then(|reply| match reply {
+                        SyscallReply::Sent(SendReceipt::Written) => Ok(UiReply::Ack),
+                        _ => Err(UiError::TerminalControlLost),
+                    })
+            };
+            let failed = result.is_err();
+            send(stream, &UiFrame::reply(result)).await?;
+            if failed {
+                return Ok(());
+            }
+        }
+    }
+
     fn validate_display(&self, key: &[u8; 32]) -> bool {
         self.display
             .borrow()
@@ -404,38 +537,25 @@ impl Service {
 
     async fn status(&self) -> Result<DisplayStatus> {
         match self.request(DisplayCommand::Status).await? {
-            DisplayReply::Status(status) => Ok(status),
+            DisplayReply::Status(status) => Ok(*status),
             _ => Err(UiError::DisplayUnavailable),
         }
-    }
-
-    async fn pane(&self) -> Result<PaneRef> {
-        self.status().await?.pane.ok_or(UiError::UnknownBlock)
     }
 
     async fn command(&self, principal: &CallerPrincipal, command: UiCommand) -> Result<UiReply> {
         match command {
             UiCommand::List | UiCommand::Status => {
                 let mut status = self.status().await?;
-                if let Some(pane) = &status.pane
-                    && self
-                        .runtime
-                        .authorize_ui(
-                            principal,
-                            match pane.kind {
-                                octoii_core::proc_kernel::BlockKind::Artifact(_) => {
-                                    Operation::ReadArtifact(pane.block.session_id)
-                                }
-                                _ => Operation::ReadProc(pane.owner),
-                            },
-                        )
-                        .await
-                        .is_err()
-                {
-                    status.pane = None;
+                let mut visible = Vec::new();
+                for pane in status.panes {
+                    if self.authorize_pane(principal, &pane).await.is_ok() {
+                        visible.push(pane);
+                    }
                 }
+                status.panes = visible;
+                status.pane = status.pane.filter(|pane| status.panes.contains(pane));
                 if command == UiCommand::List {
-                    Ok(UiReply::Panes(status.pane.into_iter().collect()))
+                    Ok(UiReply::Panes(status.panes))
                 } else {
                     Ok(UiReply::Status(Box::new(status)))
                 }
@@ -452,6 +572,7 @@ impl Service {
                     block,
                     place,
                     focus: principal.is_human() && focus.unwrap_or(true),
+                    scope: (!principal.is_human()).then_some(session),
                 })
                 .await?;
                 Ok(UiReply::Opened(id))
@@ -460,11 +581,15 @@ impl Service {
                 if !principal.is_human() {
                     return Err(UiError::Unauthorized);
                 }
-                let current = self.pane().await?;
-                if current.block != block {
-                    return Err(UiError::PaneChanged);
-                }
-                self.ack(DisplayCommand::Focus { pane: current }).await
+                let pane = self
+                    .status()
+                    .await?
+                    .panes
+                    .into_iter()
+                    .find(|pane| pane.block == block)
+                    .ok_or(UiError::PaneChanged)?;
+                self.authorize_pane(principal, &pane).await?;
+                self.ack(DisplayCommand::Focus { pane }).await
             }
             UiCommand::ToggleStage => {
                 let scope = self.authorize_stage_control(principal).await?;
@@ -489,14 +614,31 @@ impl Service {
                 }
                 Ok(reply)
             }
-            UiCommand::Shot { path } => {
-                let pane = self.pane().await?;
-                self.runtime.capture_workspace(principal, &pane).await?;
+            UiCommand::Shot {
+                path,
+                include_terminal,
+            } => {
+                let mut granted = Vec::new();
+                for pane in self.status().await?.panes {
+                    if self
+                        .runtime
+                        .capture_workspace(principal, &pane, include_terminal)
+                        .await
+                        .is_ok()
+                    {
+                        granted.push(pane);
+                    }
+                }
+                if granted.is_empty() {
+                    return Err(UiError::CaptureUnavailable);
+                }
                 let result = self
-                    .request(DisplayCommand::Capture { pane: pane.clone() })
+                    .request(DisplayCommand::Capture {
+                        panes: granted.clone(),
+                    })
                     .await?;
                 let DisplayReply::Capture {
-                    pane: captured,
+                    panes,
                     width,
                     height,
                     png,
@@ -504,10 +646,22 @@ impl Service {
                 else {
                     return Err(UiError::CaptureUnavailable);
                 };
-                if captured != pane {
+                if panes.is_empty() || !panes.iter().all(|pane| granted.contains(pane)) {
                     return Err(UiError::PaneChanged);
                 }
-                let workspace = self.runtime.capture_workspace(principal, &pane).await?;
+                let mut workspaces = Vec::new();
+                for pane in &panes {
+                    workspaces.push(
+                        self.runtime
+                            .capture_workspace(principal, pane, include_terminal)
+                            .await?,
+                    );
+                }
+                let workspace = workspaces.first().cloned().flatten().filter(|workspace| {
+                    workspaces
+                        .iter()
+                        .all(|item| item.as_ref() == Some(workspace))
+                });
                 let exports = self.exports.try_clone().map_err(|error| UiError::Host {
                     message: error.to_string(),
                 })?;
@@ -526,6 +680,34 @@ impl Service {
                     message: error.to_string(),
                 })??;
                 Ok(UiReply::Shot(screenshot))
+            }
+        }
+    }
+
+    async fn authorize_pane(&self, principal: &CallerPrincipal, pane: &PaneRef) -> Result<()> {
+        use octoii_core::proc_kernel::BlockKind;
+
+        let session = pane.block.session_id;
+        match pane.kind {
+            BlockKind::Artifact(_) => {
+                self.runtime
+                    .authorize_ui(principal, Operation::ReadArtifact(session))
+                    .await
+            }
+            BlockKind::Scene(_) => {
+                for operation in [
+                    Operation::ReadSession(session),
+                    Operation::ReadArtifact(session),
+                ] {
+                    self.runtime.authorize_ui(principal, operation).await?;
+                }
+                Ok(())
+            }
+            BlockKind::Browser(_) => Err(UiError::UnknownBlock),
+            _ => {
+                self.runtime
+                    .authorize_ui(principal, Operation::ReadProc(pane.owner))
+                    .await
             }
         }
     }
@@ -559,8 +741,13 @@ impl Service {
             return;
         }
         if let Some(active) = active
-            && self.status().await.is_ok_and(|status| status.follow)
+            && let Ok(status) = self.status().await
+            && status.follow
             && let Ok(block) = self.runtime.follow_block(active).await
+            && !status
+                .panes
+                .iter()
+                .any(|pane| pane.block == block.pane.block && pane.owner == block.pane.owner)
         {
             let _ = self.ack(DisplayCommand::FollowBlock(block)).await;
         }

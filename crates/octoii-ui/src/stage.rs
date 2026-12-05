@@ -8,7 +8,7 @@ use octoii_client::ui_os::{
     AnchoredDraft, BlockPlacement, CiteRange, ControlledBlock, DisplayCommand, DisplayMode,
     DisplayReply, DisplayStatus, PaneRef, SessionId, UiError,
 };
-use octoii_core::proc_kernel::BlockKind;
+use octoii_core::proc_kernel::{BlockKind, BlockRef};
 
 const PANE: &str = "stage-artifact-pane";
 const REGION: &str = "stage-artifact-region";
@@ -19,7 +19,8 @@ struct State {
     mode: DisplayMode,
     follow: bool,
     follow_scope: Option<SessionId>,
-    artifact: Option<Arc<ControlledBlock>>,
+    blocks: [Option<Arc<ControlledBlock>>; 4],
+    focused: Option<BlockRef>,
 }
 
 impl Default for State {
@@ -28,36 +29,86 @@ impl Default for State {
             mode: DisplayMode::Full,
             follow: false,
             follow_scope: None,
-            artifact: None,
+            blocks: Default::default(),
+            focused: None,
         }
     }
 }
 
 impl State {
-    fn visible_artifact(&self) -> Option<&Arc<ControlledBlock>> {
-        (self.mode == DisplayMode::Stage)
-            .then_some(self.artifact.as_ref())
+    fn visible(&self) -> impl Iterator<Item = &Arc<ControlledBlock>> {
+        self.blocks
+            .iter()
             .flatten()
+            .filter(|_| self.mode == DisplayMode::Stage)
     }
 
     fn check_scope(&self, scope: Option<SessionId>) -> Result<(), UiError> {
-        if let (Some(scope), Some(artifact)) = (scope, &self.artifact)
-            && artifact.pane.block.session_id != scope
+        if let Some(scope) = scope
+            && self
+                .blocks
+                .iter()
+                .flatten()
+                .any(|block| block.pane.block.session_id != scope)
         {
             return Err(UiError::Unauthorized);
         }
         Ok(())
     }
 
+    fn put(&mut self, block: ControlledBlock, place: BlockPlacement, focus: bool) {
+        let index = slot(place);
+        let id = block.pane.block;
+        let terminal = matches!(block.pane.kind, BlockKind::Terminal(_));
+        if self.blocks[index].as_deref() != Some(&block) {
+            for mounted in &mut self.blocks {
+                if mounted.as_ref().is_some_and(|current| {
+                    current.pane.block == id
+                        || (terminal && matches!(current.pane.kind, BlockKind::Terminal(_)))
+                }) {
+                    *mounted = None;
+                }
+            }
+            self.blocks[index] = Some(Arc::new(block));
+        }
+        if focus
+            || !self
+                .blocks
+                .iter()
+                .flatten()
+                .any(|block| Some(block.pane.block) == self.focused)
+        {
+            self.focused = Some(id);
+        }
+    }
+
     fn status(&self) -> DisplayStatus {
+        let panes: Vec<_> = self.visible().map(|block| block.pane.clone()).collect();
+        let pane = panes
+            .iter()
+            .find(|pane| Some(pane.block) == self.focused)
+            .or_else(|| panes.first())
+            .cloned();
         DisplayStatus {
             mode: self.mode,
             follow: self.follow,
-            pane: self
-                .visible_artifact()
-                .map(|artifact| artifact.pane.clone()),
+            pane,
+            panes,
         }
     }
+}
+
+const fn slot(place: BlockPlacement) -> usize {
+    match place {
+        BlockPlacement::Replace => 0,
+        BlockPlacement::Right => 1,
+        BlockPlacement::Down => 2,
+        BlockPlacement::Peek => 3,
+    }
+}
+
+fn pane_test_id(prefix: &str, pane: &PaneRef) -> String {
+    format!("{prefix}-{}", pane.block)
 }
 
 #[derive(Clone, PartialEq)]
@@ -196,7 +247,44 @@ impl StageView {
                                 },
                             )),
                     )
-                    .child(artifact_view(stage, display.terminal.clone(), workbench))
+                    .child(
+                        vstack()
+                            .relative()
+                            .grow(1.)
+                            .min_height(0)
+                            .min_width(0)
+                            .child(
+                                hstack()
+                                    .grow(1.)
+                                    .basis(0)
+                                    .min_height(0)
+                                    .min_width(0)
+                                    .child(block_view(
+                                        stage,
+                                        BlockPlacement::Replace,
+                                        display.terminal.clone(),
+                                        workbench,
+                                    ))
+                                    .child(block_view(
+                                        stage,
+                                        BlockPlacement::Right,
+                                        display.terminal.clone(),
+                                        workbench,
+                                    )),
+                            )
+                            .child(block_view(
+                                stage,
+                                BlockPlacement::Down,
+                                display.terminal.clone(),
+                                workbench,
+                            ))
+                            .child(block_view(
+                                stage,
+                                BlockPlacement::Peek,
+                                display.terminal.clone(),
+                                workbench,
+                            )),
+                    )
                     .child(stage.toolbar())
                     .child(stage.draft_view())
             },
@@ -204,63 +292,120 @@ impl StageView {
     }
 }
 
-fn artifact_view(
+fn block_view(
     stage: Stage,
+    place: BlockPlacement,
     terminal: Option<Rc<TerminalRenderer>>,
     workbench: crate::workbench::Workbench,
 ) -> View {
+    let index = slot(place);
     keyed(
-        move |r| ArtifactView(r.with(stage.state, |state| state.visible_artifact().cloned())),
-        move |b, artifact| {
-            let Some(artifact) = &artifact.0 else {
-                return vstack()
-                    .grow(1.)
-                    .distribute(Distribute::Center)
-                    .align(Align::Center)
-                    .child(text("Open a Session block").foreground(ColorToken::LabelTertiary));
+        move |r| ArtifactView(r.with(stage.state, |state| state.blocks[index].clone())),
+        move |b, entry| -> View {
+            let Some(block) = &entry.0 else {
+                return if index == 0 {
+                    vstack()
+                        .grow(1.)
+                        .distribute(Distribute::Center)
+                        .align(Align::Center)
+                        .child(text("Open a Session block").foreground(ColorToken::LabelTertiary))
+                        .into()
+                } else {
+                    vstack().height(0.).width(0.).into()
+                };
             };
-            if matches!(artifact.pane.kind, BlockKind::Terminal(_)) {
-                return terminal.as_ref().map_or_else(
-                    || vstack().child(text("Terminal display is unavailable")),
-                    |render| render(b, &artifact.pane),
-                );
-            }
-            if matches!(artifact.pane.kind, BlockKind::Transcript(_)) {
-                return workbench.transcript_block(b, &artifact.pane);
-            }
-            let artifact = artifact.clone();
-            vstack()
-                .test_id(PANE)
+            let pane = block.pane.clone();
+            let mut frame = vstack()
+                .test_id(pane_test_id("stage-block", &pane))
+                .clipped()
                 .grow(1.)
                 .basis(0)
                 .min_height(0)
                 .min_width(0)
-                .background(ColorToken::Canvas)
+                .background(ColorToken::Canvas);
+            if place == BlockPlacement::Peek {
+                frame = frame
+                    .absolute()
+                    .style_with(|_, style| style.left(fraction(0.4)).top(12.))
+                    .width(fraction(0.58))
+                    .height(fraction(0.68))
+                    .background(ColorToken::Elevated);
+            }
+            frame
                 .child(
-                    text(artifact.title.clone())
-                        .font(Font::Headline)
-                        .padding(Edges::xy(16, 12)),
-                )
-                .child(
-                    vstack()
-                        .test_id(REGION)
-                        .grow(1.)
-                        .basis(0)
-                        .min_height(0)
-                        .min_width(0)
-                        .overflow_y(Overflow::Scroll)
-                        .selectable(true)
+                    hstack()
+                        .height(36.)
+                        .padding(Edges::horizontal(16))
+                        .align(Align::Center)
+                        .child(text(block.title.clone()).font(Font::Headline))
+                        .child(spacer())
                         .child(
-                            text(artifact.text.clone().unwrap_or_default())
-                                .test_id(CONTENT)
-                                .text_wrap(TextWrap::Words)
-                                .width(fraction(1.0))
-                                .padding(Edges::horizontal(16))
-                                .padding(Edges::bottom(16)),
+                            button("Close")
+                                .ghost()
+                                .control_size(ControlSize::Small)
+                                .test_id(pane_test_id("stage-close", &pane))
+                                .on_tap(move |w| {
+                                    let mut state = w.get(stage.state);
+                                    if state.blocks[index]
+                                        .as_ref()
+                                        .is_some_and(|block| block.pane == pane)
+                                    {
+                                        state.blocks[index] = None;
+                                        w.set(stage.state, state);
+                                        w.set_if_changed(stage.selection, None);
+                                    }
+                                }),
                         ),
                 )
+                .child(block_content(b, block, terminal.as_ref(), workbench))
+                .into()
         },
     )
+}
+
+fn block_content(
+    b: &mut BuildCx<'_>,
+    block: &ControlledBlock,
+    terminal: Option<&Rc<TerminalRenderer>>,
+    workbench: crate::workbench::Workbench,
+) -> View {
+    match block.pane.kind {
+        BlockKind::Terminal(_) => terminal
+            .map_or_else(
+                || vstack().child(text("Terminal display is unavailable")),
+                |render| render(b, &block.pane),
+            )
+            .into(),
+        BlockKind::Transcript(_) => workbench.transcript_block(b, &block.pane).into(),
+        BlockKind::Scene(_) => crate::display_scene::render(block),
+        BlockKind::Browser(_) => text("Preview is unavailable").into(),
+        _ => vstack()
+            .test_id(pane_test_id(PANE, &block.pane))
+            .grow(1.)
+            .basis(0)
+            .min_height(0)
+            .min_width(0)
+            .background(ColorToken::Canvas)
+            .child(
+                vstack()
+                    .test_id(pane_test_id(REGION, &block.pane))
+                    .grow(1.)
+                    .basis(0)
+                    .min_height(0)
+                    .min_width(0)
+                    .overflow_y(Overflow::Scroll)
+                    .selectable(true)
+                    .child(
+                        text(block.text.clone().unwrap_or_default())
+                            .test_id(pane_test_id(CONTENT, &block.pane))
+                            .text_wrap(TextWrap::Words)
+                            .width(fraction(1.0))
+                            .padding(Edges::horizontal(16))
+                            .padding(Edges::bottom(16)),
+                    ),
+            )
+            .into(),
+    }
 }
 
 struct ArtifactView(Option<Arc<ControlledBlock>>);
@@ -357,8 +502,8 @@ impl Stage {
         let selection = w.get(self.selection)?;
         w.with(self.state, |state| {
             let artifact = state
-                .visible_artifact()
-                .filter(|artifact| artifact.pane == selection.pane)?;
+                .visible()
+                .find(|artifact| artifact.pane == selection.pane)?;
             AnchoredDraft::cite(artifact, selection.range)
         })
     }
@@ -479,6 +624,38 @@ fn host_error(error: AppError) -> UiError {
     }
 }
 
+/// The local layout changes available to approved native shortcuts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutShortcut {
+    ClosePeek,
+    ShowWorkbench,
+}
+
+pub fn apply_layout_shortcut(
+    display: &DisplayMount,
+    w: &mut WriteCx<'_>,
+    window: WindowId,
+    action: LayoutShortcut,
+) {
+    if display
+        .workbench
+        .get(window)
+        .is_some_and(|workbench| workbench.has_security_surface(w))
+    {
+        return;
+    }
+    let Some(stage) = display.stage(window) else {
+        return;
+    };
+    let mut state = w.get(stage.state);
+    match action {
+        LayoutShortcut::ClosePeek => state.blocks[slot(BlockPlacement::Peek)] = None,
+        LayoutShortcut::ShowWorkbench => state.mode = DisplayMode::Full,
+    }
+    w.set_if_changed(stage.state, state);
+    w.set_if_changed(stage.selection, None);
+}
+
 /// Applies an authorized display command and returns whether it requests native focus.
 pub fn display_command(
     display: &DisplayMount,
@@ -490,27 +667,37 @@ pub fn display_command(
     app.update_window(window, |w| {
         let mut state = w.get(stage.state);
         let activate = match command {
-            DisplayCommand::Status => return Ok((DisplayReply::Status(state.status()), false)),
+            DisplayCommand::Status => {
+                return Ok((DisplayReply::Status(Box::new(state.status())), false));
+            }
             DisplayCommand::Open {
                 block,
                 place,
                 focus,
+                scope,
             } => {
-                if place != BlockPlacement::Replace {
-                    return Err(UiError::UnsupportedPlacement);
+                let pane = block.pane.clone();
+                state.put(block, place, focus);
+                if state.mode == DisplayMode::Full {
+                    state.check_scope(scope)?;
                 }
-                if matches!(block.pane.kind, BlockKind::Transcript(_))
+                if matches!(pane.kind, BlockKind::Transcript(_))
                     && let Some(workbench) = display.workbench.get(window)
                 {
-                    workbench.select_block(w, &block.pane);
+                    workbench.select_block(w, &pane);
                 }
                 state.mode = DisplayMode::Stage;
-                state.artifact = Some(Arc::new(block));
                 focus
             }
             DisplayCommand::Focus { pane } => {
-                if state.status().pane.as_ref() != Some(&pane) {
+                if !state.visible().any(|block| block.pane == pane) {
                     return Err(UiError::PaneChanged);
+                }
+                state.focused = Some(pane.block);
+                if matches!(pane.kind, BlockKind::Transcript(_))
+                    && let Some(workbench) = display.workbench.get(window)
+                {
+                    workbench.select_block(w, &pane);
                 }
                 true
             }
@@ -546,7 +733,7 @@ pub fn display_command(
                 {
                     return Ok((DisplayReply::Ack, false));
                 }
-                state.artifact = Some(Arc::new(artifact));
+                state.put(artifact, BlockPlacement::Replace, false);
                 false
             }
             DisplayCommand::Capture { .. } => {
@@ -563,6 +750,25 @@ pub fn display_command(
     .map_err(host_error)?
 }
 
+pub fn transcript_sessions(
+    display: &DisplayMount,
+    app: &mut OctaraApp,
+    window: WindowId,
+) -> Result<std::collections::BTreeSet<SessionId>, AppError> {
+    let Some(stage) = display.stage(window) else {
+        return Ok(Default::default());
+    };
+    app.update_window(window, |w| {
+        w.with(stage.state, |state| {
+            state
+                .visible()
+                .filter(|block| matches!(block.pane.kind, BlockKind::Transcript(_)))
+                .map(|block| block.pane.block.session_id)
+                .collect()
+        })
+    })
+}
+
 pub fn active_terminal_pane(
     display: &DisplayMount,
     app: &mut OctaraApp,
@@ -574,8 +780,8 @@ pub fn active_terminal_pane(
     app.update_window(window, |w| {
         w.with(stage.state, |state| {
             state
-                .visible_artifact()
-                .filter(|block| matches!(block.pane.kind, BlockKind::Terminal(_)))
+                .visible()
+                .find(|block| matches!(block.pane.kind, BlockKind::Terminal(_)))
                 .map(|block| block.pane.clone())
         })
     })
@@ -593,12 +799,12 @@ pub fn capture_pane(
         .ok_or(UiError::DisplayUnavailable)?;
     let artifact = app
         .update_window(window_id, |w| {
-            w.with(stage.state, |state| state.visible_artifact().cloned())
+            w.with(stage.state, |state| {
+                state.visible().find(|block| &block.pane == pane).cloned()
+            })
         })
         .map_err(host_error)?;
-    let artifact = artifact
-        .filter(|artifact| &artifact.pane == pane)
-        .ok_or(UiError::PaneChanged)?;
+    let artifact = artifact.ok_or(UiError::PaneChanged)?;
     let runtime = app.runtime();
     let window = runtime
         .window(window_id)
@@ -607,10 +813,22 @@ pub fn capture_pane(
     if tree.front_modal().is_some() {
         return Err(UiError::CaptureUnavailable);
     }
-    let [node] = tree.test_ids(PANE) else {
+    if matches!(
+        pane.kind,
+        BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Transcript(_)
+    ) {
+        let [node] = tree.test_ids(&pane_test_id("stage-block", pane)) else {
+            return Err(UiError::CaptureUnavailable);
+        };
+        return tree
+            .is_shown(*node)
+            .then_some(*node)
+            .ok_or(UiError::PaneChanged);
+    }
+    let [node] = tree.test_ids(&pane_test_id(PANE, pane)) else {
         return Err(UiError::CaptureUnavailable);
     };
-    let [text] = tree.test_ids(CONTENT) else {
+    let [text] = tree.test_ids(&pane_test_id(CONTENT, pane)) else {
         return Err(UiError::CaptureUnavailable);
     };
     if !tree.is_shown(*node)
@@ -632,63 +850,54 @@ pub fn sync_selection(
     let Some(stage) = display.stage(window_id) else {
         return Ok(());
     };
-    let selection = (|| {
-        let runtime = app.runtime();
-        let window = runtime.window(window_id)?;
+    let blocks = app.update_window(window_id, |w| {
+        w.with(stage.state, |state| {
+            state.visible().cloned().collect::<Vec<_>>()
+        })
+    })?;
+    let selection = app.runtime().window(window_id).and_then(|window| {
         let tree = window.tree();
-        let [region] = tree.test_ids(REGION) else {
-            return None;
-        };
-        let [content] = tree.test_ids(CONTENT) else {
-            return None;
-        };
-        let document = tree.doc_selection(*region)?;
-        let ranges = tree.selected_text_ranges(*region, document)?;
-        let [(node, range)] = ranges.as_slice() else {
-            return None;
-        };
-        if node != content || range.is_empty() {
-            return None;
-        }
-        let excerpt = tree.text(*content)?.text.get(range.clone())?.to_owned();
-        let rect = window.selection_rect(*region)?;
-        let viewport = window.window_geometry().size;
-        let x = (rect.x + rect.w * 0.5 - 56.0).clamp(8.0, (viewport.width - 124.0).max(8.0));
-        let y = if rect.y > 38.0 {
-            rect.y - 34.0
-        } else {
-            rect.bottom() + 6.0
-        };
-        Some((
-            CiteRange {
-                start: u32::try_from(range.start).ok()?,
-                end: u32::try_from(range.end).ok()?,
-            },
-            excerpt,
-            Point::new(x, y.min((viewport.height - 36.0).max(8.0))),
-        ))
-    })();
-    app.update_window(window_id, |w| {
-        let selection = selection.and_then(|(range, excerpt, position)| {
-            w.with(stage.state, |state| {
-                let artifact = state.visible_artifact()?;
-                if artifact
-                    .text
-                    .as_deref()?
-                    .get(range.start as usize..range.end as usize)?
-                    != excerpt
-                {
-                    return None;
-                }
-                Some(Selection {
-                    pane: artifact.pane.clone(),
-                    range,
-                    position,
-                })
+        let mut matches = blocks.iter().filter_map(|block| {
+            let [region] = tree.test_ids(&pane_test_id(REGION, &block.pane)) else {
+                return None;
+            };
+            let [content] = tree.test_ids(&pane_test_id(CONTENT, &block.pane)) else {
+                return None;
+            };
+            let document = tree.doc_selection(*region)?;
+            let ranges = tree.selected_text_ranges(*region, document)?;
+            let [(node, range)] = ranges.as_slice() else {
+                return None;
+            };
+            let excerpt = tree.text(*content)?.text.get(range.clone())?.to_owned();
+            if node != content
+                || range.is_empty()
+                || block.text.as_deref()?.get(range.clone())? != excerpt
+            {
+                return None;
+            }
+            let rect = window.selection_rect(*region)?;
+            let viewport = window.window_geometry().size;
+            let x = (rect.x + rect.w * 0.5 - 56.0).clamp(8.0, (viewport.width - 124.0).max(8.0));
+            let y = if rect.y > 38.0 {
+                rect.y - 34.0
+            } else {
+                rect.bottom() + 6.0
+            };
+            Some(Selection {
+                pane: block.pane.clone(),
+                range: CiteRange {
+                    start: u32::try_from(range.start).ok()?,
+                    end: u32::try_from(range.end).ok()?,
+                },
+                position: Point::new(x, y.min((viewport.height - 36.0).max(8.0))),
             })
         });
-        w.set_if_changed(stage.selection, selection);
-    })?;
+        let selection = matches.next()?;
+        matches.next().is_none().then_some(selection)
+    });
+    app.update_window(window_id, |w| w.set_if_changed(stage.selection, selection))?;
+
     Ok(())
 }
 
@@ -801,6 +1010,7 @@ mod tests {
                 block: terminal,
                 place: BlockPlacement::Replace,
                 focus: false,
+                scope: None,
             },
         )
         .unwrap();
@@ -832,6 +1042,7 @@ mod tests {
                 block: origin.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
+                scope: None,
             },
         )
         .unwrap();
@@ -841,10 +1052,10 @@ mod tests {
         let start = origin.text.as_deref().unwrap().find(excerpt).unwrap();
         let end = start + excerpt.len();
         let tree = driver.app().runtime().window(window).unwrap().tree();
-        let [region] = tree.test_ids(REGION) else {
+        let [region] = tree.test_ids(&pane_test_id(REGION, &origin.pane)) else {
             panic!("missing selectable Artifact")
         };
-        let [node] = tree.test_ids(CONTENT) else {
+        let [node] = tree.test_ids(&pane_test_id(CONTENT, &origin.pane)) else {
             panic!("missing Artifact content")
         };
         let selection = (
@@ -924,6 +1135,62 @@ mod tests {
     }
 
     #[test]
+    fn stage_places_static_blocks_and_passive_opens_keep_the_focused_block() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let blocks = [
+            (artifact(1, "Primary"), BlockPlacement::Replace),
+            (artifact(2, "Right"), BlockPlacement::Right),
+            (artifact(3, "Down"), BlockPlacement::Down),
+            (artifact(4, "Peek"), BlockPlacement::Peek),
+        ];
+        for (block, place) in &blocks {
+            let (_, focused) = display_command(
+                &display,
+                driver.app_mut(),
+                window,
+                DisplayCommand::Open {
+                    block: block.clone(),
+                    place: *place,
+                    focus: false,
+                    scope: None,
+                },
+            )
+            .unwrap();
+            assert!(!focused);
+        }
+        let (DisplayReply::Status(status), _) =
+            display_command(&display, driver.app_mut(), window, DisplayCommand::Status).unwrap()
+        else {
+            panic!("missing status")
+        };
+        assert_eq!(status.pane.as_ref(), Some(&blocks[0].0.pane));
+        assert_eq!(status.panes.len(), 4);
+        for (block, _) in &blocks {
+            assert!(capture_pane(&display, driver.app_mut(), window, &block.pane).is_ok());
+        }
+        let pane = &blocks[3].0.pane;
+        assert!(
+            display_command(
+                &display,
+                driver.app_mut(),
+                window,
+                DisplayCommand::Focus { pane: pane.clone() }
+            )
+            .unwrap()
+            .1
+        );
+        press(&mut driver, window, &pane_test_id("stage-close", pane));
+        assert!(matches!(
+            capture_pane(&display, driver.app_mut(), window, pane),
+            Err(UiError::PaneChanged)
+        ));
+    }
+
+    #[test]
     fn scoped_controls_cannot_reveal_a_hidden_foreign_pane_or_follow_outside_scope() {
         let display = DisplayMount::default();
         let mut driver = HeadlessDriver::default();
@@ -941,6 +1208,7 @@ mod tests {
                 block: foreign.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
+                scope: None,
             },
         )
         .unwrap();
@@ -977,6 +1245,20 @@ mod tests {
                 Err(UiError::Unauthorized)
             ));
         }
+        assert!(matches!(
+            display_command(
+                &display,
+                driver.app_mut(),
+                window,
+                DisplayCommand::Open {
+                    block: home.clone(),
+                    place: BlockPlacement::Right,
+                    focus: false,
+                    scope,
+                }
+            ),
+            Err(UiError::Unauthorized)
+        ));
         display_command(
             &display,
             driver.app_mut(),
@@ -985,6 +1267,7 @@ mod tests {
                 block: home.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
+                scope: None,
             },
         )
         .unwrap();

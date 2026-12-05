@@ -49,6 +49,8 @@ type Result<T> = std::result::Result<T, ProcRpcError>;
 mod delivery;
 #[path = "display_blocks.rs"]
 mod display_blocks;
+#[path = "display_scenes.rs"]
+mod display_scenes;
 #[path = "tool_gateway.rs"]
 pub(super) mod tool_gateway;
 use tool_gateway::ToolGateway;
@@ -302,7 +304,11 @@ impl Runtime {
         Ok((page, record.state.is_terminal()))
     }
 
-    async fn call(&self, principal: &CallerPrincipal, syscall: Syscall) -> Result<SyscallReply> {
+    pub(super) async fn call(
+        &self,
+        principal: &CallerPrincipal,
+        syscall: Syscall,
+    ) -> Result<SyscallReply> {
         match syscall {
             Syscall::ExecuteProc { code } => {
                 let gateway = ToolGateway {
@@ -510,13 +516,25 @@ impl Runtime {
         target: &ProcRef,
         role: ViewerRole,
     ) -> Result<Attached> {
+        self.attach_resolved(principal.clone(), role, |state, authorize| {
+            state.resolve(&principal, target, authorize, self.now())
+        })
+        .await
+    }
+
+    async fn attach_resolved(
+        &self,
+        principal: CallerPrincipal,
+        role: ViewerRole,
+        resolve: impl FnOnce(&State, fn(ProcInstance) -> Operation) -> Result<ProcInstance>,
+    ) -> Result<Attached> {
         let (instance, viewer, operation, handle) = {
             let mut state = self.state.lock().await;
             let authorize = match role {
                 ViewerRole::Observer => Operation::ReadProc,
                 ViewerRole::Controller => Operation::ControlProc,
             };
-            let instance = state.resolve(&principal, target, authorize, self.now())?;
+            let instance = resolve(&state, authorize)?;
             let viewer = ViewerId(state.next_viewer);
             state.next_viewer = state
                 .next_viewer

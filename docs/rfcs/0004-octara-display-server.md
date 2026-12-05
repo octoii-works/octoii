@@ -97,7 +97,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 2. **冻结帧已授权图层重合成 `ui shot`**：
    - 截屏**绝不是直接抓取屏幕像素后再事后打码**，而是由宿主从**同一冻结帧**的渲染场景图中**仅提取已授权图层重新合成**：
      - **Slice 1 最小安全面**：仅允许导出宿主生成的指定受控 Artifact Pane（需对应 `Session` 的 `view:read`）；
-     - **Slice 4 混合窗口逐 Block 核验**：`Artifact`/`Diff`/`File`/`Scene`/`Transcript` 需对应 `Session` 的 `view:read`；`Browser` 单独要求 `preview:capture` 且仅限受控 preview tab；**Terminal 默认排除，独立校验 `terminal:capture`**（因终端一旦将未入库凭据绘制进纹理，图层筛选无法再分离像素）；
+     - **Slice 4 混合窗口逐 Block 核验**：`Artifact`/`Diff`/`File`/`Scene`/`Transcript` 需对应 `Session` 的 `view:read`；`Browser` 单独要求 `preview:capture` 且仅限受控 preview tab；**Terminal 默认排除**。调用方通过 `ui shot --include-terminal` 请求纳入终端，并独立通过 `terminal:capture` 校验（终端一旦将未入库凭据绘制进纹理，图层筛选无法再分离像素）；
      - **默认排除（Fail-Closed）**：任何未知图层、未授权的其他 `Session` Pane、普通用户浏览器窗口、覆盖层、**已采样敏感背景的缓存/模糊纹理**、`SecuritySurface` 与 `Redacted<T>` 区域均不进入合成图（以中性占位掩码替代）；
      - 写入目标路径前校验输出路径写权限，写入失败时清理临时文件绝不遗留半截截图。
 3. **无未授权弹窗阻塞**：Agent 调用 `ui` 命令若缺参或权限不足，直接返回结构化错误 JSON 并退出非零，绝不弹交互框卡住后台任务。
@@ -105,6 +105,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
    - 全 OS 仅保留 **`octoii-script`（QuickJS-NG v0.18.0，擦除式 TS/JS + 自动生成 `octoii.d.ts`）** 一套脚本引擎，不引入 Lua 或无沙盒 JS Mods；
    - **防止配置持久化提权**：严禁让“Agent 修改 `~/.config/octoii/init.ts` 注册快捷键 → 人类日后按键触发”变成持久化高权通道。每次脚本运行必须绑定明确的 **`principal`**、允许访问的模块目录、方法白名单、资源预算与持久化范围；每次 host call 重新过 `Gate`；
    - `init.ts` 的安装、变更与重载必须经**宿主显式授权**；UI 按键/输入事件仅是触发源，**绝不可充当生物审批或隐式高权许可**；
+   - macOS 宿主通过 **Shortcuts → Review init.ts…** 预览并安装本窗口的快捷键。配置导出 `{ shortcuts: [{ chord: "mod+alt+w", action: "show_workbench" }] }`。配置 VM 不暴露宿主方法、模块或持久状态。当前动作仅限 `show_workbench` 和 `close_peek`，每次新开窗口须重新授权；
    - Agent 与社区扩展的自定义视觉面板统一走声明式 **`ScenePacket`（`octara.scene/1`）**，严禁扩展覆盖 `SecuritySurface`。
 5. **高敏输入源头隔离**：密码提示、密钥收集与 `SecuritySurface` 录入内容从源头禁止进入 `AnchoredDraft`、冷日志与本地全文索引。
 

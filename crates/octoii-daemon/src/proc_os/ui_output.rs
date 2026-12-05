@@ -59,7 +59,7 @@ pub(super) fn export(
     png: &[u8],
 ) -> Result<Screenshot, UiError> {
     validate_png(width, height, png)?;
-    let generated = PathBuf::from(format!("artifact-{:016x}.png", rand::random::<u64>()));
+    let generated = PathBuf::from(format!("stage-{:016x}.png", rand::random::<u64>()));
     let requested = path.unwrap_or(&generated);
     let (base, relative, root) = destination(exports, workspace, requested)?;
     let mut parts = relative.components().peekable();

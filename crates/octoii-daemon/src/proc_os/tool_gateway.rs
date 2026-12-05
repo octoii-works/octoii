@@ -21,12 +21,13 @@ const FUNCTIONS: &[&str] = &[
     "proc.transcript",
     "session.list",
     "session.read",
+    "view.open",
 ];
 
 pub(in crate::proc_os) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.get, tools.proc.ls, tools.proc.transcript, tools.session.list and tools.session.read. These operations use the current Proc identity.".into(),
+        description: "Run bounded JavaScript using tools.proc.get, tools.proc.ls, tools.proc.transcript, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -90,22 +91,31 @@ impl ToolGateway {
                     }
                     let mut results = Vec::with_capacity(calls.len());
                     for call in &calls {
-                        let result = match to_syscall(&call.function, &call.arguments) {
-                            Ok(syscall) => {
-                                let mut state = state.lock().await;
-                                let now_ms = self.clock.now_ms();
-                                state.kernel.authorize(
+                        let mut state = state.lock().await;
+                        let now_ms = self.clock.now_ms();
+                        state.kernel.authorize(
+                            &self.principal,
+                            Operation::ReadProc(owner),
+                            now_ms,
+                        )?;
+                        let result = if call.function == "view.open" {
+                            state
+                                .publish_scene(&self.principal, &call.arguments, now_ms)
+                                .await
+                        } else {
+                            match to_syscall(&call.function, &call.arguments) {
+                                Ok(syscall) => Box::pin(state.call(
                                     &self.principal,
-                                    Operation::ReadProc(owner),
+                                    syscall,
+                                    &self.socket,
                                     now_ms,
-                                )?;
-                                Box::pin(state.call(&self.principal, syscall, &self.socket, now_ms))
-                                    .await
-                                    .and_then(|reply| {
-                                        serde_json::to_string(&reply).map_err(host_error)
-                                    })
+                                ))
+                                .await
+                                .and_then(|reply| {
+                                    serde_json::to_string(&reply).map_err(host_error)
+                                }),
+                                Err(error) => Err(error.into()),
                             }
-                            Err(error) => Err(error.into()),
                         };
                         results.push(match result {
                             Ok(json) if json.len() <= MAX_RESULT => Ok(json),

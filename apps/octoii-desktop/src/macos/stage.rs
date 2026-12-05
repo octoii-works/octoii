@@ -11,7 +11,10 @@ use std::{
 };
 
 use super::live_transcript::{self, HotRows, Selection as LiveSelection};
-use super::terminal::{FrameOutcome, TerminalMount, TerminalPresentation, TerminalSnapshot};
+use super::terminal::{
+    ControlAction, ControlState, FrameOutcome, TerminalMount, TerminalPresentation,
+    TerminalSnapshot,
+};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use octara::{
@@ -23,9 +26,11 @@ use octara_host_native::ShellFrames;
 use octoii_client::desktop_reader::DesktopReader;
 use octoii_client::ui_os::{
     AnchoredDraft, BlockPlacement, BlockTarget, DisplayChannel, DisplayCommand, DisplayCredential,
-    DisplayReply, DisplayRequest, DisplayResponse, PaneRef, RecordedFile, SessionId, TerminalFeed,
-    TerminalHistory, UiError, WorkbenchSnapshot, open_block, send_draft,
+    DisplayReply, DisplayRequest, DisplayResponse, PaneRef, RecordedFile, SessionId,
+    TerminalController, TerminalFeed, TerminalHistory, UiClientError, UiError, WorkbenchSnapshot,
+    open_block, send_draft,
 };
+use octoii_core::proc_kernel::TerminalKey;
 use octoii_ui::stage::DisplayMount;
 use tokio::{
     io::AsyncReadExt,
@@ -73,6 +78,10 @@ enum NativeEvent {
         history: Arc<[String]>,
         next_before: Option<u64>,
     },
+    TerminalControl {
+        id: u64,
+        state: ControlState,
+    },
     Command {
         command: DisplayCommand,
         reply: Reply,
@@ -101,14 +110,15 @@ enum UserAction {
 struct Worker {
     events: mpsc::Receiver<NativeEvent>,
     actions: mpsc::Sender<UserAction>,
-    transcript_session: watch::Sender<Option<SessionId>>,
+    transcript_sessions: watch::Sender<std::collections::BTreeSet<SessionId>>,
     live_selection: watch::Sender<LiveSelection>,
     terminal: watch::Sender<TerminalSelection>,
+    controls: mpsc::Sender<ControlRequest>,
     stop: watch::Sender<()>,
 }
 
 struct PendingCapture {
-    pane: PaneRef,
+    panes: Vec<PaneRef>,
     reply: Reply,
     expires: Instant,
 }
@@ -120,12 +130,29 @@ pub(super) struct StageHost {
     connected: bool,
     pending_capture: Option<PendingCapture>,
     terminal: TerminalMount,
+    control: Option<ControlHandle>,
+    next_control: u64,
 }
 
 #[derive(Clone, Default)]
 struct TerminalSelection {
     revision: u64,
     pane: Option<PaneRef>,
+    mount: Option<u64>,
+}
+
+struct ControlHandle {
+    id: u64,
+    mount: u64,
+    keys: mpsc::Sender<Vec<TerminalKey>>,
+    _stop: oneshot::Sender<()>,
+}
+
+struct ControlRequest {
+    id: u64,
+    pane: PaneRef,
+    keys: mpsc::Receiver<Vec<TerminalKey>>,
+    stop: oneshot::Receiver<()>,
 }
 
 impl StageHost {
@@ -142,6 +169,8 @@ impl StageHost {
             connected: false,
             pending_capture: None,
             terminal,
+            control: None,
+            next_control: 0,
         }
     }
 
@@ -152,10 +181,24 @@ impl StageHost {
     pub(super) fn tick(
         &mut self,
         app: &mut App,
-        window: WindowId,
+        window: Option<WindowId>,
         frames: &ShellFrames<'_>,
         inspect_actions: bool,
     ) -> Result<Option<Duration>, AppError> {
+        let Some(window) = window else {
+            self.control = None;
+            if let Some(worker) = &self.worker {
+                worker.terminal.send_if_modified(|current| {
+                    if current.pane.take().is_none() {
+                        return false;
+                    }
+                    current.mount = None;
+                    current.revision = current.revision.wrapping_add(1);
+                    true
+                });
+            }
+            return Ok(None);
+        };
         if let Some((directory, daemon)) = self.start.take() {
             match Worker::start(directory, daemon, app.runtime().module_dispatcher()) {
                 Ok(worker) => self.worker = Some(worker),
@@ -169,9 +212,6 @@ impl StageHost {
         {
             self.event(app, window, event)?;
         }
-        if inspect_actions {
-            self.user_actions(app, window)?;
-        }
         if let Some(worker) = &self.worker {
             let live = octoii_ui::workbench::selected_transcript(&self.display, app, window)?;
             worker.live_selection.send_if_modified(|current| {
@@ -184,28 +224,49 @@ impl StageHost {
                 true
             });
             let pane = octoii_ui::stage::active_terminal_pane(&self.display, app, window)?;
-            worker.terminal.send_if_modified(|current| {
+            let mount = pane
+                .as_ref()
+                .and_then(|pane| self.terminal.id(window, pane));
+            if worker.terminal.send_if_modified(|current| {
                 let identity = |pane: &PaneRef| (pane.block, pane.owner);
-                if current.pane.as_ref().map(identity) == pane.as_ref().map(identity) {
+                if current.pane.as_ref().map(identity) == pane.as_ref().map(identity)
+                    && current.mount == mount
+                {
                     return false;
                 }
                 current.revision = current.revision.wrapping_add(1);
                 current.pane = pane;
+                current.mount = mount;
+                true
+            }) && let Some(control) = self.control.take()
+            {
+                self.terminal
+                    .control_state(app, window, control.mount, ControlState::Observer)?;
+            }
+            let mut sessions = octoii_ui::stage::transcript_sessions(&self.display, app, window)?;
+            sessions.extend(octoii_ui::workbench::selected_session(
+                &self.display,
+                app,
+                window,
+            )?);
+            worker.transcript_sessions.send_if_modified(|current| {
+                if *current == sessions {
+                    return false;
+                }
+                *current = sessions;
                 true
             });
-            let session = octoii_ui::workbench::selected_session(&self.display, app, window)?;
-            worker.transcript_session.send_if_modified(|current| {
-                let changed = *current != session;
-                *current = session;
-                changed
-            });
+        }
+        if inspect_actions {
+            self.user_actions(app, window)?;
+            self.terminal_actions(app, window)?;
         }
         if let Some(pending) = self.pending_capture.take() {
             if pending.reply.is_closed() {
                 return Ok(None);
             }
             let stamp = frames.presented(window).map(|frame| frame.stamp);
-            match capture::freeze(&self.display, app, window, stamp, &pending.pane) {
+            match capture::freeze(&self.display, app, window, stamp, &pending.panes) {
                 Ok(Some(frame)) => {
                     let _ = pending
                         .reply
@@ -228,6 +289,73 @@ impl StageHost {
             }
         }
         Ok(self.pending_capture.is_some().then_some(PRESENT_POLL))
+    }
+
+    fn terminal_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        let selection = worker.terminal.borrow().clone();
+        let (Some(pane), Some(mount)) = (selection.pane, selection.mount) else {
+            return Ok(());
+        };
+        match self.terminal.take_control_action(app, window, mount)? {
+            Some(ControlAction::Acquire) => {
+                self.control = None;
+                self.next_control = self.next_control.wrapping_add(1);
+                let id = self.next_control;
+                let (keys, keys_rx) = mpsc::channel(32);
+                let (stop, stopped) = oneshot::channel();
+                if self.connected
+                    && worker
+                        .controls
+                        .try_send(ControlRequest {
+                            id,
+                            pane,
+                            keys: keys_rx,
+                            stop: stopped,
+                        })
+                        .is_ok()
+                {
+                    self.control = Some(ControlHandle {
+                        id,
+                        mount,
+                        keys,
+                        _stop: stop,
+                    });
+                } else {
+                    self.terminal.control_state(
+                        app,
+                        window,
+                        mount,
+                        ControlState::Failed(UiError::DisplayUnavailable.to_string()),
+                    )?;
+                }
+            }
+            Some(ControlAction::Stop) => self.control = None,
+            Some(ControlAction::Input(keys)) => {
+                if let Some(control) = &self.control
+                    && control.mount == mount
+                    && let Err(error) = control.keys.try_send(keys)
+                {
+                    self.control = None;
+                    let message = match error {
+                        mpsc::error::TrySendError::Full(_) => "Terminal input queue is full".into(),
+                        mpsc::error::TrySendError::Closed(_) => {
+                            UiError::TerminalControlLost.to_string()
+                        }
+                    };
+                    self.terminal.control_state(
+                        app,
+                        window,
+                        mount,
+                        ControlState::Failed(message),
+                    )?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     fn user_actions(&self, app: &mut App, window: WindowId) -> Result<(), AppError> {
@@ -290,6 +418,14 @@ impl StageHost {
             NativeEvent::Online => self.connected = true,
             NativeEvent::Offline => {
                 self.connected = false;
+                if let Some(control) = self.control.take() {
+                    self.terminal.control_state(
+                        app,
+                        window,
+                        control.mount,
+                        ControlState::Failed(UiError::DisplayUnavailable.to_string()),
+                    )?;
+                }
                 self.pending_capture = None;
                 let error = UiError::DisplayUnavailable.to_string();
                 octoii_ui::stage::complete_submission(
@@ -315,11 +451,10 @@ impl StageHost {
                 before,
                 history,
             } => {
-                if self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.terminal.borrow().revision == revision)
-                {
+                if self.worker.as_ref().is_some_and(|worker| {
+                    let current = worker.terminal.borrow();
+                    current.revision == revision && current.mount == self.terminal.id(window, &pane)
+                }) {
                     self.terminal
                         .earlier_page(app, window, &pane, before, history)?;
                 }
@@ -331,13 +466,33 @@ impl StageHost {
                 history,
                 next_before,
             } => {
-                if self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.terminal.borrow().revision == revision)
-                {
+                if self.worker.as_ref().is_some_and(|worker| {
+                    let current = worker.terminal.borrow();
+                    current.revision == revision && current.mount == self.terminal.id(window, &pane)
+                }) {
+                    if snapshot == TerminalSnapshot::NeedsRejoin
+                        && let Some(control) = self.control.take()
+                    {
+                        self.terminal.control_state(
+                            app,
+                            window,
+                            control.mount,
+                            ControlState::Failed(UiError::TerminalControlLost.to_string()),
+                        )?;
+                    }
                     self.terminal
                         .update(app, window, &pane, snapshot, history, next_before)?;
+                }
+            }
+            NativeEvent::TerminalControl { id, state } => {
+                if let Some(control) = &self.control
+                    && control.id == id
+                {
+                    self.terminal
+                        .control_state(app, window, control.mount, state.clone())?;
+                    if state != ControlState::Active {
+                        self.control = None;
+                    }
                 }
             }
             NativeEvent::Command { command, reply } => {
@@ -345,9 +500,9 @@ impl StageHost {
                     return Ok(());
                 }
                 match command {
-                    DisplayCommand::Capture { pane } => {
+                    DisplayCommand::Capture { panes } => {
                         self.pending_capture = Some(PendingCapture {
-                            pane,
+                            panes,
                             reply,
                             expires: Instant::now() + WAIT_FOR_PRESENT,
                         });
@@ -381,9 +536,10 @@ impl Worker {
         let (events, receive) = mpsc::channel(QUEUE);
         let (actions, submit) = mpsc::channel(2);
         let (stop, stopped) = watch::channel(());
-        let (transcript_session, selection) = watch::channel(None);
+        let (transcript_sessions, selection) = watch::channel(Default::default());
         let (live_selection, transcript) = watch::channel(None);
         let (terminal, terminal_selection) = watch::channel(TerminalSelection::default());
+        let (controls, control_requests) = mpsc::channel(2);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -398,7 +554,10 @@ impl Worker {
                     Selections {
                         session: selection,
                         transcript,
-                        terminal: terminal_selection,
+                        terminal: TerminalSession {
+                            selection: terminal_selection,
+                            controls: control_requests,
+                        },
                     },
                     stopped,
                 ));
@@ -406,9 +565,10 @@ impl Worker {
         Ok(Self {
             events: receive,
             actions,
-            transcript_session,
+            transcript_sessions,
             live_selection,
             terminal,
+            controls,
             stop,
         })
     }
@@ -458,9 +618,14 @@ async fn run(
 }
 
 struct Selections {
-    session: watch::Receiver<Option<SessionId>>,
+    session: watch::Receiver<std::collections::BTreeSet<SessionId>>,
     transcript: watch::Receiver<LiveSelection>,
-    terminal: watch::Receiver<TerminalSelection>,
+    terminal: TerminalSession,
+}
+
+struct TerminalSession {
+    selection: watch::Receiver<TerminalSelection>,
+    controls: mpsc::Receiver<ControlRequest>,
 }
 
 struct LiveSession {
@@ -472,7 +637,7 @@ async fn read_volumes(
     directory: &Path,
     daemon: &Path,
     sender: &WakeSender,
-    mut selection: watch::Receiver<Option<SessionId>>,
+    mut selection: watch::Receiver<std::collections::BTreeSet<SessionId>>,
     mut hot: watch::Receiver<Option<HotRows>>,
 ) -> Result<(), UiError> {
     let mut tick = tokio::time::interval(VOLUME_REFRESH);
@@ -487,7 +652,7 @@ async fn read_volumes(
             changed = hot.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; false },
         };
         if refresh {
-            let transcript_session = *selection.borrow_and_update();
+            let transcript_sessions = selection.borrow_and_update().clone();
             baseline = async {
                 if reader.is_none() {
                     reader = Some(DesktopReader::open_locked(directory, daemon)?);
@@ -498,7 +663,7 @@ async fn read_volumes(
                 reader
                     .as_ref()
                     .expect("initialized reader")
-                    .workbench_with_transcripts(now, transcript_session)
+                    .workbench_with_transcripts(now, &transcript_sessions)
                     .await
             }
             .await
@@ -523,7 +688,7 @@ async fn run_display(
     daemon: &Path,
     sender: &WakeSender,
     mut actions: mpsc::Receiver<UserAction>,
-    mut terminal: watch::Receiver<TerminalSelection>,
+    mut terminal: TerminalSession,
     mut live: LiveSession,
     mut stop: watch::Receiver<()>,
 ) {
@@ -540,11 +705,13 @@ async fn run_display(
                 _ = stop.changed() => return,
                 _ = serve(channel, sender) => {},
                 _ = submit(directory, &credential, sender, &mut actions) => {},
-                _ = observe_terminal(directory, &credential, sender, &mut terminal) => {},
+                _ = observe_terminal(directory, &credential, sender, &mut terminal.selection) => {},
+                _ = control_terminal(directory, &credential, sender, &mut terminal.controls) => {},
                 _ = live_transcript::follow(directory, &credential, &mut live.selection, &live.publish) => {},
             }
             live.publish.send_replace(None);
             while actions.try_recv().is_ok() {}
+            while terminal.controls.try_recv().is_ok() {}
             if sender.send(NativeEvent::Offline).await.is_err() {
                 return;
             }
@@ -554,6 +721,54 @@ async fn run_display(
             _ = tokio::time::sleep(RECONNECT_DELAY) => {},
         }
     }
+}
+
+async fn control_terminal(
+    directory: &Path,
+    credential: &DisplayCredential,
+    sender: &WakeSender,
+    requests: &mut mpsc::Receiver<ControlRequest>,
+) -> Result<(), UiError> {
+    while let Some(ControlRequest {
+        id,
+        pane,
+        mut keys,
+        mut stop,
+    }) = requests.recv().await
+    {
+        let result = tokio::select! {
+            biased;
+            _ = &mut stop => continue,
+            result = async {
+                let mut controller = TerminalController::open(directory, credential, pane).await?;
+                sender.send(NativeEvent::TerminalControl { id, state: ControlState::Active })
+                    .await
+                    .map_err(|_| UiClientError::Remote(Box::new(UiError::DisplayUnavailable)))?;
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = controller.closed() => {
+                            result?;
+                            return Err(UiClientError::Remote(Box::new(UiError::TerminalControlLost)));
+                        }
+                        batch = keys.recv() => {
+                            let Some(batch) = batch else { return Ok(()); };
+                            controller.send_keys(batch).await?;
+                        }
+                    }
+                }
+            } => result,
+        };
+        if let Err(error) = result {
+            sender
+                .send(NativeEvent::TerminalControl {
+                    id,
+                    state: ControlState::Failed(error.to_string()),
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn observe_terminal(
@@ -619,24 +834,31 @@ async fn terminal_frames(
     render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
     loop {
-        tokio::select! {
-            _ = render.tick() => {
-                if dirty {
-                    let local = terminal.scrollback(u64::MAX, 128).into_iter()
-                        .flat_map(|page| page.lines).map(|line| line.text);
-                    let history: Arc<[_]> = history.iter().cloned().chain(local).collect();
-                    sender.send(NativeEvent::Terminal { revision, pane: pane.clone(), snapshot: terminal.snapshot(), history, next_before }).await?;
-                    dirty = false;
+        let frame = feed.next();
+        tokio::pin!(frame);
+        // Keep the in-progress socket read across paint ticks. A frame can
+        // arrive in multiple chunks.
+        let frame = loop {
+            tokio::select! {
+                _ = render.tick() => {
+                    if dirty {
+                        let local = terminal.scrollback(u64::MAX, 128).into_iter()
+                            .flat_map(|page| page.lines).map(|line| line.text);
+                        let history: Arc<[_]> = history.iter().cloned().chain(local).collect();
+                        sender.send(NativeEvent::Terminal { revision, pane: pane.clone(), snapshot: terminal.snapshot(), history, next_before }).await?;
+                        dirty = false;
+                    }
                 }
+                frame = &mut frame => break frame,
             }
-            frame = feed.next() => {
-                let Some(frame) = frame.map_err(|_| UiError::DisplayUnavailable)? else { return Ok(()); };
-                match terminal.apply(&fence, &frame) {
-                    FrameOutcome::Applied => dirty = true,
-                    FrameOutcome::Stale => {},
-                    FrameOutcome::NeedsRejoin => return Ok(()),
-                }
-            }
+        };
+        let Some(frame) = frame.map_err(|_| UiError::DisplayUnavailable)? else {
+            return Ok(());
+        };
+        match terminal.apply(&fence, &frame) {
+            FrameOutcome::Applied => dirty = true,
+            FrameOutcome::Stale => {}
+            FrameOutcome::NeedsRejoin => return Ok(()),
         }
     }
 }

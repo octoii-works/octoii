@@ -112,7 +112,9 @@ impl Runtime {
                     .map_err(ui_error)?
                     .ok_or(UiError::UnknownBlock)
             }
-            BlockTarget::Browser(_) | BlockTarget::Scene(_) => Err(UiError::UnknownBlock),
+            BlockTarget::Scene(id) => state.read_scene(principal, session, &id, self.now()).await,
+            // Browser requires a Session-bound handle from a controlled preview provider.
+            BlockTarget::Browser(_) => Err(UiError::UnknownBlock),
         }
     }
 
@@ -167,6 +169,34 @@ impl Runtime {
             return Err(UiError::PaneChanged);
         }
         Ok(attached)
+    }
+
+    pub(in crate::proc_os) async fn control_pane(&self, pane: &PaneRef) -> Result<Attached> {
+        let principal = CallerPrincipal::human_root();
+        {
+            let state = self.state.lock().await;
+            let proc = state.kernel.proc(pane.owner)?;
+            let kind = BlockKind::Terminal(proc.id);
+            if !matches!(proc.driver, DriverKind::Pty { .. })
+                || pane.kind != kind
+                || pane.block != BlockRef::for_kind(proc.session_id, &kind)
+                || pane.recorded.is_some()
+            {
+                return Err(UiError::PaneChanged);
+            }
+        }
+        self.attach_resolved(
+            principal.clone(),
+            ViewerRole::Controller,
+            |state, authorize| {
+                state
+                    .kernel
+                    .authorize(&principal, authorize(pane.owner), self.now())?;
+                Ok(pane.owner)
+            },
+        )
+        .await
+        .map_err(ui_error)
     }
 
     pub(in crate::proc_os) async fn send_anchored_draft(&self, draft: AnchoredDraft) -> Result<()> {
@@ -256,6 +286,7 @@ impl Runtime {
         &self,
         principal: &CallerPrincipal,
         pane: &PaneRef,
+        include_terminal: bool,
     ) -> Result<Option<WorkspaceRegistration>> {
         let session = pane.block.session_id;
         let state = self.state.lock().await;
@@ -265,11 +296,27 @@ impl Runtime {
         state
             .kernel
             .authorize(principal, Operation::UiShot(session), self.now())?;
-        if !matches!(
-            pane.kind,
-            BlockKind::Artifact(_) | BlockKind::Diff(_) | BlockKind::File(_)
-        ) {
-            return Err(UiError::CaptureUnavailable);
+        state
+            .kernel
+            .authorize(principal, Operation::ReadSession(session), self.now())?;
+        match pane.kind {
+            BlockKind::Artifact(_)
+            | BlockKind::Diff(_)
+            | BlockKind::File(_)
+            | BlockKind::Scene(_) => {}
+            BlockKind::Transcript(_) => {
+                state
+                    .kernel
+                    .authorize(principal, Operation::ReadProc(pane.owner), self.now())?;
+            }
+            BlockKind::Terminal(_) if include_terminal => {
+                state.kernel.authorize(
+                    principal,
+                    Operation::CaptureTerminal(session, pane.owner),
+                    self.now(),
+                )?;
+            }
+            _ => return Err(UiError::CaptureUnavailable),
         }
         let proc = state.kernel.proc(pane.owner)?;
         if proc.session_id != session {

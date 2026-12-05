@@ -20,8 +20,11 @@ octara-render = "0.4.0"
 png = "0.18"
 octoii-client.workspace = true
 octoii-core.workspace = true
+octoii-script.workspace = true
 octoii-term.workspace = true
 octoii-ui.workspace = true
+libc = "0.2"
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }

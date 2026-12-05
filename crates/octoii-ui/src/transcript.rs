@@ -268,7 +268,7 @@ impl TranscriptView {
         });
         let status = b.memo(move |r| {
             r.with(self.snapshot, |snapshot| {
-                if snapshot.transcript_session != Some(target.session()) {
+                if !snapshot.transcript_sessions.contains(&target.session()) {
                     return "Loading transcript…";
                 }
                 match tail(snapshot, target) {
@@ -670,7 +670,7 @@ fn record(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&ProcRecord> {
 }
 
 fn tail(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&Arc<ProcTranscript>> {
-    if snapshot.transcript_session != Some(target.session()) {
+    if !snapshot.transcript_sessions.contains(&target.session()) {
         return None;
     }
     snapshot.transcripts.get(&target.instance)

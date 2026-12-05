@@ -1,17 +1,18 @@
-//! Read-only presentation of an authorized terminal observer stream.
+//! Native presentation and input for an authorized Stage terminal.
 
-use std::{error::Error, fmt, sync::Arc};
+use std::{cell::Cell, error::Error, fmt, rc::Rc, sync::Arc};
 
 use octara::prelude::{
-    Align, BuildCx, Canvas, Color as UiColor, ColorToken, Distribute, El, Family, LineHeight,
-    Overflow, Rect, Signal, Styled, canvas, keyed, text, vstack,
+    Align, BuildCx, Canvas, ClipboardItem, Color as UiColor, ColorToken, Distribute, El, Family,
+    Key, KeyEvent, LineHeight, Modifiers, Overflow, Rect, Signal, Styled, WriteCx, bind, canvas,
+    hstack, keyed, text, vstack,
 };
-use octoii_core::proc_kernel::{TerminalAttachment, TerminalFrame};
+use octoii_core::proc_kernel::{TerminalAttachment, TerminalFrame, TerminalKey};
 use octoii_term::{
     PtySize,
     vt::{
-        Color, CursorStyle, DisplayMetrics, ScreenCell, ScreenCursor, ScrollbackPage, Vt,
-        VtBackendError, VtBackendKind, VtRenderRow, VtRenderUpdate,
+        Color, CursorStyle, DisplayMetrics, InputModes, ScreenCell, ScreenCursor, ScrollbackPage,
+        Vt, VtBackendError, VtBackendKind, VtRenderRow, VtRenderUpdate,
     },
 };
 
@@ -211,6 +212,7 @@ pub(super) struct TerminalScreen {
     rows: Arc<[Arc<VtRenderRow>]>,
     cursor: ScreenCursor,
     metrics: DisplayMetrics,
+    input_modes: InputModes,
 }
 
 impl TerminalScreen {
@@ -220,6 +222,7 @@ impl TerminalScreen {
             rows: update.rows.into_iter().map(Arc::new).collect(),
             cursor: update.cursor,
             metrics: update.display_metrics,
+            input_modes: update.input_modes,
         }
     }
 
@@ -236,6 +239,7 @@ impl TerminalScreen {
         }
         self.cursor = update.cursor;
         self.metrics = update.display_metrics;
+        self.input_modes = update.input_modes;
     }
 
     fn cell_rect(&self, row: u16, col: usize, columns: usize) -> Rect {
@@ -635,18 +639,170 @@ mod tests {
             matches!(canvas.ops().last(), Some(CanvasOp::Path { fill, .. }) if *fill == ui_color(screen.metrics.cursor).into())
         );
     }
+
+    #[test]
+    fn input_requires_explicit_control_and_focused_terminal() {
+        use octara::Input;
+        use octara::model::input::{HostReply, InteractionEvent, PasteEvent};
+        use octara::prelude::{A11yAction, AppDefinition, WindowDefinition, WindowOptions};
+        use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
+
+        let pane: octoii_client::ui_os::PaneRef = serde_json::from_value(serde_json::json!({
+            "block": {"session_id": vec![1; 16], "id": vec![2; 16]},
+            "kind": {"terminal": vec![1; 16]},
+            "owner": {"proc_id": vec![1; 16], "instance_gen": 1},
+            "source_cursor": {"volume": vec![1; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![0; 32]},
+            "recorded": null,
+        })).unwrap();
+        let mount = TerminalMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(
+                AppDefinition::new().window(WindowDefinition::new(WindowOptions::default(), {
+                    let (mount, pane) = (mount.clone(), pane.clone());
+                    move |b| {
+                        vstack()
+                            .child(octara_kit::button("Outside").test_id("outside"))
+                            .child(mount.mount(b, &pane))
+                    }
+                })),
+            )
+            .unwrap()[0];
+        let id = mount.id(window, &pane).unwrap();
+        let presentation =
+            TerminalPresentation::start(&attachment(b"\x1b[?1h\x1b[?2004hready".to_vec(), 0))
+                .unwrap();
+        mount
+            .update(
+                driver.app_mut(),
+                window,
+                &pane,
+                presentation.snapshot(),
+                Arc::from([]),
+                None,
+            )
+            .unwrap();
+        let focus = |driver: &mut HeadlessDriver, id| {
+            driver
+                .app_mut()
+                .update_window(window, |w| w.focus(id))
+                .unwrap();
+        };
+        let key = |driver: &mut HeadlessDriver, key| {
+            driver
+                .dispatch(
+                    window,
+                    Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                        key,
+                        Modifiers::empty(),
+                    ))),
+                )
+                .unwrap()
+        };
+        let paste = |driver: &mut HeadlessDriver| {
+            driver
+                .dispatch(
+                    window,
+                    Input::Host(HostReply::Paste(PasteEvent {
+                        items: vec![ClipboardItem::Text("α\nβ".into())],
+                    })),
+                )
+                .unwrap()
+        };
+        let press = |driver: &mut HeadlessDriver, id| {
+            let tree = driver.app().runtime().window(window).unwrap().tree();
+            let target = tree.guard(tree.test_ids(id)[0]);
+            assert!(
+                driver
+                    .execute(AgentRequest::new(
+                        Some(window),
+                        AgentCommand::Act {
+                            target,
+                            action: AgentAction::Accessibility {
+                                action: A11yAction::Press
+                            },
+                        },
+                    ))
+                    .ok
+            );
+        };
+        let take = |driver: &mut HeadlessDriver| {
+            mount
+                .take_control_action(driver.app_mut(), window, id)
+                .unwrap()
+        };
+
+        focus(&mut driver, "native-terminal-input");
+        assert!(!key(&mut driver, Key::Char('x')).handled);
+        assert!(take(&mut driver).is_none());
+        focus(&mut driver, "outside");
+        press(&mut driver, "terminal-take-control");
+        assert!(matches!(take(&mut driver), Some(ControlAction::Acquire)));
+        assert!(!key(&mut driver, Key::Char('x')).handled);
+        mount
+            .control_state(driver.app_mut(), window, id, ControlState::Active)
+            .unwrap();
+        assert!(key(&mut driver, Key::Up).handled);
+        assert!(matches!(take(&mut driver), Some(ControlAction::Input(keys))
+            if keys == vec![TerminalKey::Bytes(b"\x1bOA".to_vec())]));
+        assert!(paste(&mut driver).handled);
+        assert!(matches!(take(&mut driver), Some(ControlAction::Input(keys))
+            if keys == vec![TerminalKey::Bytes("\x1b[200~α\rβ\x1b[201~".as_bytes().to_vec())]));
+        focus(&mut driver, "outside");
+        assert!(!key(&mut driver, Key::Char('x')).handled);
+        assert!(!paste(&mut driver).handled);
+        assert!(take(&mut driver).is_none());
+        press(&mut driver, "terminal-stop-control");
+        assert!(matches!(take(&mut driver), Some(ControlAction::Stop)));
+        focus(&mut driver, "native-terminal-input");
+        assert!(!key(&mut driver, Key::Char('x')).handled);
+        assert!(take(&mut driver).is_none());
+    }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct TerminalMount(std::rc::Rc<std::cell::Cell<Option<Mounted>>>);
+pub(super) struct TerminalMount {
+    mounted: Rc<Cell<Option<Mounted>>>,
+    next_id: Rc<Cell<u64>>,
+}
 
 #[derive(Clone, Copy)]
 struct Mounted {
+    id: u64,
     window: octara::runtime::WindowId,
     block: octoii_core::proc_kernel::BlockRef,
     owner: octoii_core::proc_kernel::ProcInstance,
     frame: Signal<Presented>,
     earlier: Signal<Option<u64>>,
+    control: Signal<ControlState>,
+    action: Signal<Option<ControlAction>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum ControlState {
+    #[default]
+    Observer,
+    Connecting,
+    Active,
+    Failed(String),
+}
+
+impl fmt::Display for ControlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Observer => f.write_str("Read only"),
+            Self::Connecting => f.write_str("Requesting terminal control…"),
+            Self::Active => f.write_str("Controlling terminal"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ControlAction {
+    Acquire,
+    Stop,
+    Input(Vec<TerminalKey>),
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -658,6 +814,175 @@ struct Presented {
     backfill: Vec<String>,
 }
 
+impl Mounted {
+    fn controls(self) -> octara::View {
+        keyed(
+            move |r| r.get(self.control),
+            move |_, state| {
+                let controlling = matches!(state, ControlState::Active | ControlState::Connecting);
+                let (label, id) = if controlling {
+                    ("Stop controlling", "terminal-stop-control")
+                } else {
+                    ("Take control", "terminal-take-control")
+                };
+                hstack()
+                    .align(Align::Center)
+                    .spacing(8)
+                    .child(
+                        octara_kit::button(label)
+                            .control_size(octara_kit::ControlSize::Small)
+                            .disabled(bind(move |r| {
+                                !controlling
+                                    && r.with(self.frame, |frame| {
+                                        !matches!(frame.snapshot, Some(TerminalSnapshot::Live(_)))
+                                    })
+                            }))
+                            .test_id(id)
+                            .on_tap(move |w| {
+                                if controlling {
+                                    w.set(self.control, ControlState::Observer);
+                                    w.set(self.action, Some(ControlAction::Stop));
+                                } else if w.with(self.frame, |frame| {
+                                    matches!(frame.snapshot, Some(TerminalSnapshot::Live(_)))
+                                }) {
+                                    w.set(self.control, ControlState::Connecting);
+                                    w.set(self.action, Some(ControlAction::Acquire));
+                                    w.focus("native-terminal-input");
+                                }
+                            }),
+                    )
+                    .child(text(state.to_string()).foreground(ColorToken::LabelSecondary))
+            },
+        )
+    }
+
+    fn input(
+        self,
+        w: &mut WriteCx<'_>,
+        key: impl FnOnce(InputModes) -> Option<TerminalKey>,
+    ) -> bool {
+        if w.get(self.control) != ControlState::Active {
+            return false;
+        }
+        let key = w.with(self.frame, |frame| match frame.snapshot.as_ref() {
+            Some(TerminalSnapshot::Live(screen)) => key(screen.input_modes),
+            _ => None,
+        });
+        let Some(key) = key else {
+            return false;
+        };
+        let mut keys = match w.get(self.action) {
+            Some(ControlAction::Input(keys)) => keys,
+            None => Vec::new(),
+            _ => return true,
+        };
+        keys.push(key);
+        w.set(self.action, Some(ControlAction::Input(keys)));
+        true
+    }
+}
+
+fn terminal_key(event: &KeyEvent, modes: InputModes) -> Option<TerminalKey> {
+    let modifiers = event.modifiers;
+    if modifiers.contains(Modifiers::META) {
+        return None;
+    }
+    let shift = modifiers.contains(Modifiers::SHIFT);
+    let alt = modifiers.contains(Modifiers::ALT);
+    let ctrl = modifiers.contains(Modifiers::CTRL);
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let sequence = match event.key {
+        Key::Enter if !alt => return Some(TerminalKey::Enter),
+        Key::Escape if !alt => return Some(TerminalKey::Escape),
+        Key::Backspace if !alt && !ctrl => return Some(TerminalKey::Backspace),
+        Key::Enter => "\x1b\r".into(),
+        Key::Escape => "\x1b\x1b".into(),
+        Key::Backspace if alt && ctrl => "\x1b\x08".into(),
+        Key::Backspace if ctrl => "\x08".into(),
+        Key::Backspace => "\x1b\x7f".into(),
+        Key::Tab if shift => "\x1b[Z".into(),
+        Key::Tab if alt => "\x1b\t".into(),
+        Key::Tab => "\t".into(),
+        Key::Char(_) | Key::Space if ctrl => {
+            let character = match event.key {
+                Key::Char(character) => character,
+                _ => ' ',
+            };
+            let control = match character.to_ascii_uppercase() {
+                ' ' => 0,
+                '?' => 127,
+                c @ '@'..='_' => c as u8 & 0x1f,
+                _ => return None,
+            };
+            if alt {
+                format!("\x1b{}", char::from(control))
+            } else {
+                char::from(control).to_string()
+            }
+        }
+        Key::Char(character) if !character.is_control() => character.to_string(),
+        Key::Space => " ".into(),
+        key => {
+            let cursor = match key {
+                Key::Up => 'A',
+                Key::Down => 'B',
+                Key::Right => 'C',
+                Key::Left => 'D',
+                Key::Home => 'H',
+                Key::End => 'F',
+                Key::F(number @ 1..=4) => char::from(b'P' + number - 1),
+                _ => {
+                    let code = match key {
+                        Key::Delete => 3,
+                        Key::PageUp => 5,
+                        Key::PageDown => 6,
+                        Key::F(number @ 5..=12) => {
+                            [15, 17, 18, 19, 20, 21, 23, 24][usize::from(number - 5)]
+                        }
+                        _ => return None,
+                    };
+                    return Some(TerminalKey::Bytes(if modifier == 1 {
+                        format!("\x1b[{code}~").into_bytes()
+                    } else {
+                        format!("\x1b[{code};{modifier}~").into_bytes()
+                    }));
+                }
+            };
+            if modifier != 1 {
+                format!("\x1b[1;{modifier}{cursor}")
+            } else if modes.application_cursor || matches!(key, Key::F(_)) {
+                format!("\x1bO{cursor}")
+            } else {
+                format!("\x1b[{cursor}")
+            }
+        }
+    };
+    Some(TerminalKey::Bytes(sequence.into_bytes()))
+}
+
+fn paste_key(text: &str, modes: InputModes) -> Option<TerminalKey> {
+    let text: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|&character| !character.is_control() || matches!(character, '\t' | '\n' | '\r'))
+        .map(|character| {
+            if matches!(character, '\r' | '\n') {
+                '\r'
+            } else {
+                character
+            }
+        })
+        .collect();
+    if text.is_empty() {
+        return None;
+    }
+    Some(TerminalKey::Bytes(if modes.bracketed_paste {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.into_bytes()
+    }))
+}
+
 impl std::fmt::Display for Presented {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.revision)
@@ -666,23 +991,28 @@ impl std::fmt::Display for Presented {
 
 impl TerminalMount {
     pub(super) fn mount(&self, b: &mut BuildCx<'_>, pane: &octoii_client::ui_os::PaneRef) -> El {
+        let id = self.next_id.get().wrapping_add(1);
+        self.next_id.set(id);
         let mounted = Mounted {
+            id,
             window: b.window(),
             block: pane.block,
             owner: pane.owner,
             frame: b.signal(Presented::default()),
             earlier: b.signal(None),
+            control: b.signal(ControlState::Observer),
+            action: b.signal(None),
         };
-        self.0.set(Some(mounted));
+        self.mounted.set(Some(mounted));
         b.on_cleanup({
             let mount = self.clone();
             move |_| {
                 if mount
-                    .0
+                    .mounted
                     .get()
                     .is_some_and(|current| current.frame == mounted.frame)
                 {
-                    mount.0.set(None);
+                    mount.mounted.set(None);
                 }
             }
         });
@@ -692,13 +1022,14 @@ impl TerminalMount {
             .basis(0)
             .min_height(0)
             .min_width(0)
+            .child(mounted.controls())
             .child(keyed(
                 move |r| r.get(mounted.frame),
                 move |_, view| {
                     view.snapshot.as_ref().map_or_else(
                         || vstack().child(text("Connecting to terminal…")),
-                        |snapshot| {
-                            let mut panel = vstack().grow(1.).basis(0).min_height(0.).min_width(0.);
+                        |_| {
+                            let mut panel = vstack().min_height(0.).min_width(0.);
                             if let Some(before) = view.next_before {
                                 panel = panel.child(
                                     octara_kit::button("Earlier output")
@@ -723,11 +1054,93 @@ impl TerminalMount {
                                         .child(text(history).font_family(Family::Mono)),
                                 );
                             }
-                            panel.child(snapshot.view())
+                            panel
                         },
                     )
                 },
             ))
+            .child(
+                vstack()
+                    .test_id("native-terminal-input")
+                    .label("Terminal input")
+                    .focusable()
+                    .grow(1.)
+                    .basis(0)
+                    .min_height(0)
+                    .min_width(0)
+                    .on_key(move |w, event| mounted.input(w, |modes| terminal_key(event, modes)))
+                    .on_paste(move |w, event| {
+                        let text = event.items.iter().find_map(|item| match item {
+                            ClipboardItem::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        });
+                        mounted.input(w, |modes| paste_key(text?, modes))
+                    })
+                    .child(keyed(
+                        move |r| r.get(mounted.frame),
+                        |_, view| {
+                            view.snapshot
+                                .as_ref()
+                                .map_or_else(vstack, TerminalSnapshot::view)
+                        },
+                    )),
+            )
+    }
+
+    pub(super) fn id(
+        &self,
+        window: octara::runtime::WindowId,
+        pane: &octoii_client::ui_os::PaneRef,
+    ) -> Option<u64> {
+        self.mounted
+            .get()
+            .filter(|mounted| {
+                mounted.window == window
+                    && mounted.block == pane.block
+                    && mounted.owner == pane.owner
+            })
+            .map(|mounted| mounted.id)
+    }
+
+    pub(super) fn take_control_action(
+        &self,
+        app: &mut octara::App,
+        window: octara::runtime::WindowId,
+        id: u64,
+    ) -> Result<Option<ControlAction>, octara::AppError> {
+        let Some(mounted) = self
+            .mounted
+            .get()
+            .filter(|mounted| mounted.window == window && mounted.id == id)
+        else {
+            return Ok(None);
+        };
+        app.update_window(window, |w| {
+            let action = w.get(mounted.action);
+            if action.is_some() {
+                w.set(mounted.action, None);
+            }
+            action
+        })
+    }
+
+    pub(super) fn control_state(
+        &self,
+        app: &mut octara::App,
+        window: octara::runtime::WindowId,
+        id: u64,
+        state: ControlState,
+    ) -> Result<(), octara::AppError> {
+        let Some(mounted) = self
+            .mounted
+            .get()
+            .filter(|mounted| mounted.window == window && mounted.id == id)
+        else {
+            return Ok(());
+        };
+        app.update_window(window, |w| {
+            w.set_if_changed(mounted.control, state);
+        })
     }
 
     pub(super) fn take_earlier(
@@ -736,7 +1149,7 @@ impl TerminalMount {
         window: octara::runtime::WindowId,
         pane: &octoii_client::ui_os::PaneRef,
     ) -> Result<Option<u64>, octara::AppError> {
-        let Some(mounted) = self.0.get().filter(|mounted| {
+        let Some(mounted) = self.mounted.get().filter(|mounted| {
             mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
         }) else {
             return Ok(None);
@@ -758,7 +1171,7 @@ impl TerminalMount {
         before: u64,
         mut page: octoii_client::ui_os::TerminalHistory,
     ) -> Result<(), octara::AppError> {
-        let Some(mounted) = self.0.get().filter(|mounted| {
+        let Some(mounted) = self.mounted.get().filter(|mounted| {
             mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
         }) else {
             return Ok(());
@@ -786,7 +1199,7 @@ impl TerminalMount {
         history: Arc<[String]>,
         next_before: Option<u64>,
     ) -> Result<(), octara::AppError> {
-        let Some(mounted) = self.0.get().filter(|mounted| {
+        let Some(mounted) = self.mounted.get().filter(|mounted| {
             mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
         }) else {
             return Ok(());

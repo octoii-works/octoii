@@ -1,6 +1,8 @@
 //! Octoii's native Session and Proc workbench and display Stage.
 
 #[cfg(unix)]
+mod display_scene;
+#[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
 mod transcript;

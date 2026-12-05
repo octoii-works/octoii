@@ -29,6 +29,7 @@ use super::files;
 use hub_endpoints::HubEndpoints;
 
 mod approvals;
+mod display_scenes;
 
 type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
 

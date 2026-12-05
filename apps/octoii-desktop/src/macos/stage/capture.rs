@@ -1,4 +1,4 @@
-//! Capture a controlled Artifact's painted subtree from a single presented frame.
+//! Recompose authorized Stage Block draws from one sampled frame.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -28,7 +28,7 @@ const MAX_PIXELS: f32 = 8_000_000.0;
 const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Frame {
-    pane: PaneRef,
+    panes: Vec<PaneRef>,
     frame: RamFrame,
     assets: FrameAssets,
 }
@@ -61,7 +61,7 @@ impl Frame {
             ));
         }
         Ok(DisplayReply::Capture {
-            pane: self.pane,
+            panes: self.panes,
             width,
             height,
             png,
@@ -74,16 +74,17 @@ pub(super) fn freeze(
     app: &mut App,
     window: WindowId,
     stamp: Option<FrameStamp>,
-    pane: &PaneRef,
+    panes: &[PaneRef],
 ) -> Result<Option<Frame>, UiError> {
     if octoii_ui::workbench::security_active(display, app, window).map_err(unavailable)? {
         return Err(capture_unavailable("security surface is active"));
     }
-    let node = octoii_ui::stage::capture_pane(display, app, window, pane).inspect_err(|error| {
-        if matches!(error, UiError::CaptureUnavailable) {
-            trace("controlled pane is not available in the window tree");
-        }
-    })?;
+    let roots = panes
+        .iter()
+        .map(|pane| {
+            octoii_ui::stage::capture_pane(display, app, window, pane).map(|node| (pane, node))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let now = app.runtime().now();
     app.runtime_mut()
         .with_host_engine_mut::<NativeEngine, _>(window, |tree, engine| {
@@ -110,24 +111,34 @@ pub(super) fn freeze(
                     return Err(capture_unavailable("invalid sampled viewport"));
                 }
             };
-            let bounds = sample
-                .visual_bounds(node)
-                .ok_or_else(|| capture_unavailable("pane has no sampled bounds"))?;
             let viewport = Rect::new(
                 0.,
                 0.,
                 sample.viewport.size.width,
                 sample.viewport.size.height,
             );
-            let crop = Crop::new(bounds.intersect(&viewport), sample.viewport.scale)?;
-            let nodes: HashSet<NodeId> = tree.subtree(node).collect();
-            if nodes.iter().any(|&node| tree.native(node).is_some()) {
-                return Err(capture_unavailable("pane contains a native surface"));
-            }
             let observed = observe_outlines(&sample)?;
-            let (frame, assets) = compose(&observed, &nodes, crop)?;
+            let mut accepted = Vec::new();
+            let mut approved = HashSet::new();
+            for (pane, root) in &roots {
+                let nodes: HashSet<_> = tree.subtree(*root).collect();
+                if sample.visual_bounds(*root).is_none()
+                    || nodes.is_empty()
+                    || nodes.iter().any(|&node| tree.native(node).is_some())
+                    || !can_recompose(&observed, &nodes)?
+                {
+                    continue;
+                }
+                if !approved.is_disjoint(&nodes) {
+                    return Err(capture_unavailable("capture roots overlap"));
+                }
+                accepted.push((*pane).clone());
+                approved.extend(nodes);
+            }
+            let crop = Crop::new(viewport, sample.viewport.scale)?;
+            let (frame, assets) = compose(&observed, &approved, crop)?;
             Ok(Some(Frame {
-                pane: pane.clone(),
+                panes: accepted,
                 frame,
                 assets,
             }))
@@ -212,6 +223,49 @@ impl Crop {
             pixels,
             scale,
         })
+    }
+}
+
+fn can_recompose(observed: &ObservedFrame, nodes: &HashSet<NodeId>) -> Result<bool, UiError> {
+    let mut group_depth = 0usize;
+    let mut found = false;
+    for pass in observed.view().streams.pass_ops {
+        match pass {
+            PassOp::BeginGroup { .. } => group_depth += 1,
+            PassOp::EndGroup => {
+                group_depth = group_depth
+                    .checked_sub(1)
+                    .ok_or(UiError::CaptureUnavailable)?;
+            }
+            PassOp::DrawSpan(span) => {
+                for index in span.clone() {
+                    let draw = observed
+                        .draws
+                        .get(index as usize)
+                        .ok_or(UiError::CaptureUnavailable)?;
+                    if draw.node.is_some_and(|node| nodes.contains(&node)) {
+                        if group_depth != 0 || !is_independent(draw.item, draw.role) {
+                            return Ok(false);
+                        }
+                        found = true;
+                    }
+                }
+            }
+            PassOp::BackdropBlur { .. } | PassOp::CustomPass { .. } => {}
+        }
+    }
+    Ok(found && group_depth == 0)
+}
+
+fn is_independent(item: DrawItem, role: DrawRole) -> bool {
+    match (item.decoded_payload(), role) {
+        (
+            Some(DrawPayload::Quad(quad)),
+            DrawRole::Background | DrawRole::Quad | DrawRole::Outline | DrawRole::Scrollbar(_),
+        ) => quad.param_offset == NO_PARAM && quad.flags == 0 && quad.blur_sigma == 0.,
+        (Some(DrawPayload::Curve(_)), DrawRole::Glyph { .. }) => true,
+        (Some(DrawPayload::Image(image)), DrawRole::Glyph { .. }) => image.param_offset == NO_PARAM,
+        _ => false,
     }
 }
 
@@ -444,6 +498,7 @@ fn unavailable(_: impl std::fmt::Display) -> UiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octara::Styled;
     use octara_pipeline::DrawObservation;
     use octara_render::frame::{QuadDraw, Transform2D, pack_half4};
 
@@ -527,6 +582,91 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stage_png_contains_only_the_granted_scene_layers() {
+        use octara_inspect::HeadlessDriver;
+        use octoii_client::ui_os::{BlockPlacement, ControlledBlock, DisplayCommand};
+        use octoii_ui::stage::{DisplayMount, display_command};
+        use serde_json::json;
+
+        let display = DisplayMount::default().with_terminal(|_, _| {
+            octara::prelude::vstack()
+                .width(80.)
+                .height(80.)
+                .background(octara::prelude::Color::from_rgb8(255, 0, 0))
+        });
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(octoii_ui::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut grants = Vec::new();
+        for (id, place, color, allowed) in [
+            (1, BlockPlacement::Replace, [0, 255, 0, 255], true),
+            (2, BlockPlacement::Right, [255, 0, 0, 255], false),
+            (3, BlockPlacement::Down, [0, 0, 255, 255], true),
+            (4, BlockPlacement::Peek, [255, 0, 255, 255], false),
+        ] {
+            let kind = if id == 2 {
+                json!({"terminal": vec![id;16]})
+            } else {
+                json!({"scene": format!("scene-{id}")})
+            };
+            let block: ControlledBlock = serde_json::from_value(json!({
+                "pane": {
+                    "block": {"session_id": vec![id;16], "id": vec![id;16]},
+                    "kind": kind,
+                    "owner": {"proc_id": vec![id;16], "instance_gen": 1},
+                    "source_cursor": {"volume": vec![id;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![id;32]},
+                },
+                "title": format!("Layer {id}"),
+                "text": json!({
+                    "format": "octara.scene/1",
+                    "nodes": [{"content": {"kind": "box"}, "style": {"width": 80, "height": 80, "background": color}}]
+                }).to_string(),
+            })).unwrap();
+            if allowed {
+                grants.push(block.pane.clone());
+            }
+            display_command(
+                &display,
+                driver.app_mut(),
+                window,
+                DisplayCommand::Open {
+                    block,
+                    place,
+                    focus: false,
+                    scope: None,
+                },
+            )
+            .unwrap();
+        }
+        let frame = freeze(&display, driver.app_mut(), window, None, &grants)
+            .unwrap()
+            .unwrap();
+        let DisplayReply::Capture { panes, png, .. } = frame.render().unwrap() else {
+            panic!("missing mixed capture");
+        };
+        assert_eq!(panes, grants);
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+        let info = decoder.next_frame(&mut pixels).unwrap();
+        let pixels = &pixels[..info.buffer_size()];
+        for color in [[0, 255, 0, 255], [0, 0, 255, 255]] {
+            assert!(
+                pixels.chunks_exact(4).any(|pixel| pixel == color),
+                "missing {color:?}"
+            );
+        }
+        for color in [[255, 0, 0, 255], [255, 0, 255, 255]] {
+            assert!(
+                !pixels.chunks_exact(4).any(|pixel| pixel == color),
+                "leaked {color:?}"
+            );
+        }
+    }
+
+    #[test]
     fn captures_a_committed_stage_before_any_presentation() {
         use octara_inspect::HeadlessDriver;
         use octoii_client::ui_os::{ControlledBlock, DisplayCommand};
@@ -557,11 +697,12 @@ mod tests {
                 block: artifact,
                 place: octoii_client::ui_os::BlockPlacement::Replace,
                 focus: false,
+                scope: None,
             },
         )
         .unwrap();
         assert!(!focus);
-        let frame = freeze(&display, driver.app_mut(), window, None, &pane)
+        let frame = freeze(&display, driver.app_mut(), window, None, &[pane])
             .unwrap()
             .unwrap();
         let DisplayReply::Capture {

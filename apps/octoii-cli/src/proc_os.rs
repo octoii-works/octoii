@@ -180,6 +180,9 @@ struct SpawnArgs {
     /// Authorize this agent to spawn one level of child processes.
     #[arg(long)]
     grant_spawn: bool,
+    /// Allow a managed terminal agent to publish Scene blocks in its Session.
+    #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
+    grant_artifact_write: bool,
     #[arg(long)]
     initial_input: Option<String>,
     #[arg(long, conflicts_with = "skill_prompt")]
@@ -262,6 +265,7 @@ impl SpawnArgs {
             block_native_subagents,
             precise_subagent_budget,
             grant_spawn,
+            grant_artifact_write,
             initial_input,
             no_skill_prompt,
             skill_prompt,
@@ -272,7 +276,12 @@ impl SpawnArgs {
             SpawnKind::Agent => ProcKind::Agent,
         };
         if kind == ProcKind::Command
-            && (agent.is_some() || acp || builtin || direct.is_some() || grant_spawn)
+            && (agent.is_some()
+                || acp
+                || builtin
+                || direct.is_some()
+                || grant_spawn
+                || grant_artifact_write)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -326,6 +335,7 @@ impl SpawnArgs {
                 granted_caps: grant_spawn
                     .then_some(Capability::Spawn)
                     .into_iter()
+                    .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                     .collect(),
                 ..SpawnRequest::default()
             },
@@ -632,7 +642,11 @@ enum UiVerb {
         enabled: Option<bool>,
     },
     /// Export the active authorized Artifact pane.
-    Shot { path: Option<PathBuf> },
+    Shot {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        include_terminal: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -676,6 +690,8 @@ Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect Sta
 Open a Proc's host-generated report with ui open artifact --session ID --target PROC_ID.
 Use ui open terminal or ui open transcript with the same session and target options.
 Use ui open diff or ui open file with --seq SEQUENCE and --path PATH for a recorded edit.
+Use ui open scene with the view_id returned by tools.view.open. A managed terminal agent
+needs --grant-artifact-write at launch to publish Scenes.
 Use ui focus SESSION/BLOCK, ui do stage.toggle, or ui do stage.follow true.
 Use ui shot [PATH] to export the active authorized Artifact pane.",
                 env!("CARGO_PKG_VERSION")
@@ -743,7 +759,13 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
                     ));
                 }
             },
-            UiVerb::Shot { path } => UiCommand::Shot { path },
+            UiVerb::Shot {
+                path,
+                include_terminal,
+            } => UiCommand::Shot {
+                path,
+                include_terminal,
+            },
         };
         let (directory, credential) = display_origin(directory, false).await?;
         let reply = octoii_client::ui_os::command(&directory, credential, command).await?;
@@ -1211,6 +1233,7 @@ mod tests {
             "--agent",
             "reviewer",
             "--grant-spawn",
+            "--grant-artifact-write",
             "--no-skill-prompt",
             "--",
             "review",
@@ -1237,6 +1260,7 @@ mod tests {
             }
         );
         assert!(spec.granted_caps.contains(&Capability::Spawn));
+        assert!(spec.granted_caps.contains(&Capability::WriteArtifact));
         assert_eq!(spec.skill_prompt, SkillPrompt::Disabled);
     }
 

@@ -484,10 +484,11 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                 mode: DisplayMode::Full,
                 follow: false,
                 pane: None,
+                panes: Vec::new(),
             };
             while let Ok(request) = display.next_request().await {
                 let reply = match request.command {
-                    DisplayCommand::Status => DisplayReply::Status(status.clone()),
+                    DisplayCommand::Status => DisplayReply::Status(Box::new(status.clone())),
                     DisplayCommand::Open {
                         block,
                         focus: activate,
@@ -495,6 +496,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                     } => {
                         *focus.lock().unwrap() = Some(activate);
                         status.mode = DisplayMode::Stage;
+                        status.panes = vec![block.pane.clone()];
                         status.pane = Some(block.pane.clone());
                         *visible.lock().unwrap() = Some(block);
                         DisplayReply::Ack
@@ -504,12 +506,13 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                         DisplayReply::Ack
                     }
                     DisplayCommand::FollowBlock(artifact) => {
+                        status.panes = vec![artifact.pane.clone()];
                         status.pane = Some(artifact.pane.clone());
                         *visible.lock().unwrap() = Some(artifact);
                         DisplayReply::Ack
                     }
-                    DisplayCommand::Capture { pane } => DisplayReply::Capture {
-                        pane,
+                    DisplayCommand::Capture { panes } => DisplayReply::Capture {
+                        panes,
                         width: 1,
                         height: 1,
                         png: fixture_png(),
@@ -620,7 +623,10 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         command(
             &profile.directory,
             credential,
-            UiCommand::Shot { path: None }
+            UiCommand::Shot {
+                path: None,
+                include_terminal: false
+            }
         )
         .await
         .is_err()
@@ -705,4 +711,212 @@ async fn wait_file(path: &Path) {
 
 fn fixture_png() -> Vec<u8> {
     hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63506870000001a400e1add3a7810000000049454e44ae426082").unwrap()
+}
+
+#[tokio::test]
+async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc() {
+    use octoii_client::ui_os::{
+        BlockPlacement, BlockTarget, DisplayChannel, DisplayCommand, DisplayCredential,
+        DisplayReply, DisplayResponse, PROTOCOL, PaneRef, TerminalController, TerminalFeed,
+        TerminalInput, UiClientError, UiError, UiFrame, UiReply, UiRequest, open_block,
+    };
+    use octoii_core::proc_kernel::{BlockKind, BlockRef, TerminalKey};
+
+    async fn display(profile: &Profile) -> (DisplayChannel, DisplayCredential) {
+        let ticket = profile
+            .cli()
+            .arg("__ui-display-ticket")
+            .output()
+            .await
+            .unwrap();
+        assert!(ticket.status.success());
+        DisplayChannel::attach(
+            &profile.directory,
+            DisplayCredential::new(ticket.stdout.try_into().unwrap()),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn connect(
+        profile: &Profile,
+        token: &DisplayCredential,
+        pane: &PaneRef,
+    ) -> (UnixStream, UiFrame) {
+        let mut socket =
+            UnixStream::connect(profile.directory.join(octoii_client::ui_os::SOCKET_NAME))
+                .await
+                .unwrap();
+        write_frame(
+            &mut socket,
+            &UiRequest::ControlTerminal {
+                protocol: PROTOCOL.into(),
+                display_token: *token.bytes(),
+                pane: pane.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let reply = timeout(WAIT, read_frame(&mut socket))
+            .await
+            .unwrap()
+            .unwrap();
+        (socket, reply)
+    }
+
+    async fn send(socket: &mut UnixStream, input: TerminalInput) -> Result<UiReply, UiError> {
+        write_frame(socket, &input).await.unwrap();
+        let UiFrame::Reply(reply) = timeout(WAIT, read_frame(socket)).await.unwrap().unwrap()
+        else {
+            panic!("expected terminal input reply");
+        };
+        *reply
+    }
+
+    let profile = Profile::initialize().await;
+    let _daemon = profile.daemon().await;
+    let session = profile.create_session("Terminal controls").await;
+    let proc = profile.spawn_echo(session, "control-pane").await;
+    profile.screen_containing("control-pane", "ready").await;
+    let (mut native, token) = display(&profile).await;
+    let (opened, pane) = tokio::join!(
+        open_block(
+            &profile.directory,
+            &token,
+            session,
+            BlockTarget::Terminal(ProcRef::local(proc.clone())),
+            BlockPlacement::Replace
+        ),
+        async {
+            let request = native.next_request().await.unwrap();
+            let DisplayCommand::Open { block, .. } = request.command else {
+                panic!("expected terminal open");
+            };
+            native
+                .respond(DisplayResponse {
+                    id: request.id,
+                    result: Ok(DisplayReply::Ack),
+                })
+                .await
+                .unwrap();
+            block.pane
+        },
+    );
+    assert_eq!(opened.unwrap(), pane.block);
+    let unauthorized = DisplayCredential::new([0; 32]);
+    assert!(matches!(
+        TerminalController::open(&profile.directory, &unauthorized, pane.clone()).await,
+        Err(UiClientError::Remote(error)) if *error == UiError::Unauthorized
+    ));
+    let mut forged_pane = pane.clone();
+    forged_pane.block = BlockRef::for_kind(session, &BlockKind::Artifact("forged".into()));
+    assert!(matches!(
+        TerminalController::open(&profile.directory, &token, forged_pane).await,
+        Err(UiClientError::Remote(error)) if *error == UiError::PaneChanged
+    ));
+    let mut stale_pane = pane.clone();
+    stale_pane.owner.instance_gen += 1;
+    assert!(matches!(
+        TerminalController::open(&profile.directory, &token, stale_pane).await,
+        Err(UiClientError::Remote(error)) if *error == UiError::Gate(GateError::StaleInstance)
+    ));
+
+    let mut observer = TerminalFeed::open(&profile.directory, &token, pane.clone())
+        .await
+        .unwrap();
+    assert!(observer.attachment.owner_epoch.is_none());
+    let (mut first, UiFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
+        panic!("expected a controller grant");
+    };
+    let UiReply::TerminalControl(old) = reply.unwrap() else {
+        panic!("expected a terminal controller");
+    };
+    assert_ne!(old.viewer, observer.attachment.viewer);
+    assert!(matches!(
+        TerminalController::open(&profile.directory, &token, pane.clone()).await,
+        Err(UiClientError::Remote(error)) if *error == UiError::TerminalOccupied
+    ));
+    assert_eq!(
+        send(
+            &mut first,
+            TerminalInput {
+                control: old,
+                keys: vec![TerminalKey::Bytes(b"hello".to_vec())],
+            }
+        )
+        .await,
+        Ok(UiReply::Ack)
+    );
+    let frame = timeout(WAIT, observer.next()).await.unwrap().unwrap();
+    assert!(matches!(
+        frame,
+        Some(octoii_core::proc_kernel::TerminalFrame::Data { .. })
+    ));
+    drop(first);
+
+    // Opening a second controller can race with cleanup of the old socket.
+    let (mut second, current) = timeout(WAIT, async {
+        loop {
+            let (socket, UiFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
+                panic!("expected a controller grant");
+            };
+            match *reply {
+                Ok(UiReply::TerminalControl(current)) => break (socket, current),
+                Err(UiError::TerminalOccupied) => sleep(Duration::from_millis(15)).await,
+                _ => panic!("unexpected controller result"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(current.owner_epoch, old.owner_epoch);
+    assert_eq!(
+        send(
+            &mut second,
+            TerminalInput {
+                control: old,
+                keys: vec![TerminalKey::Bytes(b"forged".to_vec()), TerminalKey::Enter],
+            }
+        )
+        .await,
+        Err(UiError::Unauthorized)
+    );
+
+    let mut controlled = timeout(WAIT, async {
+        loop {
+            match TerminalController::open(&profile.directory, &token, pane.clone()).await {
+                Ok(controlled) => break controlled,
+                Err(UiClientError::Remote(error)) if *error == UiError::TerminalOccupied => {
+                    sleep(Duration::from_millis(15)).await;
+                }
+                Err(error) => panic!("unexpected controller result: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(native);
+    timeout(WAIT, controlled.closed()).await.unwrap().unwrap();
+    assert!(matches!(
+        TerminalController::open(&profile.directory, &token, pane.clone()).await,
+        Err(UiClientError::Remote(error)) if *error == UiError::Unauthorized
+    ));
+    assert!(
+        profile
+            .run(&["proc", "read", "control-pane"])
+            .await
+            .contains("hello")
+    );
+
+    let (_native, token) = display(&profile).await;
+    let mut controlled = TerminalController::open(&profile.directory, &token, pane)
+        .await
+        .unwrap();
+    controlled
+        .send_keys(vec![TerminalKey::Enter])
+        .await
+        .unwrap();
+    profile
+        .screen_containing("control-pane", "received hello")
+        .await;
 }
