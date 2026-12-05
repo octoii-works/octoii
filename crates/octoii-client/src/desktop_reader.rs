@@ -28,7 +28,7 @@ pub const PACK_DIR: &str = "pack";
 pub const READER_DIR: &str = "desktop-reader.v1";
 pub const RECIPIENT_FILE: &str = "recipient";
 const MAX_GRANT_BYTES: u64 = 2 * 1024 * 1024;
-const TRANSCRIPT_TAIL: usize = 128;
+const ENTRY_TAIL: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopVolume {
@@ -177,14 +177,14 @@ impl DesktopReader {
     }
 
     pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
-        self.workbench_with_transcripts(now_ms, &Default::default())
+        self.workbench_with_entries(now_ms, &Default::default())
             .await
     }
 
-    pub async fn workbench_with_transcripts(
+    pub async fn workbench_with_entries(
         &self,
         now_ms: u64,
-        transcript_sessions: &std::collections::BTreeSet<SessionId>,
+        agent_sessions: &std::collections::BTreeSet<SessionId>,
     ) -> Result<WorkbenchSnapshot, Error> {
         let catalog = self.open_volume(DesktopVolume::Catalog)?;
         let view = catalog
@@ -202,11 +202,11 @@ impl DesktopReader {
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let projection = if transcript_sessions.contains(&id) {
-                snapshot.transcript_sessions.insert(id);
-                match read_session(&store, id, TRANSCRIPT_TAIL, now_ms).await {
+            let projection = if agent_sessions.contains(&id) {
+                snapshot.agent_sessions.insert(id);
+                match read_session(&store, id, ENTRY_TAIL, now_ms).await {
                     Ok(projection) => projection,
-                    // A failed transcript read should still leave verified navigation and Inbox data.
+                    // A failed entry read should still leave verified navigation and Inbox data.
                     Err(_) => read_session(&store, id, 0, now_ms).await?,
                 }
             } else {
@@ -221,9 +221,9 @@ impl DesktopReader {
             );
             snapshot.sessions.push(projection.session);
             snapshot.processes.extend(projection.procs);
-            snapshot.transcripts.extend(
+            snapshot.proc_entries.extend(
                 projection
-                    .transcripts
+                    .proc_entries
                     .into_iter()
                     .map(|tail| (tail.instance, Arc::new(tail))),
             );

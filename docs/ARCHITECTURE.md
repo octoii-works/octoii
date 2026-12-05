@@ -8,7 +8,7 @@ The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use 
 
 | Component | Responsibility |
 | --- | --- |
-| `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed transcript and Block identity. |
+| `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed Proc entries and Block identity. |
 | `octoii-daemon` | Resident runtime, authenticated IPC, leases, approval consumption and driver lifetimes. |
 | `octoii-storage` and `siphon-sdk` | Typed volume operations backed by the pinned Siphon C ABI. |
 | `octoii-runtime` | Embedded runtime and platform bindings for profiles, models and synchronization. |
@@ -19,7 +19,7 @@ The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use 
 | `octoii-sandbox` | Local isolation and managed execution contracts. |
 | `octoii-script` | Budgeted QuickJS execution. |
 
-The daemon owns writes to canonical Session state. The desktop connects to the daemon for authorized control and uses reader envelopes for direct reads. Secrets are isolated from desktop grants and Blind Hub content reads. A cold transcript and authority receipts provide durable history. Terminal output and provisional transcript deltas use their own live paths.
+The daemon owns writes to canonical Session state. The desktop connects to the daemon for authorized control and uses reader envelopes for direct reads. Secrets are isolated from desktop grants and Blind Hub content reads. Committed Proc entries and authority receipts provide durable history. Terminal output and provisional entry deltas use their own live paths.
 
 Local and remote execution authority is checked at dispatch. Remote execution additionally needs an authenticated peer route, a host grant and a signed origin fence bound to the receiver and current Session lease. The cross-host recovery and workspace migration gates are specified in [RFC-0001](rfcs/0001-agent-os-proc-kernel.md).
 

@@ -5,11 +5,10 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::proc_os::{ProcClient, TranscriptFrame};
+use octoii_client::proc_os::{EntryFrame, ProcClient};
 use octoii_core::proc_kernel::{
-    DriverKind, LiveDelta, MessageRole, ProcRef, Syscall, SyscallReply, TranscriptApply,
-    TranscriptContent, TranscriptItem, TranscriptKey, TranscriptPosition, TranscriptProjection,
-    TranscriptStatus, WorkStep,
+    DriverKind, EntryApply, EntryBody, EntryDelta, EntryKey, EntryPosition, EntryProjection,
+    MessageRole, ProcAction, ProcEntry, ProcRef, StatusEntry, Syscall, SyscallReply,
 };
 use serde::Serialize;
 
@@ -52,36 +51,34 @@ async fn follow(
         )
         .into());
     }
-    let mut transcript = TranscriptProjection::default();
+    let mut projection = EntryProjection::default();
     let mut renderer = Renderer::default();
     loop {
-        let mut frames = client.follow_transcript(proc.instance(), after).await?;
+        let mut frames = client.follow_entries(proc.instance(), after).await?;
         loop {
             match frames.next_frame().await? {
-                Some(TranscriptFrame::Live(delta)) => match transcript.apply_live(delta.clone()) {
-                    TranscriptApply::Updated if json => {
+                Some(EntryFrame::Live(delta)) => match projection.apply_live(delta.clone()) {
+                    EntryApply::Updated if json => {
                         write_json_line(output, &LiveEvent { live: &delta })?;
                     }
-                    TranscriptApply::Updated => {
-                        if let Some(item) = transcript.get(&delta.key) {
+                    EntryApply::Updated => {
+                        if let Some(item) = projection.get(&delta.key) {
                             renderer.write_live(output, item)?;
                         }
                     }
-                    TranscriptApply::Unchanged => {}
-                    TranscriptApply::Gap => break,
+                    EntryApply::Unchanged => {}
+                    EntryApply::Gap => break,
                 },
-                Some(TranscriptFrame::Committed { seq, item }) => {
+                Some(EntryFrame::Committed { seq, item }) => {
                     if after.is_some_and(|last| seq <= last) {
                         continue;
                     }
                     after = Some(seq);
-                    let position = TranscriptPosition {
+                    let position = EntryPosition {
                         source_seq: seq,
-                        item_offset: 0,
+                        entry_offset: 0,
                     };
-                    if transcript.apply_committed(position, item.clone())
-                        == TranscriptApply::Updated
-                    {
+                    if projection.apply_committed(position, item.clone()) == EntryApply::Updated {
                         if json {
                             write_json(output, seq, &item)?;
                         } else {
@@ -89,14 +86,14 @@ async fn follow(
                         }
                     }
                 }
-                Some(TranscriptFrame::ResyncRequired) => break,
-                Some(frame @ (TranscriptFrame::ColdGap | TranscriptFrame::Ended)) => {
+                Some(EntryFrame::ResyncRequired) => break,
+                Some(frame @ (EntryFrame::ColdGap | EntryFrame::Ended)) => {
                     renderer.finish_line(output)?;
                     renderer.flush_exploration(output)?;
                     output.flush()?;
-                    if frame == TranscriptFrame::ColdGap {
+                    if frame == EntryFrame::ColdGap {
                         return Err(io::Error::other(
-                            "Older transcript data is unavailable in this snapshot",
+                            "Older entries is unavailable in this snapshot",
                         )
                         .into());
                     }
@@ -107,14 +104,14 @@ async fn follow(
                     output.flush()?;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "The transcript stream ended before final delivery",
+                        "The entry stream ended before final delivery",
                     )
                     .into());
                 }
             }
             output.flush()?;
         }
-        transcript.discard_live();
+        projection.discard_live();
         renderer.finish_line(output)?;
         if json {
             write_json_line(
@@ -132,12 +129,12 @@ async fn follow(
 #[derive(Serialize)]
 struct Event<'a> {
     seq: u64,
-    item: &'a TranscriptItem,
+    item: &'a ProcEntry,
 }
 
 #[derive(Serialize)]
 struct LiveEvent<'a> {
-    live: &'a LiveDelta,
+    live: &'a EntryDelta,
 }
 
 #[derive(Serialize)]
@@ -145,7 +142,7 @@ struct ResyncEvent {
     resync_required: bool,
 }
 
-fn write_json(output: &mut impl Write, seq: u64, item: &TranscriptItem) -> Result<()> {
+fn write_json(output: &mut impl Write, seq: u64, item: &ProcEntry) -> Result<()> {
     write_json_line(output, &Event { seq, item })
 }
 
@@ -166,16 +163,16 @@ fn write_json_line(output: &mut impl Write, event: &impl Serialize) -> Result<()
 #[derive(Default)]
 struct Renderer {
     exploration: usize,
-    printed: BTreeMap<TranscriptKey, String>,
-    line: Option<TranscriptKey>,
+    printed: BTreeMap<EntryKey, String>,
+    line: Option<EntryKey>,
 }
 
 impl Renderer {
-    fn write_live(&mut self, output: &mut impl Write, item: &TranscriptItem) -> io::Result<()> {
-        let TranscriptContent::Message {
+    fn write_live(&mut self, output: &mut impl Write, item: &ProcEntry) -> io::Result<()> {
+        let EntryBody::Message {
             role: MessageRole::Assistant,
             markdown,
-        } = &item.content
+        } = &item.body
         else {
             return Ok(());
         };
@@ -200,13 +197,9 @@ impl Renderer {
         Ok(())
     }
 
-    fn write_committed(
-        &mut self,
-        output: &mut impl Write,
-        item: &TranscriptItem,
-    ) -> io::Result<()> {
+    fn write_committed(&mut self, output: &mut impl Write, item: &ProcEntry) -> io::Result<()> {
         if let Some(prefix) = self.printed.remove(&item.key)
-            && let TranscriptContent::Message { markdown, .. } = &item.content
+            && let EntryBody::Message { markdown, .. } = &item.body
             && let Some(suffix) = markdown.strip_prefix(&prefix)
         {
             if !suffix.is_empty() {
@@ -221,7 +214,7 @@ impl Renderer {
             return Ok(());
         }
         self.finish_line(output)?;
-        self.write_item(output, &item.content)
+        self.write_body(output, &item.body)
     }
 
     fn finish_line(&mut self, output: &mut impl Write) -> io::Result<()> {
@@ -239,53 +232,49 @@ impl Renderer {
         Ok(())
     }
 
-    fn write_item(
-        &mut self,
-        output: &mut impl Write,
-        content: &TranscriptContent,
-    ) -> io::Result<()> {
-        if let TranscriptContent::WorkStep(WorkStep::Explore { operations, .. }) = content {
+    fn write_body(&mut self, output: &mut impl Write, body: &EntryBody) -> io::Result<()> {
+        if let EntryBody::Action(ProcAction::Explore { operations, .. }) = body {
             self.exploration += operations.len().max(1);
             return Ok(());
         }
         self.flush_exploration(output)?;
-        match content {
-            TranscriptContent::Message { markdown, .. } => writeln!(output, "{}", clean(markdown)),
-            TranscriptContent::Reasoning { summary, .. } => {
+        match body {
+            EntryBody::Message { markdown, .. } => writeln!(output, "{}", clean(markdown)),
+            EntryBody::Reasoning { summary, .. } => {
                 if let Some(summary) = summary.as_deref().and_then(|text| text.lines().next()) {
                     writeln!(output, "Reasoning · {}", clean(summary))?;
                 }
                 Ok(())
             }
-            TranscriptContent::Plan(steps) => {
+            EntryBody::Plan(steps) => {
                 for step in steps {
                     writeln!(output, "- {:?} · {}", step.state, clean(&step.label))?;
                 }
                 Ok(())
             }
-            TranscriptContent::WorkStep(WorkStep::Command { label, state, .. }) => {
+            EntryBody::Action(ProcAction::Command { label, state, .. }) => {
                 writeln!(output, "Command · {:?} · {}", state, clean(label))
             }
-            TranscriptContent::WorkStep(WorkStep::ToolCall { name, state, .. }) => {
+            EntryBody::Action(ProcAction::ToolCall { name, state, .. }) => {
                 writeln!(output, "Tool · {:?} · {}", state, clean(name))
             }
-            TranscriptContent::WorkStep(WorkStep::FileEdit { files, state, .. }) => {
+            EntryBody::Action(ProcAction::FileEdit { files, state, .. }) => {
                 for file in files {
                     writeln!(output, "Edit · {:?} · {}", state, clean(&file.path))?;
                 }
                 Ok(())
             }
-            TranscriptContent::WorkStep(WorkStep::Explore { .. }) => unreachable!("batched above"),
-            TranscriptContent::Interaction(request) => {
+            EntryBody::Action(ProcAction::Explore { .. }) => unreachable!("batched above"),
+            EntryBody::Interaction(request) => {
                 writeln!(output, "{:?} · {}", request.kind, clean(&request.summary))
             }
-            TranscriptContent::ArtifactRef(artifact) => {
+            EntryBody::Artifact(artifact) => {
                 writeln!(output, "Artifact · {}", clean(&artifact.title))
             }
-            TranscriptContent::Status(TranscriptStatus::SubProc { label, .. }) => {
+            EntryBody::Status(StatusEntry::SubProc { label, .. }) => {
                 writeln!(output, "Subprocess · {}", clean(label))
             }
-            TranscriptContent::Status(TranscriptStatus::Notice { kind, summary }) => {
+            EntryBody::Status(StatusEntry::Notice { kind, summary }) => {
                 writeln!(output, "{:?} · {}", kind, clean(summary))
             }
         }
@@ -301,27 +290,25 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::{
-        Exploration, ItemId, MessageRole, RunId, StepState, TranscriptKey,
-    };
+    use octoii_core::proc_kernel::{EntryId, EntryKey, ExecState, Exploration, MessageRole, RunId};
 
     #[test]
     fn batches_exploration_and_never_emits_terminal_controls_in_text() {
         let mut renderer = Renderer::default();
         let mut output = Vec::new();
-        let read = TranscriptContent::WorkStep(WorkStep::Explore {
+        let read = EntryBody::Action(ProcAction::Explore {
             operations: vec![Exploration::Read {
                 path: "README.md".into(),
             }],
-            state: StepState::Completed,
+            state: ExecState::Completed,
         });
-        renderer.write_item(&mut output, &read).unwrap();
-        renderer.write_item(&mut output, &read).unwrap();
+        renderer.write_body(&mut output, &read).unwrap();
+        renderer.write_body(&mut output, &read).unwrap();
         assert!(output.is_empty());
         renderer
-            .write_item(
+            .write_body(
                 &mut output,
-                &TranscriptContent::Message {
+                &EntryBody::Message {
                     role: MessageRole::Assistant,
                     markdown: "# Result\n\x1b[?1049h\u{009d}".into(),
                 },
@@ -335,14 +322,14 @@ mod tests {
 
     #[test]
     fn json_preserves_the_event_without_writing_raw_terminal_controls() {
-        let item = TranscriptItem {
-            key: TranscriptKey {
+        let item = ProcEntry {
+            key: EntryKey {
                 run_id: RunId("run".into()),
-                item_id: ItemId("message".into()),
+                entry_id: EntryId("message".into()),
             },
             dispatch_id: None,
             revision: 1,
-            content: TranscriptContent::Message {
+            body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: "é\n\x1b[?1049h\u{009d}52;clipboard".into(),
             },
@@ -363,14 +350,14 @@ mod tests {
 
     #[test]
     fn renders_the_live_prefix_and_committed_suffix_once() {
-        let mut item = TranscriptItem {
-            key: TranscriptKey {
+        let mut item = ProcEntry {
+            key: EntryKey {
                 run_id: RunId("run".into()),
-                item_id: ItemId("message".into()),
+                entry_id: EntryId("message".into()),
             },
             dispatch_id: None,
             revision: 1,
-            content: TranscriptContent::Message {
+            body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: "Live \u{1b}".into(),
             },
@@ -380,7 +367,7 @@ mod tests {
         renderer.write_live(&mut output, &item).unwrap();
         renderer.write_live(&mut output, &item).unwrap();
         assert_eq!(output, b"Live ");
-        if let TranscriptContent::Message { markdown, .. } = &mut item.content {
+        if let EntryBody::Message { markdown, .. } = &mut item.body {
             markdown.push_str("answer");
         }
         renderer.write_committed(&mut output, &item).unwrap();
@@ -394,8 +381,8 @@ mod tests {
             proc_os::{Frame, ProcCredential, Request},
         };
         use octoii_core::proc_kernel::{
-            AccessMode, AccountSource, HostId, ProcId, ProcKind, ProcRecord, ProcState, SessionId,
-            TranscriptDelta, WorkMode,
+            AccessMode, AccountSource, EntryPatch, HostId, ProcId, ProcKind, ProcRecord, ProcState,
+            SessionId, WorkMode,
         };
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -422,23 +409,23 @@ mod tests {
         };
         let alias = ProcRef::local("agent");
         let target = proc.instance();
-        let item = |id: &str| TranscriptItem {
-            key: TranscriptKey {
+        let item = |id: &str| ProcEntry {
+            key: EntryKey {
                 run_id: RunId("run".into()),
-                item_id: ItemId(id.into()),
+                entry_id: EntryId(id.into()),
             },
             dispatch_id: None,
             revision: 1,
-            content: TranscriptContent::Message {
+            body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: id.into(),
             },
         };
-        let late = LiveDelta {
+        let late = EntryDelta {
             key: item("tail").key,
             dispatch_id: None,
             revision: 5,
-            update: TranscriptDelta::Replace(item("preview").content),
+            update: EntryPatch::Replace(item("preview").body),
         };
         let mut output = Vec::new();
         let responses = async {
@@ -451,37 +438,37 @@ mod tests {
                     Vec::new(),
                 ),
                 (
-                    Syscall::FollowTranscript {
+                    Syscall::FollowEntries {
                         target,
                         after: Some(5),
                     },
                     SyscallReply::Ack,
                     vec![
-                        TranscriptFrame::Committed {
+                        EntryFrame::Committed {
                             seq: 6,
                             item: item("one"),
                         },
-                        TranscriptFrame::Live(late.clone()),
-                        TranscriptFrame::ResyncRequired,
+                        EntryFrame::Live(late.clone()),
+                        EntryFrame::ResyncRequired,
                     ],
                 ),
                 (
-                    Syscall::FollowTranscript {
+                    Syscall::FollowEntries {
                         target,
                         after: Some(6),
                     },
                     SyscallReply::Ack,
                     vec![
-                        TranscriptFrame::Committed {
+                        EntryFrame::Committed {
                             seq: 6,
                             item: item("one"),
                         },
-                        TranscriptFrame::Committed {
+                        EntryFrame::Committed {
                             seq: 7,
                             item: item("tail"),
                         },
-                        TranscriptFrame::Live(late.clone()),
-                        TranscriptFrame::Ended,
+                        EntryFrame::Live(late.clone()),
+                        EntryFrame::Ended,
                     ],
                 ),
             ] {
@@ -492,7 +479,7 @@ mod tests {
                     .await
                     .unwrap();
                 for frame in frames {
-                    write_frame(&mut stream, &Frame::Transcript(frame))
+                    write_frame(&mut stream, &Frame::Entry(frame))
                         .await
                         .unwrap();
                 }

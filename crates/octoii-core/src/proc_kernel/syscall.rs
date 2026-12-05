@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AgentProfile, CallerPrincipal, Capability, DispatchId, DriverKind, DriverRequirements,
-    GateError, SkillPrompt, TranscriptItem,
+    GateError, ProcEntry, SkillPrompt,
 };
 
 macro_rules! id_type {
@@ -422,14 +422,14 @@ pub enum PtySnapshotReceipt {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TranscriptPage {
-    pub items: Vec<(u64, TranscriptItem)>,
+pub struct EntryPage {
+    pub entries: Vec<(u64, ProcEntry)>,
     pub next_after: Option<u64>,
     pub cold_gap: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TranscriptMatch {
+pub struct EntryMatch {
     pub session: SessionId,
     pub proc: ProcInstance,
     pub seq: u64,
@@ -555,11 +555,11 @@ pub enum Syscall {
     ScheduleCreate {
         schedule: ScheduleRequest,
     },
-    Transcript {
+    ReadEntries {
         target: ProcRef,
         after: Option<u64>,
     },
-    SearchTranscripts {
+    SearchEntries {
         query: String,
     },
     RewindBuiltin {
@@ -576,12 +576,12 @@ pub enum Syscall {
     ExecuteProc {
         code: String,
     },
-    RequestMobileApproval {
+    RequestApproval {
         target: ProcRef,
         approver: HostId,
         text: String,
     },
-    FollowTranscript {
+    FollowEntries {
         target: ProcInstance,
         after: Option<u64>,
     },
@@ -626,10 +626,10 @@ pub enum SyscallReply {
     Session(SessionRecord),
     Profiles(Vec<AgentSummary>),
     Ack,
-    Transcript(TranscriptPage),
-    TranscriptMatches(Vec<TranscriptMatch>),
+    Entries(EntryPage),
+    EntryMatches(Vec<EntryMatch>),
     ToolValue { json: String },
-    MobileApproval(super::MobileApprovalTicket),
+    Approval(super::ApprovalTicket),
     PtySnapshotPublished(PtySnapshotReceipt),
     PtySnapshots(PtySnapshotPage),
 }

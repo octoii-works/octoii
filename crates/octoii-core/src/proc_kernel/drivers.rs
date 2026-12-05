@@ -31,7 +31,7 @@ impl Default for DriverKind {
 }
 
 impl DriverKind {
-    pub fn has_transcript(&self) -> bool {
+    pub fn has_entries(&self) -> bool {
         matches!(self, Self::Acp { .. } | Self::Direct { .. } | Self::Builtin)
     }
 }
@@ -285,10 +285,10 @@ pub struct DriverConfigPatch {
 #[derive(Clone, Debug)]
 pub enum ProcEvent {
     StateChanged(ProcState),
-    LiveDelta(super::LiveDelta),
-    TranscriptCommitted {
-        position: super::TranscriptPosition,
-        item: super::TranscriptItem,
+    EntryDelta(super::EntryDelta),
+    EntryCommitted {
+        position: super::EntryPosition,
+        entry: super::ProcEntry,
     },
     Exited {
         code: Option<i32>,

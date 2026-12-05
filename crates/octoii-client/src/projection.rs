@@ -2,9 +2,9 @@
 use std::{cmp::Reverse, collections::BinaryHeap, fmt};
 
 use octoii_core::proc_kernel::{
-    DispatchId, DriverKind, HostId, MobileApprovalReceipt, MobileApprovalStatus, ProcInstance,
-    ProcRecord, PtySnapshot, PtySnapshotPage, SessionId, SessionRecord, TranscriptItem,
-    TranscriptPosition, TranscriptProjection, is_mobile_approval,
+    ApprovalReceipt, ApprovalStatus, DispatchId, DriverKind, EntryPosition, EntryProjection,
+    HostId, ProcEntry, ProcInstance, ProcRecord, PtySnapshot, PtySnapshotPage, SessionId,
+    SessionRecord, is_approval_intent,
 };
 use octoii_storage::{
     BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, SessionKey,
@@ -27,15 +27,15 @@ pub enum PendingState {
     Unknown,
 }
 
-impl From<MobileApprovalStatus> for PendingState {
-    fn from(status: MobileApprovalStatus) -> Self {
+impl From<ApprovalStatus> for PendingState {
+    fn from(status: ApprovalStatus) -> Self {
         match status {
-            MobileApprovalStatus::Accepted => Self::Accepted,
-            MobileApprovalStatus::Expired => Self::Expired,
-            MobileApprovalStatus::Rejected => Self::Rejected,
-            MobileApprovalStatus::Executed => Self::Executed,
-            MobileApprovalStatus::Failed => Self::Failed,
-            MobileApprovalStatus::Unknown => Self::Unknown,
+            ApprovalStatus::Accepted => Self::Accepted,
+            ApprovalStatus::Expired => Self::Expired,
+            ApprovalStatus::Rejected => Self::Rejected,
+            ApprovalStatus::Executed => Self::Executed,
+            ApprovalStatus::Failed => Self::Failed,
+            ApprovalStatus::Unknown => Self::Unknown,
         }
     }
 }
@@ -72,10 +72,10 @@ pub struct ApprovalSnapshot {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub struct ProcTranscript {
+pub struct ProcEntries {
     pub instance: ProcInstance,
-    pub items: Vec<(u64, TranscriptItem)>,
-    pub provisional: Vec<TranscriptItem>,
+    pub entries: Vec<(u64, ProcEntry)>,
+    pub provisional: Vec<ProcEntry>,
     pub cold_gap: Option<BlobRef>,
     /// The tail stopped at the read limit before reaching the oldest record.
     pub has_older_items: bool,
@@ -85,10 +85,10 @@ pub struct SessionProjection {
     pub session: SessionRecord,
     pub cursor: Cursor,
     pub procs: Vec<ProcRecord>,
-    pub transcripts: Vec<ProcTranscript>,
+    pub proc_entries: Vec<ProcEntries>,
     pub pending: Vec<PendingIntent>,
     /// The most recently consumed approvals, with their current receipt status.
-    pub approval_receipts: Vec<MobileApprovalReceipt>,
+    pub approval_receipts: Vec<ApprovalReceipt>,
 }
 
 impl SessionProjection {
@@ -98,30 +98,30 @@ impl SessionProjection {
 
     /// Merge already sorted Proc tails. Positions are local to a Proc, so
     /// ties use its stable identity rather than arrival order.
-    pub fn timeline(&self) -> impl Iterator<Item = (ProcInstance, u64, &TranscriptItem)> {
+    pub fn timeline(&self) -> impl Iterator<Item = (ProcInstance, u64, &ProcEntry)> {
         let mut queue = BinaryHeap::new();
         let order = |column: usize, row: usize| {
-            let stream = &self.transcripts[column];
+            let stream = &self.proc_entries[column];
             (
-                stream.items[row].0,
+                stream.entries[row].0,
                 stream.instance.proc_id,
                 stream.instance.instance_gen,
                 column,
                 row,
             )
         };
-        for (column, stream) in self.transcripts.iter().enumerate() {
-            if !stream.items.is_empty() {
+        for (column, stream) in self.proc_entries.iter().enumerate() {
+            if !stream.entries.is_empty() {
                 queue.push(Reverse(order(column, 0)));
             }
         }
         std::iter::from_fn(move || {
             let Reverse((sequence, _, _, column, row)) = queue.pop()?;
-            let stream = &self.transcripts[column];
-            if row + 1 < stream.items.len() {
+            let stream = &self.proc_entries[column];
+            if row + 1 < stream.entries.len() {
                 queue.push(Reverse(order(column, row + 1)));
             }
-            Some((stream.instance, sequence, &stream.items[row].1))
+            Some((stream.instance, sequence, &stream.entries[row].1))
         })
     }
 }
@@ -157,10 +157,10 @@ pub async fn read_session<R: VolumeReader>(
         let Some(next) = page.next_cursor else { break };
         after = Some(next);
     }
-    let mut transcripts = Vec::with_capacity(procs.len());
+    let mut proc_entries = Vec::with_capacity(procs.len());
     for proc in procs
         .iter()
-        .filter(|proc| tail_per_proc != 0 && proc.driver.has_transcript())
+        .filter(|proc| tail_per_proc != 0 && proc.driver.has_entries())
     {
         let page = view
             .scan_prefix(
@@ -170,7 +170,7 @@ pub async fn read_session<R: VolumeReader>(
                 tail_per_proc.min(4096),
             )
             .await?;
-        let mut fold = TranscriptProjection::default();
+        let mut fold = EntryProjection::default();
         let mut positions = std::collections::BTreeMap::new();
         for (key, value) in page.entries {
             let Some(SessionKey::Log {
@@ -178,28 +178,28 @@ pub async fn read_session<R: VolumeReader>(
                 seq,
             }) = SessionKey::decode(&key)
             else {
-                return Err(invalid("invalid transcript key"));
+                return Err(invalid("invalid entry key"));
             };
             if log_proc != proc.id.0 {
-                return Err(invalid("transcript is outside its Proc"));
+                return Err(invalid("entry is outside its Proc"));
             }
-            let item: TranscriptItem = decode(&value)?;
+            let item: ProcEntry = decode(&value)?;
             positions
                 .entry(item.key.clone())
                 .and_modify(|first: &mut u64| *first = (*first).min(seq))
                 .or_insert(seq);
             fold.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq: seq,
-                    item_offset: 0,
+                    entry_offset: 0,
                 },
                 item,
             );
         }
-        transcripts.push(ProcTranscript {
+        proc_entries.push(ProcEntries {
             instance: proc.instance(),
-            items: fold
-                .into_items()
+            entries: fold
+                .into_entries()
                 .map(|item| (positions[&item.key], item))
                 .collect(),
             provisional: Vec::new(),
@@ -212,13 +212,13 @@ pub async fn read_session<R: VolumeReader>(
         session,
         cursor: view.cursor().clone(),
         procs,
-        transcripts,
+        proc_entries,
         pending,
         approval_receipts,
     })
 }
 
-/// Reads approval activity without scanning Proc records or transcript tails.
+/// Reads approval activity without scanning Proc records or entry tails.
 pub async fn read_approval_activity(
     view: &impl ReadView,
     session: SessionId,
@@ -249,11 +249,11 @@ async fn session_record(view: &impl ReadView, id: SessionId) -> Result<SessionRe
 
 fn approval_activity<'a>(
     pending: &'a [PendingIntent],
-    receipts: &'a [MobileApprovalReceipt],
+    receipts: &'a [ApprovalReceipt],
 ) -> impl Iterator<Item = ApprovalActivity> + 'a {
     pending
         .iter()
-        .filter(|pending| is_mobile_approval(&pending.intent.payload))
+        .filter(|pending| is_approval_intent(&pending.intent.payload))
         .map(|pending| ApprovalActivity {
             key: ApprovalKey {
                 sender: HostId(pending.intent.sender.0),
@@ -265,7 +265,7 @@ fn approval_activity<'a>(
         .chain(
             receipts
                 .iter()
-                .filter(|receipt| is_mobile_approval(&receipt.signed))
+                .filter(|receipt| is_approval_intent(&receipt.signed))
                 .map(|receipt| ApprovalActivity {
                     key: ApprovalKey {
                         sender: receipt.sender,
@@ -280,7 +280,7 @@ fn approval_activity<'a>(
 async fn read_approvals(
     view: &impl ReadView,
     now_ms: u64,
-) -> Result<(Vec<PendingIntent>, Vec<MobileApprovalReceipt>), StoreError> {
+) -> Result<(Vec<PendingIntent>, Vec<ApprovalReceipt>), StoreError> {
     let page = view
         .scan_prefix(
             b"approvals/recent/",
@@ -342,7 +342,7 @@ async fn read_receipt(
     view: &impl ReadView,
     sender: [u8; 32],
     id: [u8; 16],
-) -> Result<Option<MobileApprovalReceipt>, StoreError> {
+) -> Result<Option<ApprovalReceipt>, StoreError> {
     let key = SessionKey::ApprovalReceipt { sender, id }.encode();
     view.get(&key)
         .await?
@@ -350,8 +350,8 @@ async fn read_receipt(
         .transpose()
 }
 
-fn decode_receipt(key: &[u8], value: &[u8]) -> Result<MobileApprovalReceipt, StoreError> {
-    let receipt: MobileApprovalReceipt = decode(value)?;
+fn decode_receipt(key: &[u8], value: &[u8]) -> Result<ApprovalReceipt, StoreError> {
+    let receipt: ApprovalReceipt = decode(value)?;
     if SessionKey::decode(key)
         != Some(SessionKey::ApprovalReceipt {
             sender: receipt.sender.0,
@@ -438,9 +438,8 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use octoii_core::proc_kernel::{
-        AccessMode, AccountSource, DispatchId, HostId as ProcHost, ItemId, MessageRole, ProcId,
-        ProcKind, ProcState, PtySnapshotTrigger, RunId, TranscriptContent, TranscriptKey, WorkMode,
-        WorkspaceId,
+        AccessMode, AccountSource, DispatchId, EntryBody, EntryId, EntryKey, HostId as ProcHost,
+        MessageRole, ProcId, ProcKind, ProcState, PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
     };
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
 
@@ -471,9 +470,9 @@ mod tests {
         };
         let encode = |row: &SessionRecord| Bytes::from(postcard::to_stdvec(row).unwrap());
         let mut writes = vec![put(SessionKey::Meta, encode(&session))];
-        let key = TranscriptKey {
+        let key = EntryKey {
             run_id: RunId("one".into()),
-            item_id: ItemId("answer".into()),
+            entry_id: EntryId("answer".into()),
         };
         for number in [5, 6, 8] {
             let proc = ProcRecord {
@@ -518,11 +517,11 @@ mod tests {
                 continue;
             }
             for revision in [1, 2] {
-                let item = TranscriptItem {
+                let item = ProcEntry {
                     key: key.clone(),
                     dispatch_id: None,
                     revision,
-                    content: TranscriptContent::Message {
+                    body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: format!("answer {number}/{revision}"),
                     },
@@ -651,13 +650,13 @@ mod tests {
                 .all(|intent| intent.state == PendingState::PendingHost)
         );
 
-        let receipt = |id, status| MobileApprovalReceipt {
+        let receipt = |id, status| ApprovalReceipt {
             sender: ProcHost(mobile.0),
             id: DispatchId(id),
             status,
             signed: vec![1, 2, 3],
         };
-        let oldest = receipt([0; 16], MobileApprovalStatus::Expired);
+        let oldest = receipt([0; 16], ApprovalStatus::Expired);
         let head = writer
             .commit(volume, &lease, Some(&head), vec![put_receipt(&oldest)])
             .await
@@ -674,11 +673,11 @@ mod tests {
 
         let mut writes = vec![put_receipt_index(&oldest, 255)];
         for number in 1..APPROVAL_RECEIPT_LIMIT as u8 {
-            let filler = receipt([number; 16], MobileApprovalStatus::Rejected);
+            let filler = receipt([number; 16], ApprovalStatus::Rejected);
             writes.push(put_receipt(&filler));
             writes.push(put_receipt_index(&filler, 512 - u64::from(number)));
         }
-        let newest = receipt([u8::MAX; 16], MobileApprovalStatus::Accepted);
+        let newest = receipt([u8::MAX; 16], ApprovalStatus::Accepted);
         writes.push(put_receipt(&newest));
         writes.push(put_receipt_index(&newest, 512));
         let head = writer
@@ -704,7 +703,7 @@ mod tests {
                 Some(&head),
                 vec![put_receipt(&receipt(
                     [u8::MAX; 16],
-                    MobileApprovalStatus::Executed,
+                    ApprovalStatus::Executed,
                 ))],
             )
             .await
@@ -729,10 +728,10 @@ mod tests {
         let volume = Volume::Session([2; 16]);
         writer.open_volume(volume).await.unwrap();
         let lease = writer.acquire_lease(volume, 50).await.unwrap();
-        let receipt = MobileApprovalReceipt {
+        let receipt = ApprovalReceipt {
             sender: ProcHost([3; 32]),
             id: DispatchId([4; 16]),
-            status: MobileApprovalStatus::Accepted,
+            status: ApprovalStatus::Accepted,
             signed: vec![1, 2, 3],
         };
         writer
@@ -748,10 +747,10 @@ mod tests {
 
     #[test]
     fn receipt_rejects_a_mismatched_sender_or_dispatch_id() {
-        let receipt = MobileApprovalReceipt {
+        let receipt = ApprovalReceipt {
             sender: ProcHost([1; 32]),
             id: DispatchId([2; 16]),
-            status: MobileApprovalStatus::Executed,
+            status: ApprovalStatus::Executed,
             signed: vec![1, 2, 3],
         };
         let value = postcard::to_stdvec(&receipt).unwrap();
@@ -764,7 +763,7 @@ mod tests {
         }
     }
 
-    fn put_receipt(receipt: &MobileApprovalReceipt) -> WriteOp {
+    fn put_receipt(receipt: &ApprovalReceipt) -> WriteOp {
         WriteOp::Put {
             key: SessionKey::ApprovalReceipt {
                 sender: receipt.sender.0,
@@ -776,7 +775,7 @@ mod tests {
         }
     }
 
-    fn put_receipt_index(receipt: &MobileApprovalReceipt, time_ms: u64) -> WriteOp {
+    fn put_receipt_index(receipt: &ApprovalReceipt, time_ms: u64) -> WriteOp {
         WriteOp::Put {
             key: SessionKey::ApprovalReceiptIndex {
                 time_ms,

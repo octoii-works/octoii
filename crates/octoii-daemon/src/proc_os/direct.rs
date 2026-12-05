@@ -4,9 +4,9 @@ use std::{
 };
 
 use octoii_core::proc_kernel::{
-    DirectProvider, DispatchId, Exploration, FileEdit, FilePatch, FinishedTranscript,
-    InteractionKind, ItemId, MessageRole, NoticeKind, PlanStep, RunId, StepState, TextKind,
-    TranscriptContent, TranscriptInteraction, TranscriptRun, TranscriptStatus, WorkStep,
+    DirectProvider, DispatchId, EntryBody, EntryId, ExecState, Exploration, FileEdit, FilePatch,
+    FinishedRun, InteractionKind, InteractionPrompt, MessageRole, NoticeKind, PlanStep, ProcAction,
+    RunBuffer, RunId, StatusEntry, TextKind,
 };
 use octoii_harness_claude::ClaudeAdapter;
 use octoii_harness_codex::CodexAdapter;
@@ -16,7 +16,7 @@ use octoii_harness_core::{
 };
 use serde_json::Value;
 
-use super::{store::host_error, transcript::Publisher};
+use super::{entry::Publisher, store::host_error};
 use octoii_client::proc_os::ProcRpcError;
 
 pub(super) struct DirectSession {
@@ -90,12 +90,12 @@ impl DirectSession {
         dispatch: DispatchId,
         prompt: String,
         live: &Publisher,
-    ) -> FinishedTranscript {
+    ) -> FinishedRun {
         let correlation = TurnCorrelation {
             provider_handle: self.handle.clone(),
             logical_turn_id: id.0.clone(),
         };
-        let mut run = TranscriptRun::new(id, Some(dispatch));
+        let mut run = RunBuffer::new(id, Some(dispatch));
         let status = match self
             .adapter
             .start_turn(StartTurn {
@@ -109,8 +109,8 @@ impl DirectSession {
         };
         live.emit(
             run.replace(
-                ItemId("outcome".into()),
-                TranscriptContent::Status(TranscriptStatus::Notice {
+                EntryId("outcome".into()),
+                EntryBody::Status(StatusEntry::Notice {
                     kind: status,
                     summary: match status {
                         NoticeKind::Completed => "Provider completed the turn",
@@ -123,8 +123,8 @@ impl DirectSession {
                 }),
             ),
         );
-        FinishedTranscript {
-            items: run.finish(),
+        FinishedRun {
+            entries: run.finish(),
             status,
         }
     }
@@ -132,7 +132,7 @@ impl DirectSession {
     async fn collect(
         &self,
         correlation: &TurnCorrelation,
-        run: &mut TranscriptRun,
+        run: &mut RunBuffer,
         live: &Publisher,
     ) -> NoticeKind {
         let mut tools = BTreeMap::new();
@@ -155,8 +155,8 @@ impl DirectSession {
 }
 
 fn project(
-    run: &mut TranscriptRun,
-    tools: &mut BTreeMap<String, WorkStep>,
+    run: &mut RunBuffer,
+    tools: &mut BTreeMap<String, ProcAction>,
     event: TurnEventKind,
     remaining: &mut usize,
     live: &Publisher,
@@ -165,7 +165,7 @@ fn project(
         TurnEventKind::TextDelta { text } => {
             *remaining = remaining.checked_sub(text.len()).ok_or(())?;
             live.emit(run.append(
-                ItemId("message".into()),
+                EntryId("message".into()),
                 TextKind::Message(MessageRole::Assistant),
                 text,
             ));
@@ -173,7 +173,7 @@ fn project(
         }
         TurnEventKind::ThoughtDelta { text } => {
             *remaining = remaining.checked_sub(text.len()).ok_or(())?;
-            live.emit(run.append(ItemId("reasoning".into()), TextKind::Reasoning, text));
+            live.emit(run.append(EntryId("reasoning".into()), TextKind::Reasoning, text));
             return Ok(None);
         }
         TurnEventKind::ToolCall {
@@ -183,10 +183,7 @@ fn project(
         } => {
             let step = new_step(name, &input);
             tools.insert(request_id.clone(), step.clone());
-            (
-                format!("work/{request_id}"),
-                TranscriptContent::WorkStep(step),
-            )
+            (format!("work/{request_id}"), EntryBody::Action(step))
         }
         TurnEventKind::ToolUpdate {
             request_id,
@@ -199,7 +196,7 @@ fn project(
             update_step(step, state(&status), output.as_ref());
             (
                 format!("work/{request_id}"),
-                TranscriptContent::WorkStep(step.clone()),
+                EntryBody::Action(step.clone()),
             )
         }
         TurnEventKind::StepList {
@@ -207,7 +204,7 @@ fn project(
             payload,
         } => (
             format!("plan/{request_id}"),
-            TranscriptContent::Plan(plan(&payload)),
+            EntryBody::Plan(plan(&payload)),
         ),
         TurnEventKind::Exploration { .. } => {
             // No kernel Proc identity accompanies provider-native delegation.
@@ -240,19 +237,19 @@ fn project(
     };
     let size = postcard::to_stdvec(&update).map_err(|_| ())?.len();
     *remaining = remaining.checked_sub(size).ok_or(())?;
-    live.emit(run.replace(ItemId(update.0), update.1));
+    live.emit(run.replace(EntryId(update.0), update.1));
     Ok(None)
 }
 
 fn interaction(
-    run: &mut TranscriptRun,
+    run: &mut RunBuffer,
     request_id: String,
     kind: InteractionKind,
     summary: &str,
-) -> Option<octoii_core::proc_kernel::LiveDelta> {
+) -> Option<octoii_core::proc_kernel::EntryDelta> {
     run.replace(
-        ItemId(format!("interaction/{request_id}")),
-        TranscriptContent::Interaction(TranscriptInteraction {
+        EntryId(format!("interaction/{request_id}")),
+        EntryBody::Interaction(InteractionPrompt {
             request_id,
             kind,
             summary: summary.into(),
@@ -260,21 +257,21 @@ fn interaction(
     )
 }
 
-fn new_step(name: String, input: &Value) -> WorkStep {
-    let state = StepState::Running;
+fn new_step(name: String, input: &Value) -> ProcAction {
+    let state = ExecState::Running;
     match name.as_str() {
-        "commandExecution" | "Bash" => WorkStep::Command {
+        "commandExecution" | "Bash" => ProcAction::Command {
             label: "Command".into(),
             command: input["command"].as_str().map(str::to_owned),
             state,
             exit_code: None,
         },
-        "fileChange" | "Edit" | "Write" => WorkStep::FileEdit {
+        "fileChange" | "Edit" | "Write" => ProcAction::FileEdit {
             files: edits(input),
             state,
             unified_patch: None,
         },
-        "Read" => WorkStep::Explore {
+        "Read" => ProcAction::Explore {
             operations: input["file_path"]
                 .as_str()
                 .map(|path| Exploration::Read { path: path.into() })
@@ -282,14 +279,14 @@ fn new_step(name: String, input: &Value) -> WorkStep {
                 .collect(),
             state,
         },
-        "Glob" | "Grep" | "webSearch" => WorkStep::Explore {
+        "Glob" | "Grep" | "webSearch" => ProcAction::Explore {
             operations: vec![Exploration::Search {
                 query: None,
                 label: Some(name),
             }],
             state,
         },
-        _ => WorkStep::ToolCall {
+        _ => ProcAction::ToolCall {
             name,
             state,
             summary: None,
@@ -297,9 +294,9 @@ fn new_step(name: String, input: &Value) -> WorkStep {
     }
 }
 
-fn update_step(step: &mut WorkStep, next: StepState, output: Option<&Value>) {
+fn update_step(step: &mut ProcAction, next: ExecState, output: Option<&Value>) {
     match step {
-        WorkStep::Command {
+        ProcAction::Command {
             state, exit_code, ..
         } => {
             *state = next;
@@ -307,7 +304,7 @@ fn update_step(step: &mut WorkStep, next: StepState, output: Option<&Value>) {
                 .and_then(|output| output["exitCode"].as_i64())
                 .and_then(|code| i32::try_from(code).ok());
         }
-        WorkStep::FileEdit {
+        ProcAction::FileEdit {
             state,
             files,
             unified_patch,
@@ -330,7 +327,7 @@ fn update_step(step: &mut WorkStep, next: StepState, output: Option<&Value>) {
                 }
             }
         }
-        WorkStep::Explore { state, .. } | WorkStep::ToolCall { state, .. } => *state = next,
+        ProcAction::Explore { state, .. } | ProcAction::ToolCall { state, .. } => *state = next,
     }
 }
 
@@ -382,13 +379,13 @@ fn plan(payload: &Value) -> Vec<PlanStep> {
         .collect()
 }
 
-fn state(status: &str) -> StepState {
+fn state(status: &str) -> ExecState {
     match status {
-        "pending" => StepState::Pending,
-        "inProgress" | "in_progress" => StepState::Running,
-        "completed" => StepState::Completed,
-        "failed" => StepState::Failed,
-        "cancelled" => StepState::Cancelled,
-        _ => StepState::Unknown,
+        "pending" => ExecState::Pending,
+        "inProgress" | "in_progress" => ExecState::Running,
+        "completed" => ExecState::Completed,
+        "failed" => ExecState::Failed,
+        "cancelled" => ExecState::Cancelled,
+        _ => ExecState::Unknown,
     }
 }

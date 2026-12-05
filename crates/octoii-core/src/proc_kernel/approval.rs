@@ -8,7 +8,7 @@ const INTENT_TAG: &[u8] = b"octoii/proc/approve-input/v1\0";
 
 /// A resident-authorized request for one exact input to one Proc instance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MobileApprovalTicket {
+pub struct ApprovalTicket {
     pub id: DispatchId,
     pub session: SessionId,
     pub volume: [u8; 16],
@@ -22,18 +22,18 @@ pub struct MobileApprovalTicket {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MobileApprovalRequest {
-    pub ticket: MobileApprovalTicket,
+pub struct ApprovalRequest {
+    pub ticket: ApprovalTicket,
     pub text: String,
 }
 
-impl MobileApprovalRequest {
+impl ApprovalRequest {
     pub fn matches_ticket(&self) -> bool {
         self.ticket.input_digest == *blake3::hash(self.text.as_bytes()).as_bytes()
     }
 }
 
-impl MobileApprovalTicket {
+impl ApprovalTicket {
     fn context(&self) -> ApprovalContext {
         let mut digest = blake3::Hasher::new_derive_key("octoii/v1/approve-proc-input");
         digest.update(&self.session.0);
@@ -97,12 +97,12 @@ impl MobileApprovalTicket {
     }
 }
 
-pub fn is_mobile_approval(wire: &[u8]) -> bool {
+pub fn is_approval_intent(wire: &[u8]) -> bool {
     wire.starts_with(INTENT_TAG) && wire.len() <= 512
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum MobileApprovalStatus {
+pub enum ApprovalStatus {
     Accepted,
     Expired,
     Rejected,
@@ -112,10 +112,10 @@ pub enum MobileApprovalStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MobileApprovalReceipt {
+pub struct ApprovalReceipt {
     pub sender: HostId,
     pub id: DispatchId,
-    pub status: MobileApprovalStatus,
+    pub status: ApprovalStatus,
     pub signed: Vec<u8>,
 }
 
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn original_signature_survives_expiry_and_remains_bound_to_the_fence() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let ticket = MobileApprovalTicket {
+        let ticket = ApprovalTicket {
             id: DispatchId([1; 16]),
             session: SessionId([2; 16]),
             volume: [3; 16],
@@ -149,15 +149,15 @@ mod tests {
         ));
         assert!(ticket.verify_intent(&wire).is_ok());
         for changed in [
-            MobileApprovalTicket {
+            ApprovalTicket {
                 lease_epoch: 9,
                 ..ticket.clone()
             },
-            MobileApprovalTicket {
+            ApprovalTicket {
                 checkout_generation: 10,
                 ..ticket.clone()
             },
-            MobileApprovalTicket {
+            ApprovalTicket {
                 input_digest: [0; 32],
                 ..ticket.clone()
             },

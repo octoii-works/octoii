@@ -3,9 +3,9 @@ use std::path::Path;
 
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as v1, v2::schema as v2};
 use octoii_core::proc_kernel::{
-    DispatchId, Exploration, FileEdit, FilePatch, FinishedTranscript, ItemId, LiveDelta,
-    MessageRole, NoticeKind, PlanStep, RunId, StepState, TextKind, TranscriptContent,
-    TranscriptRun, TranscriptStatus, WorkStep,
+    DispatchId, EntryBody, EntryDelta, EntryId, ExecState, Exploration, FileEdit, FilePatch,
+    FinishedRun, MessageRole, NoticeKind, PlanStep, ProcAction, RunBuffer, RunId, StatusEntry,
+    TextKind,
 };
 
 use super::{AcpPromptOutcome, AcpSession, AcpSessionProtocol, AcpUpdate};
@@ -13,13 +13,13 @@ use super::{AcpPromptOutcome, AcpSession, AcpSessionProtocol, AcpUpdate};
 impl AcpSession {
     /// Run a single prompt and emit normalized hot updates while it is active.
     /// Acceptance in ACP v2 is distinct from completion of foreground work.
-    pub async fn run_transcript(
+    pub async fn run_entries(
         &mut self,
         run_id: RunId,
         dispatch_id: Option<DispatchId>,
         text: String,
-        mut live: impl FnMut(LiveDelta),
-    ) -> FinishedTranscript {
+        mut live: impl FnMut(EntryDelta),
+    ) -> FinishedRun {
         for _ in 0..super::UPDATE_CAPACITY {
             if self.updates.try_recv().is_err() {
                 break;
@@ -90,15 +90,15 @@ impl AcpSession {
         if let Some(delta) = projection.notice(status, status_summary(&status).into()) {
             live(delta);
         }
-        FinishedTranscript {
-            items: projection.run.finish(),
+        FinishedRun {
+            entries: projection.run.finish(),
             status,
         }
     }
 }
 
 struct RunProjection {
-    run: TranscriptRun,
+    run: RunBuffer,
     tools: BTreeMap<String, Tool>,
     next_notice: usize,
 }
@@ -106,13 +106,13 @@ struct RunProjection {
 impl RunProjection {
     fn new(run_id: RunId, dispatch_id: Option<DispatchId>) -> Self {
         Self {
-            run: TranscriptRun::new(run_id, dispatch_id),
+            run: RunBuffer::new(run_id, dispatch_id),
             tools: BTreeMap::new(),
             next_notice: 0,
         }
     }
 
-    fn v1(&mut self, update: v1::SessionUpdate) -> Option<LiveDelta> {
+    fn v1(&mut self, update: v1::SessionUpdate) -> Option<EntryDelta> {
         use v1::SessionUpdate as U;
         match update {
             U::AgentMessageChunk(chunk) => {
@@ -136,7 +136,7 @@ impl RunProjection {
                 };
                 let content = tool.content();
                 self.tools.insert(id.clone(), tool);
-                self.run.replace(ItemId(format!("tool/{id}")), content)
+                self.run.replace(EntryId(format!("tool/{id}")), content)
             }
             U::ToolCallUpdate(update) => {
                 let id = update.tool_call_id.to_string();
@@ -161,7 +161,7 @@ impl RunProjection {
                     tool.files = v1_files(content);
                 }
                 self.run
-                    .replace(ItemId(format!("tool/{id}")), tool.content())
+                    .replace(EntryId(format!("tool/{id}")), tool.content())
             }
             U::Plan(plan) => self.v1_plan("default", plan.entries),
             U::PlanUpdate(plan) => match plan.plan {
@@ -180,7 +180,7 @@ impl RunProjection {
         }
     }
 
-    fn v2(&mut self, update: v2::SessionUpdate) -> Option<LiveDelta> {
+    fn v2(&mut self, update: v2::SessionUpdate) -> Option<EntryDelta> {
         use v2::SessionUpdate as U;
         match update {
             U::AgentMessageChunk(chunk) => {
@@ -209,7 +209,7 @@ impl RunProjection {
                 }
                 match update.status {
                     MaybeUndefined::Value(status) => tool.state = v2_tool_status(status),
-                    MaybeUndefined::Null => tool.state = StepState::Pending,
+                    MaybeUndefined::Null => tool.state = ExecState::Pending,
                     MaybeUndefined::Undefined => {}
                 }
                 match update.locations {
@@ -233,7 +233,7 @@ impl RunProjection {
                     MaybeUndefined::Undefined => {}
                 }
                 self.run
-                    .replace(ItemId(format!("tool/{id}")), tool.content())
+                    .replace(EntryId(format!("tool/{id}")), tool.content())
             }
             U::PlanUpdate(plan) => match plan.plan {
                 v2::PlanUpdateContent::Items(plan) => {
@@ -243,11 +243,11 @@ impl RunProjection {
                         .map(|entry| PlanStep {
                             label: entry.content,
                             state: match entry.status {
-                                v2::PlanEntryStatus::Pending => StepState::Pending,
-                                v2::PlanEntryStatus::InProgress => StepState::Running,
-                                v2::PlanEntryStatus::Completed => StepState::Completed,
-                                v2::PlanEntryStatus::Cancelled => StepState::Cancelled,
-                                _ => StepState::Unknown,
+                                v2::PlanEntryStatus::Pending => ExecState::Pending,
+                                v2::PlanEntryStatus::InProgress => ExecState::Running,
+                                v2::PlanEntryStatus::Completed => ExecState::Completed,
+                                v2::PlanEntryStatus::Cancelled => ExecState::Cancelled,
+                                _ => ExecState::Unknown,
                             },
                         })
                         .collect();
@@ -265,7 +265,7 @@ impl RunProjection {
         }
     }
 
-    fn append_v1(&mut self, kind: TextKind, chunk: v1::ContentChunk) -> Option<LiveDelta> {
+    fn append_v1(&mut self, kind: TextKind, chunk: v1::ContentChunk) -> Option<EntryDelta> {
         let v1::ContentBlock::Text(text) = chunk.content else {
             return None;
         };
@@ -274,7 +274,7 @@ impl RunProjection {
             .append(text_key(kind, id.as_deref()), kind, text.text)
     }
 
-    fn append_v2(&mut self, kind: TextKind, chunk: v2::ContentChunk) -> Option<LiveDelta> {
+    fn append_v2(&mut self, kind: TextKind, chunk: v2::ContentChunk) -> Option<EntryDelta> {
         let v2::ContentBlock::Text(text) = chunk.content else {
             return None;
         };
@@ -290,7 +290,7 @@ impl RunProjection {
         kind: TextKind,
         id: &str,
         content: MaybeUndefined<Vec<v2::ContentBlock>>,
-    ) -> Option<LiveDelta> {
+    ) -> Option<EntryDelta> {
         let text = match content {
             MaybeUndefined::Value(content) => content
                 .into_iter()
@@ -305,11 +305,11 @@ impl RunProjection {
         self.run.replace(
             text_key(kind, Some(id)),
             match kind {
-                TextKind::Message(role) => TranscriptContent::Message {
+                TextKind::Message(role) => EntryBody::Message {
                     role,
                     markdown: text,
                 },
-                TextKind::Reasoning => TranscriptContent::Reasoning {
+                TextKind::Reasoning => EntryBody::Reasoning {
                     summary: None,
                     detail: text,
                 },
@@ -317,7 +317,7 @@ impl RunProjection {
         )
     }
 
-    fn v1_plan(&mut self, id: &str, entries: Vec<v1::PlanEntry>) -> Option<LiveDelta> {
+    fn v1_plan(&mut self, id: &str, entries: Vec<v1::PlanEntry>) -> Option<EntryDelta> {
         self.plan(
             id,
             entries
@@ -325,42 +325,42 @@ impl RunProjection {
                 .map(|entry| PlanStep {
                     label: entry.content,
                     state: match entry.status {
-                        v1::PlanEntryStatus::Pending => StepState::Pending,
-                        v1::PlanEntryStatus::InProgress => StepState::Running,
-                        v1::PlanEntryStatus::Completed => StepState::Completed,
-                        _ => StepState::Unknown,
+                        v1::PlanEntryStatus::Pending => ExecState::Pending,
+                        v1::PlanEntryStatus::InProgress => ExecState::Running,
+                        v1::PlanEntryStatus::Completed => ExecState::Completed,
+                        _ => ExecState::Unknown,
                     },
                 })
                 .collect(),
         )
     }
 
-    fn markdown_plan(&mut self, id: &str, label: String) -> Option<LiveDelta> {
+    fn markdown_plan(&mut self, id: &str, label: String) -> Option<EntryDelta> {
         self.plan(
             id,
             vec![PlanStep {
                 label,
-                state: StepState::Unknown,
+                state: ExecState::Unknown,
             }],
         )
     }
 
-    fn plan(&mut self, id: &str, steps: Vec<PlanStep>) -> Option<LiveDelta> {
+    fn plan(&mut self, id: &str, steps: Vec<PlanStep>) -> Option<EntryDelta> {
         self.run
-            .replace(ItemId(format!("plan/{id}")), TranscriptContent::Plan(steps))
+            .replace(EntryId(format!("plan/{id}")), EntryBody::Plan(steps))
     }
 
-    fn notice(&mut self, kind: NoticeKind, summary: String) -> Option<LiveDelta> {
+    fn notice(&mut self, kind: NoticeKind, summary: String) -> Option<EntryDelta> {
         let id = self.next_notice;
         self.next_notice = id.checked_add(1)?;
         self.run.replace(
-            ItemId(format!("notice/{id}")),
-            TranscriptContent::Status(TranscriptStatus::Notice { kind, summary }),
+            EntryId(format!("notice/{id}")),
+            EntryBody::Status(StatusEntry::Notice { kind, summary }),
         )
     }
 }
 
-fn text_key(kind: TextKind, id: Option<&str>) -> ItemId {
+fn text_key(kind: TextKind, id: Option<&str>) -> EntryId {
     let prefix = match kind {
         TextKind::Message(MessageRole::User) => "user",
         TextKind::Message(MessageRole::Assistant) => "assistant",
@@ -368,7 +368,7 @@ fn text_key(kind: TextKind, id: Option<&str>) -> ItemId {
     };
     // v1 peers can omit the native message ID. Use one item per channel for
     // those chunks, separately from any explicitly identified message.
-    ItemId(match id {
+    EntryId(match id {
         Some(id) => format!("{prefix}/id/{id}"),
         None => format!("{prefix}/unidentified"),
     })
@@ -396,7 +396,7 @@ struct Tool {
     name: Option<String>,
     title: Option<String>,
     kind: ToolKind,
-    state: StepState,
+    state: ExecState,
     locations: Vec<String>,
     files: Vec<FileEdit>,
     unified_patch: Option<String>,
@@ -408,7 +408,7 @@ impl Default for Tool {
             name: None,
             title: None,
             kind: ToolKind::Other,
-            state: StepState::Pending,
+            state: ExecState::Pending,
             locations: Vec::new(),
             files: Vec::new(),
             unified_patch: None,
@@ -417,7 +417,7 @@ impl Default for Tool {
 }
 
 impl Tool {
-    fn content(&self) -> TranscriptContent {
+    fn content(&self) -> EntryBody {
         let label = self
             .title
             .clone()
@@ -428,8 +428,8 @@ impl Tool {
         } else {
             &ToolKind::Edit
         };
-        TranscriptContent::WorkStep(match kind {
-            ToolKind::Read => WorkStep::Explore {
+        EntryBody::Action(match kind {
+            ToolKind::Read => ProcAction::Explore {
                 operations: self
                     .locations
                     .iter()
@@ -437,20 +437,20 @@ impl Tool {
                     .collect(),
                 state: self.state,
             },
-            ToolKind::Search => WorkStep::Explore {
+            ToolKind::Search => ProcAction::Explore {
                 operations: vec![Exploration::Search {
                     query: None,
                     label: Some(label),
                 }],
                 state: self.state,
             },
-            ToolKind::Command => WorkStep::Command {
+            ToolKind::Command => ProcAction::Command {
                 label,
                 command: None,
                 state: self.state,
                 exit_code: None,
             },
-            ToolKind::Edit => WorkStep::FileEdit {
+            ToolKind::Edit => ProcAction::FileEdit {
                 files: if self.files.is_empty() {
                     self.locations
                         .iter()
@@ -462,7 +462,7 @@ impl Tool {
                 state: self.state,
                 unified_patch: self.unified_patch.clone(),
             },
-            ToolKind::Other => WorkStep::ToolCall {
+            ToolKind::Other => ProcAction::ToolCall {
                 name: self.name.clone().unwrap_or(label),
                 state: self.state,
                 summary: self.title.clone(),
@@ -552,26 +552,26 @@ fn v2_tool_kind(kind: v2::ToolKind) -> ToolKind {
     }
 }
 
-fn v1_tool_status(status: v1::ToolCallStatus) -> StepState {
+fn v1_tool_status(status: v1::ToolCallStatus) -> ExecState {
     use v1::ToolCallStatus::*;
     match status {
-        Pending => StepState::Pending,
-        InProgress => StepState::Running,
-        Completed => StepState::Completed,
-        Failed => StepState::Failed,
-        _ => StepState::Unknown,
+        Pending => ExecState::Pending,
+        InProgress => ExecState::Running,
+        Completed => ExecState::Completed,
+        Failed => ExecState::Failed,
+        _ => ExecState::Unknown,
     }
 }
 
-fn v2_tool_status(status: v2::ToolCallStatus) -> StepState {
+fn v2_tool_status(status: v2::ToolCallStatus) -> ExecState {
     use v2::ToolCallStatus::*;
     match status {
-        Pending => StepState::Pending,
-        InProgress => StepState::Running,
-        Completed => StepState::Completed,
-        Failed => StepState::Failed,
-        Cancelled => StepState::Cancelled,
-        _ => StepState::Unknown,
+        Pending => ExecState::Pending,
+        InProgress => ExecState::Running,
+        Completed => ExecState::Completed,
+        Failed => ExecState::Failed,
+        Cancelled => ExecState::Cancelled,
+        _ => ExecState::Unknown,
     }
 }
 
@@ -607,7 +607,7 @@ fn status_summary(status: &NoticeKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::{TranscriptDelta, TranscriptPosition, TranscriptProjection};
+    use octoii_core::proc_kernel::{EntryPatch, EntryPosition, EntryProjection};
     use serde_json::json;
 
     #[test]
@@ -633,7 +633,7 @@ mod tests {
             .v2(v2::SessionUpdate::ToolCallUpdate(update))
             .unwrap();
         assert_eq!(first.key, second.key);
-        let TranscriptDelta::Replace(TranscriptContent::WorkStep(WorkStep::FileEdit {
+        let EntryPatch::Replace(EntryBody::Action(ProcAction::FileEdit {
             files,
             unified_patch,
             state,
@@ -642,7 +642,7 @@ mod tests {
             panic!("the file diff must survive a status-only patch");
         };
         assert_eq!(files[0].path, "/work/file.rs");
-        assert_eq!(*state, StepState::Completed);
+        assert_eq!(*state, ExecState::Completed);
         assert_eq!(unified_patch.as_deref(), Some(patch));
         assert!(
             !serde_json::to_string(&first)
@@ -650,19 +650,19 @@ mod tests {
                 .contains("payload excluded")
         );
 
-        let mut model = TranscriptProjection::default();
+        let mut model = EntryProjection::default();
         model.apply_live(first);
         model.apply_live(second);
         for item in adapter.run.finish() {
             model.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq: 1,
-                    item_offset: 0,
+                    entry_offset: 0,
                 },
                 item,
             );
         }
-        assert_eq!(model.items().count(), 1);
+        assert_eq!(model.entries().count(), 1);
     }
 
     #[test]

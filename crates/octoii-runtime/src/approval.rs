@@ -1,26 +1,26 @@
 use ed25519_dalek::SigningKey;
 use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
-use octoii_core::proc_kernel::{DispatchId, MobileApprovalRequest, SessionId};
+use octoii_core::proc_kernel::{ApprovalRequest, DispatchId, SessionId};
 use octoii_storage::{
     Cursor, HostId, InboxEntry, InboxStore, ReadView, SessionKey, StoreError, Volume,
 };
 
 /// A paired device's signing identity, supplied by the mobile host's secure UI.
-pub struct MobileApprover(SigningKey);
+pub struct DeviceApprover(SigningKey);
 
 /// Canonical request and exact verified snapshot shown by the host for confirmation.
-pub struct MobileApprovalReview {
-    request: MobileApprovalRequest,
+pub struct ApprovalReview {
+    request: ApprovalRequest,
     cursor: Cursor,
 }
 
-impl MobileApprovalReview {
-    pub fn request(&self) -> &MobileApprovalRequest {
+impl ApprovalReview {
+    pub fn request(&self) -> &ApprovalRequest {
         &self.request
     }
 }
 
-impl MobileApprover {
+impl DeviceApprover {
     pub fn new(identity: SigningKey) -> Self {
         Self(identity)
     }
@@ -49,7 +49,7 @@ impl MobileApprover {
         view: &impl ReadView,
         id: DispatchId,
         now_ms: u64,
-    ) -> Result<MobileApprovalReview, StoreError> {
+    ) -> Result<ApprovalReview, StoreError> {
         let request = self.request(view, id).await?;
         let cursor = view.cursor().clone();
         if now_ms >= request.ticket.expires_ms || cursor.epoch() != request.ticket.lease_epoch {
@@ -62,14 +62,14 @@ impl MobileApprover {
         if view.get(&receipt.encode()).await?.is_some() {
             return Err(StoreError::Unauthorized);
         }
-        Ok(MobileApprovalReview { request, cursor })
+        Ok(ApprovalReview { request, cursor })
     }
 
     /// Queue the reviewed request only after the trusted host confirms it with the user.
     pub async fn approve_review(
         &self,
         inbox: &impl InboxStore,
-        review: MobileApprovalReview,
+        review: ApprovalReview,
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.approve(inbox, &review.request, &review.cursor, now_ms)
@@ -94,12 +94,12 @@ impl MobileApprover {
         &self,
         view: &impl ReadView,
         id: DispatchId,
-    ) -> Result<MobileApprovalRequest, StoreError> {
+    ) -> Result<ApprovalRequest, StoreError> {
         let wire = view
             .get(&SessionKey::ApprovalRequest(&id.0).encode())
             .await?
             .ok_or(StoreError::Unauthorized)?;
-        let (request, trailing): (MobileApprovalRequest, _) =
+        let (request, trailing): (ApprovalRequest, _) =
             postcard::take_from_bytes(&wire).map_err(|_| StoreError::Unauthorized)?;
         if !trailing.is_empty() || request.ticket.id != id || !request.matches_ticket() {
             return Err(StoreError::Unauthorized);
@@ -113,7 +113,7 @@ impl MobileApprover {
     pub async fn approve(
         &self,
         inbox: &impl InboxStore,
-        request: &MobileApprovalRequest,
+        request: &ApprovalRequest,
         from: &Cursor,
         now_ms: u64,
     ) -> Result<(), StoreError> {
@@ -144,11 +144,7 @@ impl MobileApprover {
             .await
     }
 
-    fn check_request(
-        &self,
-        request: &MobileApprovalRequest,
-        from: &Cursor,
-    ) -> Result<(), StoreError> {
+    fn check_request(&self, request: &ApprovalRequest, from: &Cursor) -> Result<(), StoreError> {
         let ticket = &request.ticket;
         let volume = Volume::Session(ticket.session.0).id(HostId(ticket.writer.0));
         if self.0.verifying_key().to_bytes() != ticket.approver.0

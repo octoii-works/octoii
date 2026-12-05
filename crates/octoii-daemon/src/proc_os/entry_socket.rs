@@ -1,15 +1,15 @@
 use std::io;
 
-use octoii_client::proc_os::{Frame, TranscriptFrame};
+use octoii_client::proc_os::{EntryFrame, Frame};
 use octoii_core::proc_kernel::SyscallReply;
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch};
 
-use super::{runtime::Runtime, send, send_reply, transcript::TranscriptTail};
+use super::{entry::EntryTail, runtime::Runtime, send, send_reply};
 
 pub(super) async fn serve(
     stream: &mut UnixStream,
     runtime: &Runtime,
-    mut tail: TranscriptTail,
+    mut tail: EntryTail,
     mut closing: watch::Receiver<()>,
 ) -> io::Result<()> {
     send_reply(stream, Ok(SyscallReply::Ack)).await?;
@@ -25,11 +25,9 @@ pub(super) async fn serve(
             Ok(Some(frame)) => {
                 let terminal = matches!(
                     frame,
-                    TranscriptFrame::ResyncRequired
-                        | TranscriptFrame::ColdGap
-                        | TranscriptFrame::Ended
+                    EntryFrame::ResyncRequired | EntryFrame::ColdGap | EntryFrame::Ended
                 );
-                send(stream, &Frame::Transcript(frame)).await?;
+                send(stream, &Frame::Entry(frame)).await?;
                 if terminal {
                     return Ok(());
                 }

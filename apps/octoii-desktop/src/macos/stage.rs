@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use super::live_transcript::{self, HotRows, Selection as LiveSelection};
+use super::live_entries::{self, HotRows, Selection as LiveSelection};
 use super::terminal::{
     ControlAction, ControlState, FrameOutcome, TerminalMount, TerminalPresentation,
     TerminalSnapshot,
@@ -119,7 +119,7 @@ struct Worker {
     events: mpsc::Receiver<NativeEvent>,
     terminal_updates: watch::Receiver<Option<TerminalUpdate>>,
     actions: mpsc::Sender<UserAction>,
-    transcript_sessions: watch::Sender<std::collections::BTreeSet<SessionId>>,
+    agent_sessions: watch::Sender<std::collections::BTreeSet<SessionId>>,
     live_selection: watch::Sender<LiveSelection>,
     terminal: watch::Sender<TerminalSelection>,
     controls: mpsc::Sender<ControlRequest>,
@@ -232,7 +232,7 @@ impl StageHost {
             self.apply_terminal_update(app, window, update)?;
         }
         if let Some(worker) = &self.worker {
-            let live = octoii_ui::workbench::selected_transcript(&self.display, app, window)?;
+            let live = octoii_ui::workbench::selected_entries(&self.display, app, window)?;
             worker.live_selection.send_if_modified(|current| {
                 if current.as_ref().map(|(instance, _)| instance)
                     == live.as_ref().map(|(instance, _)| instance)
@@ -262,13 +262,13 @@ impl StageHost {
                 self.terminal
                     .control_state(app, window, control.mount, ControlState::Observer)?;
             }
-            let mut sessions = octoii_ui::stage::transcript_sessions(&self.display, app, window)?;
+            let mut sessions = octoii_ui::stage::agent_sessions(&self.display, app, window)?;
             sessions.extend(octoii_ui::workbench::selected_session(
                 &self.display,
                 app,
                 window,
             )?);
-            worker.transcript_sessions.send_if_modified(|current| {
+            worker.agent_sessions.send_if_modified(|current| {
                 if *current == sessions {
                     return false;
                 }
@@ -579,8 +579,8 @@ impl Worker {
         let (terminal_updates, updates) = watch::channel(None);
         let (actions, submit) = mpsc::channel(2);
         let (stop, stopped) = watch::channel(());
-        let (transcript_sessions, selection) = watch::channel(Default::default());
-        let (live_selection, transcript) = watch::channel(None);
+        let (agent_sessions, selection) = watch::channel(Default::default());
+        let (live_selection, entries) = watch::channel(None);
         let (terminal, terminal_selection) = watch::channel(TerminalSelection::default());
         let (controls, control_requests) = mpsc::channel(2);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -600,7 +600,7 @@ impl Worker {
                     submit,
                     Selections {
                         session: selection,
-                        transcript,
+                        entries,
                         terminal: TerminalSession {
                             selection: terminal_selection,
                             controls: control_requests,
@@ -613,7 +613,7 @@ impl Worker {
             events: receive,
             terminal_updates: updates,
             actions,
-            transcript_sessions,
+            agent_sessions,
             live_selection,
             terminal,
             controls,
@@ -669,7 +669,7 @@ async fn run(
 ) {
     let (publish, rows) = watch::channel(None);
     let live = LiveSession {
-        selection: selection.transcript,
+        selection: selection.entries,
         publish,
     };
     tokio::select! {
@@ -680,7 +680,7 @@ async fn run(
 
 struct Selections {
     session: watch::Receiver<std::collections::BTreeSet<SessionId>>,
-    transcript: watch::Receiver<LiveSelection>,
+    entries: watch::Receiver<LiveSelection>,
     terminal: TerminalSession,
 }
 
@@ -713,7 +713,7 @@ async fn read_volumes(
             changed = hot.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; false },
         };
         if refresh {
-            let transcript_sessions = selection.borrow_and_update().clone();
+            let agent_sessions = selection.borrow_and_update().clone();
             baseline = async {
                 if reader.is_none() {
                     reader = Some(DesktopReader::open_locked(directory, daemon)?);
@@ -724,7 +724,7 @@ async fn read_volumes(
                 reader
                     .as_ref()
                     .expect("initialized reader")
-                    .workbench_with_transcripts(now, &transcript_sessions)
+                    .workbench_with_entries(now, &agent_sessions)
                     .await
             }
             .await
@@ -768,7 +768,7 @@ async fn run_display(
                 _ = submit(directory, &credential, sender, &mut actions) => {},
                 _ = observe_terminal(directory, &credential, sender, &mut terminal.selection) => {},
                 _ = control_terminal(directory, &credential, sender, &mut terminal.controls) => {},
-                _ = live_transcript::follow(directory, &credential, &mut live.selection, &live.publish) => {},
+                _ = live_entries::follow(directory, &credential, &mut live.selection, &live.publish) => {},
             }
             live.publish.send_replace(None);
             while actions.try_recv().is_ok() {}

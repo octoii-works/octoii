@@ -67,10 +67,10 @@ impl Runtime {
                     .map_err(ui_error)?
                     .ok_or(UiError::UnknownBlock)
             }
-            kind @ (BlockTarget::Terminal(_) | BlockTarget::Transcript(_)) => {
+            kind @ (BlockTarget::Terminal(_) | BlockTarget::Agent(_)) => {
                 let (target, terminal) = match kind {
                     BlockTarget::Terminal(target) => (target, true),
-                    BlockTarget::Transcript(target) => (target, false),
+                    BlockTarget::Agent(target) => (target, false),
                     _ => unreachable!(),
                 };
                 let instance = state
@@ -83,7 +83,7 @@ impl Runtime {
                 let available = if terminal {
                     matches!(proc.driver, DriverKind::Pty { .. })
                 } else {
-                    proc.driver.has_transcript()
+                    proc.driver.has_entries()
                 };
                 if !available {
                     return Err(UiError::UnknownBlock);
@@ -91,7 +91,7 @@ impl Runtime {
                 let kind = if terminal {
                     BlockKind::Terminal(proc.id)
                 } else {
-                    BlockKind::Transcript(proc.id)
+                    BlockKind::Agent(proc.id)
                 };
                 state
                     .store
@@ -283,7 +283,7 @@ impl Runtime {
             BlockKind::Browser(_) => {
                 state.authorize_preview_pane(principal, pane, true, self.now())?
             }
-            BlockKind::Transcript(_) => {
+            BlockKind::Agent(_) => {
                 state
                     .kernel
                     .authorize(principal, Operation::ReadProc(pane.owner), self.now())?;

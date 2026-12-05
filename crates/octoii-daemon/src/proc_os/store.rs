@@ -15,9 +15,9 @@ use octoii_client::{
     proc_os::ProcRpcError,
 };
 use octoii_core::proc_kernel::{
-    BlockKind, BlockRef, DiffLineKind, DiffRef, HostId, Kernel, KernelSnapshot, LocalProcState,
-    ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId, SessionRecord,
-    TranscriptPage, WorkspaceRegistration,
+    BlockKind, BlockRef, DiffLineKind, DiffRef, EntryPage, HostId, Kernel, KernelSnapshot,
+    LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId,
+    SessionRecord, WorkspaceRegistration,
 };
 use octoii_storage::{
     AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
@@ -61,7 +61,7 @@ pub(super) struct QueuedInput {
 
 use {
     octoii_core::proc_kernel::{
-        DispatchId, DriverKind, MessageRole, NoticeKind, TranscriptContent, TranscriptItem,
+        DispatchId, DriverKind, EntryBody, MessageRole, NoticeKind, ProcEntry,
     },
     octoii_storage::{FenceState, LeaseGuard},
 };
@@ -502,7 +502,7 @@ impl ProcStore {
         diff: &RecordedFile,
         render_file: bool,
     ) -> Result<Option<ControlledBlock>> {
-        use octoii_core::proc_kernel::WorkStep;
+        use octoii_core::proc_kernel::ProcAction;
         use std::fmt::Write;
 
         let view = self
@@ -517,8 +517,8 @@ impl ProcStore {
         let Some(wire) = view.get(&key).await? else {
             return Ok(None);
         };
-        let item: TranscriptItem = decode(&wire)?;
-        let TranscriptContent::WorkStep(WorkStep::FileEdit { files, .. }) = item.content else {
+        let item: ProcEntry = decode(&wire)?;
+        let EntryBody::Action(ProcAction::FileEdit { files, .. }) = item.body else {
             return Ok(None);
         };
         let Some(file) = files.into_iter().find(|file| file.path == diff.path) else {
@@ -771,7 +771,7 @@ impl ProcStore {
         proc: &ProcRecord,
         dispatch: &PendingDispatch,
         status: NoticeKind,
-        items: &[TranscriptItem],
+        entries: &[ProcEntry],
     ) -> Result<()> {
         let volume = Volume::Session(proc.session_id.0);
         if status == NoticeKind::Expired {
@@ -779,11 +779,11 @@ impl ProcStore {
             expired.lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
             let view = self.volumes.open_view(volume).await?;
             return self
-                .close_dispatch(proc, &expired, status, items, &view)
+                .close_dispatch(proc, &expired, status, entries, &view)
                 .await;
         }
         let view = self.volumes.open_view(volume).await?;
-        self.close_dispatch(proc, dispatch, status, items, &view)
+        self.close_dispatch(proc, dispatch, status, entries, &view)
             .await
     }
 
@@ -812,7 +812,7 @@ impl ProcStore {
         proc: &ProcRecord,
         dispatch: &PendingDispatch,
         status: NoticeKind,
-        items: &[TranscriptItem],
+        entries: &[ProcEntry],
         view: &impl ReadView,
     ) -> Result<()> {
         let key = SessionKey::Dispatch(dispatch.id.0).encode();
@@ -846,17 +846,17 @@ impl ProcStore {
             put(key, &record)?,
         ];
         writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
-        let mut transcript_end = None;
-        if !items.is_empty() {
+        let mut entries_end = None;
+        if !entries.is_empty() {
             let last_seq =
-                Self::append_transcript(proc, dispatch.id, items, view, &mut writes).await?;
-            transcript_end = Some(last_seq);
+                Self::append_entries(proc, dispatch.id, entries, view, &mut writes).await?;
+            entries_end = Some(last_seq);
             if proc.driver == DriverKind::Builtin && status == NoticeKind::Completed {
-                let answer = items
+                let answer = entries
                     .iter()
                     .rev()
-                    .find_map(|item| match &item.content {
-                        TranscriptContent::Message {
+                    .find_map(|item| match &item.body {
+                        EntryBody::Message {
                             role: MessageRole::Assistant,
                             markdown,
                         } => Some(Bytes::copy_from_slice(markdown.as_bytes())),
@@ -879,22 +879,22 @@ impl ProcStore {
             )
             .await?;
         let hot_tail = u64::from(SessionKey::log_archive_policy().hot_tail_keys);
-        if transcript_end.is_some_and(|last_seq| last_seq > hot_tail)
+        if entries_end.is_some_and(|last_seq| last_seq > hot_tail)
             && let Err(error) = self
                 .volumes
-                .seal_transcript(proc.session_id.0, proc.id.0, &dispatch.lease)
+                .seal_entries(proc.session_id.0, proc.id.0, &dispatch.lease)
                 .await
         {
             // Dispatch completion already committed. Later runs can retry sealing.
-            tracing::warn!(proc = %proc.id, %error, "could not seal the Proc transcript");
+            tracing::warn!(proc = %proc.id, %error, "could not seal the Proc entries");
         }
         Ok(())
     }
 
-    async fn append_transcript(
+    async fn append_entries(
         proc: &ProcRecord,
         id: DispatchId,
-        items: &[TranscriptItem],
+        entries: &[ProcEntry],
         view: &impl ReadView,
         writes: &mut Vec<WriteOp>,
     ) -> Result<u64> {
@@ -906,13 +906,13 @@ impl ProcStore {
         let mut seq = match tail.entries.first() {
             Some((key, _)) => match SessionKey::decode(key) {
                 Some(SessionKey::Log { proc: id, seq }) if id == proc.id.0 => seq,
-                _ => return Err(invalid_store("invalid Proc transcript tail")),
+                _ => return Err(invalid_store("invalid Proc entries tail")),
             },
             None => 0,
         };
-        for item in items {
+        for item in entries {
             if item.dispatch_id != Some(id) {
-                return Err(invalid_store("transcript item belongs to another dispatch"));
+                return Err(invalid_store("entry belongs to another dispatch"));
             }
             seq = seq
                 .checked_add(1)
@@ -955,14 +955,10 @@ impl ProcStore {
         Ok(())
     }
 
-    pub(super) async fn transcript(
-        &self,
-        proc: &ProcRecord,
-        after: Option<u64>,
-    ) -> Result<TranscriptPage> {
-        if !proc.driver.has_transcript() {
-            return Ok(TranscriptPage {
-                items: Vec::new(),
+    pub(super) async fn entries(&self, proc: &ProcRecord, after: Option<u64>) -> Result<EntryPage> {
+        if !proc.driver.has_entries() {
+            return Ok(EntryPage {
+                entries: Vec::new(),
                 next_after: None,
                 cold_gap: false,
             });
@@ -982,27 +978,27 @@ impl ProcStore {
         let page = view
             .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
             .await?;
-        let items = page
+        let entries = page
             .entries
             .into_iter()
             .map(|(key, value)| {
                 let Some(SessionKey::Log { proc: id, seq }) = SessionKey::decode(&key) else {
-                    return Err(invalid_store("invalid Proc transcript key"));
+                    return Err(invalid_store("invalid Proc entry key"));
                 };
                 if id != proc.id.0 {
-                    return Err(invalid_store("transcript key belongs to another Proc"));
+                    return Err(invalid_store("entry key belongs to another Proc"));
                 }
                 Ok((seq, decode(&value)?))
             })
             .collect::<Result<Vec<_>>>()?;
         let cold_gap = page.cold_gap.is_some();
         let next_after = if page.next_cursor.is_some() || cold_gap {
-            items.last().map(|(seq, _)| *seq)
+            entries.last().map(|(seq, _)| *seq)
         } else {
             None
         };
-        Ok(TranscriptPage {
-            items,
+        Ok(EntryPage {
+            entries,
             next_after,
             cold_gap,
         })
@@ -1124,8 +1120,8 @@ mod tests {
     async fn file_and_diff_bind_to_the_exact_committed_recording() {
         use octoii_client::ui_os::{AnchoredDraft, CiteRange};
         use octoii_core::proc_kernel::{
-            AccessMode, AccountSource, DiffLine, FileEdit, FilePatch, ItemId, ProcKind, ProcState,
-            RunId, StepState, TranscriptKey, WorkMode, WorkStep,
+            AccessMode, AccountSource, DiffLine, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
+            ProcAction, ProcKind, ProcState, RunId, WorkMode,
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -1164,14 +1160,14 @@ mod tests {
             seq: 1,
             path: "src/widget.rs".into(),
         };
-        let item = TranscriptItem {
-            key: TranscriptKey {
+        let item = ProcEntry {
+            key: EntryKey {
                 run_id: RunId("run".into()),
-                item_id: ItemId("edit".into()),
+                entry_id: EntryId("edit".into()),
             },
             dispatch_id: None,
             revision: 1,
-            content: TranscriptContent::WorkStep(WorkStep::FileEdit {
+            body: EntryBody::Action(ProcAction::FileEdit {
                 files: vec![FileEdit {
                     path: file.path.clone(),
                     previous_path: None,
@@ -1186,7 +1182,7 @@ mod tests {
                         text: "after".into(),
                     }],
                 }],
-                state: StepState::Completed,
+                state: ExecState::Completed,
                 unified_patch: None,
             }),
         };

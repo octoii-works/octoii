@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use octara::prelude::*;
 use octoii_client::projection::{ApprovalActivity, ApprovalSnapshot, PendingState};
-use octoii_core::proc_kernel::{MobileApprovalRequest, SessionId};
+use octoii_core::proc_kernel::{ApprovalRequest, SessionId};
 
 /// The iOS host provides verified reads and reports when it is using its local replica.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -177,8 +177,8 @@ pub fn app(mount: ApprovalMount) -> AppDefinition {
 }
 
 /// Place in the trusted review surface before handing off to device confirmation.
-/// The host supplies the canonical request from `MobileApprover::review`.
-pub fn review_content(request: &MobileApprovalRequest) -> View {
+/// The host supplies the canonical request from `DeviceApprover::review`.
+pub fn review_content(request: &ApprovalRequest) -> View {
     vstack()
         .min_height(0.)
         .spacing(12.)

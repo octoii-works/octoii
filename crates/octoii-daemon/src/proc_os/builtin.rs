@@ -5,18 +5,17 @@ use octoii_client::proc_os::ProcRpcError;
 use octoii_core::{
     llm::{InputContent, LlmMessage, LlmResponse},
     proc_kernel::{
-        ContextBuilder, DispatchId, DriverCaps, FinishedTranscript, ItemId, MessageRole,
-        NoticeKind, ProcKind, RunId, StepState, TextKind, TranscriptContent, TranscriptRun,
-        TranscriptStatus, WorkStep,
+        ContextBuilder, DispatchId, DriverCaps, EntryBody, EntryId, ExecState, FinishedRun,
+        MessageRole, NoticeKind, ProcAction, ProcKind, RunBuffer, RunId, StatusEntry, TextKind,
     },
     stream::{LiveEvent, LiveEventBus, LiveReceiver, LiveRecvError},
 };
 use octoii_runtime::BuiltinModel;
 
 use super::{
+    entry::Publisher,
     runtime::tool_gateway::{self, ToolGateway},
     store::host_error,
-    transcript::Publisher,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
@@ -49,7 +48,7 @@ impl BuiltinSession {
         previous: Option<String>,
         tools: &ToolGateway,
         live: &Publisher,
-    ) -> FinishedTranscript {
+    ) -> FinishedRun {
         let context = ContextBuilder {
             os_prompt: None,
             project: &[],
@@ -60,14 +59,14 @@ impl BuiltinSession {
         let mut messages = vec![LlmMessage::User(
             context.task_input(ProcKind::Agent, &prompt),
         )];
-        let mut run = TranscriptRun::new(id, Some(dispatch));
+        let mut run = RunBuffer::new(id, Some(dispatch));
         let status = self
             .complete_turn(tools, &mut messages, live, &mut run)
             .await;
         live.emit(
             run.replace(
-                ItemId("outcome".into()),
-                TranscriptContent::Status(TranscriptStatus::Notice {
+                EntryId("outcome".into()),
+                EntryBody::Status(StatusEntry::Notice {
                     kind: status,
                     summary: match status {
                         NoticeKind::Completed => "Model completed the turn",
@@ -78,8 +77,8 @@ impl BuiltinSession {
                 }),
             ),
         );
-        FinishedTranscript {
-            items: run.finish(),
+        FinishedRun {
+            entries: run.finish(),
             status,
         }
     }
@@ -89,20 +88,20 @@ impl BuiltinSession {
         gateway: &ToolGateway,
         messages: &mut Vec<LlmMessage>,
         live: &Publisher,
-        run: &mut TranscriptRun,
+        run: &mut RunBuffer,
     ) -> NoticeKind {
         let mut count = 0;
         for round in 0..=MAX_TOOL_ROUNDS {
             let message = if round == 0 {
-                ItemId("message".into())
+                EntryId("message".into())
             } else {
-                ItemId(format!("message-{round}"))
+                EntryId(format!("message-{round}"))
             };
-            let reasoning = ItemId(format!("reasoning-{round}"));
+            let reasoning = EntryId(format!("reasoning-{round}"));
             // The final response determines the durable content and item order.
             let output = ModelOutput {
                 live,
-                run: TranscriptRun::new(run.id.clone(), run.dispatch_id),
+                run: RunBuffer::new(run.id.clone(), run.dispatch_id),
                 message: message.clone(),
                 reasoning: reasoning.clone(),
             };
@@ -149,13 +148,13 @@ impl BuiltinSession {
                 };
                 let is_error = result.is_err();
                 let state = if is_error {
-                    StepState::Failed
+                    ExecState::Failed
                 } else {
-                    StepState::Completed
+                    ExecState::Completed
                 };
                 live.emit(run.replace(
-                    ItemId(format!("tool/{round}/{index}")),
-                    TranscriptContent::WorkStep(WorkStep::ToolCall {
+                    EntryId(format!("tool/{round}/{index}")),
+                    EntryBody::Action(ProcAction::ToolCall {
                         name: "execute".into(),
                         state,
                         summary: None,
@@ -204,9 +203,9 @@ impl BuiltinSession {
 
 struct ModelOutput<'a> {
     live: &'a Publisher,
-    run: TranscriptRun,
-    message: ItemId,
-    reasoning: ItemId,
+    run: RunBuffer,
+    message: EntryId,
+    reasoning: EntryId,
 }
 
 impl ModelOutput<'_> {
@@ -233,7 +232,7 @@ impl ModelOutput<'_> {
                 if !subscription.snapshot.text.is_empty() {
                     self.live.emit(self.run.replace(
                         self.message.clone(),
-                        TranscriptContent::Message {
+                        EntryBody::Message {
                             role: MessageRole::Assistant,
                             markdown: subscription.snapshot.text,
                         },
@@ -242,14 +241,14 @@ impl ModelOutput<'_> {
                 if !subscription.snapshot.reasoning.is_empty() {
                     self.live.emit(self.run.replace(
                         self.reasoning.clone(),
-                        TranscriptContent::Reasoning {
+                        EntryBody::Reasoning {
                             summary: None,
                             detail: subscription.snapshot.reasoning,
                         },
                     ));
                 }
             }
-            // Tool arguments, results and other provider events stay out of the live transcript.
+            // Tool arguments, results and other provider events stay out of the live entries.
             _ => {}
         }
     }

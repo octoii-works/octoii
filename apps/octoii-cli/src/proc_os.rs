@@ -134,8 +134,8 @@ enum ProcCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Read one page of the process's durable structured transcript as JSON.
-    Transcript {
+    /// Read one page of the process's durable entries as JSON.
+    Entries {
         target: ProcRef,
         #[arg(long)]
         after: Option<u64>,
@@ -148,9 +148,9 @@ enum ProcCommand {
         #[arg(long)]
         after: Option<u64>,
     },
-    /// Search the local index of committed transcripts.
+    /// Search the local index of committed entries.
     Search { query: String },
-    /// Restore an idle Builtin Proc's private state to a completed transcript sequence.
+    /// Restore an idle Builtin Proc's private state to a completed entry sequence.
     Rewind { target: ProcRef, checkpoint: u64 },
     /// Follow the terminal. Press Ctrl+] to detach an interactive attachment.
     Attach {
@@ -404,8 +404,8 @@ impl ProcArgs {
             } => {
                 return watch::run(&client, target, after, json).await;
             }
-            ProcCommand::Transcript { target, after } => {
-                (Syscall::Transcript { target, after }, false)
+            ProcCommand::Entries { target, after } => {
+                (Syscall::ReadEntries { target, after }, false)
             }
             ProcCommand::Snapshot { target } => {
                 let target = proc_instance(&client, target).await?;
@@ -415,7 +415,7 @@ impl ProcArgs {
                 let target = proc_instance(&client, target).await?;
                 (Syscall::PtySnapshots { target, after }, false)
             }
-            ProcCommand::Search { query } => (Syscall::SearchTranscripts { query }, false),
+            ProcCommand::Search { query } => (Syscall::SearchEntries { query }, false),
             ProcCommand::Rewind { target, checkpoint } => {
                 (Syscall::RewindBuiltin { target, checkpoint }, false)
             }
@@ -436,7 +436,7 @@ impl ProcArgs {
                 approver,
                 text,
             } => (
-                Syscall::RequestMobileApproval {
+                Syscall::RequestApproval {
                     target,
                     approver,
                     text,
@@ -539,11 +539,11 @@ impl ProcArgs {
             SyscallReply::Spawned(record) => println!("{}", record.id),
             SyscallReply::Processes(records) => print_json(&records)?,
             SyscallReply::Process(record) => print_json(&record)?,
-            SyscallReply::Transcript(page) => print_json(&page)?,
+            SyscallReply::Entries(page) => print_json(&page)?,
             SyscallReply::PtySnapshots(page) => print_json(&page)?,
             SyscallReply::PtySnapshotPublished(receipt) => print_json(&receipt)?,
-            SyscallReply::TranscriptMatches(hits) => print_json(&hits)?,
-            SyscallReply::MobileApproval(ticket) => print_json(&ticket)?,
+            SyscallReply::EntryMatches(hits) => print_json(&hits)?,
+            SyscallReply::Approval(ticket) => print_json(&ticket)?,
             SyscallReply::Sent(receipt) => {
                 print_json(&receipt)?;
                 require_delivery(receipt)?;
@@ -724,7 +724,7 @@ enum UiVerb {
         focus: Option<bool>,
         #[arg(long, value_enum, default_value = "replace")]
         place: UiPlacement,
-        /// Committed transcript sequence for a recorded diff.
+        /// Committed entry sequence for a recorded diff.
         #[arg(long)]
         seq: Option<u64>,
         /// Recorded file path within the file-edit item.
@@ -752,7 +752,7 @@ enum UiVerb {
 #[derive(Clone, Copy, ValueEnum)]
 enum UiKind {
     Terminal,
-    Transcript,
+    Agent,
     Diff,
     File,
     Artifact,
@@ -788,7 +788,7 @@ impl UiArgs {
 
 Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect Stage.
 Open a Proc's host-generated report with ui open artifact --session ID --target PROC_ID.
-Use ui open terminal or ui open transcript with the same session and target options.
+Use ui open terminal or ui open agent with the same session and target options.
 Use ui open diff or ui open file with --seq SEQUENCE and --path PATH for a recorded edit.
 Use ui open scene with the view_id returned by tools.view.open. A managed terminal agent
 needs --grant-artifact-write at launch to publish Scenes.
@@ -816,7 +816,7 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
                 use octoii_client::ui_os::{BlockPlacement, BlockTarget, RecordedFile};
                 let target = match kind {
                     UiKind::Terminal => BlockTarget::Terminal(target.parse()?),
-                    UiKind::Transcript => BlockTarget::Transcript(target.parse()?),
+                    UiKind::Agent => BlockTarget::Agent(target.parse()?),
                     UiKind::Diff | UiKind::File => {
                         let file = RecordedFile {
                             proc: target.parse()?,
@@ -936,7 +936,7 @@ Create a session with octoii session create --workspace PATH.
 Run a command with octoii proc spawn --session SESSION -- PROGRAM [ARGS].
 Use proc ls, get, read and wait to inspect work. Send text with proc send,
 interrupt a running process with proc interrupt, or terminate it with proc kill.
-Use proc watch to follow a structured transcript. Add --json for one JSON event per line.
+Use proc watch to follow structured Proc entries. Add --json for one JSON event per line.
 Use --cascade to terminate spawned agents as well.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
 Use proc attach --json to get a controller receipt for proc keys or proc detach.

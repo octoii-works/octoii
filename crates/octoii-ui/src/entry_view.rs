@@ -1,4 +1,4 @@
-//! Native, read-only Transcript Blocks backed by verified Session tails.
+//! Native, read-only Agent Blocks backed by verified Session tails.
 
 use std::{collections::HashSet, fmt, sync::Arc};
 
@@ -7,19 +7,18 @@ use octara_kit::{
     ButtonVariant, ControlSize, PopoverState, PopupOptions, button, disclosure, popover, splitter,
 };
 use octoii_client::{
-    projection::ProcTranscript,
+    projection::ProcEntries,
     ui_os::{RecordedFile, WorkbenchSnapshot},
 };
 use octoii_core::proc_kernel::{
-    BlockRef, DiffLineKind, Exploration, FileEdit, InteractionKind, MessageRole, NoticeKind,
-    ProcInstance, ProcRecord, SessionId, StepState, TranscriptContent, TranscriptKey,
-    TranscriptStatus, WorkStep,
+    BlockRef, DiffLineKind, EntryBody, EntryKey, ExecState, Exploration, FileEdit, InteractionKind,
+    MessageRole, NoticeKind, ProcAction, ProcInstance, ProcRecord, SessionId, StatusEntry,
 };
 
 use crate::workbench::{process_name, process_status};
 
 #[derive(Clone, Copy)]
-pub(crate) struct TranscriptView {
+pub(crate) struct EntryView {
     snapshot: Signal<WorkbenchSnapshot>,
     session: Signal<Option<SessionId>>,
     process: Signal<Option<ProcInstance>>,
@@ -36,7 +35,7 @@ struct Target {
 impl Target {
     fn new(session: SessionId, instance: ProcInstance) -> Self {
         Self {
-            block: BlockRef::transcript(session, instance.proc_id),
+            block: BlockRef::agent(session, instance.proc_id),
             instance,
         }
     }
@@ -60,7 +59,7 @@ struct Secondary {
 
 #[derive(Clone, Eq, PartialEq)]
 enum SecondaryContent {
-    Transcript(Target),
+    Agent(Target),
     File {
         file: Arc<FileEdit>,
         citation: Option<RecordedFile>,
@@ -71,7 +70,7 @@ enum SecondaryContent {
 impl fmt::Display for Secondary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.content {
-            SecondaryContent::Transcript(target) => write!(f, "transcript/{target}"),
+            SecondaryContent::Agent(target) => write!(f, "agent/{target}"),
             SecondaryContent::File { .. } | SecondaryContent::Patch(_) => {
                 f.write_str("recorded-diff")
             }
@@ -79,7 +78,7 @@ impl fmt::Display for Secondary {
     }
 }
 
-impl TranscriptView {
+impl EntryView {
     pub(crate) fn explicit_block(
         self,
         b: &mut BuildCx<'_>,
@@ -125,7 +124,7 @@ impl TranscriptView {
                 return false;
             }
             r.with(self.snapshot, |snapshot| match pane.content {
-                SecondaryContent::Transcript(target) => record(snapshot, target).is_some(),
+                SecondaryContent::Agent(target) => record(snapshot, target).is_some(),
                 SecondaryContent::File { .. } | SecondaryContent::Patch(_) => {
                     tail(snapshot, pane.source).is_some()
                 }
@@ -144,7 +143,7 @@ impl TranscriptView {
                     || hstack().into_view(),
                     |target| {
                         self.block(b, target, true)
-                            .test_id("transcript-main")
+                            .test_id("entry-main")
                             .into_view()
                     },
                 )
@@ -182,11 +181,7 @@ impl TranscriptView {
                 move |r| {
                     r.get(compact) != SizeClass::Compact && r.with(self.secondary, Option::is_some)
                 },
-                move |b| {
-                    splitter(primary_width)
-                        .test_id("transcript-splitter")
-                        .build(b)
-                },
+                move |b| splitter(primary_width).test_id("entry-splitter").build(b),
             ))
             .child(self.secondary_pane(compact, primary_fraction))
     }
@@ -211,13 +206,13 @@ impl TranscriptView {
         pane: &Secondary,
     ) -> El {
         let content = match &pane.content {
-            SecondaryContent::Transcript(target) => self.block(b, *target, false),
+            SecondaryContent::Agent(target) => self.block(b, *target, false),
             SecondaryContent::File { file, citation } => {
                 let cite = citation.as_ref().map(|diff| {
                     let request = (pane.source.session(), diff.clone());
                     button("Open for citation")
                         .control_size(ControlSize::Small)
-                        .test_id("transcript-cite-diff")
+                        .test_id("entry-cite-diff")
                         .on_tap(move |w| {
                             w.set_if_changed(self.open_diff, Some(request.clone()));
                         })
@@ -231,7 +226,7 @@ impl TranscriptView {
                 .child(code(patch.to_string())),
         };
         vstack()
-            .test_id("transcript-secondary-pane")
+            .test_id("entry-secondary-pane")
             .min_width(0)
             .min_height(0)
             .style_with(move |r, style| {
@@ -252,34 +247,28 @@ impl TranscriptView {
                 button("Close pane")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
-                    .test_id("transcript-close-pane")
+                    .test_id("entry-close-pane")
                     .on_tap(move |w| w.set(self.secondary, None)),
             )
             .child(content)
     }
 
     fn block(self, b: &mut BuildCx<'_>, target: Target, actions: bool) -> El {
-        let transcript =
+        let entries =
             b.memo(move |r| r.with(self.snapshot, |snapshot| tail(snapshot, target).cloned()));
         let rows = b.derive_list(move |r| {
-            r.with(transcript, |tail| {
-                tail.as_deref().map_or_else(Vec::new, rows)
-            })
+            r.with(entries, |tail| tail.as_deref().map_or_else(Vec::new, rows))
         });
         let status = b.memo(move |r| {
             r.with(self.snapshot, |snapshot| {
-                if !snapshot.transcript_sessions.contains(&target.session()) {
-                    return "Loading transcript…";
+                if !snapshot.agent_sessions.contains(&target.session()) {
+                    return "Loading entries…";
                 }
                 match tail(snapshot, target) {
-                    None => "Transcript unavailable",
-                    Some(tail) if tail.cold_gap.is_some() => {
-                        "Part of the transcript is unavailable"
-                    }
-                    Some(tail) if tail.has_older_items => {
-                        "Showing the most recent transcript entries"
-                    }
-                    Some(tail) if tail.items.is_empty() => "No transcript entries yet",
+                    None => "Entries unavailable",
+                    Some(tail) if tail.cold_gap.is_some() => "Some entries are unavailable",
+                    Some(tail) if tail.has_older_items => "Showing the most recent entries",
+                    Some(tail) if tail.entries.is_empty() => "No entries yet",
                     Some(_) => "",
                 }
             })
@@ -291,11 +280,10 @@ impl TranscriptView {
             .child(
                 text(move |r: &mut ReadCx<'_>| {
                     if actions {
-                        "Transcript".into()
+                        "Agent".into()
                     } else {
                         r.with(self.snapshot, |snapshot| {
-                            record(snapshot, target)
-                                .map_or_else(|| "Transcript".into(), process_name)
+                            record(snapshot, target).map_or_else(|| "Agent".into(), process_name)
                         })
                     }
                 })
@@ -323,7 +311,7 @@ impl TranscriptView {
     ) -> El {
         match kind {
             RowKind::Explore => disclosure(false)
-                .id("transcript-exploration")
+                .id("entry-exploration")
                 .header(text(move |r: &mut ReadCx<'_>| {
                     r.try_with(row, |row| {
                         let count = row.exploration().len();
@@ -363,12 +351,12 @@ impl TranscriptView {
                 })
                 .build(b),
             RowKind::Reasoning => disclosure(false)
-                .id("transcript-reasoning")
+                .id("entry-reasoning")
                 .header(
                     text(move |r: &mut ReadCx<'_>| {
                         r.try_with(row, |row| match row {
                             Row::Item {
-                                content: TranscriptContent::Reasoning { summary, .. },
+                                body: EntryBody::Reasoning { summary, .. },
                                 ..
                             } => summary
                                 .as_deref()
@@ -389,7 +377,7 @@ impl TranscriptView {
                     octara_markdown::markdown(b, move |r: &mut ReadCx<'_>| {
                         r.try_with(row, |row| match row {
                             Row::Item {
-                                content: TranscriptContent::Reasoning { detail, .. },
+                                body: EntryBody::Reasoning { detail, .. },
                                 ..
                             } => detail.clone(),
                             _ => String::new(),
@@ -399,13 +387,13 @@ impl TranscriptView {
                 })
                 .build(b),
             RowKind::Message => vstack()
-                .test_id("transcript-message")
+                .test_id("entry-message")
                 .spacing(spacing_steps(2.0))
                 .child(caption(move |r: &mut ReadCx<'_>| {
                     r.try_with(row, |row| match row {
                         Row::Item {
-                            content:
-                                TranscriptContent::Message {
+                            body:
+                                EntryBody::Message {
                                     role: MessageRole::User,
                                     ..
                                 },
@@ -418,7 +406,7 @@ impl TranscriptView {
                 .child(octara_markdown::markdown(b, move |r: &mut ReadCx<'_>| {
                     r.try_with(row, |row| match row {
                         Row::Item {
-                            content: TranscriptContent::Message { markdown, .. },
+                            body: EntryBody::Message { markdown, .. },
                             ..
                         } => markdown.clone(),
                         _ => String::new(),
@@ -428,9 +416,7 @@ impl TranscriptView {
             RowKind::Other => vstack().child(keyed(
                 move |r| Content(r.try_get(row)),
                 move |b, Content(value)| match value {
-                    Some(Row::Item { seq, content }) => {
-                        self.item(b, target, *seq, content, actions)
-                    }
+                    Some(Row::Item { seq, body }) => self.item(b, target, *seq, body, actions),
                     _ => hstack(),
                 },
             )),
@@ -442,19 +428,19 @@ impl TranscriptView {
         b: &mut BuildCx<'_>,
         target: Target,
         seq: Option<u64>,
-        content: &TranscriptContent,
+        body: &EntryBody,
         actions: bool,
     ) -> El {
-        match content {
-            TranscriptContent::WorkStep(step) => self.work_step(target, seq, step, actions),
-            TranscriptContent::Plan(steps) => vstack()
-                .test_id("transcript-plan")
+        match body {
+            EntryBody::Action(action) => self.action(target, seq, action, actions),
+            EntryBody::Plan(steps) => vstack()
+                .test_id("entry-plan")
                 .spacing(spacing_steps(1.0))
                 .child(caption(format!(
                     "Plan · {} of {} complete",
                     steps
                         .iter()
-                        .filter(|step| step.state == StepState::Completed)
+                        .filter(|step| step.state == ExecState::Completed)
                         .count(),
                     steps.len(),
                 )))
@@ -463,7 +449,7 @@ impl TranscriptView {
                         .iter()
                         .map(|step| step_title(step.label.clone(), step.state)),
                 ),
-            TranscriptContent::Interaction(interaction) => {
+            EntryBody::Interaction(interaction) => {
                 let (title, summary) = match interaction.kind {
                     InteractionKind::Approval => {
                         ("Approval requested", interaction.summary.clone())
@@ -475,36 +461,33 @@ impl TranscriptView {
                     ),
                 };
                 card()
-                    .test_id("transcript-interaction")
+                    .test_id("entry-interaction")
                     .child(caption(title))
                     .child(text(summary))
             }
-            TranscriptContent::ArtifactRef(artifact) => card()
-                .test_id("transcript-artifact")
+            EntryBody::Artifact(artifact) => card()
+                .test_id("entry-artifact")
                 .child(caption("Artifact"))
                 .child(text(artifact.title.clone())),
-            TranscriptContent::Status(TranscriptStatus::Notice { kind, summary }) => card()
-                .test_id("transcript-notice")
+            EntryBody::Status(StatusEntry::Notice { kind, summary }) => card()
+                .test_id("entry-notice")
                 .child(caption(notice_label(*kind)))
                 .child(text(summary.clone())),
-            TranscriptContent::Status(TranscriptStatus::SubProc { instance, label }) => self
-                .subproc(
-                    b,
-                    target,
-                    Target::new(target.session(), *instance),
-                    label,
-                    actions,
-                ),
+            EntryBody::Status(StatusEntry::SubProc { instance, label }) => self.subproc(
+                b,
+                target,
+                Target::new(target.session(), *instance),
+                label,
+                actions,
+            ),
             _ => hstack(),
         }
     }
 
-    fn work_step(self, target: Target, seq: Option<u64>, step: &WorkStep, actions: bool) -> El {
-        let row = vstack()
-            .test_id("transcript-work-step")
-            .spacing(spacing_steps(2.0));
-        match step {
-            WorkStep::Command {
+    fn action(self, target: Target, seq: Option<u64>, action: &ProcAction, actions: bool) -> El {
+        let row = vstack().test_id("entry-action").spacing(spacing_steps(2.0));
+        match action {
+            ProcAction::Command {
                 label,
                 command,
                 state,
@@ -513,7 +496,7 @@ impl TranscriptView {
                 .child(step_title(label.clone(), *state))
                 .child(command.as_ref().map(|command| code(command.clone())))
                 .child(exit_code.map(|exit_code| caption(format!("Exit code {exit_code}")))),
-            WorkStep::FileEdit {
+            ProcAction::FileEdit {
                 files,
                 state,
                 unified_patch,
@@ -547,7 +530,7 @@ impl TranscriptView {
                             },
                             &file.path,
                         )
-                        .test_id("transcript-open-diff")
+                        .test_id("entry-open-diff")
                     }))
                     .child(
                         unified_patch
@@ -562,14 +545,14 @@ impl TranscriptView {
                             }),
                     )
             }
-            WorkStep::ToolCall {
+            ProcAction::ToolCall {
                 name,
                 state,
                 summary,
             } => row
                 .child(step_title(name.clone(), *state))
                 .child(summary.as_ref().map(|summary| text(summary.clone()))),
-            WorkStep::Explore { .. } => row,
+            ProcAction::Explore { .. } => row,
         }
     }
 
@@ -606,7 +589,7 @@ impl TranscriptView {
             })
         });
         let card = card()
-            .test_id("transcript-subproc")
+            .test_id("entry-subproc")
             .child(caption("Subprocess"))
             .child(text(label.to_owned()))
             .child(text(move |r: &mut ReadCx<'_>| {
@@ -625,7 +608,7 @@ impl TranscriptView {
             move |b| {
                 let state = PopoverState::new(b, false);
                 popover(state)
-                    .test_id("transcript-subproc-peek")
+                    .test_id("entry-subproc-peek")
                     .popup(PopupOptions::default().width(380).max_height(380))
                     .trigger(button("Peek").control_size(ControlSize::Small).build())
                     .content(move |b| {
@@ -633,7 +616,7 @@ impl TranscriptView {
                             .spacing(spacing_steps(3.0))
                             .child(
                                 button("Open in split pane")
-                                    .test_id("transcript-promote-peek")
+                                    .test_id("entry-promote-peek")
                                     .control_size(ControlSize::Small)
                                     .autofocus()
                                     .on_tap(move |w| {
@@ -646,7 +629,7 @@ impl TranscriptView {
                                                 self.secondary,
                                                 Some(Secondary {
                                                     source,
-                                                    content: SecondaryContent::Transcript(target),
+                                                    content: SecondaryContent::Agent(target),
                                                 }),
                                             );
                                         }
@@ -665,15 +648,15 @@ fn record(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&ProcRecord> {
     snapshot.processes.iter().find(|proc| {
         proc.session_id == target.session()
             && proc.instance() == target.instance
-            && proc.driver.has_transcript()
+            && proc.driver.has_entries()
     })
 }
 
-fn tail(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&Arc<ProcTranscript>> {
-    if !snapshot.transcript_sessions.contains(&target.session()) {
+fn tail(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&Arc<ProcEntries>> {
+    if !snapshot.agent_sessions.contains(&target.session()) {
         return None;
     }
-    snapshot.transcripts.get(&target.instance)
+    snapshot.proc_entries.get(&target.instance)
 }
 
 #[derive(PartialEq)]
@@ -691,16 +674,13 @@ impl<T: fmt::Display> fmt::Display for OptionalPane<T> {
 #[derive(Clone, PartialEq)]
 enum Row {
     Exploration(Vec<ExploreStep>),
-    Item {
-        seq: Option<u64>,
-        content: TranscriptContent,
-    },
+    Item { seq: Option<u64>, body: EntryBody },
 }
 
 #[derive(Clone, PartialEq)]
 struct ExploreStep {
     operations: Vec<Exploration>,
-    state: StepState,
+    state: ExecState,
 }
 
 #[derive(PartialEq)]
@@ -721,7 +701,7 @@ enum RowKind {
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct RowKey(TranscriptKey, RowKind);
+struct RowKey(EntryKey, RowKind);
 
 impl fmt::Display for RowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -734,11 +714,11 @@ impl Row {
         match self {
             Self::Exploration(_) => RowKind::Explore,
             Self::Item {
-                content: TranscriptContent::Reasoning { .. },
+                body: EntryBody::Reasoning { .. },
                 ..
             } => RowKind::Reasoning,
             Self::Item {
-                content: TranscriptContent::Message { .. },
+                body: EntryBody::Message { .. },
                 ..
             } => RowKind::Message,
             Self::Item { .. } => RowKind::Other,
@@ -753,16 +733,16 @@ impl Row {
     }
 }
 
-fn rows(tail: &ProcTranscript) -> Vec<(RowKey, Row)> {
+fn rows(tail: &ProcEntries) -> Vec<(RowKey, Row)> {
     let mut rows = Vec::new();
     for (seq, item) in tail
-        .items
+        .entries
         .iter()
         .map(|(seq, item)| (Some(*seq), item))
         .chain(tail.provisional.iter().map(|item| (None, item)))
     {
-        match &item.content {
-            TranscriptContent::WorkStep(WorkStep::Explore { operations, state }) => {
+        match &item.body {
+            EntryBody::Action(ProcAction::Explore { operations, state }) => {
                 let step = ExploreStep {
                     operations: operations.clone(),
                     state: *state,
@@ -776,10 +756,10 @@ fn rows(tail: &ProcTranscript) -> Vec<(RowKey, Row)> {
                     ));
                 }
             }
-            content => {
+            body => {
                 let row = Row::Item {
                     seq,
-                    content: content.clone(),
+                    body: body.clone(),
                 };
                 rows.push((RowKey(item.key.clone(), row.kind()), row));
             }
@@ -807,7 +787,7 @@ fn code(value: String) -> El {
     text(value).monospaced().selectable(true)
 }
 
-fn step_title(label: impl Into<String>, state: StepState) -> El {
+fn step_title(label: impl Into<String>, state: ExecState) -> El {
     hstack()
         .min_width(0)
         .spacing(spacing_steps(2.0))
@@ -815,12 +795,12 @@ fn step_title(label: impl Into<String>, state: StepState) -> El {
         .child(text(label.into()))
         .child(
             caption(match state {
-                StepState::Pending => "Pending",
-                StepState::Running => "Running",
-                StepState::Completed => "Completed",
-                StepState::Failed => "Failed",
-                StepState::Cancelled => "Cancelled",
-                StepState::Unknown => "Unknown",
+                ExecState::Pending => "Pending",
+                ExecState::Running => "Running",
+                ExecState::Completed => "Completed",
+                ExecState::Failed => "Failed",
+                ExecState::Cancelled => "Cancelled",
+                ExecState::Unknown => "Unknown",
             })
             .shrink(0.0),
         )
@@ -841,7 +821,7 @@ fn notice_label(kind: NoticeKind) -> &'static str {
 
 fn recorded_diff(file: &FileEdit, cite: Option<El>) -> El {
     let mut body = vstack()
-        .test_id("transcript-recorded-diff")
+        .test_id("entry-recorded-diff")
         .spacing(spacing_steps(2.0))
         .min_width(0)
         .child(text(file.path.clone()).font(Font::Headline).level(3))

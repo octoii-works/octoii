@@ -30,20 +30,20 @@ pub struct LiveSnapshot {
 }
 
 impl LiveSnapshot {
-    /// A reconnect snapshot of the provisional assistant transcript. Full
+    /// A reconnect snapshot of the provisional assistant entries. Full
     /// replacements avoid replaying streamed text already shown by subscribers.
-    pub fn transcript_deltas(&self) -> Vec<crate::proc_kernel::LiveDelta> {
-        use crate::proc_kernel::{LiveDelta, TranscriptDelta, assistant_items};
+    pub fn entry_deltas(&self) -> Vec<crate::proc_kernel::EntryDelta> {
+        use crate::proc_kernel::{EntryDelta, EntryPatch, assistant_items};
         let Some(generation) = self.generation else {
             return Vec::new();
         };
         assistant_items(generation, self.sequence, &self.text, &self.reasoning)
             .into_iter()
-            .map(|item| LiveDelta {
+            .map(|item| EntryDelta {
                 key: item.key,
                 dispatch_id: item.dispatch_id,
                 revision: item.revision,
-                update: TranscriptDelta::Replace(item.content),
+                update: EntryPatch::Replace(item.body),
             })
             .collect()
     }

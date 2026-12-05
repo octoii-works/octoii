@@ -2,9 +2,8 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use octoii_core::proc_kernel::{
-    DispatchId, GateError, HostId, MobileApprovalReceipt, MobileApprovalRequest,
-    MobileApprovalStatus, MobileApprovalTicket, NoticeKind, ProcRecord, SessionId,
-    is_mobile_approval,
+    ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId, GateError,
+    HostId, NoticeKind, ProcRecord, SessionId, is_approval_intent,
 };
 use octoii_storage::{
     BlobAttach, LeaseGuard, OutboxMessage, ReadView, SessionKey, Volume, WriteOp,
@@ -16,13 +15,13 @@ const HEADS: usize = 16;
 const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 
 impl ProcStore {
-    pub(in crate::proc_os) async fn request_mobile_approval(
+    pub(in crate::proc_os) async fn request_approval(
         &self,
         target: &ProcRecord,
         approver: HostId,
         checkout_generation: u64,
         text: String,
-    ) -> Result<MobileApprovalTicket> {
+    ) -> Result<ApprovalTicket> {
         let volume = Volume::Session(target.session_id.0);
         if !self
             .hub_approvers
@@ -37,7 +36,7 @@ impl ProcStore {
         }
         let now = self.volumes.lease_time(&lease).await?.physical_ms;
         let view = self.volumes.open_view(volume).await?;
-        let ticket = MobileApprovalTicket {
+        let ticket = ApprovalTicket {
             id: DispatchId(rand::random()),
             session: target.session_id,
             volume: self.volumes.volume_id(volume).0,
@@ -50,7 +49,7 @@ impl ProcStore {
             input_digest: *blake3::hash(text.as_bytes()).as_bytes(),
         };
         let key = request_key(ticket.id);
-        let row = MobileApprovalRequest {
+        let row = ApprovalRequest {
             ticket: ticket.clone(),
             text,
         };
@@ -69,7 +68,7 @@ impl ProcStore {
         &self,
         session: SessionId,
         checkout_generation: impl Fn() -> Option<u64>,
-        eligible: impl Fn(&MobileApprovalTicket) -> bool,
+        eligible: impl Fn(&ApprovalTicket) -> bool,
         exits: &mut Vec<super::RemoteExitProjection>,
     ) -> Result<()> {
         let volume = Volume::Session(session.0);
@@ -92,7 +91,7 @@ impl ProcStore {
                 if !seen.insert(id) {
                     continue;
                 }
-                if !is_mobile_approval(&entry.payload) {
+                if !is_approval_intent(&entry.payload) {
                     if crate::exec_protocol::ExecExit::is_payload(&entry.payload)
                         && super::exec_receipts::consume_exit(
                             &view,
@@ -128,9 +127,9 @@ impl ProcStore {
                     continue;
                 }
                 let request = view.get(&request_key(id)).await?;
-                let mut status = MobileApprovalStatus::Rejected;
+                let mut status = ApprovalStatus::Rejected;
                 if let Some(wire) = request {
-                    let request: MobileApprovalRequest = decode(&wire)?;
+                    let request: ApprovalRequest = decode(&wire)?;
                     let ticket = &request.ticket;
                     if ticket.approver == sender
                         && entry.sender == batch.writer
@@ -146,7 +145,7 @@ impl ProcStore {
                                 || now >= ticket.expires_ms
                                 || checkout_generation() != Some(ticket.checkout_generation)
                             {
-                                status = MobileApprovalStatus::Expired;
+                                status = ApprovalStatus::Expired;
                             } else if eligible(ticket)
                                 && view.get(&decision_key(id)).await?.is_none()
                                 && view.get(&ready_key).await?.is_none()
@@ -155,7 +154,7 @@ impl ProcStore {
                                     .await?
                                     .is_none()
                             {
-                                status = MobileApprovalStatus::Accepted;
+                                status = ApprovalStatus::Accepted;
                                 writes.push(put(decision_key(id), ticket)?);
                                 let ready = OutboxMessage {
                                     dispatch_id: id.0,
@@ -177,7 +176,7 @@ impl ProcStore {
                         }
                     }
                 }
-                let receipt = MobileApprovalReceipt {
+                let receipt = ApprovalReceipt {
                     sender,
                     id,
                     status,
@@ -222,7 +221,7 @@ impl ProcStore {
         let Some(wire) = view.get(&decision_key(id)).await? else {
             return Ok(None);
         };
-        let ticket: MobileApprovalTicket = decode(&wire)?;
+        let ticket: ApprovalTicket = decode(&wire)?;
         if ticket.session != proc.session_id
             || ticket.target != proc.instance()
             || ticket.id != id
@@ -256,7 +255,7 @@ impl ProcStore {
         let Some(wire) = view.get(&decision_key(id)).await? else {
             return Ok(false);
         };
-        let ticket: MobileApprovalTicket = decode(&wire)?;
+        let ticket: ApprovalTicket = decode(&wire)?;
         if ticket.id != id
             || ticket.session.0 != delivery.target
             || ticket.volume != self.volumes.volume_id(volume).0
@@ -284,13 +283,13 @@ impl ProcStore {
 
     async fn expire_ready(
         &self,
-        ticket: &MobileApprovalTicket,
+        ticket: &ApprovalTicket,
         delivery: &OutboxMessage,
         lease: &LeaseGuard,
         view: &impl ReadView,
     ) -> Result<()> {
         let (receipt, receipt_wire) = accepted_receipt(view, ticket).await?;
-        let mut writes = receipt_ops(receipt, &receipt_wire, MobileApprovalStatus::Expired)?;
+        let mut writes = receipt_ops(receipt, &receipt_wire, ApprovalStatus::Expired)?;
         let key = SessionKey::ReadyDelivery(ticket.id.0).encode();
         let encoded = postcard::to_stdvec(delivery).map_err(host_error)?;
         writes.push(WriteOp::ExpectHash {
@@ -319,7 +318,7 @@ pub(super) async fn settlement(
     let Some(wire) = view.get(&decision_key(id)).await? else {
         return Ok(Vec::new());
     };
-    let ticket: MobileApprovalTicket = decode(&wire)?;
+    let ticket: ApprovalTicket = decode(&wire)?;
     if ticket.id != id || ticket.target != proc.instance() || ticket.session != proc.session_id {
         return Err(invalid_store(
             "approval receipt is outside this Proc dispatch",
@@ -327,31 +326,31 @@ pub(super) async fn settlement(
     }
     let (receipt, wire) = accepted_receipt(view, &ticket).await?;
     let status = match result {
-        NoticeKind::Completed => MobileApprovalStatus::Executed,
-        NoticeKind::Unknown => MobileApprovalStatus::Unknown,
-        NoticeKind::Expired => MobileApprovalStatus::Expired,
-        _ => MobileApprovalStatus::Failed,
+        NoticeKind::Completed => ApprovalStatus::Executed,
+        NoticeKind::Unknown => ApprovalStatus::Unknown,
+        NoticeKind::Expired => ApprovalStatus::Expired,
+        _ => ApprovalStatus::Failed,
     };
     receipt_ops(receipt, &wire, status)
 }
 
-fn lease_matches(ticket: &MobileApprovalTicket, lease: &LeaseGuard) -> bool {
+fn lease_matches(ticket: &ApprovalTicket, lease: &LeaseGuard) -> bool {
     ticket.lease_epoch == lease.epoch && ticket.writer.0 == lease.holder.0
 }
 
 async fn accepted_receipt(
     view: &impl ReadView,
-    ticket: &MobileApprovalTicket,
-) -> Result<(MobileApprovalReceipt, Bytes)> {
+    ticket: &ApprovalTicket,
+) -> Result<(ApprovalReceipt, Bytes)> {
     let key = receipt_key(ticket.approver, ticket.id);
     let wire = view
         .get(&key)
         .await?
         .ok_or_else(|| invalid_store("missing accepted approval receipt"))?;
-    let receipt: MobileApprovalReceipt = decode(&wire)?;
+    let receipt: ApprovalReceipt = decode(&wire)?;
     if receipt.id != ticket.id
         || receipt.sender != ticket.approver
-        || receipt.status != MobileApprovalStatus::Accepted
+        || receipt.status != ApprovalStatus::Accepted
     {
         return Err(invalid_store(
             "approval receipt cannot authorize the delivery",
@@ -361,9 +360,9 @@ async fn accepted_receipt(
 }
 
 fn receipt_ops(
-    mut receipt: MobileApprovalReceipt,
+    mut receipt: ApprovalReceipt,
     prior: &[u8],
-    status: MobileApprovalStatus,
+    status: ApprovalStatus,
 ) -> Result<Vec<WriteOp>> {
     receipt.status = status;
     let key = receipt_key(receipt.sender, receipt.id);

@@ -6,12 +6,12 @@ use std::{
 };
 
 use octoii_client::{
-    proc_os::TranscriptFrame,
-    projection::ProcTranscript,
-    ui_os::{DisplayCredential, UiError, WorkbenchSnapshot, observe_transcript},
+    proc_os::EntryFrame,
+    projection::ProcEntries,
+    ui_os::{DisplayCredential, UiError, WorkbenchSnapshot, observe_entries},
 };
 use octoii_core::proc_kernel::{
-    ProcInstance, TranscriptApply, TranscriptItem, TranscriptPosition, TranscriptProjection,
+    EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
 };
 use tokio::sync::watch;
 
@@ -21,29 +21,29 @@ const CAPACITY: usize = 128;
 #[derive(Clone)]
 pub(super) struct HotRows {
     target: ProcInstance,
-    committed: VecDeque<(u64, TranscriptItem)>,
-    waiting: Vec<TranscriptItem>,
+    committed: VecDeque<(u64, ProcEntry)>,
+    waiting: Vec<ProcEntry>,
 }
 
 impl HotRows {
     pub(super) fn merge(&self, snapshot: &mut WorkbenchSnapshot) {
-        let Some(base) = snapshot.transcripts.get(&self.target) else {
+        let Some(base) = snapshot.proc_entries.get(&self.target) else {
             return;
         };
-        let mut fold = TranscriptProjection::default();
+        let mut fold = EntryProjection::default();
         let mut seqs = BTreeMap::new();
-        for (seq, item) in base.items.iter().chain(&self.committed) {
+        for (seq, item) in base.entries.iter().chain(&self.committed) {
             seqs.entry(item.key.clone()).or_insert(*seq);
             fold.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq: *seq,
-                    item_offset: 0,
+                    entry_offset: 0,
                 },
                 item.clone(),
             );
         }
-        let items = fold
-            .into_items()
+        let entries = fold
+            .into_entries()
             .map(|item| (seqs[&item.key], item))
             .collect();
         let provisional = self
@@ -52,11 +52,11 @@ impl HotRows {
             .filter(|item| !seqs.contains_key(&item.key))
             .cloned()
             .collect();
-        snapshot.transcripts.insert(
+        snapshot.proc_entries.insert(
             self.target,
-            Arc::new(ProcTranscript {
+            Arc::new(ProcEntries {
                 instance: self.target,
-                items,
+                entries,
                 provisional,
                 cold_gap: base.cold_gap.clone(),
                 has_older_items: base.has_older_items,
@@ -97,17 +97,17 @@ async fn follow_proc(
     mut after: Option<u64>,
     overlay: &watch::Sender<Option<HotRows>>,
 ) {
-    let mut committed: VecDeque<(u64, TranscriptItem)> = VecDeque::new();
+    let mut committed: VecDeque<(u64, ProcEntry)> = VecDeque::new();
     loop {
-        let mut projection = TranscriptProjection::default();
-        let Ok(mut feed) = observe_transcript(directory, credential, target, after).await else {
+        let mut projection = EntryProjection::default();
+        let Ok(mut feed) = observe_entries(directory, credential, target, after).await else {
             return;
         };
         for (seq, item) in &committed {
             projection.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq: *seq,
-                    item_offset: 0,
+                    entry_offset: 0,
                 },
                 item.clone(),
             );
@@ -118,22 +118,22 @@ async fn follow_proc(
                 return;
             };
             match frame {
-                TranscriptFrame::Live(delta) => {
-                    if projection.apply_live(delta) == TranscriptApply::Gap
-                        || projection.items().count() > 2 * CAPACITY
+                EntryFrame::Live(delta) => {
+                    if projection.apply_live(delta) == EntryApply::Gap
+                        || projection.entries().count() > 2 * CAPACITY
                     {
                         break;
                     }
                 }
-                TranscriptFrame::Committed { seq, item } => {
+                EntryFrame::Committed { seq, item } => {
                     if after.is_some_and(|previous| seq <= previous) {
                         break;
                     }
                     after = Some(seq);
                     projection.apply_committed(
-                        TranscriptPosition {
+                        EntryPosition {
                             source_seq: seq,
-                            item_offset: 0,
+                            entry_offset: 0,
                         },
                         item.clone(),
                     );
@@ -142,32 +142,30 @@ async fn follow_proc(
                     }
                     committed.push_back((seq, item));
                 }
-                TranscriptFrame::ResyncRequired => break,
-                TranscriptFrame::Ended | TranscriptFrame::ColdGap => {
+                EntryFrame::ResyncRequired => break,
+                EntryFrame::Ended | EntryFrame::ColdGap => {
                     publish(overlay, target, &committed, Vec::new());
                     return;
                 }
             }
-            let waiting: Vec<_> = projection.provisional_items().cloned().collect();
-            if projection.items().count() > 2 * CAPACITY {
-                projection = TranscriptProjection::default();
+            let waiting: Vec<_> = projection.provisional_entries().cloned().collect();
+            if projection.entries().count() > 2 * CAPACITY {
+                projection = EntryProjection::default();
                 for (seq, item) in &committed {
                     projection.apply_committed(
-                        TranscriptPosition {
+                        EntryPosition {
                             source_seq: *seq,
-                            item_offset: 0,
+                            entry_offset: 0,
                         },
                         item.clone(),
                     );
                 }
                 for item in &waiting {
-                    projection.apply_live(octoii_core::proc_kernel::LiveDelta {
+                    projection.apply_live(octoii_core::proc_kernel::EntryDelta {
                         key: item.key.clone(),
                         dispatch_id: item.dispatch_id,
                         revision: item.revision,
-                        update: octoii_core::proc_kernel::TranscriptDelta::Replace(
-                            item.content.clone(),
-                        ),
+                        update: octoii_core::proc_kernel::EntryPatch::Replace(item.body.clone()),
                     });
                 }
             }
@@ -181,8 +179,8 @@ async fn follow_proc(
 fn publish(
     overlay: &watch::Sender<Option<HotRows>>,
     target: ProcInstance,
-    committed: &VecDeque<(u64, TranscriptItem)>,
-    waiting: Vec<TranscriptItem>,
+    committed: &VecDeque<(u64, ProcEntry)>,
+    waiting: Vec<ProcEntry>,
 ) {
     overlay.send_replace(Some(HotRows {
         target,
@@ -194,19 +192,17 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::{
-        ItemId, MessageRole, ProcId, RunId, TranscriptContent, TranscriptKey,
-    };
+    use octoii_core::proc_kernel::{EntryBody, EntryId, EntryKey, MessageRole, ProcId, RunId};
 
-    fn message(id: &str, text: &str) -> TranscriptItem {
-        TranscriptItem {
-            key: TranscriptKey {
+    fn message(id: &str, text: &str) -> ProcEntry {
+        ProcEntry {
+            key: EntryKey {
                 run_id: RunId("turn".into()),
-                item_id: ItemId(id.into()),
+                entry_id: EntryId(id.into()),
             },
             dispatch_id: None,
             revision: 1,
-            content: TranscriptContent::Message {
+            body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: text.into(),
             },
@@ -228,20 +224,20 @@ mod tests {
         };
         let mut snapshot = WorkbenchSnapshot::default();
         hot.merge(&mut snapshot);
-        assert!(snapshot.transcripts.is_empty());
-        snapshot.transcripts.insert(
+        assert!(snapshot.proc_entries.is_empty());
+        snapshot.proc_entries.insert(
             target,
-            Arc::new(ProcTranscript {
+            Arc::new(ProcEntries {
                 instance: target,
-                items: vec![(1, cold.clone())],
+                entries: vec![(1, cold.clone())],
                 provisional: Vec::new(),
                 cold_gap: None,
                 has_older_items: false,
             }),
         );
         hot.merge(&mut snapshot);
-        let tail = &snapshot.transcripts[&target];
-        assert_eq!(tail.items, [(1, cold)]);
+        let tail = &snapshot.proc_entries[&target];
+        assert_eq!(tail.entries, [(1, cold)]);
         assert_eq!(tail.provisional, [next]);
     }
 }

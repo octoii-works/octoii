@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use octoii_core::proc_kernel::{
-    GateError, LiveDelta, ProcInstance, ProcToken, Syscall, SyscallReply, TerminalFrame,
-    TranscriptItem,
+    EntryDelta, GateError, ProcEntry, ProcInstance, ProcToken, Syscall, SyscallReply, TerminalFrame,
 };
 use octoii_storage::StoreError;
 use serde::{Deserialize, Serialize};
@@ -101,7 +100,7 @@ pub struct Request {
 pub enum Frame {
     Reply(Box<Result<SyscallReply, ProcRpcError>>),
     Terminal(TerminalFrame),
-    Transcript(TranscriptFrame),
+    Entry(EntryFrame),
 }
 
 impl Frame {
@@ -111,11 +110,11 @@ impl Frame {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum TranscriptFrame {
-    Live(LiveDelta),
+pub enum EntryFrame {
+    Live(EntryDelta),
     Committed {
         seq: u64,
-        item: TranscriptItem,
+        item: ProcEntry,
     },
     /// Discard provisional items and reopen after the last committed sequence.
     ResyncRequired,
@@ -194,23 +193,23 @@ impl ProcClient {
                 Ok(reply) => Ok((reply, ProcFrames { stream })),
                 Err(error) => Err(ProcClientError::Remote(Box::new(error))),
             },
-            Frame::Terminal(_) | Frame::Transcript(_) => Err(ProcClientError::InvalidReply),
+            Frame::Terminal(_) | Frame::Entry(_) => Err(ProcClientError::InvalidReply),
         }
     }
 
     /// Replay the committed log after `after`, then follow the exact Proc instance.
-    pub async fn follow_transcript(
+    pub async fn follow_entries(
         &self,
         target: ProcInstance,
         after: Option<u64>,
-    ) -> Result<TranscriptFrames, ProcClientError> {
+    ) -> Result<EntryFrames, ProcClientError> {
         let (reply, frames) = self
-            .subscribe(Syscall::FollowTranscript { target, after })
+            .subscribe(Syscall::FollowEntries { target, after })
             .await?;
         if reply != SyscallReply::Ack {
             return Err(ProcClientError::InvalidReply);
         }
-        Ok(TranscriptFrames {
+        Ok(EntryFrames {
             stream: frames.stream,
         })
     }
@@ -224,7 +223,7 @@ impl ProcFrames {
     pub async fn next_frame(&mut self) -> Result<Option<TerminalFrame>, ProcClientError> {
         match read_frame::<Frame>(&mut self.stream).await {
             Ok(Frame::Terminal(frame)) => Ok(Some(frame)),
-            Ok(Frame::Transcript(_)) => Err(ProcClientError::InvalidReply),
+            Ok(Frame::Entry(_)) => Err(ProcClientError::InvalidReply),
             Ok(Frame::Reply(reply)) => match *reply {
                 Err(error) => Err(ProcClientError::Remote(Box::new(error))),
                 Ok(_) => Err(ProcClientError::InvalidReply),
@@ -235,14 +234,14 @@ impl ProcFrames {
     }
 }
 
-pub struct TranscriptFrames {
+pub struct EntryFrames {
     pub(crate) stream: UnixStream,
 }
 
-impl TranscriptFrames {
-    pub async fn next_frame(&mut self) -> Result<Option<TranscriptFrame>, ProcClientError> {
+impl EntryFrames {
+    pub async fn next_frame(&mut self) -> Result<Option<EntryFrame>, ProcClientError> {
         match read_frame::<Frame>(&mut self.stream).await {
-            Ok(Frame::Transcript(frame)) => Ok(Some(frame)),
+            Ok(Frame::Entry(frame)) => Ok(Some(frame)),
             Ok(Frame::Reply(reply)) => match *reply {
                 Err(error) => Err(ProcClientError::Remote(Box::new(error))),
                 Ok(_) => Err(ProcClientError::InvalidReply),

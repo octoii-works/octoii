@@ -1,4 +1,4 @@
-//! Transcript projection for the existing Direct and Builtin thread event streams.
+//! Entry projection for the existing Direct and Builtin thread event streams.
 
 use std::collections::BTreeMap;
 
@@ -6,9 +6,9 @@ use octoii_core::{
     agent::{ApprovalKind, StepDiffLineKind, ThreadEvent},
     harness::{HarnessActivity, HarnessInteractionKind},
     proc_kernel::{
-        DiffLine, DiffLineKind, Exploration, FileEdit, InteractionKind, ItemId, NoticeKind,
-        PlanStep, RunId, StepState, TranscriptContent, TranscriptInteraction, TranscriptItem,
-        TranscriptKey, TranscriptPosition, TranscriptProjection, TranscriptStatus, WorkStep,
+        DiffLine, DiffLineKind, EntryBody, EntryId, EntryKey, EntryPosition, EntryProjection,
+        ExecState, Exploration, FileEdit, InteractionKind, InteractionPrompt, NoticeKind, PlanStep,
+        ProcAction, ProcEntry, RunId, StatusEntry,
     },
     stream::LiveSnapshot,
 };
@@ -18,18 +18,18 @@ use super::ThreadProjection;
 impl ThreadProjection {
     /// Project the authorized tail using the verified cold log first, then the
     /// live assistant generation if it isn't covered by a reply or terminal event.
-    pub fn transcript(&self, live: Option<&LiveSnapshot>) -> Vec<TranscriptItem> {
-        let mut projection = TranscriptProjection::default();
+    pub fn entries(&self, live: Option<&LiveSnapshot>) -> Vec<ProcEntry> {
+        let mut projection = EntryProjection::default();
         let mut calls = BTreeMap::new();
         for (&sequence, event) in self.events.iter() {
-            for (item_offset, item) in cold_items(sequence, event, &mut calls)
+            for (entry_offset, item) in cold_items(sequence, event, &mut calls)
                 .into_iter()
                 .enumerate()
             {
                 projection.apply_committed(
-                    TranscriptPosition {
+                    EntryPosition {
                         source_seq: sequence,
-                        item_offset,
+                        entry_offset,
                     },
                     item,
                 );
@@ -42,22 +42,22 @@ impl ThreadProjection {
                 .is_none_or(|covered| generation > covered)
             && live.sequence > self.committed_watermark
         {
-            for delta in live.transcript_deltas() {
+            for delta in live.entry_deltas() {
                 projection.apply_live(delta);
             }
         }
-        projection.into_items().collect()
+        projection.into_entries().collect()
     }
 }
 
 fn cold_items(
     sequence: u64,
     event: &ThreadEvent,
-    calls: &mut BTreeMap<String, (RunId, WorkStep)>,
-) -> Vec<TranscriptItem> {
+    calls: &mut BTreeMap<String, (RunId, ProcAction)>,
+) -> Vec<ProcEntry> {
     let run = RunId(format!("event/{sequence}"));
     let (item, content) = match event {
-        ThreadEvent::AssistantTurn(reply) => return reply.transcript_items(sequence),
+        ThreadEvent::AssistantTurn(reply) => return reply.proc_entries(sequence),
         ThreadEvent::HarnessActivity(HarnessActivity::ToolCall {
             request_id,
             name,
@@ -66,8 +66,8 @@ fn cold_items(
             let step = tool_call(name, input);
             calls.insert(request_id.clone(), (run.clone(), step.clone()));
             (
-                ItemId(format!("work/{request_id}")),
-                TranscriptContent::WorkStep(step),
+                EntryId(format!("work/{request_id}")),
+                EntryBody::Action(step),
             )
         }
         ThreadEvent::HarnessActivity(HarnessActivity::ToolUpdate {
@@ -94,35 +94,35 @@ fn cold_items(
                     let state = entry
                         .get("status")
                         .and_then(serde_json::Value::as_str)
-                        .map_or(StepState::Unknown, step_state);
+                        .map_or(ExecState::Unknown, step_state);
                     Some(PlanStep {
                         label: label.into(),
                         state,
                     })
                 })
                 .collect();
-            (ItemId("plan".into()), TranscriptContent::Plan(steps))
+            (EntryId("plan".into()), EntryBody::Plan(steps))
         }
         ThreadEvent::HarnessActivity(HarnessActivity::Exploration { .. }) => {
             // Provider collaboration activity does not establish a host Proc ID.
             (
-                ItemId("notice".into()),
+                EntryId("notice".into()),
                 notice("Provider reported delegated work"),
             )
         }
         ThreadEvent::HarnessActivity(HarnessActivity::ProjectionLimit) => (
-            ItemId("notice".into()),
+            EntryId("notice".into()),
             notice("Some provider activity was omitted"),
         ),
         ThreadEvent::HarnessActivity(HarnessActivity::ControlNotice { message }) => {
-            (ItemId("notice".into()), notice(message))
+            (EntryId("notice".into()), notice(message))
         }
         ThreadEvent::ToolCall(call) => {
             let step = tool_call(&call.name, &call.arguments);
             calls.insert(call.id.clone(), (run.clone(), step.clone()));
             (
-                ItemId(format!("work/{}", call.id)),
-                TranscriptContent::WorkStep(step),
+                EntryId(format!("work/{}", call.id)),
+                EntryBody::Action(step),
             )
         }
         ThreadEvent::ToolResult {
@@ -133,9 +133,9 @@ fn cold_items(
             ..
         } => {
             let state = match (interrupted, is_error) {
-                (true, _) => StepState::Cancelled,
-                (false, true) => StepState::Failed,
-                (false, false) => StepState::Completed,
+                (true, _) => ExecState::Cancelled,
+                (false, true) => ExecState::Failed,
+                (false, false) => ExecState::Completed,
             };
             let edit = file_diff.as_ref().map(|diff| FileEdit {
                 lines: diff
@@ -175,8 +175,8 @@ fn cold_items(
                 _ => (InteractionKind::Approval, "Approval requested".into()),
             };
             (
-                ItemId(format!("interaction/{}", request.id)),
-                TranscriptContent::Interaction(TranscriptInteraction {
+                EntryId(format!("interaction/{}", request.id)),
+                EntryBody::Interaction(InteractionPrompt {
                     request_id: request.id.clone(),
                     kind,
                     summary,
@@ -188,19 +188,19 @@ fn cold_items(
     vec![make_item(run, item, sequence, content)]
 }
 
-fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
-    let state = StepState::Pending;
+fn tool_call(name: &str, input: &serde_json::Value) -> ProcAction {
+    let state = ExecState::Pending;
     let path = ["path", "file_path"]
         .into_iter()
         .find_map(|key| input.get(key)?.as_str());
     match name {
-        "commandExecution" | "Bash" | "shell" => WorkStep::Command {
+        "commandExecution" | "Bash" | "shell" => ProcAction::Command {
             label: name.into(),
             command: None,
             state,
             exit_code: None,
         },
-        "Read" | "read_file" => WorkStep::Explore {
+        "Read" | "read_file" => ProcAction::Explore {
             operations: path
                 .iter()
                 .map(|path| Exploration::Read {
@@ -209,7 +209,7 @@ fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
                 .collect(),
             state,
         },
-        "Grep" | "Glob" | "webSearch" | "search" => WorkStep::Explore {
+        "Grep" | "Glob" | "webSearch" | "search" => ProcAction::Explore {
             operations: ["query", "pattern"]
                 .into_iter()
                 .find_map(|key| input.get(key)?.as_str())
@@ -221,7 +221,7 @@ fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
                 .collect(),
             state,
         },
-        "fileChange" | "Edit" | "Write" => WorkStep::FileEdit {
+        "fileChange" | "Edit" | "Write" => ProcAction::FileEdit {
             files: path
                 .into_iter()
                 .map(|path| file_edit(path.into()))
@@ -229,7 +229,7 @@ fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
             state,
             unified_patch: None,
         },
-        _ => WorkStep::ToolCall {
+        _ => ProcAction::ToolCall {
             name: name.into(),
             state,
             summary: None,
@@ -238,16 +238,16 @@ fn tool_call(name: &str, input: &serde_json::Value) -> WorkStep {
 }
 
 fn tool_result(
-    calls: &mut BTreeMap<String, (RunId, WorkStep)>,
+    calls: &mut BTreeMap<String, (RunId, ProcAction)>,
     seq: u64,
     id: &str,
-    state: StepState,
+    state: ExecState,
     edit: Option<FileEdit>,
-) -> TranscriptItem {
+) -> ProcEntry {
     let (run, step) = calls.entry(id.into()).or_insert_with(|| {
         (
             RunId(format!("event/{seq}")),
-            WorkStep::ToolCall {
+            ProcAction::ToolCall {
                 name: "Tool call".into(),
                 state,
                 summary: None,
@@ -255,34 +255,34 @@ fn tool_result(
         )
     });
     if let Some(edit) = edit {
-        *step = WorkStep::FileEdit {
+        *step = ProcAction::FileEdit {
             files: vec![edit],
             state,
             unified_patch: None,
         };
     }
     match step {
-        WorkStep::Explore { state: current, .. }
-        | WorkStep::Command { state: current, .. }
-        | WorkStep::FileEdit { state: current, .. }
-        | WorkStep::ToolCall { state: current, .. } => *current = state,
+        ProcAction::Explore { state: current, .. }
+        | ProcAction::Command { state: current, .. }
+        | ProcAction::FileEdit { state: current, .. }
+        | ProcAction::ToolCall { state: current, .. } => *current = state,
     }
     make_item(
         run.clone(),
-        ItemId(format!("work/{id}")),
+        EntryId(format!("work/{id}")),
         seq,
-        TranscriptContent::WorkStep(step.clone()),
+        EntryBody::Action(step.clone()),
     )
 }
 
-fn step_state(status: &str) -> StepState {
+fn step_state(status: &str) -> ExecState {
     match status {
-        "pending" => StepState::Pending,
-        "in_progress" | "inProgress" => StepState::Running,
-        "completed" => StepState::Completed,
-        "failed" => StepState::Failed,
-        "cancelled" | "interrupted" => StepState::Cancelled,
-        _ => StepState::Unknown,
+        "pending" => ExecState::Pending,
+        "in_progress" | "inProgress" => ExecState::Running,
+        "completed" => ExecState::Completed,
+        "failed" => ExecState::Failed,
+        "cancelled" | "interrupted" => ExecState::Cancelled,
+        _ => ExecState::Unknown,
     }
 }
 
@@ -296,24 +296,19 @@ fn file_edit(path: String) -> FileEdit {
     }
 }
 
-fn notice(text: &str) -> TranscriptContent {
-    TranscriptContent::Status(TranscriptStatus::Notice {
+fn notice(text: &str) -> EntryBody {
+    EntryBody::Status(StatusEntry::Notice {
         kind: NoticeKind::Information,
         summary: text.into(),
     })
 }
 
-fn make_item(
-    run_id: RunId,
-    item_id: ItemId,
-    revision: u64,
-    content: TranscriptContent,
-) -> TranscriptItem {
-    TranscriptItem {
-        key: TranscriptKey { run_id, item_id },
+fn make_item(run_id: RunId, entry_id: EntryId, revision: u64, body: EntryBody) -> ProcEntry {
+    ProcEntry {
+        key: EntryKey { run_id, entry_id },
         dispatch_id: None,
         revision,
-        content,
+        body,
     }
 }
 
@@ -332,7 +327,7 @@ mod tests {
             text: "partial".into(),
             ..Default::default()
         };
-        let hot = thread.transcript(Some(&live));
+        let hot = thread.entries(Some(&live));
         thread.insert_event(
             8,
             Arc::new(ThreadEvent::HarnessActivity(HarnessActivity::ToolCall {
@@ -358,20 +353,20 @@ mod tests {
                 ..Default::default()
             })),
         );
-        let cold = thread.transcript(Some(&live));
+        let cold = thread.entries(Some(&live));
         assert_eq!(hot.len(), 1);
         assert_eq!(cold.len(), 2);
         assert_eq!(cold[1].key, hot[0].key);
         assert!(matches!(
-            &cold[0].content,
-            TranscriptContent::WorkStep(WorkStep::Command {
-                state: StepState::Completed,
+            &cold[0].body,
+            EntryBody::Action(ProcAction::Command {
+                state: ExecState::Completed,
                 command: None,
                 ..
             })
         ));
         assert!(
-            matches!(&cold[1].content, TranscriptContent::Message { markdown, .. } if markdown == "complete")
+            matches!(&cold[1].body, EntryBody::Message { markdown, .. } if markdown == "complete")
         );
         assert!(!serde_json::to_string(&cold).unwrap().contains("private"));
     }

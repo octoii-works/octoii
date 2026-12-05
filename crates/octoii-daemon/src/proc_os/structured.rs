@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use octoii_core::proc_kernel::{
     AccessMode, AccountSource, CallerPrincipal, DispatchId, DriverAdmission, DriverCaps,
-    DriverKind, FinishedTranscript, GateError, NoticeKind, ProcKind, RunId, SkillPrompt,
-    SpawnRequest, TranscriptItem, WorkMode, WorkspaceRegistration,
+    DriverKind, FinishedRun, GateError, NoticeKind, ProcEntry, ProcKind, RunId, SkillPrompt,
+    SpawnRequest, WorkMode, WorkspaceRegistration,
 };
 use tokio::task::JoinHandle;
 
@@ -21,11 +21,11 @@ use {
 
 use super::{
     builtin::BuiltinSession,
+    entry::{LiveRun, Publisher},
     pty,
     runtime::ApprovalDispatchGate,
     runtime::tool_gateway::ToolGateway,
     store::{PendingDispatch, host_error},
-    transcript::{LiveRun, Publisher},
 };
 use octoii_client::proc_os::ProcRpcError;
 
@@ -140,7 +140,7 @@ impl Session {
         previous: Option<String>,
         tools: ToolGateway,
         live: Publisher,
-    ) -> FinishedTranscript {
+    ) -> FinishedRun {
         match self {
             Self::Builtin(session) => {
                 session
@@ -150,7 +150,7 @@ impl Session {
             #[cfg(feature = "harnesses")]
             Self::Acp(session) => {
                 session
-                    .run_transcript(id, Some(dispatch), prompt, |delta| live.emit(Some(delta)))
+                    .run_entries(id, Some(dispatch), prompt, |delta| live.emit(Some(delta)))
                     .await
             }
             #[cfg(feature = "harnesses")]
@@ -167,7 +167,7 @@ pub(super) enum StructuredProc {
     },
     Idle(Session),
     Running {
-        task: Task<(Session, Option<FinishedTranscript>)>,
+        task: Task<(Session, Option<FinishedRun>)>,
         dispatch: PendingDispatch,
         live: LiveRun,
     },
@@ -199,7 +199,7 @@ pub(super) fn start_run(
     tools: ToolGateway,
     approval: Option<ApprovalDispatchGate>,
     live: Publisher,
-) -> Task<(Session, Option<FinishedTranscript>)> {
+) -> Task<(Session, Option<FinishedRun>)> {
     let run = RunId(hex::encode(dispatch.0));
     Task(tokio::task::spawn_local(async move {
         if let Some(approval) = approval
@@ -208,8 +208,8 @@ pub(super) fn start_run(
             tracing::debug!(%error, "Mobile approval lost permission before provider submission");
             return (
                 session,
-                Some(FinishedTranscript {
-                    items: Vec::new(),
+                Some(FinishedRun {
+                    entries: Vec::new(),
                     status: NoticeKind::Expired,
                 }),
             );
@@ -222,14 +222,14 @@ pub(super) fn start_run(
         )
         .await
         .ok()
-        .filter(|run| fits_cold_log(&run.items));
+        .filter(|run| fits_cold_log(&run.entries));
         (session, result)
     }))
 }
 
-fn fits_cold_log(items: &[TranscriptItem]) -> bool {
+fn fits_cold_log(entries: &[ProcEntry]) -> bool {
     let mut size = 0;
-    items.iter().all(|item| {
+    entries.iter().all(|item| {
         if let Ok(wire) = postcard::to_stdvec(item) {
             size += wire.len();
             size <= MAX_RUN_BYTES

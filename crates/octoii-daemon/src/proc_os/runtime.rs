@@ -14,10 +14,10 @@ use octoii_client::proc_os::{
 use octoii_client::ui_os::UiError;
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
-    DriverKind, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot,
-    LocalProcState, Operation, ProcClaims, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
-    ProcRef, ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord,
-    SpawnRequest, Syscall, SyscallReply, TerminalKey, TranscriptPage, ViewerId, ViewerRole,
+    DriverKind, EntryPage, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel,
+    KernelSnapshot, LocalProcState, Operation, ProcClaims, ProcHost, ProcId, ProcInstance,
+    ProcKind, ProcRecord, ProcRef, ProcState, ProcToken, PtySize, ScheduleRequest, SessionId,
+    SessionRecord, SpawnRequest, Syscall, SyscallReply, TerminalKey, ViewerId, ViewerRole,
     WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::HostClock;
@@ -32,11 +32,11 @@ use tokio::{
 };
 
 use super::{
+    entry::{EntryTail, Sources},
     pty, pty_snapshots,
-    search::TranscriptIndex,
+    search::EntryIndex,
     store::{LocalBinding, PendingDispatch, ProcCredentialRecord, ProcStore, host_error},
     terminal,
-    transcript::{Sources, TranscriptTail},
 };
 
 use {
@@ -117,7 +117,7 @@ struct State {
     store: ProcStore,
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
-    index: TranscriptIndex,
+    index: EntryIndex,
     delivery: delivery::DeliveryPoll,
     exec_receivers: exec_receiver::ExecReceivers,
     exec_exits: exec_exits::ExecExits,
@@ -126,7 +126,7 @@ struct State {
     clock: HostClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
-    transcripts: Sources,
+    entry_sources: Sources,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
     next_viewer: u64,
@@ -150,7 +150,7 @@ struct ViewerGrant {
 pub(super) enum Dispatch {
     Reply(SyscallReply),
     Attached(Attached),
-    Transcript(TranscriptTail),
+    Entries(EntryTail),
 }
 
 pub(super) struct Attached {
@@ -192,7 +192,7 @@ impl Runtime {
                 store,
                 pty,
                 terms: BTreeMap::new(),
-                index: TranscriptIndex::default(),
+                index: EntryIndex::default(),
                 delivery: delivery::DeliveryPoll::default(),
                 exec_receivers: exec_receiver::ExecReceivers::default(),
                 exec_exits,
@@ -201,7 +201,7 @@ impl Runtime {
                 clock,
 
                 structured: BTreeMap::new(),
-                transcripts: Sources::default(),
+                entry_sources: Sources::default(),
                 bearers: BTreeMap::new(),
                 viewers: BTreeMap::new(),
                 next_viewer: 1,
@@ -283,53 +283,53 @@ impl Runtime {
                 .attach(principal, &target, role)
                 .await
                 .map(Dispatch::Attached),
-            Syscall::FollowTranscript { target, after } => self
-                .open_transcript(&principal, target, after)
+            Syscall::FollowEntries { target, after } => self
+                .open_entries(&principal, target, after)
                 .await
-                .map(Dispatch::Transcript),
+                .map(Dispatch::Entries),
             syscall => self.call(&principal, syscall).await.map(Dispatch::Reply),
         }
     }
 
-    pub(super) async fn open_transcript(
+    pub(super) async fn open_entries(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
         after: Option<u64>,
-    ) -> Result<TranscriptTail> {
+    ) -> Result<EntryTail> {
         let mut state = self.state.lock().await;
-        let record = state.transcript_proc(principal, target, self.now())?;
-        if !record.driver.has_transcript() {
+        let record = state.agent_proc(principal, target, self.now())?;
+        if !record.driver.has_entries() {
             return Err(
-                GateError::Unsupported("this Proc has no structured transcript".into()).into(),
+                GateError::Unsupported("this Proc has no structured entries".into()).into(),
             );
         }
         Ok(state
-            .transcripts
+            .entry_sources
             .subscribe(principal.clone(), target, after))
     }
 
-    pub(super) async fn check_transcript(
+    pub(super) async fn check_entries(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
     ) -> Result<bool> {
         let state = self.state.lock().await;
         Ok(state
-            .transcript_proc(principal, target, self.now())?
+            .agent_proc(principal, target, self.now())?
             .state
             .is_terminal())
     }
 
-    pub(super) async fn transcript_page(
+    pub(super) async fn entry_page(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
         after: Option<u64>,
-    ) -> Result<(TranscriptPage, bool)> {
+    ) -> Result<(EntryPage, bool)> {
         let state = self.state.lock().await;
-        let record = state.transcript_proc(principal, target, self.now())?;
-        let page = state.store.transcript(record, after).await?;
+        let record = state.agent_proc(principal, target, self.now())?;
+        let page = state.store.entries(record, after).await?;
         Ok((page, record.state.is_terminal()))
     }
 
@@ -751,7 +751,7 @@ impl Runtime {
         exec_exits.reconcile(store, now_ms).await;
         state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
         if let Err(error) = state.refresh_index().await {
-            tracing::debug!(%error, "transcript index could not advance");
+            tracing::debug!(%error, "entry index could not advance");
         }
     }
 }
@@ -778,7 +778,7 @@ pub(super) fn ui_error(error: ProcRpcError) -> UiError {
 }
 
 impl State {
-    fn transcript_proc(
+    fn agent_proc(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
@@ -873,7 +873,7 @@ impl State {
                 workspace,
                 destination,
             } => self.relocate_workspace(principal, workspace, destination, now_ms),
-            Syscall::RequestMobileApproval {
+            Syscall::RequestApproval {
                 target,
                 approver,
                 text,
@@ -893,14 +893,9 @@ impl State {
                 let record = self.kernel.proc(instance)?;
                 let ticket = self
                     .store
-                    .request_mobile_approval(
-                        record,
-                        approver,
-                        self.checkout_generation(session)?,
-                        text,
-                    )
+                    .request_approval(record, approver, self.checkout_generation(session)?, text)
                     .await?;
-                Ok(SyscallReply::MobileApproval(ticket))
+                Ok(SyscallReply::Approval(ticket))
             }
             Syscall::SessionCreate { workspace, title } => {
                 self.create_session(principal, workspace, title, now_ms)
@@ -943,15 +938,15 @@ impl State {
             Syscall::Kill { target, cascade } => {
                 self.stop(principal, &target, cascade, now_ms).await
             }
-            Syscall::Transcript { target, after } => {
+            Syscall::ReadEntries { target, after } => {
                 let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
                 let record = self.kernel.proc(instance)?;
-                Ok(SyscallReply::Transcript(
-                    self.store.transcript(record, after).await?,
+                Ok(SyscallReply::Entries(
+                    self.store.entries(record, after).await?,
                 ))
             }
-            Syscall::SearchTranscripts { query } => {
-                self.search_transcripts(principal, &query, now_ms).await
+            Syscall::SearchEntries { query } => {
+                self.search_entries(principal, &query, now_ms).await
             }
             Syscall::RewindBuiltin { target, checkpoint } => {
                 self.ensure_writer()?;
@@ -1525,7 +1520,7 @@ impl State {
         let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
             unreachable!("checked while holding the runtime lock");
         };
-        let live = self.transcripts.start(instance, dispatch.id);
+        let live = self.entry_sources.start(instance, dispatch.id);
         self.structured.insert(
             instance,
             StructuredProc::Running {
@@ -1724,8 +1719,8 @@ impl State {
             } if task.is_finished() => {
                 let finished = task.finish().await.ok();
                 let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
-                let (status, items) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
-                    (run.status, run.items.as_slice())
+                let (status, entries) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
+                    (run.status, run.entries.as_slice())
                 });
                 if status != NoticeKind::Expired
                     && let Err(error) = self.store.maintain_dispatch(&mut dispatch).await
@@ -1736,13 +1731,13 @@ impl State {
                 let record = self.kernel.proc(instance)?;
                 if let Err(error) = self
                     .store
-                    .finish_dispatch(record, &dispatch, status, items)
+                    .finish_dispatch(record, &dispatch, status, entries)
                     .await
                 {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
-                live.commit(items);
+                live.commit(entries);
                 if matches!(
                     status,
                     NoticeKind::Completed | NoticeKind::Cancelled | NoticeKind::Expired
@@ -1817,7 +1812,7 @@ impl State {
             self.index.remove(instance);
             return Ok(());
         };
-        let page = match self.store.transcript(record, after).await {
+        let page = match self.store.entries(record, after).await {
             Ok(page) => page,
             Err(ProcRpcError::Store(
                 octoii_storage::StoreError::Unauthorized
@@ -1832,7 +1827,7 @@ impl State {
         Ok(())
     }
 
-    async fn search_transcripts(
+    async fn search_entries(
         &self,
         principal: &CallerPrincipal,
         query: &str,
@@ -1840,8 +1835,8 @@ impl State {
     ) -> Result<SyscallReply> {
         self.kernel
             .authorize(principal, Operation::ListProcesses, now_ms)?;
-        let query = TranscriptIndex::query(query)
-            .ok_or_else(|| GateError::InvalidRequest("invalid transcript search text".into()))?;
+        let query = EntryIndex::query(query)
+            .ok_or_else(|| GateError::InvalidRequest("invalid entry search text".into()))?;
         let records = self.kernel.processes().filter(|record| {
             self.kernel
                 .authorize(principal, Operation::ReadProc(record.instance()), now_ms)
@@ -1865,7 +1860,7 @@ impl State {
                 }
             }
         }
-        Ok(SyscallReply::TranscriptMatches(hits))
+        Ok(SyscallReply::EntryMatches(hits))
     }
 
     async fn recover(&mut self, now_ms: u64) -> Result<()> {
@@ -1874,7 +1869,7 @@ impl State {
         let mut groups = BTreeMap::<u64, Vec<(ProcRecord, LocalBinding)>>::new();
         for record in records {
             let instance = record.instance();
-            if record.driver.has_transcript() {
+            if record.driver.has_entries() {
                 self.index.register(instance);
             }
             if record.host != self.kernel.host() {
@@ -2140,15 +2135,15 @@ fn term_key(key: TerminalKey) -> KeyInput {
 
 #[cfg(all(test, feature = "harnesses"))]
 mod tests {
-    mod mobile_approval_golden {
-        include!("mobile_approval_golden.rs");
+    mod approval_golden {
+        include!("approval_golden.rs");
     }
 
     use super::*;
-    use octoii_client::proc_os::TranscriptFrame;
+    use octoii_client::proc_os::EntryFrame;
     use octoii_core::proc_kernel::{
-        AccessMode, DirectProvider, DriverRequirements, TranscriptContent, TranscriptItem,
-        TranscriptPage, TranscriptPosition, TranscriptProjection,
+        AccessMode, DirectProvider, DriverRequirements, EntryBody, EntryPage, EntryPosition,
+        EntryProjection, ProcEntry,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -2447,7 +2442,7 @@ for line in sys.stdin:
                     tokio::time::timeout(Duration::from_secs(8), async {
                         loop {
                             runtime.tick().await;
-                            if transcript(&runtime, &target, None).await.items.len() == count {
+                            if read_entries(&runtime, &target, None).await.entries.len() == count {
                                 break;
                             }
                             sleep(Duration::from_millis(20)).await;
@@ -2461,11 +2456,11 @@ for line in sys.stdin:
                     runtime.tick().await;
                     sleep(Duration::from_millis(20)).await;
                 }
-                let items = transcript(&runtime, &target, None).await.items;
-                assert_eq!(items.len(), 4);
-                assert_eq!(items[0].1.dispatch_id, Some(id));
-                assert_eq!(items[1].1.dispatch_id, Some(id));
-                assert_ne!(items[2].1.dispatch_id, Some(id));
+                let entries = read_entries(&runtime, &target, None).await.entries;
+                assert_eq!(entries.len(), 4);
+                assert_eq!(entries[0].1.dispatch_id, Some(id));
+                assert_eq!(entries[1].1.dispatch_id, Some(id));
+                assert_ne!(entries[2].1.dispatch_id, Some(id));
                 let SyscallReply::Process(after) = call(&runtime, Syscall::Get { target }).await
                 else {
                     panic!("expected a Proc");
@@ -2500,17 +2495,17 @@ for line in sys.stdin:
         .unwrap();
     }
 
-    async fn transcript(runtime: &Runtime, target: &ProcRef, after: Option<u64>) -> TranscriptPage {
-        let SyscallReply::Transcript(page) = call(
+    async fn read_entries(runtime: &Runtime, target: &ProcRef, after: Option<u64>) -> EntryPage {
+        let SyscallReply::Entries(page) = call(
             runtime,
-            Syscall::Transcript {
+            Syscall::ReadEntries {
                 target: target.clone(),
                 after,
             },
         )
         .await
         else {
-            panic!("expected a transcript page");
+            panic!("expected an entry page");
         };
         page
     }
@@ -2529,7 +2524,7 @@ for line in sys.stdin:
         record
     }
 
-    async fn next_transcript(runtime: &Runtime, tail: &mut TranscriptTail) -> TranscriptFrame {
+    async fn next_entry(runtime: &Runtime, tail: &mut EntryTail) -> EntryFrame {
         tokio::time::timeout(Duration::from_secs(5), tail.next(runtime))
             .await
             .unwrap()
@@ -2539,20 +2534,20 @@ for line in sys.stdin:
 
     async fn expect_live_message(
         runtime: &Runtime,
-        tail: &mut TranscriptTail,
+        tail: &mut EntryTail,
         markdown: &str,
-    ) -> TranscriptProjection {
-        let mut projection = TranscriptProjection::default();
+    ) -> EntryProjection {
+        let mut projection = EntryProjection::default();
         loop {
-            let TranscriptFrame::Live(delta) = next_transcript(runtime, tail).await else {
+            let EntryFrame::Live(delta) = next_entry(runtime, tail).await else {
                 panic!("expected a live delta ahead of the committed log");
             };
             assert_eq!(
                 projection.apply_live(delta),
-                octoii_core::proc_kernel::TranscriptApply::Updated
+                octoii_core::proc_kernel::EntryApply::Updated
             );
-            if projection.items().any(|item| {
-                matches!(&item.content, TranscriptContent::Message { markdown: text, .. } if text == markdown)
+            if projection.entries().any(|item| {
+                matches!(&item.body, EntryBody::Message { markdown: text, .. } if text == markdown)
             }) {
                 return projection;
             }
@@ -2561,22 +2556,22 @@ for line in sys.stdin:
 
     async fn committed_items(
         runtime: &Runtime,
-        tail: &mut TranscriptTail,
+        tail: &mut EntryTail,
         count: usize,
-    ) -> Vec<(u64, TranscriptItem)> {
+    ) -> Vec<(u64, ProcEntry)> {
         let mut got = Vec::new();
         while got.len() < count {
-            match next_transcript(runtime, tail).await {
-                TranscriptFrame::Live(_) => {}
-                TranscriptFrame::Committed { seq, item } => got.push((seq, item)),
-                other => panic!("unexpected transcript frame {other:?}"),
+            match next_entry(runtime, tail).await {
+                EntryFrame::Live(_) => {}
+                EntryFrame::Committed { seq, item } => got.push((seq, item)),
+                other => panic!("unexpected entry frame {other:?}"),
             }
         }
         got
     }
 
     #[tokio::test]
-    async fn acp_stdio_procs_commit_v2_and_v1_runs_and_reopen_the_transcript() {
+    async fn acp_stdio_procs_commit_and_reopen_v2_and_v1_runs() {
         tokio::task::LocalSet::new()
             .run_until(acp_stdio_round_trip())
             .await;
@@ -2596,7 +2591,7 @@ for line in sys.stdin:
             let proc = proc_record(&runtime, &target).await;
             let host = CallerPrincipal::human_root();
             let mut live = runtime
-                .open_transcript(&host, proc.instance(), None)
+                .open_entries(&host, proc.instance(), None)
                 .await
                 .unwrap();
             for run in 0..2 {
@@ -2613,72 +2608,72 @@ for line in sys.stdin:
                 if run == 0 {
                     expect_live_message(&runtime, &mut live, "durable answer").await;
                     let mut joined = runtime
-                        .open_transcript(&host, proc.instance(), None)
+                        .open_entries(&host, proc.instance(), None)
                         .await
                         .unwrap();
                     expect_live_message(&runtime, &mut joined, "durable answer").await;
                 }
                 wait_idle(&runtime, &target).await;
             }
-            let page = transcript(&runtime, &target, None).await;
+            let page = read_entries(&runtime, &target, None).await;
             assert!(!page.cold_gap);
-            assert_eq!(committed_items(&runtime, &mut live, 4).await, page.items);
+            assert_eq!(committed_items(&runtime, &mut live, 4).await, page.entries);
             assert_eq!(
-                page.items.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+                page.entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
                 [1, 2, 3, 4]
             );
             assert_eq!(
-                transcript(&runtime, &target, Some(2)).await.items,
-                page.items[2..]
+                read_entries(&runtime, &target, Some(2)).await.entries,
+                page.entries[2..]
             );
-            for run in page.items.as_chunks::<2>().0 {
+            for run in page.entries.as_chunks::<2>().0 {
                 assert!(
-                    matches!(&run[0].1.content, TranscriptContent::Message { markdown, .. } if markdown == "durable answer")
+                    matches!(&run[0].1.body, EntryBody::Message { markdown, .. } if markdown == "durable answer")
                 );
                 assert_eq!(run[0].1.dispatch_id, run[1].1.dispatch_id);
                 assert!(run[0].1.dispatch_id.is_some());
             }
-            assert_ne!(page.items[0].1.dispatch_id, page.items[2].1.dispatch_id);
+            assert_ne!(page.entries[0].1.dispatch_id, page.entries[2].1.dispatch_id);
             records.push((target, page));
         }
         drop(runtime);
         let reopened = Runtime::open(&profile, socket, None).await.unwrap();
         for (target, page) in records {
-            assert_eq!(transcript(&reopened, &target, None).await, page);
+            assert_eq!(read_entries(&reopened, &target, None).await, page);
             reopened.tick().await;
         }
-        let SyscallReply::TranscriptMatches(matches) = call(
+        let SyscallReply::EntryMatches(matches) = call(
             &reopened,
-            Syscall::SearchTranscripts {
+            Syscall::SearchEntries {
                 query: "DURABLE".into(),
             },
         )
         .await
         else {
-            panic!("expected transcript hits");
+            panic!("expected entry matches");
         };
         assert_eq!(matches.len(), 4);
         assert_ne!(matches[0].session, matches[3].session);
         assert_eq!(
             call(
                 &reopened,
-                Syscall::SearchTranscripts {
+                Syscall::SearchEntries {
                     query: "unindexed".into()
                 }
             )
             .await,
-            SyscallReply::TranscriptMatches(Vec::new())
+            SyscallReply::EntryMatches(Vec::new())
         );
     }
 
     #[tokio::test]
-    async fn transcript_lag_replays_once_and_credentials_stay_bound_to_the_proc() {
+    async fn entries_replay_once_after_lag_with_credentials_bound_to_the_proc() {
         tokio::task::LocalSet::new()
-            .run_until(transcript_lag_round_trip())
+            .run_until(entry_lag_round_trip())
             .await;
     }
 
-    async fn transcript_lag_round_trip() {
+    async fn entry_lag_round_trip() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
@@ -2697,7 +2692,7 @@ for line in sys.stdin:
             digest(&token),
             ProcClaims::pty(instance, session, runtime.now() + 30_000),
         );
-        let follow = |target| Syscall::FollowTranscript {
+        let follow = |target| Syscall::FollowEntries {
             target,
             after: None,
         };
@@ -2718,7 +2713,7 @@ for line in sys.stdin:
                 Err(ProcRpcError::Gate(GateError::Unauthorized))
             ));
         }
-        let Dispatch::Transcript(mut slow) = runtime
+        let Dispatch::Entries(mut slow) = runtime
             .dispatch(credential.clone(), follow(instance))
             .await
             .unwrap()
@@ -2737,16 +2732,16 @@ for line in sys.stdin:
             .await;
             wait_idle(&runtime, &target).await;
         }
-        let page = transcript(&runtime, &target, None).await;
-        assert_eq!(page.items.len(), 4);
-        assert_eq!(committed_items(&runtime, &mut slow, 4).await, page.items);
+        let page = read_entries(&runtime, &target, None).await;
+        assert_eq!(page.entries.len(), 4);
+        assert_eq!(committed_items(&runtime, &mut slow, 4).await, page.entries);
         assert_eq!(
-            next_transcript(&runtime, &mut slow).await,
-            TranscriptFrame::ResyncRequired
+            next_entry(&runtime, &mut slow).await,
+            EntryFrame::ResyncRequired
         );
         assert!(slow.next(&runtime).await.unwrap().is_none());
         assert!(
-            matches!(&page.items[2].1.content, TranscriptContent::Message { markdown, .. } if markdown == &"x".repeat(96))
+            matches!(&page.entries[2].1.body, EntryBody::Message { markdown, .. } if markdown == &"x".repeat(96))
         );
 
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2759,11 +2754,11 @@ for line in sys.stdin:
                 .unwrap();
         };
         let replay = async {
-            let mut resumed = client.follow_transcript(instance, Some(2)).await.unwrap();
-            for (seq, item) in page.items.into_iter().skip(2) {
+            let mut resumed = client.follow_entries(instance, Some(2)).await.unwrap();
+            for (seq, item) in page.entries.into_iter().skip(2) {
                 assert_eq!(
                     resumed.next_frame().await.unwrap(),
-                    Some(TranscriptFrame::Committed { seq, item })
+                    Some(EntryFrame::Committed { seq, item })
                 );
             }
         };
@@ -2839,7 +2834,12 @@ for line in sys.stdin:
             panic!("expected a Proc");
         };
         assert_eq!(proc.state, ProcState::Unknown);
-        assert!(transcript(&reopened, &target, None).await.items.is_empty());
+        assert!(
+            read_entries(&reopened, &target, None)
+                .await
+                .entries
+                .is_empty()
+        );
         assert!(!marker.exists());
     }
 
@@ -2897,7 +2897,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn direct_native_providers_commit_normalized_transcripts() {
+    async fn direct_native_providers_commit_normalized_entries() {
         tokio::task::LocalSet::new()
             .run_until(direct_round_trip())
             .await;
@@ -2947,7 +2947,7 @@ for line in sys.stdin:
             let target = proc.id.to_string().parse().unwrap();
             wait_idle(&runtime, &target).await;
             let mut live = runtime
-                .open_transcript(&CallerPrincipal::human_root(), proc.instance(), None)
+                .open_entries(&CallerPrincipal::human_root(), proc.instance(), None)
                 .await
                 .unwrap();
             call(
@@ -2961,12 +2961,12 @@ for line in sys.stdin:
             .await;
             expect_live_message(&runtime, &mut live, "native output").await;
             wait_idle(&runtime, &target).await;
-            let page = transcript(&runtime, &target, None).await;
-            assert_eq!(committed_items(&runtime, &mut live, 2).await, page.items);
+            let page = read_entries(&runtime, &target, None).await;
+            assert_eq!(committed_items(&runtime, &mut live, 2).await, page.entries);
             assert!(
-                matches!(&page.items[0].1.content, TranscriptContent::Message { markdown, .. } if markdown == "native output")
+                matches!(&page.entries[0].1.body, EntryBody::Message { markdown, .. } if markdown == "native output")
             );
-            assert_eq!(page.items.len(), 2);
+            assert_eq!(page.entries.len(), 2);
         }
     }
 
@@ -3063,7 +3063,7 @@ for line in sys.stdin:
         let sibling = spawn_builtin(&runtime, session).await;
         let first_instance = proc_record(&runtime, &first).await.instance();
         let mut live = runtime
-            .open_transcript(&CallerPrincipal::human_root(), first_instance, None)
+            .open_entries(&CallerPrincipal::human_root(), first_instance, None)
             .await
             .unwrap();
         call(
@@ -3077,31 +3077,31 @@ for line in sys.stdin:
         .await;
         let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
         wait_idle(&runtime, &first).await;
-        let page = transcript(&runtime, &first, None).await;
+        let page = read_entries(&runtime, &first, None).await;
         assert_eq!(
-            committed_items(&runtime, &mut live, page.items.len()).await,
-            page.items
+            committed_items(&runtime, &mut live, page.entries.len()).await,
+            page.entries
         );
-        for (source_seq, item) in page.items.iter().cloned() {
+        for (source_seq, item) in page.entries.iter().cloned() {
             projection.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq,
-                    item_offset: 0,
+                    entry_offset: 0,
                 },
                 item,
             );
         }
         assert_eq!(
-            projection.into_items().collect::<Vec<_>>(),
-            page.items
+            projection.into_entries().collect::<Vec<_>>(),
+            page.entries
                 .iter()
                 .map(|(_, item)| item.clone())
                 .collect::<Vec<_>>()
         );
-        let checkpoint = page.items.last().unwrap().0;
+        let checkpoint = page.entries.last().unwrap().0;
         send_builtin(&runtime, &first).await;
         send_builtin(&runtime, &sibling).await;
-        let sibling_before = transcript(&runtime, &sibling, None).await;
+        let sibling_before = read_entries(&runtime, &sibling, None).await;
         assert_eq!(
             call(
                 &runtime,
@@ -3113,7 +3113,7 @@ for line in sys.stdin:
             .await,
             SyscallReply::Ack
         );
-        assert_eq!(transcript(&runtime, &sibling, None).await, sibling_before);
+        assert_eq!(read_entries(&runtime, &sibling, None).await, sibling_before);
         send_builtin(&runtime, &first).await;
         send_builtin(&runtime, &sibling).await;
         let requests = transport.requests.lock().unwrap();

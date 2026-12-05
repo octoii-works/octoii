@@ -376,7 +376,7 @@ fn block_content(
                 |render| render(b, &block.pane),
             )
             .into(),
-        BlockKind::Transcript(_) => workbench.transcript_block(b, &block.pane).into(),
+        BlockKind::Agent(_) => workbench.agent_block(b, &block.pane).into(),
         BlockKind::Scene(_) => crate::display_scene::render(block),
         BlockKind::Browser(_) => vstack()
             .grow(1.)
@@ -689,7 +689,7 @@ pub fn display_command(
                 if state.mode == DisplayMode::Full {
                     state.check_scope(scope)?;
                 }
-                if matches!(pane.kind, BlockKind::Transcript(_))
+                if matches!(pane.kind, BlockKind::Agent(_))
                     && let Some(workbench) = display.workbench.get(window)
                 {
                     workbench.select_block(w, &pane);
@@ -702,7 +702,7 @@ pub fn display_command(
                     return Err(UiError::PaneChanged);
                 }
                 state.focused = Some(pane.block);
-                if matches!(pane.kind, BlockKind::Transcript(_))
+                if matches!(pane.kind, BlockKind::Agent(_))
                     && let Some(workbench) = display.workbench.get(window)
                 {
                     workbench.select_block(w, &pane);
@@ -762,7 +762,7 @@ pub fn display_command(
     .map_err(host_error)?
 }
 
-pub fn transcript_sessions(
+pub fn agent_sessions(
     display: &DisplayMount,
     app: &mut OctaraApp,
     window: WindowId,
@@ -774,7 +774,7 @@ pub fn transcript_sessions(
         w.with(stage.state, |state| {
             state
                 .visible()
-                .filter(|block| matches!(block.pane.kind, BlockKind::Transcript(_)))
+                .filter(|block| matches!(block.pane.kind, BlockKind::Agent(_)))
                 .map(|block| block.pane.block.session_id)
                 .collect()
         })
@@ -849,10 +849,7 @@ pub fn capture_pane(
     };
     if matches!(
         pane.kind,
-        BlockKind::Terminal(_)
-            | BlockKind::Scene(_)
-            | BlockKind::Transcript(_)
-            | BlockKind::Browser(_)
+        BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Agent(_) | BlockKind::Browser(_)
     ) {
         let [node] = tree.test_ids(&pane_test_id("stage-block", pane)) else {
             return Err(UiError::CaptureUnavailable);

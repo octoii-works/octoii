@@ -174,7 +174,7 @@ daemon 对已预置名册的卷读取 `proc.v1/hub-endpoints.json`。文件由 d
 | `authority` | `Fenced` | 指定 writer 与单调 `writer_generation`（与 `LeaseGuard.epoch` 绑定，经单调 CAS 发布移交，绝不放进 LWW） |
 | `meta` | `LastWriteWins` | `SessionMeta` 展示元数据：标题、`workspace_id`、worktree/host 提示、布局记忆 |
 | `procs/<proc_id_16B>` | `Fenced` | `ProcRecord`（不含本机 PID / holder UDS / `provider_session_id`） |
-| `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`item_id`/`dispatch_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
+| `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`entry_id`/`dispatch_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
 | `approvals/req/<approval_id>` | `Fenced` | 待处理审批请求（含目标 `proc_id`/`instance_gen`/`checkout_generation`/`action_digest`/`expires_ms`） |
 | `approvals/dec/<approval_id>` | `Fenced` | 唯一胜出裁决（通过 **`ExpectAbsent`** 保证唯一胜出；请求与决议分键彻底消除同键写冲突） |
 | `approvals/receipt/<sender_32B><approval_id_16B>` | `Fenced` | 保存移动端签名原意和主控裁决。整头确认只产生 `Accepted`、`Expired` 或 `Rejected`。`Executed` 与 Proc 的持久完成回执在同一笔提交中写入。 |

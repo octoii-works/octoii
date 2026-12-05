@@ -459,7 +459,7 @@ impl<S: VolumeAdmin> OctoiiStore<S, DaemonWriter> {
 
 #[cfg(unix)]
 impl OctoiiStore<crate::native::NativeVolumeStore, DaemonWriter> {
-    pub async fn seal_transcript(
+    pub async fn seal_entries(
         &self,
         session: [u8; 16],
         proc: [u8; 16],

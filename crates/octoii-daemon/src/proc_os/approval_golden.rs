@@ -15,20 +15,20 @@ use octoii_client::{
     ui_os::WorkbenchSnapshot,
 };
 use octoii_core::proc_kernel::{
-    DispatchId, MessageRole, MobileApprovalReceipt, MobileApprovalStatus, MobileApprovalTicket,
-    TranscriptStatus,
+    DispatchId, MessageRole, ApprovalReceipt, ApprovalStatus, ApprovalTicket,
+    StatusEntry,
 };
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
-use octoii_runtime::MobileApprover;
+use octoii_runtime::DeviceApprover;
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
     ReadView, SessionKey, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
     native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use octoii_ui::{
-    mobile_approval::{self, ApprovalMount, ApprovalPresentation},
+    approval::{self, ApprovalMount, ApprovalPresentation},
     stage::DisplayMount,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -45,7 +45,7 @@ enum ReconnectOrder {
 
 #[tokio::test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
-async fn mobile_approval_reconnects_before_resident_after_hub_gc() {
+async fn approver_reconnects_before_resident_after_hub_gc() {
     tokio::task::LocalSet::new()
         .run_until(tokio::time::timeout(
             Duration::from_secs(75),
@@ -57,7 +57,7 @@ async fn mobile_approval_reconnects_before_resident_after_hub_gc() {
 
 #[tokio::test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
-async fn mobile_approval_reconnects_after_resident_after_hub_gc() {
+async fn approver_reconnects_after_resident_after_hub_gc() {
     tokio::task::LocalSet::new()
         .run_until(tokio::time::timeout(
             Duration::from_secs(75),
@@ -84,7 +84,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let volume = scope.id(authority);
     let mobile_key = SigningKey::from_bytes(&[82; 32]);
     let mobile_id = HostId(mobile_key.verifying_key().to_bytes());
-    let approver = MobileApprover::new(mobile_key.clone());
+    let approver = DeviceApprover::new(mobile_key.clone());
     let mobile_secret = [83; 32];
 
     let [resident_seed, resident_secret] = profile_pair(&profile, IDENTITY_FILE);
@@ -411,10 +411,10 @@ async fn approval_journey(order: ReconnectOrder) {
 
     drop(current);
     runtime.tick().await;
-    let expired = MobileApprovalReceipt {
+    let expired = ApprovalReceipt {
         sender: mobile_id,
         id: stale.id,
-        status: MobileApprovalStatus::Expired,
+        status: ApprovalStatus::Expired,
         signed,
     };
     let snapshot = read_session(&desktop_store, session, 8, runtime.now())
@@ -422,7 +422,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     assert_eq!(snapshot.approval_receipts, std::slice::from_ref(&expired));
     assert!(snapshot.pending.is_empty());
-    assert!(snapshot.transcripts[0].items.is_empty());
+    assert!(snapshot.proc_entries[0].entries.is_empty());
     let current = mobile.open_view(volume).await.unwrap();
     screens.mobile(
         approver
@@ -531,16 +531,16 @@ async fn approval_journey(order: ReconnectOrder) {
     runtime.tick().await;
     let mut expected = vec![
         expired,
-        MobileApprovalReceipt {
+        ApprovalReceipt {
             sender: mobile_id,
             id: altered.id,
-            status: MobileApprovalStatus::Rejected,
+            status: ApprovalStatus::Rejected,
             signed: signed_forgery,
         },
-        MobileApprovalReceipt {
+        ApprovalReceipt {
             sender: mobile_id,
             id: valid.id,
-            status: MobileApprovalStatus::Accepted,
+            status: ApprovalStatus::Accepted,
             signed: signed_valid,
         },
     ];
@@ -592,7 +592,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .iter_mut()
         .find(|receipt| receipt.id == valid.id)
         .unwrap()
-        .status = MobileApprovalStatus::Executed;
+        .status = ApprovalStatus::Executed;
     reconnect_mobile().await;
     runtime.tick().await;
     wait_idle(&runtime, &target).await;
@@ -619,26 +619,26 @@ async fn approval_journey(order: ReconnectOrder) {
     );
     assert_eq!(executed.procs.len(), 1);
     assert_eq!(executed.procs[0].instance(), proc.instance());
-    let [transcript] = executed.transcripts.as_slice() else {
-        panic!("expected one ACP Proc transcript");
+    let [stream] = executed.proc_entries.as_slice() else {
+        panic!("expected one ACP Proc entry stream");
     };
-    assert_eq!(transcript.instance, proc.instance());
-    assert!(transcript.cold_gap.is_none());
-    assert_eq!(transcript.items.len(), 2);
+    assert_eq!(stream.instance, proc.instance());
+    assert!(stream.cold_gap.is_none());
+    assert_eq!(stream.entries.len(), 2);
     let expected_answer = format!("ACP received: {approved_text}");
     assert!(
-        transcript
-            .items
+        stream
+            .entries
             .iter()
             .all(|(_, item)| item.dispatch_id == Some(valid.id))
     );
-    assert!(transcript.items.iter().any(|(_, item)| matches!(
-        &item.content,
-        TranscriptContent::Message { role: MessageRole::Assistant, markdown } if markdown == &expected_answer
+    assert!(stream.entries.iter().any(|(_, item)| matches!(
+        &item.body,
+        EntryBody::Message { role: MessageRole::Assistant, markdown } if markdown == &expected_answer
     )));
-    assert!(transcript.items.iter().any(|(_, item)| matches!(
-        &item.content,
-        TranscriptContent::Status(TranscriptStatus::Notice {
+    assert!(stream.entries.iter().any(|(_, item)| matches!(
+        &item.body,
+        EntryBody::Status(StatusEntry::Notice {
             kind: NoticeKind::Completed,
             ..
         })
@@ -671,7 +671,7 @@ impl ApprovalScreens {
     fn new(session: SessionId) -> Self {
         let mobile = ApprovalMount::new(session);
         let mut phone = HeadlessDriver::default();
-        let phone_window = phone.launch(mobile_approval::app(mobile.clone())).unwrap()[0];
+        let phone_window = phone.launch(approval::app(mobile.clone())).unwrap()[0];
         let desktop = DisplayMount::default();
         let mut computer = HeadlessDriver::default();
         let desktop_window = computer
@@ -740,13 +740,13 @@ fn rendered_text<'a>(driver: &'a HeadlessDriver, window: WindowId, id: &str) -> 
         .collect()
 }
 
-fn assert_review_text(request: octoii_core::proc_kernel::MobileApprovalRequest, expected: &str) {
+fn assert_review_text(request: octoii_core::proc_kernel::ApprovalRequest, expected: &str) {
     let mut driver = HeadlessDriver::default();
     let window = driver
         .launch(
             AppDefinition::new()
                 .window(WindowDefinition::new(WindowOptions::default(), move |_| {
-                    mobile_approval::review_content(&request)
+                    approval::review_content(&request)
                 })),
         )
         .unwrap()[0];
@@ -761,10 +761,10 @@ async fn request_ticket(
     target: &ProcRef,
     approver: HostId,
     text: &str,
-) -> MobileApprovalTicket {
-    let SyscallReply::MobileApproval(ticket) = call(
+) -> ApprovalTicket {
+    let SyscallReply::Approval(ticket) = call(
         runtime,
-        Syscall::RequestMobileApproval {
+        Syscall::RequestApproval {
             target: target.clone(),
             approver,
             text: text.into(),

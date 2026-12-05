@@ -176,7 +176,7 @@ pub struct LlmResponse {
 
 impl LlmResponse {
     /// Project the durable assistant output at the same identity as its live generation.
-    pub fn transcript_items(&self, source_seq: u64) -> Vec<crate::proc_kernel::TranscriptItem> {
+    pub fn proc_entries(&self, source_seq: u64) -> Vec<crate::proc_kernel::ProcEntry> {
         crate::proc_kernel::assistant_items(
             self.generation
                 .unwrap_or_else(|| source_seq.saturating_sub(1)),

@@ -40,7 +40,7 @@ pub struct ControlledBlock {
     pub pane: PaneRef,
     pub title: String,
     /// Static authorized content. A Scene carries a validated `octara.scene/1` packet.
-    /// Terminal and Transcript use their own feeds.
+    /// Terminal and Agent Blocks use their own feeds.
     pub text: Option<String>,
 }
 
@@ -54,7 +54,7 @@ pub struct RecordedFile {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BlockTarget {
     Terminal(ProcRef),
-    Transcript(ProcRef),
+    Agent(ProcRef),
     Diff(RecordedFile),
     File(RecordedFile),
     Artifact(String),
@@ -156,10 +156,9 @@ pub struct WorkbenchSnapshot {
     pub sessions: Vec<SessionRecord>,
     pub processes: Vec<ProcRecord>,
     pub pending: std::collections::BTreeMap<SessionId, Vec<crate::projection::PendingState>>,
-    /// Sessions for which transcript tails were requested.
-    pub transcript_sessions: std::collections::BTreeSet<SessionId>,
-    pub transcripts:
-        std::collections::BTreeMap<ProcInstance, Arc<crate::projection::ProcTranscript>>,
+    /// Sessions for which entry tails were requested.
+    pub agent_sessions: std::collections::BTreeSet<SessionId>,
+    pub proc_entries: std::collections::BTreeMap<ProcInstance, Arc<crate::projection::ProcEntries>>,
     pub unavailable: bool,
 }
 
@@ -281,7 +280,7 @@ pub enum UiRequest {
         display_token: [u8; 32],
         pane: PaneRef,
     },
-    ObserveTranscript {
+    ObserveEntries {
         protocol: String,
         display_token: [u8; 32],
         target: ProcInstance,
@@ -312,7 +311,7 @@ pub enum UiFrame {
     Ticket([u8; 32]),
     DisplayAttached { draft_token: [u8; 32] },
     TerminalStream,
-    TranscriptStream,
+    EntryStream,
     DisplayRequest(Box<DisplayRequest>),
     DisplayResponse(Box<DisplayResponse>),
 }
@@ -608,16 +607,16 @@ impl TerminalFeed {
     }
 }
 
-pub async fn observe_transcript(
+pub async fn observe_entries(
     directory: &Path,
     credential: &DisplayCredential,
     target: ProcInstance,
     after: Option<u64>,
-) -> Result<crate::proc_os::TranscriptFrames, UiClientError> {
-    use crate::proc_os::{Frame, TranscriptFrames};
+) -> Result<crate::proc_os::EntryFrames, UiClientError> {
+    use crate::proc_os::{EntryFrames, Frame};
     let (reply, mut stream) = exchange_stream(
         directory,
-        UiRequest::ObserveTranscript {
+        UiRequest::ObserveEntries {
             protocol: PROTOCOL.into(),
             display_token: *credential.bytes(),
             target,
@@ -625,7 +624,7 @@ pub async fn observe_transcript(
         },
     )
     .await?;
-    if !matches!(reply, UiFrame::TranscriptStream) {
+    if !matches!(reply, UiFrame::EntryStream) {
         return Err(unexpected(reply));
     }
     let frame: Frame = timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
@@ -633,7 +632,7 @@ pub async fn observe_transcript(
         .map_err(|_| UiClientError::Timeout)??;
     match frame {
         Frame::Reply(reply) if matches!(*reply, Ok(SyscallReply::Ack)) => {
-            Ok(TranscriptFrames { stream })
+            Ok(EntryFrames { stream })
         }
         _ => Err(UiClientError::InvalidReply),
     }

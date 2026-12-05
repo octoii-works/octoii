@@ -16,7 +16,7 @@ use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 
 mod init_config;
-mod live_transcript;
+mod live_entries;
 mod stage;
 mod terminal;
 

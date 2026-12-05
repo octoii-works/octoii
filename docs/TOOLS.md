@@ -9,7 +9,7 @@ Agents invoke bounded CodeMode through the daemon. ACP and Direct map the Proc-s
 | Method | Purpose |
 | --- | --- |
 | `tools.proc.get`, `tools.proc.ls` | Read an authorized Proc or list visible Procs. |
-| `tools.proc.transcript` | Page a Proc’s committed structured events. |
+| `tools.proc.entries` | Page a Proc’s committed `ProcEntry` records. |
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
@@ -19,4 +19,4 @@ Scene publication takes `{ title, content: { kind: "scene", packet } }`. The ret
 
 A Proc token binds one instance and Session with finite lifetime and scoped capabilities. The Gate revalidates caller and target authority. Durable dispatches reserve an identity before execution and preserve an **Unknown** outcome when an effect cannot be verified after recovery.
 
-A host collects protected input outside CodeMode. Mobile signatures append intent to the Session Inbox. An intent remains pending until the daemon validates the current lease, exact action and checkout before acknowledging or executing it.
+A host collects protected input outside CodeMode. `octoii proc request-approval` issues an `ApprovalTicket` for the exact input. The approving device signs the intent and appends it to the Session Inbox. An intent remains pending until the daemon validates the current lease, exact action and checkout before acknowledging or executing it. The resulting `ApprovalReceipt` carries the authoritative `ApprovalStatus`.

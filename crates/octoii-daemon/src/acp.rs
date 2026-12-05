@@ -9,7 +9,7 @@ use octoii_core::proc_kernel::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
-mod transcript;
+mod entry;
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_CAPACITY: usize = 128;
@@ -358,7 +358,7 @@ mod tests {
     use super::*;
     use agent_client_protocol::Builder;
     use octoii_core::proc_kernel::{
-        DispatchId, NoticeKind, RunId, TranscriptContent, TranscriptPosition, TranscriptProjection,
+        DispatchId, EntryBody, EntryPosition, EntryProjection, NoticeKind, RunId,
     };
     use std::sync::{Arc, Mutex};
 
@@ -448,7 +448,7 @@ mod tests {
             .open_session("/".into(), account(), DriverRequirements::default())
             .await
             .unwrap();
-        assert_transcript(&mut session).await;
+        assert_entries(&mut session).await;
     }
 
     #[tokio::test]
@@ -498,15 +498,15 @@ mod tests {
             .open_session("/".into(), account(), DriverRequirements::default())
             .await
             .unwrap();
-        assert_transcript(&mut session).await;
+        assert_entries(&mut session).await;
     }
 
-    async fn assert_transcript(session: &mut AcpSession) {
-        let mut projected = TranscriptProjection::default();
+    async fn assert_entries(session: &mut AcpSession) {
+        let mut projected = EntryProjection::default();
         let mut deltas = Vec::new();
-        let transcript = tokio::time::timeout(
+        let run = tokio::time::timeout(
             Duration::from_secs(3),
-            session.run_transcript(
+            session.run_entries(
                 RunId("run".into()),
                 Some(DispatchId([3; 16])),
                 "test".into(),
@@ -518,17 +518,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(transcript.status, NoticeKind::Completed);
-        assert_eq!(transcript.items.len(), 2);
-        assert_eq!(transcript.items[0].dispatch_id, Some(DispatchId([3; 16])));
+        assert_eq!(run.status, NoticeKind::Completed);
+        assert_eq!(run.entries.len(), 2);
+        assert_eq!(run.entries[0].dispatch_id, Some(DispatchId([3; 16])));
         assert!(
-            matches!(&transcript.items[0].content, TranscriptContent::Message { markdown, .. } if markdown == "hello world")
+            matches!(&run.entries[0].body, EntryBody::Message { markdown, .. } if markdown == "hello world")
         );
-        for (item_offset, item) in transcript.items.iter().cloned().enumerate() {
+        for (entry_offset, item) in run.entries.iter().cloned().enumerate() {
             projected.apply_committed(
-                TranscriptPosition {
+                EntryPosition {
                     source_seq: 1,
-                    item_offset,
+                    entry_offset,
                 },
                 item,
             );
@@ -536,7 +536,7 @@ mod tests {
         for delta in deltas {
             projected.apply_live(delta);
         }
-        assert_eq!(projected.into_items().collect::<Vec<_>>(), transcript.items);
+        assert_eq!(projected.into_entries().collect::<Vec<_>>(), run.entries);
     }
 
     #[tokio::test]

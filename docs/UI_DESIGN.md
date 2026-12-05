@@ -4,9 +4,9 @@
 
 ## Workbench
 
-The Workbench reads authorized Catalog and Session volumes through `octoii-client`. It displays Session navigation, Proc status, the structured transcript and mobile approval receipts. Offline intents appear as **Pending host** until an authoritative receipt arrives. **Accepted**, **Expired** and **Executed** remain distinct.
+The Workbench reads authorized Catalog and Session volumes through `octoii-client`. It displays Session navigation, Proc status, structured Proc entries and approval receipts. Offline intents appear as **Pending host** until an authoritative receipt arrives. **Accepted**, **Expired** and **Executed** remain distinct.
 
-All structured drivers use the same transcript items. Messages render as Markdown, reasoning and consecutive exploration steps start collapsed, file edits open their recorded diff, and SubProc cards open a Peek that can be promoted to a split. The CLI follows these same events through `octoii proc watch [--json]`.
+All structured drivers publish the same seven kinds of Proc entries. The Stage renders them in an Agent Block. Messages render as Markdown, reasoning and consecutive exploration steps start collapsed, file edits open their recorded diff, and SubProc cards open a Peek that can be promoted to a split. The CLI follows these same events through `octoii proc watch [--json]`.
 
 ## Stage
 

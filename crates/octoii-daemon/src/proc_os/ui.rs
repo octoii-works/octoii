@@ -146,7 +146,7 @@ async fn connection(
         | UiRequest::OpenBlock { protocol, .. }
         | UiRequest::ObserveTerminal { protocol, .. }
         | UiRequest::ControlTerminal { protocol, .. }
-        | UiRequest::ObserveTranscript { protocol, .. }
+        | UiRequest::ObserveEntries { protocol, .. }
         | UiRequest::TerminalHistory { protocol, .. } => protocol,
     };
     if protocol != PROTOCOL {
@@ -222,14 +222,14 @@ async fn connection(
                 .control_terminal(stream, display_token, pane, closing)
                 .await;
         }
-        UiRequest::ObserveTranscript {
+        UiRequest::ObserveEntries {
             display_token,
             target,
             after,
             ..
         } => {
             return service
-                .observe_transcript(stream, display_token, target, after, closing)
+                .observe_entries(stream, display_token, target, after, closing)
                 .await;
         }
         UiRequest::TerminalHistory {
@@ -284,7 +284,7 @@ impl Service {
             .map(|peer| peer.active.subscribe())
     }
 
-    async fn observe_transcript(
+    async fn observe_entries(
         &self,
         mut stream: UnixStream,
         token: [u8; 32],
@@ -297,7 +297,7 @@ impl Service {
         };
         let tail = match self
             .runtime
-            .open_transcript(&CallerPrincipal::human_root(), target, after)
+            .open_entries(&CallerPrincipal::human_root(), target, after)
             .await
         {
             Ok(tail) => tail,
@@ -307,8 +307,8 @@ impl Service {
             biased;
             _ = active.changed() => Ok(()),
             result = async {
-                send(&mut stream, &UiFrame::TranscriptStream).await?;
-                super::transcript_socket::serve(&mut stream, &self.runtime, tail, closing).await
+                send(&mut stream, &UiFrame::EntryStream).await?;
+                super::entry_socket::serve(&mut stream, &self.runtime, tail, closing).await
             } => result,
         }
     }

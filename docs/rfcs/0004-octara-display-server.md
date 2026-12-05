@@ -1,7 +1,7 @@
 # RFC-0004：Octara Display Server（`octoii ui`）与终端双向联动规格
 
 - **状态**：Proposed（Slice 3 冻结结构化事件形状，Slice 4 接入统一 Block 展示）
-- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Transcript 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
+- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04
 - **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
 - **原生渲染基线**：Octara `0.4.x`
@@ -20,7 +20,7 @@
 - `Secrets` 卷（`VolumePrivacy::Strict`）的密钥与明文消费严格留在宿主进程，UI 仅能读取 `Catalog` 中获准的 Vault 非敏感元数据，高敏录入与生物认证全部封闭在宿主独占的 **`SecuritySurface`** 中。
 
 ### 职责互补
-- **终端 / CLI**：原生 TUI 使用 `Pty` 驱动与 `octoii proc attach`。结构化 Agent 使用 `octoii proc watch <proc> [--json]`，向标准输出流式写出授权的 Transcript，保留终端滚动、文本选区和复制，不切入 alt-screen。JSON 模式输出逐行结构化事件，保留热流和已提交事件的身份。
+- **终端 / CLI**：原生 TUI 使用 `Pty` 驱动与 `octoii proc attach`。结构化 Agent 使用 `octoii proc watch <proc> [--json]`，向标准输出流式写出授权的 Proc 条目，保留终端滚动、文本选区和复制，不切入 alt-screen。JSON 模式输出逐行结构化事件，保留热流和已提交事件的身份。
 - **Octara Display Server（macOS 原生 Metal + iOS）**：专攻终端天生吃力的 **6 大高带宽视觉与安全面**：
   1. **Browser**（网页/本地服务实时预览、DOM/console 调试）
   2. **Diff / Changes**（代码改动审阅与行级评论）
@@ -38,7 +38,7 @@
 | `BlockKind` | 内容引用与通道 |
 | --- | --- |
 | `Terminal(proc_id)` | 交互 VT，经 `octoii-term` 快照、实时字节流及 scrollback 分页 |
-| `Transcript(proc_id)` | 结构化 Agent，经 `LiveDelta` 热流与 Session 中按 Proc 分流的冷事件 |
+| `Agent(proc_id)` | 结构化 Agent，经 `EntryDelta` 热流与 Session 中按 Proc 分流的冷事件 |
 | `Diff(ref)` | 经授权的工作区发行代与版本范围，支持精确文件差异 |
 | `File(ref)` | 经授权的文件路径和版本范围 |
 | `Artifact(id)` | 持久工件正文与附件 |
@@ -47,21 +47,23 @@
 
 Slice 4 以 `BlockKind` 与 `BlockRef` 收口 `ViewKind`、`PaneContent` 和展示侧目标标识。各 Block 保留原生读取通道。宿主独占的 `SecuritySurface` 不属于 Block，无法通过 Block 注册、扩展、聚焦或截屏。
 
-### 结构化 Transcript
+`BlockRef::agent(session_id, proc_id)` 使用 `octoii/v1/block/agent` 派生稳定标识。一个 Proc 在不同视图和实例代次中使用同一个 Agent Block 标识。
 
-Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Builtin 的驱动边界归一化七种 `TranscriptItem`。驱动可补充可选结构字段，渲染只匹配语义类型。
+### 结构化 Proc 条目
+
+Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Builtin 的驱动边界归一化统一的 `ProcEntry`，其 `body` 为下列七种 `EntryBody`。驱动可补充可选结构字段，渲染只匹配语义类型。
 
 | 类型 | 内容与原生呈现 |
 | --- | --- |
 | `Message` | 流式 Markdown 正文 |
 | `Reasoning` | 默认折叠为一行实时摘要，按需展开 |
-| `WorkStep` | `Read/Search` 探索项按相邻活动自动合批；同时支持 `Command`、`FileEdit`、`ToolCall`。FileEdit 可携带精确 Diff，关联对应的 Diff Block 与草稿锚点 |
+| `Action(ProcAction)` | `Read/Search` 探索项按相邻活动自动合批；同时支持 `Command`、`FileEdit`、`ToolCall`。FileEdit 可携带精确 Diff，关联对应的 Diff Block 与草稿锚点 |
 | `Plan` | 步骤清单与进度 |
-| `Interaction` | 审批、提问、密钥请求的安全摘要，汇入 `Blocked` / Action Dock。敏感答案只在宿主 `SecuritySurface` 消费 |
-| `ArtifactRef` | 文档、图表、`ScenePacket` 或截图的紧凑引用卡 |
-| `Status` | `SubProc` 活卡片支持进入 Peek；`Notice` 呈现 `NeedsHandoff`、配额、`Unknown` 等状态边界 |
+| `Interaction(InteractionPrompt)` | 审批、提问、密钥请求的安全摘要，汇入 `Blocked` / Action Dock。敏感答案只在宿主 `SecuritySurface` 消费 |
+| `Artifact(ArtifactLink)` | 文档、图表、`ScenePacket` 或截图的紧凑引用卡 |
+| `Status(StatusEntry)` | `SubProc` 活卡片支持进入 Peek；`Notice` 呈现 `NeedsHandoff`、配额、`Unknown` 等状态边界 |
 
-每项按 `(proc_id, instance_gen, run_id, item_id)` 寻址，执行关联通过可选 `dispatch_id` 表达。驱动为同一项复用稳定 ID，热流 `LiveDelta` 只修改临时投影，提交后的完整冷事件替换同一项。已提交项以首次出现的冷日志位置（`source_seq` 与同事件内顺序）排序，内容以最高已提交 revision 为准。晚到的热流不改动已提交项，重复回放不新增条目。热流的文本追加带字节偏移，遇缺口等待完整项或重同步。桌面和 iOS 使用 Octara 0.4 原生组件呈现以上语义，终端 watch 使用同一归约规则。
+每项按 `(proc_id, instance_gen, run_id, entry_id)` 寻址，执行关联通过可选 `dispatch_id` 表达。驱动为同一项复用稳定 ID，热流 `EntryDelta` 只修改临时投影，提交后的完整冷事件替换同一项。已提交项以首次出现的冷日志位置（`source_seq` 与同事件内顺序）排序，内容以最高已提交 revision 为准。晚到的热流不改动已提交项，重复回放不新增条目。热流的文本追加带字节偏移，遇缺口等待完整项或重同步。桌面和 iOS 使用 Octara 0.4 原生组件呈现以上语义，终端 watch 使用同一归约规则。
 
 ---
 
@@ -86,7 +88,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | --- | --- | --- |
 | `octoii ui ls` | 返回授权窗口、`Session` 与分屏树，Pane 节点携带 `pane_id`、`block_ref`、`block_kind` 和 `focused` | `view:read`，只返回授权 Block 元数据 |
 | `octoii ui status` | 返回窗口模式（`full \| stage`）、`follow` 状态、焦点 `BlockRef` 与扩展状态 | `view:read` |
-| `octoii ui open <kind>` | `<kind>` 取 `terminal \| transcript \| diff \| file \| artifact \| browser \| scene`；解析或创建获准 Block 并返回 `BlockRef`<br>选项：`--session <id>`、`--target <ref>`、`--place right \| down \| replace \| peek`、`--focus true \| false` | `view:write`；**Agent 调用默认强制 `focus = false`**（落实 `D-5`） |
+| `octoii ui open <kind>` | `<kind>` 取 `terminal \| agent \| diff \| file \| artifact \| browser \| scene`；解析或创建获准 Block 并返回 `BlockRef`<br>选项：`--session <id>`、`--target <ref>`、`--place right \| down \| replace \| peek`、`--focus true \| false` | `view:write`；**Agent 调用默认强制 `focus = false`**（落实 `D-5`） |
 | `octoii ui focus <block-id>` | 按 `BlockRef` 解析当前承载该内容的 Pane 并聚焦 | 仅人类 CLI 或用户显式指令触发 |
 | `octoii ui do <action> [json]` | 受控窗口/布局命令：`pane.split`、`pane.swap`、`pane.zoom`、`pane.close`、`pane.balance`、`stage.toggle`、`stage.follow` | `view:write`；Agent 调用默认 `focus = false` |
 | `octoii ui shot [path]` | 将冻结帧中的图层按 `BlockRef` 逐层授权并重合成 PNG；可指定单一 Block 或在 Slice 4 导出获权混合视图 | 见 3.2 节逐层权限交集规则；指定导出路径时另验输出路径写权限 |
@@ -99,7 +101,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 2. **冻结帧已授权图层重合成 `ui shot`**：
    - 截屏**绝不是直接抓取屏幕像素后再事后打码**，而是由宿主从**同一冻结帧**的渲染场景图中**仅提取已授权图层重新合成**：
      - **Slice 1 最小安全面**：仅允许导出宿主生成的指定受控 Artifact Pane（需对应 `Session` 的 `view:read`）；
-     - **Slice 4 混合窗口逐 Block 核验**：`Artifact`/`Diff`/`File`/`Scene`/`Transcript` 需对应 `Session` 的 `view:read`；`Browser` 单独要求 `preview:capture` 且仅限受控 preview tab；**Terminal 默认排除**。调用方通过 `ui shot --include-terminal` 请求纳入终端，并独立通过 `terminal:capture` 校验（终端一旦将未入库凭据绘制进纹理，图层筛选无法再分离像素）；
+     - **Slice 4 混合窗口逐 Block 核验**：`Artifact`/`Diff`/`File`/`Scene`/`Agent` 需对应 `Session` 的 `view:read`；`Browser` 单独要求 `preview:capture` 且仅限受控 preview tab；**Terminal 默认排除**。调用方通过 `ui shot --include-terminal` 请求纳入终端，并独立通过 `terminal:capture` 校验（终端一旦将未入库凭据绘制进纹理，图层筛选无法再分离像素）；
      - **默认排除（Fail-Closed）**：任何未知图层、未授权的其他 `Session` Pane、普通用户浏览器窗口、覆盖层、**已采样敏感背景的缓存/模糊纹理**、`SecuritySurface` 与 `Redacted<T>` 区域均不进入合成图（以中性占位掩码替代）；
      - 写入目标路径前校验输出路径写权限，写入失败时清理临时文件绝不遗留半截截图。
 3. **无未授权弹窗阻塞**：Agent 调用 `ui` 命令若缺参或权限不足，直接返回结构化错误 JSON 并退出非零，绝不弹交互框卡住后台任务。
@@ -167,7 +169,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 
 ### Slice 3 结构化驱动门禁
 
-验证 Direct、Acp v2/v1 与 Builtin 输出同一 `TranscriptItem` 语义。重放重复、乱序与断线缺块，验证按项归约、冷热收敛与敏感输入隔离。
+验证 Direct、Acp v2/v1 与 Builtin 输出同一 `ProcEntry` 语义。重放重复、乱序与断线缺块，验证按项归约、冷热收敛与敏感输入隔离。
 
 ### Slice 4 退出门禁（统一 Block、内置真 VT、全混合图层与四步故障投影）
 1. **参考硬件渲染基准（区分默认参数与实测承诺）**：复用 M4B `FrameTelemetry`，在参考 Apple Silicon 桌面设备上验证 Stage 视图切换与 Follow 跟随 p95 < 20 ms，以及内置 VT 终端在高速刷屏基准（如 `cargo test` / spinner）下的流畅帧率与零 UI 阻塞。
@@ -188,4 +190,4 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
    - 构造同时包含受控 `Browser`、未授 `terminal:capture` 的普通终端、另一 `Session` Pane、正在展示的 `SecuritySurface` 与 `Redacted<T>` 哨兵的混合窗口，明确断言每个获权 Pane 可出现的像素范围，验证未授权终端、未知图层与采样敏感背景的缓存纹理全部被排除；
    - 验证未经宿主授权的 `init.ts` 配置重载被拒绝，且脚本注册快捷键无法绕过 `Gate` 触发高权动作或替代生物审批。
 3. **四步黄金故障 UI 投影**：在「手机离线签批 → 主控失租 → Hub GC → 反向重连」全过程中，验证手机与桌面 UI 始终将未确认意图标为「待主控处理」，过期条目记为 `Expired` 且不误显为已执行。
-4. **Block 联动**：桌面与 iOS 渲染同一七类 Transcript；验证探索活动合批、FileEdit 打开精确 Diff Block 并静态锚定草稿、SubProc 点入 Peek 及 Pane 重排后 BlockRef 保持稳定。`proc watch --json` 输出同形事件，默认模式保留终端滚动和选区。
+4. **Block 联动**：桌面与 iOS 渲染同一七类 Proc 条目；验证探索活动合批、FileEdit 打开精确 Diff Block 并静态锚定草稿、SubProc 点入 Peek 及 Pane 重排后 BlockRef 保持稳定。`proc watch --json` 输出同形事件，默认模式保留终端滚动和选区。

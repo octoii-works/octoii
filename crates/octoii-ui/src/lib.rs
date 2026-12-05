@@ -1,13 +1,13 @@
 //! Octoii's native Session and Proc workbench and display Stage.
 
 #[cfg(unix)]
+pub mod approval;
+#[cfg(unix)]
 mod display_scene;
 #[cfg(unix)]
-pub mod mobile_approval;
+mod entry_view;
 #[cfg(unix)]
 pub mod stage;
-#[cfg(unix)]
-mod transcript;
 #[cfg(unix)]
 pub mod workbench;
 

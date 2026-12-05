@@ -81,7 +81,7 @@ impl ProcStore {
         if seq > u64::from(SessionKey::log_archive_policy().hot_tail_keys)
             && let Err(error) = self
                 .volumes
-                .seal_transcript(proc.session_id.0, proc.id.0, &lease)
+                .seal_entries(proc.session_id.0, proc.id.0, &lease)
                 .await
         {
             tracing::warn!(proc = %proc.id, %error, "could not seal settled PTY snapshots");

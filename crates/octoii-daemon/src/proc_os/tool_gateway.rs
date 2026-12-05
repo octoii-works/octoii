@@ -18,7 +18,7 @@ const MAX_CALLS: usize = 32;
 const FUNCTIONS: &[&str] = &[
     "proc.get",
     "proc.ls",
-    "proc.transcript",
+    "proc.entries",
     "session.list",
     "session.read",
     "view.open",
@@ -27,7 +27,7 @@ const FUNCTIONS: &[&str] = &[
 pub(in crate::proc_os) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.get, tools.proc.ls, tools.proc.transcript, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.get, tools.proc.ls, tools.proc.entries, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -179,7 +179,7 @@ struct Target {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Transcript {
+struct ReadEntries {
     target: String,
     after: Option<u64>,
 }
@@ -208,9 +208,9 @@ fn to_syscall(function: &str, args: &str) -> std::result::Result<Syscall, GateEr
                 .map_err(|_| GateError::UnknownSession)?;
             Ok(Syscall::List { session })
         }
-        "proc.transcript" => {
-            let args: Transcript = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Transcript {
+        "proc.entries" => {
+            let args: ReadEntries = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::ReadEntries {
                 target: args.target.parse::<ProcRef>()?,
                 after: args.after,
             })

@@ -2,15 +2,14 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use octoii_core::proc_kernel::{
-    MessageRole, ProcInstance, ProcRecord, SessionId, TranscriptContent, TranscriptMatch,
-    TranscriptPage,
+    EntryBody, EntryMatch, EntryPage, MessageRole, ProcInstance, ProcRecord, SessionId,
 };
 
 const MAX_QUERY_BYTES: usize = 1024;
 
 /// A local, disposable projection of committed assistant messages.
 #[derive(Default)]
-pub(super) struct TranscriptIndex {
+pub(super) struct EntryIndex {
     streams: BTreeMap<ProcInstance, StreamIndex>,
     last_scan: Option<ProcInstance>,
 }
@@ -22,7 +21,7 @@ struct StreamIndex {
     trigrams: BTreeMap<[u8; 3], Vec<u64>>,
 }
 
-impl TranscriptIndex {
+impl EntryIndex {
     pub(super) fn next_stream(&mut self) -> Option<(ProcInstance, Option<u64>)> {
         let next = self
             .last_scan
@@ -40,14 +39,14 @@ impl TranscriptIndex {
         self.streams.remove(&proc);
     }
 
-    pub(super) fn apply(&mut self, proc: ProcInstance, page: TranscriptPage) {
+    pub(super) fn apply(&mut self, proc: ProcInstance, page: EntryPage) {
         let stream = self.streams.entry(proc).or_default();
-        for (seq, item) in page.items {
+        for (seq, item) in page.entries {
             stream.after = Some(seq);
-            if let TranscriptContent::Message {
+            if let EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown,
-            } = item.content
+            } = item.body
             {
                 stream.insert(seq, markdown);
             }
@@ -63,7 +62,7 @@ impl TranscriptIndex {
         &'a self,
         records: impl Iterator<Item = &'a ProcRecord> + 'a,
         query: &'a str,
-    ) -> impl Iterator<Item = TranscriptMatch> + 'a {
+    ) -> impl Iterator<Item = EntryMatch> + 'a {
         records
             .filter_map(|record| {
                 Some((
@@ -97,7 +96,7 @@ impl StreamIndex {
         proc: ProcInstance,
         session: SessionId,
         query: &'a str,
-    ) -> Box<dyn Iterator<Item = TranscriptMatch> + 'a> {
+    ) -> Box<dyn Iterator<Item = EntryMatch> + 'a> {
         let candidates: Box<dyn Iterator<Item = &u64>> = match query.as_bytes() {
             [a, b, c, ..] => Box::new(self.trigrams.get(&[*a, *b, *c]).into_iter().flatten().rev()),
             _ => Box::new(self.messages.keys().rev()),
@@ -105,7 +104,7 @@ impl StreamIndex {
         Box::new(candidates.filter_map(move |&seq| {
             self.messages[&seq]
                 .contains(query)
-                .then_some(TranscriptMatch { session, proc, seq })
+                .then_some(EntryMatch { session, proc, seq })
         }))
     }
 }
