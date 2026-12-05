@@ -34,6 +34,9 @@ use tokio::{
 
 use crate::Result;
 
+#[path = "proc_watch.rs"]
+mod watch;
+
 const DETACH_KEY: u8 = 0x1d;
 const TERMINAL_RESET: &[u8] =
     b"\x1b[?2026l\x1b[?1049l\x1b[?1;6;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b[?7;25h\x1b[r\x1b>\x1b[0m";
@@ -55,6 +58,15 @@ enum ProcCommand {
     },
     /// Inspect a process.
     Get { target: ProcRef },
+    /// Follow committed events from a structured process.
+    Watch {
+        target: ProcRef,
+        #[arg(long)]
+        after: Option<u64>,
+        /// Emit one JSON object per event.
+        #[arg(long)]
+        json: bool,
+    },
     /// Deliver text to a process.
     Send {
         target: ProcRef,
@@ -328,6 +340,13 @@ impl ProcArgs {
             ProcCommand::Spawn(args) => (args.into_syscall()?, false),
             ProcCommand::Ls { session } => (Syscall::List { session }, false),
             ProcCommand::Get { target } => (Syscall::Get { target }, false),
+            ProcCommand::Watch {
+                target,
+                after,
+                json,
+            } => {
+                return watch::run(&client, target, after, json).await;
+            }
             ProcCommand::Transcript { target, after } => {
                 (Syscall::Transcript { target, after }, false)
             }
