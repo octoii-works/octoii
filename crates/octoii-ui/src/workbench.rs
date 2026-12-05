@@ -10,6 +10,7 @@ use octoii_core::proc_kernel::{
 };
 
 use crate::stage::{DisplayMount, StageView};
+use crate::transcript::TranscriptView;
 
 #[derive(Clone, Default)]
 pub(crate) struct WorkbenchMount(Rc<Cell<Option<(WindowId, Workbench)>>>);
@@ -28,6 +29,7 @@ pub(crate) struct Workbench {
     snapshot: Signal<WorkbenchSnapshot>,
     session: Signal<Option<SessionId>>,
     process: Signal<Option<ProcInstance>>,
+    transcript: TranscriptView,
     report: Signal<Report>,
     security: Signal<Option<HostSecuritySurface>>,
 }
@@ -51,10 +53,14 @@ impl Report {
 }
 
 pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
+    let snapshot = b.signal(WorkbenchSnapshot::default());
+    let session = b.signal(None);
+    let process = b.signal(None);
     let workbench = Workbench {
-        snapshot: b.signal(WorkbenchSnapshot::default()),
-        session: b.signal(None),
-        process: b.signal(None),
+        snapshot,
+        session,
+        process,
+        transcript: TranscriptView::new(b, snapshot, session, process),
         report: b.signal(Report::Idle),
         security: b.signal(None),
     };
@@ -69,6 +75,18 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
         }
     });
     workbench
+}
+
+/// Returns the Workbench selection for the background volume reader.
+pub fn selected_session(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<SessionId>, AppError> {
+    match display.workbench.get(window) {
+        Some(workbench) => app.update_window(window, |w| w.get(workbench.session)),
+        None => Ok(None),
+    }
 }
 
 /// Applies a verified volume snapshot without requesting window or keyboard focus.
@@ -90,6 +108,7 @@ pub fn update(
         w.set_if_changed(workbench.snapshot, snapshot);
         w.set_if_changed(workbench.session, session);
         w.set_if_changed(workbench.process, process);
+        workbench.transcript.sync_selection(w);
     })
 }
 
@@ -156,6 +175,7 @@ impl Workbench {
         let compact = b.env().size_class;
         let sidebar = self.sessions(b);
         let main = self.inspector(b);
+        let panes = self.transcript.layout(b, compact, main);
         vstack()
             .test_id("workbench")
             .fill()
@@ -194,7 +214,7 @@ impl Workbench {
                             style.width(240).fill_height()
                         }
                     }))
-                    .child(main),
+                    .child(panes),
             )
     }
 
@@ -252,6 +272,7 @@ impl Workbench {
                     });
                     w.set_if_changed(self.session, Some(session));
                     w.set_if_changed(self.process, first);
+                    self.transcript.sync_selection(w);
                 })
                 .build(b)
             }))
@@ -323,6 +344,7 @@ impl Workbench {
                 }))
                 .on_tap(move |w| {
                     w.set_if_changed(self.process, Some(instance));
+                    self.transcript.sync_selection(w);
                 })
                 .build(b)
             }))
@@ -331,6 +353,8 @@ impl Workbench {
         vstack()
             .test_id("workbench-inspector")
             .expand()
+            .min_width(0)
+            .min_height(0)
             .scroll(Axis::Vertical)
             .padding(spacing_steps(5.0))
             .spacing(spacing_steps(4.0))
@@ -351,6 +375,7 @@ impl Workbench {
                 },
             ))
             .child(self.process_detail(b))
+            .child(self.transcript.main_pane())
     }
 
     fn process_detail(self, b: &mut BuildCx<'_>) -> View {
@@ -488,14 +513,14 @@ impl Workbench {
     }
 }
 
-fn process_name(process: &ProcRecord) -> String {
+pub(crate) fn process_name(process: &ProcRecord) -> String {
     match &process.alias {
         Some(alias) if !alias.is_empty() => format!("{alias} · {}", process.display_ref),
         _ => process.display_ref.clone(),
     }
 }
 
-fn process_status(state: &ProcState) -> &'static str {
+pub(crate) fn process_status(state: &ProcState) -> &'static str {
     match state {
         ProcState::Starting => "Starting",
         ProcState::Running => "Running",
@@ -613,9 +638,14 @@ pub fn security_active(
 #[cfg(test)]
 mod tests {
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
+    use octoii_client::projection::ProcTranscript;
     use octoii_core::proc_kernel::{
-        AccountSource, HostId, ProcId, SessionRecord, WorkMode, WorkspaceId,
+        AccountSource, BlockId, BlockRef, DiffLine, DiffLineKind, Exploration, FileEdit, HostId,
+        InteractionKind, ItemId, MessageRole, NoticeKind, PlanStep, ProcId, RunId, SessionRecord,
+        StepState, TranscriptArtifact, TranscriptContent, TranscriptInteraction, TranscriptItem,
+        TranscriptKey, TranscriptStatus, WorkMode, WorkStep, WorkspaceId,
     };
+    use std::sync::Arc;
 
     use super::*;
 
@@ -680,6 +710,354 @@ mod tests {
             panic!("expected one node with test ID {id}");
         };
         tree.text(*node).unwrap().text.to_string()
+    }
+
+    fn visible_text(driver: &HeadlessDriver, window: WindowId) -> String {
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let mut nodes = vec![tree.root()];
+        let mut text = String::new();
+        while let Some(node) = nodes.pop() {
+            nodes.extend(tree.children(node).iter().rev().copied());
+            if let Some(label) = tree.text(node) {
+                text.push_str(&label.text);
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    fn tail(
+        proc: &ProcRecord,
+        entries: impl IntoIterator<Item = TranscriptContent>,
+    ) -> Arc<ProcTranscript> {
+        Arc::new(ProcTranscript {
+            instance: proc.instance(),
+            cold_gap: None,
+            has_older_items: false,
+            items: entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, content)| {
+                    (
+                        index as u64 + 1,
+                        TranscriptItem {
+                            key: TranscriptKey {
+                                run_id: RunId("run/1".into()),
+                                item_id: ItemId(index.to_string()),
+                            },
+                            dispatch_id: None,
+                            revision: 1,
+                            content,
+                        },
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn transcript_renders_typed_items_and_retains_exploration_and_reasoning_folds() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut snapshot = snapshot();
+        let proc = &mut snapshot.processes[0];
+        proc.driver = DriverKind::Builtin;
+        let selected = proc.instance();
+        snapshot.transcript_session = Some(proc.session_id);
+        let explore = |operation| {
+            TranscriptContent::WorkStep(WorkStep::Explore {
+                operations: vec![operation],
+                state: StepState::Completed,
+            })
+        };
+        snapshot.transcripts.insert(
+            selected,
+            tail(
+                proc,
+                [
+                    explore(Exploration::Read {
+                        path: "src/only_when_expanded.rs".into(),
+                    }),
+                    explore(Exploration::Search {
+                        query: Some("ready-check".into()),
+                        label: None,
+                    }),
+                    TranscriptContent::Message {
+                        role: MessageRole::Assistant,
+                        markdown: "**Built the widget**".into(),
+                    },
+                    explore(Exploration::Read {
+                        path: "src/later.rs".into(),
+                    }),
+                    TranscriptContent::Reasoning {
+                        summary: Some("Check conditions\nAdditional line".into()),
+                        detail: "Detailed reasoning".into(),
+                    },
+                    TranscriptContent::WorkStep(WorkStep::Command {
+                        label: "Run checks".into(),
+                        command: Some("cargo test".into()),
+                        state: StepState::Failed,
+                        exit_code: Some(7),
+                    }),
+                    TranscriptContent::WorkStep(WorkStep::ToolCall {
+                        name: "Inspect".into(),
+                        state: StepState::Running,
+                        summary: Some("Indexing items".into()),
+                    }),
+                    TranscriptContent::Plan(vec![PlanStep {
+                        label: "Verify widget".into(),
+                        state: StepState::Completed,
+                    }]),
+                    TranscriptContent::Interaction(TranscriptInteraction {
+                        request_id: "private-id".into(),
+                        kind: InteractionKind::SecretRequest,
+                        summary: "private-payload".into(),
+                    }),
+                    TranscriptContent::ArtifactRef(TranscriptArtifact {
+                        block: BlockRef {
+                            session_id: proc.session_id,
+                            id: BlockId([6; 16]),
+                        },
+                        title: "Build report".into(),
+                    }),
+                    TranscriptContent::Status(TranscriptStatus::Notice {
+                        kind: NoticeKind::Quota,
+                        summary: "Usage limit".into(),
+                    }),
+                ],
+            ),
+        );
+        update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
+        let content = visible_text(&driver, window);
+        for expected in [
+            "Exploration · 2 steps",
+            "Exploration · 1 step",
+            "Built the widget",
+            "Reasoning · Check conditions",
+            "Exit code 7",
+            "Indexing items",
+            "Plan · 1 of 1 complete",
+            "Verify widget",
+            "Complete this request on the host",
+            "Build report",
+            "Usage limit",
+        ] {
+            assert!(
+                content.contains(expected),
+                "missing {expected:?} in {content}"
+            );
+        }
+        for hidden in [
+            "only_when_expanded",
+            "Detailed reasoning",
+            "Additional line",
+            "private-id",
+            "private-payload",
+            "**Built the widget**",
+        ] {
+            assert!(
+                !content.contains(hidden),
+                "unexpected {hidden:?} in {content}"
+            );
+        }
+        action(
+            &mut driver,
+            window,
+            "transcript-reasoning-trigger",
+            A11yAction::Focus,
+        );
+        action(
+            &mut driver,
+            window,
+            "transcript-reasoning-trigger",
+            A11yAction::Press,
+        );
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let focus = tree.focus();
+        let explore = tree.guard(tree.test_ids("transcript-exploration-trigger")[0]);
+        let receipt = driver.execute(AgentRequest::new(
+            Some(window),
+            AgentCommand::Act {
+                target: explore,
+                action: AgentAction::Accessibility {
+                    action: A11yAction::Press,
+                },
+            },
+        ));
+        assert!(receipt.ok, "{receipt:?}");
+        let content = visible_text(&driver, window);
+        assert!(content.contains("src/only_when_expanded.rs"));
+        assert!(content.contains("ready-check"));
+        assert!(!content.contains("src/later.rs"));
+
+        let old = &snapshot.transcripts[&selected];
+        let mut items = old.items.clone();
+        items[4].1.revision += 1;
+        items[4].1.content = TranscriptContent::Reasoning {
+            summary: Some("Checked conditions".into()),
+            detail: "Updated reasoning".into(),
+        };
+        snapshot.transcripts.insert(
+            selected,
+            Arc::new(ProcTranscript {
+                instance: selected,
+                items,
+                cold_gap: None,
+                has_older_items: false,
+            }),
+        );
+        update(&display, driver.app_mut(), window, snapshot).unwrap();
+        let content = visible_text(&driver, window);
+        assert!(content.contains("Updated reasoning"));
+        assert!(content.contains("src/only_when_expanded.rs"));
+        assert!(focus.is_some());
+        assert_eq!(
+            driver
+                .app()
+                .runtime()
+                .window(window)
+                .unwrap()
+                .tree()
+                .focus(),
+            focus
+        );
+    }
+
+    #[test]
+    fn transcript_peek_promotes_a_verified_child_and_file_edit_shows_recorded_diff() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut snapshot = snapshot();
+        let mut parent = snapshot.processes[0].clone();
+        parent.driver = DriverKind::Builtin;
+        snapshot.processes[0] = parent.clone();
+        let mut child = parent.clone();
+        child.id = ProcId([3; 16]);
+        child.spawned_by = Some(parent.id);
+        child.display_ref = "p3".into();
+        snapshot.processes.push(child.clone());
+        snapshot.transcript_session = Some(parent.session_id);
+        snapshot.transcripts.insert(
+            parent.instance(),
+            tail(
+                &parent,
+                [
+                    TranscriptContent::WorkStep(WorkStep::FileEdit {
+                        files: vec![FileEdit {
+                            path: "src/main.rs".into(),
+                            previous_path: None,
+                            diff: None,
+                            patch: None,
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Added,
+                                line: 19,
+                                text: "let ready = true;".into(),
+                            }],
+                        }],
+                        state: StepState::Completed,
+                        unified_patch: None,
+                    }),
+                    TranscriptContent::Status(TranscriptStatus::SubProc {
+                        instance: child.instance(),
+                        label: "Review widget".into(),
+                    }),
+                ],
+            ),
+        );
+        snapshot.transcripts.insert(
+            child.instance(),
+            tail(
+                &child,
+                [TranscriptContent::Message {
+                    role: MessageRole::Assistant,
+                    markdown: "Reviewing the widget".into(),
+                }],
+            ),
+        );
+        update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
+        action(
+            &mut driver,
+            window,
+            "transcript-open-diff",
+            A11yAction::Press,
+        );
+        assert!(visible_text(&driver, window).contains("19 + let ready = true;"));
+        action(
+            &mut driver,
+            window,
+            "transcript-close-pane",
+            A11yAction::Press,
+        );
+        assert!(!visible_text(&driver, window).contains("let ready = true"));
+
+        action(
+            &mut driver,
+            window,
+            "transcript-subproc-peek",
+            A11yAction::Focus,
+        );
+        action(
+            &mut driver,
+            window,
+            "transcript-subproc-peek",
+            A11yAction::Press,
+        );
+        assert!(visible_text(&driver, window).contains("Reviewing the widget"));
+        action(
+            &mut driver,
+            window,
+            "transcript-promote-peek",
+            A11yAction::Press,
+        );
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        assert_eq!(tree.test_ids("transcript-secondary-pane").len(), 1);
+        assert_eq!(tree.test_ids("transcript-splitter").len(), 1);
+        assert!(tree.test_ids("transcript-subproc-peek-popover").is_empty());
+        assert_eq!(
+            tree.focus(),
+            tree.test_ids("transcript-subproc-peek").first().copied()
+        );
+        assert_eq!(text_at(&driver, window, "workbench-process-name"), "p1");
+        assert!(visible_text(&driver, window).contains("Reviewing the widget"));
+
+        let pane_width = |driver: &HeadlessDriver| {
+            let window = driver.app().runtime().window(window).unwrap();
+            let [pane] = window.tree().test_ids("transcript-secondary-pane") else {
+                panic!("expected the promoted pane");
+            };
+            window.geometry(*pane).unwrap().rect.w
+        };
+        let before = pane_width(&driver);
+        action(
+            &mut driver,
+            window,
+            "transcript-splitter",
+            A11yAction::Focus,
+        );
+        let receipt = driver
+            .dispatch(
+                window,
+                octara::Input::Interaction(octara::model::input::InteractionEvent::Key(
+                    KeyEvent::new(Key::Left, Modifiers::empty()),
+                )),
+            )
+            .unwrap();
+        assert!(receipt.handled);
+        assert!(pane_width(&driver) > before);
+
+        // A new instance with the same ProcId cannot inherit a stale Peek or split.
+        snapshot.processes[2].instance_gen += 1;
+        update(&display, driver.app_mut(), window, snapshot).unwrap();
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        assert!(tree.test_ids("transcript-secondary-pane").is_empty());
+        assert!(tree.test_ids("transcript-subproc-peek").is_empty());
+        assert!(!visible_text(&driver, window).contains("Reviewing the widget"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use octoii_core::proc_kernel::SessionId;
@@ -118,6 +119,10 @@ pub struct WorkbenchSnapshot {
     pub sessions: Vec<SessionRecord>,
     pub processes: Vec<ProcRecord>,
     pub pending: std::collections::BTreeMap<SessionId, Vec<crate::projection::PendingState>>,
+    /// The selected Session for which transcript tails were requested.
+    pub transcript_session: Option<SessionId>,
+    pub transcripts:
+        std::collections::BTreeMap<ProcInstance, Arc<crate::projection::ProcTranscript>>,
     pub unavailable: bool,
 }
 

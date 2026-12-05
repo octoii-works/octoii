@@ -3,6 +3,8 @@
 #[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
+mod transcript;
+#[cfg(unix)]
 pub mod workbench;
 
 /// Builds one native window for the daemon-backed display host.

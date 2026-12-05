@@ -73,6 +73,7 @@ enum UserAction {
 struct Worker {
     events: mpsc::Receiver<NativeEvent>,
     actions: mpsc::Sender<UserAction>,
+    transcript_session: watch::Sender<Option<SessionId>>,
     stop: watch::Sender<()>,
 }
 
@@ -127,6 +128,14 @@ impl StageHost {
         }
         if inspect_actions {
             self.user_actions(app, window)?;
+        }
+        if let Some(worker) = &self.worker {
+            let session = octoii_ui::workbench::selected_session(&self.display, app, window)?;
+            worker.transcript_session.send_if_modified(|current| {
+                let changed = *current != session;
+                *current = session;
+                changed
+            });
         }
         if let Some(pending) = self.pending_capture.take() {
             if pending.reply.is_closed() {
@@ -261,6 +270,7 @@ impl Worker {
         let (events, receive) = mpsc::channel(QUEUE);
         let (actions, submit) = mpsc::channel(2);
         let (stop, stopped) = watch::channel(());
+        let (transcript_session, selection) = watch::channel(None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -272,12 +282,14 @@ impl Worker {
                     daemon,
                     WakeSender { events, dispatcher },
                     submit,
+                    selection,
                     stopped,
                 ));
             })?;
         Ok(Self {
             events: receive,
             actions,
+            transcript_session,
             stop,
         })
     }
@@ -312,21 +324,31 @@ async fn run(
     daemon: PathBuf,
     sender: WakeSender,
     actions: mpsc::Receiver<UserAction>,
+    selection: watch::Receiver<Option<SessionId>>,
     stop: watch::Receiver<()>,
 ) {
     tokio::select! {
-        _ = read_volumes(&directory, &daemon, &sender) => {},
+        _ = read_volumes(&directory, &daemon, &sender, selection) => {},
         _ = run_display(&directory, &daemon, &sender, actions, stop) => {},
     }
 }
 
-async fn read_volumes(directory: &Path, daemon: &Path, sender: &WakeSender) -> Result<(), UiError> {
+async fn read_volumes(
+    directory: &Path,
+    daemon: &Path,
+    sender: &WakeSender,
+    mut selection: watch::Receiver<Option<SessionId>>,
+) -> Result<(), UiError> {
     let mut tick = tokio::time::interval(VOLUME_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = None;
     let mut previous = WorkbenchSnapshot::default();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {},
+            changed = selection.changed() => changed.map_err(|_| UiError::DisplayUnavailable)?,
+        }
+        let transcript_session = *selection.borrow_and_update();
         let next = async {
             if reader.is_none() {
                 reader = Some(DesktopReader::open_locked(directory, daemon)?);
@@ -337,7 +359,7 @@ async fn read_volumes(directory: &Path, daemon: &Path, sender: &WakeSender) -> R
             reader
                 .as_ref()
                 .expect("initialized reader")
-                .workbench(now)
+                .workbench_with_transcripts(now, transcript_session)
                 .await
         }
         .await

@@ -3594,6 +3594,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-markdown"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00dddc3e4eebb434f46495116f5f79ce623430fb408b1f8ffa91e6c5c5ceceaa"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "octara",
+ "octara-kit",
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "octara-modules"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4045,6 +4058,7 @@ dependencies = [
  "octara",
  "octara-inspect",
  "octara-kit",
+ "octara-markdown",
  "octoii-client",
  "octoii-core",
  "serde_json",
@@ -4642,6 +4656,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]

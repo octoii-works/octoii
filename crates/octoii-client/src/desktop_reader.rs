@@ -6,6 +6,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use octoii_core::proc_kernel::{SessionId, is_mobile_approval};
@@ -27,6 +28,7 @@ pub const PACK_DIR: &str = "pack";
 pub const READER_DIR: &str = "desktop-reader.v1";
 pub const RECIPIENT_FILE: &str = "recipient";
 const MAX_GRANT_BYTES: u64 = 2 * 1024 * 1024;
+const TRANSCRIPT_TAIL: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopVolume {
@@ -175,6 +177,14 @@ impl DesktopReader {
     }
 
     pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
+        self.workbench_with_transcripts(now_ms, None).await
+    }
+
+    pub async fn workbench_with_transcripts(
+        &self,
+        now_ms: u64,
+        transcript_session: Option<SessionId>,
+    ) -> Result<WorkbenchSnapshot, Error> {
         let catalog = self.open_volume(DesktopVolume::Catalog)?;
         let view = catalog
             .open_view(catalog.volume_id(Volume::Catalog))
@@ -191,9 +201,24 @@ impl DesktopReader {
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let projection = read_session(&store, id, 0, now_ms).await?;
+            let projection = if Some(id) == transcript_session {
+                snapshot.transcript_session = Some(id);
+                match read_session(&store, id, TRANSCRIPT_TAIL, now_ms).await {
+                    Ok(projection) => projection,
+                    // A failed transcript read should still leave verified navigation and Inbox data.
+                    Err(_) => read_session(&store, id, 0, now_ms).await?,
+                }
+            } else {
+                read_session(&store, id, 0, now_ms).await?
+            };
             snapshot.sessions.push(projection.session);
             snapshot.processes.extend(projection.procs);
+            snapshot.transcripts.extend(
+                projection
+                    .transcripts
+                    .into_iter()
+                    .map(|tail| (tail.instance, Arc::new(tail))),
+            );
             snapshot.pending.insert(
                 id,
                 projection

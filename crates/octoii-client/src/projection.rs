@@ -44,10 +44,13 @@ pub struct PendingIntent {
     pub state: PendingState,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub struct ProcTranscript {
     pub instance: ProcInstance,
     pub items: Vec<(u64, TranscriptItem)>,
     pub cold_gap: Option<BlobRef>,
+    /// The tail stopped at the read limit before reaching the oldest record.
+    pub has_older_items: bool,
 }
 
 pub struct SessionProjection {
@@ -175,6 +178,7 @@ pub async fn read_session<R: VolumeReader>(
                 .map(|item| (positions[&item.key], item))
                 .collect(),
             cold_gap: page.cold_gap,
+            has_older_items: page.next_cursor.is_some(),
         });
     }
     let (pending, approval_receipts) = read_approvals(&view, now_ms).await?;
