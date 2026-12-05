@@ -6,11 +6,11 @@ pub mod approval;
 mod display_scene;
 #[cfg(unix)]
 mod entry_view;
-pub mod rex_state;
 #[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
 pub mod workbench;
+pub mod workbench_model;
 
 /// Builds one native window for the daemon-backed display host.
 #[cfg(unix)]

@@ -1,4 +1,4 @@
-use super::{Pane, PaneId};
+use super::{ActionError, Pane, PaneContent, PaneId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SplitAxis {
@@ -35,6 +35,49 @@ pub enum SplitTree {
     },
 }
 
+/// Declarative layout without window-local pane IDs or scroll positions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LayoutSpec {
+    Horizontal {
+        ratio: SplitRatio,
+        first: Box<Self>,
+        second: Box<Self>,
+    },
+    Vertical {
+        ratio: SplitRatio,
+        first: Box<Self>,
+        second: Box<Self>,
+    },
+    Leaf(PaneContent),
+}
+
+impl LayoutSpec {
+    pub(super) fn mount(
+        self,
+        pane: &mut impl FnMut(PaneContent) -> Result<Pane, ActionError>,
+    ) -> Result<SplitTree, ActionError> {
+        let (axis, ratio, first, second) = match self {
+            Self::Leaf(content) => return pane(content).map(SplitTree::Leaf),
+            Self::Horizontal {
+                ratio,
+                first,
+                second,
+            } => (SplitAxis::Horizontal, ratio, first, second),
+            Self::Vertical {
+                ratio,
+                first,
+                second,
+            } => (SplitAxis::Vertical, ratio, first, second),
+        };
+        Ok(SplitTree::pair(
+            axis,
+            ratio,
+            first.mount(pane)?,
+            second.mount(pane)?,
+        ))
+    }
+}
+
 pub(super) struct RestorePoint {
     siblings: Vec<PaneId>,
     axis: SplitAxis,
@@ -43,6 +86,40 @@ pub(super) struct RestorePoint {
 }
 
 impl SplitTree {
+    pub fn layout_spec(&self) -> LayoutSpec {
+        match self {
+            Self::Leaf(pane) => LayoutSpec::Leaf(pane.content.clone()),
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first = Box::new(first.layout_spec());
+                let second = Box::new(second.layout_spec());
+                match axis {
+                    SplitAxis::Horizontal => LayoutSpec::Horizontal {
+                        ratio: *ratio,
+                        first,
+                        second,
+                    },
+                    SplitAxis::Vertical => LayoutSpec::Vertical {
+                        ratio: *ratio,
+                        first,
+                        second,
+                    },
+                }
+            }
+        }
+    }
+
+    pub(super) fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        match self {
+            Self::Leaf(pane) => (pane.id == id).then_some(pane),
+            Self::Split { first, second, .. } => first.pane_mut(id).or_else(|| second.pane_mut(id)),
+        }
+    }
+
     fn pair(axis: SplitAxis, ratio: SplitRatio, first: Self, second: Self) -> Self {
         Self::Split {
             axis,

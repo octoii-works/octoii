@@ -1,0 +1,564 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
+
+use octoii_core::proc_kernel::{
+    BlockKind, BlockRef, DriverKind, HostId, ProcId, ProcInstance, ProcRecord, ProcState,
+    SessionId, SessionRecord, WorkspaceId,
+};
+
+use super::{
+    ActionError, ChromeMode, HostEffect, NavTarget, Overlay, PaneContent, WindowState, nonempty,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RadarStatus {
+    Blocked,
+    Error,
+    Working,
+    Done,
+    #[default]
+    Idle,
+}
+
+impl RadarStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "Blocked",
+            Self::Error => "Error",
+            Self::Working => "Working",
+            Self::Done => "Done",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OscStatus {
+    Blocked,
+    Error,
+    Working,
+    Done,
+    Idle,
+    Clear,
+}
+
+impl FromStr for OscStatus {
+    type Err = ActionError;
+
+    fn from_str(token: &str) -> Result<Self, Self::Err> {
+        Ok(match token {
+            "blocked" => Self::Blocked,
+            "error" => Self::Error,
+            "working" => Self::Working,
+            "done" => Self::Done,
+            "idle" => Self::Idle,
+            "clear" => Self::Clear,
+            _ => return Err(ActionError::UnknownTarget),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalObservation<'a> {
+    pub status: OscStatus,
+    pub summary: &'a str,
+    pub cwd: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Workspace<'a> {
+    pub host: HostId,
+    pub id: WorkspaceId,
+    pub title: &'a str,
+    pub cwd: &'a str,
+}
+
+/// The caller supplies authorized snapshots and a monotonic publication sequence.
+/// Session and Proc records can be borrowed directly from the client projection.
+#[derive(Clone, Copy)]
+pub struct Catalog<'a> {
+    pub sequence: u64,
+    pub hosts: &'a [(HostId, &'a str)],
+    pub workspaces: &'a [Workspace<'a>],
+    pub sessions: &'a [SessionRecord],
+    pub procs: &'a [ProcRecord],
+    pub terminal: &'a BTreeMap<(HostId, ProcInstance), TerminalObservation<'a>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RadarFilter {
+    pub statuses: BTreeSet<RadarStatus>,
+    pub query: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RadarCounts {
+    pub blocked: usize,
+    pub error: usize,
+    pub working: usize,
+    pub done: usize,
+    pub idle: usize,
+}
+
+impl RadarCounts {
+    pub fn active(self) -> usize {
+        self.blocked + self.error + self.working + self.done
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NavItem {
+    pub target: NavTarget,
+    pub session: SessionId,
+    pub title: String,
+    pub status: RadarStatus,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceGroup<'a> {
+    pub id: WorkspaceId,
+    pub title: &'a str,
+    pub items: Vec<NavItem>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostGroup<'a> {
+    pub id: HostId,
+    pub title: &'a str,
+    pub workspaces: Vec<WorkspaceGroup<'a>>,
+}
+
+impl<'a> Catalog<'a> {
+    pub(super) fn session(&self, host: HostId, session: SessionId) -> Option<&'a SessionRecord> {
+        if !self.hosts.iter().any(|(id, _)| *id == host) {
+            return None;
+        }
+        let record = self.sessions.iter().find(|record| record.id == session)?;
+        self.workspace(host, record.workspace)?;
+        Some(record)
+    }
+
+    pub(super) fn workspace(&self, host: HostId, id: WorkspaceId) -> Option<&'a Workspace<'a>> {
+        self.workspaces
+            .iter()
+            .find(|workspace| workspace.host == host && workspace.id == id)
+    }
+
+    pub(super) fn process(&self, host: HostId, instance: ProcInstance) -> Option<&'a ProcRecord> {
+        let record = self
+            .procs
+            .iter()
+            .filter(|proc| proc.host == host && proc.id == instance.proc_id)
+            .max_by_key(|proc| proc.instance_gen)?;
+        self.session(host, record.session_id)?;
+        (record.instance() == instance).then_some(record)
+    }
+
+    pub(super) fn current_procs(&self) -> BTreeMap<(HostId, ProcId), &'a ProcRecord> {
+        let mut current = BTreeMap::<_, &ProcRecord>::new();
+        for proc in self.procs {
+            let record = current.entry((proc.host, proc.id)).or_insert(proc);
+            if proc.instance_gen > record.instance_gen {
+                *record = proc;
+            }
+        }
+        current.retain(|_, proc| self.session(proc.host, proc.session_id).is_some());
+        current
+    }
+
+    fn observation(&self, proc: &ProcRecord) -> Option<TerminalObservation<'a>> {
+        if !matches!(proc.driver, DriverKind::Pty { .. }) || !live(proc) {
+            return None;
+        }
+        self.terminal.get(&(proc.host, proc.instance())).copied()
+    }
+
+    pub(super) fn proc_cwd(&self, proc: &'a ProcRecord) -> Option<&'a str> {
+        self.observation(proc)
+            .and_then(|obs| obs.cwd)
+            .and_then(nonempty)
+            .or_else(|| nonempty(&proc.cwd_hint))
+    }
+
+    fn session_directories(
+        &self,
+        processes: impl Iterator<Item = &'a ProcRecord>,
+    ) -> BTreeMap<(HostId, SessionId), &'a str> {
+        let mut directories = BTreeMap::<_, ((u64, ProcId), &str)>::new();
+        for proc in processes.filter(|proc| {
+            live(proc)
+                && (matches!(proc.driver, DriverKind::Pty { .. }) || proc.driver.has_entries())
+        }) {
+            let Some(cwd) = self.proc_cwd(proc) else {
+                continue;
+            };
+            let order = (proc.created_ms, proc.id);
+            let entry = directories
+                .entry((proc.host, proc.session_id))
+                .or_insert((order, cwd));
+            if order < entry.0 {
+                *entry = (order, cwd);
+            }
+        }
+        directories
+            .into_iter()
+            .map(|(key, (_, cwd))| (key, cwd))
+            .collect()
+    }
+
+    pub fn session_cwd(&self, host: HostId, session: SessionId) -> Option<&'a str> {
+        let record = self.session(host, session)?;
+        self.session_directories(
+            self.current_procs()
+                .into_values()
+                .filter(|proc| proc.host == host && proc.session_id == session),
+        )
+        .get(&(host, session))
+        .copied()
+        .or_else(|| nonempty(self.workspace(host, record.workspace)?.cwd))
+    }
+
+    pub fn session_title(&self, host: HostId, session: SessionId) -> Option<&'a str> {
+        let record = self.session(host, session)?;
+        let workspace = self.workspace(host, record.workspace)?;
+        Some(session_label(
+            record,
+            workspace,
+            self.session_cwd(host, session),
+        ))
+    }
+
+    pub(super) fn content(&self, proc: &'a ProcRecord) -> PaneContent {
+        let kind = if matches!(proc.driver, DriverKind::Pty { .. }) {
+            BlockKind::Terminal(proc.id)
+        } else {
+            BlockKind::Agent(proc.id)
+        };
+        PaneContent {
+            block: BlockRef::for_kind(proc.session_id, &kind),
+            kind,
+            title: proc_title(proc).to_owned(),
+            instance: Some(proc.instance()),
+            cwd: self.proc_cwd(proc).map(str::to_owned),
+        }
+    }
+
+    pub fn status(&self, proc: &ProcRecord) -> RadarStatus {
+        self.status_and_note(proc).0
+    }
+
+    fn status_and_note<'b>(&'b self, proc: &'b ProcRecord) -> (RadarStatus, &'b str) {
+        match &proc.state {
+            ProcState::Blocked { summary, .. } | ProcState::NeedsHandoff { reason: summary } => {
+                (RadarStatus::Blocked, summary)
+            }
+            ProcState::Failed { reason } => (RadarStatus::Error, reason),
+            ProcState::Exited { code: Some(0) } => (RadarStatus::Done, "Exited successfully"),
+            ProcState::Exited { .. } => (RadarStatus::Error, "Process exited"),
+            ProcState::Lost => (RadarStatus::Error, "Process lost"),
+            ProcState::Unknown => (RadarStatus::Error, "Outcome unknown"),
+            ProcState::Starting => (RadarStatus::Working, "Starting"),
+            ProcState::Running | ProcState::Idle => {
+                let Some(obs) = self
+                    .observation(proc)
+                    .filter(|obs| obs.status != OscStatus::Clear)
+                else {
+                    return if proc.state == ProcState::Idle {
+                        (RadarStatus::Idle, "")
+                    } else {
+                        (RadarStatus::Working, "")
+                    };
+                };
+                let status = match obs.status {
+                    OscStatus::Blocked => RadarStatus::Blocked,
+                    OscStatus::Error => RadarStatus::Error,
+                    OscStatus::Working => RadarStatus::Working,
+                    OscStatus::Done => RadarStatus::Done,
+                    OscStatus::Idle | OscStatus::Clear => RadarStatus::Idle,
+                };
+                (status, obs.summary)
+            }
+        }
+    }
+
+    fn summary(&self, proc: &ProcRecord) -> String {
+        let (status, note) = self.status_and_note(proc);
+        let line = note
+            .split_whitespace()
+            .flat_map(|word| word.chars().chain([' ']))
+            .filter(|ch| !ch.is_control())
+            .take(96)
+            .collect::<String>();
+        nonempty(&line).unwrap_or(status.label()).to_owned()
+    }
+
+    pub fn radar_counts(&self) -> RadarCounts {
+        let mut counts = RadarCounts::default();
+        for proc in self.current_procs().values() {
+            *match self.status(proc) {
+                RadarStatus::Blocked => &mut counts.blocked,
+                RadarStatus::Error => &mut counts.error,
+                RadarStatus::Working => &mut counts.working,
+                RadarStatus::Done => &mut counts.done,
+                RadarStatus::Idle => &mut counts.idle,
+            } += 1;
+        }
+        counts
+    }
+}
+
+pub(super) fn live(proc: &ProcRecord) -> bool {
+    !proc.state.is_terminal() && !matches!(proc.state, ProcState::Unknown)
+}
+
+fn session_label<'a>(
+    session: &'a SessionRecord,
+    workspace: &Workspace<'a>,
+    cwd: Option<&'a str>,
+) -> &'a str {
+    if let Some(title) = nonempty(&session.title).filter(|title| *title != "Untitled session") {
+        return title;
+    }
+    let Some(cwd) = cwd.or_else(|| nonempty(workspace.cwd)) else {
+        return workspace.title;
+    };
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    nonempty(trimmed.rsplit(['/', '\\']).next().unwrap_or("")).unwrap_or(cwd)
+}
+
+fn proc_title(proc: &ProcRecord) -> &str {
+    proc.alias
+        .as_deref()
+        .and_then(nonempty)
+        .unwrap_or(&proc.display_ref)
+}
+
+/// Compare two published views of the same catalog. An initial load has no baseline,
+/// and a repeated or out-of-order publication cannot generate another alert.
+pub fn radar_notifications(
+    previous: Option<Catalog<'_>>,
+    current: Catalog<'_>,
+    focused: Option<(HostId, ProcInstance)>,
+) -> Vec<HostEffect> {
+    let Some(previous) = previous.filter(|snapshot| snapshot.sequence < current.sequence) else {
+        return Vec::new();
+    };
+    let previous_procs = previous.current_procs();
+    current
+        .current_procs()
+        .into_iter()
+        .filter_map(|(key, proc)| {
+            let instance = proc.instance();
+            let status = current.status(proc);
+            if status == RadarStatus::Idle || focused == Some((proc.host, instance)) {
+                return None;
+            }
+            if previous_procs.get(&key).is_some_and(|old| {
+                old.instance_gen > proc.instance_gen
+                    || (old.instance() == instance && previous.status(old) == status)
+            }) {
+                return None;
+            }
+            Some(HostEffect::Notify {
+                host: proc.host,
+                instance,
+                status,
+                summary: current.summary(proc),
+            })
+        })
+        .collect()
+}
+
+impl WindowState {
+    /// One row per visible tab and per unmounted Proc. Filters prune only empty groups.
+    pub fn navigation<'a>(&self, catalog: Catalog<'a>, filter: &RadarFilter) -> Vec<HostGroup<'a>> {
+        let radar = matches!(
+            self.chrome(),
+            ChromeMode::Sidebar {
+                radar_only: true,
+                ..
+            }
+        ) || self.overlay() == Some(Overlay::Radar);
+        let all_tabs = self.overlay() == Some(Overlay::AllTabs);
+        let words: Vec<_> = filter
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let processes = catalog.current_procs();
+        let directories = if words.is_empty() {
+            BTreeMap::new()
+        } else {
+            catalog.session_directories(processes.values().copied())
+        };
+        let represented: BTreeSet<_> =
+            self.tabs()
+                .iter()
+                .flat_map(|tab| {
+                    tab.tree.panes().into_iter().filter_map(move |pane| {
+                        Some((tab.host, tab.session, pane.content.instance?))
+                    })
+                })
+                .collect();
+        let mut groups = BTreeMap::<(HostId, WorkspaceId), Vec<NavItem>>::new();
+        for tab in self.tabs() {
+            let Some(session) = catalog.session(tab.host, tab.session) else {
+                continue;
+            };
+            let workspace = catalog
+                .workspace(tab.host, session.workspace)
+                .expect("resolved workspace");
+            let session_title = session_label(
+                session,
+                workspace,
+                directories.get(&(tab.host, tab.session)).copied(),
+            );
+            let title = tab.title.as_deref().unwrap_or(&tab.focused().content.title);
+            let mut attention = None;
+            for pane in tab.tree.panes() {
+                let proc = pane.content.instance.and_then(|instance| {
+                    processes
+                        .get(&(tab.host, instance.proc_id))
+                        .copied()
+                        .filter(|proc| {
+                            proc.instance() == instance && proc.session_id == tab.session
+                        })
+                });
+                let status = proc.map_or(RadarStatus::Idle, |proc| catalog.status(proc));
+                let summary =
+                    proc.map_or_else(|| status.label().into(), |proc| catalog.summary(proc));
+                let labels = [
+                    workspace.title,
+                    session_title,
+                    title,
+                    &pane.content.title,
+                    &summary,
+                    catalog
+                        .hosts
+                        .iter()
+                        .find(|(id, _)| *id == tab.host)
+                        .map_or("", |(_, label)| label),
+                    proc.map_or("", |proc| &proc.display_ref),
+                ];
+                if matches_filter(radar, filter, status, &words, &labels)
+                    && attention
+                        .as_ref()
+                        .is_none_or(|(strongest, _, _)| status < *strongest)
+                {
+                    attention = Some((status, summary, pane.id));
+                }
+            }
+            if let Some((status, summary, pane)) = attention {
+                groups
+                    .entry((tab.host, session.workspace))
+                    .or_default()
+                    .push(NavItem {
+                        target: NavTarget::Tab {
+                            tab: tab.id,
+                            pane: if radar { pane } else { tab.focused().id },
+                        },
+                        session: tab.session,
+                        title: title.into(),
+                        status,
+                        summary,
+                    });
+            }
+        }
+        if !all_tabs {
+            for proc in processes.values() {
+                let instance = proc.instance();
+                if represented.contains(&(proc.host, proc.session_id, instance)) {
+                    continue;
+                }
+                let session = catalog
+                    .session(proc.host, proc.session_id)
+                    .expect("authorized process");
+                let workspace = catalog
+                    .workspace(proc.host, session.workspace)
+                    .expect("resolved workspace");
+                let status = catalog.status(proc);
+                let summary = catalog.summary(proc);
+                let title = proc_title(proc);
+                let labels = [
+                    workspace.title,
+                    session_label(
+                        session,
+                        workspace,
+                        directories.get(&(proc.host, proc.session_id)).copied(),
+                    ),
+                    title,
+                    &proc.display_ref,
+                    &summary,
+                    catalog
+                        .hosts
+                        .iter()
+                        .find(|(id, _)| *id == proc.host)
+                        .map_or("", |(_, label)| label),
+                ];
+                if matches_filter(radar, filter, status, &words, &labels) {
+                    groups
+                        .entry((proc.host, workspace.id))
+                        .or_default()
+                        .push(NavItem {
+                            target: NavTarget::Proc {
+                                host: proc.host,
+                                instance,
+                            },
+                            session: proc.session_id,
+                            title: title.into(),
+                            status,
+                            summary,
+                        });
+                }
+            }
+        }
+        let prune_empty = radar || all_tabs || !words.is_empty();
+        catalog
+            .hosts
+            .iter()
+            .filter_map(|&(id, title)| {
+                let workspaces: Vec<_> = catalog
+                    .workspaces
+                    .iter()
+                    .filter(|workspace| workspace.host == id)
+                    .filter_map(|workspace| {
+                        let items = groups.remove(&(id, workspace.id)).unwrap_or_default();
+                        (!prune_empty || !items.is_empty()).then_some(WorkspaceGroup {
+                            id: workspace.id,
+                            title: workspace.title,
+                            items,
+                        })
+                    })
+                    .collect();
+                (!prune_empty || !workspaces.is_empty()).then_some(HostGroup {
+                    id,
+                    title,
+                    workspaces,
+                })
+            })
+            .collect()
+    }
+}
+
+fn matches_filter(
+    radar: bool,
+    filter: &RadarFilter,
+    status: RadarStatus,
+    words: &[String],
+    labels: &[&str],
+) -> bool {
+    if radar
+        && (status == RadarStatus::Idle
+            || (!filter.statuses.is_empty() && !filter.statuses.contains(&status)))
+    {
+        return false;
+    }
+    if words.is_empty() {
+        return true;
+    }
+    let labels = labels.join(" ").to_lowercase();
+    words.iter().all(|word| labels.contains(word))
+}

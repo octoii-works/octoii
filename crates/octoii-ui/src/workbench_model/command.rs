@@ -1,0 +1,162 @@
+use std::str::FromStr;
+
+use octoii_core::proc_kernel::{BlockRef, HostId, ProcRef, SessionId};
+
+use super::{ActionError, AgentModePreset, ChromeMode, NavTarget, PaneContent, PaneId, SplitRatio};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Shortcut {
+    pub mode: Option<&'static str>,
+    pub sequence: &'static [&'static str],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActionMeta {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub category: &'static str,
+    pub keywords: &'static str,
+    pub shortcut: Option<Shortcut>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PeekTarget {
+    Block(BlockRef),
+    Proc(ProcRef),
+}
+
+impl FromStr for PeekTarget {
+    type Err = ActionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.parse().map(Self::Block).or_else(|_| {
+            text.parse()
+                .map(Self::Proc)
+                .map_err(|_| ActionError::UnknownTarget)
+        })
+    }
+}
+
+macro_rules! actions {
+    ($($variant:ident $( { $($field:ident: $ty:ty),+ } )? $( ( $argument:ty ) )?
+        => ($id:literal, $title:literal, $category:literal, $keywords:literal $(, $key:literal)?)
+        $(= $default:expr)?);+ $(;)?) => {
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum Action {
+            $($variant $( { $($field: $ty),+ } )? $( ( $argument ) )?),+
+        }
+
+        pub const ACTIONS: &[ActionMeta] = &[$(ActionMeta {
+            id: $id, title: $title, category: $category, keywords: $keywords,
+            shortcut: actions!(@key $($key)?),
+        }),+];
+
+        impl Action {
+            pub fn id(&self) -> &'static str {
+                match self { $(actions!(@pattern $variant $( { $($field),+ } )? $( ( $argument ) )?) => $id),+ }
+            }
+
+            pub fn meta(&self) -> &'static ActionMeta {
+                ACTIONS.iter().find(|meta| meta.id == self.id()).expect("registered action")
+            }
+        }
+
+        impl FromStr for Action {
+            type Err = ActionError;
+
+            fn from_str(id: &str) -> Result<Self, Self::Err> {
+                match id {
+                    $($id => actions!(@default $($default)?)),+,
+                    _ => Err(ActionError::UnknownAction),
+                }
+            }
+        }
+    };
+    (@pattern $variant:ident { $($field:ident),+ }) => { Self::$variant { $($field: _),+ } };
+    (@pattern $variant:ident ( $argument:ty )) => { Self::$variant(..) };
+    (@pattern $variant:ident) => { Self::$variant };
+    (@key $key:literal) => { Some(Shortcut { mode: None, sequence: &[$key] }) };
+    (@key) => { None };
+    (@default $default:expr) => { Ok($default) };
+    (@default) => { Err(ActionError::MissingArgument) };
+}
+
+actions! {
+    QuickSwitch => ("session.switch", "Switch Session", "Navigation", "workspace jump", "⌘K") = Self::QuickSwitch;
+    GoToAnything => ("navigation.go_to", "Go to Anything", "Navigation", "target search", "⌘P") = Self::GoToAnything;
+    Palette => ("palette.open", "Open Command Palette", "Navigation", "actions search", "⇧⌘P") = Self::Palette;
+    AllTabs => ("tabs.overview", "Show All Tabs", "Navigation", "toolbar navigator") = Self::AllTabs;
+    RadarToggle => ("radar.toggle", "Toggle Radar", "Navigation", "activity blocked error working done", "⌘.") = Self::RadarToggle;
+    SidebarToggle => ("sidebar.toggle", "Toggle Sidebar", "Layout", "collapse tree", "⌘/") = Self::SidebarToggle;
+    LayoutToggle => ("toolbar.toggle_layout", "Switch Tab Layout", "Layout", "top tabs sidebar", "⇧⌘S") = Self::LayoutToggle;
+    SetChrome { mode: ChromeMode } => ("toolbar.set_layout", "Set Tab Layout", "Layout", "top tabs sidebar stage");
+    StageToggle => ("stage.toggle", "Toggle Stage", "Layout", "presentation") = Self::StageToggle;
+    StageFollow { enabled: bool } => ("stage.follow", "Follow in Stage", "Layout", "presentation") = Self::StageFollow { enabled: true };
+    SelectSession { host: HostId, session: SessionId } => ("session.select", "Select Session", "Navigation", "workspace jump");
+    Activate { target: NavTarget } => ("navigation.activate", "Activate Target", "Navigation", "focus jump");
+    NewTab => ("tabs.new", "Open New Tab", "Layout", "agent terminal directory", "⌘T") = Self::NewTab;
+    SplitRight { content: PaneContent } => ("pane.split_right", "Split Right", "Layout", "horizontal columns", "⌘D");
+    SplitDown { content: PaneContent } => ("pane.split_down", "Split Down", "Layout", "vertical rows", "⇧⌘D");
+    Resize { anchor: PaneId, ratio: SplitRatio } => ("pane.resize", "Resize Split", "Layout", "ratio divider");
+    Swap { first: PaneId, second: PaneId } => ("pane.swap", "Swap Panes", "Layout", "move exchange");
+    Balance => ("pane.balance", "Balance Splits", "Layout", "equal ratio") = Self::Balance;
+    Zoom => ("pane.zoom", "Zoom Pane", "Layout", "maximize restore", "⇧⌘↩") = Self::Zoom;
+    ClosePane => ("pane.close", "Close Pane", "Layout", "detach", "⌘W") = Self::ClosePane;
+    UndoClose => ("pane.undo_close", "Undo Close", "Layout", "restore reopen", "⇧⌘T") = Self::UndoClose;
+    FocusNext => ("pane.focus_next", "Focus Next Pane", "Layout", "cycle") = Self::FocusNext;
+    FocusPrevious => ("pane.focus_prev", "Focus Previous Pane", "Layout", "cycle") = Self::FocusPrevious;
+    OpenPeek { target: PeekTarget } => ("peek.open", "Open Peek", "Navigation", "preview block process");
+    PromoteSplit => ("peek.promote_split", "Promote Peek to Split", "Layout", "pin preview pane") = Self::PromoteSplit;
+    PromoteTab => ("peek.promote_tab", "Promote Peek to Tab", "Layout", "pin preview tab") = Self::PromoteTab;
+    ClosePeek => ("peek.close", "Close Peek", "Navigation", "dismiss preview") = Self::ClosePeek;
+    Escape => ("overlay.escape", "Dismiss Overlay, Peek or Zoom", "Navigation", "close dismiss", "Esc") = Self::Escape;
+    ModeCycle => ("mode.cycle", "Cycle Agent Mode", "Agent", "plan ask auto bypass", "⇧Tab") = Self::ModeCycle;
+    ModeSelect(AgentModePreset) => ("mode.select", "Select Agent Mode", "Agent", "plan ask auto bypass");
+    SmartSelectAll { alt_screen: bool } => ("selection.smart_all", "Select All", "Terminal", "screen scrollback", "⌘A");
+}
+
+pub fn action_for_shortcut(mode: Option<&str>, sequence: &[&str]) -> Option<&'static ActionMeta> {
+    let matches = |spec_mode| {
+        ACTIONS.iter().find(|meta| {
+            meta.shortcut
+                .is_some_and(|shortcut| shortcut.mode == spec_mode && shortcut.sequence == sequence)
+        })
+    };
+    matches(mode).or_else(|| matches(None))
+}
+
+/// Exact IDs rank first, then word prefixes, substrings and subsequences.
+pub fn search_actions(query: &str) -> Vec<&'static ActionMeta> {
+    let query = query.trim().to_lowercase();
+    let mut matches: Vec<_> = ACTIONS
+        .iter()
+        .filter_map(|meta| {
+            if query == meta.id {
+                return Some((0, meta));
+            }
+            let text = format!(
+                "{} {} {} {}",
+                meta.id, meta.title, meta.category, meta.keywords
+            )
+            .to_lowercase();
+            let score = query.split_whitespace().try_fold(1, |score, word| {
+                if text
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .any(|field| field.starts_with(word))
+                {
+                    Some(score + 1)
+                } else if text.contains(word) {
+                    Some(score + 2)
+                } else {
+                    let mut chars = text.chars();
+                    word.chars()
+                        .all(|ch| chars.any(|candidate| ch == candidate))
+                        .then_some(score + 3)
+                }
+            })?;
+            Some((score, meta))
+        })
+        .collect();
+    matches.sort_by_key(|(score, _)| *score);
+    matches.into_iter().map(|(_, meta)| meta).collect()
+}
