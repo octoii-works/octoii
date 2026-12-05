@@ -11,9 +11,9 @@ use octoii_core::{
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
 };
+use octoii_sandbox::Executor;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_sandbox::Executor;
 
 use crate::tool_schema::{integer, native, object, text};
 use crate::{Error, Result, args};
@@ -566,7 +566,7 @@ pub(crate) async fn grep(executor: &impl Executor, root: &Path, arguments: Value
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError};
+    use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox, SandboxError};
 
     #[test]
     fn exact_edit_rejects_ambiguous_and_overlapping_matches() {

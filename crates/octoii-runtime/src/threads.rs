@@ -91,7 +91,7 @@ impl ProfileThreads {
         self.authorized(source).await?;
         let scope = self.profile.scope(source).map_err(Error::external)?;
         let reader = scope.reader();
-        let snapshot = reader.snapshot().await?;
+        let snapshot = reader.snapshot().await.map_err(Error::external)?;
         ReadScopeCx::at(reader, &snapshot)
             .event_cursor()
             .await
@@ -119,10 +119,11 @@ impl ProfileThreads {
                     self.authorized(*source).await?;
                     let scope = self.profile.scope(*source).map_err(Error::external)?;
                     let reader = scope.reader();
-                    let snapshot = reader.snapshot().await?;
+                    let snapshot = reader.snapshot().await.map_err(Error::external)?;
                     let value = reader
                         .get(&snapshot, &view_key(view_id))
-                        .await?
+                        .await
+                        .map_err(Error::external)?
                         .ok_or(Error::Missing("handoff view"))?;
                     let view: DurableView = decode(value.as_ref())?;
                     if view.id != *view_id {
@@ -143,10 +144,11 @@ impl ProfileThreads {
                     self.authorized(*source).await?;
                     let scope = self.profile.scope(*source).map_err(Error::external)?;
                     let reader = scope.reader();
-                    let snapshot = reader.snapshot().await?;
+                    let snapshot = reader.snapshot().await.map_err(Error::external)?;
                     let value = reader
                         .get(&snapshot, &artifact_key(artifact_id))
-                        .await?
+                        .await
+                        .map_err(Error::external)?
                         .ok_or(Error::Missing("handoff artifact"))?;
                     let artifact: ArtifactManifest = decode(value.as_ref())?;
                     if artifact.id != *artifact_id {
@@ -209,10 +211,11 @@ impl ThreadHost for ProfileThreads {
                 .scope(thread.scope_id)
                 .map_err(Error::external)?;
             let reader = scope.reader();
-            let snapshot = reader.snapshot().await?;
+            let snapshot = reader.snapshot().await.map_err(Error::external)?;
             let advisories = reader
                 .range(&snapshot, KeyRange::prefix(ADVISORIES))
-                .await?
+                .await
+                .map_err(Error::external)?
                 .into_values()
                 .map(|value| decode::<Advisory>(&value))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -228,7 +231,7 @@ impl ThreadHost for ProfileThreads {
             .scope(thread.scope_id)
             .map_err(Error::external)?;
         let reader = scope.reader();
-        let snapshot = reader.snapshot().await?;
+        let snapshot = reader.snapshot().await.map_err(Error::external)?;
         let events = ReadScopeCx::at(reader, &snapshot)
             .read_latest_events(limit)
             .await
@@ -263,7 +266,8 @@ impl ThreadHost for ProfileThreads {
                 SearchScope::Thread,
                 GcsParams::basic(scope.id().0),
             )
-            .await?;
+            .await
+            .map_err(Error::external)?;
             for key in index
                 .search(query)
                 .into_iter()
@@ -307,10 +311,11 @@ impl ThreadHost for ProfileThreads {
         let mut updates = reader.refs().watch_refs(WatchFilter::Scope(target));
         let min_turn = after_turn.unwrap_or(0);
         let check_settled = || async {
-            let snapshot = reader.snapshot().await?;
+            let snapshot = reader.snapshot().await.map_err(Error::external)?;
             let state = reader
                 .get(&snapshot, STATE)
-                .await?
+                .await
+                .map_err(Error::external)?
                 .map(|wire| decode::<AgentState>(wire.as_ref()))
                 .transpose()?
                 .unwrap_or_default();
@@ -347,7 +352,7 @@ impl ThreadHost for ProfileThreads {
         let profile = &self.profile;
         let catalog = profile.catalog();
         let reader = catalog.reader();
-        let snapshot = reader.snapshot().await?;
+        let snapshot = reader.snapshot().await.map_err(Error::external)?;
         let mut result = vec![json!({"kind":"octoii_native"})];
         if self
             .execution
@@ -356,7 +361,8 @@ impl ThreadHost for ProfileThreads {
         {
             for value in reader
                 .range(&snapshot, KeyRange::prefix(HARNESS_INSTANCES))
-                .await?
+                .await
+                .map_err(Error::external)?
                 .into_values()
             {
                 let descriptor: HarnessInstanceDescriptor = decode(value.as_ref())?;
@@ -381,10 +387,11 @@ impl ThreadHost for ProfileThreads {
             .scope(source.scope_id)
             .map_err(Error::external)?;
         let reader = scope.reader();
-        let snapshot = reader.snapshot().await?;
+        let snapshot = reader.snapshot().await.map_err(Error::external)?;
         let value = reader
             .get(&snapshot, THREAD_OUTPUT)
-            .await?
+            .await
+            .map_err(Error::external)?
             .ok_or(Error::Missing("structured fork output"))?;
         Ok(decode(value.as_ref())?)
     }
@@ -404,10 +411,11 @@ impl ThreadHost for ProfileThreads {
         }
         let scope = self.profile.scope(target).map_err(Error::external)?;
         let reader = scope.reader();
-        let snapshot = reader.snapshot().await?;
+        let snapshot = reader.snapshot().await.map_err(Error::external)?;
         let state = reader
             .get(&snapshot, STATE)
-            .await?
+            .await
+            .map_err(Error::external)?
             .map(|wire| decode::<AgentState>(wire.as_ref()))
             .transpose()?
             .unwrap_or_default();

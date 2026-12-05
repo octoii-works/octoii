@@ -13,9 +13,9 @@ use octoii_core::{
     extension::{Context, ContextContributor, Registrar, Section},
     memory::{MemoryEntry, MemoryPartition, TextEdit},
 };
+use octoii_e2ee::ScopeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_store::ScopeId;
 
 use crate::tool_schema::{integer, native, object, tagged, text, variants};
 use crate::{Error, Result, args, tool_error, tool_result};

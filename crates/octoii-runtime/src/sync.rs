@@ -249,7 +249,7 @@ impl LocalProfile {
             .files
             .get(path)
             .ok_or_else(|| Error::UnknownArtifactFile(path.into()))?;
-        self.read_blob_range(scope.id(), &file.blob, range, hub)
+        self.read_blob_range(scope.id(), &BlobCap(file.blob.clone()), range, hub)
             .await
     }
 
@@ -613,7 +613,7 @@ mod tests {
                     ArtifactEntry {
                         media_type: "text/plain".into(),
                         size: 7,
-                        blob: cap.clone(),
+                        blob: cap.0.clone(),
                     },
                 )]
                 .into(),
@@ -679,7 +679,7 @@ mod tests {
                 ArtifactEntry {
                     media_type: "text/plain".into(),
                     size: source.len() as u64,
-                    blob: cap,
+                    blob: cap.0,
                 },
             )]
             .into(),

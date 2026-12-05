@@ -1,8 +1,8 @@
 //! Durable user-visible outcomes shared by authorized readers.
 
 use bytes::Bytes;
+use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Serialize};
-use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
 use crate::{
     driver::{HandoffReason, HarnessInstanceRef},

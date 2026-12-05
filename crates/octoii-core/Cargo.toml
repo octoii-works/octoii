@@ -28,7 +28,6 @@ siphon-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-siphon = { workspace = true, features = ["preset-dst"] }
 tokio.workspace = true
 
 [lints]

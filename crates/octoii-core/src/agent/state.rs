@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use octoii_e2ee::ChunkCap;
+use octoii_e2ee::{DeviceId, ScopeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siphon_db::BlobCap;
 use siphon_durable::EffectId;
-use siphon_store::{DeviceId, ScopeId};
 
 use super::{
     AutomationRunOutcome, SignedApprovalResolution, WatchControl, WatchDirective, WatchRecord,
@@ -734,9 +734,9 @@ impl AgentToolPolicy {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScriptCheckpoint {
     #[serde(with = "crate::view::blob_cap")]
-    pub source: BlobCap,
+    pub source: ChunkCap,
     #[serde(with = "crate::view::blob_cap")]
-    pub catalog: BlobCap,
+    pub catalog: ChunkCap,
     pub seed: u64,
     pub began_ms: i64,
     pub program: ScriptProgram,
@@ -792,7 +792,7 @@ pub enum ScriptEntry {
 pub struct ScriptModule {
     pub specifier: String,
     #[serde(with = "crate::view::blob_cap")]
-    pub source: BlobCap,
+    pub source: ChunkCap,
     pub language: ScriptLanguage,
 }
 

@@ -1,7 +1,7 @@
 use octoii_core::extension::{
     Context, ContextContributor, Extension, ExtensionRegistrar, LocalFuture, Section,
 };
-use siphon_sandbox::{Executor, SandboxError};
+use octoii_sandbox::{Executor, SandboxError};
 use std::rc::Rc;
 
 use crate::workspace::ConfinedWorkspace;
@@ -65,7 +65,7 @@ impl<E: Executor> ContextContributor for BaseExtension<E> {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+    use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
 
     #[tokio::test]
     async fn instructions_follow_the_bound_directory_capability() {

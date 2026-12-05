@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use bytes::Bytes;
+use octoii_e2ee::{DeviceId, ScopeId};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use siphon_durable::{
     CheckpointRetention, Directive, DurableLimits, DurableScope, EffectId, EffectOutcome, TurnCx,
 };
-use siphon_store::{DeviceId, ScopeId};
 
 use super::script::{SCRIPT_RESUME_TOPIC, script_parent};
 use super::state::*;

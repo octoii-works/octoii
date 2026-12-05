@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use octoii_runtime::remote_exec::{MAX_WORKSPACE_ID_LEN, checkout_action_digest};
-use siphon_sandbox::{
+use octoii_sandbox::{
     LocalExecutor, PtySize, Result, SandboxError,
     remote::{
         AuthenticatedExecSession, LaunchMode, ManagedExecConfig, ManagedExecJournal,

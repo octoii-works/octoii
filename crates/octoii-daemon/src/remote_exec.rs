@@ -10,17 +10,17 @@ use octoii_runtime::remote_exec::{
     ExecFrame, ExecTarget, HANDSHAKE_ID, MAX_PTY_DATA, MAX_TARGET_LEN, WorkspaceRequest,
     WorkspaceResponse, frame_error, framed, io_timeout, read_frame,
 };
-use octoii_tunnel::{FramedStream, ProtocolHandler, RecvStream, SendStream, Session};
-use rand::{RngCore as _, rngs::OsRng};
-use siphon_sandbox::remote::{
+use octoii_sandbox::remote::{
     RemoteError, RemoteFrame, RemoteOutputEvent, RemoteRequest, RemoteResponse,
 };
+use octoii_tunnel::{FramedStream, ProtocolHandler, RecvStream, SendStream, Session};
+use rand::{RngCore as _, rngs::OsRng};
 use siphon_store::DeviceId;
 
 mod managed;
 pub(crate) use managed::LeaseGrant;
 use managed::{ManagedExecutions, OutputConnection};
-use siphon_sandbox::{
+use octoii_sandbox::{
     ChildProcess, Executor, LocalExecutor, LocalPtyControl, LocalPtyReader, ProcessExit,
     ProcessIdentity, PtyControl, PtyReader, Result, SandboxError,
 };
@@ -515,8 +515,8 @@ mod tests {
         EXEC_ALPN,
         remote_exec::{RemoteExecutor, RosterAuthorizer},
     };
+    use octoii_sandbox::{CommandSpec, PathPolicy, PlatformSandbox, PtySize};
     use octoii_tunnel::{Keypair, Router, Tunnel, Via};
-    use siphon_sandbox::{CommandSpec, PathPolicy, PlatformSandbox, PtySize};
     use siphon_store::{DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode};
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -792,9 +792,9 @@ mod tests {
         fixture.close().await;
     }
 
-    fn managed_key(fixture: &Fixture, effect: u8) -> siphon_sandbox::remote::RemoteEffectKey {
+    fn managed_key(fixture: &Fixture, effect: u8) -> octoii_sandbox::remote::RemoteEffectKey {
         let effect_id = [effect; 16];
-        siphon_sandbox::remote::RemoteEffectKey {
+        octoii_sandbox::remote::RemoteEffectKey {
             scope_id: SCOPE.0,
             effect_id,
             idempotency_key: octoii_runtime::managed_idempotency_key(
@@ -807,10 +807,10 @@ mod tests {
 
     fn sign_launch(
         fixture: &Fixture,
-        key: siphon_sandbox::remote::RemoteEffectKey,
-        launch: &siphon_sandbox::remote::ManagedLaunch,
+        key: octoii_sandbox::remote::RemoteEffectKey,
+        launch: &octoii_sandbox::remote::ManagedLaunch,
     ) -> Bytes {
-        use siphon_sandbox::remote::managed_action_digest;
+        use octoii_sandbox::remote::managed_action_digest;
         use siphon_store::SignedApproval;
 
         let mut approval = SignedApproval {
@@ -831,15 +831,15 @@ mod tests {
     }
 
     async fn wait_for_exit(
-        client: &mut impl siphon_sandbox::remote::ManagedExecutor,
-        key: siphon_sandbox::remote::RemoteEffectKey,
-    ) -> siphon_sandbox::remote::ManagedStatus {
+        client: &mut impl octoii_sandbox::remote::ManagedExecutor,
+        key: octoii_sandbox::remote::RemoteEffectKey,
+    ) -> octoii_sandbox::remote::ManagedStatus {
         timeout(Duration::from_secs(5), async {
             loop {
                 let status = client.poll(key).await.unwrap();
                 if !matches!(
                     status.state,
-                    siphon_sandbox::remote::ManagedState::Running(_)
+                    octoii_sandbox::remote::ManagedState::Running(_)
                 ) {
                     return status;
                 }
@@ -852,7 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_pipes_push_before_exit_and_restore_independent_offsets() {
-        use siphon_sandbox::remote::{
+        use octoii_sandbox::remote::{
             ManagedExecError, ManagedExecutor, ManagedLaunch, ManagedState, OutputStream,
         };
 
@@ -963,7 +963,7 @@ mod tests {
 
     #[tokio::test]
     async fn relocation_fences_the_old_stream_and_preserves_receipt_ownership_across_restart() {
-        use siphon_sandbox::remote::{ManagedExecutor, ManagedLaunch};
+        use octoii_sandbox::remote::{ManagedExecutor, ManagedLaunch};
 
         let mut fixture = Fixture::new().await;
         let previous = fixture.root.clone();
@@ -1017,7 +1017,7 @@ mod tests {
         let mut moved = fixture.executor().await.managed().await.unwrap();
         assert_eq!(moved.attach(first).await.unwrap(), receipt);
         let stdout = moved
-            .read_output(first, siphon_sandbox::remote::OutputStream::Stdout, 0, 16)
+            .read_output(first, octoii_sandbox::remote::OutputStream::Stdout, 0, 16)
             .await
             .unwrap();
         assert!(stdout.eof);
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_pty_binds_size_and_reaps_only_the_recorded_identity() {
-        use siphon_sandbox::remote::{
+        use octoii_sandbox::remote::{
             ManagedExecError, ManagedExecutor, ManagedLaunch, ManagedState, OutputStream,
         };
 
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_reconciles_a_running_pty_with_its_recorded_identity_and_cursor() {
-        use siphon_sandbox::remote::{ManagedExecutor, ManagedLaunch, ManagedState, OutputStream};
+        use octoii_sandbox::remote::{ManagedExecutor, ManagedLaunch, ManagedState, OutputStream};
 
         let mut fixture = Fixture::new().await;
         let executor = fixture.executor().await;

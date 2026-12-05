@@ -30,6 +30,7 @@ mod spi;
 mod storage_gc;
 mod sync;
 mod threads;
+mod tool_storage;
 pub mod workspace;
 mod workspace_change;
 mod workspace_registration;
@@ -44,7 +45,7 @@ pub use spi::{ProcessSupervisor, RuntimeObserver};
 pub mod hosting {
     //! Local execution controls for the headless host.
     pub use crate::approval::ResidentApproval;
-    pub use crate::node::{Node, ScheduleChanges, ThreadInspection, ThreadWork};
+    pub use crate::node::{NearTimer, Node, ScheduleChanges, ThreadInspection, ThreadWork};
     pub use crate::operations::{execute_op, execute_resident_op, execute_resident_vault};
 }
 pub use hub::HubClient;
@@ -82,7 +83,7 @@ pub enum Error {
     #[error("the device is not authorized by the current scope roster")]
     DeviceNotAuthorized,
     #[error(transparent)]
-    Sandbox(#[from] siphon_sandbox::SandboxError),
+    Sandbox(#[from] octoii_sandbox::SandboxError),
     #[error(transparent)]
     Agent(#[from] octoii_core::agent::AgentError),
     #[error(transparent)]

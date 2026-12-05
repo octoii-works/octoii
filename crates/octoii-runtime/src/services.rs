@@ -5,11 +5,11 @@ use octoii_ext_std::{
     ToolServices,
     mcp::{HttpMcpClient, McpClient, StdioMcpClient},
 };
+use octoii_sandbox::Executor;
 use reqwest::{
     Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
-use siphon_sandbox::Executor;
 
 use crate::{Error, LocalProfile, Result};
 

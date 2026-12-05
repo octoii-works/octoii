@@ -9,14 +9,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::FutureExt as _;
-use octoii_tunnel::{FrameError, FramedStream, PeerAddr, RecvStream, SendStream, Session, Tunnel};
-use siphon_sandbox::remote::{
+use octoii_sandbox::remote::{
     MAX_OUTPUT_CREDIT, MAX_REMOTE_FRAME_LEN, ManagedLaunch, ProcessOutput, RemoteError,
     RemoteExecClient, RemoteExecTransport,
 };
+use octoii_tunnel::{FrameError, FramedStream, PeerAddr, RecvStream, SendStream, Session, Tunnel};
 
 mod wire;
-use siphon_sandbox::{
+use octoii_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, ProcessExit, ProcessIdentity, PtyControl,
     PtyProcess, PtyReader, PtySize, Result, SandboxError,
 };

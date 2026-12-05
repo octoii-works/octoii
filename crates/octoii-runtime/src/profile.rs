@@ -32,7 +32,8 @@ use octoii_core::{
 };
 use rand::{RngCore, rngs::OsRng};
 use serde::{Serialize, de::DeserializeOwned};
-use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeSnapshot};
+use siphon::TargetProfile;
+use siphon_db::{GcsParams, KeyRange, NodeCache, Scope, ScopeConfig, ScopeSnapshot};
 use siphon_store::{
     DeviceId, DeviceRoster, Durability, HlcTimestamp, KeyEnvelope, PackStore, PersonalMembership,
     RefStore, ScopeId,
@@ -46,13 +47,21 @@ use crate::{Error, Result, remote::TunnelState};
 use crate::membership::{Membership, create_identity};
 use octoii_client::{
     NewThread,
-    profile::{
-        DeviceGrant, DeviceRequest, Identity, ScopeAuthority, ScopeVerifier, native_target_profile,
-    },
+    profile::{DeviceGrant, DeviceRequest, Identity, ScopeAuthority, ScopeVerifier},
 };
 
 pub type LocalScope =
     Scope<Arc<PackStore>, Arc<PackStore>, ScopeVerifier, PersonalMembership, TokioWorkPool>;
+
+pub(crate) const fn native_target_profile() -> TargetProfile {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        TargetProfile::Mobile
+    } else if cfg!(target_os = "linux") {
+        TargetProfile::CloudNode
+    } else {
+        TargetProfile::Desktop
+    }
+}
 
 /// Host credentials for enrolling one Proc volume through the native SDK.
 pub struct ProcVolumeCredentials {
@@ -258,6 +267,13 @@ impl LocalProfile {
     }
 
     /// Open the Agent-OS volumes using this profile's authority and a dedicated pack.
+    pub fn tool_storage(&self, id: ScopeId) -> Result<Rc<dyn octoii_ext_std::ToolStorage>> {
+        Ok(Rc::new(crate::tool_storage::ToolScope {
+            scope: Rc::new(self.scope(id)?),
+            load: None,
+        }))
+    }
+
     pub fn proc_native_enrollment(
         &self,
         directory: &Path,
@@ -1256,8 +1272,9 @@ fn open_scope(
     authority: ScopeAuthority,
     cache: Arc<NodeCache>,
 ) -> Result<LocalScope> {
+    let config = native_target_profile().scope_config(ScopeConfig::new(authority.roster.scope_id));
     Ok(Scope::new(
-        authority.into_reader(store.clone(), store.clone(), cache)?,
+        authority.into_reader(store.clone(), store.clone(), cache, config)?,
         identity.signer.clone(),
         TokioWorkPool::default(),
     ))
@@ -1651,7 +1668,7 @@ mod tests {
                 ArtifactEntry {
                     media_type: "text/plain".into(),
                     size: 7,
-                    blob,
+                    blob: blob.0,
                 },
             )]
             .into(),

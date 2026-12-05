@@ -11,14 +11,14 @@ use octoii_core::{
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
 };
+use octoii_sandbox::Executor;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_sandbox::Executor;
 
 use crate::{Error, Result, args};
 use crate::{
     effect_resource_id, present_view,
-    storage::{Storage, StorageSnapshot},
+    storage::{ToolReadView, ToolStorage},
     tool_schema::{array, integer, native, object, tagged, text, variants},
     with_result,
     workspace::ConfinedWorkspace,
@@ -37,7 +37,7 @@ pub(crate) enum ViewOperation {
 pub(crate) struct ViewTool<E> {
     pub(crate) operation: ViewOperation,
     pub(crate) workspace: Rc<ConfinedWorkspace<E>>,
-    pub(crate) storage: Rc<dyn Storage>,
+    pub(crate) storage: Rc<dyn ToolStorage>,
 }
 
 impl<E: Executor> Tool for ViewTool<E> {
@@ -188,7 +188,7 @@ impl<E: Executor> ViewTool<E> {
         }
     }
 }
-async fn find_view(storage: &dyn StorageSnapshot, id: &str) -> Result<DurableView> {
+async fn find_view(storage: &dyn ToolReadView, id: &str) -> Result<DurableView> {
     storage
         .record(&view_key(id))
         .await?

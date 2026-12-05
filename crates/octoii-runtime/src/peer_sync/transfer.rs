@@ -1,6 +1,7 @@
 //! Drive the Siphon sync engine against the profile's verified scope reader.
 
-use octoii_client::profile::{ScopeAuthority, ScopeVerifier, native_target_profile};
+use crate::profile::native_target_profile;
+use octoii_client::profile::{ScopeAuthority, ScopeVerifier};
 use octoii_core::{
     catalog::catalog_policies,
     memory::{memory_policies, memory_scope_id},

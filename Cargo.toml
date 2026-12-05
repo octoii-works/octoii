@@ -4,6 +4,7 @@ members = [
     "crates/siphon-sdk",
     "crates/octoii-script",
     "crates/octoii-shell",
+    "crates/octoii-sandbox",
     "crates/octoii-core",
     "crates/octoii-storage",
     "crates/octoii-ext-std",
@@ -28,7 +29,6 @@ siphon = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb
 siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false, features = ["client-crypto"] }
 siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
 siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-sandbox = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false, features = ["remote"] }
 siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false, features = ["pack"] }
 siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
 siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
@@ -61,6 +61,7 @@ octara-modules = { version = "0.4.0", default-features = false }
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
 octoii-shell = { path = "crates/octoii-shell" }
+octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
 octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-storage = { path = "crates/octoii-storage" }

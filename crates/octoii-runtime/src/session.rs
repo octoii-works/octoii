@@ -814,7 +814,11 @@ mod tests {
         let checkpoint: ScriptCheckpoint =
             decode(reader.get(&snapshot, &key).await.unwrap().unwrap().as_ref()).unwrap();
         let source = BlobStore::new(reader.chunks(), snapshot.crypto())
-            .read_range(&checkpoint.source, 0, code.len())
+            .read_range(
+                &siphon_db::BlobCap(checkpoint.source.clone()),
+                0,
+                code.len(),
+            )
             .await
             .unwrap();
         assert_eq!(source, code);

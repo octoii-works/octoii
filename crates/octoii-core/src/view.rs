@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
+use octoii_e2ee::ChunkCap;
 use serde::{Deserialize, Serialize};
-use siphon_db::BlobCap;
 
 use crate::schema::{ArtifactId, ThreadId, ViewId};
 
@@ -265,7 +265,7 @@ pub struct ArtifactEntry {
     pub media_type: String,
     pub size: u64,
     #[serde(with = "blob_cap")]
-    pub blob: BlobCap,
+    pub blob: ChunkCap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,7 +308,7 @@ pub enum ViewEvidence {
     },
     Snapshot {
         #[serde(with = "blob_cap")]
-        blob: BlobCap,
+        blob: ChunkCap,
         media_type: String,
     },
 }
@@ -332,18 +332,18 @@ pub struct ActiveViewContext {
 }
 
 pub mod blob_cap {
+    use octoii_e2ee::ChunkCap;
     use serde::{Deserialize, Deserializer, Serializer};
-    use siphon_db::BlobCap;
 
-    pub fn serialize<S: Serializer>(cap: &BlobCap, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(cap: &ChunkCap, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&hex::encode(cap.encode()))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BlobCap, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ChunkCap, D::Error> {
         let value = String::deserialize(deserializer)?;
         let mut bytes = [0; 64];
         hex::decode_to_slice(&value, &mut bytes).map_err(serde::de::Error::custom)?;
-        BlobCap::decode(&bytes).map_err(serde::de::Error::custom)
+        ChunkCap::decode(&bytes).map_err(serde::de::Error::custom)
     }
 }
 

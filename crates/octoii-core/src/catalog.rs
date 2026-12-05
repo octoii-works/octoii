@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use octoii_ai::vocabulary::ReasoningEffort;
+use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use siphon_db::{MergePolicies, MergePolicy};
-use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
 use crate::{
     advisory::ADVISORIES,

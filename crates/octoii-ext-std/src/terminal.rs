@@ -12,8 +12,8 @@ use octoii_core::{
     extension::{LocalFuture, Tool},
     permissions::Effect,
 };
+use octoii_sandbox::{Executor, PtySize};
 use serde_json::{Value, json};
-use siphon_sandbox::{Executor, PtySize};
 
 use crate::tool_schema::{action, integer, native, text, variants};
 use crate::{

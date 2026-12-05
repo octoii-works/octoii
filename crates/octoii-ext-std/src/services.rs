@@ -1,9 +1,7 @@
 use std::{num::NonZeroUsize, path::PathBuf, rc::Rc};
 
 use octoii_core::{extension::Registrar, stream::LiveEventBus};
-use siphon_db::{Scope, WorkPool};
-use siphon_sandbox::Executor;
-use siphon_store::{AuthVerifier, ChunkStore, RefStore, ScopeKeyResolver};
+use octoii_sandbox::Executor;
 
 use crate::{
     BaseExtension, MemoryHost, Result, SecretHost, ThreadHost, WorkspaceHost,
@@ -14,7 +12,7 @@ use crate::{
     question::QuestionTool,
     script::{ExecuteRegistration, ScriptResidency, ScriptStepping},
     shell::ShellTool,
-    storage::{BlobLoader, BlobStager, ScopeStorage, Storage},
+    storage::{BlobStager, ToolStorage},
     terminal::TerminalTool,
     view::{ViewOperation, ViewTool},
     web_fetch::WebFetchTool,
@@ -26,7 +24,7 @@ use crate::{
 /// retains only the capabilities it uses.
 pub struct ToolServices<E> {
     workspace: Workspace<E>,
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
     script_residency: Rc<ScriptResidency>,
@@ -41,21 +39,12 @@ pub struct ToolServices<E> {
 }
 
 impl<E> ToolServices<E> {
-    pub fn new<C, R, A, K, W>(
+    pub fn new(
         executor: E,
         workspace_root: Option<PathBuf>,
-        scope: Rc<Scope<C, R, A, K, W>>,
+        storage: Rc<dyn ToolStorage>,
         clock: Rc<dyn Fn() -> u64>,
-        load: Option<Rc<BlobLoader>>,
-    ) -> Self
-    where
-        C: ChunkStore + 'static,
-        R: RefStore + 'static,
-        A: AuthVerifier + 'static,
-        K: ScopeKeyResolver + 'static,
-        W: WorkPool + 'static,
-    {
-        let storage: Rc<dyn Storage> = Rc::new(ScopeStorage { scope, load });
+    ) -> Self {
         Self {
             workspace: Workspace {
                 confined: Rc::new(ConfinedWorkspace {

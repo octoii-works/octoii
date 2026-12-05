@@ -1,0 +1,208 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::mem::{MaybeUninit, size_of};
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::Duration;
+
+use crate::{ProcessIdentity, Result, SandboxError};
+
+use super::super::PlatformSandbox;
+use super::{ProcessSnapshot, check, observe_exit, owned_file};
+
+pub(super) enum Isolation {
+    None,
+    Seatbelt,
+}
+
+impl Isolation {
+    pub(super) fn apply(&self) -> io::Result<()> {
+        if let Self::Seatbelt = self {
+            mark_close_on_exec()?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    program: PathBuf,
+    env: &BTreeMap<String, String>,
+    sandbox: &PlatformSandbox,
+) -> Result<(Command, Isolation)> {
+    match sandbox {
+        PlatformSandbox::None => Ok((Command::new(program), Isolation::None)),
+        PlatformSandbox::Seatbelt { profile } => {
+            if profile.trim().is_empty() {
+                return Err(SandboxError::Invalid("Seatbelt profile must be nonempty"));
+            }
+            // The helper must load trusted code before applying Seatbelt,
+            // including on hosts where SIP has been disabled.
+            if env.keys().any(|key| {
+                key.starts_with("DYLD_") || key.starts_with("LD_") || key.starts_with("__XPC_DYLD_")
+            }) {
+                return Err(SandboxError::Invalid(
+                    "loader environment variables cannot be set for the Seatbelt launcher",
+                ));
+            }
+            const LAUNCHER: &str = "/usr/bin/sandbox-exec";
+            match std::fs::metadata(LAUNCHER) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(SandboxError::Unsupported("macOS Seatbelt launcher")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(SandboxError::Unsupported("macOS Seatbelt launcher"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            // sandbox-exec applies the profile before replacing itself with
+            // the command. A profile failure exits without running it.
+            let mut command = Command::new(LAUNCHER);
+            command.args(["-p", profile, "--"]).arg(program);
+            Ok((command, Isolation::Seatbelt))
+        }
+        PlatformSandbox::Linux { .. } => Err(SandboxError::Unsupported("Linux sandbox on macOS")),
+    }
+}
+
+fn mark_close_on_exec() -> io::Result<()> {
+    // XNU's size query returns the descriptor-table capacity plus headroom.
+    // Query in the forked child so concurrent opens in the parent are excluded.
+    // SAFETY: this is a size-only proc_info request with no output pointer.
+    let bytes =
+        unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in (libc::STDERR_FILENO + 1)..bytes / size_of::<libc::proc_fdinfo>() as i32 {
+        // SAFETY: fcntl sets a flag on an existing descriptor or fails with
+        // EBADF for a vacant slot. CLOEXEC preserves std's exec error pipe.
+        if let Err(error) = check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })
+            && error.raw_os_error() != Some(libc::EBADF)
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn open_pty_slave(master: RawFd) -> io::Result<File> {
+    // Darwin sys/ttycom.h: _IOR('t', 83, char[128]), equivalent to
+    // ptsname with a caller-owned buffer.
+    const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: the buffer is the size required by the ioctl.
+    check(unsafe { libc::ioctl(master, TIOCPTYGNAME, name.as_mut_ptr()) })?;
+    if !name.contains(&0) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    // SAFETY: name has a NUL terminator in the caller-owned buffer.
+    owned_file(unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    })
+}
+
+pub(super) fn release_pty_exit(master: &File, pid: libc::pid_t) -> Result<()> {
+    // XNU drains the controlling terminal during session-leader exit, even on
+    // SIGKILL. Discard output until exit is observable because a signaled writer
+    // can still enqueue more bytes before the kernel stops it.
+    while !observe_exit(pid, libc::WNOHANG)? {
+        // SAFETY: the master remains open and the selector discards outbound data.
+        if let Err(error) = check(unsafe { libc::tcflush(master.as_raw_fd(), libc::TCOFLUSH) })
+            && error.kind() != io::ErrorKind::Interrupted
+        {
+            // The slave may have finished closing since waitid probed the child.
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTTY | libc::EIO | libc::ENXIO)
+            ) {
+                break;
+            }
+            return Err(error.into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot(pid: libc::pid_t) -> Result<ProcessSnapshot> {
+    let info = bsd_info(pid)?;
+    let start_time = info
+        .pbi_start_tvsec
+        .checked_mul(1_000_000)
+        .and_then(|sec| sec.checked_add(info.pbi_start_tvusec))
+        .ok_or(SandboxError::Overflow)?;
+    Ok(ProcessSnapshot {
+        identity: ProcessIdentity {
+            pid: info.pbi_pid,
+            start_time,
+        },
+        parent: info.pbi_ppid as libc::pid_t,
+        group: info.pbi_pgid as libc::pid_t,
+    })
+}
+
+fn bsd_info(pid: libc::pid_t) -> Result<libc::proc_bsdinfo> {
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer has the full size for PROC_PIDTBSDINFO. Its
+    // argument also requests unreaped processes.
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if bytes == size {
+        // SAFETY: the kernel wrote the full structure.
+        return Ok(unsafe { info.assume_init() });
+    }
+    if bytes != 0 {
+        return Err(SandboxError::Unsupported(
+            "unexpected macOS process info size",
+        ));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Err(SandboxError::ProcessChanged);
+    }
+    Err(error.into())
+}
+
+pub(super) fn group_has_exited(group: libc::pid_t) -> bool {
+    // PROC_PGRP_ONLY in Darwin sys/proc_info.h.
+    const PROC_PGRP_ONLY: u32 = 2;
+    const SZOMB: u32 = 5;
+    // SAFETY: a null output queries the required size in bytes.
+    let space = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group as u32, ptr::null_mut(), 0) };
+    if space <= 0 {
+        return false;
+    }
+    let mut pids = vec![0; (space as usize).div_ceil(size_of::<libc::pid_t>())];
+    // SAFETY: pids has the requested capacity and stays live through the call.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            group as u32,
+            pids.as_mut_ptr().cast(),
+            space,
+        )
+    };
+    if bytes <= 0 || bytes >= space {
+        return false;
+    }
+    pids.truncate(bytes as usize / size_of::<libc::pid_t>());
+    pids.into_iter().all(|pid| match bsd_info(pid) {
+        Ok(info) => info.pbi_pgid != group as u32 || info.pbi_status == SZOMB,
+        Err(SandboxError::ProcessChanged) => true,
+        Err(_) => false,
+    })
+}

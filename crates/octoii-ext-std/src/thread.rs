@@ -14,15 +14,15 @@ use octoii_core::{
     schema::{Audience, artifact_key},
     view::ArtifactManifest,
 };
+use octoii_e2ee::ScopeId;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_store::ScopeId;
 
 use crate::{
     Error, HandoffProfile, Result, args,
     delegate::{handoff_profile_schema, handoff_schema},
     effect_resource_id,
-    storage::Storage,
+    storage::ToolStorage,
     tool_schema::{array, integer, native, object, tagged, text, variants},
     with_result,
 };
@@ -233,7 +233,7 @@ enum Operation {
 
 struct ThreadTool {
     operation: Operation,
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     host: Option<Rc<dyn ThreadHost>>,
 }
 
@@ -794,7 +794,7 @@ pub(crate) fn signal_thread(output: &mut ToolEffectOutput, target: ScopeId, text
 
 pub(crate) fn register(
     registrar: &mut Registrar,
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     host: Option<Rc<dyn ThreadHost>>,
 ) -> std::result::Result<(), String> {
     let mut operations = vec![Operation::Read, Operation::SubmitOutput];

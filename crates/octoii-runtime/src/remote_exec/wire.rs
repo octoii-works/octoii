@@ -3,11 +3,11 @@ use std::{collections::BTreeMap, ffi::OsString, io, path::PathBuf};
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use octoii_core::permissions::Mode;
-use serde::{Deserialize, Serialize};
-use siphon_sandbox::{
+use octoii_sandbox::{
     CommandSpec, GrepMatch, ProcessExit, ProcessIdentity, PtySize, Result, SandboxError,
     remote::{MAX_REMOTE_FRAME_LEN, RemoteError},
 };
+use serde::{Deserialize, Serialize};
 use siphon_store::{DeviceId, ScopeId};
 
 pub const MAX_PTY_DATA: usize = 64 * 1024;

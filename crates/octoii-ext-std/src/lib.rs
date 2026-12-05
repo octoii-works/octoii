@@ -36,7 +36,7 @@ pub use process::{
 pub use script::{ScriptResidency, ScriptStepping};
 pub use secret::{IssuedSecretRef, SecretConsumer, SecretGrantSource, SecretHost};
 pub use services::ToolServices;
-pub use storage::{BlobLoader, BlobStager};
+pub use storage::{BlobStager, ToolReadView, ToolStorage};
 pub use thread::{ChildDispatch, ChildKind, ThreadHost, ThreadWait};
 pub use workspace_tools::{WorkspaceHost, WorkspacePatch, WorkspaceRequest, WorktreeAction};
 
@@ -65,9 +65,7 @@ pub enum Error {
     #[error("{0}")]
     External(String),
     #[error(transparent)]
-    Sandbox(#[from] siphon_sandbox::SandboxError),
-    #[error(transparent)]
-    Store(#[from] siphon_db::DbError),
+    Sandbox(#[from] octoii_sandbox::SandboxError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
@@ -146,10 +144,15 @@ fn present_view(
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
-    use std::{rc::Rc, sync::Arc};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+    };
+
+    use bytes::Bytes;
 
     use crate::mcp::McpClient;
-    use ed25519_dalek::SigningKey;
     use octoii_core::llm::ToolCall;
     use octoii_core::routing::DeviceSelector;
     use octoii_core::schema::{artifact_key, encode, event_key};
@@ -163,42 +166,102 @@ mod tests {
         permissions::{Effect, Mode, ToolAccess},
         schema::Audience,
     };
-    use siphon_db::{BlobStore, InlineWorkPool, Scope, ScopeConfig};
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
-    use siphon_store::{
-        CipherSuite, Codec, DeviceId, Durability, EncryptedChunkAccess, HlcTimestamp, MemStore,
-        Padding, Permission, ScopeId, ScopeKey, StaticMembership,
-    };
+    use octoii_e2ee::{ChunkCap, ChunkId, ScopeId};
+    use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+    use octoii_storage::{BlobRef, StagedBlob, VolumeId};
 
-    type TestScope =
-        Scope<Arc<MemStore>, Arc<MemStore>, Arc<StaticMembership>, Arc<StaticMembership>>;
+    const TEST_SCOPE: ScopeId = ScopeId([18; 16]);
 
-    fn test_scope() -> Rc<TestScope> {
-        let scope_id = ScopeId([18; 16]);
-        let signer = SigningKey::from_bytes(&[12; 32]);
-        let writer = DeviceId(signer.verifying_key().to_bytes());
-        let mut member = StaticMembership::new();
-        member.set_permissions(scope_id, writer, [Permission::Read, Permission::Write]);
-        member.insert_scope_key(scope_id, 0, ScopeKey([42; 32]));
-        let member = Arc::new(member);
-        let store = Arc::new(MemStore::new());
-        Rc::new(Scope::new(
-            siphon_db::ScopeReader::new(
-                EncryptedChunkAccess::new(
-                    Arc::clone(&store),
-                    Arc::clone(&member),
-                    CipherSuite::XChaCha20Poly1305,
-                    Codec::None,
-                    Padding::None,
-                ),
-                store,
-                member,
-                ScopeConfig::new(scope_id),
-                std::sync::Arc::new(siphon_db::NodeCache::default()),
-            ),
-            signer,
-            InlineWorkPool,
-        ))
+    #[derive(Default)]
+    struct TestScope {
+        rows: RefCell<BTreeMap<Bytes, Bytes>>,
+        blobs: RefCell<HashMap<ChunkId, Bytes>>,
+    }
+
+    impl TestScope {
+        fn publish(&self, rows: impl IntoIterator<Item = (Bytes, Bytes)>) {
+            self.rows.borrow_mut().extend(rows);
+        }
+
+        fn read_blob(&self, cap: &ChunkCap, offset: u64, limit: usize) -> Bytes {
+            let blobs = self.blobs.borrow();
+            let bytes = &blobs[&cap.id];
+            let from = usize::try_from(offset).unwrap().min(bytes.len());
+            bytes.slice(from..bytes.len().min(from.saturating_add(limit)))
+        }
+    }
+
+    struct TestSnapshot<'a> {
+        scope: &'a TestScope,
+        rows: BTreeMap<Bytes, Bytes>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ToolStorage for TestScope {
+        fn scope_id(&self) -> ScopeId {
+            TEST_SCOPE
+        }
+
+        async fn snapshot(&self) -> Result<Box<dyn ToolReadView + '_>> {
+            Ok(Box::new(TestSnapshot {
+                scope: self,
+                rows: self.rows.borrow().clone(),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl ToolReadView for TestSnapshot<'_> {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            Ok(self.rows.get(key).cloned())
+        }
+
+        async fn thread_event(&self, seq: u64) -> Result<Option<ThreadEvent>> {
+            Ok(self
+                .rows
+                .get(&event_key(seq))
+                .map(|value| octoii_core::schema::decode(value))
+                .transpose()?)
+        }
+
+        async fn timeline(&self, limit: usize) -> Result<Value> {
+            let mut events = self
+                .rows
+                .iter()
+                .rev()
+                .filter_map(|(key, value)| {
+                    let sequence: [u8; 8] = key
+                        .strip_prefix(octoii_core::schema::EVENTS)?
+                        .try_into()
+                        .ok()?;
+                    Some((u64::from_be_bytes(sequence), value))
+                })
+                .take(limit)
+                .map(|(seq, bytes)| {
+                    let event: ThreadEvent = octoii_core::schema::decode(bytes)?;
+                    Ok(json!({"seq": seq, "event": event}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            events.reverse();
+            Ok(Value::Array(events))
+        }
+
+        async fn stage_blob(&self, bytes: &[u8]) -> Result<StagedBlob> {
+            let id = *blake3::hash(bytes).as_bytes();
+            self.scope
+                .blobs
+                .borrow_mut()
+                .insert(ChunkId(id), Bytes::copy_from_slice(bytes));
+            Ok(StagedBlob::from_pin(
+                VolumeId(TEST_SCOPE.0),
+                BlobRef::new(id, [0; 32], 0, bytes.len() as u64),
+                (),
+            ))
+        }
+
+        async fn load_blob(&self, cap: &ChunkCap, offset: u64, limit: usize) -> Result<Bytes> {
+            Ok(self.scope.read_blob(cap, offset, limit))
+        }
     }
 
     fn test_services(
@@ -212,7 +275,6 @@ mod tests {
             Some(root),
             scope,
             Rc::new(|| 1_000),
-            None,
         )
     }
 
@@ -278,7 +340,7 @@ mod tests {
     async fn artifact_bytes_survive_source_removal_and_scope_publication() {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         let binary = [0x50, 0x4b, 0, 0x80, 0xff];
@@ -308,21 +370,7 @@ mod tests {
                 .values()
                 .all(|file| staged.contains(&file.blob))
         );
-        let mut tx = scope.begin().await.unwrap();
-        tx.put(artifact_key(&manifest.id), encode(manifest).unwrap())
-            .unwrap();
-        scope
-            .commit(
-                tx,
-                HlcTimestamp {
-                    physical_ms: 1_000,
-                    logical: 0,
-                    node_id: 0,
-                },
-                Durability::FullSync,
-            )
-            .await
-            .unwrap();
+        scope.publish([(artifact_key(&manifest.id), encode(manifest).unwrap())]);
         tools.blobs.release_published_blobs();
         assert!(tools.blobs.staged_blobs().is_empty());
         std::fs::remove_file(&source).unwrap();
@@ -349,7 +397,7 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use octoii_core::view::ArtifactManifest;
 
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         let invoke = |name, arguments| in_script(test_input(Audience::Working, name, arguments));
@@ -367,28 +415,10 @@ mod tests {
         let [ArtifactMutation::Put(initial)] = created.artifacts.as_slice() else {
             panic!("create output: {}", created.result);
         };
-        let publish = |manifest: &ArtifactManifest, time_ms| {
-            let scope = scope.clone();
-            let key = artifact_key(&manifest.id);
-            let value = encode(manifest).unwrap();
-            async move {
-                let mut tx = scope.begin().await.unwrap();
-                tx.put(key, value).unwrap();
-                scope
-                    .commit(
-                        tx,
-                        HlcTimestamp {
-                            physical_ms: time_ms,
-                            logical: 0,
-                            node_id: 0,
-                        },
-                        Durability::FullSync,
-                    )
-                    .await
-                    .unwrap();
-            }
+        let publish = |manifest: &ArtifactManifest| {
+            scope.publish([(artifact_key(&manifest.id), encode(manifest).unwrap())]);
         };
-        publish(initial, 1_000).await;
+        publish(initial);
         tools.blobs.release_published_blobs();
 
         let edit = json!({"id":initial.id,"expected_rev":1,"edits":[{"path":"notes.txt","operation":{"kind":"replace","old":"prior","new":"current"}}]});
@@ -418,7 +448,7 @@ mod tests {
             tools.blobs.staged_blobs(),
             [next.files["notes.txt"].blob.clone()]
         );
-        publish(next, 1_001).await;
+        publish(next);
 
         let conflict = tools
             .run(DispatchId([12; 16]), invoke("artifact.update", edit))
@@ -438,17 +468,13 @@ mod tests {
                 .unwrap(),
             b"current"
         );
-        let snapshot = scope.reader().snapshot().await.unwrap();
-        let previous = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(&initial.files["notes.txt"].blob, 0, 5)
-            .await
-            .unwrap();
+        let previous = scope.read_blob(&initial.files["notes.txt"].blob, 0, 5);
         assert_eq!(previous.as_ref(), b"prior");
     }
 
     #[tokio::test]
     async fn script_yields_before_io_and_enforces_audience() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         let code = json!({"code":"await tools.fs.write({path:'created.txt',content:'example'}); return 7;"});
@@ -537,8 +563,7 @@ mod tests {
         time_ms: i64,
         result: ToolEffectOutput,
     ) {
-        let mut tx = scope.begin().await.unwrap();
-        tx.put(
+        let event = (
             event_key(result_seq),
             encode(&ThreadEvent::ScriptToolResult {
                 outer_call_id: "call".into(),
@@ -547,10 +572,9 @@ mod tests {
                 is_error: result.is_error,
             })
             .unwrap(),
-        )
-        .unwrap();
+        );
         let batch_seq = result_seq + 1_000;
-        tx.put(
+        let batch = (
             event_key(batch_seq),
             encode(&ThreadEvent::ScriptSettlementBatch {
                 outer_call_id: "call".into(),
@@ -565,29 +589,19 @@ mod tests {
                 },
             })
             .unwrap(),
-        )
-        .unwrap();
+        );
         checkpoint.history.batches += 1;
         checkpoint.history.latest = Some(batch_seq);
-        tx.put(script_key("call"), encode(checkpoint).unwrap())
-            .unwrap();
-        scope
-            .commit(
-                tx,
-                HlcTimestamp {
-                    physical_ms: time_ms as u64,
-                    logical: 0,
-                    node_id: 0,
-                },
-                Durability::FullSync,
-            )
-            .await
-            .unwrap();
+        scope.publish([
+            event,
+            batch,
+            (script_key("call"), encode(checkpoint).unwrap()),
+        ]);
     }
 
     #[tokio::test]
     async fn execute_discovers_host_tools_and_replays_interleaved_await_from_blobs() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let services = test_services(&temp, scope.clone());
         let calls = Rc::new(std::cell::Cell::new(0));
@@ -707,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_rejects_oversized_call_batches_without_staging_blobs() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope));
         for (code, expected) in [
@@ -763,7 +777,7 @@ mod tests {
             async fn close(&self) {}
         }
 
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let mut services =
             test_services(&temp, scope.clone()).with_mcp("format".into(), Rc::new(Server));
@@ -782,22 +796,18 @@ mod tests {
         };
         assert_eq!(calls[0].function, "format.display-name");
         assert_eq!(calls[0].arguments["name"], "format.display-name");
-        let snapshot = scope.reader().snapshot().await.unwrap();
-        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(
-                &yielded.checkpoint.as_ref().unwrap().catalog,
-                0,
-                8 * 1024 * 1024,
-            )
-            .await
-            .unwrap();
+        let bytes = scope.read_blob(
+            &yielded.checkpoint.as_ref().unwrap().catalog,
+            0,
+            8 * 1024 * 1024,
+        );
         let catalog: Vec<ToolDeclaration> = serde_json::from_slice(&bytes).unwrap();
         assert!(!catalog.iter().any(|tool| tool.name == "format.unlisted"));
     }
 
     #[test]
     fn explorer_cannot_use_mutations_or_alternate_invocation_paths() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope));
         for invocation in [Invocation::Direct, Invocation::Script] {
@@ -861,7 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_codemode_only_discovers_platform_tools() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope));
         let code = json!({"code":"return [typeof tools.fs, search('fs.'), typeof tools.thread.read, search('thread.read')[0].name];"});
@@ -877,7 +887,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_tool_results_are_durable_resources_instead_of_oversized_inline_values() {
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let tools = RegisteredTools::new(&test_services(&temp, scope.clone()));
         std::fs::write(temp.path().join("large.txt"), "x".repeat(100_000)).unwrap();
@@ -894,11 +904,7 @@ mod tests {
             panic!("expected one result artifact");
         };
         let file = &manifest.files["output.json"];
-        let snapshot = scope.reader().snapshot().await.unwrap();
-        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(&file.blob, 0, file.size as usize)
-            .await
-            .unwrap();
+        let bytes = scope.read_blob(&file.blob, 0, file.size as usize);
         let result: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["text"].as_str().unwrap().len(), 100_000);
         assert_eq!(tools.blobs.staged_blobs().len(), 1);
@@ -925,7 +931,7 @@ mod tests {
 
             async fn close(&self) {}
         }
-        let scope = test_scope();
+        let scope = Rc::new(TestScope::default());
         let temp = tempfile::tempdir().unwrap();
         let mut services =
             test_services(&temp, scope.clone()).with_mcp("catalog".into(), Rc::new(CatalogServer));
@@ -950,15 +956,11 @@ mod tests {
             panic!("expected script call")
         };
         assert_eq!(calls[0].function, "catalog.tool9");
-        let snapshot = scope.reader().snapshot().await.unwrap();
-        let bytes = BlobStore::new(scope.reader().chunks(), snapshot.crypto())
-            .read_range(
-                &yielded.checkpoint.as_ref().unwrap().catalog,
-                0,
-                8 * 1024 * 1024,
-            )
-            .await
-            .unwrap();
+        let bytes = scope.read_blob(
+            &yielded.checkpoint.as_ref().unwrap().catalog,
+            0,
+            8 * 1024 * 1024,
+        );
         assert!(bytes.len() > 100 * 1024);
     }
 }

@@ -15,9 +15,8 @@ use octoii_core::{
     permissions::Writes,
     stream::{LiveEvent, LiveEventBus},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
-use siphon_sandbox::{
+use octoii_e2ee::ScopeId;
+use octoii_sandbox::{
     CommandSpec, Executor, GrepMatch, ProcessIdentity, PtyProcess, PtySize,
     remote::{
         AuthenticatedExecSession, LocalManagedExecutor, ManagedExecConfig, ManagedExecError,
@@ -27,7 +26,8 @@ use siphon_sandbox::{
         StartAuthorization, VolatileExecJournal,
     },
 };
-use siphon_store::ScopeId;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -241,7 +241,7 @@ impl<E: Executor> Executor for LocalProcessExecutor<E> {
         &self,
         launch: ManagedLaunch,
         output: ProcessOutput,
-    ) -> siphon_sandbox::Result<Self::Process> {
+    ) -> octoii_sandbox::Result<Self::Process> {
         self.workspace
             .executor(self.writes.get())
             .map_err(std::io::Error::other)?
@@ -249,7 +249,7 @@ impl<E: Executor> Executor for LocalProcessExecutor<E> {
             .await
     }
 
-    async fn spawn_cmd(&self, command: CommandSpec) -> siphon_sandbox::Result<Self::Process> {
+    async fn spawn_cmd(&self, command: CommandSpec) -> octoii_sandbox::Result<Self::Process> {
         self.workspace.confined.executor.spawn_cmd(command).await
     }
 
@@ -257,7 +257,7 @@ impl<E: Executor> Executor for LocalProcessExecutor<E> {
         &self,
         command: CommandSpec,
         size: PtySize,
-    ) -> siphon_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
+    ) -> octoii_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
         self.workspace
             .confined
             .executor
@@ -265,11 +265,11 @@ impl<E: Executor> Executor for LocalProcessExecutor<E> {
             .await
     }
 
-    async fn read_file(&self, path: &Path) -> siphon_sandbox::Result<Bytes> {
+    async fn read_file(&self, path: &Path) -> octoii_sandbox::Result<Bytes> {
         self.workspace.confined.executor.read_file(path).await
     }
 
-    async fn write_file(&self, path: &Path, bytes: &[u8]) -> siphon_sandbox::Result<()> {
+    async fn write_file(&self, path: &Path, bytes: &[u8]) -> octoii_sandbox::Result<()> {
         self.workspace
             .confined
             .executor
@@ -277,11 +277,11 @@ impl<E: Executor> Executor for LocalProcessExecutor<E> {
             .await
     }
 
-    async fn glob(&self, root: &Path, pattern: &str) -> siphon_sandbox::Result<Vec<PathBuf>> {
+    async fn glob(&self, root: &Path, pattern: &str) -> octoii_sandbox::Result<Vec<PathBuf>> {
         self.workspace.confined.executor.glob(root, pattern).await
     }
 
-    async fn grep(&self, root: &Path, needle: &[u8]) -> siphon_sandbox::Result<Vec<GrepMatch>> {
+    async fn grep(&self, root: &Path, needle: &[u8]) -> octoii_sandbox::Result<Vec<GrepMatch>> {
         self.workspace.confined.executor.grep(root, needle).await
     }
 }
@@ -809,7 +809,7 @@ fn checked_size(size: PtySize) -> Result<PtySize> {
 mod tests {
     use super::*;
     use crate::workspace::ConfinedWorkspace;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+    use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
     use tempfile::TempDir;
     use tokio::time::{sleep, timeout};
 
@@ -916,7 +916,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(root.join("size")).unwrap(), "37 114\n");
             assert_eq!(std::fs::read_to_string(root.join("input")).unwrap(), "test input");
             processes.close_all().await.unwrap();
-            assert!(siphon_sandbox::reap_orphan(process).is_err());
+            assert!(octoii_sandbox::reap_orphan(process).is_err());
         }).await;
     }
 }

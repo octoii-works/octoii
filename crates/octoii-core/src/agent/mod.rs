@@ -13,11 +13,12 @@ mod watch;
 
 use std::collections::BTreeMap;
 
+use octoii_e2ee::{DeviceId, ScopeId};
 use siphon_db::DbError;
 use siphon_durable::{
     Clock, DurableError, DurableEvent, DurableHandler, DurableScope, HandlerError, TurnCx,
 };
-use siphon_store::{DeviceId, ScopeId, StoreError};
+use siphon_store::StoreError;
 use thiserror::Error;
 
 pub use approval::{

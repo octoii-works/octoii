@@ -4882,7 +4882,6 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
- "siphon",
  "siphon-db",
  "siphon-durable",
  "siphon-store",
@@ -4914,7 +4913,6 @@ dependencies = [
  "octoii-shell",
  "serde",
  "serde_json",
- "siphon",
  "siphon-db",
  "siphon-durable",
  "siphon-store",
@@ -4953,6 +4951,7 @@ dependencies = [
  "octoii-harness-core",
  "octoii-harness-plugin",
  "octoii-runtime",
+ "octoii-sandbox",
  "octoii-script",
  "octoii-storage",
  "octoii-term",
@@ -4963,12 +4962,10 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "siphon",
  "siphon-db",
  "siphon-durable",
  "siphon-hub",
  "siphon-node",
- "siphon-sandbox",
  "siphon-store",
  "subtle",
  "tempfile",
@@ -5101,7 +5098,6 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
- "ed25519-dalek 2.2.0",
  "ego-tree",
  "futures-util",
  "hex",
@@ -5109,14 +5105,14 @@ dependencies = [
  "lopdf",
  "mime_guess",
  "octoii-core",
+ "octoii-e2ee",
+ "octoii-sandbox",
  "octoii-script",
+ "octoii-storage",
  "reqwest 0.12.28",
  "scraper",
  "serde",
  "serde_json",
- "siphon-db",
- "siphon-sandbox",
- "siphon-store",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -5256,6 +5252,8 @@ dependencies = [
  "octoii-client",
  "octoii-core",
  "octoii-ext-std",
+ "octoii-sandbox",
+ "octoii-storage",
  "octoii-tunnel",
  "postcard",
  "rand 0.8.8",
@@ -5268,7 +5266,6 @@ dependencies = [
  "siphon-hub",
  "siphon-net",
  "siphon-node",
- "siphon-sandbox",
  "siphon-store",
  "siphon-sync",
  "siphon-tokio",
@@ -5279,6 +5276,22 @@ dependencies = [
  "tracing",
  "x25519-dalek 2.0.1",
  "zeroize",
+]
+
+[[package]]
+name = "octoii-sandbox"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "futures-executor",
+ "globset",
+ "libc",
+ "memchr",
+ "octoii-e2ee",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7256,15 +7269,10 @@ version = "0.0.1"
 source = "git+ssh://git@github.com/devxiyang/siphon.git?rev=c6a3e8ad6fb32ef643654006e251fe4708e381da#c6a3e8ad6fb32ef643654006e251fe4708e381da"
 dependencies = [
  "siphon-db",
- "siphon-durable",
- "siphon-hub",
  "siphon-kernel",
- "siphon-net",
  "siphon-node",
- "siphon-sandbox",
  "siphon-store",
  "siphon-sync",
- "siphon-tokio",
 ]
 
 [[package]]
@@ -7323,7 +7331,6 @@ source = "git+ssh://git@github.com/devxiyang/siphon.git?rev=c6a3e8ad6fb32ef64365
 dependencies = [
  "blake3",
  "bytes",
- "futures-util",
  "io-uring",
  "libc",
  "n0-watcher",
@@ -7348,20 +7355,6 @@ dependencies = [
  "siphon-kernel",
  "siphon-store",
  "siphon-sync",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "siphon-sandbox"
-version = "0.0.1"
-source = "git+ssh://git@github.com/devxiyang/siphon.git?rev=c6a3e8ad6fb32ef643654006e251fe4708e381da#c6a3e8ad6fb32ef643654006e251fe4708e381da"
-dependencies = [
- "blake3",
- "bytes",
- "globset",
- "libc",
- "memchr",
- "octoii-e2ee",
  "thiserror 2.0.21",
 ]
 
@@ -7434,11 +7427,8 @@ dependencies = [
  "octoii-tunnel",
  "siphon-db",
  "siphon-durable",
- "siphon-net",
  "siphon-node",
  "siphon-store",
- "siphon-sync",
- "smallvec",
  "thiserror 2.0.21",
  "tokio",
 ]

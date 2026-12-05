@@ -234,8 +234,8 @@ mod tests {
         agent::{MessagePart, UserMessage},
         llm::{LlmResponse, ToolCall, Usage},
     };
+    use octoii_e2ee::DeviceId;
     use serde_json::json;
-    use siphon_store::DeviceId;
     fn user() -> ThreadEvent {
         UserMessage {
             parts: vec![MessagePart::Content(crate::llm::InputContent::text("task"))],

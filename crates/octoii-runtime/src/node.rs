@@ -1,5 +1,6 @@
 //! Local node composition and execution capabilities supplied by the embedder.
 mod sessions;
+pub use sessions::NearTimer;
 
 use std::{
     cell::RefCell,
@@ -10,6 +11,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use crate::tool_storage::{BlobLoader, ToolScope};
 use octoii_ai::models::Models;
 use octoii_client::PeerTunnelConfig;
 use octoii_core::{
@@ -23,7 +25,7 @@ use octoii_core::{
     schema::ThreadMeta,
     stream::LiveEventBus,
 };
-use octoii_ext_std::{BlobLoader, ToolServices};
+use octoii_ext_std::ToolServices;
 use siphon::kernel::NoopMetrics;
 use siphon_node::{AlarmRecord, ScopeSlot};
 use siphon_store::{DeviceId, RefStore, RefWatch, ScopeId, WatchFilter};
@@ -257,7 +259,7 @@ impl Node {
     ) -> Result<()> {
         if let Some(hub) = &self.hub {
             self.profile
-                .upload_effect_blobs(scope, hub, vec![blob])
+                .upload_effect_blobs(scope, hub, vec![blob.0])
                 .await?;
         }
         Ok(())
@@ -352,9 +354,11 @@ impl Node {
         let tools = ToolServices::new(
             workspace.executor,
             workspace.directory,
-            Rc::clone(&thread.scope),
+            Rc::new(ToolScope {
+                scope: Rc::clone(&thread.scope),
+                load: Some(self.blob_loader(thread.scope.id())),
+            }),
             Rc::new(move || clock.now_ms()),
-            Some(self.blob_loader(thread.scope.id())),
         )
         .with_memory(Rc::new(crate::memory::ProfileMemory(Rc::clone(
             &self.profile,
@@ -630,9 +634,9 @@ pub(crate) mod tests {
         permissions::Mode,
         schema::decode,
     };
+    use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
     use serde_json::json;
     use siphon_db::BlobStore;
-    use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
 
     pub(crate) struct TestHost {
         pub(crate) sandbox: Sandbox,
@@ -968,8 +972,18 @@ pub(crate) mod tests {
             )
             .unwrap();
             let blobs = BlobStore::new(peer_scope.reader().chunks(), snapshot.crypto());
-            assert!(blobs.read_range(&checkpoint.source, 0, 1).await.is_err());
-            assert!(blobs.read_range(&checkpoint.catalog, 0, 1).await.is_err());
+            assert!(
+                blobs
+                    .read_range(&siphon_db::BlobCap(checkpoint.source.clone()), 0, 1)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                blobs
+                    .read_range(&siphon_db::BlobCap(checkpoint.catalog.clone()), 0, 1)
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 peer.inspect_scheduled_thread(thread.scope_id)
                     .await

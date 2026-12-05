@@ -1,10 +1,10 @@
 use std::num::NonZeroU64;
 
 use jiff::{Timestamp, civil::Time, tz::TimeZoneDatabase};
+use octoii_e2ee::ScopeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::{AlarmId, Directive, DurableScope};
-use siphon_store::ScopeId;
 
 use super::{
     AgentError, SETTLEMENT_SUBSCRIPTION_TOPIC, SettlementInterest, SettlementSubscription,

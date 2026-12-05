@@ -1,9 +1,9 @@
 //! Records stored in the account's Secrets scope.
 
 use bytes::Bytes;
+use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Serialize};
 use siphon_db::{MergePolicies, MergePolicy};
-use siphon_store::{DeviceId, HlcTimestamp, ScopeId};
 
 use crate::{
     catalog::personal_scope_id,

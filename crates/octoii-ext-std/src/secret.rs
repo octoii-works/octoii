@@ -8,9 +8,9 @@ use octoii_core::{
     permissions::Effect,
     secrets::SecretRefDescriptor,
 };
+use octoii_e2ee::DeviceId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use siphon_store::DeviceId;
 use url::Url;
 
 use crate::{

@@ -17,9 +17,9 @@ use octoii_core::{
     memory::TextEdit,
     schema::{ARTIFACT_INDEX, artifact_key},
 };
+use octoii_sandbox::Executor;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_sandbox::Executor;
 
 use crate::{
     Error, Result, args,
@@ -29,7 +29,7 @@ use crate::{
     effect_resource_id,
     memory::text_edit_schema,
     present_view,
-    storage::{Storage, StorageSnapshot},
+    storage::{ToolReadView, ToolStorage},
     tool_schema::{array, integer, native, object, text},
     with_result,
     workspace::ConfinedWorkspace,
@@ -46,7 +46,7 @@ pub(crate) enum ArtifactOperation {
 pub(crate) struct ArtifactTool<E> {
     pub(crate) operation: ArtifactOperation,
     pub(crate) workspace: Rc<ConfinedWorkspace<E>>,
-    pub(crate) storage: Rc<dyn Storage>,
+    pub(crate) storage: Rc<dyn ToolStorage>,
     pub(crate) blobs: Rc<BlobStager>,
 }
 
@@ -284,9 +284,9 @@ impl<E: Executor> ArtifactTool<E> {
                         }
                     }
                     charge(&mut remaining, body.len())?;
-                    let (blob, pin) = storage.save_blob(body.as_bytes()).await?;
+                    let pending = storage.stage_blob(body.as_bytes()).await?;
                     let mut staged = StagedBlobs::default();
-                    staged.retain(blob.clone(), pin);
+                    let blob = staged.retain(pending);
                     self.blobs.retain(staged);
                     let file = manifest
                         .files
@@ -340,7 +340,7 @@ impl<E: Executor> ArtifactTool<E> {
         mut manifest: ArtifactManifest,
         files: BTreeMap<String, String>,
         local_files: BTreeMap<String, PathBuf>,
-        storage: &dyn StorageSnapshot,
+        storage: &dyn ToolReadView,
     ) -> Result<ArtifactManifest> {
         if manifest.title.trim().is_empty() || manifest.title.len() > 512 {
             return Err(Error::invalid(
@@ -396,8 +396,8 @@ impl<E: Executor> ArtifactTool<E> {
         let mut staged = StagedBlobs::default();
         for (name, (media_type, contents)) in added {
             let size = contents.len() as u64;
-            let (blob, pin) = storage.save_blob(&contents).await?;
-            staged.retain(blob.clone(), pin);
+            let pending = storage.stage_blob(&contents).await?;
+            let blob = staged.retain(pending);
             manifest.files.insert(
                 name,
                 ArtifactEntry {
@@ -439,7 +439,7 @@ fn updated_artifact(
     result
 }
 
-async fn artifact_manifest(storage: &dyn StorageSnapshot, id: &str) -> Result<ArtifactManifest> {
+async fn artifact_manifest(storage: &dyn ToolReadView, id: &str) -> Result<ArtifactManifest> {
     storage
         .record(&artifact_key(id))
         .await?

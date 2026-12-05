@@ -19,17 +19,17 @@ use octoii_core::{
     permissions::{Effect, ToolAccess},
     schema::Audience,
 };
+use octoii_e2ee::ChunkCap;
 use octoii_script::{
     EntryPoint, Host, Limits, ModuleCatalog, Progress, RunOptions, Script, Search, Settlement,
     SettlementOutcome, SourceFormat, Thrown,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_db::BlobCap;
 
 use crate::{
     Error, Result, args,
-    storage::{BlobStager, StagedBlobs, Storage, StorageSnapshot},
+    storage::{BlobStager, StagedBlobs, ToolReadView, ToolStorage},
     tool_error,
     tool_schema::{native, object, text},
 };
@@ -111,7 +111,7 @@ impl Drop for Resident {
 }
 
 pub(crate) struct ExecuteRegistration {
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
     residency: Rc<ScriptResidency>,
@@ -120,7 +120,7 @@ pub(crate) struct ExecuteRegistration {
 
 impl ExecuteRegistration {
     pub(crate) fn new(
-        storage: Rc<dyn Storage>,
+        storage: Rc<dyn ToolStorage>,
         blobs: Rc<BlobStager>,
         clock: Rc<dyn Fn() -> u64>,
         residency: Rc<ScriptResidency>,
@@ -159,7 +159,7 @@ impl ExecuteRegistration {
 
 struct ExecuteTool {
     catalogs: [[Rc<Catalog>; 3]; 2],
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     blobs: Rc<BlobStager>,
     clock: Rc<dyn Fn() -> u64>,
     residency: Rc<ScriptResidency>,
@@ -351,10 +351,8 @@ impl ExecuteTool {
                 if bytes.len() > MAX_CATALOG_BYTES {
                     return Err(Error::invalid("tool catalog exceeds its snapshot budget"));
                 }
-                let (catalog, catalog_pin) = storage.save_blob(&bytes).await?;
-                let (source, source_pin) = storage.save_blob(initial.source.as_bytes()).await?;
-                staged.retain(catalog.clone(), catalog_pin);
-                staged.retain(source.clone(), source_pin);
+                let catalog = staged.retain(storage.stage_blob(&bytes).await?);
+                let source = staged.retain(storage.stage_blob(initial.source.as_bytes()).await?);
                 Some(ScriptCheckpoint {
                     source,
                     catalog,
@@ -397,7 +395,7 @@ impl ExecuteTool {
 
     async fn restore(
         &self,
-        storage: &dyn StorageSnapshot,
+        storage: &dyn ToolReadView,
         outer_id: &str,
         checkpoint: &ScriptCheckpoint,
         limits: Limits,
@@ -502,7 +500,7 @@ impl Resident {
 
     async fn advance(
         &mut self,
-        storage: &dyn StorageSnapshot,
+        storage: &dyn ToolReadView,
         outer_id: &str,
         batch: &SettledBatch,
     ) -> Result<Progress> {
@@ -730,7 +728,7 @@ struct BatchEntry {
 }
 
 async fn load_batch(
-    storage: &dyn StorageSnapshot,
+    storage: &dyn ToolReadView,
     outer_id: &str,
     generation: u32,
     seq: u64,
@@ -759,7 +757,7 @@ async fn load_batch(
 }
 
 async fn load_history(
-    storage: &dyn StorageSnapshot,
+    storage: &dyn ToolReadView,
     outer_id: &str,
     checkpoint: &ScriptCheckpoint,
 ) -> Result<Vec<SettledBatch>> {
@@ -790,7 +788,7 @@ struct CallReport {
 }
 
 async fn committed_calls(
-    storage: &dyn StorageSnapshot,
+    storage: &dyn ToolReadView,
     outer_id: &str,
     checkpoint: &ScriptCheckpoint,
 ) -> Result<CallReport> {
@@ -942,7 +940,7 @@ fn source_format(language: ScriptLanguage) -> SourceFormat {
 }
 
 async fn load_modules(
-    storage: &dyn StorageSnapshot,
+    storage: &dyn ToolReadView,
     program: &ScriptProgram,
 ) -> Result<Rc<ModuleCatalog>> {
     if program.modules.len() > MAX_MODULES {
@@ -968,11 +966,7 @@ async fn load_modules(
     Ok(Rc::new(modules))
 }
 
-async fn load_bounded(
-    storage: &dyn StorageSnapshot,
-    blob: &BlobCap,
-    limit: usize,
-) -> Result<Bytes> {
+async fn load_bounded(storage: &dyn ToolReadView, blob: &ChunkCap, limit: usize) -> Result<Bytes> {
     let bytes = storage.load_blob(blob, 0, limit + 1).await?;
     if bytes.len() > limit {
         return Err(Error::invalid(

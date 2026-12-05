@@ -204,7 +204,7 @@ async fn append_state_blobs(
     {
         let manifest: ArtifactManifest =
             decode(&raw).map_err(|_| StoreError::InvalidFormat("invalid artifact manifest"))?;
-        blobs.extend(manifest.files.into_values().map(|file| file.blob));
+        blobs.extend(manifest.files.into_values().map(|file| BlobCap(file.blob)));
     }
     for raw in reader
         .range(snapshot, KeyRange::prefix(b"script/"))
@@ -213,13 +213,13 @@ async fn append_state_blobs(
     {
         let checkpoint: ScriptCheckpoint =
             decode(&raw).map_err(|_| StoreError::InvalidFormat("invalid script checkpoint"))?;
-        blobs.extend([checkpoint.source, checkpoint.catalog]);
+        blobs.extend([BlobCap(checkpoint.source), BlobCap(checkpoint.catalog)]);
         blobs.extend(
             checkpoint
                 .program
                 .modules
                 .into_iter()
-                .map(|module| module.source),
+                .map(|module| BlobCap(module.source)),
         );
     }
     if let Some(raw) = reader.get(snapshot, STATE).await? {
@@ -261,7 +261,7 @@ fn append_part_blobs<'a>(
         match part {
             MessagePart::ViewRef(reference) => {
                 if let ViewEvidence::Snapshot { blob, .. } = &reference.evidence {
-                    blobs.push(blob.clone());
+                    blobs.push(BlobCap(blob.clone()));
                 }
             }
             MessagePart::Content(
@@ -355,7 +355,7 @@ mod tests {
                 ArtifactEntry {
                     media_type: "text/plain".into(),
                     size: bytes.len() as u64,
-                    blob,
+                    blob: blob.0,
                 },
             )]
             .into(),

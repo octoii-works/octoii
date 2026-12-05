@@ -46,7 +46,7 @@ siphon-db.workspace = true
 siphon-durable.workspace = true
 siphon-hub = { workspace = true, features = ["native"] }
 siphon-node.workspace = true
-siphon-sandbox.workspace = true
+octoii-sandbox = { workspace = true, features = ["local", "signed-approval"] }
 siphon-store.workspace = true
 thiserror.workspace = true
 subtle = "2.6"
@@ -71,12 +71,6 @@ octoii-harness-acp = { workspace = true, optional = true }
 octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
 octoii-harness-plugin = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-siphon = { workspace = true, features = ["preset-cloud-node"] }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-siphon = { workspace = true, features = ["preset-desktop"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

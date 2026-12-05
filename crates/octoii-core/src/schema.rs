@@ -1,7 +1,7 @@
 use bytes::Bytes;
+use octoii_e2ee::{DeviceId, HlcTimestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siphon_db::{MergePolicies, MergePolicy};
-use siphon_store::{DeviceId, HlcTimestamp};
 
 use crate::driver::DriverBinding;
 
@@ -164,8 +164,8 @@ pub(crate) fn named_key(prefix: &str, id: &str) -> Bytes {
 macro_rules! serde_wire_id {
     ($name:ident, $type:ident, $size:literal) => {
         pub mod $name {
+            use octoii_e2ee::$type;
             use serde::{Deserialize, Deserializer, Serializer};
-            use siphon_store::$type;
 
             pub fn serialize<S: Serializer>(
                 value: &$type,
@@ -190,8 +190,8 @@ serde_wire_id!(device_id, DeviceId, 32);
 serde_wire_id!(scope_id, ScopeId, 16);
 
 pub mod optional_scope_id {
+    use octoii_e2ee::ScopeId;
     use serde::{Deserialize, Deserializer, Serializer};
-    use siphon_store::ScopeId;
 
     pub fn serialize<S: Serializer>(
         value: &Option<ScopeId>,
@@ -217,8 +217,8 @@ pub mod optional_scope_id {
 }
 
 pub mod hlc {
+    use octoii_e2ee::HlcTimestamp;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use siphon_store::HlcTimestamp;
 
     #[derive(Serialize, Deserialize)]
     struct Timestamp {

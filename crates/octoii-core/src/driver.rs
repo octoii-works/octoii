@@ -2,8 +2,8 @@
 
 use std::{collections::HashSet, num::NonZeroU64};
 
+use octoii_e2ee::{DeviceId, ScopeId};
 use serde::{Deserialize, Serialize};
-use siphon_store::{DeviceId, ScopeId};
 
 use crate::schema::{device_id, scope_id};
 

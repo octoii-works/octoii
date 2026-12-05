@@ -180,8 +180,8 @@ fn thread_text(event: ThreadEvent) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octoii_e2ee::ScopeId;
     use siphon_db::GcsFilter;
-    use siphon_store::ScopeId;
 
     use crate::{catalog::ThreadStatus, schema::encode};
 

@@ -4,8 +4,8 @@ use std::{io, sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
 use octoii_runtime::{EXEC_ALPN, peer_sync::PeerSyncInbox, remote_exec::ExecTarget};
+use octoii_sandbox::SandboxError;
 use octoii_tunnel::{Router, STUN_SERVER, Tunnel};
-use siphon_sandbox::SandboxError;
 use siphon_store::{DeviceId, Permission};
 use tokio::sync::{mpsc, oneshot};
 
@@ -82,7 +82,7 @@ async fn maintain(profile: &LocalProfile, tunnel: &Tunnel) {
 struct ResolveWorkspace {
     peer: DeviceId,
     target: ExecTarget,
-    reply: oneshot::Sender<siphon_sandbox::Result<AvailableWorkspace>>,
+    reply: oneshot::Sender<octoii_sandbox::Result<AvailableWorkspace>>,
 }
 
 struct LocalWorkspaces(mpsc::Sender<ResolveWorkspace>);
@@ -92,7 +92,7 @@ impl WorkspaceResolver for LocalWorkspaces {
         &'a self,
         peer: DeviceId,
         target: &'a ExecTarget,
-    ) -> BoxFuture<'a, siphon_sandbox::Result<AvailableWorkspace>> {
+    ) -> BoxFuture<'a, octoii_sandbox::Result<AvailableWorkspace>> {
         Box::pin(async move {
             let (reply, resolved) = oneshot::channel();
             self.0
@@ -127,7 +127,7 @@ async fn workspace_executor(
     profile: &LocalProfile,
     peer: DeviceId,
     target: &ExecTarget,
-) -> siphon_sandbox::Result<AvailableWorkspace> {
+) -> octoii_sandbox::Result<AvailableWorkspace> {
     use octoii_core::schema::{META, ThreadMeta, decode};
 
     let denied = || {
@@ -219,8 +219,8 @@ mod tests {
         permissions::Mode,
         schema::INBOX,
     };
+    use octoii_sandbox::Executor;
     use siphon_db::KeyRange;
-    use siphon_sandbox::Executor;
     use siphon_store::{DeviceId, RefHash, RefStore, ScopeId, WatchFilter};
 
     use super::*;
@@ -340,7 +340,7 @@ mod tests {
                             ArtifactEntry {
                                 media_type: "application/octet-stream".into(),
                                 size: content.len() as u64,
-                                blob,
+                                blob: blob.0,
                             },
                         )]
                         .into(),

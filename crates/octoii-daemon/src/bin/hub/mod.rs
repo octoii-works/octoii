@@ -4,7 +4,7 @@ mod transport;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU8, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -13,12 +13,14 @@ use octoii_runtime::HostClock;
 use octoii_runtime::hub::{
     AUDIENCE_REQUEST, HubReply, HubRequest, HubRequestOperation, new_audience,
 };
-use siphon::TargetProfile;
 use siphon_hub::{
     BlindGcOutcome, HubResponse, PreparedReachability, PublicRelayCx, ReachabilityDigest,
     SyncHubHandler,
 };
-use siphon_store::{DeviceRoster, GcEpoch, PackStore, PersonalVerifier, ScopeId, StoreError};
+use siphon_store::{
+    DeviceRoster, GcEpoch, GroupCommitConfig, PackStore, PackStoreConfig, PersonalVerifier,
+    ScopeId, StoreError,
+};
 
 use self::checkpoint::RosterCheckpoint;
 use self::gc::GcCheckpoint;
@@ -105,7 +107,14 @@ impl NativeHub {
         for scope in scopes {
             let store = PackStore::open_with_config(
                 root.join("scopes").join(hex::encode(scope.0)),
-                TargetProfile::CloudNode.pack_config(),
+                PackStoreConfig {
+                    segment_target_bytes: 256 * 1024 * 1024,
+                    group_commit: GroupCommitConfig {
+                        max_jobs: NonZeroU8::new(16).unwrap(),
+                        max_admission_turns: 8,
+                    },
+                    ..PackStoreConfig::default()
+                },
             )?;
             let checkpoint = RosterCheckpoint::new(&checkpoints, scope);
             let (verifier, anchor_revision) = checkpoint

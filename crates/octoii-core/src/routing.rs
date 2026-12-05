@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use octoii_e2ee::DeviceId;
 use serde::{Deserialize, Serialize};
-use siphon_store::DeviceId;
 
 use crate::catalog::{DeviceCapability, DeviceProfile, WorkspaceSpec};
 use crate::schema::WorkspaceId;

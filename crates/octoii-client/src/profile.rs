@@ -12,7 +12,6 @@ use std::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use octoii_core::{catalog::catalog_scope_id, memory::memory_scope_id, secrets::secrets_scope_id};
 use serde::{Deserialize, Serialize};
-use siphon::TargetProfile;
 use siphon_db::{NodeCache, ScopeConfig, ScopeReader};
 use siphon_store::{
     AuthError, AuthVerifier, ChunkCrypto, ChunkId, CipherSuite, Codec, DeviceId, DeviceRoster,
@@ -34,17 +33,6 @@ pub const AUTHORITY_FILE: &str = "authority";
 pub const MEMBERSHIP_FILE: &str = "membership.json";
 const REQUEST_DOMAIN: &[u8] = b"octoii/v1/device-request\0";
 const SUITE: CipherSuite = CipherSuite::XChaCha20Poly1305;
-
-/// Cost defaults shared by the native profile writer and its readers.
-pub const fn native_target_profile() -> TargetProfile {
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        TargetProfile::Mobile
-    } else if cfg!(target_os = "linux") {
-        TargetProfile::CloudNode
-    } else {
-        TargetProfile::Desktop
-    }
-}
 
 pub struct Identity {
     pub signer: SigningKey,
@@ -412,9 +400,13 @@ impl ScopeAuthority {
         chunks: C,
         refs: R,
         cache: Arc<NodeCache>,
+        mut config: ScopeConfig,
     ) -> Result<ScopeReader<C, R, ScopeVerifier, PersonalMembership>> {
-        let mut config =
-            native_target_profile().scope_config(ScopeConfig::new(self.roster.scope_id));
+        if config.id != self.roster.scope_id {
+            return Err(Error::InvalidEnrollment(
+                "scope config belongs to another roster",
+            ));
+        }
         config.auth_ref = Some(self.roster.id()?);
         config.key_epoch = self.roster.key_epoch;
         let (codec, padding) = self.framing;

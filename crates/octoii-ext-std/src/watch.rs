@@ -10,14 +10,14 @@ use octoii_core::{
     permissions::{Effect, ToolAccess},
     schema::STATE,
 };
+use octoii_e2ee::ScopeId;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use siphon_store::ScopeId;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     Error, Result, args, effect_resource_id,
-    storage::Storage,
+    storage::ToolStorage,
     tool_schema::{integer, native, object, tagged, text, variants},
     with_result,
 };
@@ -34,7 +34,7 @@ enum Operation {
 struct ScheduleTool {
     operation: Operation,
     clock: Rc<dyn Fn() -> u64>,
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     thread_host: Option<Rc<dyn crate::ThreadHost>>,
 }
 
@@ -222,7 +222,7 @@ impl ScheduleTool {
 pub(crate) fn register(
     registrar: &mut Registrar,
     clock: Rc<dyn Fn() -> u64>,
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     thread_host: Option<Rc<dyn crate::ThreadHost>>,
 ) -> std::result::Result<(), String> {
     for operation in [

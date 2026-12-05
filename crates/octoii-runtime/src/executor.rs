@@ -1,7 +1,7 @@
 //! An embedder's executor with movable process controls for blocking-pool I/O.
 use bytes::Bytes;
-use siphon_sandbox::remote::{ManagedLaunch, ProcessOutput};
-use siphon_sandbox::{
+use octoii_sandbox::remote::{ManagedLaunch, ProcessOutput};
+use octoii_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, PtyControl, PtyProcess, PtyReader, PtySize,
     Result,
 };

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use siphon_sandbox::{
+use octoii_sandbox::{
     ChildProcess, CommandSpec, Executor, GrepMatch, LocalExecutor, PtyControl, PtyProcess,
     PtyReader, PtySize,
 };
@@ -67,17 +67,17 @@ impl HostWorkspace {
     }
 }
 
-use siphon_sandbox::remote::{ManagedLaunch, ProcessOutput};
+use octoii_sandbox::remote::{ManagedLaunch, ProcessOutput};
 
 impl Executor for WorkspaceExecutor {
     type Process = Box<dyn ChildProcess + Send>;
     type PtyReader = Box<dyn PtyReader>;
     type PtyControl = Box<dyn PtyControl>;
 
-    async fn spawn_cmd(&self, command: CommandSpec) -> siphon_sandbox::Result<Self::Process> {
+    async fn spawn_cmd(&self, command: CommandSpec) -> octoii_sandbox::Result<Self::Process> {
         match self {
             Self::Local(executor) => Ok(Box::new(executor.spawn_cmd(command).await?)),
-            Self::Remote(_) => Err(siphon_sandbox::SandboxError::Unsupported(
+            Self::Remote(_) => Err(octoii_sandbox::SandboxError::Unsupported(
                 "remote commands require managed execution",
             )),
         }
@@ -87,10 +87,10 @@ impl Executor for WorkspaceExecutor {
         &self,
         launch: ManagedLaunch,
         output: ProcessOutput,
-    ) -> siphon_sandbox::Result<Self::Process> {
+    ) -> octoii_sandbox::Result<Self::Process> {
         match self {
             Self::Local(executor) => Ok(Box::new(executor.spawn_managed(launch, output).await?)),
-            Self::Remote(_) => Err(siphon_sandbox::SandboxError::Unsupported(
+            Self::Remote(_) => Err(octoii_sandbox::SandboxError::Unsupported(
                 "remote managed launch requires host authorization",
             )),
         }
@@ -100,7 +100,7 @@ impl Executor for WorkspaceExecutor {
         &self,
         command: CommandSpec,
         size: PtySize,
-    ) -> siphon_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
+    ) -> octoii_sandbox::Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
         let (reader, control): (Box<dyn PtyReader>, Box<dyn PtyControl>) = match self {
             Self::Local(executor) => {
                 let (r, c) = executor.open_pty(command, size).await?.into_parts();
@@ -119,28 +119,28 @@ impl Executor for WorkspaceExecutor {
         Ok(PtyProcess::new(reader, control))
     }
 
-    async fn read_file(&self, path: &Path) -> siphon_sandbox::Result<Bytes> {
+    async fn read_file(&self, path: &Path) -> octoii_sandbox::Result<Bytes> {
         match self {
             Self::Local(executor) => executor.read_file(path).await,
             Self::Remote(workspace) => workspace.connect().await?.read_file(path).await,
         }
     }
 
-    async fn write_file(&self, path: &Path, bytes: &[u8]) -> siphon_sandbox::Result<()> {
+    async fn write_file(&self, path: &Path, bytes: &[u8]) -> octoii_sandbox::Result<()> {
         match self {
             Self::Local(executor) => executor.write_file(path, bytes).await,
             Self::Remote(workspace) => workspace.connect().await?.write_file(path, bytes).await,
         }
     }
 
-    async fn glob(&self, root: &Path, pattern: &str) -> siphon_sandbox::Result<Vec<PathBuf>> {
+    async fn glob(&self, root: &Path, pattern: &str) -> octoii_sandbox::Result<Vec<PathBuf>> {
         match self {
             Self::Local(executor) => executor.glob(root, pattern).await,
             Self::Remote(workspace) => workspace.connect().await?.glob(root, pattern).await,
         }
     }
 
-    async fn grep(&self, root: &Path, needle: &[u8]) -> siphon_sandbox::Result<Vec<GrepMatch>> {
+    async fn grep(&self, root: &Path, needle: &[u8]) -> octoii_sandbox::Result<Vec<GrepMatch>> {
         match self {
             Self::Local(executor) => executor.grep(root, needle).await,
             Self::Remote(workspace) => workspace.connect().await?.grep(root, needle).await,
@@ -190,8 +190,8 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(tools.executor, WorkspaceExecutor::Local(_)));
-        let scope = Rc::new(profile.scope(thread.scope_id).unwrap());
-        let tools = ToolServices::new(tools.executor, tools.directory, scope, Rc::new(|| 0), None);
+        let storage = profile.tool_storage(thread.scope_id).unwrap();
+        let tools = ToolServices::new(tools.executor, tools.directory, storage, Rc::new(|| 0));
         let mut registrar = Registrar::default();
         tools.register_standard(&mut registrar).unwrap();
         let input = ToolEffectInput {

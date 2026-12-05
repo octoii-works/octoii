@@ -8,7 +8,7 @@ use crate::reactive::{
 };
 use crate::{
     Error, Result,
-    profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier, native_target_profile},
+    profile::{Identity, ProfileMembership, ScopeAuthority, ScopeVerifier},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream};
@@ -27,8 +27,8 @@ use octoii_core::{
 };
 use serde::de::DeserializeOwned;
 use siphon_db::{
-    DbError, GcsParams, KeyChange, KeyDiff, KeyRange, NodeCache, ScopeReader, ScopeSnapshot,
-    WatchUpdate,
+    DbError, GcsParams, KeyChange, KeyDiff, KeyRange, NodeCache, ScopeConfig, ScopeReader,
+    ScopeSnapshot, WatchUpdate,
 };
 use siphon_durable::{DurableReader, EVENT_ARCHIVE_PREFIX, ReadScopeCx};
 use siphon_store::{
@@ -278,7 +278,14 @@ pub struct ReadProfile {
 }
 impl ReadProfile {
     pub async fn open(path: &Path) -> Result<Self> {
-        Self::open_with_cache(path, Arc::new(native_target_profile().node_cache())).await
+        let budget_mib = if cfg!(any(target_os = "ios", target_os = "android")) {
+            16
+        } else if cfg!(target_os = "linux") {
+            128
+        } else {
+            32
+        };
+        Self::open_with_cache(path, Arc::new(NodeCache::new(budget_mib * 1024 * 1024))).await
     }
 
     pub(crate) async fn open_with_cache(path: &Path, cache: Arc<NodeCache>) -> Result<Self> {
@@ -327,6 +334,7 @@ impl ReadProfile {
             self.store.clone(),
             self.store.clone(),
             Arc::clone(&self.cache),
+            ScopeConfig::new(id),
         )
     }
     pub async fn threads(&self) -> Result<Vec<ThreadSummary>> {
@@ -801,7 +809,7 @@ impl ReadProfile {
                 continue;
             };
             let result = BlobStore::new(&self.store, &crypto)
-                .read_range(&file.blob, range.0, range.1)
+                .read_range(&siphon_db::BlobCap(file.blob.clone()), range.0, range.1)
                 .await
                 .map_err(Error::from);
             match result {

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
+use octoii_e2ee::ScopeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siphon_durable::DurableScope;
-use siphon_store::ScopeId;
 
 use super::AgentError;
 use super::state::{AgentPhase, AgentToolPolicy, Invocation, ThreadEvent};

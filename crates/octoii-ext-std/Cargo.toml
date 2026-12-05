@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii v2 tools: coding (siphon-sandbox), PDF read, artifact, view, web_fetch, watch, execute, terminal, browser, mcp."
+description = "Octoii v2 tools: coding (octoii-sandbox), PDF read, artifact, view, web_fetch, watch, execute, terminal, browser, mcp."
 
 [dependencies]
 async-trait = "0.1"
@@ -18,14 +18,14 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 lopdf.workspace = true
 mime_guess = "2.0"
 octoii-core.workspace = true
+octoii-e2ee.workspace = true
 octoii-script.workspace = true
+octoii-storage.workspace = true
 reqwest.workspace = true
 scraper = "0.29"
 serde.workspace = true
 serde_json.workspace = true
-siphon-db.workspace = true
-siphon-sandbox.workspace = true
-siphon-store.workspace = true
+octoii-sandbox.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 time = { version = "0.3", features = ["parsing"] }
@@ -33,8 +33,7 @@ tokio = { workspace = true, features = ["process", "fs"] }
 url = "2.5"
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
-siphon-sandbox = { workspace = true, features = ["local"] }
+octoii-sandbox = { workspace = true, features = ["local"] }
 
 [lints]
 workspace = true

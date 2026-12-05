@@ -13,12 +13,12 @@ use crate::{
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use octoii_client::{PeerTunnelConfig, reactive::ReactiveStore};
 use octoii_core::catalog::{DeviceProfile, HostCheckout, WorkspaceSpec, device_key};
+use octoii_sandbox::SandboxError;
 use octoii_tunnel::{
     AdmissionPolicy, AuthDecision, PeerAddr, RelayEndpoint, Router, STUN_SERVER, Tunnel,
 };
 use serde::{Deserialize, Serialize};
 use siphon_net::{path::AdaptivePathScheduler, tuning::NetTuning};
-use siphon_sandbox::SandboxError;
 use siphon_store::{DeviceId, DeviceRoster, Permission, ScopeId};
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -367,7 +367,7 @@ impl RemoteWorkspace {
         .await
     }
 
-    pub async fn connect(&self) -> siphon_sandbox::Result<RemoteExecutor> {
+    pub async fn connect(&self) -> octoii_sandbox::Result<RemoteExecutor> {
         let tunnel = self.tunnel.as_ref().ok_or(SandboxError::Unsupported(
             "workspace host has no tunnel addresses",
         ))?;
@@ -393,7 +393,7 @@ impl RemoteWorkspace {
         Ok(client)
     }
 
-    fn authorize(&self, tunnel: &Tunnel) -> siphon_sandbox::Result<()> {
+    fn authorize(&self, tunnel: &Tunnel) -> octoii_sandbox::Result<()> {
         for peer in [tunnel.peer_id(), self.target.peer] {
             if let AuthDecision::Deny(reason) = self.authorizer.authorize(peer, crate::EXEC_ALPN) {
                 tunnel.disconnect(self.target.peer);

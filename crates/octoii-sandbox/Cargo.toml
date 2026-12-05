@@ -1,0 +1,32 @@
+[package]
+name = "octoii-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Companion: Stateless OS sandbox, FD-safe PathPolicy, subprocess/PTY isolation, and RemoteExec codec."
+
+[features]
+default = ["local", "remote"]
+local = ["dep:globset", "dep:libc", "dep:memchr"]
+remote = ["dep:blake3"]
+signed-approval = ["remote", "dep:octoii-e2ee"]
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+bytes.workspace = true
+octoii-e2ee = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+globset = { version = "0.4", optional = true }
+libc = { version = "0.2", optional = true }
+memchr = { version = "2", optional = true }
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+futures-executor = "0.3"
+tempfile = "3"
+
+[lints]
+workspace = true

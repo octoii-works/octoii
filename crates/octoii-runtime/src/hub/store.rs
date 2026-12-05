@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
+use crate::profile::native_target_profile;
 use bytes::Bytes;
-use octoii_client::profile::native_target_profile;
 use rand::{RngCore, rngs::OsRng};
 use siphon_db::{BlobCap, BlobStore};
 use siphon_hub::{HubOperation, HubResponse, MAX_CHUNK_BATCH};

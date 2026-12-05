@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::{PeerTunnelConfig, TurnOutcome, profile::native_target_profile};
+use crate::profile::native_target_profile;
+use octoii_client::{PeerTunnelConfig, TurnOutcome};
 use octoii_core::{
     agent::{AgentError, ApprovalIntent, InboxItem, propose_inbox, submit_inbox},
     catalog::{McpConfig, ThreadSummary},
@@ -30,6 +31,10 @@ use crate::{
 };
 
 const ARCHIVE_IDLE_DELAY: Duration = Duration::from_millis(250);
+
+/// Cancellation token for a near deadline scheduled by the resident host.
+#[derive(Clone, Copy)]
+pub struct NearTimer(siphon::kernel::timing_wheel::TimerId);
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
@@ -845,15 +850,21 @@ impl Node {
         kind: NearTimerKind,
         at_ms: u64,
         precision: NearTimerPrecision,
-    ) -> Result<siphon::kernel::timing_wheel::TimerId> {
+    ) -> Result<NearTimer> {
         let Host {
             scheduler, scopes, ..
         } = &mut *self.sessions.host.borrow_mut();
-        Ok(scheduler.schedule_near(scopes, slot, kind, at_ms, precision)?)
+        Ok(NearTimer(
+            scheduler.schedule_near(scopes, slot, kind, at_ms, precision)?,
+        ))
     }
 
-    pub fn cancel_near(&self, timer: siphon::kernel::timing_wheel::TimerId) {
-        self.sessions.host.borrow_mut().scheduler.cancel_near(timer);
+    pub fn cancel_near(&self, timer: NearTimer) {
+        self.sessions
+            .host
+            .borrow_mut()
+            .scheduler
+            .cancel_near(timer.0);
     }
 
     pub fn next_scheduled_alarm(&self) -> Option<u64> {

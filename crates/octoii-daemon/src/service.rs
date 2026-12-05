@@ -11,9 +11,8 @@ use octoii_runtime::HostClock;
 use octoii_runtime::HubClient;
 use octoii_runtime::{
     NodeConfig,
-    hosting::{Node, ThreadWork},
+    hosting::{NearTimer, Node, ThreadWork},
 };
-use siphon::kernel::timing_wheel::TimerId;
 use siphon_node::{
     NEAR_TIMER_HORIZON_MS, NearTimerKind, NearTimerPrecision, Notification, ScopeSlot,
 };
@@ -64,7 +63,7 @@ struct Timeout {
     at_ms: u64,
     kind: NearTimerKind,
     failures: u32,
-    timer: Option<TimerId>,
+    timer: Option<NearTimer>,
 }
 
 impl Schedule {

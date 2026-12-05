@@ -15,9 +15,9 @@ use octoii_core::{
     view::ViewEvidence,
 };
 use octoii_ext_std::GitExtension;
+use octoii_sandbox::{ChildProcess, CommandSpec, Executor, PtySize};
 use serde::{Deserialize, Serialize};
 use siphon_db::BlobStore;
-use siphon_sandbox::{ChildProcess, CommandSpec, Executor, PtySize};
 use siphon_store::Durability;
 
 use crate::{Error, LocalProfile, Node, Result};
@@ -199,7 +199,10 @@ impl Node {
             .await?
             .into_parts();
         self.upload_attachment(&scope, blob.clone()).await?;
-        Ok(ViewEvidence::Snapshot { blob, media_type })
+        Ok(ViewEvidence::Snapshot {
+            blob: blob.0,
+            media_type,
+        })
     }
 
     pub async fn attach_file(

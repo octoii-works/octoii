@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use siphon_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
+use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};
 
 use crate::Result;
 
@@ -11,7 +11,7 @@ pub(crate) fn executor(workspace: Option<&Path>) -> Result<LocalExecutor> {
 
 #[cfg(target_os = "linux")]
 fn sandbox(workspace: Option<&Path>) -> PlatformSandbox {
-    use siphon_sandbox::{LandlockAccess, LandlockRule, SeccompPolicy};
+    use octoii_sandbox::{LandlockAccess, LandlockRule, SeccompPolicy};
 
     let mut landlock: Vec<_> = ["/usr/bin", "/usr/lib", "/lib", "/lib64", "/bin"]
         .into_iter()

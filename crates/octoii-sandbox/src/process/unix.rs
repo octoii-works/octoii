@@ -1,0 +1,615 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
+
+use crate::{ChildProcess, CommandSpec, ProcessExit, ProcessIdentity};
+use crate::{Result, SandboxError};
+
+use super::PlatformSandbox;
+
+#[cfg(feature = "remote")]
+#[path = "capture.rs"]
+mod capture;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[path = "pty.rs"]
+mod pty;
+
+use pty::PtyTerminal;
+pub(crate) use pty::open_pty;
+pub use pty::{LocalPtyControl, LocalPtyReader};
+
+/// Owns the wait status of the process-group leader. The caller must leave
+/// reaping this child to the handle and keep SIGCHLD waitable.
+///
+/// Waiting and dropping the handle clean up the original process group.
+/// A descendant that creates or joins a different group has a separate lifetime.
+#[derive(Debug)]
+pub struct LocalProcess {
+    child: Child,
+    identity: ProcessIdentity,
+    exit: Option<ProcessExit>,
+    terminal: Option<PtyTerminal>,
+    #[cfg(feature = "remote")]
+    output: Option<capture::Drain>,
+}
+
+impl LocalProcess {
+    fn spawn(mut command: Command, terminal: Option<PtyTerminal>) -> Result<Self> {
+        require_waitable_children()?;
+        let mut child = command.spawn()?;
+        // Command still owns the parent's copies of the slave stdio. Release
+        // them before any exit handling, including the setup error path.
+        drop(command);
+        let pid = child.id() as libc::pid_t;
+        let identity = observe_exit(pid, libc::WNOHANG)
+            .and_then(|_| snapshot_for_child(pid))
+            .map(|snapshot| snapshot.identity);
+        match identity {
+            Ok(identity) => Ok(Self {
+                child,
+                identity,
+                exit: None,
+                terminal,
+                #[cfg(feature = "remote")]
+                output: None,
+            }),
+            Err(error) => {
+                // A successful spawn established the group before exec. Wait
+                // ownership keeps its number reserved during failed setup.
+                if let Ok(exited) = observe_exit(pid, libc::WNOHANG)
+                    && (signal_group(pid).is_ok() || exited)
+                {
+                    let _ = reap_terminated(&mut child, terminal.as_ref());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn signal(&self) -> Result<()> {
+        let pid = self.identity.pid as libc::pid_t;
+        verify_identity(self.identity, &snapshot_for_child(pid)?)?;
+        signal_group(pid)?;
+        Ok(())
+    }
+
+    fn reap(&mut self) -> Result<ProcessExit> {
+        let status = self.child.wait()?;
+        self.record_exit(status)
+    }
+
+    fn record_exit(&mut self, status: ExitStatus) -> Result<ProcessExit> {
+        let exit = process_exit(status);
+        self.exit = Some(exit);
+        #[cfg(feature = "remote")]
+        if let Some(drain) = self.output.take() {
+            drain.finish()?;
+        }
+        Ok(exit)
+    }
+
+    #[cfg(feature = "remote")]
+    fn managed_terminal(&self) -> Result<&PtyTerminal> {
+        let terminal = self
+            .terminal
+            .as_ref()
+            .ok_or(SandboxError::Unsupported("process has no managed terminal"))?;
+        let pid = self.identity.pid as libc::pid_t;
+        if self.exit.is_some() || observe_exit(pid, libc::WNOHANG)? {
+            return Err(SandboxError::ProcessChanged);
+        }
+        verify_identity(self.identity, &snapshot_for_child(pid)?)?;
+        Ok(terminal)
+    }
+
+    #[cfg(all(feature = "remote", target_os = "macos"))]
+    fn wait_for_terminal_drain(&self) -> Result<()> {
+        let Some(drain) = self.output.as_ref().filter(|_| self.terminal.is_some()) else {
+            return Ok(());
+        };
+        let pid = self.identity.pid as libc::pid_t;
+        // XNU can hold a killed terminal leader in exit until pending output
+        // is drained. Give the capture worker ownership of that tail. If it
+        // fails, the existing forced-exit path can release the terminal.
+        while !drain.is_finished() && !observe_exit(pid, libc::WNOHANG)? {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+}
+
+impl ChildProcess for LocalProcess {
+    fn identity(&self) -> ProcessIdentity {
+        self.identity
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>> {
+        if let Some(exit) = self.exit {
+            return Ok(Some(exit));
+        }
+        if observe_exit(self.identity.pid as libc::pid_t, libc::WNOHANG)? {
+            self.signal()?;
+            return self.reap().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn wait(&mut self) -> Result<ProcessExit> {
+        if let Some(exit) = self.exit {
+            return Ok(exit);
+        }
+        observe_exit(self.identity.pid as libc::pid_t, 0)?;
+        self.signal()?;
+        self.reap()
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        let cancel = self
+            .terminal
+            .as_ref()
+            .map_or(Ok(()), PtyTerminal::cancel_reader);
+        if self.exit.is_none() {
+            observe_exit(self.identity.pid as libc::pid_t, libc::WNOHANG)?;
+            self.signal()?;
+            #[cfg(all(feature = "remote", target_os = "macos"))]
+            self.wait_for_terminal_drain()?;
+            let status = reap_terminated(&mut self.child, self.terminal.as_ref())?;
+            self.record_exit(status)?;
+        }
+        Ok(cancel?)
+    }
+
+    #[cfg(feature = "remote")]
+    fn write_stdin(&mut self, data: &[u8]) -> Result<usize> {
+        use std::io::Write;
+        crate::remote::stdin_write_limit(data.len())?;
+        let terminal = self.managed_terminal()?;
+        Ok((&*terminal.master).write(data)?)
+    }
+
+    #[cfg(feature = "remote")]
+    fn resize_pty(&mut self, size: crate::PtySize) -> Result<()> {
+        crate::remote::validate_pty_size(size)?;
+        let terminal = self.managed_terminal()?;
+        Ok(pty::resize_pty(&terminal.master, size)?)
+    }
+}
+
+impl Drop for LocalProcess {
+    fn drop(&mut self) {
+        if self.terminate().is_err()
+            && self.exit.is_none()
+            && matches!(
+                observe_exit(self.identity.pid as libc::pid_t, libc::WNOHANG),
+                Ok(true)
+            )
+        {
+            let _ = self.reap();
+        }
+    }
+}
+
+pub(crate) fn spawn_cmd(
+    spec: CommandSpec,
+    cwd: Option<File>,
+    sandbox: &PlatformSandbox,
+) -> Result<LocalProcess> {
+    let command = prepare_command(spec, cwd, sandbox, Terminal::None)?;
+    LocalProcess::spawn(command, None)
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn spawn_managed(
+    launch: crate::remote::ManagedLaunch,
+    cwd: Option<File>,
+    sandbox: &PlatformSandbox,
+    output: crate::remote::ProcessOutput,
+) -> Result<LocalProcess> {
+    use crate::remote::{LaunchMode, validate_pty_size};
+
+    let spec = launch.command;
+    match launch.mode {
+        LaunchMode::Pipes => spawn_pipes(spec, cwd, sandbox, output),
+        LaunchMode::Pty(size) => {
+            validate_pty_size(size)?;
+            let mut process = pty::launch_terminal(spec, cwd, size, sandbox, None)?;
+            let master =
+                std::sync::Arc::clone(&process.terminal.as_ref().expect("PTY launch").master);
+            process.output = Some(capture::Drain::spawn_terminal(master, output)?);
+            Ok(process)
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+fn spawn_pipes(
+    spec: CommandSpec,
+    cwd: Option<File>,
+    sandbox: &PlatformSandbox,
+    output: crate::remote::ProcessOutput,
+) -> Result<LocalProcess> {
+    use std::process::Stdio;
+    let mut command = prepare_command(spec, cwd, sandbox, Terminal::None)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut process = LocalProcess::spawn(command, None)?;
+    let stdout = process.child.stdout.take().expect("piped stdout");
+    let stderr = process.child.stderr.take().expect("piped stderr");
+    process.output = Some(capture::Drain::spawn_pipes(
+        stdout.into(),
+        stderr.into(),
+        output,
+    )?);
+    Ok(process)
+}
+
+fn reap_terminated(child: &mut Child, terminal: Option<&PtyTerminal>) -> Result<ExitStatus> {
+    if let Some(terminal) = terminal {
+        return terminal.reap_terminated(child);
+    }
+    Ok(child.wait()?)
+}
+
+#[derive(Clone, Copy)]
+enum Terminal {
+    None,
+    Controlling,
+}
+
+fn prepare_command(
+    spec: CommandSpec,
+    cwd: Option<File>,
+    sandbox: &PlatformSandbox,
+    terminal: Terminal,
+) -> Result<Command> {
+    let (mut command, isolation) = platform::prepare(spec.program, &spec.env, sandbox)?;
+    command.args(spec.args).env_clear().envs(spec.env);
+    let cwd = cwd.map(above_stdio).transpose()?;
+    // SAFETY: the closure owns every descriptor and policy it uses. In the
+    // child it only issues syscalls with preallocated arguments.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(dir) = &cwd {
+                check(libc::fchdir(dir.as_raw_fd()))?;
+            }
+            match terminal {
+                Terminal::None => check(libc::setpgid(0, 0))?,
+                Terminal::Controlling => {
+                    check(libc::setsid())?;
+                    check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))?;
+                }
+            }
+            isolation.apply()
+        });
+    }
+    Ok(command)
+}
+
+fn above_stdio<F: AsRawFd + From<OwnedFd>>(file: F) -> io::Result<F> {
+    if file.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(file);
+    }
+    // SAFETY: the borrowed descriptor stays open until duplication finishes.
+    let duplicate = unsafe {
+        libc::fcntl(
+            file.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            libc::STDERR_FILENO + 1,
+        )
+    };
+    check(duplicate)?;
+    // SAFETY: fcntl returned a new, exclusively owned descriptor.
+    Ok(F::from(unsafe { OwnedFd::from_raw_fd(duplicate) }))
+}
+
+fn owned_file(fd: RawFd) -> io::Result<File> {
+    check(fd)?;
+    // SAFETY: callers pass ownership of a newly opened descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn check(result: libc::c_int) -> io::Result<()> {
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn require_waitable_children() -> Result<()> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null action only queries the disposition. Success initializes
+    // the supplied output.
+    check(unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) })?;
+    let action = unsafe { action.assume_init() };
+    if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+        return Err(SandboxError::Unsupported("SIGCHLD discards child status"));
+    }
+    Ok(())
+}
+
+struct ProcessSnapshot {
+    identity: ProcessIdentity,
+    parent: libc::pid_t,
+    group: libc::pid_t,
+}
+
+fn process_exit(status: ExitStatus) -> ProcessExit {
+    ProcessExit {
+        code: status.code(),
+        signal: status.signal(),
+    }
+}
+
+fn observe_exit(pid: libc::pid_t, flags: libc::c_int) -> Result<bool> {
+    loop {
+        // Darwin leaves siginfo untouched when WNOHANG finds no exit.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: the output points to a zero-initialized siginfo_t. WNOWAIT
+        // leaves an exited child available for identity checks and group
+        // signaling before the actual wait.
+        let result = check(unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT | flags,
+            )
+        });
+        match result {
+            Ok(()) => return Ok(unsafe { (*info.as_ptr()).si_pid() } == pid),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                return Err(SandboxError::ProcessChanged);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn snapshot_for_child(pid: libc::pid_t) -> Result<ProcessSnapshot> {
+    let snapshot = platform::snapshot(pid)?;
+    // SAFETY: getpid has no memory or ownership requirements.
+    if snapshot.parent != unsafe { libc::getpid() } || snapshot.group != pid {
+        return Err(SandboxError::ProcessChanged);
+    }
+    Ok(snapshot)
+}
+
+fn verify_identity(expected: ProcessIdentity, current: &ProcessSnapshot) -> Result<()> {
+    if current.identity != expected || current.group != expected.pid as libc::pid_t {
+        return Err(SandboxError::ProcessChanged);
+    }
+    Ok(())
+}
+
+fn signal_group(pid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: callers supply a verified group number greater than 1 whose
+    // leader is their unreaped child.
+    let result = check(unsafe { libc::kill(-pid, libc::SIGKILL) });
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(error)
+            if error.raw_os_error() == Some(libc::EPERM) && platform::group_has_exited(pid) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Terminate a group identified by its leader's PID and OS start time.
+///
+/// If the caller owns the leader's wait status, also reap it. Linux can
+/// safely signal a non-child group through a pidfd on kernels with group
+/// signaling support. In that case the OS-selected parent reaps the leader.
+/// Use this only for identities without another active process handle.
+pub fn reap_orphan(identity: ProcessIdentity) -> Result<()> {
+    let pid = libc::pid_t::try_from(identity.pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or(SandboxError::Invalid("invalid process group leader PID"))?;
+    match observe_exit(pid, libc::WNOHANG) {
+        Ok(_) => {
+            verify_identity(identity, &snapshot_for_child(pid)?)?;
+            signal_group(pid)?;
+            loop {
+                // SAFETY: the verified group leader is a child of the caller.
+                let result = check(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) });
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => return Ok(result?),
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Err(SandboxError::ProcessChanged) => platform::signal_orphan(pid, identity),
+        #[cfg(target_os = "macos")]
+        Err(SandboxError::ProcessChanged) => {
+            verify_identity(identity, &platform::snapshot(pid)?)?;
+            Err(SandboxError::Unsupported(
+                "macOS cannot safely signal a non-child process group by identity",
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::Stdio;
+
+    fn shell(script: &str) -> CommandSpec {
+        CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: Default::default(),
+            cwd: None,
+        }
+    }
+
+    #[test]
+    fn waits_for_short_lived_child_by_identity() -> Result<()> {
+        let mut process = spawn_cmd(shell("exit 7"), None, &PlatformSandbox::None)?;
+        let expected = ProcessExit {
+            code: Some(7),
+            signal: None,
+        };
+        assert!(process.identity().start_time > 0);
+        assert_eq!(process.wait()?, expected);
+        assert_eq!(process.try_wait()?, Some(expected));
+        process.terminate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn terminates_and_waits_for_a_live_process() -> Result<()> {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").process_group(0);
+        let mut child = LocalProcess::spawn(command, None)?;
+        assert_eq!(child.try_wait()?, None);
+        let identity = child.identity();
+        child.terminate()?;
+        assert_eq!(child.wait()?.signal, Some(libc::SIGKILL));
+        assert!(matches!(
+            reap_orphan(identity),
+            Err(SandboxError::ProcessChanged)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reaps_an_unmanaged_child_group() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        let identity = snapshot_for_child(child.id() as libc::pid_t)?.identity;
+        let stale = ProcessIdentity {
+            start_time: identity.start_time.wrapping_add(1),
+            ..identity
+        };
+        assert!(matches!(
+            reap_orphan(stale),
+            Err(SandboxError::ProcessChanged)
+        ));
+        assert!(child.try_wait()?.is_none());
+        reap_orphan(identity)?;
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_releases_a_pipe_held_open_by_background_group_members() -> Result<()> {
+        let (mut reader, writer) = io::pipe()?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "trap '' HUP; /bin/sleep 30 & exit 7"])
+            .stdout(Stdio::from(writer))
+            .process_group(0);
+        let mut process = LocalProcess::spawn(command, None)?;
+        assert_eq!(process.wait()?.code, Some(7));
+        let mut event = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: event points to one initialized poll descriptor.
+        assert_eq!(unsafe { libc::poll(&raw mut event, 1, 5_000) }, 1);
+        assert_eq!(reader.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_applies_before_command_and_closes_inherited_descriptors() -> Result<()> {
+        let fd = File::open("/dev/null")?;
+        // SAFETY: fd is open. F_DUPFD deliberately creates an inheritable
+        // descriptor to test the child's close-on-exec sweep.
+        let inherited = owned_file(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD, 100) })?;
+        let system_file = std::fs::canonicalize("/etc/hosts")?;
+        let profile = format!(
+            "(version 1) (allow default) (deny file-read-data (literal \"{}\"))",
+            system_file.display()
+        );
+        let command = shell(&format!(
+            "test ! -e /dev/fd/{} && ! /bin/cat /etc/hosts >/dev/null 2>&1",
+            inherited.as_raw_fd()
+        ));
+        let mut process = spawn_cmd(command, None, &PlatformSandbox::Seatbelt { profile })?;
+        assert_eq!(process.wait()?.code, Some(0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_and_seccomp_restrict_the_child() -> Result<()> {
+        use super::super::{LandlockAccess, LandlockRule, SeccompPolicy};
+        use std::fs;
+        use std::path::PathBuf;
+
+        const ROOT_ENV: &str = "SIPHON_TEST_LANDLOCK_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_ENV) {
+            let root = PathBuf::from(root);
+            fs::write(root.join("allowed/file"), b"ok")?;
+            let error = fs::write(root.join("read-only"), b"violation").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            // SAFETY: use the native socket syscall with a valid domain and
+            // type. A successful result would be a newly owned descriptor.
+            let socket = owned_file(unsafe {
+                libc::syscall(libc::SYS_socket, libc::AF_UNIX, libc::SOCK_STREAM, 0) as RawFd
+            });
+            assert_eq!(socket.unwrap_err().raw_os_error(), Some(libc::EPERM));
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir_in("/tmp")?;
+        let allowed = root.path().join("allowed");
+        fs::create_dir(&allowed)?;
+        fs::write(root.path().join("read-only"), b"original")?;
+        let command = CommandSpec {
+            program: std::env::current_exe()?,
+            args: vec![
+                "--exact".into(),
+                "process::unix::tests::landlock_and_seccomp_restrict_the_child".into(),
+            ],
+            env: [(ROOT_ENV.into(), root.path().to_str().unwrap().into())].into(),
+            cwd: None,
+        };
+        let sandbox = PlatformSandbox::Linux {
+            landlock: vec![
+                LandlockRule {
+                    path: "/".into(),
+                    access: LandlockAccess::ReadExecute,
+                },
+                LandlockRule {
+                    path: allowed.clone(),
+                    access: LandlockAccess::ReadWrite,
+                },
+            ],
+            seccomp: SeccompPolicy {
+                denied_syscalls: vec![libc::SYS_socket],
+            },
+        };
+        let mut process = match spawn_cmd(command, None, &sandbox) {
+            Ok(process) => process,
+            Err(SandboxError::Unsupported(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        assert_eq!(process.wait()?.code, Some(0));
+        assert_eq!(fs::read(root.path().join("read-only"))?, b"original");
+        assert_eq!(fs::read(allowed.join("file"))?, b"ok");
+        Ok(())
+    }
+}

@@ -1,7 +1,7 @@
 use std::{io, sync::Arc, time::Duration};
 
 use octoii_client::profile::{ScopeAuthority, ScopeVerifier};
-use siphon_db::{BlobCap, Scope};
+use siphon_db::{BlobCap, Scope, ScopeConfig};
 use siphon_hub::{
     HubCoordinatedRefStore, HubOperation, HubRefTransport, HubResponse, VerifiedRefSink,
 };
@@ -88,7 +88,12 @@ impl LocalProfile {
             }
         };
         Ok(Scope::new(
-            authority.into_reader(store, refs, Arc::clone(self.cache()))?,
+            authority.into_reader(
+                store,
+                refs,
+                Arc::clone(self.cache()),
+                crate::profile::native_target_profile().scope_config(ScopeConfig::new(id)),
+            )?,
             signing_key,
             TokioWorkPool::default(),
         ))
@@ -98,7 +103,7 @@ impl LocalProfile {
         &self,
         scope: &ExecutionScope,
         hub: &HubClient,
-        blobs: Vec<BlobCap>,
+        blobs: Vec<siphon_store::ChunkCap>,
     ) -> Result<()> {
         if blobs.is_empty() {
             return Ok(());
@@ -110,7 +115,9 @@ impl LocalProfile {
         let session = hub.hub(scope.id(), &credential).await?;
         let access = HubBlobAccess::new(scope.reader().chunks(), &session);
         for blob in blobs {
-            access.upload_blob(&blob, snapshot.crypto()).await?;
+            access
+                .upload_blob(&BlobCap(blob), snapshot.crypto())
+                .await?;
         }
         Ok(())
     }

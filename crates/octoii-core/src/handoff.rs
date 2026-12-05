@@ -2,9 +2,9 @@
 
 use std::num::NonZeroU64;
 
+use octoii_e2ee::ScopeId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siphon_store::ScopeId;
 
 use crate::schema::{ArtifactId, ViewId, WorkspaceId, scope_id};
 use crate::view::ViewAnchor;

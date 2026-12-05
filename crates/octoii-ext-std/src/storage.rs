@@ -4,38 +4,33 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ThreadEvent, ToolEffectOutput, ViewMutation, read_timeline_entry, read_timeline_tail},
-    extension::LocalFuture,
+    agent::{ThreadEvent, ToolEffectOutput, ViewMutation},
     schema::decode,
     view::{DurableView, ViewPayload, ViewTarget},
 };
+use octoii_e2ee::{ChunkCap, ChunkId, ChunkKey, ScopeId};
+use octoii_storage::StagedBlob;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use siphon_db::{BlobCap, BlobStore, Scope, ScopeSnapshot, WorkPool};
-use siphon_store::{
-    AuthVerifier, ChunkPin, ChunkStore, Durability, RefStore, ScopeId, ScopeKeyResolver,
-};
 
 use crate::{Error, Result, tool_error};
 
-pub type BlobLoader = dyn Fn(BlobCap, u64, usize) -> LocalFuture<'static, Bytes>;
-
 #[async_trait(?Send)]
-pub(crate) trait Storage {
+pub trait ToolStorage {
     fn scope_id(&self) -> ScopeId;
-    async fn snapshot(&self) -> Result<Box<dyn StorageSnapshot + '_>>;
+    async fn snapshot(&self) -> Result<Box<dyn ToolReadView + '_>>;
 }
 
 #[async_trait(?Send)]
-pub(crate) trait StorageSnapshot {
-    async fn get(&self, key: &[u8]) -> Result<Option<siphon_db::Value>>;
+pub trait ToolReadView {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
     async fn thread_event(&self, seq: u64) -> Result<Option<ThreadEvent>>;
     async fn timeline(&self, limit: usize) -> Result<Value>;
-    async fn save_blob(&self, bytes: &[u8]) -> Result<(BlobCap, ChunkPin)>;
-    async fn load_blob(&self, blob: &BlobCap, offset: u64, limit: usize) -> Result<Bytes>;
+    async fn stage_blob(&self, bytes: &[u8]) -> Result<StagedBlob>;
+    async fn load_blob(&self, blob: &ChunkCap, offset: u64, limit: usize) -> Result<Bytes>;
 }
 
-impl dyn StorageSnapshot + '_ {
+impl dyn ToolReadView + '_ {
     pub(crate) async fn record<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
         self.get(key)
             .await?
@@ -45,109 +40,33 @@ impl dyn StorageSnapshot + '_ {
     }
 }
 
-pub(crate) struct ScopeStorage<C, R, A, K, W> {
-    pub scope: Rc<Scope<C, R, A, K, W>>,
-    pub load: Option<Rc<BlobLoader>>,
-}
-
-#[async_trait(?Send)]
-impl<C, R, A, K, W> Storage for ScopeStorage<C, R, A, K, W>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
-    fn scope_id(&self) -> ScopeId {
-        self.scope.id()
-    }
-
-    async fn snapshot(&self) -> Result<Box<dyn StorageSnapshot + '_>> {
-        let snapshot = self.scope.reader().snapshot().await?;
-        Ok(Box::new(ScopeRead {
-            storage: self,
-            snapshot,
-        }))
-    }
-}
-
-struct ScopeRead<'a, C, R, A, K, W> {
-    storage: &'a ScopeStorage<C, R, A, K, W>,
-    snapshot: ScopeSnapshot,
-}
-
-#[async_trait(?Send)]
-impl<C, R, A, K, W> StorageSnapshot for ScopeRead<'_, C, R, A, K, W>
-where
-    C: ChunkStore,
-    R: RefStore,
-    A: AuthVerifier,
-    K: ScopeKeyResolver,
-    W: WorkPool,
-{
-    async fn get(&self, key: &[u8]) -> Result<Option<siphon_db::Value>> {
-        Ok(self.storage.scope.reader().get(&self.snapshot, key).await?)
-    }
-
-    async fn thread_event(&self, seq: u64) -> Result<Option<ThreadEvent>> {
-        let key = octoii_core::schema::event_key(seq);
-        if let Some(event) = self.get(&key).await? {
-            return Ok(Some(decode(event.as_ref())?));
-        }
-        read_timeline_entry(self.storage.scope.reader(), &self.snapshot, seq)
-            .await
-            .map_err(Error::external)
-    }
-
-    async fn timeline(&self, limit: usize) -> Result<Value> {
-        let events = read_timeline_tail(self.storage.scope.reader(), &self.snapshot, limit)
-            .await
-            .map_err(Error::external)?;
-        let events = events
-            .into_iter()
-            .map(|(seq, event)| json!({ "seq": seq, "event": event }))
-            .collect();
-        Ok(Value::Array(events))
-    }
-
-    async fn save_blob(&self, bytes: &[u8]) -> Result<(BlobCap, ChunkPin)> {
-        let blobs = BlobStore::new(self.storage.scope.reader().chunks(), self.snapshot.crypto());
-        Ok(blobs.write(bytes, Durability::FullSync).await?.into_parts())
-    }
-
-    async fn load_blob(&self, blob: &BlobCap, offset: u64, limit: usize) -> Result<Bytes> {
-        if let Some(load) = &self.storage.load {
-            return load(blob.clone(), offset, limit)
-                .await
-                .map_err(Error::external);
-        }
-        let blobs = BlobStore::new(self.storage.scope.reader().chunks(), self.snapshot.crypto());
-        Ok(blobs.read_range(blob, offset, limit).await?)
-    }
-}
-
 /// Keeps blob pins alive until the durable engine has published the outputs.
 pub struct BlobStager {
-    storage: Rc<dyn Storage>,
+    storage: Rc<dyn ToolStorage>,
     pending: RefCell<StagedBlobs>,
 }
 
 #[derive(Default)]
-pub(crate) struct StagedBlobs {
-    caps: Vec<BlobCap>,
-    pins: ChunkPin,
+pub(crate) struct StagedBlobs(Vec<StagedBlob>);
+
+fn capability(blob: &StagedBlob) -> ChunkCap {
+    let (id, key) = blob.blob_ref().capability();
+    ChunkCap {
+        id: ChunkId(*id),
+        key: ChunkKey(*key),
+    }
 }
 
 impl StagedBlobs {
-    pub(crate) fn retain(&mut self, cap: BlobCap, pin: ChunkPin) {
-        self.caps.push(cap);
-        self.pins.extend(pin);
+    pub(crate) fn retain(&mut self, blob: StagedBlob) -> ChunkCap {
+        let cap = capability(&blob);
+        self.0.push(blob);
+        cap
     }
 }
 
 impl BlobStager {
-    pub(crate) fn new(storage: Rc<dyn Storage>) -> Self {
+    pub(crate) fn new(storage: Rc<dyn ToolStorage>) -> Self {
         Self {
             storage,
             pending: RefCell::default(),
@@ -155,19 +74,16 @@ impl BlobStager {
     }
 
     pub(crate) fn retain(&self, staged: StagedBlobs) {
-        let mut pending = self.pending.borrow_mut();
-        pending.caps.extend(staged.caps);
-        pending.pins.extend(staged.pins);
+        self.pending.borrow_mut().0.extend(staged.0);
     }
 
-    pub(crate) async fn save_blob(&self, bytes: &[u8]) -> Result<BlobCap> {
-        let (cap, pin) = self.storage.snapshot().await?.save_blob(bytes).await?;
-        self.pending.borrow_mut().retain(cap.clone(), pin);
-        Ok(cap)
+    pub(crate) async fn save_blob(&self, bytes: &[u8]) -> Result<ChunkCap> {
+        let blob = self.storage.snapshot().await?.stage_blob(bytes).await?;
+        Ok(self.pending.borrow_mut().retain(blob))
     }
 
-    pub fn staged_blobs(&self) -> Vec<BlobCap> {
-        self.pending.borrow().caps.clone()
+    pub fn staged_blobs(&self) -> Vec<ChunkCap> {
+        self.pending.borrow().0.iter().map(capability).collect()
     }
 
     /// Call after every effect in the batch reaches a durable publication boundary.
@@ -196,8 +112,7 @@ impl BlobStager {
         if bytes.len() <= 16 * 1024 {
             return Ok(());
         }
-        let (cap, pin) = self.storage.snapshot().await?.save_blob(&bytes).await?;
-        self.pending.borrow_mut().retain(cap.clone(), pin);
+        let cap = self.save_blob(&bytes).await?;
         let artifact_id = format!("output-{}", hex::encode(id.0));
         let view_id = format!("view-{artifact_id}");
         let file = octoii_core::llm::FileRef {

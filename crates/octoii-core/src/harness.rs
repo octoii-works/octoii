@@ -1,8 +1,8 @@
 //! Product-side data for external turns and native provider interactions.
 
+use octoii_e2ee::DeviceId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siphon_store::DeviceId;
 
 use crate::{
     agent::ApprovalDecision, driver::HarnessInstanceRef, llm::LlmResponse, schema::WorkspaceId,

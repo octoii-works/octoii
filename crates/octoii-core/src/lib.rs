@@ -20,6 +20,3 @@ pub mod secrets;
 pub mod stream;
 pub mod verify;
 pub mod view;
-
-#[cfg(test)]
-mod sim;
