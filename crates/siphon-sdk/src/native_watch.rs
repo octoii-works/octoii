@@ -1,7 +1,7 @@
 use std::{ffi::c_void, ptr, rc::Rc};
 
+use super::NativeLibrary;
 use bytes::Bytes;
-use libloading::Library;
 
 use crate::volume::{ArchivePolicy, Cursor, HostId, VolumeId, WatchEvent};
 
@@ -38,13 +38,16 @@ type OpenWatch = unsafe extern "C" fn(
 pub(super) struct WatchApi(OpenWatch);
 
 impl WatchApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_VOLUME_WATCH == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned binary and negotiated the volume watch capability.
         Ok(Some(Self(unsafe {
-            *library.get(b"siphon_volume_watch_open")?
+            library.get(b"siphon_volume_watch_open")?
         })))
     }
 }

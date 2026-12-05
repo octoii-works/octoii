@@ -1,7 +1,7 @@
 use std::{ffi::c_void, ptr, rc::Rc, sync::Arc};
 
+use super::NativeLibrary;
 use bytes::Bytes;
-use libloading::Library;
 
 use crate::volume::{ArchivePolicy, BlobRef, ScanOrder, ScanPage};
 
@@ -60,18 +60,21 @@ pub(super) struct ScanApi {
 }
 
 impl ScanApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_VOLUME_SCAN == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned v1 binary and queried its scan capability.
         unsafe {
             Ok(Some(Self {
-                open: *library.get(b"siphon_read_view_open_archived")?,
-                prefix: *library.get(b"siphon_read_view_scan_prefix")?,
-                range: *library.get(b"siphon_read_view_scan_range")?,
+                open: library.get(b"siphon_read_view_open_archived")?,
+                prefix: library.get(b"siphon_read_view_scan_prefix")?,
+                range: library.get(b"siphon_read_view_scan_range")?,
                 open_async: if capabilities & CAP_VOLUME_ASYNC_OPEN != 0 {
-                    Some(*library.get(b"siphon_read_view_open_async")?)
+                    Some(library.get(b"siphon_read_view_open_async")?)
                 } else {
                     None
                 },

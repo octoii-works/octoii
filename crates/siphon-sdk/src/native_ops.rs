@@ -1,6 +1,6 @@
 use std::{ffi::c_void, rc::Rc};
 
-use libloading::Library;
+use super::NativeLibrary;
 
 use crate::volume::{AdvanceOutcome, ArchivePolicy, Cursor, HlcTimestamp, LeaseGuard, StagedBlob};
 
@@ -52,18 +52,21 @@ pub(super) struct OperationsApi {
 }
 
 impl OperationsApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_VOLUME_OPERATIONS == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned v1 library and operations capability.
         unsafe {
             Ok(Some(Self {
-                stage: *library.get(b"siphon_volume_stage_blob_async")?,
-                lease_time: *library.get(b"siphon_volume_lease_time")?,
-                advance: *library.get(b"siphon_read_view_advance")?,
+                stage: library.get(b"siphon_volume_stage_blob_async")?,
+                lease_time: library.get(b"siphon_volume_lease_time")?,
+                advance: library.get(b"siphon_read_view_advance")?,
                 archive: if capabilities & CAP_VOLUME_ARCHIVE != 0 {
-                    Some(*library.get(b"siphon_volume_archive_stream")?)
+                    Some(library.get(b"siphon_volume_archive_stream")?)
                 } else {
                     None
                 },

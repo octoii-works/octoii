@@ -5,7 +5,7 @@ use std::{
     slice,
 };
 
-use libloading::Library;
+use super::NativeLibrary;
 
 use super::{
     Callback, Engine, Error, LocalFuture, OK, VolumeReadAccess, VolumeReadAccessWire, complete,
@@ -55,16 +55,14 @@ pub(super) type ReplicaPull = unsafe extern "C" fn(
 ) -> u32;
 
 pub(super) unsafe fn load(
-    library: &Library,
+    library: &NativeLibrary,
     capabilities: u64,
 ) -> Result<Option<ReplicaPull>, Error> {
     if capabilities & CAP_VOLUME_REPLICA_PULL == 0 {
         return Ok(None);
     }
     // SAFETY: The caller verified the binary and advertised replica capability.
-    Ok(Some(*unsafe {
-        library.get(b"siphon_volume_replica_pull")
-    }?))
+    Ok(Some(unsafe { library.get(b"siphon_volume_replica_pull") }?))
 }
 
 /// A bounded round trip to an authenticated Blind Hub. Implementations verify

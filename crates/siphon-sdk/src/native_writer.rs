@@ -5,8 +5,8 @@ use std::{
     sync::Arc,
 };
 
+use super::NativeLibrary;
 use bytes::Bytes;
-use libloading::Library;
 use zeroize::Zeroize;
 
 use crate::{
@@ -173,31 +173,34 @@ pub(super) struct WriteApi {
 }
 
 impl WriteApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_FENCED_WRITE == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned v1 library and queried its writer capability.
         unsafe {
             Ok(Some(Self {
-                open: *library.get(b"siphon_volume_writer_open")?,
+                open: library.get(b"siphon_volume_writer_open")?,
                 hub: if capabilities & CAP_HUB_WRITE != 0 {
                     Some(HubWriteApi {
-                        open: *library.get(b"siphon_volume_hub_writer_open")?,
-                        publish_roster: *library.get(b"siphon_volume_hub_publish_roster")?,
-                        prepare_gc: *library.get(b"siphon_volume_hub_prepare_gc")?,
-                        refresh: *library.get(b"siphon_volume_hub_refresh")?,
+                        open: library.get(b"siphon_volume_hub_writer_open")?,
+                        publish_roster: library.get(b"siphon_volume_hub_publish_roster")?,
+                        prepare_gc: library.get(b"siphon_volume_hub_prepare_gc")?,
+                        refresh: library.get(b"siphon_volume_hub_refresh")?,
                     })
                 } else {
                     None
                 },
-                free: *library.get(b"siphon_volume_writer_free")?,
-                lease: *library.get(b"siphon_volume_lease")?,
-                commit: *library.get(b"siphon_volume_commit")?,
-                tombstone: *library.get(b"siphon_volume_tombstone")?,
-                stage: *library.get(b"siphon_volume_stage_blob")?,
-                reference: *library.get(b"siphon_staged_blob_ref")?,
-                free_blob: *library.get(b"siphon_staged_blob_free")?,
+                free: library.get(b"siphon_volume_writer_free")?,
+                lease: library.get(b"siphon_volume_lease")?,
+                commit: library.get(b"siphon_volume_commit")?,
+                tombstone: library.get(b"siphon_volume_tombstone")?,
+                stage: library.get(b"siphon_volume_stage_blob")?,
+                reference: library.get(b"siphon_staged_blob_ref")?,
+                free_blob: library.get(b"siphon_staged_blob_free")?,
             }))
         }
     }

@@ -224,6 +224,9 @@ pub enum Error {
     ArtifactLock,
     #[error("cannot load the Siphon library: {0}")]
     Load(#[from] libloading::Error),
+    #[cfg(target_vendor = "apple")]
+    #[error("the linked executable does not export {0}")]
+    LinkedSymbol(String),
     #[error("unsupported Siphon ABI version {0}")]
     AbiVersion(u32),
     #[error("the native library lacks the required capabilities")]
@@ -266,8 +269,39 @@ struct Abi {
     sync: Option<sync::SyncApi>,
     replica_pull: Option<replica::ReplicaPull>,
     operations: Option<ops::OperationsApi>,
-    _library: Library,
-    _directory: tempfile::TempDir,
+    _library: NativeLibrary,
+}
+
+enum NativeLibrary {
+    Verified {
+        library: Library,
+        _directory: tempfile::TempDir,
+    },
+    #[cfg(target_vendor = "apple")]
+    MainImage,
+}
+
+impl NativeLibrary {
+    /// The caller must use the exact C ABI function-pointer type for the symbol.
+    unsafe fn get<T: Copy>(&self, name: &[u8]) -> Result<T, Error> {
+        match self {
+            Self::Verified { library, .. } => Ok(*unsafe { library.get(name)? }),
+            #[cfg(target_vendor = "apple")]
+            Self::MainImage => {
+                let name = CString::new(name).map_err(|_| Error::Path)?;
+                // SAFETY: Look up SDK constants in the linked executable only. The
+                // calling table supplies the correct C ABI pointer type for each name.
+                let pointer = unsafe { libc::dlsym(libc::RTLD_MAIN_ONLY, name.as_ptr()) };
+                if pointer.is_null() || std::mem::size_of::<T>() != std::mem::size_of_val(&pointer)
+                {
+                    return Err(Error::LinkedSymbol(name.to_string_lossy().into_owned()));
+                }
+                // SAFETY: The checked non-null address has pointer size and T is
+                // the exact function-pointer type from the v1 symbol table.
+                Ok(unsafe { std::mem::transmute_copy(&pointer) })
+            }
+        }
+    }
 }
 
 pub struct NativeSiphon(Arc<Abi>);
@@ -313,33 +347,48 @@ impl NativeSiphon {
         }
 
         // SAFETY: The native artifact matches the caller's trusted binary pin.
-        // All symbol signatures below are the documented C declarations for v1.
+        let library = unsafe { Library::new(&copy)? };
+        Self::from_library(NativeLibrary::Verified {
+            library,
+            _directory: directory,
+        })
+    }
+
+    /// Use Siphon v1 statically linked into the signed Apple host executable.
+    /// The host build must verify the static archive's SHA-256 pin before linking.
+    #[cfg(target_vendor = "apple")]
+    pub fn load_linked() -> Result<Self, Error> {
+        Self::from_library(NativeLibrary::MainImage)
+    }
+
+    fn from_library(library: NativeLibrary) -> Result<Self, Error> {
+        // SAFETY: Both entry points load only the host's trusted ABI. The
+        // table's C declarations match the frozen v1 header.
         unsafe {
-            let library = Library::new(&copy)?;
-            let version: unsafe extern "C" fn() -> u32 = *library.get(b"siphon_abi_version")?;
+            let version: unsafe extern "C" fn() -> u32 = library.get(b"siphon_abi_version")?;
             let version = version();
             if version != ABI_VERSION {
                 return Err(Error::AbiVersion(version));
             }
             let capabilities: unsafe extern "C" fn() -> u64 =
-                *library.get(b"siphon_capabilities")?;
+                library.get(b"siphon_capabilities")?;
             let capabilities = capabilities();
             if capabilities & REQUIRED_CAPABILITIES != REQUIRED_CAPABILITIES {
                 return Err(Error::MissingCapabilities);
             }
             let open_read_only = if capabilities & READ_ONLY_HEAD == READ_ONLY_HEAD {
-                Some(*library.get(b"siphon_engine_open_read_only")?)
+                Some(library.get(b"siphon_engine_open_read_only")?)
             } else {
                 None
             };
             let volume_read = if capabilities & VOLUME_POINT_READ == VOLUME_POINT_READ {
                 Some(VolumeReadApi {
-                    open: *library.get(b"siphon_read_view_open")?,
-                    cursor: *library.get(b"siphon_read_view_cursor")?,
-                    get: *library.get(b"siphon_read_view_get")?,
-                    row_blobs: *library.get(b"siphon_read_view_row_blobs")?,
-                    blob: *library.get(b"siphon_read_view_blob")?,
-                    free: *library.get(b"siphon_read_view_free")?,
+                    open: library.get(b"siphon_read_view_open")?,
+                    cursor: library.get(b"siphon_read_view_cursor")?,
+                    get: library.get(b"siphon_read_view_get")?,
+                    row_blobs: library.get(b"siphon_read_view_row_blobs")?,
+                    blob: library.get(b"siphon_read_view_blob")?,
+                    free: library.get(b"siphon_read_view_free")?,
                 })
             } else {
                 None
@@ -353,18 +402,18 @@ impl NativeSiphon {
             let replica_pull = replica::load(&library, capabilities)?;
             let operations = ops::OperationsApi::load(&library, capabilities)?;
             Ok(Self(Arc::new(Abi {
-                open: *library.get(b"siphon_engine_open")?,
+                open: library.get(b"siphon_engine_open")?,
                 open_read_only,
-                head: *library.get(b"siphon_engine_head")?,
-                watch: *library.get(b"siphon_watch_open")?,
-                watch_close: *library.get(b"siphon_watch_close")?,
-                close: *library.get(b"siphon_engine_close")?,
-                engine_free: *library.get(b"siphon_engine_free")?,
-                bytes_data: *library.get(b"siphon_bytes_data")?,
-                bytes_free: *library.get(b"siphon_bytes_free")?,
-                view_open: *library.get(b"siphon_head_view_open")?,
-                view_read: *library.get(b"siphon_head_view_read")?,
-                view_free: *library.get(b"siphon_head_view_free")?,
+                head: library.get(b"siphon_engine_head")?,
+                watch: library.get(b"siphon_watch_open")?,
+                watch_close: library.get(b"siphon_watch_close")?,
+                close: library.get(b"siphon_engine_close")?,
+                engine_free: library.get(b"siphon_engine_free")?,
+                bytes_data: library.get(b"siphon_bytes_data")?,
+                bytes_free: library.get(b"siphon_bytes_free")?,
+                view_open: library.get(b"siphon_head_view_open")?,
+                view_read: library.get(b"siphon_head_view_read")?,
+                view_free: library.get(b"siphon_head_view_free")?,
                 volume_read,
                 volume_write,
                 volume_scan,
@@ -375,7 +424,6 @@ impl NativeSiphon {
                 replica_pull,
                 operations,
                 _library: library,
-                _directory: directory,
             })))
         }
     }

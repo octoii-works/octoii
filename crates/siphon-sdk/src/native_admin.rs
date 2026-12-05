@@ -5,7 +5,7 @@ use std::{
     ptr::{self, NonNull},
 };
 
-use libloading::Library;
+use super::NativeLibrary;
 
 use crate::volume::{
     BackupManifest, BackupOptions, ColdSegmentPolicy, GcReport, RestoreOptions, StorageMetrics,
@@ -64,18 +64,21 @@ pub(super) struct AdminApi {
 }
 
 impl AdminApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_VOLUME_LOCAL_ADMIN == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned v1 binary and negotiated this capability.
         unsafe {
             Ok(Some(Self {
-                gc: *library.get(b"siphon_volume_gc")?,
-                metrics: *library.get(b"siphon_volume_metrics")?,
-                export: *library.get(b"siphon_volume_export_backup")?,
-                restore: *library.get(b"siphon_volume_restore_backup")?,
-                open_restored: *library.get(b"siphon_engine_open_restored")?,
+                gc: library.get(b"siphon_volume_gc")?,
+                metrics: library.get(b"siphon_volume_metrics")?,
+                export: library.get(b"siphon_volume_export_backup")?,
+                restore: library.get(b"siphon_volume_restore_backup")?,
+                open_restored: library.get(b"siphon_engine_open_restored")?,
             }))
         }
     }

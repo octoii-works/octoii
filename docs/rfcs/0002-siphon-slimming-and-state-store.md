@@ -224,6 +224,8 @@ Siphon 私有仓库
 
 Proc daemon 默认从可执行文件所在目录加载 `siphon-sdk.lock`，开发和测试可以用 `OCTOII_SIPHON_LOCK` 指向可信部署目录中的锁文件。锁的两行分别为 `siphon_abi_v1` 和 `sha256 <64 位十六进制摘要>`。SDK 校验与锁同目录的 `libsiphon.dylib` 或 `libsiphon.so`，再从私有副本握手并加载。缺少锁、摘要不符或能力不足时，daemon 启动失败。
 
+iOS 宿主在构建时校验专用 `libsiphon.a` 的 `siphon-sdk.lock`，再把校验过的归档链接到签名主可执行映像。Rust 宿主对 ABI v1 符号逐个指定链接器 `-u`，并使用 `-export_dynamic` 保留导出。SDK 只从主映像解析符号并校验 ABI 版本及能力。发布工程须对参与链接的实际归档校验摘要。
+
 从当前 Siphon Slice 3 提交构建动态库后，可用以下命令为已审核的部署制品生成锁。把 `libsiphon.dylib` 换成目标平台实际生成的库文件名。
 
 ```sh

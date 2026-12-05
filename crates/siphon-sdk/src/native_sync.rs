@@ -4,7 +4,7 @@ use std::{
     slice,
 };
 
-use libloading::Library;
+use super::NativeLibrary;
 
 use crate::{
     StoreError,
@@ -52,16 +52,19 @@ pub(super) struct SyncApi {
 }
 
 impl SyncApi {
-    pub(super) unsafe fn load(library: &Library, capabilities: u64) -> Result<Option<Self>, Error> {
+    pub(super) unsafe fn load(
+        library: &NativeLibrary,
+        capabilities: u64,
+    ) -> Result<Option<Self>, Error> {
         if capabilities & CAP_VOLUME_SYNC == 0 {
             return Ok(None);
         }
         // SAFETY: The caller verified the pinned v1 library and sync capability.
         unsafe {
             Ok(Some(Self {
-                bind: *library.get(b"siphon_engine_bind_sync")?,
-                configure: *library.get(b"siphon_volume_configure_sync")?,
-                status: *library.get(b"siphon_volume_sync_status")?,
+                bind: library.get(b"siphon_engine_bind_sync")?,
+                configure: library.get(b"siphon_volume_configure_sync")?,
+                status: library.get(b"siphon_volume_sync_status")?,
             }))
         }
     }

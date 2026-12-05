@@ -5205,6 +5205,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "hex",
+ "libc",
  "libloading",
  "octoii-e2ee",
  "postcard",
