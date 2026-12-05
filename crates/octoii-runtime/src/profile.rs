@@ -22,6 +22,15 @@ use zeroize::Zeroizing;
 
 use crate::{HostClock, Result};
 
+#[cfg(unix)]
+mod exec_grants;
+#[cfg(unix)]
+mod exec_replica;
+#[cfg(unix)]
+pub use exec_grants::{ExecPeerGrant, ExecPeerGrants, VerifiedExecPeer};
+#[cfg(unix)]
+pub use exec_replica::ExecReplicaGrant;
+
 const MEMBERSHIP: &str = "membership.json";
 
 pub struct LocalProfile {

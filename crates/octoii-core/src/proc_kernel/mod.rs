@@ -5,6 +5,7 @@ mod block;
 mod drivers;
 mod gate;
 mod kernel;
+mod remote;
 mod syscall;
 mod transcript;
 

@@ -4,6 +4,8 @@ Octoii runs agents and commands as Procs in Sessions attached to registered Work
 
 The current contracts are defined in [Proc kernel RFC](rfcs/0001-agent-os-proc-kernel.md), [state store RFC](rfcs/0002-siphon-slimming-and-state-store.md), [terminal RFC](rfcs/0003-octoii-term-spec.md), and [display RFC](rfcs/0004-octara-display-server.md).
 
+The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use `octara* 0.4.0` from `crates.io`. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
+
 | Component | Responsibility |
 | --- | --- |
 | `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed transcript and Block identity. |

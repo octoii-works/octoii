@@ -12,7 +12,9 @@ pub use clock::HostClock;
 #[cfg(unix)]
 pub use hub_transport::HttpsHub;
 #[cfg(unix)]
-pub use mobile_approval::MobileApprover;
+pub use mobile_approval::{MobileApprovalReview, MobileApprover};
+#[cfg(unix)]
+pub use profile::{ExecPeerGrant, ExecPeerGrants, ExecReplicaGrant, VerifiedExecPeer};
 pub use profile::{LocalProfile, ProcVolumeCredentials};
 
 pub type Error = std::io::Error;

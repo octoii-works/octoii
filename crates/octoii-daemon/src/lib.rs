@@ -1,6 +1,10 @@
 //! Resident Agent-OS process and display server.
 #[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
 mod acp;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod exec_peer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod exec_protocol;
 #[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
 mod harness;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -163,18 +163,29 @@ impl State {
             return;
         };
         self.delivery.session = Some(session);
-        if let Err(error) = self
+        let mut exits = Vec::new();
+        let result = self
             .store
-            .consume_mobile_approvals(session, |ticket| {
-                self.delivery_target(ticket.target)
-                    .is_ok_and(|target| target == session)
-                    && self
-                        .checkout_generation(session)
-                        .is_ok_and(|generation| generation == ticket.checkout_generation)
-            })
-            .await
-        {
-            tracing::debug!(%error, "Mobile approval Inbox could not advance");
+            .consume_session_inbox(
+                session,
+                || self.checkout_generation(session).ok(),
+                |ticket| {
+                    self.delivery_target(ticket.target)
+                        .is_ok_and(|target| target == session)
+                },
+                &mut exits,
+            )
+            .await;
+        for exit in exits {
+            if let Err(error) = self
+                .kernel
+                .transition(exit.instance, exit.status, exit.exited_ms)
+            {
+                tracing::warn!(%error, proc = %exit.instance.proc_id, "remote exit projection could not advance");
+            }
+        }
+        if let Err(error) = result {
+            tracing::debug!(%error, "Session Inbox could not advance");
         }
         for queue in [Queue::Alarms, Queue::Outbox, Queue::Ready] {
             if let Err(error) = self.poll_queue(session, queue, now_ms).await {

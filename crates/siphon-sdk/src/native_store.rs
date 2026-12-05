@@ -126,6 +126,24 @@ impl NativeVolumeStore {
             .map_err(storage_error)
     }
 
+    /// Open the verified local replica, including its detached Inbox, without Hub I/O.
+    pub async fn open_cached_view(
+        &self,
+        volume: VolumeId,
+    ) -> Result<NativeReadSnapshot, StoreError> {
+        self.read_snapshot(self.volume(volume)?).await
+    }
+
+    async fn read_snapshot(&self, volume: &Volume) -> Result<NativeReadSnapshot, StoreError> {
+        let native = self
+            .engine
+            .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)?;
+        NativeReadSnapshot::new(native)
+    }
+
     pub async fn rebase_inbox(&self, volume: VolumeId, cutoff_ms: u64) -> Result<(), StoreError> {
         self.writer(volume)?
             .rebase_inbox(cutoff_ms)
@@ -241,13 +259,7 @@ impl VolumeReader for NativeVolumeStore {
     fn open_view(&self, volume: VolumeId) -> LocalFuture<'_, Result<Self::View, StoreError>> {
         Box::pin(async move {
             let volume = self.read_access(volume).await?;
-            let native = self
-                .engine
-                .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
-                .map_err(storage_error)?
-                .await
-                .map_err(storage_error)?;
-            NativeReadSnapshot::new(native)
+            self.read_snapshot(volume).await
         })
     }
 

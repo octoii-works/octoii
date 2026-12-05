@@ -172,6 +172,8 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 ### Slice 4 退出门禁（统一 Block、内置真 VT、全混合图层与四步故障投影）
 1. **参考硬件渲染基准（区分默认参数与实测承诺）**：复用 M4B `FrameTelemetry`，在参考 Apple Silicon 桌面设备上验证 Stage 视图切换与 Follow 跟随 p95 < 20 ms，以及内置 VT 终端在高速刷屏基准（如 `cargo test` / spinner）下的流畅帧率与零 UI 阻塞。
    - Apple Silicon 投影基线可用 `cargo test -p octoii-desktop --lib stage_frame_telemetry_under_terminal_output -- --ignored --nocapture` 复测。该测试测量无窗口 Stage、Follow 和 VT 到 UI 投影，记录 Octara 投影耗时。原生窗口呈现、显示器帧率和真实 PTY 持续负载仍需按本门禁单独验收。
+   - 原生基线在 M4 MacBook Air 的 60 Hz 窗口会话上使用 `f480325`、Metal 4 和每组 40 次操作。桌面收到命令到实际 scanout 的 p95 为 Stage 空闲 70.48 ms、高刷 146.32 ms，Follow 空闲 134.82 ms、高刷 116.91 ms。显示回调到 scanout 的 p95 为 49.86–49.94 ms。并行编译造成了主机压力。稳定刷屏阶段的呈现速率为 38.05 FPS，随后 20 次重入中有 3 次等待首个实时 VT 超时。此基线未达到本门禁，终端切换优化需按同一口径复测。
+   - Metal 3 对照试验的显示回调到 scanout 的 p95 为 49.83–49.92 ms。两种提交方式的显示目标时间均约领先回调 49.8 ms，实际呈现时间吻合该显示目标。高刷 Follow 样本有超时，短试验不用于比较两种后端的吞吐。
 2. **混合窗口 `ui shot` 与 `init.ts` 权限隔离验收**：
    - 构造同时包含受控 `Browser`、未授 `terminal:capture` 的普通终端、另一 `Session` Pane、正在展示的 `SecuritySurface` 与 `Redacted<T>` 哨兵的混合窗口，明确断言每个获权 Pane 可出现的像素范围，验证未授权终端、未知图层与采样敏感背景的缓存纹理全部被排除；
    - 验证未经宿主授权的 `init.ts` 配置重载被拒绝，且脚本注册快捷键无法绕过 `Gate` 触发高权动作或替代生物审批。

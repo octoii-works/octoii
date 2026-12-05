@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use octoii_core::proc_kernel::{SessionId, is_mobile_approval};
+use octoii_core::proc_kernel::SessionId;
 use octoii_storage::{
     CATALOG_SESSION_INDEX, HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume,
     VolumeReader,
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    projection::{PendingState, decode, read_session},
+    projection::{decode, read_session},
     ui_os::WorkbenchSnapshot,
 };
 
@@ -212,6 +212,13 @@ impl DesktopReader {
             } else {
                 read_session(&store, id, 0, now_ms).await?
             };
+            snapshot.pending.insert(
+                id,
+                projection
+                    .approval_activity()
+                    .map(|approval| approval.state)
+                    .collect(),
+            );
             snapshot.sessions.push(projection.session);
             snapshot.processes.extend(projection.procs);
             snapshot.transcripts.extend(
@@ -219,22 +226,6 @@ impl DesktopReader {
                     .transcripts
                     .into_iter()
                     .map(|tail| (tail.instance, Arc::new(tail))),
-            );
-            snapshot.pending.insert(
-                id,
-                projection
-                    .pending
-                    .into_iter()
-                    .filter(|intent| is_mobile_approval(&intent.intent.payload))
-                    .map(|intent| intent.state)
-                    .chain(
-                        projection
-                            .approval_receipts
-                            .into_iter()
-                            .filter(|receipt| is_mobile_approval(&receipt.signed))
-                            .map(|receipt| PendingState::from(receipt.status)),
-                    )
-                    .collect(),
             );
         }
         Ok(snapshot)

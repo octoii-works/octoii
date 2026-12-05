@@ -15,3 +15,14 @@ The Workbench reads the same transcript schema regardless of driver. A committed
 The daemon records dispatch reservations before calling a provider. Its lease and checkout generation fence both dispatch and approval. An interrupted delivery remains **Unknown** when the runtime cannot prove its outcome. An offline signature represents intent in the Inbox and becomes an execution receipt only after canonical consumption. [Tools and execution](TOOLS.md)
 
 Remote placement adds an authenticated peer and receiver-side authorization to the same Proc contract. Its required lease, origin fence and migration behavior are specified in [RFC-0001](rfcs/0001-agent-os-proc-kernel.md).
+
+## Pairing a remote command host
+
+1. Register the two checkout directories under the same logical Workspace ID. On the receiver, `octoii session create --workspace <receiver-path> --workspace-id <origin-workspace-id>` registers the local directory and verifies its local filesystem identity.
+2. Provision the Session’s current signed roster and recipient-sealed key envelopes. The origin has the canonical writer role. The receiver has read and detached Inbox write access. Install the receiver entry in `<profile>/proc.v1/exec-replicas.json` and the Hub endpoint in `<profile>/proc.v1/hub-endpoints.json`.
+3. Compare the output of `octoii peer identity` out of band. On the receiver, authorize the origin with `octoii peer grant <origin-id> <workspace-id> <generation> --ceiling full`. Export the receiver daemon’s contact with `octoii peer address`. On the origin, install it with `octoii peer route <receiver-id> <contact-file> --name vps`.
+4. Launch with `octoii proc spawn-remote --session <session-id> --host vps --checkout <receiver-path> -- <absolute-program> [args]`. Inspect the resulting Proc with its host-qualified reference. `octoii proc refresh-remote vps/p3` requests current status from the authenticated receiver. Signed exit receipts can also arrive through the Session Inbox when the origin reconnects.
+
+This launch route currently covers explicit Full-access pipe commands. The receiver revalidates its local registration, grant, current Hub lease and exact action signature. A lost start reply leaves the Proc **Unknown**. Pairing and replica provisioning grant separate privileges. `peer revoke` removes the receiver’s grant for subsequent requests.
+
+On each host, `octoii session relocate-workspace <workspace-id> <destination>` advances the registered checkout generation after local Procs and receiver-side dispatches settle. Recovery resumes the journaled registration change after interruption. Existing approvals and peer grants carry their prior generation. For execution at the new checkout, approve the new receiver generation.

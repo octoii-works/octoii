@@ -21,11 +21,18 @@ pub enum DriverKind {
     Acp { extension_id: String },
     Direct { provider: DirectProvider },
     Builtin,
+    RemoteCommand,
 }
 
 impl Default for DriverKind {
     fn default() -> Self {
         Self::Pty { agent: None }
+    }
+}
+
+impl DriverKind {
+    pub fn has_transcript(&self) -> bool {
+        matches!(self, Self::Acp { .. } | Self::Direct { .. } | Self::Builtin)
     }
 }
 
@@ -65,6 +72,13 @@ pub struct DriverAdmission {
 }
 
 impl DriverAdmission {
+    pub fn remote_command() -> Self {
+        Self {
+            account_authorized: true,
+            ..Self::default()
+        }
+    }
+
     pub fn native_pty() -> Self {
         Self {
             caps: DriverCaps {

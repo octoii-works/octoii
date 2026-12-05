@@ -65,10 +65,12 @@ impl ProcStore {
         Ok(ticket)
     }
 
-    pub(in crate::proc_os) async fn consume_mobile_approvals(
+    pub(in crate::proc_os) async fn consume_session_inbox(
         &self,
         session: SessionId,
+        checkout_generation: impl Fn() -> Option<u64>,
         eligible: impl Fn(&MobileApprovalTicket) -> bool,
+        exits: &mut Vec<super::RemoteExitProjection>,
     ) -> Result<()> {
         let volume = Volume::Session(session.0);
         let cache = self.volumes.open_view(volume).await?;
@@ -82,6 +84,7 @@ impl ProcStore {
             let now = self.volumes.lease_time(&lease).await?.physical_ms;
             let view = self.volumes.open_view(volume).await?;
             let mut writes = Vec::new();
+            let mut committed_exits = Vec::new();
             let mut seen = BTreeSet::new();
             for entry in batch.entries {
                 let id = DispatchId(entry.id);
@@ -90,6 +93,20 @@ impl ProcStore {
                     continue;
                 }
                 if !is_mobile_approval(&entry.payload) {
+                    if crate::exec_protocol::ExecExit::is_payload(&entry.payload)
+                        && super::exec_receipts::consume_exit(
+                            &view,
+                            &lease,
+                            sender,
+                            &entry,
+                            now,
+                            &mut writes,
+                            &mut committed_exits,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
                     let key = SessionKey::InboxQuarantine {
                         sender: sender.0,
                         id: id.0,
@@ -125,7 +142,10 @@ impl ProcStore {
                         let valid_signature = ticket.verify_intent(&entry.payload).is_ok();
                         if valid_signature {
                             let ready_key = SessionKey::ReadyDelivery(id.0).encode();
-                            if !lease_matches(ticket, &lease) || now >= ticket.expires_ms {
+                            if !lease_matches(ticket, &lease)
+                                || now >= ticket.expires_ms
+                                || checkout_generation() != Some(ticket.checkout_generation)
+                            {
                                 status = MobileApprovalStatus::Expired;
                             } else if eligible(ticket)
                                 && view.get(&decision_key(id)).await?.is_none()
@@ -184,6 +204,7 @@ impl ProcStore {
             self.volumes
                 .commit(volume, &lease, Some(view.cursor()), writes)
                 .await?;
+            exits.extend(committed_exits);
         }
         Ok(())
     }

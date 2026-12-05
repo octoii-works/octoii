@@ -15,10 +15,10 @@ use octoii_client::ui_os::UiError;
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
     DriverKind, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot,
-    LocalProcState, Operation, ProcClaims, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef,
-    ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord, SpawnRequest,
-    Syscall, SyscallReply, TerminalKey, TranscriptPage, ViewerId, ViewerRole, WorkspaceId,
-    WorkspaceRegistration,
+    LocalProcState, Operation, ProcClaims, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
+    ProcRef, ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord,
+    SpawnRequest, Syscall, SyscallReply, TerminalKey, TranscriptPage, ViewerId, ViewerRole,
+    WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::HostClock;
 use octoii_term::{
@@ -32,7 +32,7 @@ use tokio::{
 };
 
 use super::{
-    pty,
+    pty, pty_snapshots,
     search::TranscriptIndex,
     store::{LocalBinding, PendingDispatch, ProcCredentialRecord, ProcStore, host_error},
     terminal,
@@ -53,6 +53,17 @@ mod display_blocks;
 mod display_previews;
 #[path = "display_scenes.rs"]
 mod display_scenes;
+#[path = "exec_exits.rs"]
+mod exec_exits;
+#[cfg(test)]
+#[path = "exec_golden.rs"]
+mod exec_golden;
+#[path = "exec_origin.rs"]
+mod exec_origin;
+#[path = "exec_receiver.rs"]
+mod exec_receiver;
+#[path = "relocate_workspace.rs"]
+mod relocate_workspace;
 #[path = "tool_gateway.rs"]
 pub(super) mod tool_gateway;
 use tool_gateway::ToolGateway;
@@ -66,6 +77,7 @@ pub(super) struct Runtime {
     host_secret: HolderAuthToken,
     socket: PathBuf,
     active_terminal: watch::Sender<Option<ActiveTerminal>>,
+    exec_endpoint: Option<crate::exec_peer::ExecEndpoint>,
 }
 
 pub(super) struct ApprovalDispatchGate {
@@ -107,6 +119,8 @@ struct State {
     terms: BTreeMap<ProcInstance, HeldTerminal>,
     index: TranscriptIndex,
     delivery: delivery::DeliveryPoll,
+    exec_receivers: exec_receiver::ExecReceivers,
+    exec_exits: exec_exits::ExecExits,
     tool_state: Weak<Mutex<State>>,
     tool_socket: PathBuf,
     clock: HostClock,
@@ -167,6 +181,8 @@ impl Runtime {
         let host = HostId(profile.device_id().0);
         let kernel = store.load_kernel(host).await?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
+        let exec_exits = exec_exits::ExecExits::open(&directory, profile.exec_device_signer())
+            .map_err(host_error)?;
         let clock = profile.clock();
         let state = Rc::new_cyclic(|weak| {
             Mutex::new(State {
@@ -178,6 +194,8 @@ impl Runtime {
                 terms: BTreeMap::new(),
                 index: TranscriptIndex::default(),
                 delivery: delivery::DeliveryPoll::default(),
+                exec_receivers: exec_receiver::ExecReceivers::default(),
+                exec_exits,
                 tool_state: weak.clone(),
                 tool_socket: socket.clone(),
                 clock,
@@ -197,7 +215,16 @@ impl Runtime {
             host_secret: host_secret(&directory)?,
             socket,
             active_terminal: watch::channel(None).0,
+            exec_endpoint: None,
         })
+    }
+
+    pub(super) fn install_exec_endpoint(&mut self, endpoint: crate::exec_peer::ExecEndpoint) {
+        self.exec_endpoint = Some(endpoint);
+    }
+
+    pub(super) fn exec_endpoint(&self) -> Option<&crate::exec_peer::ExecEndpoint> {
+        self.exec_endpoint.as_ref()
     }
 
     fn now(&self) -> u64 {
@@ -272,9 +299,9 @@ impl Runtime {
     ) -> Result<TranscriptTail> {
         let mut state = self.state.lock().await;
         let record = state.transcript_proc(principal, target, self.now())?;
-        if matches!(record.driver, DriverKind::Pty { .. }) {
+        if !record.driver.has_transcript() {
             return Err(
-                GateError::Unsupported("use proc attach for a terminal process".into()).into(),
+                GateError::Unsupported("this Proc has no structured transcript".into()).into(),
             );
         }
         Ok(state
@@ -312,6 +339,18 @@ impl Runtime {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::SpawnRemote {
+                session,
+                executor,
+                checkout,
+                command,
+            } => {
+                self.spawn_remote_command(principal, session, executor, checkout, command)
+                    .await
+            }
+            Syscall::RefreshRemote { target } => {
+                self.refresh_remote_command(principal, target).await
+            }
             Syscall::ExecuteProc { code } => {
                 let gateway = ToolGateway {
                     state: Rc::downgrade(&self.state),
@@ -666,6 +705,11 @@ impl Runtime {
             }
         }
         state.poll_deliveries(now_ms).await;
+        state.exec_receivers.refresh();
+        let State {
+            exec_exits, store, ..
+        } = &mut *state;
+        exec_exits.reconcile(store, now_ms).await;
         state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "transcript index could not advance");
@@ -752,19 +796,28 @@ impl State {
         operation: fn(ProcInstance) -> Operation,
         now_ms: u64,
     ) -> Result<ProcInstance> {
-        let instance = self
-            .kernel
-            .resolve(target)
-            .map_err(|error| {
-                if principal.is_human() {
-                    error
-                } else {
-                    GateError::Unauthorized
-                }
-            })?
-            .instance();
-        self.kernel
-            .authorize(principal, operation(instance), now_ms)?;
+        let resolved = match &target.host {
+            Some(ProcHost::Name(name)) => crate::exec_peer::resolve_route(&self.profile_root, name)
+                .map_err(|_| GateError::UnknownHost)
+                .and_then(|host| self.kernel.resolve_at(host, &target.handle)),
+            _ => self.kernel.resolve(target),
+        };
+        let record = resolved.map_err(|error| {
+            if principal.is_human() {
+                error
+            } else {
+                GateError::Unauthorized
+            }
+        })?;
+        let instance = record.instance();
+        let operation = operation(instance);
+        self.kernel.authorize(principal, operation, now_ms)?;
+        if record.host != self.kernel.host() && !matches!(operation, Operation::ReadProc(_)) {
+            return Err(GateError::Unsupported(
+                "remote control requires an exec connection".into(),
+            )
+            .into());
+        }
         Ok(instance)
     }
 
@@ -776,7 +829,11 @@ impl State {
         now_ms: u64,
     ) -> Result<SyscallReply> {
         match syscall {
-            Syscall::WorkspaceRegister { path } => self.register(principal, &path, now_ms),
+            Syscall::WorkspaceRegister { path, id } => self.register(principal, &path, id, now_ms),
+            Syscall::WorkspaceRelocate {
+                workspace,
+                destination,
+            } => self.relocate_workspace(principal, workspace, destination, now_ms),
             Syscall::RequestMobileApproval {
                 target,
                 approver,
@@ -819,6 +876,30 @@ impl State {
                     now_ms,
                 )
                 .await
+            }
+            Syscall::SpawnRemote { .. } | Syscall::RefreshRemote { .. } => {
+                Err(GateError::Unauthorized.into())
+            }
+            Syscall::SpawnWithPtySnapshots { session, spec } => {
+                self.spawn(
+                    principal,
+                    Start::SpawnWithPtySnapshots(session),
+                    spec,
+                    socket,
+                    now_ms,
+                )
+                .await
+            }
+            Syscall::PublishPtySnapshot { target } => {
+                self.publish_pty_snapshot(principal, target, now_ms).await
+            }
+            Syscall::PtySnapshots { target, after } => {
+                self.kernel
+                    .authorize(principal, Operation::ReadProc(target), now_ms)?;
+                let record = self.kernel.proc(target)?;
+                Ok(SyscallReply::PtySnapshots(
+                    self.store.pty_snapshots(record, after).await?,
+                ))
             }
             Syscall::Kill { target, cascade } => {
                 self.stop(principal, &target, cascade, now_ms).await
@@ -935,7 +1016,13 @@ impl State {
                 .await
             }
             Syscall::SessionHandoff { target, spec } => {
-                let instance = self.kernel.resolve(&target)?.instance();
+                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
+                if self.kernel.proc(instance)?.host != self.kernel.host() {
+                    return Err(GateError::Unsupported(
+                        "remote handoff requires an exec connection".into(),
+                    )
+                    .into());
+                }
                 self.spawn(
                     principal,
                     Start::Existing(ExecutorEntrance::Handoff(instance)),
@@ -986,6 +1073,7 @@ impl State {
         &mut self,
         principal: &CallerPrincipal,
         path: &Path,
+        id: Option<WorkspaceId>,
         now_ms: u64,
     ) -> Result<SyscallReply> {
         self.ensure_writer()?;
@@ -999,13 +1087,13 @@ impl State {
         }
         let identity = pty::workspace_identity(&root).map_err(host_error)?;
         if let Some(existing) = self.kernel.workspaces().find(|row| row.root == root) {
-            if existing.identity != identity {
+            if existing.identity != identity || id.is_some_and(|id| id != existing.id) {
                 return Err(GateError::StaleWorkspace.into());
             }
             return Ok(SyscallReply::Workspace(existing.clone()));
         }
         let row = WorkspaceRegistration {
-            id: WorkspaceId(rand::random()),
+            id: id.unwrap_or_else(|| WorkspaceId(rand::random())),
             root,
             identity,
             generation: 1,
@@ -1053,6 +1141,12 @@ impl State {
         now_ms: u64,
     ) -> Result<SyscallReply> {
         self.ensure_writer()?;
+        let sync_snapshots = matches!(entry, Start::SpawnWithPtySnapshots(_));
+        if sync_snapshots
+            && (!principal.is_human() || !matches!(spec.driver, DriverKind::Pty { .. }))
+        {
+            return Err(GateError::Unauthorized.into());
+        }
         self.kernel.authorize(
             principal,
             Operation::CreateExecutor(entry.entrance()),
@@ -1090,12 +1184,20 @@ impl State {
         let proc_id = ProcId(rand::random());
         let new_session = match &entry {
             Start::Fork(destination) => Some(destination.session.clone()),
-            Start::Existing(_) => None,
+            Start::Existing(_) | Start::SpawnWithPtySnapshots(_) => None,
         };
         let staged = match entry {
             Start::Existing(entrance) => {
                 next.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
             }
+            Start::SpawnWithPtySnapshots(session) => next.begin_execution(
+                principal,
+                ExecutorEntrance::Spawn(session),
+                spec,
+                admission,
+                proc_id,
+                now_ms,
+            )?,
             Start::Fork(destination) => {
                 next.begin_fork(principal, destination, spec, admission, proc_id, now_ms)?
             }
@@ -1168,21 +1270,29 @@ impl State {
         )
         .map_err(host_error)?;
         let record = next.proc(instance)?.clone();
+        if sync_snapshots {
+            pty_snapshots::authorize(&request, offered.as_ref(), &launch)?;
+        }
         launch
             .env
             .insert("OCTOII_PROC_ID".into(), record.id.to_string().into());
         launch
             .env
             .insert("OCTOII_SESSION_ID".into(), session.to_string().into());
-        let credential = make_injection(
-            principal,
-            &record,
-            &request,
-            offered,
-            socket,
-            now_ms,
-            &mut launch,
-        )?;
+        let credential = if sync_snapshots {
+            // No managed credentials may reach a program whose display is published.
+            None
+        } else {
+            make_injection(
+                principal,
+                &record,
+                &request,
+                offered,
+                socket,
+                now_ms,
+                &mut launch,
+            )?
+        };
         self.persist_start(&old, next, new_session).await?;
         let manager = match self.pty.primary().await {
             Ok(manager) => manager,
@@ -1198,7 +1308,14 @@ impl State {
                 return Err(error);
             }
         };
-        let id = match manager.spawn(launch).await {
+        let spawned = if sync_snapshots {
+            manager
+                .spawn_with_screen_observations(launch, pty_snapshots::filter(None))
+                .await
+        } else {
+            manager.spawn(launch).await
+        };
+        let id = match spawned {
             Ok(id) => id,
             Err(error) => {
                 if matches!(error, TermError::Disconnected | TermError::Io(_)) {
@@ -1397,6 +1514,14 @@ impl State {
         let old = self.kernel.snapshot();
         let mut next = Kernel::rehydrate(old.clone())?;
         let accepted = next.begin_stop(principal, instance, cascade, now_ms)?;
+        for target in &accepted {
+            if next.proc(*target)?.host != self.kernel.host() {
+                return Err(GateError::Unsupported(
+                    "remote stop requires an exec connection".into(),
+                )
+                .into());
+            }
+        }
         self.publish(&old, next).await?;
         let mut stopped = Vec::new();
         for instance in accepted {
@@ -1470,6 +1595,22 @@ impl State {
             return self.refresh_structured(instance, proc, now_ms).await;
         }
         let record = self.kernel.proc(instance)?;
+        if !self.read_only
+            && let Some(term) = self.terms.get(&instance)
+        {
+            while let Some(screen) = term.handle.screen_observation() {
+                if let Some(trigger) = pty_snapshots::trigger(screen.boundary)
+                    && let Err(error) = self
+                        .store
+                        .append_pty_snapshot(record, trigger, screen.text.clone())
+                        .await
+                {
+                    tracing::warn!(proc = %record.id, %error, "could not publish settled PTY snapshot");
+                    break;
+                }
+                term.handle.acknowledge_screen_observation(&screen);
+            }
+        }
         if !record.state.is_terminal()
             && let Some(term) = self.terms.get(&instance)
             && let Some(status) = terminal::process_state(term.handle.info().state)
@@ -1477,6 +1618,35 @@ impl State {
             self.transition(instance, status, now_ms).await?;
         }
         Ok(())
+    }
+
+    async fn publish_pty_snapshot(
+        &mut self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        use octoii_core::proc_kernel::PtySnapshotReceipt;
+
+        self.ensure_writer()?;
+        if !principal.is_human() {
+            return Err(GateError::Unauthorized.into());
+        }
+        self.refresh(target, now_ms).await?;
+        let record = self.kernel.proc(target)?;
+        let text = if let Some(term) = self.terms.get(&target) {
+            term.handle.observe_screen_now().await.map_err(host_error)?
+        } else {
+            None
+        };
+        let receipt = if let Some(text) = text {
+            self.store
+                .append_pty_snapshot(record, pty_snapshots::Trigger::Manual, text)
+                .await?
+        } else {
+            PtySnapshotReceipt::Unavailable
+        };
+        Ok(SyscallReply::PtySnapshotPublished(receipt))
     }
 
     async fn refresh_structured(
@@ -1663,14 +1833,21 @@ impl State {
     }
 
     async fn recover(&mut self, now_ms: u64) -> Result<()> {
+        self.recover_workspace_relocation(now_ms)?;
         let records: Vec<_> = self.kernel.processes().cloned().collect();
         let mut groups = BTreeMap::<u64, Vec<(ProcRecord, LocalBinding)>>::new();
         for record in records {
             let instance = record.instance();
-            if !matches!(record.driver, DriverKind::Pty { .. }) {
+            if record.driver.has_transcript() {
                 self.index.register(instance);
             }
             if record.host != self.kernel.host() {
+                if record.driver == DriverKind::RemoteCommand
+                    && record.state == ProcState::Starting
+                    && let Err(error) = self.transition(instance, ProcState::Unknown, now_ms).await
+                {
+                    tracing::warn!(%error, proc = %record.id, "interrupted remote launch could not be projected");
+                }
                 continue;
             }
 
@@ -1801,6 +1978,7 @@ impl State {
 enum Start {
     Existing(ExecutorEntrance),
     Fork(ForkDestination),
+    SpawnWithPtySnapshots(SessionId),
 }
 
 impl Start {
@@ -1808,6 +1986,7 @@ impl Start {
         match self {
             Self::Existing(entrance) => *entrance,
             Self::Fork(destination) => ExecutorEntrance::Fork(destination.source),
+            Self::SpawnWithPtySnapshots(session) => ExecutorEntrance::Spawn(*session),
         }
     }
 }
@@ -2069,6 +2248,7 @@ for line in sys.stdin:
             runtime,
             Syscall::WorkspaceRegister {
                 path: path.to_owned(),
+                id: None,
             },
         )
         .await

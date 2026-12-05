@@ -101,11 +101,7 @@ impl DispatchLog {
                     "dispatch receipt must be a real file",
                 ));
             }
-            let mut bytes = Vec::new();
-            File::open(&path)?
-                .take(MAX_RECORD_SIZE + 1)
-                .read_to_end(&mut bytes)?;
-            let receipt: Receipt = decode(&bytes)?;
+            let receipt = read_receipt(File::open(&path)?)?;
             if receipt.scope != scope || receipt.workspace != workspace {
                 return Err(SandboxError::Invalid(
                     "dispatch journal belongs to another scope or workspace",
@@ -148,6 +144,34 @@ impl DispatchLog {
 
     pub fn records(&self) -> impl Iterator<Item = ManagedExecRecord> + '_ {
         self.records.values().copied()
+    }
+
+    /// Read the atomically published receipt for an exact checkout and effect.
+    /// The host may use this to resume delivery after restarting the executor.
+    pub fn read_receipt(
+        root: &Path,
+        scope: [u8; 16],
+        workspace: [u8; 16],
+        generation: u64,
+        dispatch_id: [u8; 16],
+    ) -> Result<Option<ManagedExecRecord>> {
+        let path = root
+            .join(hex::encode(scope))
+            .join(format!("{}.receipt", hex::encode(dispatch_id)));
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let receipt = read_receipt(file)?;
+        if receipt.scope != scope
+            || receipt.workspace != workspace
+            || receipt.generation != generation
+            || receipt.dispatch_id != dispatch_id
+        {
+            return Err(SandboxError::Invalid("dispatch receipt coordinates differ"));
+        }
+        receipt.into_record().map(Some)
     }
 }
 
@@ -233,6 +257,12 @@ impl Receipt {
             status,
         })
     }
+}
+
+fn read_receipt(file: File) -> Result<Receipt> {
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_SIZE + 1).read_to_end(&mut bytes)?;
+    decode(&bytes)
 }
 
 fn decode(bytes: &[u8]) -> Result<Receipt> {

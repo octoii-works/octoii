@@ -14,7 +14,8 @@ use octoii_client::{
     },
 };
 use octoii_core::proc_kernel::{
-    GateError, ProcRef, ProcToken, ScheduleRequest, SessionId, SpawnRequest, Syscall, SyscallReply,
+    GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger,
+    ScheduleRequest, SessionId, SpawnRequest, Syscall, SyscallReply,
 };
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -218,6 +219,260 @@ impl Profile {
 }
 
 #[tokio::test]
+async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reopen() {
+    use PtySnapshotTrigger::{Blocked, Done, Error, Exit, Manual};
+
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile
+        .create_session("Settled PTY snapshots")
+        .await
+        .to_string();
+    let script = r#"
+        test -z "${OCTOII_TOKEN:-}${OCTOII_SOCK:-}" || exit 19
+        printf 'scrollback-only\n'
+        i=0
+        while [ "$i" -lt 32 ]; do printf 'history padding\n'; i=$((i+1)); done
+        printf '\033[2J\033[Hidle\033]7501;working;private status\007\033]7501;idle\007'
+        while [ ! -f publish ] && [ -d "$PWD" ]; do sleep 0.03; done
+        printf '\033[2J\033[Hblocked-screen\033]7501;blocked;private status\007late'
+        while [ ! -f finish ] && [ -d "$PWD" ]; do sleep 0.03; done
+        printf '\033[2J\033[Hdone-screen\033]7501;done\007\033[2J\033[Herror-screen\033]7501;error\007\033[2J\033[Hdone-screen\033]7501;done\007\033[2J\033[Hexit-screen'
+    "#;
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--kind",
+            "agent",
+            "--sync-snapshot",
+            "--alias",
+            "settled",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .await;
+    let target = "settled";
+    profile.screen_containing(target, "idle").await;
+    let record: ProcRecord =
+        serde_json::from_str(&profile.run(&["proc", "get", target]).await).unwrap();
+    assert!(
+        settled_snapshots(&profile, target)
+            .await
+            .snapshots
+            .is_empty()
+    );
+
+    assert_eq!(
+        profile.run(&["proc", "snapshot", target]).await.trim(),
+        "\"Published\""
+    );
+    assert_eq!(
+        profile.run(&["proc", "snapshot", target]).await.trim(),
+        "\"Duplicate\""
+    );
+    let page = settled_snapshots(&profile, target).await;
+    let (_, row) = &page.snapshots[0];
+    assert_eq!(row.trigger, Manual);
+    assert_eq!(row.target, record.instance());
+    assert_eq!(row.visible_text, "idle");
+
+    fs::write(profile.workspace.join("publish"), []).unwrap();
+    profile
+        .screen_containing(target, "blocked-screenlate")
+        .await;
+    let page = settled_snapshots(&profile, target).await;
+    assert_eq!(page.snapshots[1].1.trigger, Blocked);
+    assert_eq!(page.snapshots[1].1.visible_text, "blocked-screen");
+    assert_eq!(
+        profile.run(&["proc", "snapshot", target]).await.trim(),
+        "\"Published\""
+    );
+
+    fs::write(profile.workspace.join("finish"), []).unwrap();
+    profile.run(&["proc", "wait", target]).await;
+    let page = settled_snapshots(&profile, target).await;
+    assert_eq!(
+        page.snapshots
+            .iter()
+            .map(|(seq, row)| (*seq, row.trigger, row.visible_text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, Manual, "idle"),
+            (2, Blocked, "blocked-screen"),
+            (3, Manual, "blocked-screenlate"),
+            (4, Done, "done-screen"),
+            (5, Error, "error-screen"),
+            (6, Exit, "exit-screen"),
+        ],
+    );
+    assert!(
+        page.snapshots
+            .iter()
+            .all(|(_, row)| row.target == record.instance())
+    );
+    assert!(!page.cold_gap);
+    let tail: PtySnapshotPage = serde_json::from_str(
+        &profile
+            .run(&["proc", "snapshots", target, "--after", "5"])
+            .await,
+    )
+    .unwrap();
+    assert_eq!(tail.snapshots, page.snapshots[5..]);
+
+    daemon.kill().await.unwrap();
+    let mut daemon = profile.daemon().await;
+    assert_eq!(settled_snapshots(&profile, target).await, page);
+    assert_eq!(
+        profile.run(&["proc", "snapshot", target]).await.trim(),
+        "\"Unavailable\""
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile
+        .create_session("Private PTY screens")
+        .await
+        .to_string();
+    let dir = profile.home.path().join(".config/octoii/agents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("asks-for-sync.md"),
+        "---\ncommand: printf 'profile-only\\033]7501;done\\007'\nsync_snapshot: true\n---\n",
+    )
+    .unwrap();
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--kind",
+            "agent",
+            "--agent",
+            "asks-for-sync",
+            "--alias",
+            "profile-only",
+        ])
+        .await;
+    profile.run(&["proc", "wait", "profile-only"]).await;
+    assert!(
+        settled_snapshots(&profile, "profile-only")
+            .await
+            .snapshots
+            .is_empty()
+    );
+
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--alias",
+            "plain-command",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'command-only\\033]7501;done\\007'",
+        ])
+        .await;
+    profile.run(&["proc", "wait", "plain-command"]).await;
+    assert!(
+        settled_snapshots(&profile, "plain-command")
+            .await
+            .snapshots
+            .is_empty()
+    );
+
+    profile.run(&[
+        "proc", "spawn", "--session", &session, "--kind", "agent", "--sync-snapshot",
+        "--alias", "input-echo", "--", "/bin/sh", "-c",
+        "printf 'ready\\n'; IFS= read -r secret; printf 'echo:%s\\033]7501;error\\007' \"$secret\"",
+    ]).await;
+    profile.screen_containing("input-echo", "ready").await;
+    profile
+        .run(&["proc", "send", "input-echo", "private-input"])
+        .await;
+    profile.run(&["proc", "wait", "input-echo"]).await;
+    assert!(
+        settled_snapshots(&profile, "input-echo")
+            .await
+            .snapshots
+            .is_empty()
+    );
+    assert_eq!(
+        profile
+            .run(&["proc", "snapshot", "input-echo"])
+            .await
+            .trim(),
+        "\"Unavailable\""
+    );
+
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--kind",
+            "agent",
+            "--sync-snapshot",
+            "--alias",
+            "hidden",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '\\033[8mconcealed\\033[0m\\033]7501;error\\007'",
+        ])
+        .await;
+    profile.run(&["proc", "wait", "hidden"]).await;
+    assert!(
+        settled_snapshots(&profile, "hidden")
+            .await
+            .snapshots
+            .is_empty()
+    );
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--kind",
+            "agent",
+            "--sync-snapshot",
+            "--alias",
+            "echo-off",
+            "--",
+            "/bin/sh",
+            "-c",
+            "stty -echo; sleep 0.3; printf 'secret-mode\\033]7501;blocked\\007'; stty echo",
+        ])
+        .await;
+    profile.run(&["proc", "wait", "echo-off"]).await;
+    assert!(
+        settled_snapshots(&profile, "echo-off")
+            .await
+            .snapshots
+            .is_empty()
+    );
+    daemon.kill().await.unwrap();
+}
+
+async fn settled_snapshots(profile: &Profile, target: &str) -> PtySnapshotPage {
+    serde_json::from_str(&profile.run(&["proc", "snapshots", target]).await).unwrap()
+}
+
+#[tokio::test]
 async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
     let profile = Profile::initialize().await;
     let mut first = profile.daemon().await;
@@ -377,6 +632,23 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
         panic!("missing derived process record")
     };
     assert_eq!(record.depth(), 1);
+    let mut stale = record.instance();
+    stale.instance_gen += 1;
+    for request in [
+        Syscall::PublishPtySnapshot {
+            target: record.instance(),
+        },
+        Syscall::PtySnapshots {
+            target: stale,
+            after: None,
+        },
+    ] {
+        assert!(matches!(
+            client.call(request).await,
+            Err(ProcClientError::Remote(error))
+                if matches!(*error, ProcRpcError::Gate(GateError::Unauthorized))
+        ));
+    }
     let session = session.parse::<SessionId>().unwrap();
     let SyscallReply::Session(record) =
         client.call(Syscall::SessionRead { session }).await.unwrap()

@@ -80,7 +80,12 @@ impl Runtime {
                 if proc.session_id != session {
                     return Err(UiError::UnknownBlock);
                 }
-                if terminal != matches!(proc.driver, DriverKind::Pty { .. }) {
+                let available = if terminal {
+                    matches!(proc.driver, DriverKind::Pty { .. })
+                } else {
+                    proc.driver.has_transcript()
+                };
+                if !available {
                     return Err(UiError::UnknownBlock);
                 }
                 let kind = if terminal {

@@ -6,11 +6,14 @@ mod direct;
 mod files;
 mod profiles;
 mod pty;
+mod pty_snapshots;
 mod runtime;
 mod search;
 mod store;
 mod structured;
 mod terminal;
+#[cfg(test)]
+mod test_hub;
 mod transcript;
 mod transcript_socket;
 mod ui;
@@ -32,7 +35,7 @@ use tokio::{
     time::{self, timeout},
 };
 
-use crate::ipc::LocalListener;
+use crate::{exec_peer::ExecEndpoint, ipc::LocalListener};
 use runtime::{Attached, Dispatch, Runtime};
 use store::service_error;
 
@@ -47,23 +50,32 @@ pub(crate) struct ProcServer {
     listener: LocalListener,
     runtime: Rc<Runtime>,
     ui: ui::UiServer,
+    exec: ExecEndpoint,
 }
 
 impl ProcServer {
-    pub(crate) async fn open(profile: &crate::LocalProfile) -> crate::Result<Self> {
+    pub(crate) async fn open(
+        profile: &crate::LocalProfile,
+        relays: Vec<octoii_tunnel::RelayEndpoint>,
+    ) -> crate::Result<Self> {
         let directory = profile.directory().canonicalize()?;
         let socket = directory.join(SOCKET_NAME);
         let listener = LocalListener::bind(socket.clone()).await?;
-        let runtime = Rc::new(
-            Runtime::open(profile, socket, None)
-                .await
-                .map_err(service_error)?,
-        );
+        let mut runtime = Runtime::open(profile, socket, None)
+            .await
+            .map_err(service_error)?;
+        let exec = ExecEndpoint::bind(profile, relays)
+            .await
+            .map_err(io::Error::other)?;
+        exec.publish_address(&exec.address())?;
+        runtime.install_exec_endpoint(exec.clone());
+        let runtime = Rc::new(runtime);
         let ui = ui::UiServer::bind(directory, runtime.clone()).await?;
         Ok(Self {
             listener,
             runtime,
             ui,
+            exec,
         })
     }
 
@@ -72,11 +84,48 @@ impl ProcServer {
             listener,
             runtime,
             ui,
+            exec,
         } = self;
-        tokio::try_join!(
-            Self::serve_proc(listener, runtime, stopping.clone()),
-            ui.serve(stopping)
-        )?;
+        let result = tokio::try_join!(
+            Self::serve_proc(listener, runtime.clone(), stopping.clone()),
+            ui.serve(stopping.clone()),
+            Self::serve_exec(&exec, runtime, stopping),
+        );
+        exec.close().await;
+        result.map(|_| ())
+    }
+
+    async fn serve_exec(
+        endpoint: &ExecEndpoint,
+        runtime: Rc<Runtime>,
+        mut stopping: watch::Receiver<()>,
+    ) -> crate::Result<()> {
+        let mut sessions = JoinSet::new();
+        let mut published = None;
+        let mut addresses = time::interval(RECONCILE_INTERVAL);
+        addresses.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => break,
+                Some(joined) = sessions.join_next() => log_connection(joined),
+                _ = addresses.tick() => {
+                    let address = endpoint.address();
+                    if published.as_ref() != Some(&address) {
+                        match endpoint.publish_address(&address) {
+                            Ok(()) => published = Some(address),
+                            Err(error) => tracing::warn!(%error, "could not update exec contact"),
+                        }
+                    }
+                }
+                connection = endpoint.accept() => {
+                    let connection = connection.map_err(io::Error::other)?;
+                    let runtime = runtime.clone();
+                    sessions.spawn_local(async move { runtime.receive_exec(connection).await });
+                }
+            }
+        }
+        sessions.shutdown().await;
         Ok(())
     }
 

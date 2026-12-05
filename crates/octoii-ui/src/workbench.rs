@@ -12,6 +12,7 @@ use octoii_core::proc_kernel::{
     AccessMode, DriverKind, ProcInstance, ProcKind, ProcRecord, ProcState, SessionId,
 };
 
+use crate::mobile_approval::{APPROVAL_STATES, approval_label};
 use crate::stage::{DisplayMount, StageView};
 use crate::transcript::TranscriptView;
 
@@ -107,7 +108,7 @@ pub fn selected_transcript(
                 .processes
                 .iter()
                 .find(|row| row.instance() == instance)?;
-            if matches!(proc.driver, DriverKind::Pty { .. }) {
+            if !proc.driver.has_transcript() {
                 return None;
             }
             let after = snapshot
@@ -596,20 +597,11 @@ pub(crate) fn process_status(state: &ProcState) -> &'static str {
 }
 
 fn approval_summary(states: &[PendingState]) -> Option<String> {
-    let groups = [
-        (PendingState::PendingHost, "Pending host"),
-        (PendingState::Expired, "Expired"),
-        (PendingState::Accepted, "Accepted"),
-        (PendingState::Rejected, "Rejected"),
-        (PendingState::Executed, "Executed"),
-        (PendingState::Failed, "Failed"),
-        (PendingState::Unknown, "Unknown"),
-    ];
-    let labels: Vec<_> = groups
+    let labels: Vec<_> = APPROVAL_STATES
         .into_iter()
-        .filter_map(|(state, label)| {
+        .filter_map(|state| {
             let count = states.iter().filter(|&&observed| observed == state).count();
-            (count > 0).then(|| format!("{label} ({count})"))
+            (count > 0).then(|| format!("{} ({count})", approval_label(state)))
         })
         .collect();
     (!labels.is_empty()).then(|| labels.join(" · "))
@@ -625,6 +617,7 @@ fn process_details(process: &ProcRecord) -> String {
         DriverKind::Acp { .. } => "ACP",
         DriverKind::Direct { .. } => "Direct",
         DriverKind::Builtin => "Built-in",
+        DriverKind::RemoteCommand => "Remote command",
     };
     let access = match process.access_mode {
         AccessMode::ReadOnly => "Read-only",

@@ -138,6 +138,7 @@ mod tests {
                 &human,
                 Syscall::WorkspaceRegister {
                     path: workspace_dir.path().into(),
+                    id: None,
                 },
             )
             .await

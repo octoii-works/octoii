@@ -3,6 +3,8 @@ mod daemon;
 mod exec;
 mod init;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod peer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod proc_os;
 #[cfg(target_os = "macos")]
 mod profile_keychain;
@@ -34,6 +36,9 @@ enum Command {
     Exec(exec::Exec),
     /// Run the local daemon or manage its resident service.
     Daemon(daemon::DaemonArgs),
+    /// Configure authenticated cross-machine execution peers.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Peer(peer::PeerArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(proc_os::ProcArgs),
@@ -101,6 +106,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Init => init::run(&directory).await,
         Command::Exec(args) => args.run().await,
         Command::Daemon(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Proc(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

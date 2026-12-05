@@ -6,6 +6,9 @@ use std::{
 
 #[derive(Args)]
 pub(crate) struct DaemonArgs {
+    /// Relay URL for the authenticated exec tunnel. May be repeated.
+    #[arg(long, value_name = "URL")]
+    exec_relay: Vec<String>,
     #[command(subcommand)]
     command: Option<DaemonCommand>,
 }
@@ -24,7 +27,15 @@ impl DaemonArgs {
         match self.command {
             None => {
                 let profile = octoii_runtime::LocalProfile::open(directory).await?;
-                octoii_daemon::Daemon::new(profile).run().await?;
+                let relays = self
+                    .exec_relay
+                    .iter()
+                    .map(|url| url.parse())
+                    .collect::<Result<_, _>>()?;
+                octoii_daemon::Daemon::new(profile)
+                    .with_exec_relays(relays)
+                    .run()
+                    .await?;
             }
             Some(DaemonCommand::Status) => {
                 match tokio::net::UnixStream::connect(

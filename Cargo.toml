@@ -33,6 +33,7 @@ octoii-harness-claude = "0.0.2"
 
 # Key-addressed peer transport
 octoii-e2ee = { version = "0.0.1", default-features = false }
+octoii-tunnel = { version = "0.0.2", features = ["e2ee"] }
 
 # Platform-agnostic UI and native host
 octara = "0.4.0"
@@ -44,7 +45,6 @@ octara-modules = { version = "0.4.0", default-features = false }
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
-octoii-shell = { path = "crates/octoii-shell" }
 octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
 octoii-core = { path = "crates/octoii-core" }
 octoii-storage = { path = "crates/octoii-storage" }

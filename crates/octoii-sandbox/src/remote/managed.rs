@@ -246,6 +246,34 @@ where
         self
     }
 
+    /// Reconcile completion from the host's maintenance loop without a client.
+    /// A completed process is recorded before callers publish its receipt.
+    pub fn refresh_owned(&mut self) -> RemoteResult<()> {
+        let mut first_error = None;
+        for entry in self.effects.values_mut() {
+            let reconcile = entry.refresh().and_then(|()| {
+                if matches!(entry.state.status(), ManagedState::Exited { .. }) {
+                    entry.flush(&mut self.journal)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = reconcile {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// An unresolved launch prevents replacing the executor's checkout.
+    pub fn has_unresolved(&self) -> bool {
+        self.effects.values().any(|entry| {
+            matches!(
+                entry.state.status(),
+                ManagedState::Interrupted | ManagedState::Running(_) | ManagedState::Orphaned(_)
+            )
+        })
+    }
+
     /// Install a lease epoch learned by the trusted host, then fence every
     /// stale process. If any cleanup fails, the new epoch still applies.
     /// Calling again with the same epoch retries unfinished cleanup.

@@ -48,8 +48,32 @@ id_type!(HostId, 32);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcRef {
-    pub host: Option<HostId>,
+    pub host: Option<ProcHost>,
     pub handle: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProcHost {
+    Id(HostId),
+    Name(String),
+}
+
+impl std::str::FromStr for ProcHost {
+    type Err = GateError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Ok(id) = value.parse() {
+            Ok(Self::Id(id))
+        } else if (1..=63).contains(&value.len())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            Ok(Self::Name(value.into()))
+        } else {
+            Err(GateError::UnknownHost)
+        }
+    }
 }
 
 impl ProcRef {
@@ -66,10 +90,7 @@ impl std::str::FromStr for ProcRef {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (host, handle) = match value.split_once('/') {
-            Some((host, handle)) => (
-                Some(host.parse().map_err(|_| GateError::UnknownHost)?),
-                handle,
-            ),
+            Some((host, handle)) => (Some(host.parse()?), handle),
             None => (None, value),
         };
         if handle.is_empty() || handle.contains('/') {
@@ -360,6 +381,46 @@ pub struct ScreenSnapshot {
     pub incomplete_reason: Option<IncompleteReason>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PtySnapshotTrigger {
+    Blocked,
+    Done,
+    Error,
+    Exit,
+    Manual,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PtySnapshot {
+    pub target: ProcInstance,
+    pub trigger: PtySnapshotTrigger,
+    pub visible_text: String,
+}
+
+impl PtySnapshot {
+    pub const MAX_VISIBLE_BYTES: usize = 16 * 1024;
+
+    pub fn valid_text(text: &str) -> bool {
+        text.len() <= Self::MAX_VISIBLE_BYTES
+            && !text.trim().is_empty()
+            && !text.chars().any(|ch| ch.is_control() && ch != '\n')
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PtySnapshotPage {
+    pub snapshots: Vec<(u64, PtySnapshot)>,
+    pub next_after: Option<u64>,
+    pub cold_gap: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PtySnapshotReceipt {
+    Published,
+    Duplicate,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptPage {
     pub items: Vec<(u64, TranscriptItem)>,
@@ -413,6 +474,8 @@ impl From<&AgentProfile> for AgentSummary {
 pub enum Syscall {
     WorkspaceRegister {
         path: PathBuf,
+        #[serde(default)]
+        id: Option<WorkspaceId>,
     },
     Spawn {
         session: SessionId,
@@ -522,6 +585,30 @@ pub enum Syscall {
         target: ProcInstance,
         after: Option<u64>,
     },
+    SpawnWithPtySnapshots {
+        session: SessionId,
+        spec: SpawnRequest,
+    },
+    PublishPtySnapshot {
+        target: ProcInstance,
+    },
+    PtySnapshots {
+        target: ProcInstance,
+        after: Option<u64>,
+    },
+    SpawnRemote {
+        session: SessionId,
+        executor: ProcHost,
+        checkout: PathBuf,
+        command: Vec<String>,
+    },
+    RefreshRemote {
+        target: ProcRef,
+    },
+    WorkspaceRelocate {
+        workspace: WorkspaceId,
+        destination: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -543,6 +630,8 @@ pub enum SyscallReply {
     TranscriptMatches(Vec<TranscriptMatch>),
     ToolValue { json: String },
     MobileApproval(super::MobileApprovalTicket),
+    PtySnapshotPublished(PtySnapshotReceipt),
+    PtySnapshots(PtySnapshotPage),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

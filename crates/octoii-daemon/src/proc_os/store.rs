@@ -30,6 +30,11 @@ use hub_endpoints::HubEndpoints;
 
 mod approvals;
 mod display_scenes;
+mod exec_receipts;
+pub(super) use exec_receipts::RemoteExitProjection;
+mod exec_authority;
+pub(super) use exec_authority::ExecOrigin;
+mod pty_snapshots;
 
 type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
 
@@ -69,6 +74,7 @@ type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<D
 
 pub(super) struct ProcStore {
     volumes: OctoiiStore<NativeVolumeStore>,
+    exec_replicas: Option<exec_authority::ExecReplicas>,
     hub_route: Box<HubRoute>,
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     open_scope: Box<NativeOpener>,
@@ -130,6 +136,8 @@ impl ProcStore {
         let authority = StoreHostId(profile.authority_id().0);
         let engine = Rc::new(native.open(&pack_path).map_err(host_error)?);
         let backend = NativeVolumeStore::new(engine).map_err(host_error)?;
+        let exec_replicas =
+            exec_authority::ExecReplicas::open(profile, &native, &private, &*hub_route)?;
         let open_scope = Box::new(
             profile
                 .proc_native_enrollment(&private)
@@ -157,6 +165,7 @@ impl ProcStore {
         };
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
+            exec_replicas,
             hub_route,
             hub_approvers: BTreeMap::new(),
             open_scope,
@@ -945,6 +954,13 @@ impl ProcStore {
         proc: &ProcRecord,
         after: Option<u64>,
     ) -> Result<TranscriptPage> {
+        if !proc.driver.has_transcript() {
+            return Ok(TranscriptPage {
+                items: Vec::new(),
+                next_after: None,
+                cold_gap: false,
+            });
+        }
         let view = self
             .volumes
             .open_view(Volume::Session(proc.session_id.0))

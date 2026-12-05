@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod display_scene;
 #[cfg(unix)]
+pub mod mobile_approval;
+#[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
 mod transcript;

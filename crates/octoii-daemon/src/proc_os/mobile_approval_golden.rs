@@ -2,20 +2,20 @@ use super::*;
 
 use std::{
     fs,
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use ed25519_dalek::SigningKey;
+use octara::prelude::{AppDefinition, WindowDefinition, WindowId, WindowOptions};
+use octara_inspect::HeadlessDriver;
 use octoii_client::{
     desktop_reader::{DesktopReader, DesktopVolume, PROFILE_DIR},
-    profile::{AUTHORITY_FILE, IDENTITY_FILE, read_profile_key},
-    projection::{PendingState, read_session},
+    profile::{AUTHORITY_FILE, IDENTITY_FILE},
+    projection::{ApprovalSnapshot, PendingState, read_session},
+    ui_os::WorkbenchSnapshot,
 };
 use octoii_core::proc_kernel::{
-    MessageRole, MobileApprovalReceipt, MobileApprovalStatus, MobileApprovalTicket,
+    DispatchId, MessageRole, MobileApprovalReceipt, MobileApprovalStatus, MobileApprovalTicket,
     TranscriptStatus,
 };
 use octoii_e2ee::{
@@ -25,14 +25,18 @@ use octoii_runtime::MobileApprover;
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
     ReadView, SessionKey, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
-    native::{
-        AuthenticatedHubTransport, Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
-        load_pack_library,
-    },
+    native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
+};
+use octoii_ui::{
+    mobile_approval::{self, ApprovalMount, ApprovalPresentation},
+    stage::DisplayMount,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::proc_os::store::HubTransport;
+use crate::proc_os::{
+    store::HubTransport,
+    test_hub::{Loopback, open_device, profile_pair, serve_hub},
+};
 
 enum ReconnectOrder {
     MobileFirst,
@@ -171,7 +175,7 @@ async fn approval_journey(order: ReconnectOrder) {
         Loopback::connect(address, None).unwrap(),
     );
     let online = Arc::new(AtomicBool::new(true));
-    let (mobile_engine, mobile) = open_device(
+    let (_, mobile) = open_device(
         &native,
         mobile_pack.path(),
         scope,
@@ -185,6 +189,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &registration_runtime,
         Syscall::WorkspaceRegister {
             path: workspace.path().to_owned(),
+            id: None,
         },
     )
     .await
@@ -243,6 +248,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let desktop_store = desktop
         .open_volume(DesktopVolume::Session(session))
         .unwrap();
+    let mut screens = ApprovalScreens::new(session);
 
     let stale_text = "offline input from an earlier lease";
     let stale = request_ticket(&runtime, &target, mobile_id, stale_text).await;
@@ -251,10 +257,7 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(stale.writer, HostId(resident.0));
     let old_lease = resident_probe.acquire_lease(volume, 30_000).await.unwrap();
     assert_eq!(old_lease.epoch, stale.lease_epoch);
-    let view = mobile.open_view(volume).await.unwrap();
-    let request = approver.request(&view, stale.id).await.unwrap();
-    assert_eq!(request.ticket, stale);
-    assert_eq!(request.text, stale_text);
+    mobile.open_view(volume).await.unwrap();
     let now = resident_probe
         .lease_time(&old_lease)
         .await
@@ -262,12 +265,17 @@ async fn approval_journey(order: ReconnectOrder) {
         .physical_ms;
     online.store(false, Ordering::SeqCst);
     assert!(mobile.refresh_hub(volume).await.is_err());
-    approver
-        .approve(&mobile, &request, view.cursor(), now)
-        .await
-        .unwrap();
-    let offline_view = mobile_engine.open_volume_view(mobile_access).unwrap();
-    let offline = offline_view.read_inbox_pending(2).unwrap().await.unwrap();
+    let view = mobile.open_cached_view(volume).await.unwrap();
+    assert!(matches!(
+        approver.activity(&view, SessionId([58; 16]), now).await,
+        Err(StoreError::Unauthorized)
+    ));
+    let review = approver.review(&view, stale.id, now).await.unwrap();
+    assert_eq!(review.request().ticket, stale);
+    assert_review_text(review.request().clone(), stale_text);
+    approver.approve_review(&mobile, review, now).await.unwrap();
+    let offline_view = mobile.open_cached_view(volume).await.unwrap();
+    let offline = offline_view.read_inbox_pending(2).await.unwrap();
     let [detached] = offline.as_slice() else {
         panic!("expected one durable offline Inbox head");
     };
@@ -282,6 +290,16 @@ async fn approval_journey(order: ReconnectOrder) {
         blobs: Vec::new(),
     };
     assert_eq!(detached.entries, std::slice::from_ref(&stale_entry));
+    screens.mobile(
+        approver
+            .activity(&offline_view, session, now)
+            .await
+            .unwrap(),
+        true,
+        &[(stale.id, PendingState::PendingHost, false)],
+        &["Pending host"],
+    );
+    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
     drop((view, offline_view));
 
     // The service clock runs independently of Tokio time.
@@ -298,6 +316,18 @@ async fn approval_journey(order: ReconnectOrder) {
             result => panic!("waiting for the resident lease to expire: {result:?}"),
         }
     }
+    let cached = mobile.open_cached_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&cached, session, runtime.now())
+            .await
+            .unwrap(),
+        true,
+        &[(stale.id, PendingState::PendingHost, false)],
+        &["Pending host"],
+    );
+    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
+    drop(cached);
     resident_probe.prepare_hub_gc(volume).await.unwrap();
     let cutoff = gc_cutoff(hub_pack.path(), volume).await;
     assert!(cutoff > old_lease.expires_hlc.physical_ms);
@@ -306,7 +336,19 @@ async fn approval_journey(order: ReconnectOrder) {
             Err(StoreError::GcPublicationFenced { cutoff_ms }) if cutoff_ms == cutoff),
         "the Hub must fence resident publication while GC is pending",
     );
+    let cached = mobile.open_cached_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&cached, session, runtime.now())
+            .await
+            .unwrap(),
+        true,
+        &[(stale.id, PendingState::PendingHost, false)],
+        &["Pending host"],
+    );
+    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
 
+    drop(cached);
     let reconnect_mobile = async || {
         online.store(true, Ordering::SeqCst);
         after_gc(cutoff, || approver.reconnect(&mobile, session, cutoff)).await;
@@ -347,6 +389,27 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(batch.entries, [stale_entry]);
     assert_old_lease_fenced(&resident_probe, &old_lease, &new_lease, batch).await;
 
+    runtime
+        .state
+        .lock()
+        .await
+        .store
+        .scan_delivery_queue(session, b"ready-deliveries/", None)
+        .await
+        .unwrap();
+    let current = mobile.open_view(volume).await.unwrap();
+    screens.mobile(
+        approver.activity(&current, session, now).await.unwrap(),
+        false,
+        &[(stale.id, PendingState::PendingHost, false)],
+        &["Pending host"],
+    );
+    screens.desktop(
+        desktop.workbench(runtime.now()).await.unwrap(),
+        Some("Pending host (1)"),
+    );
+
+    drop(current);
     runtime.tick().await;
     let expired = MobileApprovalReceipt {
         sender: mobile_id,
@@ -360,6 +423,25 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(snapshot.approval_receipts, std::slice::from_ref(&expired));
     assert!(snapshot.pending.is_empty());
     assert!(snapshot.transcripts[0].items.is_empty());
+    let current = mobile.open_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&current, session, runtime.now())
+            .await
+            .unwrap(),
+        false,
+        &[(stale.id, PendingState::Expired, true)],
+        &["Expired"],
+    );
+    screens.desktop(
+        desktop.workbench(runtime.now()).await.unwrap(),
+        Some("Expired (1)"),
+    );
+    assert!(matches!(
+        approver.review(&current, stale.id, runtime.now()).await,
+        Err(StoreError::Expired)
+    ));
+    drop(current);
     assert!(
         mobile
             .open_view(volume)
@@ -382,15 +464,18 @@ async fn approval_journey(order: ReconnectOrder) {
     .await;
     assert_eq!(valid.lease_epoch, new_lease.epoch);
     let view = mobile.open_view(volume).await.unwrap();
-    let request = approver.request(&view, valid.id).await.unwrap();
-    assert_eq!(request.ticket, valid);
-    assert_eq!(request.text, approved_text);
+    let review = approver
+        .review(&view, valid.id, runtime.now())
+        .await
+        .unwrap();
+    assert_eq!(review.request().ticket, valid);
+    assert_review_text(review.request().clone(), approved_text);
     let mut forged = approver.request(&view, altered.id).await.unwrap();
     // A paired signer can produce a valid signature over different request coordinates.
     forged.ticket.checkout_generation += 1;
     let now = runtime.now();
     approver
-        .approve(&mobile, &request, view.cursor(), now)
+        .approve_review(&mobile, review, now)
         .await
         .expect("the same mobile pack must accept fresh input after the stale approval is drained");
     approver
@@ -423,10 +508,26 @@ async fn approval_journey(order: ReconnectOrder) {
         .scan_delivery_queue(session, b"ready-deliveries/", None)
         .await
         .unwrap();
-    let waiting = desktop.workbench(runtime.now()).await.unwrap();
-    assert!(waiting.pending[&session].contains(&PendingState::PendingHost));
-    assert!(!waiting.pending[&session].contains(&PendingState::Executed));
+    let current = mobile.open_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&current, session, runtime.now())
+            .await
+            .unwrap(),
+        false,
+        &[
+            (stale.id, PendingState::Expired, true),
+            (valid.id, PendingState::PendingHost, false),
+            (altered.id, PendingState::PendingHost, false),
+        ],
+        &["Expired", "Pending host", "Pending host"],
+    );
+    screens.desktop(
+        desktop.workbench(runtime.now()).await.unwrap(),
+        Some("Pending host (2) · Expired (1)"),
+    );
 
+    drop(current);
     runtime.tick().await;
     let mut expected = vec![
         expired,
@@ -450,6 +551,25 @@ async fn approval_journey(order: ReconnectOrder) {
     accepted.approval_receipts.sort_by_key(|receipt| receipt.id);
     assert_eq!(accepted.approval_receipts, expected);
     assert!(accepted.pending.is_empty());
+    let current = mobile.open_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&current, session, runtime.now())
+            .await
+            .unwrap(),
+        false,
+        &[
+            (stale.id, PendingState::Expired, true),
+            (valid.id, PendingState::Accepted, true),
+            (altered.id, PendingState::Rejected, true),
+        ],
+        &["Expired", "Accepted", "Rejected"],
+    );
+    screens.desktop(
+        desktop.workbench(runtime.now()).await.unwrap(),
+        Some("Expired (1) · Accepted (1) · Rejected (1)"),
+    );
+    drop(current);
     let view = desktop_store.open_view(volume).await.unwrap();
     let retained = view
         .get(
@@ -525,6 +645,115 @@ async fn approval_journey(order: ReconnectOrder) {
     )));
     let workbench = desktop.workbench(runtime.now()).await.unwrap();
     assert_eq!(workbench.pending[&session], receipt_order);
+    let current = mobile.open_view(volume).await.unwrap();
+    screens.mobile(
+        approver
+            .activity(&current, session, runtime.now())
+            .await
+            .unwrap(),
+        false,
+        &[
+            (stale.id, PendingState::Expired, true),
+            (valid.id, PendingState::Executed, true),
+            (altered.id, PendingState::Rejected, true),
+        ],
+        &["Expired", "Executed", "Rejected"],
+    );
+    screens.desktop(workbench, Some("Expired (1) · Rejected (1) · Executed (1)"));
+}
+
+struct ApprovalScreens {
+    mobile: (ApprovalMount, HeadlessDriver, WindowId),
+    desktop: (DisplayMount, HeadlessDriver, WindowId),
+}
+
+impl ApprovalScreens {
+    fn new(session: SessionId) -> Self {
+        let mobile = ApprovalMount::new(session);
+        let mut phone = HeadlessDriver::default();
+        let phone_window = phone.launch(mobile_approval::app(mobile.clone())).unwrap()[0];
+        let desktop = DisplayMount::default();
+        let mut computer = HeadlessDriver::default();
+        let desktop_window = computer
+            .launch(octoii_ui::app_with_display(desktop.clone()))
+            .unwrap()[0];
+        Self {
+            mobile: (mobile, phone, phone_window),
+            desktop: (desktop, computer, desktop_window),
+        }
+    }
+
+    fn mobile(
+        &mut self,
+        snapshot: ApprovalSnapshot,
+        cached: bool,
+        expected: &[(DispatchId, PendingState, bool)],
+        labels: &[&str],
+    ) {
+        assert_eq!(snapshot.activity.len(), expected.len());
+        for &(id, state, settled) in expected {
+            let row = snapshot
+                .activity
+                .iter()
+                .find(|row| row.key.id == id)
+                .unwrap();
+            assert_eq!((row.state, row.settled_by_host), (state, settled));
+        }
+        let (mount, driver, window) = &mut self.mobile;
+        let state = if cached {
+            ApprovalPresentation::Cached(snapshot)
+        } else {
+            ApprovalPresentation::Ready(snapshot)
+        };
+        mount.update(driver.app_mut(), *window, state).unwrap();
+        let mut rendered = rendered_text(driver, *window, "mobile-approval-state");
+        rendered.sort_unstable();
+        let mut labels = labels.to_vec();
+        labels.sort_unstable();
+        assert_eq!(rendered, labels);
+        assert_eq!(
+            rendered_text(driver, *window, "mobile-approval-notice"),
+            if cached {
+                vec!["Offline · Showing verified activity on this device"]
+            } else {
+                vec![]
+            }
+        );
+    }
+
+    fn desktop(&mut self, snapshot: WorkbenchSnapshot, expected: Option<&str>) {
+        let (mount, driver, window) = &mut self.desktop;
+        octoii_ui::workbench::update(mount, driver.app_mut(), *window, snapshot).unwrap();
+        assert_eq!(
+            rendered_text(driver, *window, "workbench-inbox-status"),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+fn rendered_text<'a>(driver: &'a HeadlessDriver, window: WindowId, id: &str) -> Vec<&'a str> {
+    let tree = driver.app().runtime().window(window).unwrap().tree();
+    tree.test_ids(id)
+        .iter()
+        .filter(|node| tree.is_shown(**node))
+        .map(|node| tree.text(*node).unwrap().text.as_ref())
+        .collect()
+}
+
+fn assert_review_text(request: octoii_core::proc_kernel::MobileApprovalRequest, expected: &str) {
+    let mut driver = HeadlessDriver::default();
+    let window = driver
+        .launch(
+            AppDefinition::new()
+                .window(WindowDefinition::new(WindowOptions::default(), move |_| {
+                    mobile_approval::review_content(&request)
+                })),
+        )
+        .unwrap()[0];
+    assert_eq!(
+        rendered_text(&driver, window, "mobile-approval-review-input"),
+        [expected]
+    );
 }
 
 async fn request_ticket(
@@ -573,35 +802,6 @@ async fn assert_old_lease_fenced(
     );
 }
 
-fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 32]; 2] {
-    let key = read_profile_key(profile.directory(), name).unwrap();
-    let ([first, second], []) = key.as_chunks::<32>() else {
-        panic!("invalid fixture profile key width");
-    };
-    [*first, *second]
-}
-
-fn open_device(
-    native: &NativeSiphon,
-    directory: &Path,
-    scope: Volume,
-    access: VolumeReadAccess<'_>,
-    seed: &[u8; 32],
-    transport: Loopback,
-) -> (Rc<Engine>, NativeVolumeStore) {
-    let engine = Rc::new(native.open(directory).unwrap());
-    let mut store = NativeVolumeStore::new(engine.clone()).unwrap();
-    store
-        .enroll_hub_writer(
-            scope.spec(StoreHostId(access.authority)),
-            access,
-            seed,
-            transport,
-        )
-        .unwrap();
-    (engine, store)
-}
-
 async fn after_gc<T>(
     cutoff: u64,
     mut operation: impl AsyncFnMut() -> std::result::Result<T, StoreError>,
@@ -634,107 +834,5 @@ async fn gc_cutoff(root: &Path, volume: VolumeId) -> u64 {
             }
             Err(error) => panic!("reading Hub GC checkpoint: {error}"),
         }
-    }
-}
-
-struct LocalHub(Child);
-
-impl Drop for LocalHub {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn serve_hub(root: &Path, authority: StoreHostId, roster: &Path) -> (LocalHub, SocketAddr) {
-    let binary = std::env::var_os("SIPHON_HUB_TEST_BINARY")
-        .expect("set SIPHON_HUB_TEST_BINARY to the built siphon-hub-service");
-    let log = root.join("hub.log");
-    let mut hub = LocalHub(
-        Command::new(binary)
-            .arg("--pack")
-            .arg(root)
-            .arg("--roster")
-            .arg(roster)
-            .arg("--authority")
-            .arg(hex::encode(authority.0))
-            .args([
-                "--listen",
-                "127.0.0.1:0",
-                "--transport",
-                "tcp",
-                "--max-clock-skew-ms",
-                "1500",
-                "--gc-grace-ms",
-                "2000",
-            ])
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let address = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let output = fs::read_to_string(&log).unwrap();
-            if let Some(address) = output.split_inclusive('\n').find_map(|line| {
-                line.strip_suffix('\n')?
-                    .strip_prefix("Siphon sync hub listening on ")
-            }) {
-                let address: SocketAddr = address.parse().unwrap();
-                assert!(address.ip().is_loopback());
-                return address;
-            }
-            assert!(hub.0.try_wait().unwrap().is_none(), "{output}");
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the Hub did not open its loopback listener");
-    (hub, address)
-}
-
-// This transport is scoped to the test-owned Hub process.
-struct Loopback {
-    stream: TcpStream,
-    online: Option<Arc<AtomicBool>>,
-}
-
-impl Loopback {
-    fn connect(address: SocketAddr, online: Option<Arc<AtomicBool>>) -> io::Result<Self> {
-        let timeout = Duration::from_secs(2);
-        let stream = TcpStream::connect_timeout(&address, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        stream.set_nodelay(true)?;
-        Ok(Self { stream, online })
-    }
-}
-
-impl AuthenticatedHubTransport for Loopback {
-    fn exchange(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
-        if self
-            .online
-            .as_ref()
-            .is_some_and(|online| !online.load(Ordering::SeqCst))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "mobile is offline",
-            ));
-        }
-        let size = u32::try_from(request.len()).map_err(io::Error::other)?;
-        self.stream.write_all(&size.to_be_bytes())?;
-        self.stream.write_all(request)?;
-        let mut size = [0; 4];
-        self.stream.read_exact(&mut size)?;
-        let size = u32::from_be_bytes(size) as usize;
-        if size > 34 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Hub frame size",
-            ));
-        }
-        let mut reply = vec![0; size];
-        self.stream.read_exact(&mut reply)?;
-        Ok(reply)
     }
 }

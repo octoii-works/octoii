@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CallerPrincipal, Cascade, DriverAdmission, DriverCaps, DriverKind, DriverRequirements,
-    ExecutorEntrance, Gate, GateError, HostId, Operation, ProcId, ProcInstance, ProcKind,
+    ExecutorEntrance, Gate, GateError, HostId, Operation, ProcHost, ProcId, ProcInstance, ProcKind,
     ProcRecord, ProcRef, ProcSpawnSpec, ProcState, SessionId, SessionRecord, SpawnRequest,
     WorkspaceId, WorkspaceRegistration,
 };
@@ -94,6 +94,52 @@ impl Kernel {
         self.workspaces.values()
     }
 
+    pub fn fence_workspace_relocation(
+        &self,
+        current: &WorkspaceRegistration,
+        destination: &WorkspaceRegistration,
+    ) -> Result<(), GateError> {
+        if self.workspace(current.id) != Some(current)
+            || destination.id != current.id
+            || current.generation.checked_add(1) != Some(destination.generation)
+        {
+            return Err(GateError::StaleWorkspace);
+        }
+        if !valid_workspace(destination)
+            || self.workspaces().any(|row| {
+                row.id != current.id
+                    && (row.root == destination.root || row.identity == destination.identity)
+            })
+        {
+            return Err(GateError::AlreadyExists);
+        }
+        if self.processes().any(|proc| {
+            !proc.state.is_terminal()
+                && self
+                    .session(proc.session_id)
+                    .is_some_and(|session| session.workspace == current.id)
+        }) {
+            return Err(GateError::InvalidRequest(
+                "settle active Procs before relocating their Workspace".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn relocate_workspace(
+        &mut self,
+        principal: &CallerPrincipal,
+        current: &WorkspaceRegistration,
+        destination: WorkspaceRegistration,
+        now_ms: u64,
+    ) -> Result<(), GateError> {
+        self.authorize(principal, Operation::RegisterWorkspace, now_ms)?;
+        self.fence_workspace_relocation(current, &destination)?;
+        self.workspaces.insert(destination.id, destination);
+        self.verify_transition();
+        Ok(())
+    }
+
     pub fn sessions(&self) -> impl Iterator<Item = &SessionRecord> {
         self.sessions.values()
     }
@@ -131,15 +177,27 @@ impl Kernel {
     }
 
     pub fn resolve(&self, target: &ProcRef) -> Result<&ProcRecord, GateError> {
-        if target.host.is_some_and(|host| host != self.host) {
-            return Err(GateError::UnknownHost);
-        }
-        if let Ok(id) = target.handle.parse() {
-            return self.procs.records.get(&id).ok_or(GateError::UnknownProc);
+        let host = match target.host {
+            None => self.host,
+            Some(ProcHost::Id(host)) => host,
+            Some(ProcHost::Name(_)) => return Err(GateError::UnknownHost),
+        };
+        self.resolve_at(host, &target.handle)
+    }
+
+    pub fn resolve_at(&self, host: HostId, handle: &str) -> Result<&ProcRecord, GateError> {
+        if let Ok(id) = handle.parse() {
+            return self
+                .procs
+                .records
+                .get(&id)
+                .filter(|row| row.host == host)
+                .ok_or(GateError::UnknownProc);
         }
         self.processes()
             .find(|row| {
-                row.display_ref == target.handle || row.alias.as_deref() == Some(&target.handle)
+                row.host == host
+                    && (row.display_ref == handle || row.alias.as_deref() == Some(handle))
             })
             .ok_or(GateError::UnknownProc)
     }
@@ -289,6 +347,47 @@ impl Kernel {
         }
     }
 
+    pub fn begin_remote_command(
+        &mut self,
+        principal: &CallerPrincipal,
+        session: SessionId,
+        executor: HostId,
+        request: SpawnRequest,
+        proc_id: ProcId,
+        now_ms: u64,
+    ) -> Result<ProcSpawnSpec, GateError> {
+        if !principal.is_human()
+            || executor == self.host
+            || executor.0 == [0; 32]
+            || request.kind != ProcKind::Command
+            || request.driver != DriverKind::RemoteCommand
+            || request.access_mode != super::AccessMode::Full
+        {
+            return Err(GateError::Unauthorized);
+        }
+        Gate::executor(self, principal, ExecutorEntrance::Spawn(session), now_ms)?;
+        let mut pending = self.build_spawn(
+            session,
+            None,
+            request,
+            DriverAdmission::remote_command(),
+            proc_id,
+            now_ms,
+        )?;
+        pending.record.host = executor;
+        while self
+            .processes()
+            .any(|row| row.host == executor && row.display_ref == pending.record.display_ref)
+        {
+            pending.record.display_ref = format!("p{}", pending.next_display);
+            pending.next_display = pending
+                .next_display
+                .checked_add(1)
+                .ok_or_else(|| invalid_snapshot("process display sequence exhausted"))?;
+        }
+        Ok(self.insert_spawn(pending))
+    }
+
     pub fn complete_start(
         &mut self,
         instance: ProcInstance,
@@ -424,7 +523,7 @@ impl Kernel {
         if self.procs.records.contains_key(&id)
             || request.alias.as_deref().is_some_and(|alias| {
                 self.processes()
-                    .any(|row| row.alias.as_deref() == Some(alias))
+                    .any(|row| row.host == self.host && row.alias.as_deref() == Some(alias))
             })
         {
             return Err(GateError::AlreadyExists);
@@ -579,18 +678,18 @@ impl Kernel {
     fn verify_record<'k>(
         &'k self,
         record: &'k ProcRecord,
-        display_refs: &mut BTreeSet<u64>,
-        aliases: &mut BTreeSet<&'k str>,
+        display_refs: &mut BTreeSet<(HostId, u64)>,
+        aliases: &mut BTreeSet<(HostId, &'k str)>,
     ) -> Result<(), GateError> {
         let Some(display_number) = display_number(&record.display_ref) else {
             return Err(invalid_snapshot("invalid process display reference"));
         };
-        if display_number >= self.next_display
-            || !display_refs.insert(display_number)
+        if (record.host == self.host && display_number >= self.next_display)
+            || !display_refs.insert((record.host, display_number))
             || record
                 .alias
                 .as_deref()
-                .is_some_and(|alias| !valid_alias(alias) || !aliases.insert(alias))
+                .is_some_and(|alias| !valid_alias(alias) || !aliases.insert((record.host, alias)))
         {
             return Err(invalid_snapshot("invalid or duplicate process name"));
         }
@@ -600,7 +699,7 @@ impl Kernel {
             .ok_or_else(|| invalid_snapshot("process session has no workspace"))?;
         let policy = self.policy(record.instance())?;
         if record.instance_gen == 0
-            || record.host != self.host
+            || record.host.0 == [0; 32]
             || policy.instance != record.instance()
             || policy.checkout_generation == 0
             || policy.checkout_generation > registered.generation
@@ -783,6 +882,49 @@ mod tests {
             kernel.create_session(&human, session(id), NOW).unwrap();
         }
         (kernel, human)
+    }
+
+    #[test]
+    fn qualified_procs_resolve_by_host_without_sharing_local_labels() {
+        let (mut kernel, human) = fixture();
+        let local = spawn(&mut kernel, &human, 23, ProcKind::Command, AccessMode::Full);
+        let remote = spawn(&mut kernel, &human, 24, ProcKind::Command, AccessMode::Full);
+        let remote_host = HostId([9; 32]);
+        let mut snapshot = kernel.snapshot();
+        let record = snapshot
+            .processes
+            .iter_mut()
+            .find(|row| row.instance() == remote)
+            .unwrap();
+        record.host = remote_host;
+        record.display_ref = "p1".into();
+        let restored = Kernel::rehydrate(snapshot.clone()).unwrap();
+        assert_eq!(
+            restored.resolve(&ProcRef::local("p1")).unwrap().instance(),
+            local
+        );
+        let named: ProcRef = "vps/p1".parse().unwrap();
+        assert_eq!(named.host, Some(ProcHost::Name("vps".into())));
+        assert_eq!(
+            restored
+                .resolve_at(remote_host, &named.handle)
+                .unwrap()
+                .instance(),
+            remote
+        );
+        let qualified: ProcRef = format!("{remote_host}/p1").parse().unwrap();
+        assert_eq!(restored.resolve(&qualified).unwrap().instance(), remote);
+        assert!(matches!(
+            restored.resolve(&ProcRef::local(remote.proc_id.to_string())),
+            Err(GateError::UnknownProc)
+        ));
+        snapshot
+            .processes
+            .iter_mut()
+            .find(|row| row.instance() == remote)
+            .unwrap()
+            .host = HOST;
+        assert!(Kernel::rehydrate(snapshot).is_err());
     }
 
     fn request(kind: ProcKind, mode: AccessMode) -> SpawnRequest {

@@ -1,4 +1,5 @@
 use ed25519_dalek::SigningKey;
+use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
 use octoii_core::proc_kernel::{DispatchId, MobileApprovalRequest, SessionId};
 use octoii_storage::{
     Cursor, HostId, InboxEntry, InboxStore, ReadView, SessionKey, StoreError, Volume,
@@ -7,9 +8,72 @@ use octoii_storage::{
 /// A paired device's signing identity, supplied by the mobile host's secure UI.
 pub struct MobileApprover(SigningKey);
 
+/// Canonical request and exact verified snapshot shown by the host for confirmation.
+pub struct MobileApprovalReview {
+    request: MobileApprovalRequest,
+    cursor: Cursor,
+}
+
+impl MobileApprovalReview {
+    pub fn request(&self) -> &MobileApprovalRequest {
+        &self.request
+    }
+}
+
 impl MobileApprover {
     pub fn new(identity: SigningKey) -> Self {
         Self(identity)
+    }
+
+    /// Project this device's activity from an online or cached verified Session view.
+    pub async fn activity(
+        &self,
+        view: &impl ReadView,
+        session: SessionId,
+        now_ms: u64,
+    ) -> Result<ApprovalSnapshot, StoreError> {
+        let device = self.0.verifying_key().to_bytes();
+        if view.cursor().volume() != Volume::Session(session.0).id(HostId(device)) {
+            return Err(StoreError::Unauthorized);
+        }
+        let mut snapshot = read_approval_activity(view, session, now_ms).await?;
+        snapshot
+            .activity
+            .retain(|approval| approval.key.sender.0 == device);
+        Ok(snapshot)
+    }
+
+    /// Prepare a still-valid request for the host's explicit device confirmation.
+    pub async fn review(
+        &self,
+        view: &impl ReadView,
+        id: DispatchId,
+        now_ms: u64,
+    ) -> Result<MobileApprovalReview, StoreError> {
+        let request = self.request(view, id).await?;
+        let cursor = view.cursor().clone();
+        if now_ms >= request.ticket.expires_ms || cursor.epoch() != request.ticket.lease_epoch {
+            return Err(StoreError::Expired);
+        }
+        let receipt = SessionKey::ApprovalReceipt {
+            sender: request.ticket.approver.0,
+            id: id.0,
+        };
+        if view.get(&receipt.encode()).await?.is_some() {
+            return Err(StoreError::Unauthorized);
+        }
+        Ok(MobileApprovalReview { request, cursor })
+    }
+
+    /// Queue the reviewed request only after the trusted host confirms it with the user.
+    pub async fn approve_review(
+        &self,
+        inbox: &impl InboxStore,
+        review: MobileApprovalReview,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.approve(inbox, &review.request, &review.cursor, now_ms)
+            .await
     }
 
     /// Refresh the Session and publish the detached approvals after reconnecting.

@@ -73,12 +73,9 @@ enum NativeEvent {
         before: u64,
         history: TerminalHistory,
     },
-    Terminal {
+    TerminalDisconnected {
         revision: u64,
         pane: PaneRef,
-        snapshot: TerminalSnapshot,
-        history: Arc<[String]>,
-        next_before: Option<u64>,
     },
     TerminalControl {
         id: u64,
@@ -90,6 +87,15 @@ enum NativeEvent {
     },
     DraftFinished(Result<(), String>),
     OpenReportFinished(Result<(), String>),
+}
+
+#[derive(Clone)]
+struct TerminalUpdate {
+    revision: u64,
+    pane: PaneRef,
+    snapshot: TerminalSnapshot,
+    history: Arc<[String]>,
+    next_before: Option<u64>,
 }
 
 enum UserAction {
@@ -111,6 +117,7 @@ enum UserAction {
 
 struct Worker {
     events: mpsc::Receiver<NativeEvent>,
+    terminal_updates: watch::Receiver<Option<TerminalUpdate>>,
     actions: mpsc::Sender<UserAction>,
     transcript_sessions: watch::Sender<std::collections::BTreeSet<SessionId>>,
     live_selection: watch::Sender<LiveSelection>,
@@ -213,6 +220,16 @@ impl StageHost {
             .and_then(|worker| worker.events.try_recv().ok())
         {
             self.event(app, window, event)?;
+        }
+        let update = self.worker.as_mut().and_then(|worker| {
+            if worker.terminal_updates.has_changed().unwrap_or(false) {
+                worker.terminal_updates.borrow_and_update().clone()
+            } else {
+                None
+            }
+        });
+        if let Some(update) = update {
+            self.apply_terminal_update(app, window, update)?;
         }
         if let Some(worker) = &self.worker {
             let live = octoii_ui::workbench::selected_transcript(&self.display, app, window)?;
@@ -461,30 +478,18 @@ impl StageHost {
                         .earlier_page(app, window, &pane, before, history)?;
                 }
             }
-            NativeEvent::Terminal {
-                revision,
-                pane,
-                snapshot,
-                history,
-                next_before,
-            } => {
-                if self.worker.as_ref().is_some_and(|worker| {
-                    let current = worker.terminal.borrow();
-                    current.revision == revision && current.mount == self.terminal.id(window, &pane)
-                }) {
-                    if snapshot == TerminalSnapshot::NeedsRejoin
-                        && let Some(control) = self.control.take()
-                    {
-                        self.terminal.control_state(
-                            app,
-                            window,
-                            control.mount,
-                            ControlState::Failed(UiError::TerminalControlLost.to_string()),
-                        )?;
-                    }
-                    self.terminal
-                        .update(app, window, &pane, snapshot, history, next_before)?;
-                }
+            NativeEvent::TerminalDisconnected { revision, pane } => {
+                self.apply_terminal_update(
+                    app,
+                    window,
+                    TerminalUpdate {
+                        revision,
+                        pane,
+                        snapshot: TerminalSnapshot::NeedsRejoin,
+                        history: Arc::from([]),
+                        next_before: None,
+                    },
+                )?;
             }
             NativeEvent::TerminalControl { id, state } => {
                 if let Some(control) = &self.control
@@ -527,6 +532,41 @@ impl StageHost {
         }
         Ok(())
     }
+    fn apply_terminal_update(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+        update: TerminalUpdate,
+    ) -> Result<(), AppError> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        let current = worker.terminal.borrow();
+        if current.revision != update.revision
+            || current.mount != self.terminal.id(window, &update.pane)
+        {
+            return Ok(());
+        }
+        drop(current);
+        if update.snapshot == TerminalSnapshot::NeedsRejoin
+            && let Some(control) = self.control.take()
+        {
+            self.terminal.control_state(
+                app,
+                window,
+                control.mount,
+                ControlState::Failed(UiError::TerminalControlLost.to_string()),
+            )?;
+        }
+        self.terminal.update(
+            app,
+            window,
+            &update.pane,
+            update.snapshot,
+            update.history,
+            update.next_before,
+        )
+    }
 }
 
 impl Worker {
@@ -536,6 +576,7 @@ impl Worker {
         dispatcher: ModuleDispatcher,
     ) -> io::Result<Self> {
         let (events, receive) = mpsc::channel(QUEUE);
+        let (terminal_updates, updates) = watch::channel(None);
         let (actions, submit) = mpsc::channel(2);
         let (stop, stopped) = watch::channel(());
         let (transcript_sessions, selection) = watch::channel(Default::default());
@@ -551,7 +592,11 @@ impl Worker {
                 runtime.block_on(run(
                     directory,
                     daemon,
-                    WakeSender { events, dispatcher },
+                    WakeSender {
+                        events,
+                        terminal_updates,
+                        dispatcher,
+                    },
                     submit,
                     Selections {
                         session: selection,
@@ -566,6 +611,7 @@ impl Worker {
             })?;
         Ok(Self {
             events: receive,
+            terminal_updates: updates,
             actions,
             transcript_sessions,
             live_selection,
@@ -584,6 +630,7 @@ impl Drop for Worker {
 
 struct WakeSender {
     events: mpsc::Sender<NativeEvent>,
+    terminal_updates: watch::Sender<Option<TerminalUpdate>>,
     dispatcher: ModuleDispatcher,
 }
 
@@ -592,6 +639,18 @@ impl WakeSender {
         self.events
             .send(event)
             .await
+            .map_err(|_| UiError::DisplayUnavailable)?;
+        if let Err(octara::module::ModuleError::Cancelled) = self.dispatcher.emit(Wake) {
+            return Err(UiError::DisplayUnavailable);
+        }
+        Ok(())
+    }
+
+    fn publish_terminal(&self, update: TerminalUpdate) -> Result<(), UiError> {
+        // A painted grid replaces its predecessor. Keep it out of the reliable
+        // command queue so a busy window cannot stall the VT socket decoder.
+        self.terminal_updates
+            .send(Some(update))
             .map_err(|_| UiError::DisplayUnavailable)?;
         if let Err(octara::module::ModuleError::Cancelled) = self.dispatcher.emit(Wake) {
             return Err(UiError::DisplayUnavailable);
@@ -790,13 +849,11 @@ async fn observe_terminal(
                 }
                 _ = terminal_frames(directory, credential, sender, &pane, selected.revision) => {},
             }
+            sender.terminal_updates.send_replace(None);
             sender
-                .send(NativeEvent::Terminal {
+                .send(NativeEvent::TerminalDisconnected {
                     revision: selected.revision,
                     pane,
-                    snapshot: TerminalSnapshot::NeedsRejoin,
-                    history: Arc::from([]),
-                    next_before: None,
                 })
                 .await?;
             tokio::select! {
@@ -819,22 +876,27 @@ async fn terminal_frames(
     pane: &PaneRef,
     revision: u64,
 ) -> Result<(), UiError> {
-    let (history, next_before) =
-        TerminalFeed::history(directory, credential, pane.clone(), u64::MAX, 64)
-            .await
-            .map_or_else(
-                |_| (Vec::new(), None),
-                |page| (page.lines, page.next_before),
-            );
     let mut feed = TerminalFeed::open(directory, credential, pane.clone())
         .await
         .map_err(|_| UiError::DisplayUnavailable)?;
     let mut terminal =
         TerminalPresentation::start(&feed.attachment).map_err(|_| UiError::DisplayUnavailable)?;
     let fence = terminal.fence();
+    sender.publish_terminal(TerminalUpdate {
+        revision,
+        pane: pane.clone(),
+        snapshot: terminal.snapshot(),
+        history: Arc::from([]),
+        next_before: None,
+    })?;
+    let scrollback = TerminalFeed::history(directory, credential, pane.clone(), u64::MAX, 64);
+    tokio::pin!(scrollback);
+    let mut history = Vec::new();
+    let mut next_before = None;
+    let mut load_history = true;
     let mut render = tokio::time::interval(PRESENT_POLL);
     render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dirty = true;
+    let mut dirty = false;
     loop {
         let frame = feed.next();
         tokio::pin!(frame);
@@ -847,8 +909,16 @@ async fn terminal_frames(
                         let local = terminal.scrollback(u64::MAX, 128).into_iter()
                             .flat_map(|page| page.lines).map(|line| line.text);
                         let history: Arc<[_]> = history.iter().cloned().chain(local).collect();
-                        sender.send(NativeEvent::Terminal { revision, pane: pane.clone(), snapshot: terminal.snapshot(), history, next_before }).await?;
+                        sender.publish_terminal(TerminalUpdate { revision, pane: pane.clone(), snapshot: terminal.snapshot(), history, next_before })?;
                         dirty = false;
+                    }
+                }
+                result = &mut scrollback, if load_history => {
+                    load_history = false;
+                    if let Ok(page) = result {
+                        history = page.lines;
+                        next_before = page.next_before;
+                        dirty = true;
                     }
                 }
                 frame = &mut frame => break frame,
@@ -994,4 +1064,43 @@ async fn submit(
         sender.send(result).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octara_inspect::HeadlessDriver;
+
+    #[test]
+    fn latest_terminal_screen_can_progress_with_a_full_command_queue() {
+        let driver = HeadlessDriver::default();
+        let (events, mut commands) = mpsc::channel(1);
+        assert!(events.try_send(NativeEvent::Online).is_ok());
+        let (terminal_updates, mut updates) = watch::channel(None);
+        let sender = WakeSender {
+            events,
+            terminal_updates,
+            dispatcher: driver.app().runtime().module_dispatcher(),
+        };
+        let pane: PaneRef = serde_json::from_value(serde_json::json!({
+            "block": { "session_id": vec![1; 16], "id": vec![2; 16] },
+            "kind": { "terminal": vec![3; 16] },
+            "owner": { "proc_id": vec![3; 16], "instance_gen": 1 },
+            "source_cursor": { "volume": vec![4; 16], "epoch": 1, "seq": 1, "key_epoch": 1, "head_hash": vec![0; 32] },
+            "recorded": null,
+        })).unwrap();
+        for revision in 1..=32 {
+            sender
+                .publish_terminal(TerminalUpdate {
+                    revision,
+                    pane: pane.clone(),
+                    snapshot: TerminalSnapshot::NeedsRejoin,
+                    history: Arc::from([]),
+                    next_before: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(updates.borrow_and_update().as_ref().unwrap().revision, 32);
+        assert!(matches!(commands.try_recv().unwrap(), NativeEvent::Online));
+    }
 }

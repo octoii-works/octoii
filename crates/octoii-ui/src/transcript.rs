@@ -11,8 +11,8 @@ use octoii_client::{
     ui_os::{RecordedFile, WorkbenchSnapshot},
 };
 use octoii_core::proc_kernel::{
-    BlockRef, DiffLineKind, DriverKind, Exploration, FileEdit, InteractionKind, MessageRole,
-    NoticeKind, ProcInstance, ProcRecord, SessionId, StepState, TranscriptContent, TranscriptKey,
+    BlockRef, DiffLineKind, Exploration, FileEdit, InteractionKind, MessageRole, NoticeKind,
+    ProcInstance, ProcRecord, SessionId, StepState, TranscriptContent, TranscriptKey,
     TranscriptStatus, WorkStep,
 };
 
@@ -665,7 +665,7 @@ fn record(snapshot: &WorkbenchSnapshot, target: Target) -> Option<&ProcRecord> {
     snapshot.processes.iter().find(|proc| {
         proc.session_id == target.session()
             && proc.instance() == target.instance
-            && !matches!(proc.driver, DriverKind::Pty { .. })
+            && proc.driver.has_transcript()
     })
 }
 

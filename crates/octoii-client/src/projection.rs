@@ -1,9 +1,10 @@
 //! Session data from a single verified read-only volume snapshot.
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{cmp::Reverse, collections::BinaryHeap, fmt};
 
 use octoii_core::proc_kernel::{
-    MobileApprovalReceipt, MobileApprovalStatus, ProcInstance, ProcRecord, SessionId,
-    SessionRecord, TranscriptItem, TranscriptPosition, TranscriptProjection,
+    DispatchId, DriverKind, HostId, MobileApprovalReceipt, MobileApprovalStatus, ProcInstance,
+    ProcRecord, PtySnapshot, PtySnapshotPage, SessionId, SessionRecord, TranscriptItem,
+    TranscriptPosition, TranscriptProjection, is_mobile_approval,
 };
 use octoii_storage::{
     BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, SessionKey,
@@ -44,6 +45,32 @@ pub struct PendingIntent {
     pub state: PendingState,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ApprovalKey {
+    pub sender: HostId,
+    pub id: DispatchId,
+}
+
+impl fmt::Display for ApprovalKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.sender, hex::encode(self.id.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApprovalActivity {
+    pub key: ApprovalKey,
+    pub state: PendingState,
+    /// True when the state comes from a committed resident receipt.
+    pub settled_by_host: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalSnapshot {
+    pub session: SessionRecord,
+    pub activity: Vec<ApprovalActivity>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct ProcTranscript {
     pub instance: ProcInstance,
@@ -65,6 +92,10 @@ pub struct SessionProjection {
 }
 
 impl SessionProjection {
+    pub fn approval_activity(&self) -> impl Iterator<Item = ApprovalActivity> + '_ {
+        approval_activity(&self.pending, &self.approval_receipts)
+    }
+
     /// Merge already sorted Proc tails. Positions are local to a Proc, so
     /// ties use its stable identity rather than arrival order.
     pub fn timeline(&self) -> impl Iterator<Item = (ProcInstance, u64, &TranscriptItem)> {
@@ -104,17 +135,7 @@ pub async fn read_session<R: VolumeReader>(
     let view = reader
         .open_view(reader.volume_id(Volume::Session(id.0)))
         .await?;
-    let session: SessionRecord = decode(
-        &view
-            .get(b"meta")
-            .await?
-            .ok_or_else(|| invalid("missing Session record"))?,
-    )?;
-    if session.id != id {
-        return Err(invalid(
-            "Session record does not match the requested volume",
-        ));
-    }
+    let session = session_record(&view, id).await?;
     let mut procs = Vec::new();
     let mut after = None;
     loop {
@@ -137,7 +158,10 @@ pub async fn read_session<R: VolumeReader>(
         after = Some(next);
     }
     let mut transcripts = Vec::with_capacity(procs.len());
-    for proc in procs.iter().filter(|_| tail_per_proc != 0) {
+    for proc in procs
+        .iter()
+        .filter(|proc| tail_per_proc != 0 && proc.driver.has_transcript())
+    {
         let page = view
             .scan_prefix(
                 &SessionKey::log_prefix(proc.id.0),
@@ -192,6 +216,65 @@ pub async fn read_session<R: VolumeReader>(
         pending,
         approval_receipts,
     })
+}
+
+/// Reads approval activity without scanning Proc records or transcript tails.
+pub async fn read_approval_activity(
+    view: &impl ReadView,
+    session: SessionId,
+    now_ms: u64,
+) -> Result<ApprovalSnapshot, StoreError> {
+    let session = session_record(view, session).await?;
+    let (pending, receipts) = read_approvals(view, now_ms).await?;
+    Ok(ApprovalSnapshot {
+        session,
+        activity: approval_activity(&pending, &receipts).collect(),
+    })
+}
+
+async fn session_record(view: &impl ReadView, id: SessionId) -> Result<SessionRecord, StoreError> {
+    let session: SessionRecord = decode(
+        &view
+            .get(b"meta")
+            .await?
+            .ok_or_else(|| invalid("missing Session record"))?,
+    )?;
+    if session.id != id {
+        return Err(invalid(
+            "Session record does not match the requested volume",
+        ));
+    }
+    Ok(session)
+}
+
+fn approval_activity<'a>(
+    pending: &'a [PendingIntent],
+    receipts: &'a [MobileApprovalReceipt],
+) -> impl Iterator<Item = ApprovalActivity> + 'a {
+    pending
+        .iter()
+        .filter(|pending| is_mobile_approval(&pending.intent.payload))
+        .map(|pending| ApprovalActivity {
+            key: ApprovalKey {
+                sender: HostId(pending.intent.sender.0),
+                id: DispatchId(pending.intent.id),
+            },
+            state: pending.state,
+            settled_by_host: false,
+        })
+        .chain(
+            receipts
+                .iter()
+                .filter(|receipt| is_mobile_approval(&receipt.signed))
+                .map(|receipt| ApprovalActivity {
+                    key: ApprovalKey {
+                        sender: receipt.sender,
+                        id: receipt.id,
+                    },
+                    state: receipt.status.into(),
+                    settled_by_host: true,
+                }),
+        )
 }
 
 async fn read_approvals(
@@ -286,6 +369,61 @@ fn invalid(reason: &str) -> StoreError {
     }
 }
 
+/// Pages an exact PTY instance from a verified Session read view.
+pub async fn read_pty_snapshots(
+    view: &impl ReadView,
+    session: SessionId,
+    instance: ProcInstance,
+    after: Option<u64>,
+) -> Result<PtySnapshotPage, StoreError> {
+    let key = SessionKey::Proc(instance.proc_id.0).encode();
+    let proc: ProcRecord = decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
+    if proc.session_id != session
+        || proc.instance() != instance
+        || !matches!(proc.driver, DriverKind::Pty { .. })
+    {
+        return Err(StoreError::Unauthorized);
+    }
+    let prefix = SessionKey::log_prefix(instance.proc_id.0);
+    let after = after.map(|seq| {
+        SessionKey::Log {
+            proc: instance.proc_id.0,
+            seq,
+        }
+        .encode()
+    });
+    let page = view
+        .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
+        .await?;
+    let mut snapshots = Vec::with_capacity(page.entries.len());
+    let mut scanned = None;
+    for (key, value) in page.entries {
+        let Some(SessionKey::Log { proc, seq }) = SessionKey::decode(&key) else {
+            return Err(invalid("invalid settled PTY snapshot key"));
+        };
+        let row: PtySnapshot = decode(&value)?;
+        if proc != instance.proc_id.0
+            || row.target.proc_id != instance.proc_id
+            || !PtySnapshot::valid_text(&row.visible_text)
+        {
+            return Err(invalid("invalid settled PTY snapshot row"));
+        }
+        if row.target == instance {
+            snapshots.push((seq, row));
+        }
+        scanned = Some(seq);
+    }
+    let cold_gap = page.cold_gap.is_some();
+    let next_after = (page.next_cursor.is_some() || cold_gap)
+        .then_some(scanned)
+        .flatten();
+    Ok(PtySnapshotPage {
+        snapshots,
+        next_after,
+        cold_gap,
+    })
+}
+
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, StoreError> {
     let (row, rest) =
         postcard::take_from_bytes(value).map_err(|_| invalid("invalid Proc projection record"))?;
@@ -300,8 +438,8 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use octoii_core::proc_kernel::{
-        AccessMode, AccountSource, DispatchId, DriverKind, HostId as ProcHost, ItemId, MessageRole,
-        ProcId, ProcKind, ProcState, RunId, TranscriptContent, TranscriptKey, WorkMode,
+        AccessMode, AccountSource, DispatchId, HostId as ProcHost, ItemId, MessageRole, ProcId,
+        ProcKind, ProcState, PtySnapshotTrigger, RunId, TranscriptContent, TranscriptKey, WorkMode,
         WorkspaceId,
     };
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
@@ -337,7 +475,7 @@ mod tests {
             run_id: RunId("one".into()),
             item_id: ItemId("answer".into()),
         };
-        for number in [5, 6] {
+        for number in [5, 6, 8] {
             let proc = ProcRecord {
                 id: ProcId([number; 16]),
                 instance_gen: 1,
@@ -347,7 +485,11 @@ mod tests {
                 kind: ProcKind::Agent,
                 spawned_by: None,
                 host: ProcHost(host.0),
-                driver: DriverKind::Builtin,
+                driver: if number == 8 {
+                    DriverKind::Pty { agent: None }
+                } else {
+                    DriverKind::Builtin
+                },
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::ReadOnly,
                 work_mode: WorkMode::Execute,
@@ -360,6 +502,21 @@ mod tests {
                 SessionKey::Proc(proc.id.0),
                 Bytes::from(postcard::to_stdvec(&proc).unwrap()),
             ));
+            if number == 8 {
+                let snapshot = PtySnapshot {
+                    target: proc.instance(),
+                    trigger: PtySnapshotTrigger::Done,
+                    visible_text: "offline screen".into(),
+                };
+                writes.push(put(
+                    SessionKey::Log {
+                        proc: proc.id.0,
+                        seq: 1,
+                    },
+                    postcard::to_stdvec(&snapshot).unwrap().into(),
+                ));
+                continue;
+            }
             for revision in [1, 2] {
                 let item = TranscriptItem {
                     key: key.clone(),
@@ -407,6 +564,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(ProcId([5; 16]), 1, 2), (ProcId([6; 16]), 1, 2)]
         );
+        let pty = ProcInstance {
+            proc_id: ProcId([8; 16]),
+            instance_gen: 1,
+        };
+        let screen_view = reader.open_view(reader.volume_id(volume)).await.unwrap();
+        let screens = read_pty_snapshots(&screen_view, session.id, pty, None)
+            .await
+            .unwrap();
+        assert_eq!(screens.snapshots[0].1.visible_text, "offline screen");
+        assert_eq!(screens.snapshots[0].1.target, pty);
         assert_eq!(view.pending.len(), 1);
         assert_eq!(view.pending[0].state, PendingState::Expired);
         assert_eq!(view.pending[0].intent.payload.as_ref(), b"offline request");

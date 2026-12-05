@@ -55,6 +55,11 @@ impl PathPolicy {
         Ok(Self { roots: opened })
     }
 
+    /// Returns metadata from the same directory capability used to open a cwd.
+    pub fn directory_metadata(&self, path: &Path) -> Result<std::fs::Metadata> {
+        Ok(self.open_dir(path)?.metadata()?)
+    }
+
     /// Reads up to 64 MiB from a regular file at an absolute allowed path.
     pub fn read_file(&self, path: &Path) -> Result<Bytes> {
         let (parent, name) = self.open_parent(path)?;

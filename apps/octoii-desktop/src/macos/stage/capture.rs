@@ -717,21 +717,16 @@ mod tests {
 
         let pixels = capture(&mut driver, &grants);
         assert_eq!(pixels, authorized);
-        assert!(
-            pixels
-                .chunks_exact(4)
-                .any(|pixel| pixel == [0, 255, 0, 255])
-        );
+        let (pixels, remainder) = pixels.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(pixels.contains(&[0, 255, 0, 255]));
         for color in [
             [255, 0, 0, 255],
             [255, 0, 255, 255],
             [0, 255, 255, 255],
             [255, 255, 0, 255],
         ] {
-            assert!(
-                !pixels.chunks_exact(4).any(|pixel| pixel == color),
-                "leaked {color:?}"
-            );
+            assert!(!pixels.contains(&color), "leaked {color:?}");
         }
     }
 

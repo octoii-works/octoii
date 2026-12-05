@@ -21,10 +21,10 @@ use octoii_client::proc_os::{
 };
 use octoii_core::proc_kernel::{
     AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DispatchId,
-    DriverKind, DriverRequirements, GateError, HostId, ProcId, ProcInstance, ProcKind, ProcRef,
-    ProcToken, PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt, SpawnRequest,
-    Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole,
-    WorkspaceId,
+    DriverKind, DriverRequirements, GateError, HostId, ProcHost, ProcId, ProcInstance, ProcKind,
+    ProcRef, ProcToken, PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt,
+    SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId,
+    ViewerRole, WorkspaceId,
 };
 use serde::Serialize;
 use tokio::{
@@ -51,6 +51,23 @@ pub(crate) struct ProcArgs {
 enum ProcCommand {
     /// Start a command or agent in a session. Prints its process ID.
     Spawn(SpawnArgs),
+    /// Start an explicitly authorized pipe command on a paired host.
+    SpawnRemote {
+        #[arg(long)]
+        session: SessionId,
+        #[arg(long)]
+        host: ProcHost,
+        #[arg(long)]
+        checkout: PathBuf,
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            value_name = "PROGRAM [ARGS]"
+        )]
+        command: Vec<String>,
+    },
+    /// Read the current state of an existing remote command from its execution host.
+    RefreshRemote { target: ProcRef },
     /// List processes visible to the caller.
     Ls {
         #[arg(long)]
@@ -123,6 +140,14 @@ enum ProcCommand {
         #[arg(long)]
         after: Option<u64>,
     },
+    /// Publish the current screen of a PTY agent launched with snapshot sync.
+    Snapshot { target: ProcRef },
+    /// Read a page of committed PTY snapshots as JSON.
+    Snapshots {
+        target: ProcRef,
+        #[arg(long)]
+        after: Option<u64>,
+    },
     /// Search the local index of committed transcripts.
     Search { query: String },
     /// Restore an idle Builtin Proc's private state to a completed transcript sequence.
@@ -183,6 +208,9 @@ struct SpawnArgs {
     /// Allow a managed terminal agent to publish Scene blocks in its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
+    /// Allow eligible visible screens from this PTY agent to sync with its Session.
+    #[arg(long, conflicts_with_all = ["acp", "builtin", "direct", "initial_input", "skill_prompt"])]
+    sync_snapshot: bool,
     #[arg(long)]
     initial_input: Option<String>,
     #[arg(long, conflicts_with = "skill_prompt")]
@@ -190,7 +218,7 @@ struct SpawnArgs {
     #[arg(long)]
     skill_prompt: Option<String>,
     #[arg(
-        required_unless_present_any = ["direct", "builtin"],
+        required_unless_present_any = ["direct", "builtin", "agent"],
         trailing_var_arg = true,
         value_name = "PROGRAM [ARGS]"
     )]
@@ -266,6 +294,7 @@ impl SpawnArgs {
             precise_subagent_budget,
             grant_spawn,
             grant_artifact_write,
+            sync_snapshot,
             initial_input,
             no_skill_prompt,
             skill_prompt,
@@ -281,7 +310,8 @@ impl SpawnArgs {
                 || builtin
                 || direct.is_some()
                 || grant_spawn
-                || grant_artifact_write)
+                || grant_artifact_write
+                || sync_snapshot)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -315,30 +345,32 @@ impl SpawnArgs {
             None if no_skill_prompt => SkillPrompt::Disabled,
             None => SkillPrompt::Default,
         };
-        Ok(Syscall::Spawn {
-            session,
-            spec: SpawnRequest {
-                program,
-                args: command.collect(),
-                kind,
-                alias,
-                access_mode,
-                driver,
-                account_source: account.map(AccountSource::Isolated).unwrap_or_default(),
-                requirements: DriverRequirements {
-                    blocks_native_subagents: block_native_subagents,
-                    precise_native_subagent_budget: precise_subagent_budget,
-                    ..DriverRequirements::default()
-                },
-                initial_input,
-                skill_prompt,
-                granted_caps: grant_spawn
-                    .then_some(Capability::Spawn)
-                    .into_iter()
-                    .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
-                    .collect(),
-                ..SpawnRequest::default()
+        let spec = SpawnRequest {
+            program,
+            args: command.collect(),
+            kind,
+            alias,
+            access_mode,
+            driver,
+            account_source: account.map(AccountSource::Isolated).unwrap_or_default(),
+            requirements: DriverRequirements {
+                blocks_native_subagents: block_native_subagents,
+                precise_native_subagent_budget: precise_subagent_budget,
+                ..DriverRequirements::default()
             },
+            initial_input,
+            skill_prompt,
+            granted_caps: grant_spawn
+                .then_some(Capability::Spawn)
+                .into_iter()
+                .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
+                .collect(),
+            ..SpawnRequest::default()
+        };
+        Ok(if sync_snapshot {
+            Syscall::SpawnWithPtySnapshots { session, spec }
+        } else {
+            Syscall::Spawn { session, spec }
         })
     }
 }
@@ -348,6 +380,21 @@ impl ProcArgs {
         let client = client(directory).await?;
         let (call, screen_json) = match self.command {
             ProcCommand::Spawn(args) => (args.into_syscall()?, false),
+            ProcCommand::SpawnRemote {
+                session,
+                host,
+                checkout,
+                command,
+            } => (
+                Syscall::SpawnRemote {
+                    session,
+                    executor: host,
+                    checkout,
+                    command,
+                },
+                false,
+            ),
+            ProcCommand::RefreshRemote { target } => (Syscall::RefreshRemote { target }, false),
             ProcCommand::Ls { session } => (Syscall::List { session }, false),
             ProcCommand::Get { target } => (Syscall::Get { target }, false),
             ProcCommand::Watch {
@@ -359,6 +406,14 @@ impl ProcArgs {
             }
             ProcCommand::Transcript { target, after } => {
                 (Syscall::Transcript { target, after }, false)
+            }
+            ProcCommand::Snapshot { target } => {
+                let target = proc_instance(&client, target).await?;
+                (Syscall::PublishPtySnapshot { target }, false)
+            }
+            ProcCommand::Snapshots { target, after } => {
+                let target = proc_instance(&client, target).await?;
+                (Syscall::PtySnapshots { target, after }, false)
             }
             ProcCommand::Search { query } => (Syscall::SearchTranscripts { query }, false),
             ProcCommand::Rewind { target, checkpoint } => {
@@ -475,10 +530,18 @@ impl ProcArgs {
             ProcCommand::Agents => (Syscall::Agents, false),
         };
         match client.call(call).await? {
+            SyscallReply::Spawned(record) if record.driver == DriverKind::RemoteCommand => {
+                if record.state == octoii_core::proc_kernel::ProcState::Unknown {
+                    eprintln!("Remote launch outcome is unknown");
+                }
+                println!("{}/{}", record.host, record.display_ref);
+            }
             SyscallReply::Spawned(record) => println!("{}", record.id),
             SyscallReply::Processes(records) => print_json(&records)?,
             SyscallReply::Process(record) => print_json(&record)?,
             SyscallReply::Transcript(page) => print_json(&page)?,
+            SyscallReply::PtySnapshots(page) => print_json(&page)?,
+            SyscallReply::PtySnapshotPublished(receipt) => print_json(&receipt)?,
             SyscallReply::TranscriptMatches(hits) => print_json(&hits)?,
             SyscallReply::MobileApproval(ticket) => print_json(&ticket)?,
             SyscallReply::Sent(receipt) => {
@@ -502,6 +565,13 @@ impl ProcArgs {
         }
         Ok(())
     }
+}
+
+async fn proc_instance(client: &ProcClient, target: ProcRef) -> Result<ProcInstance> {
+    let SyscallReply::Process(record) = client.call(Syscall::Get { target }).await? else {
+        return Err(invalid_reply());
+    };
+    Ok(record.instance())
 }
 
 fn parse_key(key: String) -> TerminalKey {
@@ -542,11 +612,19 @@ enum SessionCommand {
     List,
     /// Inspect a session.
     Read { session: SessionId },
+    /// Relocate a Workspace after its active Procs have settled.
+    RelocateWorkspace {
+        workspace: WorkspaceId,
+        destination: PathBuf,
+    },
     /// Create a session and print its ID.
     Create {
         /// Registered workspace ID or local path to register.
         #[arg(long, value_name = "PATH_OR_ID")]
         workspace: PathBuf,
+        /// Register a local checkout under an exact shared Workspace ID.
+        #[arg(long)]
+        workspace_id: Option<WorkspaceId>,
         #[arg(long)]
         title: Option<String>,
     },
@@ -566,16 +644,37 @@ impl SessionArgs {
                     _ => Err(invalid_reply()),
                 }
             }
-            SessionCommand::Create { workspace, title } => {
+            SessionCommand::RelocateWorkspace {
+                workspace,
+                destination,
+            } => {
+                match client
+                    .call(Syscall::WorkspaceRelocate {
+                        workspace,
+                        destination,
+                    })
+                    .await?
+                {
+                    SyscallReply::Workspace(workspace) => print_json(&workspace),
+                    _ => Err(invalid_reply()),
+                }
+            }
+            SessionCommand::Create {
+                workspace,
+                workspace_id,
+                title,
+            } => {
                 let title = title.unwrap_or_else(|| "Untitled session".into());
                 let workspace = match workspace
                     .to_str()
                     .and_then(|value| value.parse::<WorkspaceId>().ok())
                 {
-                    Some(id) => id,
+                    Some(id) if workspace_id.is_none_or(|expected| expected == id) => id,
+                    Some(_) => return Err(GateError::StaleWorkspace.into()),
                     None => match client
                         .call(Syscall::WorkspaceRegister {
                             path: std::path::absolute(workspace)?,
+                            id: workspace_id,
                         })
                         .await?
                     {
